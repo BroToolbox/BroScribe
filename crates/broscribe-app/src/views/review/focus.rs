@@ -598,6 +598,7 @@ impl ReviewView {
                         });
                     naming.reference_labels = labels;
                     naming.reference_voices = voices;
+                    naming.reference_load = None;
                     if stop {
                         view.stop_focus_reference(cx);
                     }
@@ -1473,12 +1474,16 @@ mod tests {
                 app.update(visual, |state, _| state.player_mut().unwrap().poll()),
                 PlayerState::Playing { position_s: 1.0 }
             );
-            let other_meeting = crate::watch::LibraryPaths::new(lib.root())
-                .classify(&[lib.root().join("meetings/m-000099/meeting.json")]);
+            let other_meeting = crate::watch::LibraryPaths::new(lib.root()).classify(&[lib
+                .root()
+                .join("2026/11/2026-11-13-1405-other-000099/meeting.json")]);
+            assert!(other_meeting.affects_meetings());
+            assert!(!other_meeting.affects_people());
             app.update(visual, |state, cx| {
                 state.library_changed(&other_meeting, cx)
             });
             view.update(visual, |view, cx| {
+                assert!(view.naming.as_ref().unwrap().reference_load.is_none());
                 view.load_focus_references(cx);
                 assert!(view.naming.as_ref().unwrap().reference_load.is_some());
             });
