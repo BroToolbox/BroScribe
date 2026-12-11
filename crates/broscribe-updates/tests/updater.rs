@@ -2837,7 +2837,7 @@ fn offline_inspection_does_not_create_state_or_require_enabled_settings() {
 }
 
 #[test]
-fn feed_cache_reuses_304_respects_feed_scope_rollback_expiry_and_uninstall_cleanup() {
+fn feed_cache_reuses_304_respects_feed_scope_rollback_and_uninstall_cleanup() {
     let world = World::new();
     let (bytes, count, installed_size) = zip_bytes(&payload(&identity("1.1.0", 11), SIGNER));
     let artifact = artifact_for(&bytes, count, installed_size);

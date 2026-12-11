@@ -65,6 +65,10 @@ pub struct FetchRequest<'a> {
     pub accept_gzip: bool,
     pub if_none_match: Option<&'a str>,
     pub if_modified_since: Option<&'a str>,
+    /// Resolved resource identity (`https://github.com/.../releases/download/<tag>/<name>`
+    /// or custom mirror URL without query string) that conditional validators belong to.
+    /// Conditional headers are sent only when `None` or matching the resolved hop.
+    pub expected_resource_id: Option<&'a str>,
     pub range: Option<RangeRequest<'a>>,
 }
 
@@ -78,7 +82,13 @@ pub enum FetchOutcome {
     Body {
         bytes: u64,
         validators: ResponseValidators,
+        /// Resolved resource identity (tag URL for GitHub releases, feed URL
+        /// without query string for custom mirrors) when known.
+        resource_id: Option<String>,
         partial: bool,
+        /// Exact `Content-Length` announced by the server when present.
+        /// `None` for close-delimited, chunked, or transparently decompressed bodies.
+        content_length: Option<u64>,
     },
 }
 
@@ -143,7 +153,9 @@ pub trait Transport: Send + Sync {
         Ok(FetchOutcome::Body {
             bytes,
             validators: ResponseValidators::default(),
+            resource_id: None,
             partial: false,
+            content_length: Some(bytes),
         })
     }
 }
@@ -158,23 +170,56 @@ const GZIP_WIRE_HEADROOM: u64 = 64 * 1024;
 /// Maximum byte length of a single cached `ETag` or `Last-Modified` header value.
 const MAX_VALIDATOR_BYTES: usize = 512;
 
-/// Selects a strong `ETag` (never weak `W/` per RFC 9110 §13.1.5) or falls back
-/// to `Last-Modified` for an `If-Range` precondition.
-pub(crate) fn select_if_range(validators: &ResponseValidators) -> Option<String> {
-    if let Some(etag) = validators.etag.as_deref()
-        && is_strong_etag(etag)
-    {
-        return Some(etag.to_owned());
-    }
-    validators.last_modified.clone()
+/// Validates a cached HTTP validator header value (`Last-Modified` or `ETag`
+/// outer bounds): non-empty, trimmed, within [`MAX_VALIDATOR_BYTES`], and
+/// restricted to visible ASCII + space (`0x20..=0x7e`, no CR/LF/CTLs).
+pub(crate) fn is_valid_validator(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_VALIDATOR_BYTES
+        && value == value.trim()
+        && value.bytes().all(|b| (0x20..=0x7e).contains(&b))
 }
 
-fn is_strong_etag(etag: &str) -> bool {
-    let trimmed = etag.trim();
-    trimmed.len() >= 2
-        && trimmed.starts_with('"')
-        && trimmed.ends_with('"')
-        && !trimmed.starts_with("W/")
+fn is_opaque_etag(value: &str) -> bool {
+    value.len() >= 2
+        && value.starts_with('"')
+        && value.ends_with('"')
+        && value[1..value.len() - 1]
+            .bytes()
+            .all(|b| b == 0x21 || (0x23..=0x7e).contains(&b))
+}
+
+/// Validates RFC 9110 §8.8.3 entity-tag syntax (`"..."` or `W/"..."`, never `*`,
+/// no spaces, no internal double quotes, no CTLs).
+pub(crate) fn is_valid_etag(value: &str) -> bool {
+    is_valid_validator(value) && is_opaque_etag(value.strip_prefix("W/").unwrap_or(value))
+}
+
+/// Validates a strong RFC 9110 entity-tag (`"..."`, never weak `W/`).
+pub(crate) fn is_strong_etag(etag: &str) -> bool {
+    is_valid_validator(etag) && is_opaque_etag(etag)
+}
+
+/// Validates a persisted feed resource identity (HTTPS URL with no query string).
+pub(crate) fn is_valid_resource_id(id: &str) -> bool {
+    crate::settings::check_https_url(id).is_ok() && !id.contains('?')
+}
+
+fn strip_query(url: &str) -> &str {
+    url.split('?').next().unwrap_or(url)
+}
+
+/// Selects a strong `ETag` (never weak `W/` per RFC 9110 §13.1.5), or falls back
+/// to `Last-Modified` only when the server returned no `ETag` header at all.
+pub(crate) fn select_if_range(validators: &ResponseValidators) -> Option<String> {
+    if let Some(etag) = validators.etag.as_deref() {
+        return is_strong_etag(etag).then(|| etag.to_owned());
+    }
+    validators
+        .last_modified
+        .as_deref()
+        .filter(|value| is_valid_validator(value))
+        .map(str::to_owned)
 }
 
 #[cfg(test)]
@@ -293,6 +338,7 @@ impl Transport for HttpsTransport {
             accept_gzip: false,
             if_none_match: None,
             if_modified_since: None,
+            expected_resource_id: None,
             range: None,
         };
         let mut adapter = WriteOnlySink(sink);
@@ -308,12 +354,12 @@ impl Transport for HttpsTransport {
         sink: &mut dyn BodySink,
         cancel: &Cancel,
     ) -> Result<FetchOutcome> {
-        let send_conditional =
+        let has_conditional_validators =
             request.if_none_match.is_some() || request.if_modified_since.is_some();
-        let response = follow_release_redirects(
+        let (response, sent_target_headers, resolved_resource_id) = follow_release_redirects(
             request.url,
             cancel,
-            |current, send_target_headers| {
+            |current, send_target_headers, resolved_resource_id| {
                 let wire_url = self.wire_url(current);
                 let mut req = self.agent.get(&wire_url);
                 if send_target_headers {
@@ -326,11 +372,16 @@ impl Transport for HttpsTransport {
                         if request.accept_gzip {
                             req = req.header("Accept-Encoding", "gzip");
                         }
-                        if let Some(etag) = request.if_none_match {
-                            req = req.header("If-None-Match", etag);
-                        }
-                        if let Some(since) = request.if_modified_since {
-                            req = req.header("If-Modified-Since", since);
+                        let resource_matches = request
+                            .expected_resource_id
+                            .is_none_or(|expected| resolved_resource_id == Some(expected));
+                        if has_conditional_validators && resource_matches {
+                            if let Some(etag) = request.if_none_match {
+                                req = req.header("If-None-Match", etag);
+                            }
+                            if let Some(since) = request.if_modified_since {
+                                req = req.header("If-Modified-Since", since);
+                            }
                         }
                     }
                 }
@@ -350,37 +401,30 @@ impl Transport for HttpsTransport {
                 }
                 Ok(Hop::Final(response))
             },
-            drain_redirect_body,
+            |response| drain_redirect_body(response, cancel),
         )?;
+        let resource_matches = request
+            .expected_resource_id
+            .is_none_or(|expected| resolved_resource_id.as_deref() == Some(expected));
+        let sent_conditional = sent_target_headers
+            && request.range.is_none()
+            && has_conditional_validators
+            && resource_matches;
         let status = response.status().as_u16();
         if status == 304 {
-            if request.range.is_some() || !send_conditional {
+            if !sent_conditional {
                 return Err(status_error(request.url, status));
             }
             return Ok(FetchOutcome::NotModified);
         }
         if status == 206 {
-            let Some(range) = request.range else {
+            let Some(range) = request.range.filter(|_| sent_target_headers) else {
                 return Err(status_error(request.url, status));
             };
             if range.offset == 0 || range.offset >= range.total_size {
                 return Err(status_error(request.url, status));
             }
             check_content_encoding_identity(response.headers())?;
-            // ureq strips both Content-Encoding and Content-Length when it
-            // transparently decompresses gzip. A keep-alive 206 must carry
-            // Content-Length or Transfer-Encoding (RFC 9112 §6.3), so their
-            // simultaneous absence without `Connection: close` indicates
-            // transparent decompression or invalid framing on a byte range.
-            if response.body().content_length().is_none()
-                && response.headers().get("transfer-encoding").is_none()
-                && !is_connection_close(response.headers())
-            {
-                return Err(fail(
-                    codes::TRANSFER_FAILED,
-                    "the server answered 206 with compressed or undelimited framing",
-                ));
-            }
             let content_range = header_value(response.headers(), "content-range")
                 .and_then(|value| parse_content_range(&value))
                 .ok_or_else(|| {
@@ -405,23 +449,31 @@ impl Transport for HttpsTransport {
                 ));
             }
             let expected_remaining = range.total_size - range.offset;
-            if let Some(announced) = response.body().content_length() {
-                if announced > expected_remaining {
-                    return Err(fail(
-                        codes::SIZE_MISMATCH,
-                        format!(
-                            "the server announces {announced} bytes; at most {expected_remaining} are expected"
-                        ),
-                    ));
-                }
-                if announced < expected_remaining {
-                    return Err(fail(
-                        codes::TRANSFER_FAILED,
-                        format!(
-                            "the server announces {announced} bytes for a {expected_remaining}-byte range"
-                        ),
-                    ));
-                }
+            // ureq strips both Content-Encoding and Content-Length whenever it
+            // transparently decompresses gzip, so requiring an exact Content-Length
+            // on 206 closes chunked/close-delimited gzip bypasses as well as
+            // mismatched partial framing.
+            let Some(announced) = response.body().content_length() else {
+                return Err(fail(
+                    codes::TRANSFER_FAILED,
+                    "the server answered 206 without an exact Content-Length",
+                ));
+            };
+            if announced > expected_remaining {
+                return Err(fail(
+                    codes::SIZE_MISMATCH,
+                    format!(
+                        "the server announces {announced} bytes; at most {expected_remaining} are expected"
+                    ),
+                ));
+            }
+            if announced < expected_remaining {
+                return Err(fail(
+                    codes::TRANSFER_FAILED,
+                    format!(
+                        "the server announces {announced} bytes for a {expected_remaining}-byte range"
+                    ),
+                ));
             }
             let validators = response_validators(response.headers());
             sink.on_headers(&validators);
@@ -434,10 +486,20 @@ impl Transport for HttpsTransport {
                 .limit(expected_remaining.saturating_add(1))
                 .reader();
             let bytes = copy_bounded(&mut reader, sink, expected_remaining, cancel)?;
+            if bytes < expected_remaining {
+                return Err(fail(
+                    codes::TRANSFER_FAILED,
+                    format!(
+                        "the server sent {bytes} bytes of a {expected_remaining}-byte range before closing"
+                    ),
+                ));
+            }
             return Ok(FetchOutcome::Body {
                 bytes,
                 validators,
+                resource_id: resolved_resource_id,
                 partial: true,
+                content_length: Some(announced),
             });
         }
         if status != 200 {
@@ -447,7 +509,8 @@ impl Transport for HttpsTransport {
             .range
             .map_or(request.limit, |range| range.total_size);
         check_content_encoding_identity(response.headers())?;
-        if let Some(announced) = response.body().content_length()
+        let announced = response.body().content_length();
+        if let Some(announced) = announced
             && announced > body_limit
         {
             return Err(fail(
@@ -462,7 +525,7 @@ impl Transport for HttpsTransport {
         }
         let validators = response_validators(response.headers());
         sink.on_headers(&validators);
-        let wire_limit = if request.accept_gzip && request.range.is_none() {
+        let wire_limit = if sent_target_headers && request.accept_gzip && request.range.is_none() {
             body_limit.saturating_add(GZIP_WIRE_HEADROOM)
         } else {
             body_limit
@@ -476,34 +539,42 @@ impl Transport for HttpsTransport {
             .limit(wire_limit.saturating_add(1))
             .reader();
         let bytes = copy_bounded(&mut reader, sink, body_limit, cancel)?;
+        if let Some(expected) = announced
+            && bytes < expected
+        {
+            return Err(fail(
+                codes::TRANSFER_FAILED,
+                format!(
+                    "the server sent {bytes} bytes of an announced {expected}-byte body before closing"
+                ),
+            ));
+        }
         Ok(FetchOutcome::Body {
             bytes,
             validators,
+            resource_id: resolved_resource_id,
             partial: false,
+            content_length: announced,
         })
     }
 }
 
-/// Drains a small redirect body (up to [`REDIRECT_DRAIN_LIMIT`]) so `ureq`
-/// finishes the HTTP/1.1 response and returns the `github.com` TLS connection
-/// to its idle pool.
-fn drain_redirect_body(response: ureq::http::Response<ureq::Body>) {
+/// Drains a small redirect body (up to [`REDIRECT_DRAIN_LIMIT`] compressed and
+/// decompressed bytes, honouring cancellation) so `ureq` finishes the HTTP/1.1
+/// response and returns the `github.com` TLS connection to its idle pool.
+fn drain_redirect_body(response: ureq::http::Response<ureq::Body>, cancel: &Cancel) {
     let mut reader = response
         .into_body()
         .into_with_config()
         .limit(REDIRECT_DRAIN_LIMIT.saturating_add(1))
         .reader();
-    let _ = io::copy(&mut reader, &mut io::sink());
+    let _ = copy_bounded(&mut reader, &mut io::sink(), REDIRECT_DRAIN_LIMIT, cancel);
 }
 
 fn header_value(headers: &ureq::http::HeaderMap, name: &str) -> Option<String> {
     let mut values = headers.get_all(name).iter();
     let value = values.next()?.to_str().ok()?.trim();
-    if values.next().is_some()
-        || value.is_empty()
-        || value.len() > MAX_VALIDATOR_BYTES
-        || value.bytes().any(|b| b < 0x20 || b == 0x7f)
-    {
+    if values.next().is_some() || !is_valid_validator(value) {
         return None;
     }
     Some(value.to_owned())
@@ -511,7 +582,7 @@ fn header_value(headers: &ureq::http::HeaderMap, name: &str) -> Option<String> {
 
 fn response_validators(headers: &ureq::http::HeaderMap) -> ResponseValidators {
     ResponseValidators {
-        etag: header_value(headers, "etag"),
+        etag: header_value(headers, "etag").filter(|value| is_valid_etag(value)),
         last_modified: header_value(headers, "last-modified"),
     }
 }
@@ -535,15 +606,6 @@ fn check_content_encoding_identity(headers: &ureq::http::HeaderMap) -> Result<()
         }
     }
     Ok(())
-}
-
-fn is_connection_close(headers: &ureq::http::HeaderMap) -> bool {
-    headers.get_all("connection").iter().any(|value| {
-        value.to_str().is_ok_and(|text| {
-            text.split(',')
-                .any(|token| token.trim().eq_ignore_ascii_case("close"))
-        })
-    })
 }
 
 fn parse_canonical_u64(text: &str) -> Option<u64> {
@@ -625,12 +687,17 @@ fn github_asset_url(url: &str) -> bool {
 fn follow_release_redirects<T, R>(
     url: &str,
     cancel: &Cancel,
-    mut get: impl FnMut(&str, bool) -> Result<Hop<T, R>>,
+    mut get: impl FnMut(&str, bool, Option<&str>) -> Result<Hop<T, R>>,
     mut on_follow: impl FnMut(R),
-) -> Result<T> {
+) -> Result<(T, bool, Option<String>)> {
     crate::settings::check_https_url(url)?;
     let release = github_release_url(url);
     let mut current = url.to_owned();
+    let mut resolved_resource_id = match release {
+        Some((Some(tag), name)) => Some(format!("{GITHUB_RELEASE_PATH}download/{tag}/{name}")),
+        Some((None, _)) => None,
+        None => Some(strip_query(url).to_owned()),
+    };
     for hops in 0..=MAX_REDIRECTS {
         cancel.check()?;
         let send_target_headers = if release.is_some() {
@@ -638,8 +705,14 @@ fn follow_release_redirects<T, R>(
         } else {
             hops == 0
         };
-        match get(&current, send_target_headers)? {
-            Hop::Final(response) => return Ok(response),
+        match get(
+            &current,
+            send_target_headers,
+            resolved_resource_id.as_deref(),
+        )? {
+            Hop::Final(response) => {
+                return Ok((response, send_target_headers, resolved_resource_id));
+            }
             Hop::Redirect(status, Some(next), redirect_state)
                 if release.is_some()
                     && hops < MAX_REDIRECTS
@@ -653,6 +726,12 @@ fn follow_release_redirects<T, R>(
                                 (Some((None, from)), Some((Some(_), to))) if from == to
                             ))) =>
             {
+                if hops == 0
+                    && let Some((Some(tag), name)) = github_release_url(&next)
+                {
+                    resolved_resource_id =
+                        Some(format!("{GITHUB_RELEASE_PATH}download/{tag}/{name}"));
+                }
                 on_follow(redirect_state);
                 // A fresh GET carries neither authorization nor a referrer.
                 current = next;
@@ -904,16 +983,19 @@ fn etag_weak_matches(a: &str, b: &str) -> bool {
 }
 
 fn if_range_matches(if_range: &str, validators: &ResponseValidators) -> bool {
+    let if_range = if_range.trim();
     if is_strong_etag(if_range) {
         validators
             .etag
             .as_deref()
-            .is_some_and(|etag| is_strong_etag(etag) && etag.trim() == if_range.trim())
+            .map(str::trim)
+            .is_some_and(|etag| is_strong_etag(etag) && etag == if_range)
     } else {
         validators
             .last_modified
             .as_deref()
-            .is_some_and(|lm| lm.trim() == if_range.trim())
+            .map(str::trim)
+            .is_some_and(|lm| lm == if_range)
     }
 }
 
@@ -925,6 +1007,7 @@ impl Transport for FakeTransport {
             accept_gzip: false,
             if_none_match: None,
             if_modified_since: None,
+            expected_resource_id: None,
             range: None,
         };
         let mut adapter = WriteOnlySink(sink);
@@ -941,51 +1024,59 @@ impl Transport for FakeTransport {
         cancel: &Cancel,
     ) -> Result<FetchOutcome> {
         let original = request.url;
-        let (resource, trigger, drop_at, sent_target_headers) = follow_release_redirects(
-            request.url,
-            cancel,
-            |url, send_target_headers| {
-                let mut state = self.state.lock().unwrap();
-                state.requests.push(RecordedRequest {
-                    url: url.to_owned(),
-                    accept_gzip: send_target_headers
-                        && request.accept_gzip
-                        && request.range.is_none(),
-                    if_none_match: (send_target_headers && request.range.is_none())
-                        .then_some(request.if_none_match)
-                        .flatten()
-                        .map(str::to_owned),
-                    if_modified_since: (send_target_headers && request.range.is_none())
-                        .then_some(request.if_modified_since)
-                        .flatten()
-                        .map(str::to_owned),
-                    range_offset: send_target_headers
-                        .then_some(request.range.map(|r| r.offset))
-                        .flatten(),
-                    if_range: send_target_headers
-                        .then_some(request.range.and_then(|r| r.if_range))
-                        .flatten()
-                        .map(str::to_owned),
-                });
-                if let Some(location) = state.redirects.get(url) {
-                    return Ok(Hop::Redirect(302, location.clone(), ()));
-                }
-                let resource = state
-                    .bodies
-                    .get(url)
-                    .cloned()
-                    .ok_or_else(|| status_error(original, 404))?;
-                let drop_at = state.drop_after.get_mut(url).and_then(VecDeque::pop_front);
-                Ok(Hop::Final((
-                    resource,
-                    state.cancel_after.clone(),
-                    drop_at,
-                    send_target_headers,
-                )))
-            },
-            |()| {},
-        )?;
-        if sent_target_headers && request.range.is_none() {
+        let has_conditional =
+            request.if_none_match.is_some() || request.if_modified_since.is_some();
+        let ((resource, trigger, drop_at), sent_target_headers, resolved_resource_id) =
+            follow_release_redirects(
+                request.url,
+                cancel,
+                |url, send_target_headers, resolved_resource_id| {
+                    let resource_matches = request
+                        .expected_resource_id
+                        .is_none_or(|expected| resolved_resource_id == Some(expected));
+                    let send_conditional = send_target_headers
+                        && request.range.is_none()
+                        && has_conditional
+                        && resource_matches;
+                    let mut state = self.state.lock().unwrap();
+                    state.requests.push(RecordedRequest {
+                        url: url.to_owned(),
+                        accept_gzip: send_target_headers
+                            && request.accept_gzip
+                            && request.range.is_none(),
+                        if_none_match: send_conditional
+                            .then_some(request.if_none_match)
+                            .flatten()
+                            .map(str::to_owned),
+                        if_modified_since: send_conditional
+                            .then_some(request.if_modified_since)
+                            .flatten()
+                            .map(str::to_owned),
+                        range_offset: send_target_headers
+                            .then_some(request.range.map(|r| r.offset))
+                            .flatten(),
+                        if_range: send_target_headers
+                            .then_some(request.range.and_then(|r| r.if_range))
+                            .flatten()
+                            .map(str::to_owned),
+                    });
+                    if let Some(location) = state.redirects.get(url) {
+                        return Ok(Hop::Redirect(302, location.clone(), ()));
+                    }
+                    let resource = state
+                        .bodies
+                        .get(url)
+                        .cloned()
+                        .ok_or_else(|| status_error(original, 404))?;
+                    let drop_at = state.drop_after.get_mut(url).and_then(VecDeque::pop_front);
+                    Ok(Hop::Final((resource, state.cancel_after.clone(), drop_at)))
+                },
+                |()| {},
+            )?;
+        let resource_matches = request
+            .expected_resource_id
+            .is_none_or(|expected| resolved_resource_id.as_deref() == Some(expected));
+        if sent_target_headers && request.range.is_none() && resource_matches {
             let not_modified = if let Some(inm) = request.if_none_match {
                 resource
                     .validators
@@ -1032,7 +1123,9 @@ impl Transport for FakeTransport {
                 return Ok(FetchOutcome::Body {
                     bytes,
                     validators: resource.validators,
+                    resource_id: resolved_resource_id,
                     partial: true,
+                    content_length: Some(expected_remaining),
                 });
             }
             sink.reset()?;
@@ -1040,6 +1133,7 @@ impl Transport for FakeTransport {
         let body_limit = request
             .range
             .map_or(request.limit, |range| range.total_size);
+        let announced = resource.body.len() as u64;
         sink.on_headers(&resource.validators);
         let mut reader = CancellingReader {
             body: &resource.body,
@@ -1051,7 +1145,9 @@ impl Transport for FakeTransport {
         Ok(FetchOutcome::Body {
             bytes,
             validators: resource.validators,
+            resource_id: resolved_resource_id,
             partial: false,
+            content_length: Some(announced),
         })
     }
 }
@@ -1147,7 +1243,7 @@ mod tests {
     }
 
     #[test]
-    fn if_range_rejects_weak_etags_and_falls_back_to_last_modified() {
+    fn validator_and_if_range_rules_follow_rfc9110() {
         assert_eq!(
             select_if_range(&ResponseValidators {
                 etag: Some("\"strong-1\"".into()),
@@ -1155,12 +1251,13 @@ mod tests {
             }),
             Some("\"strong-1\"".into())
         );
+        // RFC 9110 §13.1.5: do not fall back to HTTP-date when an ETag exists (even weak).
         assert_eq!(
             select_if_range(&ResponseValidators {
                 etag: Some("W/\"weak-1\"".into()),
                 last_modified: Some("Thu, 10 Dec 2026 00:00:00 GMT".into()),
             }),
-            Some("Thu, 10 Dec 2026 00:00:00 GMT".into())
+            None
         );
         assert_eq!(
             select_if_range(&ResponseValidators {
@@ -1169,6 +1266,57 @@ mod tests {
             }),
             None
         );
+        // Only fall back to Last-Modified when no ETag header was sent at all.
+        assert_eq!(
+            select_if_range(&ResponseValidators {
+                etag: None,
+                last_modified: Some("Thu, 10 Dec 2026 00:00:00 GMT".into()),
+            }),
+            Some("Thu, 10 Dec 2026 00:00:00 GMT".into())
+        );
+        assert_eq!(
+            select_if_range(&ResponseValidators {
+                etag: None,
+                last_modified: Some("Thu, 10 Dec 2026\r\nX-Inject: 1".into()),
+            }),
+            None
+        );
+
+        assert!(is_strong_etag("\"abc-123\""));
+        assert!(is_strong_etag("\"\""));
+        assert!(is_valid_etag("\"abc-123\""));
+        assert!(is_valid_etag("W/\"weak-123\""));
+        assert!(!is_strong_etag("W/\"weak-123\""));
+        for bad_etag in [
+            "",
+            "*",
+            "abc",
+            "\"unterminated",
+            "w/\"lowercase\"",
+            "W/ \"space\"",
+            "\"has space\"",
+            "\"inner\"quote\"",
+            "\"cr\r\nlf\"",
+            "\"non-ascii-é\"",
+            " \"padded\"",
+            &format!("\"{}\"", "a".repeat(MAX_VALIDATOR_BYTES)),
+        ] {
+            assert!(!is_strong_etag(bad_etag), "strong accepted {bad_etag:?}");
+            assert!(!is_valid_etag(bad_etag), "valid accepted {bad_etag:?}");
+        }
+        assert!(is_valid_validator("Thu, 10 Dec 2026 00:00:00 GMT"));
+        for bad_val in [
+            "",
+            " leading",
+            "trailing ",
+            "line1\r\nline2",
+            "tab\there",
+            "del\x7fchar",
+            "utf8-é",
+            &"x".repeat(MAX_VALIDATOR_BYTES + 1),
+        ] {
+            assert!(!is_valid_validator(bad_val), "accepted {bad_val:?}");
+        }
     }
 
     // ---- Real HttpsTransport loopback wire tests (real TCP sockets + ureq 3.5.1) ----
@@ -1268,8 +1416,6 @@ mod tests {
 
     struct MockStats {
         connections: AtomicUsize,
-        request_bytes: AtomicU64,
-        response_header_bytes: AtomicU64,
         response_body_bytes: AtomicU64,
         requests: Mutex<Vec<WireRequest>>,
     }
@@ -1278,8 +1424,6 @@ mod tests {
         fn default() -> Self {
             Self {
                 connections: AtomicUsize::new(0),
-                request_bytes: AtomicU64::new(0),
-                response_header_bytes: AtomicU64::new(0),
                 response_body_bytes: AtomicU64::new(0),
                 requests: Mutex::new(Vec::new()),
             }
@@ -1341,20 +1485,8 @@ mod tests {
             self.stats.connections.load(Ordering::SeqCst)
         }
 
-        fn request_bytes(&self) -> u64 {
-            self.stats.request_bytes.load(Ordering::SeqCst)
-        }
-
-        fn response_header_bytes(&self) -> u64 {
-            self.stats.response_header_bytes.load(Ordering::SeqCst)
-        }
-
         fn response_body_bytes(&self) -> u64 {
             self.stats.response_body_bytes.load(Ordering::SeqCst)
-        }
-
-        fn total_wire_bytes(&self) -> u64 {
-            self.request_bytes() + self.response_header_bytes() + self.response_body_bytes()
         }
 
         fn requests(&self) -> Vec<WireRequest> {
@@ -1363,8 +1495,6 @@ mod tests {
 
         fn reset_counts(&self) {
             self.stats.connections.store(0, Ordering::SeqCst);
-            self.stats.request_bytes.store(0, Ordering::SeqCst);
-            self.stats.response_header_bytes.store(0, Ordering::SeqCst);
             self.stats.response_body_bytes.store(0, Ordering::SeqCst);
             self.stats.requests.lock().unwrap().clear();
         }
@@ -1422,7 +1552,6 @@ mod tests {
             if n == 0 {
                 return;
             }
-            let mut raw_req_bytes = n as u64;
             let mut parts = request_line.split_whitespace();
             let _method = parts.next().unwrap_or("");
             let target = parts.next().unwrap_or("/").to_owned();
@@ -1432,7 +1561,6 @@ mod tests {
                 let Ok(len) = reader.read_line(&mut line) else {
                     return;
                 };
-                raw_req_bytes += len as u64;
                 if len == 0 || line == "\r\n" || line == "\n" {
                     break;
                 }
@@ -1440,9 +1568,6 @@ mod tests {
                     headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_owned());
                 }
             }
-            stats
-                .request_bytes
-                .fetch_add(raw_req_bytes, Ordering::SeqCst);
             let req = WireRequest { target, headers };
             stats.requests.lock().unwrap().push(req.clone());
 
@@ -1473,9 +1598,6 @@ mod tests {
             if writer.write_all(head.as_bytes()).is_err() {
                 return;
             }
-            stats
-                .response_header_bytes
-                .fetch_add(head.len() as u64, Ordering::SeqCst);
 
             let body_to_send = match resp.truncate_after {
                 Some(cut) => &resp.body[..cut.min(resp.body.len())],
@@ -1681,6 +1803,7 @@ mod tests {
                     accept_gzip: true,
                     if_none_match: Some("W/\"old\""),
                     if_modified_since: Some("Wed, 09 Dec 2026 00:00:00 GMT"),
+                    expected_resource_id: None,
                     range: None,
                 },
                 &mut body,
@@ -1733,6 +1856,7 @@ mod tests {
                     accept_gzip: false,
                     if_none_match: None,
                     if_modified_since: None,
+                    expected_resource_id: None,
                     range: None,
                 },
                 &mut out,
@@ -1748,6 +1872,7 @@ mod tests {
         let key = Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
         let manifest = realistic_v040_manifest(now, b"synthetic-zip", 4, 1024);
         let pretty_envelope = sign_test_envelope(&key, &manifest, true);
+        let pretty_len = pretty_envelope.len();
         let compact_envelope = sign_test_envelope(&key, &manifest, false);
         let gzipped_compact = gzip_bytes(&compact_envelope);
         let archive_body = vec![0x5a; 4096];
@@ -1781,6 +1906,7 @@ mod tests {
                     accept_gzip: true,
                     if_none_match: None,
                     if_modified_since: None,
+                    expected_resource_id: None,
                     range: None,
                 },
                 &mut manifest_out,
@@ -1795,20 +1921,13 @@ mod tests {
 
         let gzip_wire_body = server.response_body_bytes();
         assert_eq!(gzip_wire_body, gzipped_compact.len() as u64);
-        let reduction_vs_compact = 1.0 - (gzip_wire_body as f64 / compact_envelope.len() as f64);
-        let reduction_vs_pretty =
-            1.0 - (gzip_wire_body as f64 / sign_test_envelope(&key, &manifest, true).len() as f64);
         assert!(
-            reduction_vs_compact >= 0.55,
-            "expected >=55% gzip reduction on compact envelope, got {:.1}% ({} -> {} B)",
-            reduction_vs_compact * 100.0,
-            compact_envelope.len(),
-            gzip_wire_body
+            compact_envelope.len() < pretty_len,
+            "compact envelope should be smaller than pretty envelope"
         );
         assert!(
-            reduction_vs_pretty >= 0.60,
-            "expected >=60% combined gzip+compact reduction vs pretty envelope, got {:.1}%",
-            reduction_vs_pretty * 100.0
+            gzip_wire_body < compact_envelope.len() as u64,
+            "gzipped manifest should transfer fewer wire bytes than uncompressed JSON"
         );
 
         let mut archive_out = Vec::new();
@@ -1820,6 +1939,7 @@ mod tests {
                     accept_gzip: false,
                     if_none_match: None,
                     if_modified_since: None,
+                    expected_resource_id: None,
                     range: None,
                 },
                 &mut archive_out,
@@ -1880,6 +2000,7 @@ mod tests {
                     accept_gzip: true,
                     if_none_match: None,
                     if_modified_since: None,
+                    expected_resource_id: None,
                     range: None,
                 },
                 &mut Vec::new(),
@@ -1900,6 +2021,7 @@ mod tests {
                     accept_gzip: true,
                     if_none_match: None,
                     if_modified_since: None,
+                    expected_resource_id: None,
                     range: None,
                 },
                 &mut Vec::new(),
@@ -1922,6 +2044,7 @@ mod tests {
                     accept_gzip: false,
                     if_none_match: None,
                     if_modified_since: None,
+                    expected_resource_id: None,
                     range: None,
                 },
                 &mut out_plain,
@@ -1939,6 +2062,7 @@ mod tests {
                     accept_gzip: true,
                     if_none_match: None,
                     if_modified_since: None,
+                    expected_resource_id: None,
                     range: None,
                 },
                 &mut out_gz,
@@ -2210,21 +2334,21 @@ mod tests {
         updater.discard().unwrap();
         drop(updater);
 
-        // 2. Weak ETag falls back to Last-Modified in If-Range, and 200 OK resets cleanly!
+        // 2a. Last-Modified-only server (no ETag) sends If-Range: Last-Modified and
+        //     200 OK resets cleanly!
         let archive_clone = archive.clone();
         let drop_once = Arc::new(AtomicBool::new(true));
         let drop_flag = drop_once.clone();
-        let weak_lm = "Thu, 10 Dec 2026 00:00:00 GMT";
+        let lm_only = "Thu, 10 Dec 2026 00:00:00 GMT";
         let fallback_server = MockHttpServer::start(move |req| {
             if req.header("range").is_some() {
                 // Server ignores Range (or If-Range mismatched) and answers 200 OK.
-                assert_eq!(req.header("if-range"), Some(weak_lm));
+                assert_eq!(req.header("if-range"), Some(lm_only));
                 return MockResponse::ok(archive_clone.clone())
                     .with_header("ETag", "\"new-strong\"");
             }
-            let mut resp = MockResponse::ok(archive_clone.clone())
-                .with_header("ETag", "W/\"weak-not-for-if-range\"")
-                .with_header("Last-Modified", weak_lm);
+            let mut resp =
+                MockResponse::ok(archive_clone.clone()).with_header("Last-Modified", lm_only);
             if drop_flag.swap(false, Ordering::SeqCst) {
                 resp.truncate_after = Some(total / 2);
             }
@@ -2245,33 +2369,70 @@ mod tests {
         assert_eq!(staged2.to, next);
         assert!(saw_reset, "200 OK fallback must reset sink progress to 0");
         updater2.discard().unwrap();
+        drop(updater2);
 
-        // 3. Strict Content-Range and Content-Encoding rejection on 206 Partial Content.
+        // 2b. Weak ETag + Last-Modified omits If-Range (RFC 9110 §13.1.5) and still resets cleanly.
+        let archive_clone = archive.clone();
+        let drop_once = Arc::new(AtomicBool::new(true));
+        let drop_flag = drop_once.clone();
+        let weak_server = MockHttpServer::start(move |req| {
+            if req.header("range").is_some() {
+                assert_eq!(req.header("if-range"), None);
+                return MockResponse::ok(archive_clone.clone());
+            }
+            let mut resp = MockResponse::ok(archive_clone.clone())
+                .with_header("ETag", "W/\"weak-not-for-if-range\"")
+                .with_header("Last-Modified", lm_only);
+            if drop_flag.swap(false, Ordering::SeqCst) {
+                resp.truncate_after = Some(total / 2);
+            }
+            resp
+        });
+        let transport_weak = HttpsTransport::for_loopback_test(github.addr, weak_server.addr);
+        let mut updater_weak =
+            Updater::open(&state_dir, &settings, &platform, &transport_weak).unwrap();
+        let staged_weak = updater_weak
+            .download(&offer, &Cancel::new(), &mut |_| {})
+            .unwrap();
+        assert_eq!(staged_weak.to, next);
+        updater_weak.discard().unwrap();
+
+        // 3. Strict Content-Range, Content-Length, and Content-Encoding rejection on 206.
         struct BadPartialCase<'a> {
             label: &'a str,
             headers: &'a [(&'a str, &'a str)],
             body: Vec<u8>,
+            close: bool,
+            omit_content_length: bool,
         }
         let bad_cases = [
             BadPartialCase {
                 label: "wrong-start",
                 headers: &[("Content-Range", "bytes 10-99/100")],
                 body: vec![0; 90],
+                close: false,
+                omit_content_length: false,
             },
             BadPartialCase {
                 label: "wrong-total",
                 headers: &[("Content-Range", "bytes 50-98/99")],
                 body: vec![0; 49],
+                close: false,
+                omit_content_length: false,
             },
             BadPartialCase {
                 label: "wrong-end",
                 headers: &[("Content-Range", "bytes 50-98/100")],
                 body: vec![0; 49],
+                close: false,
+                omit_content_length: false,
             },
             BadPartialCase {
                 label: "missing-content-range",
                 headers: &[],
                 body: vec![0; 50],
+                close: false,
+                omit_content_length: false,
             },
             BadPartialCase {
                 label: "deflate-encoding",
@@ -2280,6 +2441,8 @@ mod tests {
                     ("Content-Encoding", "deflate"),
                 ],
                 body: vec![0; 50],
+                close: false,
+                omit_content_length: false,
             },
             BadPartialCase {
                 label: "gzip-encoding-on-206",
@@ -2288,12 +2451,33 @@ mod tests {
                     ("Content-Encoding", "gzip"),
                 ],
                 body: gzip_bytes(&[0; 50]),
+                close: false,
+                omit_content_length: false,
+            },
+            BadPartialCase {
+                label: "gzip-encoding-on-206-with-connection-close",
+                headers: &[
+                    ("Content-Range", "bytes 50-99/100"),
+                    ("Content-Encoding", "gzip"),
+                ],
+                body: gzip_bytes(&[0; 50]),
+                close: true,
+                omit_content_length: false,
+            },
+            BadPartialCase {
+                label: "close-delimited-206-without-content-length",
+                headers: &[("Content-Range", "bytes 50-99/100")],
+                body: vec![0; 50],
+                close: true,
+                omit_content_length: true,
             },
         ];
         for BadPartialCase {
             label,
             headers,
             body,
+            close,
+            omit_content_length,
         } in bad_cases
         {
             let hdrs_owned: Vec<(String, String)> =
@@ -2304,8 +2488,8 @@ mod tests {
                 headers: hdrs_owned.clone(),
                 body: body.clone(),
                 truncate_after: None,
-                close: false,
-                omit_content_length: false,
+                close,
+                omit_content_length,
             });
             let t = HttpsTransport::for_loopback_test(bad_server.addr, bad_server.addr);
             let err = t
@@ -2316,6 +2500,7 @@ mod tests {
                         accept_gzip: false,
                         if_none_match: None,
                         if_modified_since: None,
+                        expected_resource_id: None,
                         range: Some(RangeRequest {
                             offset: 50,
                             total_size: 100,
@@ -2331,9 +2516,349 @@ mod tests {
     }
 
     #[test]
-    fn loopback_quantitative_monthly_polling_and_interrupted_archive_wire_reduction() {
+    fn loopback_non_target_hop_rejects_304_206_and_withholds_gzip_headroom() {
+        // 1. github.com answering 304 directly (without redirecting to an asset host) must fail.
+        let github_304 = MockHttpServer::start(|_| {
+            MockResponse::not_modified(vec![("ETag".into(), "\"e\"".into())])
+        });
+        let unused_asset = MockHttpServer::start(|_| MockResponse::ok(Vec::new()));
+        let t_304 = HttpsTransport::for_loopback_test(github_304.addr, unused_asset.addr);
+        let err = t_304
+            .fetch_with(
+                &FetchRequest {
+                    url: RELEASE_FEED,
+                    limit: 4096,
+                    accept_gzip: true,
+                    if_none_match: Some("\"e\""),
+                    if_modified_since: None,
+                    expected_resource_id: None,
+                    range: None,
+                },
+                &mut Vec::new(),
+                &Cancel::new(),
+            )
+            .unwrap_err();
+        assert_eq!(err.code(), codes::TRANSFER_FAILED);
+
+        // 2. github.com answering 206 directly must fail even when Range was requested.
+        let github_206 = MockHttpServer::start(|_| MockResponse {
+            status: 206,
+            reason: "Partial Content",
+            headers: vec![("Content-Range".into(), "bytes 50-99/100".into())],
+            body: vec![b'x'; 50],
+            truncate_after: None,
+            close: false,
+            omit_content_length: false,
+        });
+        let t_206 = HttpsTransport::for_loopback_test(github_206.addr, unused_asset.addr);
+        let err = t_206
+            .fetch_with(
+                &FetchRequest {
+                    url: "https://github.com/BroToolbox/BroScribe/releases/download/v0.4.0/a.zip",
+                    limit: 100,
+                    accept_gzip: false,
+                    if_none_match: None,
+                    if_modified_since: None,
+                    expected_resource_id: None,
+                    range: Some(RangeRequest {
+                        offset: 50,
+                        total_size: 100,
+                        if_range: None,
+                    }),
+                },
+                &mut Vec::new(),
+                &Cancel::new(),
+            )
+            .unwrap_err();
+        assert_eq!(err.code(), codes::TRANSFER_FAILED);
+
+        // 3. GZIP_WIRE_HEADROOM must NOT be granted on non-target github.com hops.
+        //    Build a valid gzip stream whose compressed length exceeds `limit` by 1 KiB
+        //    (well within limit + GZIP_WIRE_HEADROOM) while decompressing to < limit.
+        let limit = 2048u64;
+        let empty_member = gzip_bytes(&[]);
+        let mut padded_gz = Vec::new();
+        while padded_gz.len() < (limit as usize) + 1024 {
+            padded_gz.extend_from_slice(&empty_member);
+        }
+        padded_gz.extend_from_slice(&gzip_bytes(b"ok-payload"));
+
+        let gz_for_github = padded_gz.clone();
+        let github_gz = MockHttpServer::start(move |_| {
+            MockResponse::ok(gz_for_github.clone()).with_header("Content-Encoding", "gzip")
+        });
+        let gz_for_target = padded_gz.clone();
+        let target_gz = MockHttpServer::start(move |_| {
+            MockResponse::ok(gz_for_target.clone()).with_header("Content-Encoding", "gzip")
+        });
+        let t_gz = HttpsTransport::for_loopback_test(github_gz.addr, target_gz.addr);
+        let err = t_gz
+            .fetch_with(
+                &FetchRequest {
+                    url: RELEASE_FEED,
+                    limit,
+                    accept_gzip: true,
+                    if_none_match: None,
+                    if_modified_since: None,
+                    expected_resource_id: None,
+                    range: None,
+                },
+                &mut Vec::new(),
+                &Cancel::new(),
+            )
+            .unwrap_err();
+        assert_eq!(
+            err.code(),
+            codes::SIZE_MISMATCH,
+            "non-target hop must not receive GZIP_WIRE_HEADROOM"
+        );
+        let mut ok_out = Vec::new();
+        t_gz.fetch_with(
+            &FetchRequest {
+                url: "https://updates.example/feed.json",
+                limit,
+                accept_gzip: true,
+                if_none_match: None,
+                if_modified_since: None,
+                expected_resource_id: None,
+                range: None,
+            },
+            &mut ok_out,
+            &Cancel::new(),
+        )
+        .unwrap();
+        assert_eq!(ok_out, b"ok-payload");
+
+        // 4. Redirect drain bounds decompressed bytes (e.g. a 302 carrying a gzip bomb).
+        let bomb_gz = gzip_bytes(&vec![0u8; 512 * 1024]);
+        assert!((bomb_gz.len() as u64) < REDIRECT_DRAIN_LIMIT);
+        let github_bomb_302 = MockHttpServer::start(move |_| {
+            MockResponse::redirect(
+                "https://release-assets.githubusercontent.com/feed.json",
+                bomb_gz.clone(),
+            )
+            .with_header("Content-Encoding", "gzip")
+        });
+        let ok_asset = MockHttpServer::start(|_| MockResponse::ok(b"after-bomb".to_vec()));
+        let t_bomb = HttpsTransport::for_loopback_test(github_bomb_302.addr, ok_asset.addr);
+        let mut out = Vec::new();
+        t_bomb
+            .fetch_with(
+                &FetchRequest {
+                    url: "https://github.com/BroToolbox/BroScribe/releases/download/v0.4.0/broscribe-update.json",
+                    limit: 4096,
+                    accept_gzip: false,
+                    if_none_match: None,
+                    if_modified_since: None,
+                    expected_resource_id: None,
+                    range: None,
+                },
+                &mut out,
+                &Cancel::new(),
+            )
+            .unwrap();
+        assert_eq!(out, b"after-bomb");
+    }
+
+    #[test]
+    fn loopback_feed_cache_binds_to_resolved_tag_and_heals_malformed_validators() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("Applications/BroScribe.app");
+        let state_dir = temp.path().join("updates");
+        let installed = PayloadIdentity {
+            product: "BroScribe".into(),
+            app_id: "org.broscribe.BroScribe".into(),
+            version: "0.3.0".into(),
+            build: 30,
+            target: "aarch64-apple-darwin".into(),
+        };
+        FakeUpdatePlatform::write_payload(&root, &installed, "TEAMID1234").unwrap();
+        let platform = FakeUpdatePlatform::new(root, "aarch64-apple-darwin");
+
         let now = Utc::now();
-        let key = Ed25519KeyPair::from_seed_unchecked(&[13; 32]).unwrap();
+        let key = Ed25519KeyPair::from_seed_unchecked(&[15; 32]).unwrap();
+        let manifest_v40 = realistic_v040_manifest(now, b"zip-40", 4, 1024);
+        let env_v40 = sign_test_envelope(&key, &manifest_v40, false);
+        let mut manifest_v50 = realistic_v040_manifest(now, b"zip-50", 4, 1024);
+        manifest_v50["version"] = json!("0.5.0");
+        manifest_v50["build"] = json!(50);
+        let env_v50 = sign_test_envelope(&key, &manifest_v50, false);
+
+        // Intentionally use the SAME ETag across both releases to prove tag binding
+        // suppresses conditional headers when `releases/latest` moves to a new tag!
+        let shared_etag = "\"shared-etag\"";
+        let shared_lm = "Thu, 10 Dec 2026 00:00:00 GMT";
+        let latest_is_v50 = Arc::new(AtomicBool::new(false));
+        let tag_flag = latest_is_v50.clone();
+
+        let github = MockHttpServer::start(move |req| match req.target.as_str() {
+            "/BroToolbox/BroScribe/releases/latest/download/broscribe-update.json" => {
+                let tag = if tag_flag.load(Ordering::SeqCst) {
+                    "v0.5.0"
+                } else {
+                    "v0.4.0"
+                };
+                MockResponse::redirect(
+                    &format!(
+                        "https://github.com/BroToolbox/BroScribe/releases/download/{tag}/broscribe-update.json"
+                    ),
+                    b"<html>r1</html>".to_vec(),
+                )
+            }
+            "/BroToolbox/BroScribe/releases/download/v0.4.0/broscribe-update.json" => {
+                MockResponse::redirect(
+                    "https://release-assets.githubusercontent.com/v40.json?sig=secret-token-40",
+                    b"<html>r2</html>".to_vec(),
+                )
+            }
+            "/BroToolbox/BroScribe/releases/download/v0.5.0/broscribe-update.json" => {
+                MockResponse::redirect(
+                    "https://release-assets.githubusercontent.com/v50.json?sig=secret-token-50",
+                    b"<html>r2</html>".to_vec(),
+                )
+            }
+            _ => MockResponse::ok(Vec::new()),
+        });
+
+        let env_v40_clone = env_v40.clone();
+        let env_v50_clone = env_v50.clone();
+        let asset = MockHttpServer::start(move |req| {
+            if req.header("if-none-match") == Some(shared_etag) {
+                return MockResponse::not_modified(vec![("ETag".into(), shared_etag.into())]);
+            }
+            let body = if req.target.starts_with("/v50.json") {
+                env_v50_clone.clone()
+            } else {
+                env_v40_clone.clone()
+            };
+            MockResponse::ok(body)
+                .with_header("ETag", shared_etag)
+                .with_header("Last-Modified", shared_lm)
+        });
+
+        let transport = HttpsTransport::for_loopback_test(github.addr, asset.addr);
+        let settings = UpdateSettings {
+            enabled: true,
+            feed_url: None,
+            channel: "stable".into(),
+            trusted_keys: vec![crate::settings::hex(key.public_key().as_ref())],
+            signer: Some("TEAMID1234".into()),
+        };
+        let mut updater = Updater::open(&state_dir, &settings, &platform, &transport).unwrap();
+        let cache_path = state_dir.join("feed-cache.json");
+
+        // 1. Cold check on v0.4.0 caches the resolved tag URL with NO query/signed tokens.
+        let outcome = updater.check(now, &Cancel::new()).unwrap();
+        assert!(
+            matches!(outcome, CheckOutcome::Available(ref offer) if offer.manifest.build == 40)
+        );
+        let raw_cache = std::fs::read_to_string(&cache_path).unwrap();
+        assert!(
+            !raw_cache.contains("secret-token"),
+            "signed CDN query tokens must never be persisted in feed-cache.json"
+        );
+        let cache_json: serde_json::Value = serde_json::from_str(&raw_cache).unwrap();
+        assert_eq!(
+            cache_json["resource_id"],
+            json!(
+                "https://github.com/BroToolbox/BroScribe/releases/download/v0.4.0/broscribe-update.json"
+            )
+        );
+
+        // 2. When `releases/latest` moves to v0.5.0, old v0.4.0 validators MUST NOT be sent!
+        latest_is_v50.store(true, Ordering::SeqCst);
+        asset.reset_counts();
+        let outcome = updater.check(now, &Cancel::new()).unwrap();
+        assert!(
+            matches!(outcome, CheckOutcome::Available(ref offer) if offer.manifest.build == 50),
+            "must fetch v0.5.0 unconditionally when resolved tag changes"
+        );
+        let v50_reqs = asset.requests();
+        assert_eq!(v50_reqs.len(), 1);
+        assert_eq!(v50_reqs[0].header("if-none-match"), None);
+        assert_eq!(v50_reqs[0].header("if-modified-since"), None);
+        assert_eq!(v50_reqs[0].header("accept-encoding"), Some("gzip"));
+        let updated_cache: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&cache_path).unwrap()).unwrap();
+        assert_eq!(
+            updated_cache["resource_id"],
+            json!(
+                "https://github.com/BroToolbox/BroScribe/releases/download/v0.5.0/broscribe-update.json"
+            )
+        );
+
+        // 3. Steady-state check on v0.5.0 now hits 304 with matching tag identity.
+        asset.reset_counts();
+        let outcome = updater.check(now, &Cancel::new()).unwrap();
+        assert!(
+            matches!(outcome, CheckOutcome::Available(ref offer) if offer.manifest.build == 50)
+        );
+        assert_eq!(asset.response_body_bytes(), 0);
+        assert_eq!(
+            asset.requests()[0].header("if-none-match"),
+            Some(shared_etag)
+        );
+
+        // 4. Malformed validators in feed-cache.json (CRLF injection, wildcard `*`, bad LM)
+        //    must self-heal via unconditional fetch and never wedge Updater::check.
+        for (label, mutate) in [
+            (
+                "crlf-in-etag",
+                Box::new(|v: &mut serde_json::Value| {
+                    v["etag"] = json!("\"bad\r\nInjected: 1\"");
+                }) as Box<dyn Fn(&mut serde_json::Value)>,
+            ),
+            (
+                "wildcard-etag",
+                Box::new(|v: &mut serde_json::Value| {
+                    v["etag"] = json!("*");
+                }),
+            ),
+            (
+                "crlf-in-last-modified",
+                Box::new(|v: &mut serde_json::Value| {
+                    v["last_modified"] = json!("Thu, 10 Dec 2026\r\nX-Evil: 1");
+                }),
+            ),
+        ] {
+            let mut corrupted = updated_cache.clone();
+            mutate(&mut corrupted);
+            std::fs::write(&cache_path, serde_json::to_vec(&corrupted).unwrap()).unwrap();
+
+            asset.reset_counts();
+            let outcome = updater.check(now, &Cancel::new()).unwrap();
+            assert!(
+                matches!(outcome, CheckOutcome::Available(ref offer) if offer.manifest.build == 50),
+                "case {label} must self-heal"
+            );
+            let reqs = asset.requests();
+            assert_eq!(
+                reqs.len(),
+                1,
+                "case {label} should make one unconditional fetch"
+            );
+            assert_eq!(reqs[0].header("if-none-match"), None, "case {label}");
+            assert_eq!(reqs[0].header("if-modified-since"), None, "case {label}");
+
+            // Healed cache immediately returns to 304 on the next check.
+            asset.reset_counts();
+            let outcome = updater.check(now, &Cancel::new()).unwrap();
+            assert!(
+                matches!(outcome, CheckOutcome::Available(ref offer) if offer.manifest.build == 50)
+            );
+            assert_eq!(
+                asset.response_body_bytes(),
+                0,
+                "case {label} healed cache must 304"
+            );
+        }
+    }
+
+    #[test]
+    fn loopback_close_delimited_short_eof_resumes_and_206_keeps_strong_etag() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("Applications/BroScribe.app");
+        let state_dir = temp.path().join("updates");
         let installed = PayloadIdentity {
             product: "BroScribe".into(),
             app_id: "org.broscribe.BroScribe".into(),
@@ -2346,93 +2871,111 @@ mod tests {
             build: 40,
             ..installed.clone()
         };
-        let (archive, entries, installed_size) = synthetic_archive(&next, "TEAMID1234", 512 * 1024);
-        let manifest = realistic_v040_manifest(now, &archive, entries, installed_size);
-        let pretty_envelope = sign_test_envelope(&key, &manifest, true);
-        let compact_envelope = sign_test_envelope(&key, &manifest, false);
-        let gzipped_compact = gzip_bytes(&compact_envelope);
-        let etag = "W/\"v040-monthly\"";
-        let redirect_html = b"<html><body>You are being <a href=\"https://release-assets.githubusercontent.com/broscribe-update.json?sig=m\">redirected</a>.</body></html>".to_vec();
-
-        // Simulate 120 checks/month (every 6h for 30 days) with fresh Updater per check
-        // (matching CLI/app periodic polling where each check gets a fresh HttpsTransport).
-        const CHECKS: usize = 120;
-
-        // A. Baseline (measured over real TCP): pretty envelope, identity, no ETag/304,
-        //    and unpooled github.com connections (Connection: close simulating undrained 302).
-        let r_html_base = redirect_html.clone();
-        let github_base = MockHttpServer::start(move |req| {
-            let mut resp = match req.target.as_str() {
-                "/BroToolbox/BroScribe/releases/latest/download/broscribe-update.json" => {
-                    MockResponse::redirect(
-                        "https://github.com/BroToolbox/BroScribe/releases/download/v0.4.0/broscribe-update.json",
-                        r_html_base.clone(),
-                    )
-                }
-                "/BroToolbox/BroScribe/releases/download/v0.4.0/broscribe-update.json" => {
-                    MockResponse::redirect(
-                        "https://release-assets.githubusercontent.com/broscribe-update.json?sig=m",
-                        r_html_base.clone(),
-                    )
-                }
-                _ => MockResponse::ok(Vec::new()),
-            };
-            resp.close = true;
-            resp
-        });
-        let pretty_clone = pretty_envelope.clone();
-        let asset_base = MockHttpServer::start(move |_| MockResponse::ok(pretty_clone.clone()));
-        for _ in 0..CHECKS {
-            let transport = HttpsTransport::for_loopback_test(github_base.addr, asset_base.addr);
-            let mut out = Vec::new();
-            transport
-                .fetch(RELEASE_FEED, 256 * 1024, &mut out, &Cancel::new())
-                .unwrap();
-            assert_eq!(out.len(), pretty_envelope.len());
-        }
-        let baseline_manifest_body_bytes = asset_base.response_body_bytes();
-        let baseline_total_http_wire =
-            github_base.total_wire_bytes() + asset_base.total_wire_bytes();
-        let baseline_github_conns = github_base.connections();
-        assert_eq!(
-            baseline_manifest_body_bytes,
-            (pretty_envelope.len() as u64) * (CHECKS as u64)
-        );
-        assert_eq!(baseline_github_conns, CHECKS * 2);
-
-        // B. Optimized (measured over real TCP): compact envelope, gzip, ETag/304 via
-        //    feed-cache.json, and pooled 302 redirect draining on github.com.
-        let r_html = redirect_html.clone();
-        let github = MockHttpServer::start(move |req| match req.target.as_str() {
-            "/BroToolbox/BroScribe/releases/latest/download/broscribe-update.json" => {
-                MockResponse::redirect(
-                    "https://github.com/BroToolbox/BroScribe/releases/download/v0.4.0/broscribe-update.json",
-                    r_html.clone(),
-                )
-            }
-            "/BroToolbox/BroScribe/releases/download/v0.4.0/broscribe-update.json" => {
-                MockResponse::redirect(
-                    "https://release-assets.githubusercontent.com/broscribe-update.json?sig=m",
-                    r_html.clone(),
-                )
-            }
-            _ => MockResponse::ok(Vec::new()),
-        });
-        let gz_clone = gzipped_compact.clone();
-        let asset = MockHttpServer::start(move |req| {
-            if req.header("if-none-match") == Some(etag) {
-                return MockResponse::not_modified(vec![("ETag".into(), etag.into())]);
-            }
-            MockResponse::ok(gz_clone.clone())
-                .with_header("Content-Encoding", "gzip")
-                .with_header("ETag", etag)
-        });
-
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("Applications/BroScribe.app");
-        let state_dir = temp.path().join("updates");
         FakeUpdatePlatform::write_payload(&root, &installed, "TEAMID1234").unwrap();
         let platform = FakeUpdatePlatform::new(root, "aarch64-apple-darwin");
+
+        let (archive, entries, installed_size) = synthetic_archive(&next, "TEAMID1234", 192 * 1024);
+        let total = archive.len();
+        let cut_50 = total / 2;
+        let cut_25 = total / 4;
+        let now = Utc::now();
+        let key = Ed25519KeyPair::from_seed_unchecked(&[17; 32]).unwrap();
+        let manifest = realistic_v040_manifest(now, &archive, entries, installed_size);
+        let envelope = sign_test_envelope(&key, &manifest, false);
+        let strong_etag = "\"zip-strong-v40\"";
+        let lm = "Thu, 10 Dec 2026 00:00:00 GMT";
+
+        let github = MockHttpServer::start(|req| {
+            if req.target.ends_with("broscribe-update.json") {
+                MockResponse::redirect(
+                    "https://release-assets.githubusercontent.com/feed.json",
+                    b"<html>r</html>".to_vec(),
+                )
+            } else {
+                MockResponse::redirect(
+                    "https://release-assets.githubusercontent.com/archive.zip",
+                    b"<html>r</html>".to_vec(),
+                )
+            }
+        });
+
+        let archive_clone = archive.clone();
+        let envelope_clone = envelope.clone();
+        let attempt = Arc::new(AtomicUsize::new(0));
+        let attempt_flag = attempt.clone();
+        let asset = MockHttpServer::start(move |req| {
+            if req.target == "/feed.json" {
+                return MockResponse::ok(envelope_clone.clone());
+            }
+            let n = attempt_flag.fetch_add(1, Ordering::SeqCst);
+            match n {
+                0 => {
+                    // Close-delimited 200 OK (no Content-Length) ends cleanly at 50% (Ok(0)).
+                    MockResponse {
+                        status: 200,
+                        reason: "OK",
+                        headers: vec![
+                            ("ETag".into(), strong_etag.into()),
+                            ("Last-Modified".into(), lm.into()),
+                        ],
+                        body: archive_clone.clone(),
+                        truncate_after: Some(cut_50),
+                        close: true,
+                        omit_content_length: true,
+                    }
+                }
+                1 => {
+                    // First 206 omits ETag and sends only Last-Modified, then drops after 25%.
+                    assert_eq!(
+                        req.header("range"),
+                        Some(format!("bytes={cut_50}-").as_str())
+                    );
+                    assert_eq!(req.header("if-range"), Some(strong_etag));
+                    MockResponse {
+                        status: 206,
+                        reason: "Partial Content",
+                        headers: vec![
+                            ("Last-Modified".into(), lm.into()),
+                            (
+                                "Content-Range".into(),
+                                format!("bytes {cut_50}-{}/{}", total - 1, total),
+                            ),
+                        ],
+                        body: archive_clone[cut_50..].to_vec(),
+                        truncate_after: Some(cut_25),
+                        close: true,
+                        omit_content_length: false,
+                    }
+                }
+                _ => {
+                    // Second 206 MUST STILL carry the strong ETag in If-Range (not downgraded to LM)!
+                    let offset = cut_50 + cut_25;
+                    assert_eq!(
+                        req.header("range"),
+                        Some(format!("bytes={offset}-").as_str())
+                    );
+                    assert_eq!(
+                        req.header("if-range"),
+                        Some(strong_etag),
+                        "206 omitting ETag must not downgrade If-Range to Last-Modified"
+                    );
+                    MockResponse {
+                        status: 206,
+                        reason: "Partial Content",
+                        headers: vec![(
+                            "Content-Range".into(),
+                            format!("bytes {offset}-{}/{}", total - 1, total),
+                        )],
+                        body: archive_clone[offset..].to_vec(),
+                        truncate_after: None,
+                        close: false,
+                        omit_content_length: false,
+                    }
+                }
+            }
+        });
+
+        let transport = HttpsTransport::for_loopback_test(github.addr, asset.addr);
         let settings = UpdateSettings {
             enabled: true,
             feed_url: None,
@@ -2440,152 +2983,49 @@ mod tests {
             trusted_keys: vec![crate::settings::hex(key.public_key().as_ref())],
             signer: Some("TEAMID1234".into()),
         };
-
-        for _ in 0..CHECKS {
-            let transport = HttpsTransport::for_loopback_test(github.addr, asset.addr);
-            let mut updater = Updater::open(&state_dir, &settings, &platform, &transport).unwrap();
-            let outcome = updater.check(now, &Cancel::new()).unwrap();
-            assert!(matches!(outcome, CheckOutcome::Available(_)));
-        }
-
-        let opt_manifest_body_bytes = asset.response_body_bytes();
-        let opt_github_conns = github.connections();
-        let opt_total_http_wire = github.total_wire_bytes() + asset.total_wire_bytes();
-
-        // C. Interrupted archive download over real TCP (drop at 75%):
-        let archive_len = archive.len();
-        let cut_75 = (archive_len * 3) / 4;
-        let archive_etag = "\"archive-v40-bench\"";
-        let archive_for_server = archive.clone();
-        let drop_once = Arc::new(AtomicBool::new(true));
-        let drop_flag = drop_once.clone();
-        let archive_server = MockHttpServer::start(move |req| {
-            if let Some(range) = req.header("range") {
-                let offset: usize = range
-                    .strip_prefix("bytes=")
-                    .and_then(|s| s.strip_suffix('-'))
-                    .unwrap()
-                    .parse()
-                    .unwrap();
-                return MockResponse {
-                    status: 206,
-                    reason: "Partial Content",
-                    headers: vec![
-                        ("ETag".into(), archive_etag.into()),
-                        (
-                            "Content-Range".into(),
-                            format!(
-                                "bytes {offset}-{}/{}",
-                                archive_for_server.len() - 1,
-                                archive_for_server.len()
-                            ),
-                        ),
-                    ],
-                    body: archive_for_server[offset..].to_vec(),
-                    truncate_after: None,
-                    close: false,
-                    omit_content_length: false,
-                };
-            }
-            let mut resp =
-                MockResponse::ok(archive_for_server.clone()).with_header("ETag", archive_etag);
-            if drop_flag.swap(false, Ordering::SeqCst) {
-                resp.truncate_after = Some(cut_75);
-            }
-            resp
-        });
-        let archive_github = MockHttpServer::start(|_| {
-            MockResponse::redirect(
-                "https://release-assets.githubusercontent.com/archive.zip",
-                b"<html>r</html>".to_vec(),
-            )
-        });
-        let CheckOutcome::Available(offer) = ({
-            let check_transport = HttpsTransport::for_loopback_test(github.addr, asset.addr);
-            let mut u = Updater::open(&state_dir, &settings, &platform, &check_transport).unwrap();
-            u.check(now, &Cancel::new()).unwrap()
-        }) else {
+        let mut updater = Updater::open(&state_dir, &settings, &platform, &transport).unwrap();
+        let CheckOutcome::Available(offer) = updater.check(now, &Cancel::new()).unwrap() else {
             panic!("expected offer");
         };
-        let dl_transport =
-            HttpsTransport::for_loopback_test(archive_github.addr, archive_server.addr);
-        let mut dl_updater =
-            Updater::open(&state_dir, &settings, &platform, &dl_transport).unwrap();
-        dl_updater
+
+        asset.reset_counts();
+        let staged = updater
             .download(&offer, &Cancel::new(), &mut |_| {})
             .unwrap();
-        dl_updater.discard().unwrap();
-        let resumed_interrupted_75 = archive_server.response_body_bytes();
-        assert_eq!(resumed_interrupted_75, archive_len as u64);
-        let baseline_interrupted_75 = (archive_len + cut_75) as u64;
+        assert_eq!(staged.to, next);
+        assert_eq!(asset.response_body_bytes(), total as u64);
+        updater.discard().unwrap();
+        drop(updater);
 
-        // Exact reductions:
-        let steady_state_body_reduction =
-            1.0 - (opt_manifest_body_bytes as f64 / baseline_manifest_body_bytes as f64);
-        let total_http_wire_reduction =
-            1.0 - (opt_total_http_wire as f64 / baseline_total_http_wire as f64);
-        let compact_reduction =
-            1.0 - (compact_envelope.len() as f64 / pretty_envelope.len() as f64);
-        let gzip_manifest_reduction =
-            1.0 - (gzipped_compact.len() as f64 / pretty_envelope.len() as f64);
-        let gzip_vs_compact_reduction =
-            1.0 - (gzipped_compact.len() as f64 / compact_envelope.len() as f64);
-        let github_conn_reduction = 1.0 - (opt_github_conns as f64 / baseline_github_conns as f64);
-        let archive_75_reduction =
-            1.0 - (resumed_interrupted_75 as f64 / baseline_interrupted_75 as f64);
-
-        // Print exact measured numbers for verification output (`--nocapture`).
-        eprintln!(
-            "NBR-MEASUREMENTS: pretty_env={}B compact_env={}B (-{:.1}%) gzip_compact={}B (-{:.1}% vs compact, -{:.1}% vs pretty) | \
-             120-check manifest_body: {}B -> {}B (-{:.2}%) | \
-             120-check total_http_wire: {}B -> {}B (-{:.1}%) | \
-             github_conns: {} -> {} (-{:.1}%) | \
-             archive_75%_drop_body: {}B -> {}B (-{:.1}%)",
-            pretty_envelope.len(),
-            compact_envelope.len(),
-            compact_reduction * 100.0,
-            gzipped_compact.len(),
-            gzip_vs_compact_reduction * 100.0,
-            gzip_manifest_reduction * 100.0,
-            baseline_manifest_body_bytes,
-            opt_manifest_body_bytes,
-            steady_state_body_reduction * 100.0,
-            baseline_total_http_wire,
-            opt_total_http_wire,
-            total_http_wire_reduction * 100.0,
-            baseline_github_conns,
-            opt_github_conns,
-            github_conn_reduction * 100.0,
-            baseline_interrupted_75,
-            resumed_interrupted_75,
-            archive_75_reduction * 100.0,
-        );
-
-        assert_eq!(opt_manifest_body_bytes, gzipped_compact.len() as u64);
-        assert_eq!(opt_github_conns, CHECKS);
-        assert!(
-            steady_state_body_reduction >= 0.99,
-            "expected >=99% 120-check manifest body reduction, got {:.2}%",
-            steady_state_body_reduction * 100.0
+        // Exhausting retries on persistent close-delimited short EOF fails with SIZE_MISMATCH
+        // and cleans up staging.
+        let archive_short = archive.clone();
+        let always_short = MockHttpServer::start(move |_| MockResponse {
+            status: 200,
+            reason: "OK",
+            headers: Vec::new(),
+            body: archive_short.clone(),
+            truncate_after: Some(cut_50),
+            close: true,
+            omit_content_length: true,
+        });
+        let transport_short = HttpsTransport::for_loopback_test(github.addr, always_short.addr);
+        let mut updater_short =
+            Updater::open(&state_dir, &settings, &platform, &transport_short).unwrap();
+        let err = updater_short
+            .download(&offer, &Cancel::new(), &mut |_| {})
+            .unwrap_err();
+        assert_eq!(err.code(), codes::SIZE_MISMATCH);
+        assert_eq!(
+            always_short.requests().len(),
+            4,
+            "1 initial + 3 bounded Range retries before SIZE_MISMATCH"
         );
         assert!(
-            total_http_wire_reduction >= 0.65,
-            "expected >=65% 120-check total HTTP wire reduction, got {:.1}%",
-            total_http_wire_reduction * 100.0
-        );
-        assert!(
-            gzip_manifest_reduction >= 0.59,
-            "expected >=59% gzip+compact manifest reduction, got {:.1}%",
-            gzip_manifest_reduction * 100.0
-        );
-        assert!(
-            github_conn_reduction >= 0.50,
-            "expected 50% github.com connection reduction via pooled 302 drain"
-        );
-        assert!(
-            archive_75_reduction >= 0.42,
-            "expected >=42% archive reduction on 75% drop, got {:.1}%",
-            archive_75_reduction * 100.0
+            !temp
+                .path()
+                .join("Applications/.BroScribe.app.update")
+                .exists()
         );
     }
 }

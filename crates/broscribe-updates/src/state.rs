@@ -166,6 +166,8 @@ pub(crate) struct FeedCache {
     pub schema: u32,
     pub feed_scope: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub etag: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_modified: Option<String>,

@@ -22,7 +22,8 @@ use crate::state::{
     remove_unjournaled_stage, validate_swap_tree,
 };
 use crate::transport::{
-    BodySink, FetchOutcome, FetchRequest, RangeRequest, ResponseValidators, select_if_range,
+    BodySink, FetchOutcome, FetchRequest, RangeRequest, ResponseValidators, is_strong_etag,
+    is_valid_etag, is_valid_resource_id, is_valid_validator, select_if_range,
 };
 use crate::{
     Artifact, Cancel, InstallLease, Limits, ReleaseManifest, Transport, UpdateConfig, archive,
@@ -449,23 +450,41 @@ impl<'a> Updater<'a> {
         cancel: &Cancel,
     ) -> Result<Option<ReleaseManifest>> {
         let cached = match self.state.feed_cache() {
-            Ok(Some(cache))
-                if cache.schema == FEED_CACHE_SCHEMA
-                    && cache.feed_scope == scope
+            Ok(Some(cache)) => {
+                let well_formed = cache.schema == FEED_CACHE_SCHEMA
                     && !cache.envelope.is_empty()
                     && cache.envelope.len() as u64 <= limits.max_envelope_bytes
-                    && (cache.etag.is_some() || cache.last_modified.is_some()) =>
-            {
-                Some(cache)
+                    && cache
+                        .resource_id
+                        .as_deref()
+                        .is_some_and(is_valid_resource_id)
+                    && cache.etag.as_deref().is_none_or(is_valid_etag)
+                    && cache
+                        .last_modified
+                        .as_deref()
+                        .is_none_or(is_valid_validator)
+                    && (cache.etag.is_some() || cache.last_modified.is_some());
+                if !well_formed {
+                    // Malformed cache (e.g. invalid validator characters or missing
+                    // resource binding) must be cleared so it can never wedge checks.
+                    let _ = self.state.clear_feed_cache(self.platform);
+                    None
+                } else if cache.feed_scope == scope {
+                    Some(cache)
+                } else {
+                    None
+                }
             }
-            Ok(Some(_) | None) => None,
+            Ok(None) => None,
             Err(_) => {
                 // Corrupt or unreadable cache never fails a check; drop and fetch unconditionally.
                 let _ = self.state.clear_feed_cache(self.platform);
                 None
             }
         };
-        let fetch_once = |etag: Option<&str>, last_modified: Option<&str>| {
+        let fetch_once = |etag: Option<&str>,
+                          last_modified: Option<&str>,
+                          expected_resource_id: Option<&str>| {
             let mut body = Vec::new();
             let request = FetchRequest {
                 url: &self.config.feed_url,
@@ -473,6 +492,7 @@ impl<'a> Updater<'a> {
                 accept_gzip: true,
                 if_none_match: etag,
                 if_modified_since: last_modified,
+                expected_resource_id,
                 range: None,
             };
             let outcome = self.transport.fetch_with(&request, &mut body, cancel);
@@ -481,6 +501,7 @@ impl<'a> Updater<'a> {
         let (outcome, body) = fetch_once(
             cached.as_ref().and_then(|c| c.etag.as_deref()),
             cached.as_ref().and_then(|c| c.last_modified.as_deref()),
+            cached.as_ref().and_then(|c| c.resource_id.as_deref()),
         );
         if let Ok(FetchOutcome::NotModified) = outcome {
             if let Some(cache) = cached {
@@ -492,7 +513,7 @@ impl<'a> Updater<'a> {
                         // Tampered or corrupt cached envelope: discard and fall back once
                         // to an unconditional fetch.
                         let _ = self.state.clear_feed_cache(self.platform);
-                        let (fallback_outcome, fallback_body) = fetch_once(None, None);
+                        let (fallback_outcome, fallback_body) = fetch_once(None, None, None);
                         return self.verify_and_cache_fetched(
                             fallback_outcome,
                             &fallback_body,
@@ -519,8 +540,12 @@ impl<'a> Updater<'a> {
         limits: &Limits,
         now: DateTime<Utc>,
     ) -> Result<Option<ReleaseManifest>> {
-        let validators = match outcome {
-            Ok(FetchOutcome::Body { validators, .. }) => validators,
+        let (validators, resource_id) = match outcome {
+            Ok(FetchOutcome::Body {
+                validators,
+                resource_id,
+                ..
+            }) => (validators, resource_id),
             Ok(FetchOutcome::NotModified) => {
                 return Err(fail(
                     codes::TRANSFER_FAILED,
@@ -540,15 +565,20 @@ impl<'a> Updater<'a> {
             Err(error) if error.code() == codes::EXPIRED => None,
             Err(error) => return Err(error),
         };
-        if (validators.etag.is_some() || validators.last_modified.is_some())
+        let etag = validators.etag.filter(|v| is_valid_etag(v));
+        let last_modified = validators.last_modified.filter(|v| is_valid_validator(v));
+        let resource_id = resource_id.filter(|id| is_valid_resource_id(id));
+        if resource_id.is_some()
+            && (etag.is_some() || last_modified.is_some())
             && let Ok(envelope) = std::str::from_utf8(body)
             && !envelope.is_empty()
         {
             let cache = FeedCache {
                 schema: FEED_CACHE_SCHEMA,
                 feed_scope: scope.to_owned(),
-                etag: validators.etag,
-                last_modified: validators.last_modified,
+                resource_id,
+                etag,
+                last_modified,
                 envelope: envelope.to_owned(),
             };
             let _ = self.state.write_feed_cache(&cache, self.platform);
@@ -669,10 +699,32 @@ impl<'a> Updater<'a> {
                 accept_gzip: false,
                 if_none_match: None,
                 if_modified_since: None,
+                expected_resource_id: None,
                 range,
             };
             match self.transport.fetch_with(&request, &mut sink, cancel) {
-                Ok(FetchOutcome::Body { .. }) => break,
+                Ok(FetchOutcome::Body {
+                    bytes,
+                    partial,
+                    content_length,
+                    ..
+                }) => {
+                    cancel.check()?;
+                    // A close-delimited (no Content-Length) or partial response that ended
+                    // early with Ok(0) is indistinguishable from a transient drop; resume via
+                    // Range instead of discarding partial bytes. An explicitly length-delimited
+                    // full 200 OK shorter than artifact.size is a definitive size mismatch.
+                    let exact_short_full_body = !partial && content_length == Some(bytes);
+                    if !exact_short_full_body
+                        && sink.written > 0
+                        && sink.written < artifact.size
+                        && resume_attempts < MAX_RESUME_ATTEMPTS
+                    {
+                        resume_attempts += 1;
+                        continue;
+                    }
+                    break;
+                }
                 Ok(FetchOutcome::NotModified) => {
                     return Err(fail(
                         codes::TRANSFER_FAILED,
@@ -1795,8 +1847,15 @@ impl Write for HashingSink<'_, '_> {
 
 impl BodySink for HashingSink<'_, '_> {
     fn on_headers(&mut self, validators: &ResponseValidators) {
-        if let Some(validator) = select_if_range(validators) {
-            self.if_range = Some(validator);
+        let Some(candidate) = select_if_range(validators) else {
+            return;
+        };
+        // Keep an existing strong ETag rather than downgrading to Last-Modified
+        // if a subsequent 206 Partial Content response omits ETag.
+        let keep_existing_strong_etag =
+            self.if_range.as_deref().is_some_and(is_strong_etag) && !is_strong_etag(&candidate);
+        if !keep_existing_strong_etag {
+            self.if_range = Some(candidate);
         }
     }
 

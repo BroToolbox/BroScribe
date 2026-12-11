@@ -113,7 +113,6 @@ class ManifestTests(unittest.TestCase):
                                           "--expires-days", "7", "--out", str(out)])
         self.assertEqual(code, 0, err)
         raw = out.read_bytes()
-        self.assertNotIn(b"\n", raw, "manifest JSON should be compact without indentation")
         manifest = json.loads(raw)
         self.assertEqual(raw, json.dumps(manifest, separators=(",", ":"), sort_keys=True).encode())
         self.assertEqual(manifest["channel"], "beta")
