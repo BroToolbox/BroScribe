@@ -16,11 +16,14 @@ use std::time::{Duration, Instant};
 
 use crate::machine::config_dir;
 use broscribe_platform::bounded::{LOGIN_MANAGER_TIMEOUT, login_manager_output};
+use broscribe_platform::follow_up::{
+    CalendarInviteDraft, EmailDraft, TaskDraft, stage_calendar_invite, stage_mail_draft,
+};
 use broscribe_platform::secret::TIMEOUT_CODE;
 use broscribe_platform::{
-    AgentServiceStatus, AppPaths, Autostart, BrowserLauncher, Error, HostPlatform, LoginJob,
-    LoginRegistrationGuard, Notifier, Result, SecretStore, SettingsPane, SystemSettingsOpener,
-    write_atomic_with_mode,
+    AgentServiceStatus, AppPaths, Autostart, BrowserLauncher, Error, FollowUpLauncher,
+    HostPlatform, LoginJob, LoginRegistrationGuard, Notifier, Result, SecretStore, SettingsPane,
+    SystemSettingsOpener, write_atomic_with_mode,
 };
 use broscribe_platform_unix::dirs::open_login_registration_lock;
 
@@ -30,6 +33,40 @@ impl BrowserLauncher for LinuxBrowserLauncher {
     fn open(&self, url: &str) -> Result<()> {
         broscribe_platform::system::check_web_url(url)?;
         launch_detached(Command::new("xdg-open").arg(url), OPENER_WAIT)
+    }
+}
+
+/// Stages each draft as a private `.eml` or `.ics` file under the cache
+/// folder and gives `xdg-open` only that file's path, never the draft's text.
+pub struct LinuxFollowUpLauncher {
+    cache_dir: PathBuf,
+}
+
+impl LinuxFollowUpLauncher {
+    pub fn new(cache_dir: PathBuf) -> Self {
+        Self { cache_dir }
+    }
+}
+
+impl FollowUpLauncher for LinuxFollowUpLauncher {
+    fn open_mail_draft(&self, draft: &EmailDraft) -> Result<()> {
+        let path = stage_mail_draft(&self.cache_dir, draft)?;
+        launch_detached(Command::new("xdg-open").arg(path), OPENER_WAIT)
+    }
+
+    fn open_calendar_invite(&self, draft: &CalendarInviteDraft, filename_stem: &str) -> Result<()> {
+        let path = stage_calendar_invite(&self.cache_dir, draft, filename_stem)?;
+        launch_detached(Command::new("xdg-open").arg(path), OPENER_WAIT)
+    }
+
+    fn supports_native_reminders(&self) -> bool {
+        false
+    }
+
+    fn create_reminders(&self, _: &[TaskDraft]) -> Result<usize> {
+        Err(Error::Unsupported(
+            "there is no common reminders list across Linux desktops".into(),
+        ))
     }
 }
 
@@ -49,6 +86,17 @@ impl SystemSettingsOpener for LinuxSystemSettings {
             "there is no common system settings pane across Linux desktops".into(),
         ))
     }
+}
+
+#[cfg(test)]
+#[test]
+fn reminders_are_unsupported_on_linux() {
+    let launcher = LinuxFollowUpLauncher::new(PathBuf::from("/nonexistent"));
+    assert!(!launcher.supports_native_reminders());
+    assert!(matches!(
+        launcher.create_reminders(&[TaskDraft::default()]),
+        Err(Error::Unsupported(_))
+    ));
 }
 
 #[cfg(test)]
@@ -92,7 +140,7 @@ fn launch_detached(command: &mut Command, wait: Duration) -> Result<()> {
         })?;
     match status.recv_timeout(wait) {
         Ok(Ok(status)) if !status.success() => Err(crate::platform_error(
-            "opening the browser",
+            "opening a link or file",
             format!("xdg-open {status}"),
         )),
         Ok(Err(e)) => Err(e.into()),

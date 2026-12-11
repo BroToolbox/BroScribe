@@ -1,7 +1,10 @@
+use broscribe_platform::follow_up::{
+    CalendarInviteDraft, EmailDraft, TaskDraft, stage_calendar_invite, stage_mail_draft,
+};
 use broscribe_platform::{
-    AppPaths, Autostart, BrowserLauncher, Error, HostPlatform, LoginJob, LoginRegistrationGuard,
-    Notifier, ProcessProbe, RegisteredProfile, Result, SecretStore, SettingsPane,
-    SystemSettingsOpener, plain_verbatim,
+    AppPaths, Autostart, BrowserLauncher, Error, FollowUpLauncher, HostPlatform, LoginJob,
+    LoginRegistrationGuard, Notifier, ProcessProbe, RegisteredProfile, Result, SecretStore,
+    SettingsPane, SystemSettingsOpener, plain_verbatim,
 };
 use std::{
     path::{Path, PathBuf},
@@ -164,6 +167,48 @@ impl BrowserLauncher for WinBrowserLauncher {
     fn open(&self, url: &str) -> Result<()> {
         broscribe_platform::system::check_web_url(url)?;
         open_url(url, "opening default browser")
+    }
+}
+
+/// Stages each draft as a private `.eml` or `.ics` file under the cache folder
+/// and has the shell open that file, so the draft's text never reaches a
+/// command line and the length limit of a `mailto:` link does not apply.
+pub struct WinFollowUpLauncher {
+    cache_dir: PathBuf,
+}
+
+impl WinFollowUpLauncher {
+    pub fn new(cache_dir: PathBuf) -> Self {
+        Self { cache_dir }
+    }
+}
+
+fn open_staged(path: &Path, operation: &'static str) -> Result<()> {
+    let path = path
+        .to_str()
+        .ok_or_else(|| Error::InvalidInput("the draft path is not valid text".into()))?;
+    open_url(path, operation)
+}
+
+impl FollowUpLauncher for WinFollowUpLauncher {
+    fn open_mail_draft(&self, draft: &EmailDraft) -> Result<()> {
+        let path = stage_mail_draft(&self.cache_dir, draft)?;
+        open_staged(&path, "opening the mail draft")
+    }
+
+    fn open_calendar_invite(&self, draft: &CalendarInviteDraft, filename_stem: &str) -> Result<()> {
+        let path = stage_calendar_invite(&self.cache_dir, draft, filename_stem)?;
+        open_staged(&path, "opening the calendar invite")
+    }
+
+    fn supports_native_reminders(&self) -> bool {
+        false
+    }
+
+    fn create_reminders(&self, _: &[TaskDraft]) -> Result<usize> {
+        Err(Error::Unsupported(
+            "Windows has no reminders list to add to".into(),
+        ))
     }
 }
 

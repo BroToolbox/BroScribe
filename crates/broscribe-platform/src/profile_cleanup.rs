@@ -1669,6 +1669,26 @@ mod parity {
             ("data", "bench/results/set.json", "file", false),
             ("data", "bench/RESULTS/set.json", "file", false),
             ("cache", "audio-check-personal.wav", "file", false),
+            ("cache", "follow-up/Ab3dE6gH9jK2mN5p", "dir", true),
+            (
+                "cache",
+                "follow-up/Ab3dE6gH9jK2mN5p/Plan-1.ics",
+                "file",
+                true,
+            ),
+            (
+                "cache",
+                "follow-up/Ab3dE6gH9jK2mN5p/follow-up.eml",
+                "file",
+                true,
+            ),
+            (
+                "cache",
+                "follow-up/Ab3dE6gH9jK2mN5p/notes.txt",
+                "file",
+                false,
+            ),
+            ("cache", "follow-up/short/follow-up.eml", "file", false),
             (
                 "cache",
                 "setup-capture/synthetic/broscribe-voice-1/try-input.M4A",

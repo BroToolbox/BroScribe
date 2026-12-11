@@ -81,8 +81,8 @@ mod windows_only {
     };
     pub use crate::overlay::WinRecordingOverlay;
     pub use crate::shell::{
-        SECRET_SERVICE_BASE, WinAutostart, WinBrowserLauncher, WinNotifier, WinSecretStore,
-        WinSystemSettings,
+        SECRET_SERVICE_BASE, WinAutostart, WinBrowserLauncher, WinFollowUpLauncher, WinNotifier,
+        WinSecretStore, WinSystemSettings,
     };
     pub use crate::ui::{WinAppUiReader, WinStatusItem, WinWindowInspector};
     pub use crate::update::WindowsUpdatePlatform;
