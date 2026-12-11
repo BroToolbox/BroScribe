@@ -2,7 +2,7 @@
 //! admission, confirm or roll back, and recovery after interruption.
 
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{Seek as _, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 
 use broscribe_core::config::UpdateSettings;
@@ -17,9 +17,13 @@ use sha2::{Digest, Sha256};
 
 use crate::manifest::{digest_of, hex_digest, release_version};
 use crate::state::{
-    ExclusiveLock, InventoryWarning, JOURNAL_SCHEMA, Journal, Phase, StageClaim, StateDir,
-    check_cleanup_slots, cleanup_release_slots, lock_exclusive, remove_stage,
+    ExclusiveLock, FEED_CACHE_SCHEMA, FeedCache, InventoryWarning, JOURNAL_SCHEMA, Journal, Phase,
+    StageClaim, StateDir, check_cleanup_slots, cleanup_release_slots, lock_exclusive, remove_stage,
     remove_unjournaled_stage, validate_swap_tree,
+};
+use crate::transport::{
+    BodySink, FetchOutcome, FetchRequest, RangeRequest, ResponseValidators, is_strong_etag,
+    is_valid_etag, is_valid_http_date, is_valid_resource_id, select_if_range,
 };
 use crate::{
     Artifact, Cancel, InstallLease, Limits, ReleaseManifest, Transport, UpdateConfig, archive,
@@ -328,28 +332,12 @@ impl<'a> Updater<'a> {
         cancel.check()?;
         let installation = self.platform.installation()?;
         let limits = self.config.limits;
-        let mut body = Vec::new();
+        let scope = self.feed_scope();
         let no_update = || CheckOutcome::NoVerifiedUpdate {
             installed: installation.identity.clone(),
         };
-        match self.transport.fetch(
-            &self.config.feed_url,
-            limits.max_envelope_bytes,
-            &mut body,
-            cancel,
-        ) {
-            Ok(_) => {}
-            Err(Error::NotFound(_))
-                if self.config.feed_url == broscribe_core::config::RELEASE_FEED =>
-            {
-                return Ok(no_update());
-            }
-            Err(error) => return Err(error),
-        }
-        let manifest = match verify_envelope(&body, &self.config.anchors, &limits, now) {
-            Ok(manifest) => manifest,
-            Err(error) if error.code() == codes::EXPIRED => return Ok(no_update()),
-            Err(error) => return Err(error),
+        let Some(manifest) = self.fetch_verified_manifest(&scope, &limits, now, cancel)? else {
+            return Ok(no_update());
         };
         if manifest.channel != self.config.channel {
             return Err(fail(
@@ -391,7 +379,6 @@ impl<'a> Updater<'a> {
                 ".update.lock",
             )?)?)
         };
-        let scope = self.feed_scope();
         let highest = self.highest_seen()?;
         if manifest.build < highest {
             return Err(fail(
@@ -453,6 +440,161 @@ impl<'a> Updater<'a> {
             artifact,
             installation,
         })))
+    }
+
+    fn fetch_verified_manifest(
+        &self,
+        scope: &str,
+        limits: &Limits,
+        now: DateTime<Utc>,
+        cancel: &Cancel,
+    ) -> Result<Option<ReleaseManifest>> {
+        let cached = match self.state.feed_cache() {
+            Ok(Some(cache)) => {
+                let well_formed = cache.schema == FEED_CACHE_SCHEMA
+                    && !cache.envelope.is_empty()
+                    && cache.envelope.len() as u64 <= limits.max_envelope_bytes
+                    && cache
+                        .resource_id
+                        .as_deref()
+                        .is_some_and(is_valid_resource_id)
+                    && cache.etag.as_deref().is_none_or(is_valid_etag)
+                    && cache
+                        .last_modified
+                        .as_deref()
+                        .is_none_or(is_valid_http_date)
+                    && (cache.etag.is_some() || cache.last_modified.is_some());
+                if !well_formed {
+                    // Malformed cache (e.g. invalid validator characters or missing
+                    // resource binding) must be cleared so it can never wedge checks.
+                    let _ = self.state.clear_feed_cache(self.platform);
+                    None
+                } else if cache.feed_scope == scope {
+                    Some(cache)
+                } else {
+                    None
+                }
+            }
+            Ok(None) => None,
+            Err(_) => {
+                // Corrupt or unreadable cache never fails a check; drop and fetch unconditionally.
+                let _ = self.state.clear_feed_cache(self.platform);
+                None
+            }
+        };
+        let fetch_once = |etag: Option<&str>,
+                          last_modified: Option<&str>,
+                          expected_resource_id: Option<&str>| {
+            let mut body = Vec::new();
+            let request = FetchRequest {
+                url: &self.config.feed_url,
+                limit: limits.max_envelope_bytes,
+                accept_gzip: true,
+                if_none_match: etag,
+                if_modified_since: last_modified,
+                expected_resource_id,
+                range: None,
+            };
+            let outcome = self.transport.fetch_with(&request, &mut body, cancel);
+            (outcome, body)
+        };
+        let (outcome, body) = fetch_once(
+            cached.as_ref().and_then(|c| c.etag.as_deref()),
+            cached.as_ref().and_then(|c| c.last_modified.as_deref()),
+            cached.as_ref().and_then(|c| c.resource_id.as_deref()),
+        );
+        if let Ok(FetchOutcome::NotModified) = outcome {
+            if let Some(cache) = cached {
+                match verify_envelope(cache.envelope.as_bytes(), &self.config.anchors, limits, now)
+                {
+                    Ok(manifest) => {
+                        if manifest_has_query_urls(&manifest) {
+                            let _ = self.state.clear_feed_cache(self.platform);
+                        }
+                        return Ok(Some(manifest));
+                    }
+                    Err(error) if error.code() == codes::EXPIRED => return Ok(None),
+                    Err(_) => {
+                        // Tampered or corrupt cached envelope: discard and fall back once
+                        // to an unconditional fetch.
+                        let _ = self.state.clear_feed_cache(self.platform);
+                        let (fallback_outcome, fallback_body) = fetch_once(None, None, None);
+                        return self.verify_and_cache_fetched(
+                            fallback_outcome,
+                            &fallback_body,
+                            scope,
+                            limits,
+                            now,
+                        );
+                    }
+                }
+            }
+            return Err(fail(
+                codes::TRANSFER_FAILED,
+                "the server answered 304 without a conditional request",
+            ));
+        }
+        self.verify_and_cache_fetched(outcome, &body, scope, limits, now)
+    }
+
+    fn verify_and_cache_fetched(
+        &self,
+        outcome: Result<FetchOutcome>,
+        body: &[u8],
+        scope: &str,
+        limits: &Limits,
+        now: DateTime<Utc>,
+    ) -> Result<Option<ReleaseManifest>> {
+        let (validators, resource_id) = match outcome {
+            Ok(FetchOutcome::Body {
+                validators,
+                resource_id,
+                ..
+            }) => (validators, resource_id),
+            Ok(FetchOutcome::NotModified) => {
+                return Err(fail(
+                    codes::TRANSFER_FAILED,
+                    "the server answered 304 without a conditional request",
+                ));
+            }
+            Err(Error::NotFound(_))
+                if self.config.feed_url == broscribe_core::config::RELEASE_FEED =>
+            {
+                let _ = self.state.clear_feed_cache(self.platform);
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        let result = match verify_envelope(body, &self.config.anchors, limits, now) {
+            Ok(manifest) => Some(manifest),
+            Err(error) if error.code() == codes::EXPIRED => None,
+            Err(error) => return Err(error),
+        };
+        let cacheable_manifest = result
+            .as_ref()
+            .is_some_and(|manifest| !manifest_has_query_urls(manifest));
+        let etag = validators.etag.filter(|v| is_valid_etag(v));
+        let last_modified = validators.last_modified.filter(|v| is_valid_http_date(v));
+        let resource_id = resource_id.filter(|id| is_valid_resource_id(id));
+        if cacheable_manifest
+            && resource_id.is_some()
+            && (etag.is_some() || last_modified.is_some())
+            && let Ok(envelope) = std::str::from_utf8(body)
+            && !envelope.is_empty()
+        {
+            let cache = FeedCache {
+                schema: FEED_CACHE_SCHEMA,
+                feed_scope: scope.to_owned(),
+                resource_id,
+                etag,
+                last_modified,
+                envelope: envelope.to_owned(),
+            };
+            let _ = self.state.write_feed_cache(&cache, self.platform);
+        } else {
+            let _ = self.state.clear_feed_cache(self.platform);
+        }
+        Ok(result)
     }
 
     /// Downloads, checks, extracts and natively verifies `offer`, leaving a
@@ -537,21 +679,86 @@ impl<'a> Updater<'a> {
         cancel: &Cancel,
         progress: &mut dyn FnMut(u64),
     ) -> Result<StagedUpdate> {
+        const MAX_RESUME_ATTEMPTS: usize = 3;
+
         let artifact = &offer.artifact;
         let download = staging.join("download.zip");
         let mut file = File::create_new(&download).map_err(|e| Error::io_at(&download, e))?;
         let mut sink = HashingSink {
+            path: &download,
             file: &mut file,
             hash: Sha256::new(),
             written: 0,
+            if_range: None,
+            saw_etag: false,
             progress,
         };
-        let length = self
-            .transport
-            .fetch(&artifact.url, artifact.size, &mut sink, cancel)?;
+        let mut resume_attempts = 0usize;
+        loop {
+            cancel.check()?;
+            let if_range = sink.if_range.clone();
+            let range =
+                (sink.written > 0 && sink.written < artifact.size).then_some(RangeRequest {
+                    offset: sink.written,
+                    total_size: artifact.size,
+                    if_range: if_range.as_deref(),
+                });
+            let request = FetchRequest {
+                url: &artifact.url,
+                limit: artifact.size,
+                accept_gzip: false,
+                if_none_match: None,
+                if_modified_since: None,
+                expected_resource_id: None,
+                range,
+            };
+            match self.transport.fetch_with(&request, &mut sink, cancel) {
+                Ok(FetchOutcome::Body {
+                    bytes,
+                    partial,
+                    content_length,
+                    ..
+                }) => {
+                    cancel.check()?;
+                    // A close-delimited (no Content-Length) or partial response that ended
+                    // early with Ok(0) is indistinguishable from a transient drop; resume via
+                    // Range instead of discarding partial bytes. An explicitly length-delimited
+                    // full 200 OK shorter than artifact.size is a definitive size mismatch.
+                    let exact_short_full_body = !partial && content_length == Some(bytes);
+                    if !exact_short_full_body
+                        && sink.written > 0
+                        && sink.written < artifact.size
+                        && resume_attempts < MAX_RESUME_ATTEMPTS
+                    {
+                        resume_attempts += 1;
+                        continue;
+                    }
+                    break;
+                }
+                Ok(FetchOutcome::NotModified) => {
+                    return Err(fail(
+                        codes::TRANSFER_FAILED,
+                        "the server answered 304 for an unconditional archive download",
+                    ));
+                }
+                Err(error) => {
+                    cancel.check()?;
+                    if error.code() == codes::TRANSFER_FAILED
+                        && sink.written > 0
+                        && sink.written < artifact.size
+                        && resume_attempts < MAX_RESUME_ATTEMPTS
+                    {
+                        resume_attempts += 1;
+                        continue;
+                    }
+                    return Err(error);
+                }
+            }
+        }
         // A cancellation that arrived with the last bytes (or from the
         // progress callback) wins before anything is checked or extracted.
         cancel.check()?;
+        let length = sink.written;
         let digest = sink.hash.finalize();
         if length != artifact.size {
             return Err(fail(
@@ -1625,10 +1832,20 @@ fn create_parent(path: &Path) -> Result<()> {
     std::fs::create_dir_all(parent).map_err(|e| Error::io_at(parent, e))
 }
 
+fn manifest_has_query_urls(manifest: &ReleaseManifest) -> bool {
+    manifest
+        .artifacts
+        .iter()
+        .any(|artifact| artifact.url.contains('?'))
+}
+
 struct HashingSink<'f, 'p> {
+    path: &'f Path,
     file: &'f mut File,
     hash: Sha256,
     written: u64,
+    if_range: Option<String>,
+    saw_etag: bool,
     progress: &'p mut dyn FnMut(u64),
 }
 
@@ -1643,6 +1860,53 @@ impl Write for HashingSink<'_, '_> {
 
     fn flush(&mut self) -> std::io::Result<()> {
         self.file.flush()
+    }
+}
+
+impl BodySink for HashingSink<'_, '_> {
+    fn on_headers(&mut self, validators: &ResponseValidators) {
+        if validators.etag.is_some() {
+            self.saw_etag = true;
+        }
+        match select_if_range(validators) {
+            Some(candidate) => {
+                // RFC 9110 §13.1.5: once an ETag has been seen for this
+                // representation, never adopt or downgrade to a Last-Modified
+                // If-Range on a subsequent 206 Partial Content response.
+                if self.saw_etag && !is_strong_etag(&candidate) {
+                    return;
+                }
+                self.if_range = Some(candidate);
+            }
+            None => {
+                // Preserve any previously accepted strong validator across 206
+                // responses that omit headers, unless an ETag (e.g. weak) later
+                // appears for a representation previously using HTTP-date.
+                if validators.etag.is_some()
+                    && self
+                        .if_range
+                        .as_deref()
+                        .is_some_and(|current| !is_strong_etag(current))
+                {
+                    self.if_range = None;
+                }
+            }
+        }
+    }
+
+    fn reset(&mut self) -> Result<()> {
+        self.file
+            .set_len(0)
+            .map_err(|e| Error::io_at(self.path, e))?;
+        self.file
+            .seek(SeekFrom::Start(0))
+            .map_err(|e| Error::io_at(self.path, e))?;
+        self.hash = Sha256::new();
+        self.written = 0;
+        self.if_range = None;
+        self.saw_etag = false;
+        (self.progress)(0);
+        Ok(())
     }
 }
 
@@ -1692,5 +1956,82 @@ mod tests {
             Path::new("/Applications/.BroScribe.app.update")
         );
         assert!(staging_dir(Path::new("/")).is_err());
+    }
+
+    #[test]
+    fn hashing_sink_preserves_and_resets_strong_if_range_validators() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("download.zip");
+        let mut file = File::create_new(&path).unwrap();
+        let mut progress = |_| {};
+        let mut sink = HashingSink {
+            path: &path,
+            file: &mut file,
+            hash: Sha256::new(),
+            written: 0,
+            if_range: None,
+            saw_etag: false,
+            progress: &mut progress,
+        };
+        let lm = "Thu, 10 Dec 2026 00:00:00 GMT";
+        let strong_date = "Thu, 10 Dec 2026 00:00:05 GMT";
+
+        // 1. Initial 200 with strong Last-Modified + Date -> preserved when 206 omits headers.
+        sink.on_headers(&ResponseValidators {
+            etag: None,
+            last_modified: Some(lm.into()),
+            date: Some(strong_date.into()),
+        });
+        assert_eq!(sink.if_range.as_deref(), Some(lm));
+        sink.on_headers(&ResponseValidators::default());
+        assert_eq!(sink.if_range.as_deref(), Some(lm));
+        sink.on_headers(&ResponseValidators {
+            etag: None,
+            last_modified: Some(lm.into()),
+            date: None,
+        });
+        assert_eq!(sink.if_range.as_deref(), Some(lm));
+
+        // 2. Subsequent 206 with strong ETag upgrades If-Range; a later 206 with only
+        //    strong Last-Modified + Date must keep the strong ETag.
+        sink.on_headers(&ResponseValidators {
+            etag: Some("\"strong-2\"".into()),
+            last_modified: None,
+            date: None,
+        });
+        assert_eq!(sink.if_range.as_deref(), Some("\"strong-2\""));
+        sink.on_headers(&ResponseValidators {
+            etag: None,
+            last_modified: Some(lm.into()),
+            date: Some(strong_date.into()),
+        });
+        assert_eq!(sink.if_range.as_deref(), Some("\"strong-2\""));
+
+        // 3. Reset clears both if_range and saw_etag; a weak ETag on the fresh 200
+        //    prevents adopting Last-Modified on a subsequent 206 that omits ETag.
+        sink.reset().unwrap();
+        assert_eq!(sink.if_range, None);
+        assert!(!sink.saw_etag);
+        sink.on_headers(&ResponseValidators {
+            etag: Some("W/\"weak-3\"".into()),
+            last_modified: Some(lm.into()),
+            date: Some(strong_date.into()),
+        });
+        assert_eq!(sink.if_range, None);
+        sink.on_headers(&ResponseValidators {
+            etag: None,
+            last_modified: Some(lm.into()),
+            date: Some(strong_date.into()),
+        });
+        assert_eq!(sink.if_range, None);
+
+        // 4. After another reset, a fresh 200 without ETag can adopt strong Last-Modified again.
+        sink.reset().unwrap();
+        sink.on_headers(&ResponseValidators {
+            etag: None,
+            last_modified: Some(lm.into()),
+            date: Some(strong_date.into()),
+        });
+        assert_eq!(sink.if_range.as_deref(), Some(lm));
     }
 }

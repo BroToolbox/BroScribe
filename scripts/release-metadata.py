@@ -665,7 +665,7 @@ def write_manifest(args) -> None:
         record = json.loads(args.provenance.read_text(encoding="utf-8"))
         manifest = release_manifest(args.artifact, record, args.url, args.channel, args.expires_days, now,
                                     release_notes=notes)
-    args.out.write_bytes((json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode())
+    args.out.write_bytes(json.dumps(manifest, separators=(",", ":"), sort_keys=True).encode())
 
 
 def key_id(public_key: str) -> str:

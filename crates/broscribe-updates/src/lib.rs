@@ -70,7 +70,10 @@ pub use state::{
     read_update_record, removal_inventory, removal_inventory_with_warnings, remove_owned_stage,
     tighten_update_directory,
 };
-pub use transport::{Cancel, FakeTransport, HttpsTransport, Transport};
+pub use transport::{
+    BodySink, Cancel, FakeTransport, FetchOutcome, FetchRequest, HttpsTransport, RangeRequest,
+    ResponseValidators, Transport,
+};
 pub use updater::{
     CheckOutcome, InstallOutcome, RecoveryOutcome, StagedUpdate, UpdateExpectation, UpdateOffer,
     UpdateStatus, Updater, pending_replacement,
