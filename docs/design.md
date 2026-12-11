@@ -956,6 +956,13 @@ and cleans up interrupted atomic writes. Longer retention leaves existing
 expiration dates in effect. `uninstall --remove-data` removes the Recents store,
 including its audio and recognized temporary files.
 
+**Dictation shortcuts.** Unset shortcut fields resolve per platform while
+conflicts are checked against all supported platform defaults: macOS uses `Fn`
+(hold), `Option+Space` (toggle), and `Option+Shift+Space` (AI, off by default);
+Windows and Linux use `RightCtrl` (avoiding `RightAlt`/`AltGr`),
+`Ctrl+Shift+Space` (avoiding `Alt+Space`), and `Ctrl+Alt+Space` (AI, off by
+default).
+
 ### 7.2 Settings
 
 **Recordings (audio and video kept by BroScribe):**
