@@ -1,12 +1,11 @@
 //! Saved recording availability, playback clips and timeline annotations.
 
+use std::collections::HashMap;
 use std::path::Path;
 
-use broscribe_core::ops::{
-    Clip, ClipFiles, ClipSource, clip_of, enqueue_playback_cache, locate_clip,
-};
+use broscribe_core::ops::{Clip, ClipFiles, ClipSource, enqueue_playback_cache, locate_clip};
 use broscribe_core::render::format_hms;
-use broscribe_core::schema::{Recording, RecordingState, Voiceprint};
+use broscribe_core::schema::{Meeting, Recording, RecordingState, Voiceprint};
 use broscribe_core::{Error, Library, MeetingId, PersonId, Result, ops};
 use broscribe_pipeline::audio::TARGET_RATE;
 use broscribe_pipeline::worker::wav_16k_bytes;
@@ -172,18 +171,25 @@ struct Sample<'a> {
     audio_available: bool,
 }
 
+/// Meetings read for sample rows, by ID (`None`: unreadable).
+type Meetings = HashMap<MeetingId, Option<Meeting>>;
+
 fn sample_row<'a>(
     lib: &Library,
     cache: &Path,
     person: &PersonId,
     vp: &'a Voiceprint,
+    meetings: &mut Meetings,
 ) -> Result<Sample<'a>> {
     let source = &vp.source;
-    let meeting = source
-        .meeting_id
-        .as_ref()
-        .and_then(|id| lib.load_meeting(id).ok());
-    let clip = clip_of(person, source);
+    let meeting = source.meeting_id.as_ref().and_then(|id| {
+        meetings
+            .entry(id.clone())
+            .or_insert_with(|| lib.load_meeting(id).ok())
+            .as_ref()
+    });
+    // The stretch `person-clip` exports ([`ops::clip_of_sample`]).
+    let clip = ops::clip_of_sample_in_meeting(meeting, person, source);
     let audio_available = match &clip {
         Some(clip) => matches!(
             locate_clip(lib, cache, &clip.source)?,
@@ -201,8 +207,8 @@ fn sample_row<'a>(
         strength: vp.strength,
         created_at: vp.created_at,
         meeting_id: source.meeting_id.as_ref(),
-        meeting_title: meeting.as_ref().and_then(|m| m.title.clone()),
-        meeting_date: meeting.as_ref().map(|m| m.started_at),
+        meeting_title: meeting.and_then(|m| m.title.clone()),
+        meeting_date: meeting.map(|m| m.started_at),
         from_s,
         to_s,
         duration_s: (to_s - from_s).max(0.0),
@@ -214,10 +220,11 @@ pub(super) fn samples(ctx: &mut Ctx<'_>, reference: &str) -> Result<()> {
     let lib = ctx.library_existing(&ctx.config()?)?;
     let id = person(&lib, reference)?;
     let prints = lib.load_voiceprints(&id)?;
+    let mut meetings = Meetings::new();
     let rows = prints
         .embeddings
         .iter()
-        .map(|vp| sample_row(&lib, &ctx.paths.cache_dir, &id, vp))
+        .map(|vp| sample_row(&lib, &ctx.paths.cache_dir, &id, vp, &mut meetings))
         .collect::<Result<Vec<_>>>()?;
     ctx.emit(json!({"person_id": id, "samples": rows}), |out| {
         if rows.is_empty() {
@@ -256,7 +263,7 @@ pub(super) fn person_clip(
         .embeddings
         .iter()
         .find(|vp| vp.id == sample)
-        .and_then(|vp| clip_of(&id, &vp.source))
+        .and_then(|vp| ops::clip_of_sample(&lib, &id, &vp.source))
         .ok_or_else(|| Error::NotFound("playable voice sample".into()))?;
     write_clip(ctx, &lib, &clip, path)
 }
@@ -369,9 +376,9 @@ mod tests {
             strength: Strength::Confirmed,
             created_at: broscribe_core::schema::now(),
         };
-        let row = sample_row(&lib, dir.path(), &person, &vp).unwrap();
-        // `person-clip` exports `clip_of` of the sample with this ID.
-        let clip = clip_of(&person, &vp.source).unwrap();
+        let row = sample_row(&lib, dir.path(), &person, &vp, &mut Meetings::new()).unwrap();
+        // `person-clip` exports `clip_of_sample` of the sample with this ID.
+        let clip = ops::clip_of_sample(&lib, &person, &vp.source).unwrap();
         assert_eq!((row.from_s, row.to_s), (clip.start_s, clip.end_s));
         assert_eq!(row.duration_s, clip.end_s - clip.start_s);
         assert_eq!((row.from_s, row.to_s, row.duration_s), (100.0, 103.0, 3.0));

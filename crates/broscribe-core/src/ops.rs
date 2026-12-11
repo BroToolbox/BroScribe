@@ -111,11 +111,12 @@ pub use person_view::{PersonMeeting, PersonView, VoiceSampleCount, person_view};
 use recording::reference_sample;
 pub use recording::{
     Clip, ClipFiles, ClipSource, ENROLLMENT_DIR, PlaybackCache, RecordingKeepCheck,
-    RecordingKeepEdit, RecordingKeepOutcome, StopKeepingEffect, clip_of, enqueue_playback_cache,
-    is_readable_playback_cache_name, legacy_playback_cache_sha, listed_jobs, locate_clip,
-    open_ready_playback_cache, playback_cache_candidate, playback_cache_job_id, playback_cache_key,
-    playback_cache_path, ready_playback_cache, recording_available_for_keep, recording_in_use,
-    recording_job_in_use, recording_retention, reference_clip, set_recording_keep,
+    RecordingKeepEdit, RecordingKeepOutcome, StopKeepingEffect, clip_of, clip_of_sample,
+    clip_of_sample_in_meeting, enqueue_playback_cache, is_readable_playback_cache_name,
+    legacy_playback_cache_sha, listed_jobs, locate_clip, open_ready_playback_cache,
+    playback_cache_candidate, playback_cache_job_id, playback_cache_key, playback_cache_path,
+    ready_playback_cache, recording_available_for_keep, recording_in_use, recording_job_in_use,
+    recording_retention, reference_clip, sample_reads_meeting, set_recording_keep,
     set_recording_keep_checked,
 };
 pub use review::{
@@ -3065,6 +3066,24 @@ impl<'a> ReviewFiles<'a> {
             .or_insert_with(|| lookup.find(id))
             .as_ref()
     }
+
+    /// [`clip_of_sample`], reading a legacy sample's meeting through this
+    /// snapshot (once per meeting).
+    pub(crate) fn sample_clip(
+        &mut self,
+        person: &PersonId,
+        src: &VoiceprintSource,
+    ) -> Option<Clip> {
+        let meeting = match src
+            .meeting_id
+            .as_ref()
+            .filter(|_| sample_reads_meeting(src))
+        {
+            Some(id) => self.find(id).ok().map(|(_, meeting)| meeting),
+            None => None,
+        };
+        clip_of_sample_in_meeting(meeting, person, src)
+    }
 }
 
 pub struct ReviewQueue {
@@ -3545,7 +3564,7 @@ pub fn review_work_using(
     let (pending_merge, duplicates) = match pending_person_merge(lib) {
         Ok(pending) => (
             pending,
-            person_merge::review_person_duplicates(lib, model, thresholds.as_ref()),
+            person_merge::review_person_duplicates(lib, model, thresholds.as_ref(), files),
         ),
         Err(error) => (None, Err(error)),
     };

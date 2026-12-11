@@ -1177,6 +1177,7 @@ mod tests {
             keep: fixture.ana.clone(),
             keep_locked: false,
             samples: [None, None],
+            sample_clips: [None, None],
             score: 0.97,
             meeting_count: 2,
             revision: "fixture".into(),

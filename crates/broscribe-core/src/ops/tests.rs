@@ -2387,6 +2387,8 @@ fn reference_clip_counts_speech_without_a_transcript_line_as_overlap() {
     m.speakers[1].clean_speech = vec![[2.0, 8.0]];
     let (tmp, lib) = known_voice_library(vec![m.clone()]);
     assert_eq!(known_voice(&tmp, &lib, &[]), Some((MA.into(), 20.0, 24.0)));
+    // The meeting's own Play sample skips the overlapped line too.
+    assert_eq!(sample_clips(&m, sid(1))[0].start, 20.0);
 
     // With only the overlapped line, the meeting gives no known voice.
     m.segments.retain(|s| s.start < 20.0);
@@ -2548,6 +2550,136 @@ fn reference_clip_tries_the_next_meeting_when_every_line_is_overlapped() {
     assert_eq!(known_voice(&tmp, &lib, &[]), Some((MB.into(), 20.0, 24.0)));
     let (tmp, lib) = known_voice_library(vec![overlapped]);
     assert_eq!(known_voice(&tmp, &lib, &[]), None);
+}
+
+/// Removes the index, as when it is missing or cannot be read.
+fn without_index(lib: &Library) {
+    fs::remove_file(Index::path(lib.root())).unwrap();
+}
+
+#[test]
+fn reference_clip_skips_line_corrections_when_choosing_meetings() {
+    // Ana was confirmed in B; since then, single lines in ten newer
+    // meetings were corrected to her. A line correction names a line, not
+    // a speaker, so those meetings never take B's place in the search.
+    let (tmp, lib) = known_voice_library(vec![ana_and_bruno(MB, 1, &[(20.0, 24.0)], &[])]);
+    let lines: Vec<Voiceprint> = (2..12)
+        .map(|day| {
+            let mut m = ana_and_bruno(&format!("m-00c0{day:02x}"), day, &[(0.0, 4.0)], &[]);
+            m.speakers[0].assignment = Assignment::None;
+            m.speakers[0].person_id = None;
+            let mut print = new_voiceprint(
+                &pid(ANA),
+                MODEL,
+                &m,
+                &basis(0),
+                f64::from(day),
+                f64::from(day) + 1.0,
+                VoiceprintKind::Confirmation,
+                Strength::Confirmed,
+            );
+            print.source.line = Some(schema::SegmentFingerprint {
+                track: "t0".into(),
+                start: 0.0,
+                end: 4.0,
+                text_sha256: schema::sha256_hex(b"line"),
+            });
+            print.created_at =
+                DateTime::parse_from_rfc3339(&format!("2026-12-{day:02}T12:00:00Z")).unwrap();
+            print
+        })
+        .collect();
+    lib.write(|tx| tx.upsert_voiceprints(&pid(ANA), lines))
+        .unwrap();
+    assert_eq!(known_voice(&tmp, &lib, &[]), Some((MB.into(), 20.0, 24.0)));
+    without_index(&lib);
+    assert_eq!(known_voice(&tmp, &lib, &[]), Some((MB.into(), 20.0, 24.0)));
+}
+
+#[test]
+fn reference_clip_finds_a_kept_recording_when_every_retained_sample_lost_its_audio() {
+    // "Delete recordings after N days" removed the audio of every meeting
+    // Ana's retained samples come from (chosen by voice spread, not date);
+    // her newest confirmed meeting kept its recording but no sample.
+    let mut meetings: Vec<Meeting> = (1..=12)
+        .map(|day| {
+            let mut m = ana_and_bruno(&format!("m-00d0{day:02x}"), day, &[(0.0, 4.0)], &[]);
+            m.recording.as_mut().unwrap().state = RecordingState::Deleted;
+            m
+        })
+        .collect();
+    meetings.push(ana_and_bruno(MA, 20, &[(30.0, 33.0)], &[]));
+    let (tmp, lib) = known_voice_library(meetings);
+    lib.write(|tx| {
+        let mut prints = lib.load_voiceprints(&pid(ANA))?;
+        prints
+            .embeddings
+            .retain(|print| print.source.meeting_id != Some(mid(MA)));
+        assert_eq!(prints.embeddings.len(), 12);
+        tx.save_voiceprints(&prints)
+    })
+    .unwrap();
+    assert_eq!(known_voice(&tmp, &lib, &[]), Some((MA.into(), 30.0, 33.0)));
+    assert_eq!(known_voice(&tmp, &lib, &[MA]), None);
+    // Only the index knows that meeting; the retained samples alone don't.
+    without_index(&lib);
+    assert_eq!(known_voice(&tmp, &lib, &[]), None);
+}
+
+#[test]
+fn clip_of_sample_narrows_a_range_less_sample_to_one_turn_of_its_speaker() {
+    // An earlier version saved Ana's 10–103 s span without ranges: Bruno
+    // speaks for most of it. Players narrow it to her longest turn in it.
+    let person = pid(ANA);
+    let mut m = ana_around_bruno();
+    m.speaker_namespace = "analysis-2".into();
+    let print = new_voiceprint(
+        &person,
+        MODEL,
+        &m,
+        &basis(0),
+        10.0,
+        103.0,
+        VoiceprintKind::Confirmation,
+        Strength::Confirmed,
+    );
+    let mut src = print.source.clone();
+    src.set_speaker(&m, sid(1));
+    let span = |clip: Option<Clip>| clip.map(|c| (c.start_s, c.end_s));
+    assert_eq!(
+        span(clip_of_sample_in_meeting(Some(&m), &person, &src)),
+        Some((100.0, 103.0))
+    );
+    let (_tmp, lib) = setup(Vec::new(), vec![m.clone()]);
+    assert_eq!(
+        span(clip_of_sample(&lib, &person, &src)),
+        Some((100.0, 103.0))
+    );
+    // Without a recorded speaker, the one speaker named as Ana.
+    let mut unnamed = print.source.clone();
+    unnamed.speaker_id = None;
+    let mut named = m.clone();
+    named.speakers[0].person_id = Some(person.clone());
+    named.speakers[0].assignment = Assignment::Confirmed;
+    assert_eq!(
+        span(clip_of_sample_in_meeting(Some(&named), &person, &unnamed)),
+        Some((100.0, 103.0))
+    );
+    // A reanalysed meeting (or none named as Ana) keeps the stored span.
+    let mut reanalysed = m.clone();
+    reanalysed.speaker_namespace = "analysis-3".into();
+    assert_eq!(
+        span(clip_of_sample_in_meeting(Some(&reanalysed), &person, &src)),
+        Some((10.0, 103.0))
+    );
+    assert_eq!(
+        span(clip_of_sample_in_meeting(Some(&m), &person, &unnamed)),
+        Some((10.0, 103.0))
+    );
+    assert_eq!(
+        span(clip_of_sample_in_meeting(None, &person, &src)),
+        Some((10.0, 103.0))
+    );
 }
 
 #[test]

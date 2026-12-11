@@ -2191,6 +2191,40 @@ impl Index {
         self.review_meeting_ids("SELECT DISTINCT meeting_id FROM speakers WHERE json_extract(review_evidence, '$[0].dismissed') = 1")
     }
 
+    /// Up to `limit` meetings, newest first, where a shown speaker is
+    /// confirmed as `person` and the recording is available, skipping
+    /// `exclude` (which never takes a slot).
+    pub(crate) fn confirmed_audio_meetings(
+        &self,
+        person: &PersonId,
+        exclude: &[MeetingId],
+        limit: usize,
+    ) -> Result<Vec<MeetingId>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT DISTINCT s.meeting_id, m.started_unix
+                 FROM speakers s
+                 JOIN meetings m ON m.id = s.meeting_id
+                 WHERE s.person_id = ?1
+                   AND s.assignment = 'confirmed'
+                   AND m.recording_state = 'available'
+                 ORDER BY m.started_unix DESC, m.id ASC",
+            )
+            .map_err(db)?;
+        let mut rows = stmt.query([person.as_str()]).map_err(db)?;
+        let mut ids = Vec::new();
+        while ids.len() < limit
+            && let Some(row) = rows.next().map_err(db)?
+        {
+            let id = meeting_id(&row.get::<_, String>(0).map_err(db)?)?;
+            if !exclude.contains(&id) {
+                ids.push(id);
+            }
+        }
+        Ok(ids)
+    }
+
     fn review_meeting_ids(&self, sql: &str) -> Result<Vec<MeetingId>> {
         let mut stmt = self.conn.prepare(sql).map_err(db)?;
         let mut rows = stmt.query([]).map_err(db)?;

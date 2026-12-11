@@ -307,9 +307,20 @@ impl ReviewView {
                                 self.check_sample(id("occurrence"), "Play meeting voice", clip, cx)
                             }),
                     )
-                    .children(clip_of(person, &check.reference_sample).map(|clip| {
-                        self.check_sample(id("reference"), "Play comparison voice", clip, cx)
-                    }))
+                    .children(
+                        check
+                            .reference_clip
+                            .clone()
+                            .or_else(|| clip_of(person, &check.reference_sample))
+                            .map(|clip| {
+                                self.check_sample(
+                                    id("reference"),
+                                    "Play comparison voice",
+                                    clip,
+                                    cx,
+                                )
+                            }),
+                    )
                     .children(check.closer_person.as_ref().map(|closer| {
                         let decision = decision.clone();
                         let fence = fence.clone();
@@ -479,12 +490,26 @@ impl ReviewView {
                     .items_center()
                     .gap_2()
                     .children(
-                        clip_of(person, &outlier.source)
+                        outlier
+                            .source_clip
+                            .clone()
+                            .or_else(|| clip_of(person, &outlier.source))
                             .map(|clip| self.check_sample(id("sample"), "Play sample", clip, cx)),
                     )
-                    .children(clip_of(person, &outlier.reference_sample).map(|clip| {
-                        self.check_sample(id("reference"), "Play comparison voice", clip, cx)
-                    }))
+                    .children(
+                        outlier
+                            .reference_clip
+                            .clone()
+                            .or_else(|| clip_of(person, &outlier.reference_sample))
+                            .map(|clip| {
+                                self.check_sample(
+                                    id("reference"),
+                                    "Play comparison voice",
+                                    clip,
+                                    cx,
+                                )
+                            }),
+                    )
                     .child(if kept {
                         let reopen_person = person_id.clone();
                         let reopen_sample = sample_id.clone();
