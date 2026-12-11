@@ -428,13 +428,82 @@ pub fn edit_transcript_text(
     if edits.is_empty() {
         return Err(Error::InvalidInput("no transcript edits given".into()));
     }
-    let lib = tx.library().clone();
-    let mut meeting = editable_meeting(
+    apply_transcript_text_edits_inner(
         tx,
+        index,
         meeting_id,
+        edits,
+        &[],
+        fence,
+        model,
         "editing transcript text",
-        EditBusy::ExceptConfirmAndVectors,
-    )?;
+    )
+}
+
+/// Restores edited segments back to their stored `original_text`.
+pub fn restore_transcript_text(
+    tx: &mut WriteTx<'_>,
+    index: &mut Index,
+    meeting_id: &MeetingId,
+    fingerprints: &[SegmentFingerprint],
+    fence: Option<&SpeakerFence>,
+    model: Option<&str>,
+) -> Result<EditTextOutcome> {
+    if fingerprints.is_empty() {
+        return Err(Error::InvalidInput("no transcript line given".into()));
+    }
+    apply_transcript_text_edits_inner(
+        tx,
+        index,
+        meeting_id,
+        &[],
+        fingerprints,
+        fence,
+        model,
+        "restoring transcript text",
+    )
+}
+
+/// Validates and applies a combined batch of transcript restores and text edits
+/// atomically against a single meeting snapshot.
+///
+/// Either every entry in `restore` and `edits` validates and commits in one
+/// save, or nothing is written to `meeting.json` or the index.
+pub fn apply_transcript_text_edits(
+    tx: &mut WriteTx<'_>,
+    index: &mut Index,
+    meeting_id: &MeetingId,
+    edits: &[SegmentTextEdit],
+    restore: &[SegmentFingerprint],
+    fence: Option<&SpeakerFence>,
+    model: Option<&str>,
+) -> Result<EditTextOutcome> {
+    if edits.is_empty() && restore.is_empty() {
+        return Err(Error::InvalidInput(
+            "give at least one entry in `edits` or `restore`".into(),
+        ));
+    }
+    let action = if edits.is_empty() {
+        "restoring transcript text"
+    } else {
+        "editing transcript text"
+    };
+    apply_transcript_text_edits_inner(tx, index, meeting_id, edits, restore, fence, model, action)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_transcript_text_edits_inner(
+    tx: &mut WriteTx<'_>,
+    index: &mut Index,
+    meeting_id: &MeetingId,
+    edits: &[SegmentTextEdit],
+    restore: &[SegmentFingerprint],
+    fence: Option<&SpeakerFence>,
+    model: Option<&str>,
+    action: &str,
+) -> Result<EditTextOutcome> {
+    let lib = tx.library().clone();
+    let mut meeting = editable_meeting(tx, meeting_id, action, EditBusy::ExceptConfirmAndVectors)?;
     if let Some(fence) = fence {
         check_speaker_fence(&meeting, fence)?;
     }
@@ -444,10 +513,29 @@ pub fn edit_transcript_text(
         normalized.push(validate_transcript_text_inner(&edit.text, true)?);
     }
 
-    // Resolve every fingerprint before mutating anything.
-    let mut resolved_indices = Vec::with_capacity(edits.len());
+    // Resolve and validate every restore and edit fingerprint against this single
+    // snapshot before mutating or saving anything.
+    let mut all_segment_ids = Vec::with_capacity(restore.len() + edits.len());
     let mut seen_indices = BTreeSet::new();
-    for edit in edits {
+    let mut resolved_plan: Vec<(usize, String)> = Vec::with_capacity(restore.len() + edits.len());
+
+    for fp in restore {
+        let Some(idx) = find_segment_by_fingerprint(&meeting, fp) else {
+            return Err(Error::InvalidInput("the transcript changed; reload".into()));
+        };
+        if !seen_indices.insert(idx) {
+            return Err(Error::InvalidInput(
+                "duplicate segment in transcript edit".into(),
+            ));
+        }
+        let seg = &meeting.segments[idx];
+        all_segment_ids.push(seg.id);
+        if let Some(orig) = &seg.original_text {
+            resolved_plan.push((idx, orig.clone()));
+        }
+    }
+
+    for (edit, text) in edits.iter().zip(normalized) {
         let Some(idx) = find_segment_by_fingerprint(&meeting, &edit.fingerprint) else {
             return Err(Error::InvalidInput("the transcript changed; reload".into()));
         };
@@ -456,15 +544,23 @@ pub fn edit_transcript_text(
                 "duplicate segment in transcript edit".into(),
             ));
         }
-        resolved_indices.push(idx);
+        all_segment_ids.push(meeting.segments[idx].id);
+        resolved_plan.push((idx, text));
+    }
+
+    if resolved_plan.is_empty() {
+        return Ok(EditTextOutcome {
+            meeting_id: meeting.id,
+            segments: all_segment_ids,
+            changed: false,
+        });
     }
 
     // Allow emptying a segment only when its merged displayed line still has at
-    // least one non-empty segment after all edits in this call apply.
-    let new_text_by_idx: BTreeMap<usize, &str> = resolved_indices
+    // least one non-empty segment after all restores and edits in this call apply.
+    let new_text_by_idx: BTreeMap<usize, &str> = resolved_plan
         .iter()
-        .copied()
-        .zip(normalized.iter().map(String::as_str))
+        .map(|(idx, text)| (*idx, text.as_str()))
         .collect();
     if new_text_by_idx.values().any(|text| text.is_empty()) {
         for run in chronological_line_runs(&meeting, true) {
@@ -506,7 +602,7 @@ pub fn edit_transcript_text(
     // Preflight voiceprint ownership for any person with line attributions on
     // the edited segments before writing.
     let mut affected_people = BTreeSet::new();
-    for &idx in &resolved_indices {
+    for &(idx, _) in &resolved_plan {
         let old_fp = segment_fingerprint(&meeting.segments[idx]);
         for up in &meeting.utterance_people {
             if utterance_matches_fp(up, &old_fp) && up.live_decision.is_none() {
@@ -523,15 +619,12 @@ pub fn edit_transcript_text(
     }
 
     let mut changed = false;
-    let mut segment_ids = Vec::with_capacity(edits.len());
     let mut line_fp_updates: Vec<(PersonId, SegmentFingerprint, SegmentFingerprint)> = Vec::new();
     let mut rekeyed_utterances: Vec<UtterancePerson> = Vec::new();
     let mut empty_line_fps: Vec<SegmentFingerprint> = Vec::new();
 
-    for (edit_pos, &idx) in resolved_indices.iter().enumerate() {
-        let new_text = &normalized[edit_pos];
+    for &(idx, ref new_text) in &resolved_plan {
         let seg = &mut meeting.segments[idx];
-        segment_ids.push(seg.id);
         if seg.text == *new_text {
             continue;
         }
@@ -571,7 +664,7 @@ pub fn edit_transcript_text(
     if !changed {
         return Ok(EditTextOutcome {
             meeting_id: meeting.id,
-            segments: segment_ids,
+            segments: all_segment_ids,
             changed: false,
         });
     }
@@ -639,55 +732,9 @@ pub fn edit_transcript_text(
 
     Ok(EditTextOutcome {
         meeting_id: meeting.id,
-        segments: segment_ids,
+        segments: all_segment_ids,
         changed: true,
     })
-}
-
-/// Restores edited segments back to their stored `original_text`.
-pub fn restore_transcript_text(
-    tx: &mut WriteTx<'_>,
-    index: &mut Index,
-    meeting_id: &MeetingId,
-    fingerprints: &[SegmentFingerprint],
-    fence: Option<&SpeakerFence>,
-    model: Option<&str>,
-) -> Result<EditTextOutcome> {
-    if fingerprints.is_empty() {
-        return Err(Error::InvalidInput("no transcript line given".into()));
-    }
-    let meeting = editable_meeting(
-        tx,
-        meeting_id,
-        "restoring transcript text",
-        EditBusy::ExceptConfirmAndVectors,
-    )?;
-    if let Some(fence) = fence {
-        check_speaker_fence(&meeting, fence)?;
-    }
-    let mut edits = Vec::new();
-    let mut all_ids = Vec::with_capacity(fingerprints.len());
-    for fp in fingerprints {
-        let Some(idx) = find_segment_by_fingerprint(&meeting, fp) else {
-            return Err(Error::InvalidInput("the transcript changed; reload".into()));
-        };
-        let seg = &meeting.segments[idx];
-        all_ids.push(seg.id);
-        if let Some(orig) = &seg.original_text {
-            edits.push(SegmentTextEdit {
-                fingerprint: fp.clone(),
-                text: orig.clone(),
-            });
-        }
-    }
-    if edits.is_empty() {
-        return Ok(EditTextOutcome {
-            meeting_id: meeting.id,
-            segments: all_ids,
-            changed: false,
-        });
-    }
-    edit_transcript_text(tx, index, meeting_id, &edits, fence, model)
 }
 
 // ---- Speech-turn splitting ----
@@ -2677,5 +2724,238 @@ mod tests {
         // Edited half preserves original_text; unedited half clears it.
         assert_eq!(l.original_text, None);
         assert_eq!(r.original_text.as_deref(), Some("wrong"));
+    }
+
+    #[test]
+    fn mixed_restore_and_edit_is_atomic_when_edit_fingerprint_is_stale() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = crate::Library::open(tmp.path()).unwrap();
+        let m = test_meeting();
+        lib.write(|tx| {
+            tx.create_meeting_dir(&m)?;
+            tx.save_meeting(&m)?;
+            Index::rebuild(tx)?;
+            Ok(())
+        })
+        .unwrap();
+
+        let orig0 = m.segments[0].text.clone();
+        let orig1 = m.segments[1].text.clone();
+        let seg0_orig_fp = segment_fingerprint(&m.segments[0]);
+        let seg1_orig_fp = segment_fingerprint(&m.segments[1]);
+        // First edit seg 0 so it can be restored.
+        super::super::with_index(&lib, |tx, idx| {
+            edit_transcript_text(
+                tx,
+                idx,
+                &m.id,
+                &[SegmentTextEdit {
+                    fingerprint: seg0_orig_fp,
+                    text: "Hello edited world".into(),
+                }],
+                None,
+                None,
+            )
+        })
+        .unwrap();
+
+        let edited = lib.load_meeting(&m.id).unwrap();
+        let seg0_edited_fp = segment_fingerprint(&edited.segments[0]);
+        let mut stale_seg1_fp = seg1_orig_fp.clone();
+        stale_seg1_fp.text_sha256 = "0".repeat(64);
+
+        // Combined restore(seg0) + stale edit(seg1) must fail WITHOUT committing seg0's restore.
+        let err = super::super::with_index(&lib, |tx, idx| {
+            apply_transcript_text_edits(
+                tx,
+                idx,
+                &m.id,
+                &[SegmentTextEdit {
+                    fingerprint: stale_seg1_fp,
+                    text: "Updated second".into(),
+                }],
+                std::slice::from_ref(&seg0_edited_fp),
+                None,
+                None,
+            )
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("reload"),
+            "unexpected error: {err}"
+        );
+
+        let still_edited = lib.load_meeting(&m.id).unwrap();
+        assert_eq!(still_edited.segments[0].text, "Hello edited world");
+        assert_eq!(
+            still_edited.segments[0].original_text.as_deref(),
+            Some(orig0.as_str())
+        );
+
+        // Retrying with the valid seg1 fingerprint commits both in one atomic save.
+        let outcome = super::super::with_index(&lib, |tx, idx| {
+            apply_transcript_text_edits(
+                tx,
+                idx,
+                &m.id,
+                &[SegmentTextEdit {
+                    fingerprint: seg1_orig_fp,
+                    text: "Updated second".into(),
+                }],
+                &[seg0_edited_fp],
+                None,
+                None,
+            )
+        })
+        .unwrap();
+        assert!(outcome.changed);
+        let final_m = lib.load_meeting(&m.id).unwrap();
+        assert_eq!(final_m.segments[0].text, orig0);
+        assert_eq!(final_m.segments[0].original_text, None);
+        assert_eq!(final_m.segments[1].text, "Updated second");
+        assert_eq!(
+            final_m.segments[1].original_text.as_deref(),
+            Some(orig1.as_str())
+        );
+    }
+
+    #[test]
+    fn undo_split_into_speaker_without_centroid_clears_worker_centroid_and_requeues_reembed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = crate::Library::open(tmp.path()).unwrap();
+        let mut m = test_meeting();
+        // Existing same-track speaker S2 starts with centroid = None (e.g. previous split pending).
+        m.speakers[1].centroid = None;
+        m.speakers[1].clean_speech = vec![[15.0, 18.0]];
+        m.recording = Some(schema::Recording {
+            state: RecordingState::Available,
+            handling: schema::Handling::Copy,
+            path: "audio.wav".into(),
+            original_path: None,
+            sha256: "aa".repeat(32),
+            bytes: 100,
+            source_sha256: None,
+            sources: Vec::new(),
+            retention_override: None,
+            delete_after: None,
+        });
+        let bruno = schema::Person::new(pid("p-b2b2b2"), "Bruno Example");
+        lib.write(|tx| {
+            tx.save_person(&bruno)?;
+            tx.create_meeting_dir(&m)?;
+            tx.save_meeting(&m)?;
+            Index::rebuild(tx)?;
+            Ok(())
+        })
+        .unwrap();
+
+        let spec = SplitSegmentSpec {
+            split_segment: Some(SegmentSplitPoint {
+                fingerprint: segment_fingerprint(&m.segments[0]),
+                word_index: 2,
+                split_at_s: None,
+            }),
+            trailing_fingerprints: Vec::new(),
+            target: SplitSpeakerTarget::Speaker { speaker_id: sid(2) },
+            fence: Some(SpeakerFence::of(&m)),
+        };
+
+        let (_, Some(mut edit)) = super::super::with_index(&lib, |tx, idx| {
+            super::super::record_review_edit(tx, idx, "nemo-titanet-large", |tx, idx| {
+                split_transcript_line(tx, idx, &m.id, &spec, "nemo-titanet-large")
+            })
+        })
+        .unwrap() else {
+            panic!("expected review edit receipt");
+        };
+
+        // Verify the split queued centroid refresh for S2, then simulate the worker
+        // populating S2's centroid (computed from S2's turns + moved audio) and auto-naming S2.
+        let q = crate::queue::Queue::open(lib.root()).unwrap();
+        assert!(
+            q.list(crate::queue::CONFIRM_KIND)
+                .unwrap()
+                .iter()
+                .any(|j| j.key.contains("/centroids/")),
+            "split should queue centroid refresh for S2"
+        );
+        lib.write(|tx| {
+            let mut loaded = tx.library().load_meeting(&m.id)?;
+            let sp2 = loaded.speaker_mut(sid(2)).unwrap();
+            sp2.centroid = Some(schema::Centroid {
+                model: "nemo-titanet-large".into(),
+                dim: 2,
+                vector_b64: schema::encode_vector(&[0.0, 1.0]),
+                n_turns: 2,
+                ranges: vec![[3.0, 6.0], [15.0, 18.0]],
+            });
+            sp2.assignment = Assignment::Auto;
+            sp2.person_id = Some(bruno.id.clone());
+            sp2.auto_source = Some(schema::AutoNameSource::Voice);
+            sp2.score = Some(0.91);
+            tx.save_meeting(&loaded)
+        })
+        .unwrap();
+
+        let jobs_before_undo: BTreeSet<_> = q
+            .list(crate::queue::CONFIRM_KIND)
+            .unwrap()
+            .into_iter()
+            .map(|j| j.key)
+            .collect();
+
+        // Undo must restore S2's clean_speech, clear the contaminated centroid,
+        // and queue a new centroid refresh job for S2.
+        edit.replay(&lib, false).unwrap();
+
+        let after_undo = lib.load_meeting(&m.id).unwrap();
+        let sp2 = after_undo.speaker(sid(2)).unwrap();
+        assert_eq!(sp2.clean_speech, vec![[15.0, 18.0]]);
+        assert_eq!(
+            sp2.centroid, None,
+            "Undo must clear worker-populated centroid"
+        );
+        assert_eq!(sp2.assignment, Assignment::None);
+
+        let new_centroid_jobs: Vec<_> = q
+            .list(crate::queue::CONFIRM_KIND)
+            .unwrap()
+            .into_iter()
+            .filter(|j| j.key.contains("/centroids/") && !jobs_before_undo.contains(&j.key))
+            .collect();
+        assert!(
+            new_centroid_jobs.iter().any(|j| {
+                serde_json::from_value::<SpeakerCentroidsInput>(j.input.clone())
+                    .is_ok_and(|inp| inp.speakers.contains(&sid(2)))
+            }),
+            "Undo must queue centroid re-embedding for S2"
+        );
+
+        // Even if Undo's background worker populates S2's centroid and auto-names S2,
+        // Redo must still succeed, clear S2's centroid, and re-queue centroid refresh.
+        lib.write(|tx| {
+            let mut loaded = tx.library().load_meeting(&m.id)?;
+            let sp2 = loaded.speaker_mut(sid(2)).unwrap();
+            sp2.centroid = Some(schema::Centroid {
+                model: "nemo-titanet-large".into(),
+                dim: 2,
+                vector_b64: schema::encode_vector(&[1.0, 0.0]),
+                n_turns: 1,
+                ranges: vec![[15.0, 18.0]],
+            });
+            sp2.assignment = Assignment::Auto;
+            sp2.person_id = Some(bruno.id.clone());
+            sp2.auto_source = Some(schema::AutoNameSource::Voice);
+            sp2.score = Some(0.88);
+            tx.save_meeting(&loaded)
+        })
+        .unwrap();
+
+        edit.replay(&lib, true).unwrap();
+        let after_redo = lib.load_meeting(&m.id).unwrap();
+        let sp2_redo = after_redo.speaker(sid(2)).unwrap();
+        assert_eq!(sp2_redo.centroid, None);
+        assert_eq!(sp2_redo.assignment, Assignment::None);
+        assert!(sp2_redo.clean_speech.len() >= 2);
     }
 }

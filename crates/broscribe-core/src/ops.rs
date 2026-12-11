@@ -135,9 +135,9 @@ pub use short_review::{
 pub use transcript_edits::{
     EditTextOutcome, LineWordSlot, MAX_SEGMENT_TEXT_BYTES, SegmentSplitPoint, SegmentTextEdit,
     SpeakerCentroidsInput, SplitOutcome, SplitSegmentSpec, SplitSpeakerTarget,
-    edit_transcript_text, line_restore_fingerprints, line_word_slots, plan_line_split,
-    plan_line_text_edits, realign_words, reconfirm_job_key, restore_transcript_text,
-    split_transcript_line, validate_transcript_text,
+    apply_transcript_text_edits, edit_transcript_text, line_restore_fingerprints, line_word_slots,
+    plan_line_split, plan_line_text_edits, realign_words, reconfirm_job_key,
+    restore_transcript_text, split_transcript_line, validate_transcript_text,
 };
 
 /// File a manifest-import job keeps hint embeddings in, inside its queue folder.

@@ -2119,6 +2119,9 @@ pub struct MeetingView {
     transcript_copy_status: Option<saved_transcript::CopyStatus>,
     transcript_text_edit: Option<saved_transcript::TranscriptTextEdit>,
     transcript_split_edit: Option<saved_transcript::TranscriptSplitEdit>,
+    transcript_edit_generation: u64,
+    vector_refresh_failed: Option<String>,
+    vector_refresh_retrying: bool,
     pending_focus_segment: Option<u32>,
     library_match: Option<(u32, Vec<String>)>,
     pending_library_match: Option<bool>,
@@ -2382,6 +2385,9 @@ impl MeetingView {
             transcript_copy_status: None,
             transcript_text_edit: None,
             transcript_split_edit: None,
+            transcript_edit_generation: 0,
+            vector_refresh_failed: None,
+            vector_refresh_retrying: false,
             pending_focus_segment: None,
             detail_focus: cx.focus_handle(),
             transcript_cursor: None,
@@ -14310,5 +14316,140 @@ mod lane_tests {
         assert_eq!(saved.segments[0].text, "Alpha bravo charlie");
         assert_eq!(saved.segments[1].text, "delta echo foxtrot");
         assert_eq!(saved.segments[1].speaker, Some(existing_same_track));
+    }
+
+    #[gpui::test]
+    fn transcript_edit_keeps_undo_receipt_when_vector_scheduling_fails_and_can_retry(
+        cx: &mut TestAppContext,
+    ) {
+        let (meeting, visual, _app, lib, synthetic, _dir) =
+            fixture::open_edited_rooted(cx, |_, _| {});
+        let original = lib.load_meeting(&synthetic.meeting).unwrap().segments[0]
+            .text
+            .clone();
+
+        // Force `request_vectors` to fail by placing a regular file where its job
+        // directory lives, without touching `meeting.json` or SQLite.
+        let q = broscribe_core::queue::Queue::open(lib.root()).unwrap();
+        let vector_job_id = broscribe_core::queue::JobId::for_key(
+            broscribe_core::queue::VECTORS_KIND,
+            synthetic.meeting.as_str(),
+        );
+        let blocker = q.job_dir(&vector_job_id);
+        std::fs::create_dir_all(blocker.parent().unwrap()).unwrap();
+        if blocker.is_dir() {
+            std::fs::remove_dir_all(&blocker).unwrap();
+        }
+        std::fs::write(&blocker, b"block-vector-job-dir").unwrap();
+
+        meeting.update_in(visual, |view, window, cx| {
+            view.open_transcript_text_edit(0, window, cx);
+            let textarea = view.transcript_text_edit.as_ref().unwrap().textarea.clone();
+            textarea.update(cx, |state, cx| {
+                state.set_value("Corrected even without vectors", window, cx);
+            });
+            view.submit_transcript_text_edit(window, cx);
+        });
+        visual.run_until_parked();
+        draw(visual);
+
+        // Save succeeded, undo receipt is retained, and follow-up retry banner is shown.
+        assert_eq!(
+            lib.load_meeting(&synthetic.meeting).unwrap().segments[0].text,
+            "Corrected even without vectors"
+        );
+        meeting.read_with(visual, |view, _| {
+            assert!(view.transcript_text_edit.is_none());
+            assert_eq!(view.undo_edits.len(), 1);
+            assert!(
+                view.vector_refresh_failed.is_some(),
+                "expected follow-up vector failure banner"
+            );
+            assert!(matches!(
+                view.last_notice(),
+                Some(Notice::Error(text))
+                    if text.contains("Transcript text saved.")
+                        && text.contains("search index refresh")
+            ));
+        });
+
+        // Clear the blocker and retry search refresh; undo receipt must remain intact.
+        std::fs::remove_file(&blocker).unwrap();
+        meeting.update_in(visual, |view, window, cx| {
+            view.retry_vector_refresh(window, cx);
+        });
+        visual.run_until_parked();
+        draw(visual);
+
+        meeting.read_with(visual, |view, _| {
+            assert!(view.vector_refresh_failed.is_none());
+            assert!(!view.vector_refresh_retrying);
+            assert_eq!(view.undo_edits.len(), 1);
+        });
+        assert!(
+            q.get(&vector_job_id).is_ok(),
+            "retry should enqueue the meeting's vector refresh job"
+        );
+
+        // Undo still restores the original transcript text cleanly.
+        meeting.update_in(visual, |view, window, cx| {
+            view.replay_edit(false, window, cx);
+        });
+        visual.run_until_parked();
+        assert_eq!(
+            lib.load_meeting(&synthetic.meeting).unwrap().segments[0].text,
+            original
+        );
+    }
+
+    #[gpui::test]
+    fn transcript_edit_completion_does_not_close_replacement_editor_on_another_line(
+        cx: &mut TestAppContext,
+    ) {
+        let (meeting, visual, _app, lib, synthetic, _dir) =
+            fixture::open_edited_rooted(cx, |_, _| {});
+        let line1_ids = meeting.read_with(visual, |view, _| {
+            let lines = &view.data.as_ref().unwrap().lines;
+            assert!(lines.len() >= 2, "synthetic meeting must have >= 2 lines");
+            lines[1].segment_ids.clone()
+        });
+
+        // Submit an edit on line 0, then cancel it and open a new editor on line 1
+        // before line 0's background write completes.
+        meeting.update_in(visual, |view, window, cx| {
+            view.open_transcript_text_edit(0, window, cx);
+            let textarea = view.transcript_text_edit.as_ref().unwrap().textarea.clone();
+            textarea.update(cx, |state, cx| {
+                state.set_value("Line zero updated", window, cx);
+            });
+            view.submit_transcript_text_edit(window, cx);
+            view.cancel_transcript_text_edit(window, cx);
+            view.open_transcript_text_edit(1, window, cx);
+            let textarea_b = view.transcript_text_edit.as_ref().unwrap().textarea.clone();
+            textarea_b.update(cx, |state, cx| {
+                state.set_value("Line one draft preserved", window, cx);
+            });
+        });
+
+        // Let line 0's write and reload finish.
+        visual.run_until_parked();
+        draw(visual);
+
+        assert_eq!(
+            lib.load_meeting(&synthetic.meeting).unwrap().segments[0].text,
+            "Line zero updated"
+        );
+        meeting.read_with(visual, |view, cx| {
+            assert_eq!(view.undo_edits.len(), 1);
+            let edit = view
+                .transcript_text_edit
+                .as_ref()
+                .expect("line 1 editor must remain open");
+            assert_eq!(edit.segment_ids, line1_ids);
+            assert_eq!(
+                edit.textarea.read(cx).value().as_str(),
+                "Line one draft preserved"
+            );
+        });
     }
 }

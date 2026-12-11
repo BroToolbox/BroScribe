@@ -809,6 +809,39 @@ impl MeetingView {
                 )
             })
             .child(self.transcript_tools(cx))
+            .when_some(self.vector_refresh_failed.clone(), |tools, detail| {
+                tools.child(
+                    div()
+                        .id("transcript-vector-refresh-banner")
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(kit::SPACE_2)
+                        .px(kit::SPACE_3)
+                        .py(kit::SPACE_1)
+                        .child(kit::status_line(
+                            "transcript-vector-refresh-status",
+                            StatusKind::Failed,
+                            format!("Search index refresh wasn't queued: {detail}"),
+                            cx,
+                        ))
+                        .child(
+                            button(
+                                "retry-vector-refresh",
+                                if self.vector_refresh_retrying {
+                                    "Retrying…"
+                                } else {
+                                    "Retry search refresh"
+                                },
+                                !self.vector_refresh_retrying,
+                                cx,
+                                |this, window, cx| this.retry_vector_refresh(window, cx),
+                            )
+                            .ghost()
+                            .small(),
+                        ),
+                )
+            })
             .when(
                 self.transcript_copy_status == Some(saved_transcript::CopyStatus::Line),
                 |tools| {

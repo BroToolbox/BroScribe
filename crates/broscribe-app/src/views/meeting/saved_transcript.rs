@@ -25,6 +25,7 @@ gpui::actions!(
 );
 
 pub(super) struct TranscriptTextEdit {
+    pub(super) generation: u64,
     pub(super) segment_ids: Vec<u32>,
     pub(super) fingerprints: Vec<ops::SegmentFingerprint>,
     pub(super) line_start: f64,
@@ -39,6 +40,7 @@ pub(super) struct TranscriptTextEdit {
 }
 
 pub(super) struct TranscriptSplitEdit {
+    pub(super) generation: u64,
     pub(super) segment_ids: Vec<u32>,
     pub(super) fingerprints: Vec<ops::SegmentFingerprint>,
     pub(super) slots: Vec<ops::LineWordSlot>,
@@ -482,7 +484,10 @@ impl MeetingView {
         self.edit_status
             .remove(&EditTarget::Line(line.segment_ids.clone()));
         let segs = line.segment_ids.clone();
+        self.transcript_edit_generation = self.transcript_edit_generation.wrapping_add(1);
+        let generation = self.transcript_edit_generation;
         self.transcript_text_edit = Some(TranscriptTextEdit {
+            generation,
             segment_ids: line.segment_ids,
             fingerprints,
             line_start: line.start,
@@ -537,6 +542,7 @@ impl MeetingView {
         if draft.is_empty() || draft == edit.current_text.trim() {
             return;
         }
+        let edit_generation = edit.generation;
         let segment_ids = edit.segment_ids.clone();
         let fingerprints = edit.fingerprints.clone();
         let fence = edit.fence.clone();
@@ -551,44 +557,52 @@ impl MeetingView {
             cx,
             move |lib| {
                 ops::with_index(lib, |tx, index| {
-                    ops::record_review_edit(tx, index, &model, |tx, index| {
-                        let before = tx.load_meeting(&id)?;
-                        ops::check_speaker_fence(&before, &fence)?;
-                        if !line_fingerprints_match(&before, &segment_ids, &fingerprints) {
-                            return Err(Error::InvalidInput(
-                                "the transcript changed; reload".into(),
-                            ));
-                        }
-                        let edits = ops::plan_line_text_edits(&before, &segment_ids, &draft)?;
-                        if edits.is_empty() {
-                            return Ok(ops::EditTextOutcome {
-                                meeting_id: id.clone(),
-                                segments: Vec::new(),
-                                changed: false,
-                            });
-                        }
-                        let outcome = ops::edit_transcript_text(
-                            tx,
-                            index,
-                            &id,
-                            &edits,
-                            Some(&fence),
-                            Some(&model),
-                        )?;
-                        if outcome.changed {
-                            broscribe_core::queue::request_vectors(tx, &id, None)?;
-                        }
-                        Ok(outcome)
-                    })
+                    let (outcome, edit_receipt) =
+                        ops::record_review_edit(tx, index, &model, |tx, index| {
+                            let before = tx.load_meeting(&id)?;
+                            ops::check_speaker_fence(&before, &fence)?;
+                            if !line_fingerprints_match(&before, &segment_ids, &fingerprints) {
+                                return Err(Error::InvalidInput(
+                                    "the transcript changed; reload".into(),
+                                ));
+                            }
+                            let edits = ops::plan_line_text_edits(&before, &segment_ids, &draft)?;
+                            if edits.is_empty() {
+                                return Ok(ops::EditTextOutcome {
+                                    meeting_id: id.clone(),
+                                    segments: Vec::new(),
+                                    changed: false,
+                                });
+                            }
+                            ops::edit_transcript_text(
+                                tx,
+                                index,
+                                &id,
+                                &edits,
+                                Some(&fence),
+                                Some(&model),
+                            )
+                        })?;
+                    let vector_err = if outcome.changed {
+                        broscribe_core::queue::request_vectors(tx, &id, None).err()
+                    } else {
+                        None
+                    };
+                    Ok((outcome, edit_receipt, vector_err))
                 })
             },
             move |view, result, window, cx| match result {
-                Ok((outcome, edit_receipt)) => {
-                    view.finish_transcript_text_edit(true, window, cx);
+                Ok((outcome, edit_receipt, vector_err)) => {
+                    if view
+                        .transcript_text_edit
+                        .as_ref()
+                        .is_some_and(|e| e.generation == edit_generation)
+                    {
+                        view.finish_transcript_text_edit(true, window, cx);
+                    }
                     view.remember_identity(history_target, "Edit Transcript", edit_receipt);
                     if outcome.changed {
-                        view.state.update(cx, |s, cx| s.kick_jobs(cx));
-                        Notice::Info("Transcript text saved.".to_owned())
+                        view.finish_vector_refresh(vector_err, "Transcript text saved.", cx)
                     } else {
                         Notice::Info("No transcript text changed.".to_owned())
                     }
@@ -636,10 +650,11 @@ impl MeetingView {
         let model = self.model_and_thresholds(cx).0;
         let target = EditTarget::Line(segment_ids.clone());
         let history_target = target.clone();
-        let closing_this = self
+        let closing_generation = self
             .transcript_text_edit
             .as_ref()
-            .is_some_and(|e| e.segment_ids == segment_ids);
+            .filter(|e| e.segment_ids == segment_ids)
+            .map(|e| e.generation);
         self.run_write_then(
             target,
             "Wait until the original text is restored.",
@@ -647,46 +662,57 @@ impl MeetingView {
             cx,
             move |lib| {
                 ops::with_index(lib, |tx, index| {
-                    ops::record_review_edit(tx, index, &model, |tx, index| {
-                        let before = tx.load_meeting(&id)?;
-                        ops::check_speaker_fence(&before, &fence)?;
-                        if !line_fingerprints_match(&before, &segment_ids, &fingerprints) {
-                            return Err(Error::InvalidInput(
-                                "the transcript changed; reload".into(),
-                            ));
-                        }
-                        let fps = ops::line_restore_fingerprints(&before, &segment_ids);
-                        if fps.is_empty() {
-                            return Ok(ops::EditTextOutcome {
-                                meeting_id: id.clone(),
-                                segments: Vec::new(),
-                                changed: false,
-                            });
-                        }
-                        let outcome = ops::restore_transcript_text(
-                            tx,
-                            index,
-                            &id,
-                            &fps,
-                            Some(&fence),
-                            Some(&model),
-                        )?;
-                        if outcome.changed {
-                            broscribe_core::queue::request_vectors(tx, &id, None)?;
-                        }
-                        Ok(outcome)
-                    })
+                    let (outcome, edit_receipt) =
+                        ops::record_review_edit(tx, index, &model, |tx, index| {
+                            let before = tx.load_meeting(&id)?;
+                            ops::check_speaker_fence(&before, &fence)?;
+                            if !line_fingerprints_match(&before, &segment_ids, &fingerprints) {
+                                return Err(Error::InvalidInput(
+                                    "the transcript changed; reload".into(),
+                                ));
+                            }
+                            let fps = ops::line_restore_fingerprints(&before, &segment_ids);
+                            if fps.is_empty() {
+                                return Ok(ops::EditTextOutcome {
+                                    meeting_id: id.clone(),
+                                    segments: Vec::new(),
+                                    changed: false,
+                                });
+                            }
+                            ops::restore_transcript_text(
+                                tx,
+                                index,
+                                &id,
+                                &fps,
+                                Some(&fence),
+                                Some(&model),
+                            )
+                        })?;
+                    let vector_err = if outcome.changed {
+                        broscribe_core::queue::request_vectors(tx, &id, None).err()
+                    } else {
+                        None
+                    };
+                    Ok((outcome, edit_receipt, vector_err))
                 })
             },
             move |view, result, window, cx| match result {
-                Ok((outcome, edit_receipt)) => {
-                    if closing_this {
+                Ok((outcome, edit_receipt, vector_err)) => {
+                    if let Some(gen_id) = closing_generation
+                        && view
+                            .transcript_text_edit
+                            .as_ref()
+                            .is_some_and(|e| e.generation == gen_id)
+                    {
                         view.finish_transcript_text_edit(true, window, cx);
                     }
                     view.remember_identity(history_target, "Restore Original Text", edit_receipt);
                     if outcome.changed {
-                        view.state.update(cx, |s, cx| s.kick_jobs(cx));
-                        Notice::Info("Original transcript text restored.".to_owned())
+                        view.finish_vector_refresh(
+                            vector_err,
+                            "Original transcript text restored.",
+                            cx,
+                        )
                     } else {
                         Notice::Info("Original text was already shown.".to_owned())
                     }
@@ -698,6 +724,69 @@ impl MeetingView {
                 )),
             },
         );
+    }
+
+    fn finish_vector_refresh(
+        &mut self,
+        vector_err: Option<Error>,
+        saved_message: &str,
+        cx: &mut Context<Self>,
+    ) -> Notice {
+        self.state.update(cx, |s, cx| s.kick_jobs(cx));
+        match vector_err {
+            None => {
+                self.vector_refresh_failed = None;
+                Notice::Info(saved_message.to_owned())
+            }
+            Some(err) => {
+                let detail = meeting_user_text(&err);
+                self.vector_refresh_failed = Some(detail.clone());
+                Notice::Error(format!(
+                    "{saved_message} Couldn't queue the search index refresh ({detail}). Retry from the transcript bar."
+                ))
+            }
+        }
+    }
+
+    pub(super) fn retry_vector_refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.vector_refresh_retrying {
+            return;
+        }
+        self.vector_refresh_retrying = true;
+        cx.notify();
+        let id = self.meeting_id.clone();
+        let lib = self.state.read(cx).library().clone();
+        let task = cx.background_executor().spawn(async move {
+            lib.write(|tx| broscribe_core::queue::request_vectors(tx, &id, None))
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |view, _, cx| {
+                view.vector_refresh_retrying = false;
+                match result {
+                    Ok(_) => {
+                        view.vector_refresh_failed = None;
+                        view.state.update(cx, |s, cx| s.kick_jobs(cx));
+                        Self::emit_write_result(
+                            &Notice::Info("Search index refresh queued.".to_owned()),
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        let detail = meeting_user_text(&err);
+                        view.vector_refresh_failed = Some(detail.clone());
+                        Self::emit_write_result(
+                            &Notice::Error(format!(
+                                "Couldn't queue the search index refresh: {detail}"
+                            )),
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn open_transcript_split_edit(
@@ -756,7 +845,10 @@ impl MeetingView {
         self.edit_status
             .remove(&EditTarget::Line(line.segment_ids.clone()));
         let segs = line.segment_ids.clone();
+        self.transcript_edit_generation = self.transcript_edit_generation.wrapping_add(1);
+        let generation = self.transcript_edit_generation;
         self.transcript_split_edit = Some(TranscriptSplitEdit {
+            generation,
             segment_ids: line.segment_ids,
             fingerprints,
             slots,
@@ -907,6 +999,7 @@ impl MeetingView {
         if edit.slots.len() < 2 {
             return;
         }
+        let edit_generation = edit.generation;
         let segment_ids = edit.segment_ids.clone();
         let fingerprints = edit.fingerprints.clone();
         let split_index = edit.split_index.clamp(1, edit.slots.len() - 1);
@@ -923,40 +1016,49 @@ impl MeetingView {
             cx,
             move |lib| {
                 ops::with_index(lib, |tx, index| {
-                    ops::record_review_edit(tx, index, &model, |tx, index| {
-                        let before = tx.load_meeting(&id)?;
-                        ops::check_speaker_fence(&before, &fence)?;
-                        if !line_fingerprints_match(&before, &segment_ids, &fingerprints) {
-                            return Err(Error::InvalidInput(
-                                "the transcript changed; reload".into(),
-                            ));
-                        }
-                        let speaker_target = match target_speaker {
-                            Some(speaker_id) => ops::SplitSpeakerTarget::Speaker { speaker_id },
-                            None => ops::SplitSpeakerTarget::NewSpeaker,
-                        };
-                        let mut spec = ops::plan_line_split(
-                            &before,
-                            &segment_ids,
-                            split_index,
-                            speaker_target,
-                        )?;
-                        spec.fence = Some(fence.clone());
-                        let outcome = ops::split_transcript_line(tx, index, &id, &spec, &model)?;
-                        broscribe_core::queue::request_vectors(tx, &id, None)?;
-                        Ok(outcome)
-                    })
+                    let (outcome, edit_receipt) =
+                        ops::record_review_edit(tx, index, &model, |tx, index| {
+                            let before = tx.load_meeting(&id)?;
+                            ops::check_speaker_fence(&before, &fence)?;
+                            if !line_fingerprints_match(&before, &segment_ids, &fingerprints) {
+                                return Err(Error::InvalidInput(
+                                    "the transcript changed; reload".into(),
+                                ));
+                            }
+                            let speaker_target = match target_speaker {
+                                Some(speaker_id) => ops::SplitSpeakerTarget::Speaker { speaker_id },
+                                None => ops::SplitSpeakerTarget::NewSpeaker,
+                            };
+                            let mut spec = ops::plan_line_split(
+                                &before,
+                                &segment_ids,
+                                split_index,
+                                speaker_target,
+                            )?;
+                            spec.fence = Some(fence.clone());
+                            ops::split_transcript_line(tx, index, &id, &spec, &model)
+                        })?;
+                    let vector_err = broscribe_core::queue::request_vectors(tx, &id, None).err();
+                    Ok((outcome, edit_receipt, vector_err))
                 })
             },
             move |view, result, window, cx| match result {
-                Ok((outcome, edit_receipt)) => {
-                    view.finish_transcript_split_edit(false, window, cx);
-                    view.pending_focus_segment = outcome.right_segment_ids.first().copied();
+                Ok((outcome, edit_receipt, vector_err)) => {
+                    let closed_same = view
+                        .transcript_split_edit
+                        .as_ref()
+                        .is_some_and(|e| e.generation == edit_generation);
+                    if closed_same {
+                        view.finish_transcript_split_edit(false, window, cx);
+                    }
+                    if closed_same
+                        || (view.transcript_text_edit.is_none()
+                            && view.transcript_split_edit.is_none())
+                    {
+                        view.pending_focus_segment = outcome.right_segment_ids.first().copied();
+                    }
                     view.remember_identity(history_target, "Split Line", edit_receipt);
-                    view.state.update(cx, |s, cx| {
-                        s.kick_jobs(cx);
-                        s.refresh_recheck(cx);
-                    });
+                    view.state.update(cx, |s, cx| s.refresh_recheck(cx));
                     let voice = view
                         .data
                         .as_ref()
@@ -968,10 +1070,11 @@ impl MeetingView {
                     } else {
                         ""
                     };
-                    Notice::Info(format!(
+                    let msg = format!(
                         "Split line at {} into {voice}.{suffix}",
                         format_clock(outcome.split_at_s)
-                    ))
+                    );
+                    view.finish_vector_refresh(vector_err, &msg, cx)
                 }
                 Err(e) => Notice::Error(failure_text(
                     "Couldn't split the line.",

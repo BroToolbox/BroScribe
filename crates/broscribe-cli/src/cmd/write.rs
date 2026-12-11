@@ -347,40 +347,7 @@ pub(super) fn apply_transcript_text_spec(
     fence: Option<&ops::SpeakerFence>,
     model: Option<&str>,
 ) -> Result<ops::EditTextOutcome> {
-    if edits.is_empty() && restore.is_empty() {
-        return Err(Error::InvalidInput(
-            "give at least one entry in `edits` or `restore`".into(),
-        ));
-    }
-    if restore
-        .iter()
-        .any(|fp| edits.iter().any(|edit| edit.fingerprint == *fp))
-    {
-        return Err(Error::InvalidInput(
-            "duplicate segment in transcript edit".into(),
-        ));
-    }
-    let mut combined_segments = Vec::new();
-    let mut changed = false;
-    if !restore.is_empty() {
-        let out = ops::restore_transcript_text(tx, index, id, restore, fence, model)?;
-        changed |= out.changed;
-        combined_segments.extend(out.segments);
-    }
-    if !edits.is_empty() {
-        let out = ops::edit_transcript_text(tx, index, id, edits, fence, model)?;
-        changed |= out.changed;
-        for seg in out.segments {
-            if !combined_segments.contains(&seg) {
-                combined_segments.push(seg);
-            }
-        }
-    }
-    Ok(ops::EditTextOutcome {
-        meeting_id: id.clone(),
-        segments: combined_segments,
-        changed,
-    })
+    ops::apply_transcript_text_edits(tx, index, id, edits, restore, fence, model)
 }
 
 /// `transcript edit <meeting> (--segment <id> (--text-stdin | --restore) | --spec-stdin)`:

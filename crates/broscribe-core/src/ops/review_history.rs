@@ -233,6 +233,19 @@ impl MeetingChange {
                     }
                     if let Some(c) = Change::between(old.clean_speech, new.clean_speech) {
                         speaker_clean_speech.insert(old.id, c);
+                        if old.centroid.is_none() && new.centroid.is_none() {
+                            // A background worker may populate this speaker's centroid from
+                            // the post-edit clean_speech before Undo/Redo runs; record the
+                            // `None` centroid so replay clears any worker-computed centroid
+                            // and queues re-embedding from the restored clean_speech.
+                            speaker_centroids.insert(
+                                old.id,
+                                Change {
+                                    before: None,
+                                    after: None,
+                                },
+                            );
+                        }
                     }
                     if let Some(c) = Change::between(old.centroid, new.centroid) {
                         speaker_centroids.insert(old.id, c);
@@ -367,7 +380,7 @@ impl MeetingChange {
                 (None, None) => {}
             }
         }
-        let allow_reidentify = !redo && !self.segments.is_empty();
+        let allow_reidentify = !self.segments.is_empty();
         let (to_add, to_remove) = if redo {
             (&self.speakers_added, &self.speakers_removed)
         } else {
@@ -1017,44 +1030,46 @@ impl ReviewEdit {
         // a split speaker and written a weak `Auto` sample. Include those in Undo.
         let mut people = self.people.clone();
         let mut extra_auto_withdrawals: BTreeMap<PersonId, BTreeSet<String>> = BTreeMap::new();
-        if !redo && self.merge.is_none() && !self.retrying {
+        if self.merge.is_none() && !self.retrying {
             for (id, change) in &self.meetings {
                 let meeting = &originals[id];
-                let after_undo = &meetings[id];
+                let after_replay = &meetings[id];
                 let is_split = !change.segments.is_empty();
-                for sp_change in &change.speakers {
-                    let Some(person) = sp_change.after.named_person() else {
-                        continue;
-                    };
-                    let newly_confirmed = sp_change.after.assignment == Assignment::Confirmed
-                        && (sp_change.before.assignment != Assignment::Confirmed
-                            || sp_change.before.person_id != sp_change.after.person_id);
-                    let split_confirmed = is_split
-                        && sp_change.after.assignment == Assignment::Confirmed
-                        && change
-                            .speaker_clean_speech
-                            .contains_key(&sp_change.after.id);
-                    if !newly_confirmed && !split_confirmed {
-                        continue;
-                    }
-                    let Some(profile) = people.get_mut(person) else {
-                        continue;
-                    };
-                    for print in lib.load_voiceprints(person)?.embeddings {
-                        if print.strength == Strength::Confirmed
-                            && print.source.kind == VoiceprintKind::Confirmation
-                            && sample_of_speaker(&print, meeting, sp_change.after.id, None)
-                        {
-                            if let Some(sample) = profile.prints.get_mut(&print.id) {
-                                sample.after = Some(print);
-                            } else if !profile.known_prints.contains(&print.id) {
-                                profile.prints.insert(
-                                    print.id.clone(),
-                                    Change {
-                                        before: None,
-                                        after: Some(print),
-                                    },
-                                );
+                if !redo {
+                    for sp_change in &change.speakers {
+                        let Some(person) = sp_change.after.named_person() else {
+                            continue;
+                        };
+                        let newly_confirmed = sp_change.after.assignment == Assignment::Confirmed
+                            && (sp_change.before.assignment != Assignment::Confirmed
+                                || sp_change.before.person_id != sp_change.after.person_id);
+                        let split_confirmed = is_split
+                            && sp_change.after.assignment == Assignment::Confirmed
+                            && change
+                                .speaker_clean_speech
+                                .contains_key(&sp_change.after.id);
+                        if !newly_confirmed && !split_confirmed {
+                            continue;
+                        }
+                        let Some(profile) = people.get_mut(person) else {
+                            continue;
+                        };
+                        for print in lib.load_voiceprints(person)?.embeddings {
+                            if print.strength == Strength::Confirmed
+                                && print.source.kind == VoiceprintKind::Confirmation
+                                && sample_of_speaker(&print, meeting, sp_change.after.id, None)
+                            {
+                                if let Some(sample) = profile.prints.get_mut(&print.id) {
+                                    sample.after = Some(print);
+                                } else if !profile.known_prints.contains(&print.id) {
+                                    profile.prints.insert(
+                                        print.id.clone(),
+                                        Change {
+                                            before: None,
+                                            after: Some(print),
+                                        },
+                                    );
+                                }
                             }
                         }
                     }
@@ -1069,7 +1084,7 @@ impl ReviewEdit {
                         let Some(person) = orig_sp.named_person() else {
                             continue;
                         };
-                        let still_same_auto = after_undo.speaker(orig_sp.id).is_some_and(|s| {
+                        let still_same_auto = after_replay.speaker(orig_sp.id).is_some_and(|s| {
                             s.assignment == Assignment::Auto
                                 && s.auto_source == Some(schema::AutoNameSource::Voice)
                                 && s.named_person() == Some(person)
@@ -1084,7 +1099,7 @@ impl ReviewEdit {
                             if print.source.kind == VoiceprintKind::Auto
                                 && sample_of_speaker(&print, meeting, orig_sp.id, auto_id.as_ref())
                             {
-                                if let Some(profile) = people.get_mut(person) {
+                                if !redo && let Some(profile) = people.get_mut(person) {
                                     if let Some(sample) = profile.prints.get_mut(&print.id) {
                                         sample.after = Some(print);
                                     } else if !profile.known_prints.contains(&print.id) {
@@ -1179,6 +1194,20 @@ impl ReviewEdit {
 
         self.people = people;
         self.retrying = true;
+        for profile in profiles.iter().filter(|p| p.details.is_some()) {
+            let (person, notes) = profile.details.as_ref().expect("existing profile");
+            let change = &self.people[&person.id];
+            if change.details.is_some() {
+                tx.save_person_with_notes(person, notes)?;
+                index.upsert_person(tx, person)?;
+            }
+            if !change.prints.is_empty() {
+                tx.save_voiceprints(&profile.prints)?;
+            }
+            if !change.kept_checks.is_empty() {
+                identity_checks::write_kept(tx, &person.id, &profile.kept_checks)?;
+            }
+        }
         for (person_id, drop_ids) in &extra_auto_withdrawals {
             let mut vps = lib.load_voiceprints(person_id)?;
             for vp in &vps.embeddings {
@@ -1196,20 +1225,6 @@ impl ReviewEdit {
         if self.meetings.values().any(MeetingChange::affects_identity) || !models.is_empty() {
             models.insert(self.model.clone());
             learning::request_all(tx, models)?;
-        }
-        for profile in profiles.iter().filter(|p| p.details.is_some()) {
-            let (person, notes) = profile.details.as_ref().expect("existing profile");
-            let change = &self.people[&person.id];
-            if change.details.is_some() {
-                tx.save_person_with_notes(person, notes)?;
-                index.upsert_person(tx, person)?;
-            }
-            if !change.prints.is_empty() {
-                tx.save_voiceprints(&profile.prints)?;
-            }
-            if !change.kept_checks.is_empty() {
-                identity_checks::write_kept(tx, &person.id, &profile.kept_checks)?;
-            }
         }
         if let Some(store) = &store {
             for (path, bytes, present) in &copies {
