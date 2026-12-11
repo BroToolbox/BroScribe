@@ -96,6 +96,15 @@ pub fn preview_person_merge(
     pair: &PersonPair,
     model: &str,
 ) -> Result<PersonMergePreview> {
+    preview_person_merge_with_clips(lib, pair, model, true)
+}
+
+fn preview_person_merge_with_clips(
+    lib: &Library,
+    pair: &PersonPair,
+    model: &str,
+    resolve_clips: bool,
+) -> Result<PersonMergePreview> {
     if pending_person_merge(lib)?.is_some() {
         return Err(Error::InvalidInput(
             "Finish the pending profile merge first.".into(),
@@ -136,7 +145,9 @@ pub fn preview_person_merge(
     };
     let revision = review_revision(&(model, a_revision, b_revision))?;
     let clip = |id: &PersonId, sample: &Option<VoiceprintSource>| {
-        super::clip_of_sample(lib, id, sample.as_ref()?)
+        resolve_clips
+            .then(|| super::clip_of_sample(lib, id, sample.as_ref()?))
+            .flatten()
     };
     Ok(PersonMergePreview {
         sample_clips: [clip(&pair.0, &a_sample), clip(&pair.1, &b_sample)],
@@ -559,11 +570,17 @@ pub fn merge_people(
     } else {
         let pair = PersonPair::new(request.keep.clone(), request.source.clone());
         let matches = if request.revision.starts_with(MANUAL_REVISION) {
-            preview_person_merge(&lib, &pair, model)?.revision == request.revision
+            preview_person_merge_with_clips(&lib, &pair, model, false)?.revision == request.revision
         } else {
-            person_duplicates(&lib, model, thresholds)?
-                .iter()
-                .any(|candidate| candidate.pair == pair && candidate.revision == request.revision)
+            duplicates_using(
+                &lib,
+                model,
+                thresholds,
+                |lib, id| lib.load_voiceprints(id).map(Arc::new),
+                |_, _| None,
+            )?
+            .iter()
+            .any(|candidate| candidate.pair == pair && candidate.revision == request.revision)
         };
         if !matches {
             return Err(Error::InvalidInput(

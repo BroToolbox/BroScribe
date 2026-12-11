@@ -2589,8 +2589,16 @@ fn reference_clip_skips_line_corrections_when_choosing_meetings() {
             print
         })
         .collect();
-    lib.write(|tx| tx.upsert_voiceprints(&pid(ANA), lines))
-        .unwrap();
+    lib.write(|tx| {
+        let mut existing = lib.load_voiceprints(&pid(ANA))?;
+        let earlier = DateTime::parse_from_rfc3339("2026-12-01T12:00:00Z").unwrap();
+        for print in &mut existing.embeddings {
+            print.created_at = earlier;
+        }
+        tx.save_voiceprints(&existing)?;
+        tx.upsert_voiceprints(&pid(ANA), lines)
+    })
+    .unwrap();
     assert_eq!(known_voice(&tmp, &lib, &[]), Some((MB.into(), 20.0, 24.0)));
     without_index(&lib);
     assert_eq!(known_voice(&tmp, &lib, &[]), Some((MB.into(), 20.0, 24.0)));
