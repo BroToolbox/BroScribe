@@ -21,7 +21,7 @@ use broscribe_platform::{
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::backend::{Backend, GoogleCalendar};
+use crate::backend::{Backend, GoogleCalendar, GoogleConditionalCache};
 use crate::config::{
     GOOGLE_DIRECTORY_READONLY, admin_controlled_scopes, directory_requested, edit_client_id, scopes,
 };
@@ -190,6 +190,71 @@ struct Grant {
     scopes: Vec<String>,
     calendars: Vec<String>,
     calendar_fence: u64,
+    last_refresh_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RefreshMode {
+    /// Before an API call: refresh only when the access token is expired or within 5 minutes of expiry.
+    IfStale,
+    /// Background daily keep-alive: refresh only when the last refresh is missing or >= 24h old.
+    Daily,
+    /// After an API 401: force a refresh unless another caller already rotated credentials.
+    Forced,
+}
+
+/// Private on-disk layout of `integrations/google/calendar.json`: `CalendarCache` plus
+/// generation-, selection-, fence- and window-scoped per-calendar ETags for conditional
+/// `If-None-Match` reads. Callers that deserialize `CalendarCache` directly ignore
+/// `google_sync` transparently, and older files without it deserialize with `None`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct GoogleCalendarCacheFile {
+    #[serde(default)]
+    events: Vec<CalendarEvent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    google_sync: Option<GoogleSyncCache>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct GoogleSyncCache {
+    generation: u64,
+    selection_generation: u64,
+    calendar_fence: u64,
+    window_min: DateTime<Utc>,
+    window_max: DateTime<Utc>,
+    /// Per-calendar HTTP `ETag` from single-page `events.list` responses.
+    etags: BTreeMap<String, String>,
+    /// Calendar ID owning each entry in `events` (1:1 by index).
+    event_calendars: Vec<String>,
+}
+
+fn floor_utc_hour(t: DateTime<Utc>) -> DateTime<Utc> {
+    let secs = t.timestamp().div_euclid(3600) * 3600;
+    DateTime::from_timestamp(secs, 0).unwrap_or(t)
+}
+
+fn ceil_utc_hour(t: DateTime<Utc>) -> DateTime<Utc> {
+    if t.timestamp().rem_euclid(3600) == 0 && t.timestamp_subsec_nanos() == 0 {
+        t
+    } else {
+        floor_utc_hour(t)
+            .checked_add_signed(chrono::Duration::hours(1))
+            .unwrap_or(t)
+    }
+}
+
+/// Snaps a Google calendar sync window `[from, to]` outward to UTC hour boundaries so
+/// repeated syncs within the same hour request identical `timeMin`/`timeMax` URLs and
+/// hit `304 Not Modified` while preserving full coverage of `[from, to]`.
+pub(crate) fn snap_google_window(
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+) -> (DateTime<Utc>, DateTime<Utc>) {
+    if to <= from {
+        (from, to)
+    } else {
+        (floor_utc_hour(from), ceil_utc_hour(to))
+    }
 }
 
 impl Grant {
@@ -1398,6 +1463,7 @@ impl Integrations {
                 scopes: s.scopes.clone(),
                 calendars: s.native_calendar_ids.clone(),
                 calendar_fence: s.calendar_fence,
+                last_refresh_at: s.last_refresh_at,
             })
         })
     }
@@ -1430,15 +1496,31 @@ impl Integrations {
         Ok(())
     }
 
-    fn access(&self, id: IntegrationId, force: bool) -> Result<Grant> {
+    fn access(&self, id: IntegrationId, mode: RefreshMode) -> Result<Grant> {
         let original = self.snapshot(id)?;
-        if !force && original.tokens.is_fresh(Utc::now().timestamp()) {
-            return Ok(original);
+        let now = Utc::now();
+        match mode {
+            RefreshMode::IfStale if original.tokens.is_fresh(now.timestamp()) => {
+                return Ok(original);
+            }
+            RefreshMode::Daily
+                if original
+                    .last_refresh_at
+                    .is_some_and(|t| now.signed_duration_since(t).num_seconds() < DAY) =>
+            {
+                return Ok(original);
+            }
+            _ => {}
         }
-        self.refresh_access(id, force, original)
+        self.refresh_access(id, mode, original)
     }
 
-    fn refresh_access(&self, id: IntegrationId, force: bool, original: Grant) -> Result<Grant> {
+    fn refresh_access(
+        &self,
+        id: IntegrationId,
+        mode: RefreshMode,
+        original: Grant,
+    ) -> Result<Grant> {
         let c = &self.coordinators[&id];
         let _single_flight = c.refresh.lock().unwrap_or_else(|e| e.into_inner());
         let _lease = FileLock::acquire(
@@ -1449,8 +1531,13 @@ impl Integrations {
         if current.generation != original.generation {
             return Err(IntegrationError::Superseded(id.to_string()));
         }
+        let now = Utc::now();
         if current.tokens != original.tokens
-            || (!force && current.tokens.is_fresh(Utc::now().timestamp()))
+            || (mode == RefreshMode::IfStale && current.tokens.is_fresh(now.timestamp()))
+            || (mode == RefreshMode::Daily
+                && current
+                    .last_refresh_at
+                    .is_some_and(|t| now.signed_duration_since(t).num_seconds() < DAY))
         {
             return Ok(current);
         }
@@ -1474,14 +1561,19 @@ impl Integrations {
         };
         match result {
             Ok(tokens) => {
+                let refreshed_at = Utc::now();
                 self.state_tx(id, |tx| {
                     Self::fence(id, current.generation, &tx.s)?;
                     self.replace_credential(tx, &tokens, google_secret_version())?;
-                    tx.s.last_refresh_at = Some(Utc::now());
+                    tx.s.last_refresh_at = Some(refreshed_at);
                     tx.persist()?;
                     self.recover_secrets(tx, false)
                 })?;
-                Ok(Grant { tokens, ..current })
+                Ok(Grant {
+                    tokens,
+                    last_refresh_at: Some(refreshed_at),
+                    ..current
+                })
             }
             Err(IntegrationError::ReauthRequired(_)) => {
                 self.reauth(id, current.generation)?;
@@ -1498,14 +1590,14 @@ impl Integrations {
         id: IntegrationId,
         request: impl Fn(&Grant, &str) -> Result<T>,
     ) -> Result<(Grant, Result<T>)> {
-        let original = self.access(id, false)?;
+        let original = self.access(id, RefreshMode::IfStale)?;
         let result = request(&original, &original.tokens.access_token);
         if !matches!(result, Err(IntegrationError::ReauthRequired(_))) {
             return Ok((original, result));
         }
         // Reuse the rejected snapshot so a concurrent rotation is not refreshed twice,
         // and a replacement account cannot receive a request intended for the old one.
-        let grant = self.refresh_access(id, true, original)?;
+        let grant = self.refresh_access(id, RefreshMode::Forced, original)?;
         let result = request(&grant, &grant.tokens.access_token);
         if matches!(result, Err(IntegrationError::ReauthRequired(_))) {
             self.reauth(id, grant.generation)?;
@@ -1535,8 +1627,10 @@ impl Integrations {
         }
     }
 
-    /// Call from the daemon's timer. Refreshes before expiry and at least daily while active;
-    /// never opens a browser. Delivers pending reauth notifications once; signed-out accounts
+    /// Call from the daemon's timer. Sends at most one quiet daily refresh (when the last
+    /// refresh is missing or at least 24 hours old) while active so sliding refresh-token
+    /// windows survive idle days; API calls still refresh lazily within 5 minutes of expiry.
+    /// Never opens a browser. Delivers pending reauth notifications once; signed-out accounts
     /// stay quiet. Works from the durable state, not the status projection: an account issued
     /// to another client than this facade's (a stale facade, or an edit awaiting retirement)
     /// is never refreshed or retired from here; a legacy account without a recorded client
@@ -1568,7 +1662,10 @@ impl Integrations {
         let daily = state
             .last_refresh_at
             .is_none_or(|t| Utc::now().signed_duration_since(t).num_seconds() >= DAY);
-        self.access(id, daily).map(|_| ())
+        if !daily {
+            return Ok(());
+        }
+        self.access(id, RefreshMode::Daily).map(|_| ())
     }
 
     fn backend<'a>(
@@ -1670,18 +1767,21 @@ impl Integrations {
             })?;
             return Ok(CalendarCache::default());
         }
+        let (window_min, window_max) = snap_google_window(from, to);
         let settings = self.config.settings(id);
         let backend = self.backend(id, &settings)?;
         let read_selection = |grant: &Grant| {
+            let conditional = self.load_google_conditional_cache(id, grant, window_min, window_max);
             backend.calendar(
                 &grant.tokens.access_token,
                 &grant.calendars,
                 grant.calendar_stamp(),
-                from,
-                to,
+                window_min,
+                window_max,
+                &conditional,
             )
         };
-        let mut grant = self.access(id, false)?;
+        let mut grant = self.access(id, RefreshMode::IfStale)?;
         let result = match read_selection(&grant) {
             // The access token was rejected, not necessarily the refresh token. Losses were
             // answered under an accepted token: they leave the selection before refreshing.
@@ -1691,7 +1791,7 @@ impl Integrations {
                 }
                 // Reuse the rejected snapshot so a concurrent rotation is not refreshed
                 // twice; the refreshed grant carries the selection as it stands now.
-                grant = self.refresh_access(id, true, grant)?;
+                grant = self.refresh_access(id, RefreshMode::Forced, grant)?;
                 match read_selection(&grant) {
                     Ok(retried) if retried.rejected() => {
                         self.fail_google_read(id, &grant, &retried.lost)?;
@@ -1718,19 +1818,42 @@ impl Integrations {
             self.fail_google_read(id, &grant, &read.lost)?;
             return Err(error);
         }
-        let mut cache = CalendarCache {
-            events: read.events,
-        };
-        cache.prune(Utc::now());
+        let cutoff = Utc::now() - chrono::Duration::days(30);
+        let mut events = Vec::with_capacity(read.events.len());
+        let mut event_calendars = Vec::with_capacity(read.event_calendars.len());
+        for (event, calendar_id) in read.events.into_iter().zip(read.event_calendars) {
+            if event.end >= cutoff {
+                events.push(event);
+                event_calendars.push(calendar_id);
+            }
+        }
+        let mut etags = read.etags;
         self.state_tx(id, |tx| {
             Self::fence_google_read(id, &grant, &tx.s)?;
-            if !read.lost.is_empty() {
+            let live = if !read.lost.is_empty() {
                 let live = Self::withdraw_google_calendars(tx, &grant, &read.lost)?;
-                for event in &mut cache.events {
+                for event in &mut events {
                     event.google = Some(live);
                 }
-            }
-            write_json_private_if_changed(&tx.dir.join(CALENDAR_FILE), &cache)?;
+                etags.retain(|calendar_id, _| tx.s.native_calendar_ids.contains(calendar_id));
+                live
+            } else {
+                grant.calendar_stamp()
+            };
+            let google_sync = (!etags.is_empty()).then_some(GoogleSyncCache {
+                generation: live.generation,
+                selection_generation: live.selection_generation,
+                calendar_fence: tx.s.calendar_fence,
+                window_min,
+                window_max,
+                etags,
+                event_calendars,
+            });
+            let cache_file = GoogleCalendarCacheFile {
+                events: events.clone(),
+                google_sync,
+            };
+            write_json_private_if_changed(&tx.dir.join(CALENDAR_FILE), &cache_file)?;
             tx.s.capabilities.calendar = if tx.s.native_calendar_ids.is_empty() {
                 Capability::NotRequested
             } else {
@@ -1739,7 +1862,62 @@ impl Integrations {
             tx.s.last_sync = Some(Utc::now());
             Ok(())
         })?;
-        Ok(cache)
+        Ok(CalendarCache { events })
+    }
+
+    /// Loads per-calendar ETags and cached events from the private Google calendar copy
+    /// only when the account generation, selection generation, denial fence and snapped
+    /// sync window all match `grant` exactly. Unreadable or mismatched copies return empty
+    /// (failing closed to a full unconditional GET).
+    fn load_google_conditional_cache(
+        &self,
+        id: IntegrationId,
+        grant: &Grant,
+        window_min: DateTime<Utc>,
+        window_max: DateTime<Utc>,
+    ) -> GoogleConditionalCache {
+        let path = account_dir(&self.data_dir, id).join(CALENDAR_FILE);
+        let Ok(Some(file)) = read_json_opt::<GoogleCalendarCacheFile>(&path) else {
+            return GoogleConditionalCache::default();
+        };
+        let Some(sync) = file.google_sync else {
+            return GoogleConditionalCache::default();
+        };
+        let stamp = grant.calendar_stamp();
+        if sync.generation != stamp.generation
+            || sync.selection_generation != stamp.selection_generation
+            || sync.calendar_fence != grant.calendar_fence
+            || sync.window_min != window_min
+            || sync.window_max != window_max
+            || sync.event_calendars.len() != file.events.len()
+        {
+            return GoogleConditionalCache::default();
+        }
+        if file
+            .events
+            .iter()
+            .any(|e| e.integration != id || e.google != Some(stamp))
+        {
+            return GoogleConditionalCache::default();
+        }
+        let mut out = GoogleConditionalCache::default();
+        for (calendar_id, etag) in sync.etags {
+            if !etag.is_empty() && grant.calendars.contains(&calendar_id) {
+                out.etags.insert(calendar_id, etag);
+            }
+        }
+        if out.etags.is_empty() {
+            return out;
+        }
+        for (event, calendar_id) in file.events.into_iter().zip(sync.event_calendars) {
+            if out.etags.contains_key(&calendar_id) {
+                out.events_by_calendar
+                    .entry(calendar_id)
+                    .or_default()
+                    .push(event);
+            }
+        }
+        out
     }
 
     /// The read under `grant` failed. While its selection and calendar fence still stand,
@@ -1884,6 +2062,25 @@ impl Integrations {
     /// Searches the Google Workspace directory. Requires the directory scope in the stored
     /// grant; publication rechecks the current configuration and grant.
     pub fn directory(&self, id: IntegrationId, query: &str) -> Result<Vec<DirectoryPerson>> {
+        self.directory_with(id, query, false)
+    }
+
+    /// Bounded exact-email Google Workspace directory lookup (used for standalone photo
+    /// caching): smaller page size and stops paginating once an exact match is found.
+    pub fn directory_for_email(
+        &self,
+        id: IntegrationId,
+        email: &str,
+    ) -> Result<Vec<DirectoryPerson>> {
+        self.directory_with(id, email, true)
+    }
+
+    fn directory_with(
+        &self,
+        id: IntegrationId,
+        query: &str,
+        exact_email: bool,
+    ) -> Result<Vec<DirectoryPerson>> {
         if id.is_graph() {
             return Err(service_error(
                 "account_required",
@@ -1902,7 +2099,11 @@ impl Integrations {
                     "directory access was not granted at sign-in; sign in again to grant it",
                 ));
             }
-            backend.directory(token, query)
+            if exact_email {
+                backend.directory_for_email(token, query)
+            } else {
+                backend.directory(token, query)
+            }
         })?;
         let current = IntegrationsConfig::load_settings(&self.data_dir, id)?;
         self.state(id, |_, s| {

@@ -212,22 +212,58 @@ fn provider_contexts() -> impl Iterator<Item = IntegrationId> {
         .filter(|id| id.is_native_calendar() || *id == IntegrationId::Google)
 }
 
-/// A failing account is retried after 2, 4, 8 … minutes, at most hourly, rather
-/// than on every one-minute maintenance tick; a forced (user) sync ignores it.
-/// The backoff belongs to one sign-in: a new account generation (re-sign-in or
-/// replacement) or a configuration reload starts afresh.
+/// A transiently failing account is retried after 2, 4, 8 … minutes, at most hourly,
+/// rather than on every one-minute maintenance tick; a forced (user) sync ignores it.
+/// Permanent denials (HTTP 403 / `Denied` routes with no transient failure) do not enter
+/// the hourly retry loop and instead wait for the normal 24-hour daily sync (`daily_only`).
+/// Either cooldown belongs to one sign-in and selection: a new generation, selection
+/// generation or configuration reload starts afresh.
 #[derive(Clone, Copy)]
 struct SyncFailure {
     generation: u64,
     selection_generation: u64,
     last_sync_attempt: chrono::DateTime<chrono::Utc>,
     failures: u32,
+    daily_only: bool,
 }
 impl SyncFailure {
     fn retry_at(self) -> chrono::DateTime<chrono::Utc> {
+        if self.daily_only {
+            return self.last_sync_attempt + chrono::Duration::days(1);
+        }
         let minutes = 1i64 << self.failures.min(6);
         self.last_sync_attempt + chrono::Duration::minutes(minutes.min(60))
     }
+}
+
+#[derive(Clone, Copy)]
+enum SyncDisposition {
+    Clear,
+    Exponential {
+        generation: u64,
+        selection_generation: u64,
+    },
+    DailyWait {
+        generation: u64,
+        selection_generation: u64,
+    },
+}
+
+fn is_transient_sync_error(error: &broscribe_integrations::IntegrationError) -> bool {
+    matches!(
+        error,
+        broscribe_integrations::IntegrationError::Transient(_)
+            | broscribe_integrations::IntegrationError::Timeout
+            | broscribe_integrations::IntegrationError::Core(broscribe_core::Error::LibraryBusy(_))
+    )
+}
+
+fn is_transient_target_outcome(outcome: &broscribe_integrations::CalendarTargetOutcome) -> bool {
+    matches!(
+        outcome,
+        broscribe_integrations::CalendarTargetOutcome::Error { code }
+            if matches!(code.as_str(), "transient" | "timeout" | "library_busy")
+    )
 }
 
 fn sign_in_notice(request: broscribe_integrations::ReauthNotification) -> NotificationRequest {
@@ -497,7 +533,7 @@ impl IntegrationMaintenance for AccountMaintenance {
                 }
                 let failure = failures.get(&context);
                 (
-                    failure.is_some(),
+                    failure.is_some_and(|failure| !failure.daily_only),
                     failure.is_some_and(|failure| now < failure.retry_at()),
                 )
             };
@@ -505,7 +541,7 @@ impl IntegrationMaintenance for AccountMaintenance {
                 let result = match &context {
                     SyncContext::Provider(id) => service
                         .sync_calendar(*id, from, to)
-                        .map(|events| (SyncRow::provider(*id, events), true)),
+                        .map(|events| (SyncRow::provider(*id, events), SyncDisposition::Clear)),
                     SyncContext::Account(account) => {
                         service.sync_account(account, from, to).map(|outcome| {
                             use broscribe_integrations::{
@@ -521,20 +557,36 @@ impl IntegrationMaintenance for AccountMaintenance {
                                     );
                                 }
                             }
-                            let complete = matches!(
+                            let disposition = if matches!(
                                 outcome.outcome,
                                 AccountSyncOutcome::Available | AccountSyncOutcome::NoSelection
-                            );
-                            (SyncRow::Account(outcome), complete)
+                            ) {
+                                SyncDisposition::Clear
+                            } else if outcome
+                                .targets
+                                .iter()
+                                .any(|t| is_transient_target_outcome(&t.outcome))
+                            {
+                                SyncDisposition::Exponential {
+                                    generation: outcome.generation,
+                                    selection_generation: outcome.selection_generation,
+                                }
+                            } else {
+                                SyncDisposition::DailyWait {
+                                    generation: outcome.generation,
+                                    selection_generation: outcome.selection_generation,
+                                }
+                            };
+                            (SyncRow::Account(outcome), disposition)
                         })
                     }
                 };
-                let complete = match result {
-                    Ok((row, complete)) => {
+                let disposition = match result {
+                    Ok((row, disposition)) => {
                         if report_requested {
                             results.push(row);
                         }
-                        complete
+                        disposition
                     }
                     Err(error) => {
                         if report_requested {
@@ -546,24 +598,88 @@ impl IntegrationMaintenance for AccountMaintenance {
                             });
                         }
                         tracing::warn!(code = error.code(), "calendar sync failed");
+                        let disposition = if matches!(
+                            error,
+                            broscribe_integrations::IntegrationError::Superseded(_)
+                        ) {
+                            SyncDisposition::Clear
+                        } else if id.is_native_calendar() || is_transient_sync_error(&error) {
+                            SyncDisposition::Exponential {
+                                generation: state.generation,
+                                selection_generation,
+                            }
+                        } else {
+                            // A Google account-wide denial bumps `selection_generation` when
+                            // transitioning to `Denied`; capture the post-denial fence so the
+                            // next minute tick does not treat that bump as a fresh selection.
+                            let (generation, sel_gen) = match (&context, &error) {
+                                (
+                                    SyncContext::Provider(provider_id),
+                                    broscribe_integrations::IntegrationError::Forbidden(_),
+                                ) => service
+                                    .state(*provider_id)
+                                    .map(|s| (s.generation, s.selection_generation))
+                                    .unwrap_or((state.generation, selection_generation)),
+                                _ => (state.generation, selection_generation),
+                            };
+                            SyncDisposition::DailyWait {
+                                generation,
+                                selection_generation: sel_gen,
+                            }
+                        };
                         if selected.is_some() && id != IntegrationId::MicrosoftGraph {
                             requested_provider_error = Some(public_error(error));
                         }
-                        false
+                        disposition
                     }
                 };
-                if complete {
-                    lock(&self.sync_failures).remove(&context);
-                } else {
-                    let mut failures = lock(&self.sync_failures);
-                    let failure = failures.entry(context).or_insert(SyncFailure {
-                        generation: state.generation,
+                match disposition {
+                    SyncDisposition::Clear => {
+                        lock(&self.sync_failures).remove(&context);
+                    }
+                    SyncDisposition::Exponential {
+                        generation,
                         selection_generation,
-                        last_sync_attempt: now,
-                        failures: 0,
-                    });
-                    failure.last_sync_attempt = now;
-                    failure.failures = failure.failures.saturating_add(1);
+                    } => {
+                        let mut failures = lock(&self.sync_failures);
+                        match failures.get_mut(&context) {
+                            Some(failure)
+                                if !failure.daily_only
+                                    && failure.generation == generation
+                                    && failure.selection_generation == selection_generation =>
+                            {
+                                failure.last_sync_attempt = now;
+                                failure.failures = failure.failures.saturating_add(1);
+                            }
+                            _ => {
+                                failures.insert(
+                                    context,
+                                    SyncFailure {
+                                        generation,
+                                        selection_generation,
+                                        last_sync_attempt: now,
+                                        failures: 1,
+                                        daily_only: false,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    SyncDisposition::DailyWait {
+                        generation,
+                        selection_generation,
+                    } => {
+                        lock(&self.sync_failures).insert(
+                            context,
+                            SyncFailure {
+                                generation,
+                                selection_generation,
+                                last_sync_attempt: now,
+                                failures: 1,
+                                daily_only: true,
+                            },
+                        );
+                    }
                 }
             }
         }
@@ -703,7 +819,7 @@ pub(crate) async fn run(shared: Arc<Shared>) {
         tokio::select! {
             () = shared.shutdown.wait() => return,
             () = shared.integration_kick.notified() => {},
-            // Service refreshes within its five-minute expiry margin and daily.
+            // Background keep-alive sends at most one quiet daily refresh; API calls refresh within 5 minutes of expiry.
             () = tokio::time::sleep(shared.cfg.integrations_every) => {},
         }
     }
@@ -3512,5 +3628,364 @@ mod tests {
             events: vec![cache.events[0].clone(), twin],
         };
         assert!(expected_roster(&tied, now - chrono::Duration::minutes(1), now, None).is_empty());
+    }
+
+    #[test]
+    fn permanent_denied_microsoft_partial_and_denied_outcomes_do_not_retry_hourly() {
+        use broscribe_integrations::{
+            AccountSyncOutcome, CalendarTargetOutcome, CalendarTargetResult,
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let start = chrono::DateTime::parse_from_rfc3339("2026-12-11T10:00:00Z")
+            .unwrap()
+            .to_utc();
+        let clock = Arc::new(Mutex::new(start));
+
+        struct DeniedVsTransientAccounts {
+            accounts: Mutex<BTreeMap<AccountRef, broscribe_integrations::MicrosoftAccount>>,
+            attempts: Mutex<BTreeMap<AccountRef, usize>>,
+            clock: Arc<Mutex<chrono::DateTime<chrono::Utc>>>,
+        }
+        impl AccountService for DeniedVsTransientAccounts {
+            fn keep_alive(&self, _: IntegrationId) -> broscribe_integrations::Result<()> {
+                Ok(())
+            }
+            fn state(
+                &self,
+                _: IntegrationId,
+            ) -> broscribe_integrations::Result<broscribe_integrations::AccountState> {
+                Ok(broscribe_integrations::AccountState::default())
+            }
+            fn sync_calendar(
+                &self,
+                _: IntegrationId,
+                _: chrono::DateTime<chrono::Utc>,
+                _: chrono::DateTime<chrono::Utc>,
+            ) -> broscribe_integrations::Result<usize> {
+                Ok(0)
+            }
+            fn native_calendar(
+                &self,
+                _: CalendarProvider,
+                _: SystemCalendarAction,
+            ) -> broscribe_integrations::Result<IntegrationStatus> {
+                no_system_calendar()
+            }
+            fn native_generation(
+                &self,
+                _: CalendarProvider,
+            ) -> broscribe_integrations::Result<Option<u64>> {
+                no_system_calendar()
+            }
+            fn calendar_generation(
+                &self,
+                _: IntegrationId,
+            ) -> broscribe_integrations::Result<Option<u64>> {
+                no_system_calendar()
+            }
+            fn google_authority(
+                &self,
+            ) -> broscribe_integrations::Result<Option<GoogleCalendarStamp>> {
+                Ok(None)
+            }
+            fn list_accounts(
+                &self,
+            ) -> broscribe_integrations::Result<Vec<broscribe_integrations::MicrosoftAccount>>
+            {
+                Ok(lock(&self.accounts).values().cloned().collect())
+            }
+            fn keep_account_alive(&self, _: &AccountRef) -> broscribe_integrations::Result<()> {
+                Ok(())
+            }
+            fn sync_account(
+                &self,
+                account: &AccountRef,
+                _: chrono::DateTime<chrono::Utc>,
+                _: chrono::DateTime<chrono::Utc>,
+            ) -> broscribe_integrations::Result<broscribe_integrations::AccountCalendarSync>
+            {
+                *lock(&self.attempts).entry(account.clone()).or_default() += 1;
+                let now = *lock(&self.clock);
+                let mut accounts = lock(&self.accounts);
+                let state = accounts.get_mut(account).unwrap();
+                state.last_sync = Some(now);
+                // Simulate commit_account_sync bumping selection_generation on first denial.
+                if *account == remote_ref('a') && state.selection_generation == 1 {
+                    state.selection_generation = 2;
+                }
+                let outcome = if *account == remote_ref('b') {
+                    AccountSyncOutcome::Denied
+                } else {
+                    AccountSyncOutcome::Partial
+                };
+                Ok(broscribe_integrations::AccountCalendarSync {
+                    account: account.clone(),
+                    generation: state.generation,
+                    selection_generation: state.selection_generation,
+                    outcome,
+                    targets: state.target_results.clone(),
+                    routes: Vec::new(),
+                    event_count: 1,
+                })
+            }
+            fn account_authority(
+                &self,
+                _: &AccountRef,
+            ) -> broscribe_integrations::Result<Option<AccountAuthority>> {
+                Ok(None)
+            }
+            fn cached_account_calendar(
+                &self,
+                _: &AccountRef,
+            ) -> broscribe_integrations::Result<broscribe_integrations::CalendarCache> {
+                Ok(Default::default())
+            }
+        }
+
+        let make_account = |ch: char, targets: Vec<CalendarTargetResult>| {
+            let account = remote_ref(ch);
+            let mut base = remote_fixture(start)
+                .accounts
+                .into_inner()
+                .unwrap()
+                .remove(&remote_ref('a'))
+                .unwrap();
+            base.account = account.clone();
+            base.generation = 1;
+            base.selection_generation = 1;
+            base.last_sync = None;
+            base.access_error = None;
+            base.target_results = targets;
+            (account, base)
+        };
+        let mut map = BTreeMap::new();
+        // A: Partial with Available + permanent Denied (NO transient route error)
+        map.extend([make_account(
+            'a',
+            vec![
+                CalendarTargetResult {
+                    target: own_target("healthy"),
+                    outcome: CalendarTargetOutcome::Available { event_count: 1 },
+                },
+                CalendarTargetResult {
+                    target: own_target("revoked"),
+                    outcome: CalendarTargetOutcome::Denied {
+                        code: "forbidden".into(),
+                    },
+                },
+            ],
+        )]);
+        // B: All routes permanently Denied
+        map.extend([make_account(
+            'b',
+            vec![CalendarTargetResult {
+                target: own_target("revoked"),
+                outcome: CalendarTargetOutcome::Denied {
+                    code: "insufficient_grant".into(),
+                },
+            }],
+        )]);
+        // C: Partial with a transient route error -> MUST still retry with exponential backoff!
+        map.extend([make_account(
+            'c',
+            vec![
+                CalendarTargetResult {
+                    target: own_target("healthy"),
+                    outcome: CalendarTargetOutcome::Available { event_count: 1 },
+                },
+                CalendarTargetResult {
+                    target: own_target("flaky"),
+                    outcome: CalendarTargetOutcome::Error {
+                        code: "transient".into(),
+                    },
+                },
+            ],
+        )]);
+
+        let svc = Arc::new(DeniedVsTransientAccounts {
+            accounts: Mutex::new(map),
+            attempts: Mutex::new(BTreeMap::new()),
+            clock: clock.clone(),
+        });
+        let mut maintenance = AccountMaintenance::new(
+            tmp.path().to_path_buf(),
+            Arc::new(broscribe_platform::fakes::FakeSecretStore::default()),
+            Arc::new(broscribe_platform::fakes::FakeBrowserLauncher::default()),
+        );
+        *lock(&maintenance.service) = Some(svc.clone());
+        maintenance.now = Arc::new({
+            let clock = clock.clone();
+            move || *lock(&clock)
+        });
+        let count = |ch: char| {
+            lock(&svc.attempts)
+                .get(&remote_ref(ch))
+                .copied()
+                .unwrap_or(0)
+        };
+        let tick = |minutes: i64| {
+            *lock(&clock) = start + chrono::Duration::minutes(minutes);
+            maintenance.sync(None, false).unwrap();
+        };
+
+        // Run ticks across nearly 24 hours: 0, 1, 2, 6, 14, 30, 62, 122, 182, 720, 1439 min.
+        for mins in [0, 1, 2, 6, 14, 30, 62, 122, 182, 720, 1439] {
+            tick(mins);
+        }
+        assert_eq!(
+            count('a'),
+            1,
+            "partial-denied account must not retry hourly"
+        );
+        assert_eq!(count('b'), 1, "fully-denied account must not retry hourly");
+        assert!(
+            count('c') >= 8,
+            "partial account with transient error must continue exponential retry (got {})",
+            count('c')
+        );
+
+        // At 24 hours (1440 min), normal daily sync runs once for A and B.
+        tick(1440);
+        assert_eq!(count('a'), 2);
+        assert_eq!(count('b'), 2);
+        tick(1500);
+        assert_eq!(count('a'), 2);
+        assert_eq!(count('b'), 2);
+
+        // Changing selection_generation immediately resets A's daily wait.
+        lock(&svc.accounts)
+            .get_mut(&remote_ref('a'))
+            .unwrap()
+            .selection_generation += 1;
+        lock(&svc.accounts)
+            .get_mut(&remote_ref('a'))
+            .unwrap()
+            .last_sync = None;
+        tick(1501);
+        assert_eq!(count('a'), 3);
+        assert_eq!(count('b'), 2);
+
+        // Explicit forced sync ignores daily wait for all accounts.
+        maintenance.sync(Some("microsoft-graph"), true).unwrap();
+        assert_eq!(count('a'), 4);
+        assert_eq!(count('b'), 3);
+    }
+
+    #[test]
+    fn permanent_denied_google_403_waits_for_daily_sync_and_resets_on_reselect_or_force() {
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+        let tmp = tempfile::tempdir().unwrap();
+        let start = chrono::DateTime::parse_from_rfc3339("2026-12-11T10:00:00Z")
+            .unwrap()
+            .to_utc();
+        let clock = Arc::new(Mutex::new(start));
+
+        struct DeniedGoogle {
+            calls: AtomicUsize,
+            generation: AtomicU64,
+            selection_generation: AtomicU64,
+        }
+        impl AccountService for DeniedGoogle {
+            no_remote_accounts!();
+            fn keep_alive(&self, _: IntegrationId) -> broscribe_integrations::Result<()> {
+                Ok(())
+            }
+            fn state(
+                &self,
+                id: IntegrationId,
+            ) -> broscribe_integrations::Result<broscribe_integrations::AccountState> {
+                Ok(broscribe_integrations::AccountState {
+                    status: if id == IntegrationId::Google {
+                        AccountStatus::Active
+                    } else {
+                        AccountStatus::SignedOut
+                    },
+                    generation: self.generation.load(Ordering::SeqCst),
+                    selection_generation: self.selection_generation.load(Ordering::SeqCst),
+                    // deny_google_calendar clears last_sync to None!
+                    last_sync: None,
+                    ..Default::default()
+                })
+            }
+            fn sync_calendar(
+                &self,
+                _: IntegrationId,
+                _: chrono::DateTime<chrono::Utc>,
+                _: chrono::DateTime<chrono::Utc>,
+            ) -> broscribe_integrations::Result<usize> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                // First denial transitions to Denied and bumps selection_generation 0 -> 1.
+                if n == 0 {
+                    self.selection_generation.store(1, Ordering::SeqCst);
+                }
+                Err(broscribe_integrations::IntegrationError::Forbidden(
+                    "google".into(),
+                ))
+            }
+            fn native_calendar(
+                &self,
+                _: CalendarProvider,
+                _: SystemCalendarAction,
+            ) -> broscribe_integrations::Result<IntegrationStatus> {
+                no_system_calendar()
+            }
+            fn native_generation(
+                &self,
+                _: CalendarProvider,
+            ) -> broscribe_integrations::Result<Option<u64>> {
+                no_system_calendar()
+            }
+            fn calendar_generation(
+                &self,
+                _: IntegrationId,
+            ) -> broscribe_integrations::Result<Option<u64>> {
+                no_system_calendar()
+            }
+            fn google_authority(
+                &self,
+            ) -> broscribe_integrations::Result<Option<GoogleCalendarStamp>> {
+                Ok(None)
+            }
+        }
+
+        let svc = Arc::new(DeniedGoogle {
+            calls: AtomicUsize::new(0),
+            generation: AtomicU64::new(1),
+            selection_generation: AtomicU64::new(0),
+        });
+        let mut maintenance = AccountMaintenance::new(
+            tmp.path().to_path_buf(),
+            Arc::new(broscribe_platform::fakes::FakeSecretStore::default()),
+            Arc::new(broscribe_platform::fakes::FakeBrowserLauncher::default()),
+        );
+        *lock(&maintenance.service) = Some(svc.clone());
+        maintenance.now = Arc::new({
+            let clock = clock.clone();
+            move || *lock(&clock)
+        });
+        let tick = |minutes: i64| {
+            *lock(&clock) = start + chrono::Duration::minutes(minutes);
+            maintenance.sync(None, false).unwrap();
+            svc.calls.load(Ordering::SeqCst)
+        };
+
+        assert_eq!(tick(0), 1);
+        for mins in [1, 2, 6, 60, 120, 720, 1439] {
+            assert_eq!(
+                tick(mins),
+                1,
+                "permanent Google 403 must not retry hourly (minute {mins})"
+            );
+        }
+        // Normal 24h daily sync runs once at minute 1440.
+        assert_eq!(tick(1440), 2);
+        assert_eq!(tick(1500), 2);
+        // Reselecting calendars bumps selection_generation -> immediate retry.
+        svc.selection_generation.store(2, Ordering::SeqCst);
+        assert_eq!(tick(1501), 3);
+        assert_eq!(tick(1560), 3);
+        // Explicit forced sync ignores daily wait.
+        assert!(maintenance.sync(Some("google"), true).is_err());
+        assert_eq!(svc.calls.load(Ordering::SeqCst), 4);
     }
 }

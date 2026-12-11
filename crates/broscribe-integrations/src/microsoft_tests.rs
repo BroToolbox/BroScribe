@@ -3,7 +3,7 @@ use super::*;
 
 const BASE_GRANTS: &str = "Calendars.Read User.Read User.ReadBasic.All";
 #[derive(Default)]
-struct Cloud {
+pub(super) struct Cloud {
     signin: Mutex<String>,
     grants: Mutex<String>,
     oauth_error: Mutex<Option<Value>>,
@@ -17,15 +17,15 @@ struct Cloud {
     /// Runs once while the next authorization code is being exchanged.
     on_exchange: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
-struct Accounts {
-    tmp: tempfile::TempDir,
-    secrets: Arc<FakeSecretStore>,
-    cloud: Arc<Cloud>,
-    service: Arc<Integrations>,
-    server: Server,
+pub(super) struct Accounts {
+    pub(super) tmp: tempfile::TempDir,
+    pub(super) secrets: Arc<FakeSecretStore>,
+    pub(super) cloud: Arc<Cloud>,
+    pub(super) service: Arc<Integrations>,
+    pub(super) server: Server,
 }
 /// A public sync answer and the copy the account serves after it.
-struct Synced {
+pub(super) struct Synced {
     sync: AccountCalendarSync,
     cache: CalendarCache,
 }
@@ -36,7 +36,7 @@ impl std::ops::Deref for Synced {
     }
 }
 impl Accounts {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let cloud = Arc::new(Cloud::default());
         *cloud.signin.lock().unwrap() = "a".into();
         *cloud.grants.lock().unwrap() = BASE_GRANTS.into();
@@ -146,11 +146,8 @@ impl Accounts {
                 }
                 return reply(200, json!({"value":state.events.lock().unwrap().clone()}));
             }
-            if r.target.ends_with("photo/$value") {
-                return Response {
-                    status: 200,
-                    body: format!("photo-{tenant}").into_bytes(),
-                };
+            if r.target.ends_with("photo/$value") || r.target.ends_with("photos/120x120/$value") {
+                return reply_bytes(200, format!("photo-{tenant}").into_bytes());
             }
             if r.target.starts_with("/directory/me/people?") {
                 return reply(
@@ -184,13 +181,17 @@ impl Accounts {
             server,
         }
     }
-    fn add(&self, tenant: &str) -> MicrosoftAccount {
+    pub(super) fn add(&self, tenant: &str) -> MicrosoftAccount {
         *self.cloud.signin.lock().unwrap() = tenant.into();
         self.service
             .add_account(IntegrationId::MicrosoftGraph, &LoginAttemptId::generate())
             .unwrap()
     }
-    fn select(&self, account: &MicrosoftAccount, targets: &[CalendarTarget]) -> MicrosoftAccount {
+    pub(super) fn select(
+        &self,
+        account: &MicrosoftAccount,
+        targets: &[CalendarTarget],
+    ) -> MicrosoftAccount {
         self.service
             .configure_calendars(
                 &account.account,
@@ -201,7 +202,7 @@ impl Accounts {
             .unwrap()
     }
     /// A sync through the public API, with the copy it published as the account serves it.
-    fn sync(&self, account: &AccountRef) -> Synced {
+    pub(super) fn sync(&self, account: &AccountRef) -> Synced {
         let sync = self
             .service
             .sync_account(
@@ -218,7 +219,7 @@ impl Accounts {
         let start = Utc::now();
         json!({"id":"same-event","iCalUId":"same-meeting","subject":"Synthetic planning","start":{"dateTime":start.to_rfc3339()},"end":{"dateTime":(start+Delta::hours(1)).to_rfc3339()},"attendees":[{"type":"required","emailAddress":{"name":"Example Reader","address":"reader@a.example.invalid"},"status":{"response":"accepted"}}]})
     }
-    fn expire(&self, account: &AccountRef) {
+    pub(super) fn expire(&self, account: &AccountRef) {
         let prefix = format!(
             "integration/microsoft-graph/accounts/{}/tokens/",
             account.account_id
@@ -231,6 +232,23 @@ impl Accounts {
         let mut token: Value = serde_json::from_str(value).unwrap();
         token["expires_at"] = json!(0);
         *value = token.to_string();
+    }
+    /// Ages `last_refresh_at` past 24 hours (and expires the access token) so the next
+    /// daily `keep_account_alive` pass performs its quiet refresh.
+    fn age_refresh(&self, account: &AccountRef) {
+        self.expire(account);
+        let registry_path =
+            account_dir(self.tmp.path(), IntegrationId::MicrosoftGraph).join("accounts.json");
+        let mut registry: Value =
+            serde_json::from_slice(&std::fs::read(&registry_path).unwrap()).unwrap();
+        let slot = registry["accounts"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|slot| slot["view"]["account"]["account_id"] == json!(account.account_id))
+            .unwrap();
+        slot["view"]["last_refresh_at"] = json!((Utc::now() - Delta::days(2)).to_rfc3339());
+        write_json_private(&registry_path, &registry).unwrap();
     }
 }
 fn own() -> CalendarTarget {
@@ -602,7 +620,7 @@ fn blocked_refresh_preserves_private_state_but_cannot_authorize_cached_evidence_
     let b = h.select(&b, &[own()]);
     h.sync(&a.account);
     h.sync(&b.account);
-    h.expire(&a.account);
+    h.age_refresh(&a.account);
     let secrets = h.secrets.secrets.lock().unwrap().clone();
     *h.cloud.oauth_error.lock().unwrap() =
         Some(json!({"error":"invalid_grant","error_codes":[53003]}));
@@ -733,7 +751,7 @@ fn a_direct_sync_of_an_account_needing_reconnect_or_removed_is_not_superseded() 
     let b = h.select(&b, &[own()]);
     h.sync(&a.account);
     h.sync(&b.account);
-    h.expire(&a.account);
+    h.age_refresh(&a.account);
     *h.cloud.oauth_error.lock().unwrap() = Some(json!({"error":"invalid_grant"}));
     assert!(h.service.keep_account_alive(&a.account).is_err());
     *h.cloud.oauth_error.lock().unwrap() = None;
@@ -860,7 +878,7 @@ fn finish_callback(url: &str) {
         query["redirect_uri"],
         build_query(&[("state", &query["state"]), ("code", "synthetic-code")])
     );
-    Http::new().get(&callback, None, &[], &[]).unwrap();
+    Http::new().get(&callback, None, &[], &[], None).unwrap();
 }
 
 #[test]
@@ -903,7 +921,7 @@ fn overlapping_signins_have_independent_attempts_and_reverse_completion_keeps_bo
 fn expired_refresh_is_single_flight_and_stale_facades_never_borrow_new_client_credentials() {
     let h = Accounts::new();
     let a = h.add("a");
-    h.expire(&a.account);
+    h.age_refresh(&a.account);
     let other = Arc::new(facade(
         h.tmp.path(),
         IntegrationId::MicrosoftGraph,
@@ -1533,7 +1551,7 @@ fn a_delayed_refresh_cannot_resurrect_a_removed_account_or_touch_another_tenant(
     let h = Accounts::new();
     let a = h.add("a");
     let b = h.add("b");
-    h.expire(&a.account);
+    h.age_refresh(&a.account);
     let (entered_tx, entered_rx) = std::sync::mpsc::channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel();
     *h.cloud.refresh_pause.lock().unwrap() = Some((entered_tx, release_rx));

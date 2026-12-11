@@ -139,7 +139,7 @@ fn a_sign_in_cancelled_before_its_callback_closes_the_listener_and_keeps_the_wor
         query["redirect_uri"],
         build_query(&[("state", &query["state"]), ("code", "synthetic-late-code")])
     );
-    assert!(Http::new().get(&late, None, &[], &[]).is_err());
+    assert!(Http::new().get(&late, None, &[], &[], None).is_err());
     assert!(
         server
             .requests

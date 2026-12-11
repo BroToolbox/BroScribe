@@ -5,9 +5,13 @@ use crate::{
     VerifiedMicrosoftIdentity,
 };
 
-/// The Graph event properties BroScribe reads; bodies, locations and attachments are never
-/// requested.
-const GRAPH_EVENT_SELECT: &str = "id,subject,start,end,isCancelled,isAllDay,sensitivity,responseStatus,attendees,organizer,onlineMeeting,onlineMeetingUrl,iCalUId,originalStart";
+/// The Graph event properties BroScribe reads on the account holder's own calendars;
+/// bodies, locations and attachments are never requested.
+const GRAPH_OWN_EVENT_SELECT: &str = "id,subject,start,end,isCancelled,isAllDay,sensitivity,responseStatus,attendees,organizer,onlineMeeting,onlineMeetingUrl,iCalUId,originalStart";
+
+/// On shared, delegated and group calendars, `responseStatus` belongs to the mailbox owner
+/// rather than the authenticated reader and is never inspected, so it is omitted.
+const GRAPH_SHARED_EVENT_SELECT: &str = "id,subject,start,end,isCancelled,isAllDay,sensitivity,attendees,organizer,onlineMeeting,onlineMeetingUrl,iCalUId,originalStart";
 
 impl Backend<'_> {
     pub(crate) fn microsoft_identity(
@@ -16,13 +20,42 @@ impl Backend<'_> {
         client: &str,
         authority: &str,
     ) -> Result<VerifiedMicrosoftIdentity> {
+        self.microsoft_identity_with_profile(token, client, authority, true)
+    }
+
+    /// Refresh-time identity verification (§10.2.1): still queries both `/me` and
+    /// `/organization` with the new token before credential publication, requesting only
+    /// `$select=id` since refresh verifies `(authority_host, resource_tenant_id, object_id)`.
+    pub(crate) fn microsoft_identity_for_refresh(
+        &self,
+        token: &str,
+        client: &str,
+        authority: &str,
+    ) -> Result<VerifiedMicrosoftIdentity> {
+        self.microsoft_identity_with_profile(token, client, authority, false)
+    }
+
+    fn microsoft_identity_with_profile(
+        &self,
+        token: &str,
+        client: &str,
+        authority: &str,
+        include_profile: bool,
+    ) -> Result<VerifiedMicrosoftIdentity> {
         let base = self.endpoints.api.trim_end_matches('/');
+        let me_select = if include_profile {
+            "id,displayName,mail,userPrincipalName"
+        } else {
+            "id"
+        };
+        let org_select = if include_profile {
+            "id,displayName"
+        } else {
+            "id"
+        };
         let me = self
             .get_json(
-                &format!(
-                    "{base}/me?{}",
-                    build_query(&[("$select", "id,displayName,mail,userPrincipalName")])
-                ),
+                &format!("{base}/me?{}", build_query(&[("$select", me_select)])),
                 token,
             )
             .map_err(|_| {
@@ -35,7 +68,7 @@ impl Backend<'_> {
             .get_json(
                 &format!(
                     "{base}/organization?{}",
-                    build_query(&[("$select", "id,displayName")])
+                    build_query(&[("$select", org_select)])
                 ),
                 token,
             )
@@ -63,11 +96,13 @@ impl Backend<'_> {
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(fail)?;
         let mut addresses = Vec::new();
-        for field in ["mail", "userPrincipalName"] {
-            if let Some(address) = text(&me, field).filter(|s| !s.trim().is_empty()) {
-                let address = address.trim().to_lowercase();
-                if !addresses.contains(&address) {
-                    addresses.push(address);
+        if include_profile {
+            for field in ["mail", "userPrincipalName"] {
+                if let Some(address) = text(&me, field).filter(|s| !s.trim().is_empty()) {
+                    let address = address.trim().to_lowercase();
+                    if !addresses.contains(&address) {
+                        addresses.push(address);
+                    }
                 }
             }
         }
@@ -76,8 +111,10 @@ impl Backend<'_> {
             resource_tenant_id: resource_tenant_id.to_ascii_lowercase(),
             object_id: object_id.to_ascii_lowercase(),
             client_id: client.to_owned(),
-            display_name: text(&me, "displayName"),
-            tenant_display_name: text(&organizations[0], "displayName"),
+            display_name: include_profile.then(|| text(&me, "displayName")).flatten(),
+            tenant_display_name: include_profile
+                .then(|| text(&organizations[0], "displayName"))
+                .flatten(),
             verified_addresses: addresses,
         })
     }
@@ -94,8 +131,7 @@ impl Backend<'_> {
                 if self.settings.directory == GraphDirectory::None {
                     return Err(IntegrationError::NotConfigured(self.id.to_string(), "configure a Microsoft directory permission before granting directory access".into()));
                 }
-                self.directory(token, "BroScribe permission check")
-                    .map(|_| ())
+                self.verify_directory(token)
             }
         }
     }
@@ -149,43 +185,75 @@ impl Backend<'_> {
 
     pub(crate) fn microsoft_groups(&self, token: &str) -> Result<Vec<CalendarDescriptor>> {
         let base = self.endpoints.api.trim_end_matches('/');
-        self.pages(
-            format!(
-                "{base}/me/memberOf/microsoft.graph.group?{}",
-                build_query(&[
-                    ("$select", "id,displayName,groupTypes,mail"),
-                    ("$top", "100")
-                ])
-            ),
+        let filtered = format!(
+            "{base}/me/memberOf/microsoft.graph.group?{}",
+            build_query(&[
+                ("$select", "id,displayName,groupTypes,mail"),
+                ("$filter", "groupTypes/any(c:c eq 'Unified')"),
+                ("$count", "true"),
+                ("$top", "999"),
+            ])
+        );
+        let items = match self.pages_with_headers(
+            filtered,
             base,
             token,
             "value",
-        )?
-        .into_iter()
-        .filter(|v| {
-            v.get("groupTypes")
-                .and_then(Value::as_array)
-                .is_some_and(|types| types.iter().any(|t| t.as_str() == Some("Unified")))
-        })
-        .map(|v| {
-            Ok(CalendarDescriptor {
-                target: CalendarTarget::Group {
-                    group_id: text(&v, "id").filter(|s| !s.is_empty()).ok_or_else(|| {
-                        crate::service::service_error(
-                            "invalid_calendar_target",
-                            "group has no identity",
-                        )
-                    })?,
-                },
-                name: text(&v, "displayName"),
-                owner_name: None,
-                owner_address: text(&v, "mail"),
-                is_default: false,
-                can_edit: None,
-                access: crate::Capability::Unknown,
+            &[("ConsistencyLevel", "eventual")],
+        ) {
+            Ok(items) => items,
+            Err(IntegrationError::Service(msg)) if msg == "provider API HTTP 400" => self.pages(
+                format!(
+                    "{base}/me/memberOf/microsoft.graph.group?{}",
+                    build_query(&[
+                        ("$select", "id,displayName,groupTypes,mail"),
+                        ("$top", "999"),
+                    ])
+                ),
+                base,
+                token,
+                "value",
+            )?,
+            Err(IntegrationError::Transient(msg)) if msg == "provider API HTTP 501" => self.pages(
+                format!(
+                    "{base}/me/memberOf/microsoft.graph.group?{}",
+                    build_query(&[
+                        ("$select", "id,displayName,groupTypes,mail"),
+                        ("$top", "999"),
+                    ])
+                ),
+                base,
+                token,
+                "value",
+            )?,
+            Err(error) => return Err(error),
+        };
+        items
+            .into_iter()
+            .filter(|v| {
+                v.get("groupTypes")
+                    .and_then(Value::as_array)
+                    .is_some_and(|types| types.iter().any(|t| t.as_str() == Some("Unified")))
             })
-        })
-        .collect()
+            .map(|v| {
+                Ok(CalendarDescriptor {
+                    target: CalendarTarget::Group {
+                        group_id: text(&v, "id").filter(|s| !s.is_empty()).ok_or_else(|| {
+                            crate::service::service_error(
+                                "invalid_calendar_target",
+                                "group has no identity",
+                            )
+                        })?,
+                    },
+                    name: text(&v, "displayName"),
+                    owner_name: None,
+                    owner_address: text(&v, "mail"),
+                    is_default: false,
+                    can_edit: None,
+                    access: crate::Capability::Unknown,
+                })
+            })
+            .collect()
     }
 
     fn target_path(&self, target: &CalendarTarget) -> Result<String> {
@@ -251,19 +319,26 @@ impl Backend<'_> {
             } => format!("/users/{}/calendarView", pct_encode(mailbox)),
             target => format!("{}/calendarView", self.target_path(target)?),
         };
-        let items = self.pages(
+        let own = matches!(stamp.target, CalendarTarget::Own { .. });
+        let select = if own {
+            GRAPH_OWN_EVENT_SELECT
+        } else {
+            GRAPH_SHARED_EVENT_SELECT
+        };
+        let items = self.pages_with_headers(
             format!(
                 "{base}{route}?{}",
                 build_query(&[
                     ("startDateTime", &start.to_rfc3339()),
                     ("endDateTime", &end.to_rfc3339()),
-                    ("$select", GRAPH_EVENT_SELECT),
-                    ("$top", "100")
+                    ("$select", select),
+                    ("$top", "1000")
                 ])
             ),
             base,
             token,
             "value",
+            &[("Prefer", "outlook.timezone=\"UTC\"")],
         )?;
         let reader = |email: &str| {
             identity
@@ -271,7 +346,6 @@ impl Backend<'_> {
                 .iter()
                 .any(|a| a.eq_ignore_ascii_case(email))
         };
-        let own = matches!(stamp.target, CalendarTarget::Own { .. });
         let mut events = Vec::new();
         let mut seen = std::collections::HashSet::new();
         for v in items {

@@ -95,6 +95,21 @@ impl AuthorityFixture {
         .with_endpoints(self.id, self.endpoints(tenant))
     }
 
+    fn age_refresh(&self, account: &AccountRef) {
+        self.expire(account);
+        let registry_path = account_dir(self.tmp.path(), self.id).join("accounts.json");
+        let mut registry: Value =
+            serde_json::from_slice(&std::fs::read(&registry_path).unwrap()).unwrap();
+        let slot = registry["accounts"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|slot| slot["view"]["account"]["account_id"] == json!(account.account_id))
+            .unwrap();
+        slot["view"]["last_refresh_at"] = json!((Utc::now() - Delta::days(2)).to_rfc3339());
+        write_json_private(&registry_path, &registry).unwrap();
+    }
+
     fn expire(&self, account: &AccountRef) {
         let prefix = format!(
             "integration/{}/accounts/{}/tokens/",
@@ -137,7 +152,7 @@ fn refresh_reconnect_and_incremental_auth_use_verified_resource_tenant_not_provi
         .filter(|(key, _)| key.starts_with(&a_prefix))
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect();
-    h.expire(&b.account);
+    h.age_refresh(&b.account);
     let current = h.facade("tenant-a");
     let before = h.server.requests.lock().unwrap().len();
     assert_eq!(
