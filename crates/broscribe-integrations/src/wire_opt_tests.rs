@@ -1266,17 +1266,34 @@ fn google_etag_uses_json_body_fallback_and_ignores_corrupt_cached_etags() {
         Some("\"body-etag-v1\"")
     );
 
-    // 2. Corrupt cached ETags in calendar.json are ignored cleanly (never fail sync).
+    // 2. Corrupt cached ETags in calendar.json are ignored cleanly (never fail sync),
+    //    while valid RFC 9110 §8.8.3 entity-tags (including empty `""` and `W/""`) are accepted.
     let cal_path = account_dir(tmp.path(), id).join(CALENDAR_FILE);
     let long_tag = format!("\"{}\"", "a".repeat(520));
+    for valid_etag in ["\"\"", "W/\"\"", "\"etag-v1\"", "W/\"etag-v1\"", "\"!#~\""] {
+        assert!(
+            crate::service::is_valid_http_etag(valid_etag),
+            "RFC 9110 ETag {valid_etag:?} must be accepted"
+        );
+    }
     for bad_etag in [
         "\"bad\r\nX-Injected: 1\"",
+        "\"a b\"",
+        "\"a\tb\"",
+        "\"caf\u{00e9}\"",
         "*",
+        "",
+        "\"",
+        "W/\"",
+        "w/\"weak\"",
         "unquoted-etag",
-        "\"\"",
         "\"bad\"quote\"",
         long_tag.as_str(),
     ] {
+        assert!(
+            !crate::service::is_valid_http_etag(bad_etag),
+            "invalid ETag {bad_etag:?} must be rejected"
+        );
         let mut doc: Value = serde_json::from_slice(&std::fs::read(&cal_path).unwrap()).unwrap();
         doc["google_sync"]["etags"][GOOGLE_CALENDAR] = json!(bad_etag);
         write_json_private(&cal_path, &doc).unwrap();
@@ -1288,6 +1305,20 @@ fn google_etag_uses_json_body_fallback_and_ignores_corrupt_cached_etags() {
             server.requests.lock().unwrap()[before].header("if-none-match"),
             None,
             "corrupt cached ETag {bad_etag:?} must be ignored instead of sent"
+        );
+    }
+    for empty_etag in ["\"\"", "W/\"\""] {
+        let mut doc: Value = serde_json::from_slice(&std::fs::read(&cal_path).unwrap()).unwrap();
+        doc["google_sync"]["etags"][GOOGLE_CALENDAR] = json!(empty_etag);
+        write_json_private(&cal_path, &doc).unwrap();
+
+        let before = server.requests.lock().unwrap().len();
+        let resynced = i.sync_calendar(id, from, to).unwrap();
+        assert_eq!(resynced.events.len(), 1);
+        assert_eq!(
+            server.requests.lock().unwrap()[before].header("if-none-match"),
+            Some(empty_etag),
+            "valid empty RFC 9110 ETag {empty_etag:?} must be forwarded in If-None-Match"
         );
     }
 }
@@ -1419,6 +1450,136 @@ fn calendar_page_size_falls_back_on_reply_too_large_and_408_is_transient() {
             code: "transient".into()
         }
     );
+}
+
+#[test]
+fn microsoft_oauth_refresh_408_is_transient_and_retried_without_reauth() {
+    let remaining_408 = Arc::new(AtomicUsize::new(0));
+    let remaining_408_srv = remaining_408.clone();
+    let server = Server::new(move |r| {
+        if r.target == "/authorize" || r.target.starts_with("/authorize?") {
+            return reply(200, json!({}));
+        }
+        if r.target == "/token" {
+            let is_refresh = r
+                .form()
+                .get("grant_type")
+                .is_some_and(|g| g == "refresh_token");
+            if is_refresh {
+                let left = remaining_408_srv
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                    .is_ok();
+                if left {
+                    return reply(408, json!({"error": "request_timeout"}));
+                }
+            }
+            return reply(200, token());
+        }
+        if let Some(resp) = microsoft_identity_fixture(r) {
+            return resp;
+        }
+        reply(200, json!({"id": "ok"}))
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let secrets = Arc::new(FakeSecretStore::default());
+    let ms = facade(
+        tmp.path(),
+        IntegrationId::MicrosoftGraph,
+        &server,
+        secrets.clone(),
+        Arc::new(CallbackBrowser::default()),
+        Arc::new(|_| {}),
+    );
+    let account = ms
+        .add_account(IntegrationId::MicrosoftGraph, &LoginAttemptId::generate())
+        .unwrap();
+
+    let age_refresh = || {
+        let prefix = format!(
+            "integration/microsoft-graph/accounts/{}/tokens/",
+            account.account.account_id
+        );
+        {
+            let mut map = secrets.secrets.lock().unwrap();
+            for (_, value) in map.iter_mut().filter(|(key, _)| key.starts_with(&prefix)) {
+                let mut tok: Value = serde_json::from_str(value).unwrap();
+                tok["expires_at"] = json!(0);
+                *value = tok.to_string();
+            }
+        }
+        let registry_path =
+            account_dir(tmp.path(), IntegrationId::MicrosoftGraph).join("accounts.json");
+        let mut registry: Value =
+            serde_json::from_slice(&std::fs::read(&registry_path).unwrap()).unwrap();
+        let slot = registry["accounts"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|slot| slot["view"]["account"]["account_id"] == json!(account.account.account_id))
+            .unwrap();
+        slot["view"]["last_refresh_at"] = json!((Utc::now() - Delta::days(2)).to_rfc3339());
+        write_json_private(&registry_path, &registry).unwrap();
+    };
+
+    let account_status = || {
+        ms.list_accounts(None)
+            .unwrap()
+            .into_iter()
+            .find(|a| a.account == account.account)
+            .unwrap()
+            .status
+    };
+
+    // 1. Single HTTP 408 on token refresh is retried once and succeeds.
+    age_refresh();
+    remaining_408.store(1, Ordering::SeqCst);
+    let before = server.requests.lock().unwrap().len();
+    ms.keep_account_alive(&account.account).unwrap();
+    let refresh_reqs = server.requests.lock().unwrap()[before..]
+        .iter()
+        .filter(|r| {
+            r.target == "/token"
+                && r.form()
+                    .get("grant_type")
+                    .is_some_and(|g| g == "refresh_token")
+        })
+        .count();
+    assert_eq!(
+        refresh_reqs, 2,
+        "HTTP 408 during refresh must be retried once"
+    );
+    assert_eq!(account_status(), AccountStatus::Active);
+
+    // 2. Repeated HTTP 408 fails as `transient` after 1 retry and never transitions to ReauthRequired.
+    age_refresh();
+    remaining_408.store(10, Ordering::SeqCst);
+    let before = server.requests.lock().unwrap().len();
+    let err = ms.keep_account_alive(&account.account).unwrap_err();
+    assert_eq!(err.code(), "transient");
+    let refresh_reqs = server.requests.lock().unwrap()[before..]
+        .iter()
+        .filter(|r| {
+            r.target == "/token"
+                && r.form()
+                    .get("grant_type")
+                    .is_some_and(|g| g == "refresh_token")
+        })
+        .count();
+    assert_eq!(
+        refresh_reqs, 2,
+        "persistent HTTP 408 must attempt refresh + 1 retry"
+    );
+    assert_eq!(
+        account_status(),
+        AccountStatus::Active,
+        "persistent HTTP 408 during refresh must NOT transition account to ReauthRequired"
+    );
+
+    // 3. Subsequent refresh succeeds once the provider stops timing out.
+    remaining_408.store(0, Ordering::SeqCst);
+    ms.keep_account_alive(&account.account).unwrap();
+    assert_eq!(account_status(), AccountStatus::Active);
 }
 
 #[test]

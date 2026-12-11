@@ -257,20 +257,21 @@ struct GoogleSyncCache {
 }
 
 /// Validates a cached or received HTTP entity-tag before sending it in `If-None-Match`.
-/// Requires RFC 9110 entity-tag syntax (`"..."` or `W/"..."`), `<= 512` bytes, no ASCII
-/// control characters (including CR/LF), never `*`, and a valid `HeaderValue`.
+/// Requires RFC 9110 §8.8.3 entity-tag syntax (`"..."` or `W/"..."`, ASCII `etagc` bytes
+/// `0x21` / `0x23..=0x7e`, allowing empty `""` / `W/""`), `<= 512` bytes, never `*`, and a
+/// valid `HeaderValue`.
 pub(crate) fn is_valid_http_etag(etag: &str) -> bool {
     if etag.is_empty() || etag.len() > 512 || etag == "*" {
-        return false;
-    }
-    if etag.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return false;
     }
     let quoted = etag.strip_prefix("W/").unwrap_or(etag);
     let Some(inner) = quoted.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
         return false;
     };
-    if inner.is_empty() || inner.contains('"') {
+    if !inner
+        .bytes()
+        .all(|b| b == 0x21 || (0x23..=0x7e).contains(&b))
+    {
         return false;
     }
     ureq::http::HeaderValue::from_str(etag).is_ok()

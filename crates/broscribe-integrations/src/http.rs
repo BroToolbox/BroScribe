@@ -26,9 +26,9 @@ impl Reply {
             .map_err(|_| IntegrationError::Service(format!("{what}: unexpected reply")))
     }
 
-    /// 429 and 5xx: worth one retry.
+    /// 408, 429 and 5xx: worth one retry.
     pub fn is_transient(&self) -> bool {
-        self.status == 429 || self.status >= 500
+        matches!(self.status, 408 | 429) || self.status >= 500
     }
 }
 
