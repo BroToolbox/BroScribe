@@ -3686,6 +3686,277 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn calendar_off_held_rearms_across_nonmatching_tab_and_mic_debounce() {
+        use broscribe_core::{calendar::EventRecordingPolicy, fsutil};
+        use broscribe_detect::{Clock as _, DetectState, FakeClock};
+        use broscribe_integrations::upcoming::UpcomingCalendar;
+        use broscribe_ipc::{Call, Request};
+        use broscribe_platform::{
+            MicUsageMonitor, MicUser, WindowInfo, WindowInspector, fakes::FakeMicUsageMonitor,
+        };
+        use chrono::{TimeDelta, Utc};
+        use std::time::Duration;
+
+        struct SharedMic(Arc<FakeMicUsageMonitor>);
+        impl MicUsageMonitor for SharedMic {
+            fn mic_users(&self) -> broscribe_platform::Result<Vec<MicUser>> {
+                self.0.mic_users()
+            }
+        }
+        struct SharedWindows(Arc<Mutex<Vec<WindowInfo>>>);
+        impl WindowInspector for SharedWindows {
+            fn windows(&self) -> broscribe_platform::Result<Vec<WindowInfo>> {
+                Ok(lock(&self.0).clone())
+            }
+        }
+        struct SharedClock(Arc<FakeClock>);
+        impl broscribe_detect::Clock for SharedClock {
+            fn now(&self) -> std::time::Instant {
+                self.0.now()
+            }
+            fn wall(&self) -> std::time::SystemTime {
+                self.0.wall()
+            }
+        }
+
+        // Case 1: OffHeld on a browser rule (`meet`) survives a non-matching tab
+        // while `mic_held == true`, keeps `effective_policy: "never"`, and
+        // still rearms on an explicit Auto save.
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let clock = Arc::new(FakeClock::new());
+        let now: chrono::DateTime<Utc> = clock.wall().into();
+        let starts = now + TimeDelta::minutes(10);
+        let mut accounts = remote_fixture(now);
+        let stamp = GoogleCalendarStamp {
+            generation: 7,
+            selection_generation: 11,
+        };
+        accounts.caches.clear();
+        lock(&accounts.accounts).clear();
+        accounts.allow_google_authority = true;
+        accounts.google_authority = Some(stamp);
+
+        let dir = broscribe_integrations::account_dir(&data, IntegrationId::Google);
+        std::fs::create_dir_all(&dir).unwrap();
+        fsutil::write_json_atomic(
+            &dir.join("state.json"),
+            &AccountState {
+                generation: stamp.generation,
+                selection_generation: stamp.selection_generation,
+                status: AccountStatus::Active,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut event = broscribe_integrations::CalendarEvent {
+            id: "ev-meet-tab".into(),
+            integration: IntegrationId::Google,
+            title: Some("Browser sync".into()),
+            start: starts,
+            end: starts + TimeDelta::minutes(30),
+            join_links: Vec::new(),
+            app: Some("meet".into()),
+            attendees: Vec::new(),
+            account_generation: None,
+            remote: None,
+            google: Some(stamp),
+            ical_uid: Some("uid-meet-tab".into()),
+            occurrence_id: Some(starts.to_rfc3339()),
+        };
+        let meet_id = event.recording_policy_id().unwrap();
+        CalendarCache {
+            events: vec![event.clone()],
+        }
+        .save_private(&dir.join("calendar.json"))
+        .unwrap();
+
+        let daemon = calendar_policy_daemon(tmp.path(), Arc::new(accounts), "off");
+        broscribe_core::config::Config::update(&data, |config| {
+            config.detect.policies.insert("meet".into(), "off".into());
+            Ok(())
+        })
+        .unwrap();
+        let mic = Arc::new(FakeMicUsageMonitor::new(vec![MicUser {
+            pid: 42,
+            bundle_id: Some("com.google.Chrome".into()),
+            ..Default::default()
+        }]));
+        let windows = Arc::new(Mutex::new(vec![WindowInfo {
+            pid: 42,
+            app: "Google Chrome".into(),
+            bundle_id: Some("com.google.Chrome".into()),
+            title: Some("Meet - Browser sync".into()),
+        }]));
+        daemon
+            .start_detection(
+                Box::new(SharedMic(mic.clone())),
+                Box::new(SharedWindows(windows.clone())),
+                Box::new(SharedClock(clock.clone())),
+            )
+            .unwrap();
+        crate::detection::tick(&daemon).await;
+        assert!(
+            lock(&daemon.shared.detector)
+                .as_ref()
+                .unwrap()
+                .is_off_held("meet")
+        );
+
+        // Enter the 5-minute window and switch Chrome to a non-matching tab while holding the mic.
+        event.start = now + TimeDelta::minutes(2);
+        event.end = now + TimeDelta::minutes(32);
+        CalendarCache {
+            events: vec![event.clone()],
+        }
+        .save_private(&dir.join("calendar.json"))
+        .unwrap();
+        *lock(&windows) = vec![WindowInfo {
+            pid: 42,
+            app: "Google Chrome".into(),
+            bundle_id: Some("com.google.Chrome".into()),
+            title: Some("Inbox - Browser".into()),
+        }];
+        clock.advance(Duration::from_secs(1));
+        crate::detection::tick(&daemon).await;
+
+        let agenda: UpcomingCalendar = serde_json::from_value(
+            daemon
+                .handle(Request::new(Call::CalendarUpcoming {
+                    limit: 10,
+                    library: None,
+                }))
+                .await
+                .outcome
+                .unwrap(),
+        )
+        .unwrap();
+        let row = agenda
+            .events
+            .iter()
+            .find(|e| e.event_id.as_deref() == Some(meet_id.as_str()))
+            .unwrap();
+        assert!(!row.meeting_app_detected);
+        assert_eq!(row.effective_policy, Some(EventRecordingPolicy::Never));
+        assert_eq!(row.policy_label, "Won’t record automatically");
+
+        let saved = daemon
+            .handle(Request::new(Call::CalendarPolicy {
+                event_id: meet_id.clone(),
+                policy: EventRecordingPolicy::Auto,
+                explicit_override: true,
+            }))
+            .await
+            .outcome
+            .unwrap();
+        assert!(saved["effective_policy"].is_null(), "{saved}");
+        assert_eq!(saved["policy_label"], "Recording policy unconfirmed");
+        assert!(
+            !lock(&daemon.shared.detector)
+                .as_ref()
+                .unwrap()
+                .is_off_held("meet")
+        );
+
+        // Switching back to the Meet tab now detects and activates on the next tick.
+        *lock(&windows) = vec![WindowInfo {
+            pid: 42,
+            app: "Google Chrome".into(),
+            bundle_id: Some("com.google.Chrome".into()),
+            title: Some("Meet - Browser sync".into()),
+        }];
+        clock.advance(Duration::from_secs(1));
+        crate::detection::tick(&daemon).await;
+        assert_eq!(
+            lock(&daemon.shared.detector)
+                .as_ref()
+                .unwrap()
+                .state("meet"),
+            DetectState::Active
+        );
+
+        // Case 2: OffHeld during the <20s mic-release debounce still rearms on
+        // an explicit Auto save, so re-acquiring the mic starts on the next tick.
+        let mut teams_event = event.clone();
+        teams_event.id = "ev-teams-debounce".into();
+        teams_event.app = Some("teams".into());
+        teams_event.ical_uid = Some("uid-teams-debounce".into());
+        teams_event.start = now + TimeDelta::minutes(10);
+        teams_event.end = now + TimeDelta::minutes(40);
+        teams_event.occurrence_id = Some(teams_event.start.to_rfc3339());
+        let teams_id = teams_event.recording_policy_id().unwrap();
+        CalendarCache {
+            events: vec![teams_event.clone()],
+        }
+        .save_private(&dir.join("calendar.json"))
+        .unwrap();
+        mic.set(vec![MicUser {
+            pid: 99,
+            bundle_id: Some("com.microsoft.teams2".into()),
+            ..Default::default()
+        }]);
+        clock.advance(Duration::from_secs(1));
+        crate::detection::tick(&daemon).await;
+        assert!(
+            lock(&daemon.shared.detector)
+                .as_ref()
+                .unwrap()
+                .is_off_held("teams")
+        );
+
+        // Release mic for 5s (<20s debounce) while occurrence enters the matching window.
+        mic.set(Vec::new());
+        teams_event.start = now + TimeDelta::minutes(2);
+        teams_event.end = now + TimeDelta::minutes(32);
+        CalendarCache {
+            events: vec![teams_event],
+        }
+        .save_private(&dir.join("calendar.json"))
+        .unwrap();
+        clock.advance(Duration::from_secs(5));
+        crate::detection::tick(&daemon).await;
+        assert!(
+            lock(&daemon.shared.detector)
+                .as_ref()
+                .unwrap()
+                .is_off_held("teams")
+        );
+
+        let saved = daemon
+            .handle(Request::new(Call::CalendarPolicy {
+                event_id: teams_id,
+                policy: EventRecordingPolicy::Auto,
+                explicit_override: true,
+            }))
+            .await
+            .outcome
+            .unwrap();
+        assert_eq!(saved["effective_policy"], "auto");
+        assert_eq!(saved["policy_label"], "Will record automatically");
+        assert!(
+            !lock(&daemon.shared.detector)
+                .as_ref()
+                .unwrap()
+                .is_off_held("teams")
+        );
+
+        mic.set(vec![MicUser {
+            pid: 99,
+            bundle_id: Some("com.microsoft.teams2".into()),
+            ..Default::default()
+        }]);
+        clock.advance(Duration::from_secs(1));
+        crate::detection::tick(&daemon).await;
+        assert_eq!(
+            lock(&daemon.shared.detector)
+                .as_ref()
+                .unwrap()
+                .state("teams"),
+            DetectState::Active
+        );
+    }
+
+    #[tokio::test]
     async fn daemon_account_authority_and_snapshots_never_swap_equal_account_calendar_generations()
     {
         use broscribe_ipc::{Call, Request};
