@@ -7,9 +7,28 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [0.6.0] - 2026-12-12
 
+### Added
+
+- Make voice conflicts actionable and comparable (#28)
+- Add double-check actions, unconfirm, kept-check reopening, and outlier sample review (#25)
+- Name meeting speakers without captions from live UI activity (#30)
+- Add saved transcript text editing and speech-turn splitting (#45)
+
 ### Changed
 
-- Maintenance release.
+- Stop saving unused speaker identity conflict review notes (#41)
+- Find known voices past deleted recordings and narrow legacy samples (#42)
+- **Worker:** [NBR] cut live ASR worker PCM pipe traffic by 50–74% with 16-bit and silence frames (#38)
+- Keep voice card status in one place, refine Identify reloads, and share review helpers (#43)
+- **Models:** [NBR] cut remote embedding, LLM, and model-pull HTTP wire bytes by up to 74% (#35)
+- **IPC:** [NBR] cut local IPC wire traffic by ~71–79% by stopping 1 Hz state storms and compacting live streams (#37)
+- **Integrations:** [NBR] cut calendar and directory HTTP wire traffic by 65%+ (#36)
+- **Updates:** [NBR] cut updater HTTP wire traffic up to 99.7% with ETag 304, gzip manifests, pooled redirects, and range resume (#39)
+- **MCP:** [NBR] cut MCP handshake by 31%, compact JSON exports and CLI JSON pipes (#40)
+
+### Fixed
+
+- Make Activity failed jobs informative, actionable, and durably dismissible (#32)
 
 ## [0.5.0] - 2026-12-11
 
