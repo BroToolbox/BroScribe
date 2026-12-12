@@ -1,6 +1,10 @@
-use super::{copy_shipping_literals, interface_sources, shipping_text};
+use super::{copy_shipping_literals, interface_sources, retired_words, shipping_text};
+use crate::i18n::{ALL_ENTRIES, Locale};
+use crate::ui::scroll_regions::test_only;
+use proc_macro2::TokenTree;
+use syn::punctuated::Punctuated;
 use syn::visit::{self, Visit};
-use syn::{Expr, Lit, Stmt};
+use syn::{Expr, Item, Lit, Macro, Pat, Stmt, Token, Type};
 
 fn check_literals(rule: &str, check: impl Fn(&str, &str) -> bool) {
     let findings: Vec<_> = copy_shipping_literals()
@@ -374,4 +378,1331 @@ fn in_window_controls_use_sentence_case_plain_glyph_free_labels_and_second_perso
         "Use plain sentence case for in-window controls.\n{}",
         findings.join("\n")
     );
+}
+
+fn strip_placeholders(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '{' => {
+                if chars.peek() == Some(&'{') {
+                    chars.next();
+                    out.push('{');
+                    continue;
+                }
+                for inner in chars.by_ref() {
+                    if inner == '}' {
+                        break;
+                    }
+                }
+                out.push(' ');
+            }
+            '}' => {
+                if chars.peek() == Some(&'}') {
+                    chars.next();
+                    out.push('}');
+                }
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn is_british_spelling(word: &str) -> bool {
+    matches!(
+        word,
+        "recognise"
+            | "recognised"
+            | "recognising"
+            | "summarise"
+            | "summarised"
+            | "summarising"
+            | "organisation"
+            | "organisations"
+            | "organise"
+            | "organised"
+            | "organising"
+            | "authorise"
+            | "authorised"
+            | "authorising"
+            | "optimise"
+            | "optimised"
+            | "optimising"
+            | "realise"
+            | "realised"
+            | "realising"
+            | "cancelled"
+            | "cancelling"
+            | "customise"
+            | "customised"
+            | "customising"
+            | "colour"
+            | "colours"
+            | "colouring"
+            | "behaviour"
+            | "behaviours"
+            | "centre"
+            | "centres"
+            | "centred"
+            | "favour"
+            | "favours"
+            | "favoured"
+            | "favourite"
+            | "favourites"
+            | "analyse"
+            | "analysed"
+            | "analysing"
+            | "catalogue"
+            | "catalogues"
+            | "dialogue"
+            | "dialogues"
+            | "grey"
+            | "labelled"
+            | "labelling"
+            | "synchronise"
+            | "synchronised"
+            | "synchronising"
+            | "minimise"
+            | "minimised"
+            | "minimising"
+            | "maximise"
+            | "maximised"
+            | "maximising"
+            | "licence"
+            | "licences"
+    )
+}
+
+fn find_non_us_word(text: &str) -> Option<&str> {
+    for token in text
+        .split(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '-'))
+        .filter(|word| !word.is_empty())
+    {
+        if matches!(token, "e-mail" | "e-mails") {
+            return Some(token);
+        }
+        if let Some(british) = token
+            .split('-')
+            .find(|part| !part.is_empty() && is_british_spelling(part))
+        {
+            return Some(british);
+        }
+    }
+    None
+}
+
+#[test]
+fn catalog_en_us_uses_american_spelling_and_email() {
+    let mut findings = Vec::new();
+    for entry in ALL_ENTRIES {
+        if entry.locale != Locale::EnUs {
+            continue;
+        }
+        let plain = strip_placeholders(entry.text);
+        let lower = plain.to_ascii_lowercase();
+        if let Some(word) = find_non_us_word(&lower) {
+            findings.push(format!(
+                "{} ({}): British/retired spelling {word:?}: {:?}",
+                entry.key, entry.variant, entry.text
+            ));
+        }
+        if lower.contains("e.g.") {
+            findings.push(format!(
+                "{} ({}): contains 'e.g.': {:?}",
+                entry.key, entry.variant, entry.text
+            ));
+        }
+        if let Some(retired) = retired_words(entry.text) {
+            findings.push(format!(
+                "{} ({}): retired glossary phrase {retired:?}: {:?}",
+                entry.key, entry.variant, entry.text
+            ));
+        }
+    }
+    assert!(
+        findings.is_empty(),
+        "en-US catalog entries must use American spelling, glossary terms, and no e.g.:\n{}",
+        findings.join("\n")
+    );
+}
+
+#[test]
+fn en_us_spelling_gate_catches_hyphenated_possessive_and_british_forms() {
+    for bad in [
+        "colour-coded",
+        "colour's",
+        "grey-blue",
+        "e-mail",
+        "recognise",
+        "organise",
+        "authorise",
+        "optimise",
+        "realise",
+    ] {
+        assert!(
+            find_non_us_word(bad).is_some(),
+            "expected non-US spelling {bad:?} to be flagged"
+        );
+    }
+    for ok in ["color-coded", "email", "organized", "gray"] {
+        assert_eq!(find_non_us_word(ok), None, "unexpected match for {ok:?}");
+    }
+}
+
+#[test]
+fn catalog_universal_checks_across_all_locales() {
+    let mut findings = Vec::new();
+    for entry in ALL_ENTRIES {
+        let text = entry.text;
+        let lower = text.to_ascii_lowercase();
+        if text.contains('\u{202f}') {
+            findings.push(format!(
+                "{:?} {} ({}): contains U+202F narrow NBSP (missing in Manrope); use U+00A0",
+                entry.locale, entry.key, entry.variant
+            ));
+        }
+        for bad_arrow in [
+            "Settings →",
+            "Settings >",
+            "Security →",
+            "Security >",
+            "Configurações →",
+            "Configurações >",
+            "Paramètres →",
+            "Paramètres >",
+            "Réglages →",
+            "Réglages >",
+        ] {
+            if text.contains(bad_arrow) {
+                findings.push(format!(
+                    "{:?} {} ({}): use '›' instead of {bad_arrow:?}",
+                    entry.locale, entry.key, entry.variant
+                ));
+            }
+        }
+        if lower.contains("e.g.") {
+            findings.push(format!(
+                "{:?} {} ({}): contains 'e.g.'",
+                entry.locale, entry.key, entry.variant
+            ));
+        }
+        if text.contains(' ') {
+            let cli = [
+                "agents",
+                "app",
+                "config",
+                "daemon",
+                "diagnostics",
+                "integrations",
+                "maintenance",
+                "mcp",
+                "providers",
+                "setup",
+                "update",
+            ]
+            .iter()
+            .any(|verb| lower.contains(&format!("broscribe {verb} ")));
+            let env_key = text.split_whitespace().any(|w| w.contains("BROSCRIBE_"));
+            let file_ext = [".toml", ".json", ".yaml", ".plist", ".exe", ".ndjson"]
+                .iter()
+                .any(|ext| lower.contains(ext));
+            if cli || env_key || file_ext || text.contains('`') {
+                findings.push(format!(
+                    "{:?} {} ({}): prose contains CLI syntax, env var, or filename: {text:?}",
+                    entry.locale, entry.key, entry.variant
+                ));
+            }
+        }
+        if text.contains([
+            '✓', '✔', '✕', '×', '☑', '☐', '▸', '▾', '▶', '▼', '←', '→', '➜', '●', '○',
+        ]) {
+            findings.push(format!(
+                "{:?} {} ({}): contains forbidden glyph in {text:?}",
+                entry.locale, entry.key, entry.variant
+            ));
+        }
+        if text.contains("}%")
+            || text.contains("} %")
+            || text.contains("(s)")
+            || text.contains(" MiB")
+            || text.contains(" GiB")
+        {
+            findings.push(format!(
+                "{:?} {} ({}): unformatted unit or '(s)' pattern in {text:?}",
+                entry.locale, entry.key, entry.variant
+            ));
+        }
+    }
+    assert!(
+        findings.is_empty(),
+        "Catalog universal copy checks failed:\n{}",
+        findings.join("\n")
+    );
+}
+
+fn fr_high_punctuation_error(text: &str) -> Option<String> {
+    let mut cleaned = String::with_capacity(text.len());
+    let mut rest = text;
+    while !rest.is_empty() {
+        if let Some(pos) = ["https://", "http://", "file://"]
+            .iter()
+            .filter_map(|scheme| rest.find(scheme))
+            .min()
+        {
+            cleaned.push_str(&rest[..pos]);
+            let after = &rest[pos..];
+            let end = after
+                .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '>' | ')'))
+                .unwrap_or(after.len());
+            cleaned.push('X');
+            rest = &after[end..];
+        } else {
+            cleaned.push_str(rest);
+            break;
+        }
+    }
+
+    let mut masked = String::with_capacity(cleaned.len());
+    let mut chars = cleaned.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '{' => {
+                if chars.peek() == Some(&'{') {
+                    chars.next();
+                    masked.push('{');
+                    continue;
+                }
+                for inner in chars.by_ref() {
+                    if inner == '}' {
+                        break;
+                    }
+                }
+                masked.push('X');
+            }
+            '}' => {
+                if chars.peek() == Some(&'}') {
+                    chars.next();
+                    masked.push('}');
+                }
+            }
+            _ => masked.push(ch),
+        }
+    }
+
+    let items: Vec<char> = masked.chars().collect();
+    for (idx, &ch) in items.iter().enumerate() {
+        let prev = idx.checked_sub(1).map(|i| items[i]);
+        let next = items.get(idx + 1).copied();
+        if ch == '«' && next != Some('\u{00a0}') {
+            return Some(format!("expected U+00A0 after '«', got {next:?}"));
+        }
+        if matches!(ch, '»' | '?' | '!' | '%' | ';' | ':') {
+            if ch == ':'
+                && prev.is_some_and(|c| c.is_ascii_digit())
+                && next.is_some_and(|c| c.is_ascii_digit())
+            {
+                continue;
+            }
+            if prev != Some('\u{00a0}') {
+                return Some(format!("expected U+00A0 before {ch:?}, got {prev:?}"));
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn catalog_fr_fr_uses_nbsp_before_high_punctuation() {
+    let mut findings = Vec::new();
+    for entry in ALL_ENTRIES {
+        if entry.locale != Locale::FrFr {
+            continue;
+        }
+        if let Some(reason) = fr_high_punctuation_error(entry.text) {
+            findings.push(format!(
+                "{} ({}): {reason} in {:?}",
+                entry.key, entry.variant, entry.text
+            ));
+        }
+    }
+    assert!(
+        findings.is_empty(),
+        "fr-FR high punctuation must use U+00A0 NBSP:\n{}",
+        findings.join("\n")
+    );
+}
+
+#[test]
+fn french_punctuation_checker_accepts_nbsp_and_rejects_missing_or_ascii_space() {
+    assert!(fr_high_punctuation_error("Échéance\u{00a0}: {date}").is_none());
+    assert!(fr_high_punctuation_error("«\u{00a0}Bonjour\u{00a0}»").is_none());
+    assert!(fr_high_punctuation_error("{pct}\u{00a0}% terminé\u{00a0}!").is_none());
+    assert!(fr_high_punctuation_error("Voir https://example.org/a?x=1").is_none());
+    assert!(fr_high_punctuation_error("À 14:00").is_none());
+
+    assert!(fr_high_punctuation_error("Échéance : {date}").is_some());
+    assert!(fr_high_punctuation_error("Échéance: {date}").is_some());
+    assert!(fr_high_punctuation_error("Échéance\u{202f}: {date}").is_some());
+    assert!(fr_high_punctuation_error("{pct} %").is_some());
+    assert!(fr_high_punctuation_error("« Bonjour »").is_some());
+    assert!(fr_high_punctuation_error("Bonjour ?").is_some());
+}
+
+enum LocalizedScope {
+    #[allow(dead_code)]
+    WholeFile(&'static str),
+    #[allow(dead_code)]
+    Items(&'static str, &'static [&'static str]),
+}
+
+/// Sources governed by the default-deny UI string AST gate.
+/// Populated as views migrate in P0-3+.
+const LOCALIZED_SOURCES: &[LocalizedScope] = &[];
+
+#[test]
+fn no_hardcoded_ui_strings_in_localized_views() {
+    let findings = check_localized_scopes(interface_sources(), LOCALIZED_SOURCES);
+    assert!(
+        findings.is_empty(),
+        "Hardcoded UI strings or unresolved items in localized sources:\n{}",
+        findings.join("\n")
+    );
+}
+
+#[test]
+fn localized_ast_gate_catches_hardcoded_text_and_allows_ids_and_keys() {
+    let sources = vec![
+        (
+            "views/example.rs".to_owned(),
+            r#"
+        struct DemoView {
+            saving: std::collections::HashSet<&'static str>,
+            root_dir: std::path::PathBuf,
+        }
+        impl DemoView {
+            fn render_general(&self, cx: &mut App) -> Result<(), ()> {
+                let id_ok = button("demo-btn", i18n::t(Key::CommonCancel, cx))
+                    .id("demo-btn-wrap")
+                    .aria_id("demo-aria")
+                    .debug_selector(|| "demo-debug".into())
+                    .key_context("DemoContext");
+                let idx = 1usize;
+                let _dbg_fmt = div().debug_selector(move || format!("demo-debug-{idx}"));
+                let _clear = input.set_value("");
+                let _sw = switch_setting(
+                    "sw-title",
+                    "sw-state",
+                    i18n::t(Key::CommonClose, cx),
+                    ("sw-note", i18n::t(Key::FormatToday, cx)),
+                );
+                let _fmt = i18n::fmt(
+                    Key::SettingsAppLanguageSystem,
+                    &[("language", Locale::PtBr.autonym())],
+                    cx,
+                );
+                let _sep = format!("{} · {}", 1, 2);
+                let _sep_named = format!("{a} · {b}");
+                let mut buf = String::new();
+                let _ = write!(&mut buf, "{a} · {b}");
+                let _ = writeln!(&mut buf, "{a} / {b}");
+                let _app = ("BroScribe", " - BroScribe", " — BroScribe", "");
+                let _env = (
+                    std::env::var("HOME"),
+                    std::path::Path::new("locales").join("en"),
+                    self.root_dir.join("child"),
+                );
+                let _saving = self.saving.contains("app-language");
+                let _notice = self.setting_notice("app-language", cx);
+                let _picker = Switch::new("sw-ctl");
+                let _pk = Picker::new("pk-ctl");
+                let _link = self.settings_link("link-id", i18n::t(Key::CommonClose, cx));
+                let _dlg = dialog.scroll_text_body(
+                    "dlg-body-id",
+                    i18n::t(Key::ShellRegionNotices, cx),
+                    None,
+                    id_ok,
+                );
+                Err(()).inspect_err(|error| tracing::warn!(%error, "shortcut warn"))?;
+                Ok(())
+            }
+            fn shortcuts() -> Vec<Shortcut> {
+                let mac = true;
+                let main = Some("BroScribeMain");
+                let mut out = Vec::new();
+                macro_rules! group {
+                    ($group:expr; $(($label:expr, $action:expr, $keys:expr, $ctx:expr)),* $(,)?) => {};
+                }
+                group!(Key::CommonClose;
+                    (Key::CommonCancel, Dummy, Some("ctrl-k"), main),
+                    (Key::CommonClose, Dummy, mac.then_some("cmd-h"), main),
+                    (Key::CommonClose, Dummy, (!mac).then_some("f10"), main),
+                );
+                out.push(Shortcut {
+                    group: Key::CommonClose,
+                    label: Key::CommonCancel,
+                    keys: "cmd-w",
+                    action: Box::new(Dummy),
+                    context: Some("BroScribeMain"),
+                });
+                out
+            }
+            fn render_bad(&self, cx: &mut App) {
+                let _bad_btn = button("ok-id", "Hardcoded button");
+                let _bad_fmt = format!("Hardcoded {} message", 1);
+                let mut buf = String::new();
+                let _ = write!(&mut buf, "Hardcoded write {}", 1);
+                let _bad_concat = concat!("Hard", "coded concat");
+                let _bad_join = names.join(" and ");
+                let _bad_win = "Window";
+                let _bad_body = dialog.scroll_text_body("ok-body", "Hardcoded region", None, buf);
+                let _bad_i18n_val = i18n::fmt(Key::SettingsAppLanguageSystem, &[("language", "Hardcoded arg")], cx);
+                let _bad_sw = switch_setting("ok-1", "ok-2", "Hardcoded switch", ("ok-note", "Hardcoded note"));
+                let _bad_macro = some_unknown_macro!("Hardcoded in unknown macro");
+                let _bad_set_value = input.set_value("Hardcoded input text");
+                let _bad_dbg_arg = div().debug_selector(|| format!("ok-{}", "Hardcoded debug arg"));
+            }
+            fn render_bad_shortcuts() {
+                group!("Hardcoded group";
+                    ("Hardcoded shortcut", Dummy, Some("cmd-1"), Some("BroScribeMain")),
+                );
+            }
+        }
+        #[cfg(test)]
+        mod tests {
+            const OK_IN_TEST: &str = "Test string only";
+        }
+        #[cfg(test)]
+        fn ignored_test_helper() -> &'static str {
+            "Test string only"
+        }
+        "#
+            .to_owned(),
+        ),
+        (
+            "menu.rs".to_owned(),
+            r#"
+        fn build_window_menu() {
+            let _win = Menu::new("Window");
+        }
+        fn build_bad_menu() {
+            let _help = Menu::new("Help");
+        }
+        "#
+            .to_owned(),
+        ),
+    ];
+
+    let clean = check_localized_scopes(
+        &sources,
+        &[LocalizedScope::Items(
+            "views/example.rs",
+            &["DemoView::render_general", "DemoView::shortcuts"],
+        )],
+    );
+    assert!(
+        clean.is_empty(),
+        "expected allowlisted scope to pass: {clean:?}"
+    );
+
+    let clean_menu = check_localized_scopes(
+        &sources,
+        &[LocalizedScope::Items("menu.rs", &["build_window_menu"])],
+    );
+    assert!(
+        clean_menu.is_empty(),
+        "expected menu.rs Menu::new(\"Window\") to pass: {clean_menu:?}"
+    );
+
+    let bad = check_localized_scopes(
+        &sources,
+        &[
+            LocalizedScope::Items(
+                "views/example.rs",
+                &["DemoView::render_bad", "DemoView::render_bad_shortcuts"],
+            ),
+            LocalizedScope::Items("menu.rs", &["build_bad_menu"]),
+        ],
+    );
+    assert!(
+        bad.iter().any(|f| f.contains("Hardcoded button")),
+        "missing button label finding: {bad:?}"
+    );
+    assert!(
+        bad.iter()
+            .any(|f| f.contains("hardcoded format template") && f.contains("Hardcoded")),
+        "missing format! finding: {bad:?}"
+    );
+    assert!(
+        bad.iter()
+            .any(|f| f.contains("hardcoded format template") && f.contains("write")),
+        "missing write! finding: {bad:?}"
+    );
+    assert!(
+        bad.iter().any(
+            |f| f.contains("hardcoded string in macro `concat`!") && f.contains("coded concat")
+        ),
+        "missing concat! finding: {bad:?}"
+    );
+    assert!(
+        bad.iter().any(|f| f.contains(" and ")),
+        "missing non-path .join finding: {bad:?}"
+    );
+    assert!(
+        bad.iter().any(|f| f.contains("\"Window\"")),
+        "missing non-menu Window literal finding: {bad:?}"
+    );
+    assert!(
+        bad.iter().any(|f| f.contains("\"Help\"")),
+        "missing Menu::new(\"Help\") finding: {bad:?}"
+    );
+    assert!(
+        bad.iter().any(|f| f.contains("Hardcoded region")),
+        "missing scroll_text_body name finding: {bad:?}"
+    );
+    assert!(
+        bad.iter().any(|f| f.contains("Hardcoded arg")),
+        "missing fmt arg value finding: {bad:?}"
+    );
+    assert!(
+        bad.iter().any(|f| f.contains("Hardcoded switch")),
+        "missing switch label finding: {bad:?}"
+    );
+    assert!(
+        bad.iter().any(|f| f.contains("Hardcoded note")),
+        "missing switch note text finding: {bad:?}"
+    );
+    assert!(
+        bad.iter().any(|f| f.contains("Hardcoded in unknown macro")),
+        "missing unknown macro finding: {bad:?}"
+    );
+    assert!(
+        bad.iter().any(|f| f.contains("Hardcoded input text")),
+        "missing set_value hardcoded text finding: {bad:?}"
+    );
+    assert!(
+        bad.iter().any(|f| f.contains("Hardcoded debug arg")),
+        "missing debug_selector closure format arg finding: {bad:?}"
+    );
+    assert!(
+        bad.iter().any(|f| f.contains("Hardcoded group")),
+        "missing group! heading finding: {bad:?}"
+    );
+    assert!(
+        bad.iter().any(|f| f.contains("Hardcoded shortcut")),
+        "missing group! shortcut label finding: {bad:?}"
+    );
+    assert!(
+        !bad.iter().any(|f| f.contains("Test string only")),
+        "expected #[cfg(test)] items to be skipped: {bad:?}"
+    );
+
+    let unresolved = check_localized_scopes(
+        &sources,
+        &[LocalizedScope::Items(
+            "views/example.rs",
+            &["DemoView::nonexistent_fn", "ignored_test_helper"],
+        )],
+    );
+    assert_eq!(
+        unresolved.len(),
+        2,
+        "expected both nonexistent and #[cfg(test)] items to be unresolved: {unresolved:?}"
+    );
+
+    let whole = check_localized_scopes(&sources, &[LocalizedScope::WholeFile("views/example.rs")]);
+    assert!(
+        whole.iter().any(|f| f.contains("Hardcoded button")),
+        "expected WholeFile scan to catch hardcoded UI strings: {whole:?}"
+    );
+    assert!(
+        !whole.iter().any(|f| f.contains("BroScribeMain")),
+        "expected WholeFile scan to apply shortcuts impl context allowlist: {whole:?}"
+    );
+    assert!(
+        !whole.iter().any(|f| f.contains("Test string only")),
+        "expected WholeFile scan to skip #[cfg(test)]: {whole:?}"
+    );
+}
+
+fn check_localized_scopes(sources: &[(String, String)], scopes: &[LocalizedScope]) -> Vec<String> {
+    let mut findings = Vec::new();
+    for scope in scopes {
+        match scope {
+            LocalizedScope::WholeFile(path) => {
+                let Some((_, raw)) = sources.iter().find(|(p, _)| p == path) else {
+                    findings.push(format!("{path}: localized source file not found"));
+                    continue;
+                };
+                match syn::parse_file(raw) {
+                    Ok(file) => {
+                        let mut visitor = HardcodedUiVisitor::new(path, &mut findings);
+                        visitor.visit_file(&file);
+                    }
+                    Err(err) => findings.push(format!("{path}: failed to parse Rust AST: {err}")),
+                }
+            }
+            LocalizedScope::Items(path, item_names) => {
+                let Some((_, raw)) = sources.iter().find(|(p, _)| p == path) else {
+                    findings.push(format!("{path}: localized source file not found"));
+                    continue;
+                };
+                let file = match syn::parse_file(raw) {
+                    Ok(file) => file,
+                    Err(err) => {
+                        findings.push(format!("{path}: failed to parse Rust AST: {err}"));
+                        continue;
+                    }
+                };
+                let mut visitor = HardcodedUiVisitor::new(path, &mut findings);
+                for name in *item_names {
+                    let matched = visit_named_items(&file.items, name, &mut visitor);
+                    if matched == 0 {
+                        visitor
+                            .findings
+                            .push(format!("{path}: unresolved localized item {name:?}"));
+                    }
+                }
+            }
+        }
+    }
+    findings
+}
+
+fn type_name(ty: &Type) -> Option<String> {
+    match ty {
+        Type::Path(p) => p.path.segments.last().map(|s| s.ident.to_string()),
+        Type::Reference(r) => type_name(&r.elem),
+        _ => None,
+    }
+}
+
+fn visit_named_items(items: &[Item], target: &str, visitor: &mut HardcodedUiVisitor<'_>) -> usize {
+    let mut matched = 0;
+    for item in items {
+        match item {
+            Item::Fn(func) if !test_only(&func.attrs) && func.sig.ident == target => {
+                matched += 1;
+                visitor.visit_item_fn(func);
+            }
+            Item::Const(c) if !test_only(&c.attrs) && c.ident == target => {
+                matched += 1;
+                visitor.visit_item_const(c);
+            }
+            Item::Static(s) if !test_only(&s.attrs) && s.ident == target => {
+                matched += 1;
+                visitor.visit_item_static(s);
+            }
+            Item::Impl(imp) if !test_only(&imp.attrs) => {
+                let owner = type_name(&imp.self_ty);
+                for impl_item in &imp.items {
+                    match impl_item {
+                        syn::ImplItem::Fn(method) if !test_only(&method.attrs) => {
+                            let method_name = method.sig.ident.to_string();
+                            let qualified = owner.as_deref().map(|o| format!("{o}::{method_name}"));
+                            if method_name == target || qualified.as_deref() == Some(target) {
+                                matched += 1;
+                                visitor.visit_impl_item_fn(method);
+                            }
+                        }
+                        syn::ImplItem::Const(c) if !test_only(&c.attrs) => {
+                            let cname = c.ident.to_string();
+                            let qualified = owner.as_deref().map(|o| format!("{o}::{cname}"));
+                            if cname == target || qualified.as_deref() == Some(target) {
+                                matched += 1;
+                                visitor.visit_impl_item_const(c);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Item::Mod(m) if !test_only(&m.attrs) => {
+                if let Some((_, inner)) = &m.content {
+                    matched += visit_named_items(inner, target, visitor);
+                }
+            }
+            _ => {}
+        }
+    }
+    matched
+}
+
+struct HardcodedUiVisitor<'a> {
+    path: &'a str,
+    findings: &'a mut Vec<String>,
+    in_shortcuts_fn: bool,
+}
+
+impl<'a> HardcodedUiVisitor<'a> {
+    fn new(path: &'a str, findings: &'a mut Vec<String>) -> Self {
+        Self {
+            path,
+            findings,
+            in_shortcuts_fn: false,
+        }
+    }
+
+    fn flag_literal(&mut self, line: usize, value: &str, kind: &str) {
+        self.findings
+            .push(format!("{}:{line}: {kind}: {:?}", self.path, value));
+    }
+
+    fn is_always_allowed_literal(value: &str) -> bool {
+        matches!(value, "BroScribe" | " - BroScribe" | " — BroScribe")
+            || !value.chars().any(char::is_alphabetic)
+    }
+
+    fn check_literal_str(&mut self, line: usize, value: &str, kind: &str) {
+        if !Self::is_always_allowed_literal(value) {
+            self.flag_literal(line, value, kind);
+        }
+    }
+
+    fn visit_allowlisted_string_expr(&mut self, expr: &Expr) {
+        match expr {
+            Expr::Lit(lit) if matches!(lit.lit, Lit::Str(_)) => {}
+            Expr::Reference(r) => self.visit_allowlisted_string_expr(&r.expr),
+            Expr::Paren(p) => self.visit_allowlisted_string_expr(&p.expr),
+            Expr::MethodCall(call)
+                if matches!(
+                    call.method.to_string().as_str(),
+                    "into" | "to_owned" | "as_str" | "clone" | "to_string"
+                ) && call.args.is_empty() =>
+            {
+                self.visit_allowlisted_string_expr(&call.receiver);
+            }
+            Expr::MethodCall(call) if call.method == "then_some" && call.args.len() == 1 => {
+                self.visit_expr(&call.receiver);
+                self.visit_allowlisted_string_expr(&call.args[0]);
+            }
+            Expr::Call(call)
+                if path_last(&call.func).as_deref() == Some("Some") && call.args.len() == 1 =>
+            {
+                self.visit_allowlisted_string_expr(&call.args[0]);
+            }
+            Expr::If(if_expr) => {
+                self.visit_expr(&if_expr.cond);
+                self.visit_allowlisted_block(&if_expr.then_branch);
+                if let Some((_, else_expr)) = &if_expr.else_branch {
+                    self.visit_allowlisted_string_expr(else_expr);
+                }
+            }
+            Expr::Match(m) => {
+                self.visit_expr(&m.expr);
+                for arm in &m.arms {
+                    self.visit_allowlisted_string_expr(&arm.body);
+                }
+            }
+            Expr::Block(b) => self.visit_allowlisted_block(&b.block),
+            Expr::Macro(mac) if mac.mac.path.is_ident("format") => {
+                if let Ok(args) = mac
+                    .mac
+                    .parse_body_with(Punctuated::<Expr, Token![,]>::parse_terminated)
+                {
+                    for (idx, arg) in args.iter().enumerate() {
+                        if idx == 0 {
+                            continue;
+                        }
+                        self.visit_expr(arg);
+                    }
+                }
+            }
+            _ => self.visit_expr(expr),
+        }
+    }
+
+    fn visit_allowlisted_debug_selector(&mut self, expr: &Expr) {
+        match expr {
+            Expr::Closure(closure) => self.visit_allowlisted_string_expr(&closure.body),
+            Expr::Paren(p) => self.visit_allowlisted_debug_selector(&p.expr),
+            _ => self.visit_allowlisted_string_expr(expr),
+        }
+    }
+
+    fn visit_allowlisted_block(&mut self, block: &syn::Block) {
+        for (idx, stmt) in block.stmts.iter().enumerate() {
+            if idx + 1 == block.stmts.len()
+                && let Stmt::Expr(expr, None) = stmt
+            {
+                self.visit_allowlisted_string_expr(expr);
+            } else {
+                self.visit_stmt(stmt);
+            }
+        }
+    }
+
+    fn visit_i18n_fmt_args(&mut self, expr: &Expr) {
+        match expr {
+            Expr::Reference(r) => self.visit_i18n_fmt_args(&r.expr),
+            Expr::Array(arr) => {
+                for elem in &arr.elems {
+                    if let Expr::Tuple(pair) = elem
+                        && pair.elems.len() == 2
+                    {
+                        self.visit_allowlisted_string_expr(&pair.elems[0]);
+                        self.visit_expr(&pair.elems[1]);
+                    } else {
+                        self.visit_expr(elem);
+                    }
+                }
+            }
+            _ => self.visit_expr(expr),
+        }
+    }
+
+    fn visit_macro(&mut self, mac: &Macro) {
+        let last = mac.path.segments.last().map(|s| s.ident.to_string());
+        let first = mac.path.segments.first().map(|s| s.ident.to_string());
+        if matches!(first.as_deref(), Some("tracing" | "log"))
+            || matches!(
+                last.as_deref(),
+                Some(
+                    "debug"
+                        | "info"
+                        | "warn"
+                        | "error"
+                        | "trace"
+                        | "assert"
+                        | "assert_eq"
+                        | "assert_ne"
+                        | "debug_assert"
+                        | "debug_assert_eq"
+                        | "debug_assert_ne"
+                        | "panic"
+                        | "unreachable"
+                        | "todo"
+                        | "unimplemented"
+                        | "include"
+                        | "include_str"
+                        | "include_bytes"
+                        | "env"
+                        | "option_env"
+                        | "cfg"
+                        | "matches"
+                        | "macro_rules"
+                )
+            )
+        {
+            return;
+        }
+
+        match last.as_deref() {
+            Some("format" | "vec" | "write" | "writeln") => {
+                if let Ok(args) =
+                    mac.parse_body_with(Punctuated::<Expr, Token![,]>::parse_terminated)
+                {
+                    let fmt_idx = match last.as_deref() {
+                        Some("format") => Some(0usize),
+                        Some("write" | "writeln") => Some(1usize),
+                        _ => None,
+                    };
+                    for (idx, arg) in args.iter().enumerate() {
+                        if fmt_idx == Some(idx)
+                            && let Expr::Lit(lit) = arg
+                            && let Lit::Str(s) = &lit.lit
+                        {
+                            let outside = strip_placeholders(&s.value());
+                            self.check_literal_str(
+                                s.span().start().line,
+                                &outside,
+                                "hardcoded format template",
+                            );
+                            continue;
+                        }
+                        self.visit_expr(arg);
+                    }
+                    return;
+                }
+            }
+            Some("group") if self.visit_keymap_group_macro(mac) => {
+                return;
+            }
+            _ => {}
+        }
+
+        self.flag_token_stream_strings(
+            &mac.tokens,
+            &format!(
+                "hardcoded string in macro `{}`!",
+                last.as_deref().unwrap_or("unknown")
+            ),
+        );
+    }
+
+    fn visit_keymap_group_macro(&mut self, mac: &Macro) -> bool {
+        let Ok((group_expr, entries)) = mac.parse_body_with(|input: syn::parse::ParseStream| {
+            let group_expr: Expr = input.parse()?;
+            let _: Token![;] = input.parse()?;
+            let entries = Punctuated::<Expr, Token![,]>::parse_terminated(input)?;
+            Ok((group_expr, entries))
+        }) else {
+            return false;
+        };
+
+        self.visit_expr(&group_expr);
+        for entry in &entries {
+            if let Expr::Tuple(tuple) = entry
+                && tuple.elems.len() == 4
+            {
+                self.visit_expr(&tuple.elems[0]);
+                self.visit_expr(&tuple.elems[1]);
+                self.visit_allowlisted_string_expr(&tuple.elems[2]);
+                self.visit_allowlisted_string_expr(&tuple.elems[3]);
+                continue;
+            }
+            self.visit_expr(entry);
+        }
+        true
+    }
+
+    fn flag_token_stream_strings(&mut self, stream: &proc_macro2::TokenStream, kind: &str) {
+        for tt in stream.clone() {
+            match tt {
+                TokenTree::Group(g) => self.flag_token_stream_strings(&g.stream(), kind),
+                TokenTree::Literal(lit) => {
+                    if let Ok(s) = syn::parse_str::<syn::LitStr>(&lit.to_string()) {
+                        self.check_literal_str(lit.span().start().line, &s.value(), kind);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn path_last(expr: &Expr) -> Option<String> {
+    if let Expr::Path(p) = expr {
+        p.path.segments.last().map(|s| s.ident.to_string())
+    } else {
+        None
+    }
+}
+
+fn path_tail_two(expr: &Expr) -> Option<String> {
+    let Expr::Path(p) = expr else {
+        return None;
+    };
+    let segs: Vec<String> = p
+        .path
+        .segments
+        .iter()
+        .map(|s| s.ident.to_string())
+        .collect();
+    match segs.as_slice() {
+        [.., a, b] => Some(format!("{a}::{b}")),
+        [a] => Some(a.clone()),
+        _ => None,
+    }
+}
+
+fn receiver_looks_like_saving(expr: &Expr) -> bool {
+    match expr {
+        Expr::Field(f) => matches!(&f.member, syn::Member::Named(id) if id == "saving"),
+        Expr::Path(p) => p.path.segments.last().is_some_and(|s| s.ident == "saving"),
+        Expr::Reference(r) => receiver_looks_like_saving(&r.expr),
+        _ => false,
+    }
+}
+
+fn receiver_looks_like_path(expr: &Expr) -> bool {
+    let looks_path_ident = |ident: &str| {
+        ident.ends_with("path")
+            || ident.ends_with("dir")
+            || ident.ends_with("root")
+            || ident.ends_with("folder")
+    };
+    match expr {
+        Expr::Call(call) => matches!(
+            path_tail_two(&call.func).as_deref(),
+            Some("Path::new" | "PathBuf::from")
+        ),
+        Expr::Path(p) => p
+            .path
+            .segments
+            .last()
+            .is_some_and(|s| looks_path_ident(&s.ident.to_string())),
+        Expr::Field(f) => {
+            matches!(&f.member, syn::Member::Named(id) if looks_path_ident(&id.to_string()))
+        }
+        Expr::MethodCall(call) => {
+            matches!(
+                call.method.to_string().as_str(),
+                "join" | "to_path_buf" | "as_path" | "parent"
+            ) && receiver_looks_like_path(&call.receiver)
+        }
+        Expr::Reference(r) => receiver_looks_like_path(&r.expr),
+        _ => false,
+    }
+}
+
+fn pat_ident_name(pat: &Pat) -> Option<String> {
+    match pat {
+        Pat::Ident(id) => Some(id.ident.to_string()),
+        Pat::Type(t) => pat_ident_name(&t.pat),
+        _ => None,
+    }
+}
+
+impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
+    fn visit_attribute(&mut self, _: &'ast syn::Attribute) {}
+
+    fn visit_abi(&mut self, _: &'ast syn::Abi) {}
+
+    fn visit_item(&mut self, item: &'ast Item) {
+        let attrs = match item {
+            Item::Const(i) => Some(&i.attrs),
+            Item::Enum(i) => Some(&i.attrs),
+            Item::ExternCrate(i) => Some(&i.attrs),
+            Item::Fn(i) => Some(&i.attrs),
+            Item::ForeignMod(i) => Some(&i.attrs),
+            Item::Impl(i) => Some(&i.attrs),
+            Item::Macro(i) => Some(&i.attrs),
+            Item::Mod(i) => Some(&i.attrs),
+            Item::Static(i) => Some(&i.attrs),
+            Item::Struct(i) => Some(&i.attrs),
+            Item::Trait(i) => Some(&i.attrs),
+            Item::TraitAlias(i) => Some(&i.attrs),
+            Item::Type(i) => Some(&i.attrs),
+            Item::Union(i) => Some(&i.attrs),
+            Item::Use(i) => Some(&i.attrs),
+            _ => None,
+        };
+        if attrs.is_some_and(|a| test_only(a)) {
+            return;
+        }
+        visit::visit_item(self, item);
+    }
+
+    fn visit_impl_item(&mut self, item: &'ast syn::ImplItem) {
+        let attrs = match item {
+            syn::ImplItem::Const(i) => Some(&i.attrs),
+            syn::ImplItem::Fn(i) => Some(&i.attrs),
+            syn::ImplItem::Type(i) => Some(&i.attrs),
+            syn::ImplItem::Macro(i) => Some(&i.attrs),
+            _ => None,
+        };
+        if attrs.is_some_and(|a| test_only(a)) {
+            return;
+        }
+        visit::visit_impl_item(self, item);
+    }
+
+    fn visit_stmt(&mut self, stmt: &'ast Stmt) {
+        match stmt {
+            Stmt::Local(l) if test_only(&l.attrs) => return,
+            Stmt::Macro(m) if test_only(&m.attrs) => return,
+            _ => {}
+        }
+        visit::visit_stmt(self, stmt);
+    }
+
+    fn visit_item_fn(&mut self, func: &'ast syn::ItemFn) {
+        if test_only(&func.attrs) {
+            return;
+        }
+        let prev = self.in_shortcuts_fn;
+        if func.sig.ident == "shortcuts" {
+            self.in_shortcuts_fn = true;
+        }
+        visit::visit_item_fn(self, func);
+        self.in_shortcuts_fn = prev;
+    }
+
+    fn visit_impl_item_fn(&mut self, method: &'ast syn::ImplItemFn) {
+        if test_only(&method.attrs) {
+            return;
+        }
+        let prev = self.in_shortcuts_fn;
+        if method.sig.ident == "shortcuts" {
+            self.in_shortcuts_fn = true;
+        }
+        visit::visit_impl_item_fn(self, method);
+        self.in_shortcuts_fn = prev;
+    }
+
+    fn visit_item_macro(&mut self, mac: &'ast syn::ItemMacro) {
+        if mac.mac.path.is_ident("macro_rules") || test_only(&mac.attrs) {
+            return;
+        }
+        self.visit_macro(&mac.mac);
+    }
+
+    fn visit_local(&mut self, local: &'ast syn::Local) {
+        if test_only(&local.attrs) {
+            return;
+        }
+        if self.in_shortcuts_fn
+            && let Some(ident) = pat_ident_name(&local.pat)
+            && matches!(
+                ident.as_str(),
+                "main" | "outside_input" | "playback" | "delete_meeting"
+            )
+            && let Some(init) = &local.init
+        {
+            self.visit_allowlisted_string_expr(&init.expr);
+            return;
+        }
+        visit::visit_local(self, local);
+    }
+
+    fn visit_expr_struct(&mut self, st: &'ast syn::ExprStruct) {
+        let is_shortcut = st
+            .path
+            .segments
+            .last()
+            .is_some_and(|s| s.ident == "Shortcut");
+        for field in &st.fields {
+            if is_shortcut
+                && matches!(
+                    &field.member,
+                    syn::Member::Named(id) if id == "keys" || id == "context"
+                )
+            {
+                self.visit_allowlisted_string_expr(&field.expr);
+            } else {
+                self.visit_expr(&field.expr);
+            }
+        }
+        if let Some(rest) = &st.rest {
+            self.visit_expr(rest);
+        }
+    }
+
+    fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
+        self.visit_expr(&call.receiver);
+        let method = call.method.to_string();
+        let allow_arg0 = matches!(
+            method.as_str(),
+            "id" | "aria_id"
+                | "key_context"
+                | "scroll_body"
+                | "scroll_text_body"
+                | "settings_link"
+                | "apply_setting"
+                | "setting_notice"
+                | "arg"
+                | "args"
+                | "env"
+        ) || (matches!(method.as_str(), "contains" | "insert" | "remove")
+            && receiver_looks_like_saving(&call.receiver))
+            || (method == "join" && receiver_looks_like_path(&call.receiver));
+        let allow_arg1 = method == "binding_for";
+
+        for (idx, arg) in call.args.iter().enumerate() {
+            if idx == 0 && method == "debug_selector" {
+                self.visit_allowlisted_debug_selector(arg);
+            } else if (idx == 0 && allow_arg0) || (idx == 1 && allow_arg1) {
+                self.visit_allowlisted_string_expr(arg);
+            } else {
+                self.visit_expr(arg);
+            }
+        }
+    }
+
+    fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
+        self.visit_expr(&call.func);
+        let last = path_last(&call.func);
+        let tail = path_tail_two(&call.func);
+
+        if self.path == "menu.rs"
+            && tail.as_deref() == Some("Menu::new")
+            && let Some(arg0) = call.args.first()
+            && matches!(arg0, Expr::Lit(lit) if matches!(&lit.lit, Lit::Str(s) if s.value() == "Window"))
+        {
+            for arg in call.args.iter().skip(1) {
+                self.visit_expr(arg);
+            }
+            return;
+        }
+
+        if last.as_deref() == Some("switch_setting") {
+            for (idx, arg) in call.args.iter().enumerate() {
+                if idx == 0 || idx == 1 {
+                    self.visit_allowlisted_string_expr(arg);
+                } else if idx == 3
+                    && let Expr::Tuple(tuple) = arg
+                    && tuple.elems.len() >= 2
+                {
+                    self.visit_allowlisted_string_expr(&tuple.elems[0]);
+                    for elem in tuple.elems.iter().skip(1) {
+                        self.visit_expr(elem);
+                    }
+                } else {
+                    self.visit_expr(arg);
+                }
+            }
+            return;
+        }
+
+        if let Some(slice_idx) = match last.as_deref() {
+            Some("fmt") => Some(1usize),
+            Some("fmt_in" | "fmt_plural") => Some(2usize),
+            Some("fmt_plural_in") => Some(3usize),
+            _ => None,
+        } {
+            for (idx, arg) in call.args.iter().enumerate() {
+                if idx == slice_idx {
+                    self.visit_i18n_fmt_args(arg);
+                } else {
+                    self.visit_expr(arg);
+                }
+            }
+            return;
+        }
+
+        let allow_idx = |idx: usize| -> bool {
+            if tail.as_deref() == Some("KeyBinding::new") {
+                return idx == 0 || idx == 2;
+            }
+            if tail.as_deref() == Some("Kbd::binding_for_action") {
+                return idx == 1;
+            }
+            idx == 0
+                && (matches!(
+                    last.as_deref(),
+                    Some(
+                        "button"
+                            | "heading"
+                            | "section"
+                            | "disclosure"
+                            | "text_line"
+                            | "banner"
+                            | "var"
+                            | "var_os"
+                    )
+                ) || matches!(
+                    tail.as_deref(),
+                    Some(
+                        "Switch::new"
+                            | "Picker::new"
+                            | "Command::new"
+                            | "Path::new"
+                            | "PathBuf::from"
+                            | "Keystroke::parse"
+                    )
+                ))
+        };
+
+        for (idx, arg) in call.args.iter().enumerate() {
+            if allow_idx(idx) {
+                self.visit_allowlisted_string_expr(arg);
+            } else {
+                self.visit_expr(arg);
+            }
+        }
+    }
+
+    fn visit_expr_macro(&mut self, expr_mac: &'ast syn::ExprMacro) {
+        self.visit_macro(&expr_mac.mac);
+    }
+
+    fn visit_stmt_macro(&mut self, stmt_mac: &'ast syn::StmtMacro) {
+        self.visit_macro(&stmt_mac.mac);
+    }
+
+    fn visit_lit_str(&mut self, s: &'ast syn::LitStr) {
+        self.check_literal_str(s.span().start().line, &s.value(), "hardcoded UI string");
+    }
 }

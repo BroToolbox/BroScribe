@@ -1,0 +1,35 @@
+{
+  "common.cancel": "Annuler",
+  "common.close": "Fermer",
+  "settings.app_language.system": "Système · {language}",
+  "shell.region.notices": "Notifications",
+  "shell.region.keyboard_shortcut_list": "Liste des raccourcis clavier",
+  "shell.region.explanation": "Explication",
+  "format.today": "Aujourd’hui",
+  "format.yesterday": "Hier",
+  "format.tomorrow": "Demain",
+  "format.today_lower": "aujourd’hui",
+  "format.yesterday_lower": "hier",
+  "format.tomorrow_lower": "demain",
+  "format.date_at_time": "{date} à {time}",
+  "format.date_comma_time": "{date}, {time}",
+  "format.recording_from": "Enregistrement du {date}",
+  "format.due_on": "Échéance\u00a0: {date}",
+  "format.due_overdue": "Échéance\u00a0: {date}, en retard",
+  "format.under_one_minute": "moins d’une minute",
+  "format.under_one_min": "moins d’1\u00a0min",
+  "format.about_duration": "environ {duration}",
+  "format.hours": {
+    "one": "{n} heure",
+    "other": "{n} heures"
+  },
+  "format.minutes": {
+    "one": "{n} minute",
+    "other": "{n} minutes"
+  },
+  "format.seconds": {
+    "one": "{n} seconde",
+    "other": "{n} secondes"
+  },
+  "menu.third_party_licenses": "Licences tierces"
+}

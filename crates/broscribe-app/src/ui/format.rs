@@ -1,8 +1,10 @@
 //! Local dates, playback positions and durations for the desktop UI.
 
-use chrono::{DateTime, Datelike, FixedOffset, Local, NaiveDate};
+use chrono::{DateTime, Datelike, FixedOffset, Local, NaiveDate, Timelike, Weekday};
 
 pub use broscribe_core::display_units::{bytes, estimate, length};
+
+use crate::i18n::{self, Key, Locale, PluralKey};
 
 pub(crate) fn spoken_local_date(at: &DateTime<FixedOffset>) -> String {
     spoken_day(
@@ -261,6 +263,447 @@ pub(crate) fn spoken_duration(seconds: u64) -> String {
         parts.push(spoken_seconds(secs));
     }
     parts.join(" ")
+}
+
+const fn weekday_index(day: Weekday) -> usize {
+    day.num_days_from_monday() as usize
+}
+
+fn short_weekday(locale: Locale, day: Weekday) -> &'static str {
+    const EN: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+    const PT: [&str; 7] = ["seg.", "ter.", "qua.", "qui.", "sex.", "sáb.", "dom."];
+    const FR: [&str; 7] = ["lun.", "mar.", "mer.", "jeu.", "ven.", "sam.", "dim."];
+    let idx = weekday_index(day);
+    match locale {
+        Locale::EnUs => EN[idx],
+        Locale::PtBr => PT[idx],
+        Locale::FrFr => FR[idx],
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn full_weekday(locale: Locale, day: Weekday) -> &'static str {
+    const EN: [&str; 7] = [
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+        "Sunday",
+    ];
+    const PT: [&str; 7] = [
+        "segunda-feira",
+        "terça-feira",
+        "quarta-feira",
+        "quinta-feira",
+        "sexta-feira",
+        "sábado",
+        "domingo",
+    ];
+    const FR: [&str; 7] = [
+        "lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche",
+    ];
+    let idx = weekday_index(day);
+    match locale {
+        Locale::EnUs => EN[idx],
+        Locale::PtBr => PT[idx],
+        Locale::FrFr => FR[idx],
+    }
+}
+
+fn short_month(locale: Locale, month0: usize) -> &'static str {
+    const EN: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    const PT: [&str; 12] = [
+        "jan.", "fev.", "mar.", "abr.", "mai.", "jun.", "jul.", "ago.", "set.", "out.", "nov.",
+        "dez.",
+    ];
+    const FR: [&str; 12] = [
+        "janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.", "nov.",
+        "déc.",
+    ];
+    match locale {
+        Locale::EnUs => EN[month0],
+        Locale::PtBr => PT[month0],
+        Locale::FrFr => FR[month0],
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn full_month(locale: Locale, month0: usize) -> &'static str {
+    const EN: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    const PT: [&str; 12] = [
+        "janeiro",
+        "fevereiro",
+        "março",
+        "abril",
+        "maio",
+        "junho",
+        "julho",
+        "agosto",
+        "setembro",
+        "outubro",
+        "novembro",
+        "dezembro",
+    ];
+    const FR: [&str; 12] = [
+        "janvier",
+        "février",
+        "mars",
+        "avril",
+        "mai",
+        "juin",
+        "juillet",
+        "août",
+        "septembre",
+        "octobre",
+        "novembre",
+        "décembre",
+    ];
+    match locale {
+        Locale::EnUs => EN[month0],
+        Locale::PtBr => PT[month0],
+        Locale::FrFr => FR[month0],
+    }
+}
+
+fn month_day_year(locale: Locale, day: NaiveDate) -> String {
+    let m = short_month(locale, day.month0() as usize);
+    let d = day.day();
+    let y = day.year();
+    match locale {
+        Locale::EnUs => format!("{m} {d}, {y}"),
+        Locale::PtBr => format!("{d} de {m} de {y}"),
+        Locale::FrFr => format!("{d} {m} {y}"),
+    }
+}
+
+/// Localized time: 12-hour with `U+00A0` NBSP in `en-US`, 24-hour in `pt-BR`/`fr-FR`.
+pub(crate) fn time_in<Tz: chrono::TimeZone>(locale: Locale, at: &DateTime<Tz>) -> String {
+    match locale {
+        Locale::EnUs => {
+            let (is_pm, hour12) = at.hour12();
+            let suffix = if is_pm { "PM" } else { "AM" };
+            format!("{hour12}:{:02}\u{00a0}{suffix}", at.minute())
+        }
+        Locale::PtBr | Locale::FrFr => format!("{:02}:{:02}", at.hour(), at.minute()),
+    }
+}
+
+/// Localized time in the local timezone.
+pub fn local_time_in(locale: Locale, at: &DateTime<FixedOffset>) -> String {
+    time_in(locale, &at.with_timezone(&Local))
+}
+
+/// Full weekday + day + month used in the Today header banner.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn today_banner_date_in(locale: Locale, day: NaiveDate) -> String {
+    let wd = full_weekday(locale, day.weekday());
+    let m = full_month(locale, day.month0() as usize);
+    let d = day.day();
+    match locale {
+        Locale::EnUs => format!("{wd}, {m} {d}"),
+        Locale::PtBr => format!("{wd}, {d} de {m}"),
+        Locale::FrFr => format!("{wd} {d} {m}"),
+    }
+}
+
+fn date_for_in(locale: Locale, day: NaiveDate, today: NaiveDate) -> String {
+    if day == today {
+        i18n::t_in(locale, Key::FormatToday).to_owned()
+    } else if today.pred_opt() == Some(day) {
+        i18n::t_in(locale, Key::FormatYesterday).to_owned()
+    } else if day.year() == today.year() {
+        let wd = short_weekday(locale, day.weekday());
+        let m = short_month(locale, day.month0() as usize);
+        let d = day.day();
+        match locale {
+            Locale::EnUs => format!("{wd}, {m} {d}"),
+            Locale::PtBr => format!("{wd}, {d} de {m}"),
+            Locale::FrFr => format!("{wd} {d} {m}"),
+        }
+    } else {
+        month_day_year(locale, day)
+    }
+}
+
+/// Localized spoken relative/weekday date.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn spoken_day_in(locale: Locale, day: NaiveDate, today: NaiveDate) -> String {
+    if day == today {
+        i18n::t_in(locale, Key::FormatTodayLower).to_owned()
+    } else if today.pred_opt() == Some(day) {
+        i18n::t_in(locale, Key::FormatYesterdayLower).to_owned()
+    } else if day.year() == today.year() {
+        today_banner_date_in(locale, day)
+    } else {
+        let wd = full_weekday(locale, day.weekday());
+        let m = full_month(locale, day.month0() as usize);
+        let d = day.day();
+        let y = day.year();
+        match locale {
+            Locale::EnUs => format!("{wd}, {m} {d}, {y}"),
+            Locale::PtBr => format!("{wd}, {d} de {m} de {y}"),
+            Locale::FrFr => format!("{wd} {d} {m} {y}"),
+        }
+    }
+}
+
+/// Localized short relative date in the local timezone.
+pub fn local_date_in(locale: Locale, at: &DateTime<FixedOffset>) -> String {
+    date_for_in(
+        locale,
+        at.with_timezone(&Local).date_naive(),
+        Local::now().date_naive(),
+    )
+}
+
+/// Localized spoken date in the local timezone.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn spoken_local_date_in(locale: Locale, at: &DateTime<FixedOffset>) -> String {
+    spoken_day_in(
+        locale,
+        at.with_timezone(&Local).date_naive(),
+        Local::now().date_naive(),
+    )
+}
+
+pub(crate) fn date_time_in<Tz: chrono::TimeZone>(
+    locale: Locale,
+    at: &DateTime<Tz>,
+    today: NaiveDate,
+) -> String {
+    let date_s = date_for_in(locale, at.date_naive(), today);
+    let time_s = time_in(locale, at);
+    i18n::fmt_in(
+        locale,
+        Key::FormatDateCommaTime,
+        &[("date", &date_s), ("time", &time_s)],
+    )
+}
+
+/// Localized date and time in the local timezone.
+pub fn local_date_time_in(locale: Locale, at: &DateTime<FixedOffset>) -> String {
+    date_time_in(locale, &at.with_timezone(&Local), Local::now().date_naive())
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn spoken_date_time_on_in<Tz: chrono::TimeZone>(
+    locale: Locale,
+    at: &DateTime<Tz>,
+    today: NaiveDate,
+) -> String {
+    let date_s = spoken_day_in(locale, at.date_naive(), today);
+    let time_s = time_in(locale, at);
+    i18n::fmt_in(
+        locale,
+        Key::FormatDateAtTime,
+        &[("date", &date_s), ("time", &time_s)],
+    )
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn spoken_date_time_in(locale: Locale, at: &DateTime<FixedOffset>) -> String {
+    let local = at.with_timezone(&Local);
+    spoken_date_time_on_in(locale, &local, Local::now().date_naive())
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn recording_from_in(locale: Locale, at: &DateTime<FixedOffset>) -> String {
+    let local = at.with_timezone(&Local);
+    let day = month_day_year(locale, local.date_naive());
+    let stamp = i18n::fmt_in(
+        locale,
+        Key::FormatDateAtTime,
+        &[("date", &day), ("time", &time_in(locale, &local))],
+    );
+    i18n::fmt_in(locale, Key::FormatRecordingFrom, &[("date", &stamp)])
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn date_heading_in(locale: Locale, day: NaiveDate, today: NaiveDate) -> String {
+    if day == today || today.pred_opt() == Some(day) {
+        date_for_in(locale, day, today)
+    } else {
+        spoken_day_in(locale, day, today)
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn due_in(
+    locale: Locale,
+    day: NaiveDate,
+    today: NaiveDate,
+    overdue: bool,
+) -> (String, String) {
+    let (shown, spoken) = if today.succ_opt() == Some(day) {
+        (
+            i18n::t_in(locale, Key::FormatTomorrow).to_owned(),
+            i18n::t_in(locale, Key::FormatTomorrowLower).to_owned(),
+        )
+    } else {
+        (
+            date_for_in(locale, day, today),
+            spoken_day_in(locale, day, today),
+        )
+    };
+    let key = if overdue {
+        Key::FormatDueOverdue
+    } else {
+        Key::FormatDueOn
+    };
+    let aria = i18n::fmt_in(locale, key, &[("date", &spoken)]);
+    (shown, aria)
+}
+
+/// Decimal storage units localized (`o/ko/Mo/Go/To` and `,` in `fr-FR`, `,` in `pt-BR`).
+pub fn bytes_in(locale: Locale, bytes: u64) -> String {
+    let units: [(&str, u64); 4] = match locale {
+        Locale::EnUs | Locale::PtBr => [
+            ("TB", 1_000_000_000_000),
+            ("GB", 1_000_000_000),
+            ("MB", 1_000_000),
+            ("KB", 1_000),
+        ],
+        Locale::FrFr => [
+            ("To", 1_000_000_000_000),
+            ("Go", 1_000_000_000),
+            ("Mo", 1_000_000),
+            ("ko", 1_000),
+        ],
+    };
+    let sep = match locale {
+        Locale::EnUs | Locale::PtBr => " ",
+        Locale::FrFr => "\u{00a0}",
+    };
+    for (unit, divisor) in units {
+        if bytes >= divisor {
+            let value = bytes as f64 / divisor as f64;
+            let num = if value < 9.95 {
+                format!("{value:.1}")
+            } else {
+                format!("{value:.0}")
+            };
+            let formatted = match locale {
+                Locale::EnUs => num,
+                Locale::PtBr | Locale::FrFr => num.replace('.', ","),
+            };
+            return format!("{formatted}{sep}{unit}");
+        }
+    }
+    let byte_unit = if locale == Locale::FrFr { "o" } else { "B" };
+    format!("{bytes}{sep}{byte_unit}")
+}
+
+/// Compact localized duration (`s`, `min`, `h`, using `U+00A0` in `fr-FR`).
+pub fn length_in(locale: Locale, seconds: f64) -> String {
+    let seconds = broscribe_core::display_units::displayed_length_seconds(seconds);
+    let minutes = seconds / 60;
+    let sep = if locale == Locale::FrFr {
+        "\u{00a0}"
+    } else {
+        " "
+    };
+    match minutes {
+        0 => format!("{seconds}{sep}s"),
+        1..=59 => format!("{minutes}{sep}min"),
+        _ if minutes.is_multiple_of(60) => format!("{}{sep}h", minutes / 60),
+        _ => format!("{}{sep}h {:02}{sep}min", minutes / 60, minutes % 60),
+    }
+}
+
+/// Conservative localized estimate rounded down to the minute.
+pub fn estimate_in(locale: Locale, seconds: f64) -> String {
+    match broscribe_core::display_units::estimated_seconds(seconds) {
+        0 => i18n::t_in(locale, Key::FormatUnderOneMin).to_owned(),
+        secs => {
+            let duration = length_in(locale, secs as f64);
+            i18n::fmt_in(locale, Key::FormatAboutDuration, &[("duration", &duration)])
+        }
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn spoken_seconds_in(locale: Locale, seconds: u64) -> String {
+    i18n::plural_in(locale, PluralKey::FormatSeconds, seconds)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn spoken_duration_in(locale: Locale, seconds: u64) -> String {
+    let hours = seconds / 3600;
+    let minutes = (seconds / 60) % 60;
+    let secs = seconds % 60;
+    let mut parts = Vec::new();
+    if hours > 0 {
+        parts.push(i18n::plural_in(locale, PluralKey::FormatHours, hours));
+    }
+    if minutes > 0 {
+        parts.push(i18n::plural_in(locale, PluralKey::FormatMinutes, minutes));
+    }
+    if secs > 0 || parts.is_empty() {
+        parts.push(spoken_seconds_in(locale, secs));
+    }
+    parts.join(" ")
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn spoken_length_in(locale: Locale, seconds: f64) -> String {
+    spoken_duration_in(
+        locale,
+        broscribe_core::display_units::displayed_length_seconds(seconds),
+    )
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn spoken_estimate_in(locale: Locale, seconds: f64) -> String {
+    match broscribe_core::display_units::estimated_seconds(seconds) {
+        0 => i18n::t_in(locale, Key::FormatUnderOneMinute).to_owned(),
+        secs => {
+            let duration = spoken_duration_in(locale, secs);
+            i18n::fmt_in(locale, Key::FormatAboutDuration, &[("duration", &duration)])
+        }
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn spoken_position_in(locale: Locale, seconds: f64) -> String {
+    spoken_duration_in(locale, clock_seconds(seconds))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn percent_in(locale: Locale, value: u8) -> String {
+    match locale {
+        Locale::EnUs | Locale::PtBr => format!("{value}%"),
+        Locale::FrFr => format!("{value}\u{00a0}%"),
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn progress_percent_in(locale: Locale, fraction: f64) -> Option<String> {
+    progress_value(fraction).map(|value| percent_in(locale, value))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn seconds_in(locale: Locale, value: u64) -> String {
+    match locale {
+        Locale::EnUs | Locale::PtBr => format!("{value} s"),
+        Locale::FrFr => format!("{value}\u{00a0}s"),
+    }
 }
 
 #[cfg(test)]
@@ -547,5 +990,149 @@ mod prop_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod localized_tests {
+    use super::*;
+
+    #[test]
+    fn localized_times_follow_12h_nbsp_for_en_and_24h_for_pt_and_fr() {
+        let midnight = DateTime::parse_from_rfc3339("2026-11-19T00:05:00+00:00").unwrap();
+        let noon = DateTime::parse_from_rfc3339("2026-11-19T12:30:00+00:00").unwrap();
+        let afternoon = DateTime::parse_from_rfc3339("2026-11-19T13:45:00+00:00").unwrap();
+
+        assert_eq!(time_in(Locale::EnUs, &midnight), "12:05\u{00a0}AM");
+        assert_eq!(time_in(Locale::EnUs, &noon), "12:30\u{00a0}PM");
+        assert_eq!(time_in(Locale::EnUs, &afternoon), "1:45\u{00a0}PM");
+
+        assert_eq!(time_in(Locale::PtBr, &midnight), "00:05");
+        assert_eq!(time_in(Locale::PtBr, &noon), "12:30");
+        assert_eq!(time_in(Locale::PtBr, &afternoon), "13:45");
+
+        assert_eq!(time_in(Locale::FrFr, &midnight), "00:05");
+        assert_eq!(time_in(Locale::FrFr, &afternoon), "13:45");
+
+        for s in [
+            time_in(Locale::EnUs, &midnight),
+            time_in(Locale::EnUs, &afternoon),
+        ] {
+            assert!(!s.contains('\u{202f}'));
+        }
+    }
+
+    #[test]
+    fn localized_dates_headings_and_due_dates_match_locales() {
+        let today = NaiveDate::from_ymd_opt(2026, 11, 22).unwrap();
+        let thu = NaiveDate::from_ymd_opt(2026, 11, 19).unwrap();
+        let tomorrow = NaiveDate::from_ymd_opt(2026, 11, 23).unwrap();
+        let past_year = NaiveDate::from_ymd_opt(2025, 11, 19).unwrap();
+
+        assert_eq!(
+            today_banner_date_in(Locale::EnUs, thu),
+            "Thursday, November 19"
+        );
+        assert_eq!(
+            today_banner_date_in(Locale::PtBr, thu),
+            "quinta-feira, 19 de novembro"
+        );
+        assert_eq!(today_banner_date_in(Locale::FrFr, thu), "jeudi 19 novembre");
+
+        assert_eq!(date_heading_in(Locale::EnUs, today, today), "Today");
+        assert_eq!(date_heading_in(Locale::PtBr, today, today), "Hoje");
+        assert_eq!(date_heading_in(Locale::FrFr, today, today), "Aujourd’hui");
+
+        let dt = DateTime::parse_from_rfc3339("2026-11-19T13:45:00+00:00").unwrap();
+        assert_eq!(
+            date_time_in(Locale::EnUs, &dt, today),
+            "Thu, Nov 19, 1:45\u{00a0}PM"
+        );
+        assert_eq!(
+            date_time_in(Locale::PtBr, &dt, today),
+            "qui., 19 de nov., 13:45"
+        );
+        assert_eq!(
+            date_time_in(Locale::FrFr, &dt, today),
+            "jeu. 19 nov., 13:45"
+        );
+        assert_eq!(
+            spoken_date_time_on_in(Locale::FrFr, &dt, today),
+            "jeudi 19 novembre à 13:45"
+        );
+
+        assert_eq!(
+            due_in(Locale::FrFr, tomorrow, today, false),
+            ("Demain".into(), "Échéance\u{00a0}: demain".into())
+        );
+        assert_eq!(
+            due_in(Locale::PtBr, past_year, today, true),
+            (
+                "19 de nov. de 2025".into(),
+                "Vence quarta-feira, 19 de novembro de 2025, em atraso".into()
+            )
+        );
+        assert_eq!(
+            due_in(Locale::EnUs, thu, today, true),
+            (
+                "Thu, Nov 19".into(),
+                "Due Thursday, November 19, overdue".into()
+            )
+        );
+    }
+
+    #[test]
+    fn localized_bytes_durations_percent_and_seconds_match_conventions() {
+        assert_eq!(bytes_in(Locale::EnUs, 1_500), "1.5 KB");
+        assert_eq!(bytes_in(Locale::PtBr, 1_500), "1,5 KB");
+        assert_eq!(bytes_in(Locale::FrFr, 1_500), "1,5\u{00a0}ko");
+        assert_eq!(bytes_in(Locale::FrFr, 999), "999\u{00a0}o");
+        assert_eq!(bytes_in(Locale::FrFr, 512_000_000), "512\u{00a0}Mo");
+        assert_eq!(bytes_in(Locale::FrFr, 1_200_000_000), "1,2\u{00a0}Go");
+        assert_eq!(bytes_in(Locale::FrFr, 1_000_000_000_000), "1,0\u{00a0}To");
+
+        assert_eq!(spoken_seconds_in(Locale::FrFr, 0), "0 seconde");
+        assert_eq!(spoken_seconds_in(Locale::EnUs, 0), "0 seconds");
+        assert_eq!(spoken_seconds_in(Locale::PtBr, 1), "1 segundo");
+        assert_eq!(
+            spoken_duration_in(Locale::PtBr, 3723),
+            "1 hora 2 minutos 3 segundos"
+        );
+        assert_eq!(spoken_estimate_in(Locale::FrFr, 30.), "moins d’une minute");
+        assert_eq!(estimate_in(Locale::FrFr, 30.), "moins d’1\u{00a0}min");
+        assert_eq!(length_in(Locale::FrFr, 3900.), "1\u{00a0}h 05\u{00a0}min");
+        assert_eq!(spoken_length_in(Locale::EnUs, 3900.), "1 hour 5 minutes");
+        assert_eq!(
+            spoken_position_in(Locale::FrFr, 3723.),
+            "1 heure 2 minutes 3 secondes"
+        );
+
+        let now_sample = DateTime::parse_from_rfc3339("2026-11-19T13:45:00+00:00").unwrap();
+        assert!(!spoken_local_date_in(Locale::PtBr, &now_sample).is_empty());
+        assert!(!spoken_date_time_in(Locale::FrFr, &now_sample).is_empty());
+
+        assert_eq!(percent_in(Locale::EnUs, 43), "43%");
+        assert_eq!(percent_in(Locale::PtBr, 43), "43%");
+        assert_eq!(percent_in(Locale::FrFr, 43), "43\u{00a0}%");
+        assert_eq!(
+            progress_percent_in(Locale::FrFr, 0.425).as_deref(),
+            Some("43\u{00a0}%")
+        );
+
+        assert_eq!(seconds_in(Locale::EnUs, 5), "5 s");
+        assert_eq!(seconds_in(Locale::PtBr, 5), "5 s");
+        assert_eq!(seconds_in(Locale::FrFr, 5), "5\u{00a0}s");
+    }
+
+    #[test]
+    fn recording_from_in_formats_local_timestamp_cleanly() {
+        let at = DateTime::parse_from_rfc3339("2026-11-19T13:45:00+00:00").unwrap();
+        let en = recording_from_in(Locale::EnUs, &at);
+        let pt = recording_from_in(Locale::PtBr, &at);
+        let fr = recording_from_in(Locale::FrFr, &at);
+        assert!(en.starts_with("Recording from "));
+        assert!(pt.starts_with("Gravação de "));
+        assert!(fr.starts_with("Enregistrement du "));
+        assert!(!fr.contains('\u{202f}'));
     }
 }

@@ -1,0 +1,38 @@
+{
+  "common.cancel": "Cancel",
+  "common.close": "Close",
+  "settings.app_language.system": "System · {language}",
+  "shell.region.notices": "Notices",
+  "shell.region.keyboard_shortcut_list": "Keyboard shortcut list",
+  "shell.region.explanation": "Explanation",
+  "format.today": "Today",
+  "format.yesterday": "Yesterday",
+  "format.tomorrow": "Tomorrow",
+  "format.today_lower": "today",
+  "format.yesterday_lower": "yesterday",
+  "format.tomorrow_lower": "tomorrow",
+  "format.date_at_time": "{date} at {time}",
+  "format.date_comma_time": "{date}, {time}",
+  "format.recording_from": "Recording from {date}",
+  "format.due_on": "Due {date}",
+  "format.due_overdue": "Due {date}, overdue",
+  "format.under_one_minute": "under 1 minute",
+  "format.under_one_min": "under 1 min",
+  "format.about_duration": "about {duration}",
+  "format.hours": {
+    "one": "{n} hour",
+    "other": "{n} hours"
+  },
+  "format.minutes": {
+    "one": "{n} minute",
+    "other": "{n} minutes"
+  },
+  "format.seconds": {
+    "one": "{n} second",
+    "other": "{n} seconds"
+  },
+  "menu.third_party_licenses": {
+    "mac": "Third-Party Licenses",
+    "other": "Third-party licenses"
+  }
+}
