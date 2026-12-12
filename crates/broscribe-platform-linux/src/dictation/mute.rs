@@ -4,7 +4,7 @@ use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 use std::sync::Mutex;
 
-use broscribe_platform::dictation::native::{MuteControl, MuteJournal};
+use broscribe_platform::dictation::native::{MuteControl, MuteJournal, MuteRecovery};
 use broscribe_platform::{Error, MuteOutcome, Result, SystemAudioMuter};
 
 use super::{Graph, NodeBinding, pw, roundtrip, spa};
@@ -180,6 +180,42 @@ fn set(node: &pw::node::Node, mute: bool) -> Result<()> {
     Ok(())
 }
 
+impl LinuxSystemAudioMuter {
+    fn recover_status(&self, path: &Path) -> Result<MuteRecovery> {
+        let _guard = OPERATION.lock().unwrap_or_else(|e| e.into_inner());
+        let journal = MuteJournal::read(path, private)?;
+        if journal.is_empty() {
+            return journal.recover_status(path, |_| Ok(false));
+        }
+        let Ok(graph) = SinkGraph::open() else {
+            return Ok(MuteRecovery {
+                recovered: false,
+                pending: true,
+            });
+        };
+        journal.recover_status(path, |entry| {
+            graph.error.borrow_mut().take();
+            if entry.control != MuteControl::Mute {
+                return Ok(false);
+            }
+            graph
+                .with_sink(&entry.device_uid, |binding| {
+                    let node = &binding._node;
+                    match graph.mute(node)? {
+                        Some(true) => {
+                            set(node, false)?;
+                            graph.confirm(node, false)?;
+                        }
+                        Some(false) => {}
+                        None => return Ok(false),
+                    }
+                    Ok(true)
+                })
+                .map(|handled| handled.unwrap_or(false))
+        })
+    }
+}
+
 impl SystemAudioMuter for LinuxSystemAudioMuter {
     fn mute_for_dictation(&self, path: &Path) -> Result<MuteOutcome> {
         let _guard = OPERATION.lock().unwrap_or_else(|e| e.into_inner());
@@ -211,37 +247,17 @@ impl SystemAudioMuter for LinuxSystemAudioMuter {
     }
 
     fn restore(&self, path: &Path) -> Result<()> {
-        self.recover_from_crash_marker(path).map(|_| ())
+        if self.recover_status(path)?.pending {
+            return Err(Error::Service {
+                code: "dictation_mute_recovery_pending",
+                message: "System audio unmute is still pending until the muted output reconnects."
+                    .into(),
+            });
+        }
+        Ok(())
     }
 
     fn recover_from_crash_marker(&self, path: &Path) -> Result<bool> {
-        let _guard = OPERATION.lock().unwrap_or_else(|e| e.into_inner());
-        let journal = MuteJournal::read(path, private)?;
-        if journal.is_empty() {
-            return journal.recover(path, |_| Ok(false));
-        }
-        let Ok(graph) = SinkGraph::open() else {
-            return Ok(false);
-        };
-        journal.recover(path, |entry| {
-            graph.error.borrow_mut().take();
-            if entry.control != MuteControl::Mute {
-                return Ok(false);
-            }
-            graph
-                .with_sink(&entry.device_uid, |binding| {
-                    let node = &binding._node;
-                    match graph.mute(node)? {
-                        Some(true) => {
-                            set(node, false)?;
-                            graph.confirm(node, false)?;
-                        }
-                        Some(false) => {}
-                        None => return Ok(false),
-                    }
-                    Ok(true)
-                })
-                .map(|handled| handled.unwrap_or(false))
-        })
+        self.recover_status(path).map(|outcome| outcome.recovered)
     }
 }

@@ -212,11 +212,11 @@ impl MuteJournal {
         self.devices.is_empty()
     }
 
-    pub fn recover(
+    pub fn recover_status(
         mut self,
         path: &Path,
         mut restore: impl FnMut(&MuteEntry) -> Result<bool>,
-    ) -> Result<bool> {
+    ) -> Result<MuteRecovery> {
         let before = self.devices.len();
         let mut failure = None;
         self.devices.retain(|entry| match restore(entry) {
@@ -230,8 +230,29 @@ impl MuteJournal {
         if recovered || before == 0 {
             self.write(path)?;
         }
-        failure.map_or(Ok(recovered), Err)
+        failure.map_or(
+            Ok(MuteRecovery {
+                recovered,
+                pending: !self.devices.is_empty(),
+            }),
+            Err,
+        )
     }
+
+    pub fn recover(
+        self,
+        path: &Path,
+        restore: impl FnMut(&MuteEntry) -> Result<bool>,
+    ) -> Result<bool> {
+        self.recover_status(path, restore)
+            .map(|outcome| outcome.recovered)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MuteRecovery {
+    pub recovered: bool,
+    pub pending: bool,
 }
 
 #[cfg(test)]
@@ -290,6 +311,68 @@ mod tests {
                 .unwrap()
                 .recover(&path, |_| Ok(true))
                 .unwrap()
+        );
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn journal_recover_status_tracks_partial_and_full_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mute.json");
+        let mut journal = MuteJournal::default();
+        journal
+            .apply(&path, "first".into(), MuteControl::Mute, || Ok(()))
+            .unwrap();
+        journal
+            .apply(&path, "second".into(), MuteControl::Mute, || Ok(()))
+            .unwrap();
+
+        let status = MuteJournal::read(&path, |_| Ok(()))
+            .unwrap()
+            .recover_status(&path, |_| Ok(false))
+            .unwrap();
+        assert_eq!(
+            status,
+            MuteRecovery {
+                recovered: false,
+                pending: true
+            }
+        );
+        assert!(path.exists());
+
+        let status = MuteJournal::read(&path, |_| Ok(()))
+            .unwrap()
+            .recover_status(&path, |entry| Ok(entry.device_uid == "first"))
+            .unwrap();
+        assert_eq!(
+            status,
+            MuteRecovery {
+                recovered: true,
+                pending: true
+            }
+        );
+        assert!(path.exists());
+        assert!(
+            !MuteJournal::read(&path, |_| Ok(()))
+                .unwrap()
+                .pending("first")
+        );
+        assert!(
+            MuteJournal::read(&path, |_| Ok(()))
+                .unwrap()
+                .pending("second")
+        );
+
+        let status = MuteJournal::read(&path, |_| Ok(()))
+            .unwrap()
+            .recover_status(&path, |_| Ok(true))
+            .unwrap();
+        assert_eq!(
+            status,
+            MuteRecovery {
+                recovered: true,
+                pending: false
+            }
         );
         assert!(!path.exists());
     }

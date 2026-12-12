@@ -2,7 +2,9 @@ use std::path::Path;
 use std::ptr::null;
 use std::sync::Mutex;
 
-use broscribe_platform::dictation::native::{MuteControl, MuteJournal, volume_matches};
+use broscribe_platform::dictation::native::{
+    MuteControl, MuteJournal, MuteRecovery, volume_matches,
+};
 use broscribe_platform::{Error, MuteOutcome, Result, SystemAudioMuter};
 use windows::Win32::{
     Foundation::ERROR_NOT_FOUND,
@@ -72,6 +74,38 @@ fn confirm(volume: &IAudioEndpointVolume, control: MuteControl, quiet: bool) -> 
     }
 }
 
+impl WinSystemAudioMuter {
+    fn recover_status(&self, path: &Path) -> Result<MuteRecovery> {
+        let _guard = OPERATION.lock().unwrap_or_else(|e| e.into_inner());
+        let journal = MuteJournal::read(path, |_| Ok(()))?;
+        if journal.is_empty() {
+            return journal.recover_status(path, |_| Ok(false));
+        }
+        let _com = crate::Com::new()?;
+        let devices = enumerator()?;
+        journal.recover_status(path, |entry| {
+            let uid = crate::wide(&entry.device_uid);
+            let device = match unsafe { devices.GetDevice(PCWSTR(uid.as_ptr())) } {
+                Ok(device) => device,
+                Err(e) if e.code() == ERROR_NOT_FOUND.to_hresult() => return Ok(false),
+                Err(e) => return Err(crate::error("finding the saved WASAPI output", e)),
+            };
+            let state = unsafe { device.GetState() }
+                .map_err(|e| crate::error("reading saved WASAPI output state", e))?;
+            if state != DEVICE_STATE_ACTIVE {
+                return Ok(false);
+            }
+            let volume =
+                endpoint(&device).map_err(|e| crate::error("opening saved WASAPI volume", e))?;
+            if matches(&volume, entry.control, true)? {
+                set(&volume, entry.control, false)?;
+                confirm(&volume, entry.control, false)?;
+            }
+            Ok(true)
+        })
+    }
+}
+
 impl SystemAudioMuter for WinSystemAudioMuter {
     fn mute_for_dictation(&self, path: &Path) -> Result<MuteOutcome> {
         let _guard = OPERATION.lock().unwrap_or_else(|e| e.into_inner());
@@ -113,36 +147,17 @@ impl SystemAudioMuter for WinSystemAudioMuter {
     }
 
     fn restore(&self, path: &Path) -> Result<()> {
-        self.recover_from_crash_marker(path).map(|_| ())
+        if self.recover_status(path)?.pending {
+            return Err(Error::Service {
+                code: "dictation_mute_recovery_pending",
+                message: "System audio unmute is still pending until the muted output reconnects."
+                    .into(),
+            });
+        }
+        Ok(())
     }
 
     fn recover_from_crash_marker(&self, path: &Path) -> Result<bool> {
-        let _guard = OPERATION.lock().unwrap_or_else(|e| e.into_inner());
-        let journal = MuteJournal::read(path, |_| Ok(()))?;
-        if journal.is_empty() {
-            return journal.recover(path, |_| Ok(false));
-        }
-        let _com = crate::Com::new()?;
-        let devices = enumerator()?;
-        journal.recover(path, |entry| {
-            let uid = crate::wide(&entry.device_uid);
-            let device = match unsafe { devices.GetDevice(PCWSTR(uid.as_ptr())) } {
-                Ok(device) => device,
-                Err(e) if e.code() == ERROR_NOT_FOUND.to_hresult() => return Ok(false),
-                Err(e) => return Err(crate::error("finding the saved WASAPI output", e)),
-            };
-            let state = unsafe { device.GetState() }
-                .map_err(|e| crate::error("reading saved WASAPI output state", e))?;
-            if state != DEVICE_STATE_ACTIVE {
-                return Ok(false);
-            }
-            let volume =
-                endpoint(&device).map_err(|e| crate::error("opening saved WASAPI volume", e))?;
-            if matches(&volume, entry.control, true)? {
-                set(&volume, entry.control, false)?;
-                confirm(&volume, entry.control, false)?;
-            }
-            Ok(true)
-        })
+        self.recover_status(path).map(|outcome| outcome.recovered)
     }
 }
