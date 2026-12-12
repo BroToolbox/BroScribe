@@ -9,12 +9,14 @@ use broscribe_platform::{
 };
 use x11rb::connection::{Connection as _, RequestConnection as _};
 use x11rb::protocol::xproto::{self, ConnectionExt as _};
-use x11rb::protocol::{Event, xtest};
+use x11rb::protocol::{Event, res, xtest};
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
 use crate::desktop::{has_x11_display, is_wayland};
-use crate::dictation_policy::{CONTROL_L, MAX_CLIPBOARD_BYTES, RETURN, latin1};
+use crate::dictation_policy::{
+    CONTROL_L, MAX_CLIPBOARD_BYTES, RETURN, TransferTiming, delivery_state, latin1,
+};
 
 use super::x11::{self, Keyboard, error};
 use super::{poll, unsupported};
@@ -34,9 +36,6 @@ impl Default for LinuxDictationOutput {
 }
 
 static DELIVERY_GENERATION: DeliveryGeneration = DeliveryGeneration::new();
-const ENTER: Duration = Duration::from_millis(40);
-const SETTLE: Duration = Duration::from_millis(180);
-const TRANSFER_TIMEOUT: Duration = Duration::from_millis(500);
 
 x11rb::atom_manager! {
     Atoms: AtomsCookie {
@@ -78,18 +77,16 @@ fn active(conn: &RustConnection, at: Atoms, root: u32) -> Result<(u32, u32)> {
             .ok_or_else(|| unsupported("X11 foreground window has no usable process identity"))
     };
     let window = property(root, at._NET_ACTIVE_WINDOW, xproto::AtomEnum::WINDOW)?;
-    let pid = property(window, at._NET_WM_PID, xproto::AtomEnum::CARDINAL)?;
     // EWMH can briefly lag input focus during a window switch. Verify actual
     // focus belongs to the expected top-level window before any injection.
-    let mut focus = conn
-        .get_input_focus()
-        .map_err(error)?
-        .reply()
-        .map_err(error)?
-        .focus;
+    let mut focus = input_focus(conn)?;
     for _ in 0..32 {
         if focus == window {
-            return Ok((window, pid));
+            return window_pid(conn, at, root, window)
+                .map(|pid| (window, pid))
+                .ok_or_else(|| {
+                    unsupported("X11 foreground window has no usable process identity")
+                });
         }
         if focus <= 1 || focus == root {
             break;
@@ -104,6 +101,68 @@ fn active(conn: &RustConnection, at: Atoms, root: u32) -> Result<(u32, u32)> {
     Err(unsupported(
         "X11 keyboard focus changed while checking the target",
     ))
+}
+
+fn input_focus(conn: &RustConnection) -> Result<u32> {
+    Ok(conn
+        .get_input_focus()
+        .map_err(error)?
+        .reply()
+        .map_err(error)?
+        .focus)
+}
+
+fn window_pid(conn: &RustConnection, at: Atoms, root: u32, mut window: u32) -> Option<u32> {
+    if window <= 1 || window == root {
+        return None;
+    }
+    if let Ok(request) = res::query_client_ids(
+        conn,
+        &[res::ClientIdSpec {
+            client: window,
+            mask: res::ClientIdMask::LOCAL_CLIENT_PID,
+        }],
+    ) && let Ok(reply) = request.reply()
+    {
+        // An authoritative result with no local PID cannot be verified by a
+        // client-supplied property instead.
+        return reply.ids.iter().find_map(|id| {
+            id.spec
+                .mask
+                .contains(res::ClientIdMask::LOCAL_CLIENT_PID)
+                .then(|| id.value.first().copied().filter(|&pid| pid != 0))
+                .flatten()
+        });
+    }
+
+    // Older servers may lack XRes 1.2. Toolkits can create requestor windows
+    // below the window that declares the client's PID.
+    for _ in 0..32 {
+        if window <= 1 || window == root {
+            break;
+        }
+        let reply = conn
+            .get_property(
+                false,
+                window,
+                at._NET_WM_PID,
+                xproto::AtomEnum::CARDINAL,
+                0,
+                1,
+            )
+            .ok()?
+            .reply()
+            .ok()?;
+        if let Some(pid) = reply
+            .value32()
+            .and_then(|mut values| values.next())
+            .filter(|&pid| pid != 0)
+        {
+            return Some(pid);
+        }
+        window = conn.query_tree(window).ok()?.reply().ok()?.parent;
+    }
+    None
 }
 
 fn target(window: u32, pid: u32, secure_input: bool) -> TargetApp {
@@ -251,21 +310,9 @@ struct Transfer {
     bytes: Vec<u8>,
     previous: Option<Vec<u8>>,
     secret: bool,
-    wait_for_text: Option<Instant>,
-    restore_at: Option<Instant>,
-    enter: Option<(Instant, TargetApp, u64)>,
-}
-
-impl Transfer {
-    fn deadline(&self) -> Option<Instant> {
-        self.enter
-            .as_ref()
-            .map(|(at, ..)| *at)
-            .into_iter()
-            .chain(self.restore_at)
-            .min()
-            .map(|at| self.wait_for_text.map_or(at, |timeout| timeout.max(at)))
-    }
+    target_pid: Option<u32>,
+    timing: TransferTiming,
+    enter: Option<(TargetApp, u64)>,
 }
 
 struct Selection {
@@ -322,7 +369,7 @@ impl Selection {
         }
         if owner == self.owner {
             return Ok(self.current.as_ref().and_then(|value| {
-                if value.restore_at.is_some() {
+                if value.timing.restore_at.is_some() {
                     value.previous.clone()
                 } else {
                     Some(value.bytes.clone())
@@ -452,30 +499,34 @@ impl Selection {
             .is_ok_and(|(win, pid)| target.pid == pid && target.window_id == Some(u64::from(win)))
     }
 
-    fn post(&self, target: &TargetApp, generation: u64, keyboard: &Keyboard, keys: &[u8]) -> bool {
-        DELIVERY_GENERATION
-            .send_if_current(generation, || {
-                if !self.owner().is_ok_and(|owner| owner == self.owner)
-                    || !keyboard.modifiers_held(&self.conn).is_ok_and(|held| !held)
-                    || !self.focused(target)
-                {
-                    return false;
-                }
-                let send = |event, key| {
-                    xtest::fake_input(&self.conn, event, key, 0, self.root, 0, 0, 0)
-                        .is_ok_and(|cookie| cookie.check().is_ok())
-                };
-                let pressed = keys
-                    .iter()
-                    .take_while(|&&key| send(xproto::KEY_PRESS_EVENT, key))
-                    .count();
-                let mut released = true;
-                for &key in keys[..pressed].iter().rev() {
-                    released &= send(xproto::KEY_RELEASE_EVENT, key);
-                }
-                pressed == keys.len() && released
-            })
-            .unwrap_or(false)
+    fn post(
+        &self,
+        target: &TargetApp,
+        generation: u64,
+        keyboard: &Keyboard,
+        keys: &[u8],
+    ) -> Option<bool> {
+        DELIVERY_GENERATION.send_if_current(generation, || {
+            if !self.owner().is_ok_and(|owner| owner == self.owner)
+                || !keyboard.modifiers_held(&self.conn).is_ok_and(|held| !held)
+                || !self.focused(target)
+            {
+                return false;
+            }
+            let send = |event, key| {
+                xtest::fake_input(&self.conn, event, key, 0, self.root, 0, 0, 0)
+                    .is_ok_and(|cookie| cookie.check().is_ok())
+            };
+            let pressed = keys
+                .iter()
+                .take_while(|&&key| send(xproto::KEY_PRESS_EVENT, key))
+                .count();
+            let mut released = true;
+            for &key in keys[..pressed].iter().rev() {
+                released &= send(xproto::KEY_RELEASE_EVENT, key);
+            }
+            pressed == keys.len() && released
+        })
     }
 
     fn deliver(
@@ -499,14 +550,12 @@ impl Selection {
         } else {
             None
         };
-        if let Some(target) = &pinned {
-            match self.focus_state(target, reason) {
-                DeliveryOutcome::SavedOnlySecureField => {
-                    return Ok(DeliveryOutcome::SavedOnlySecureField);
-                }
-                DeliveryOutcome::Copied(copy) => reason = Some(copy),
-                DeliveryOutcome::Pasted => {}
+        match self.focus_state(pinned.as_ref(), reason)? {
+            DeliveryOutcome::SavedOnlySecureField => {
+                return Ok(DeliveryOutcome::SavedOnlySecureField);
             }
+            DeliveryOutcome::Copied(copy) => reason = Some(copy),
+            DeliveryOutcome::Pasted => {}
         }
 
         let keyboard = if reason.is_none()
@@ -532,22 +581,14 @@ impl Selection {
         }
 
         let previous_owner = self.owner()?;
-        let previous = if reason.is_none() {
-            self.snapshot(previous_owner)?
-        } else {
-            None
-        };
-        if !DELIVERY_GENERATION.current(generation) {
-            return Err(unsupported("X11 dictation delivery was superseded"));
-        }
-        if let Some(target) = &pinned {
-            match self.focus_state(target, reason) {
-                DeliveryOutcome::SavedOnlySecureField => {
-                    return Ok(DeliveryOutcome::SavedOnlySecureField);
-                }
-                DeliveryOutcome::Copied(copy) => reason = Some(copy),
-                DeliveryOutcome::Pasted => {}
+        // Both paste and copy can encounter a secure focus change after claiming.
+        let previous = self.snapshot(previous_owner)?;
+        match self.focus_state(pinned.as_ref(), reason)? {
+            DeliveryOutcome::SavedOnlySecureField => {
+                return Ok(DeliveryOutcome::SavedOnlySecureField);
             }
+            DeliveryOutcome::Copied(copy) => reason = Some(copy),
+            DeliveryOutcome::Pasted => {}
         }
         let append_space = reason.is_none()
             && opts.trailing_space
@@ -558,71 +599,106 @@ impl Selection {
             }
             text.push(b' ');
         }
+        if !DELIVERY_GENERATION.current(generation) {
+            return Err(unsupported("X11 dictation delivery was superseded"));
+        }
         self.claim(previous_owner, self.owner)?;
         self.current = Some(Transfer {
             bytes: text,
             previous,
-            secret: reason.is_none(),
-            wait_for_text: None,
-            restore_at: None,
+            // The worker only serves requests after delivery resolves. Keep the
+            // claimed payload private until a copy fallback is committed.
+            secret: true,
+            target_pid: None,
+            timing: TransferTiming::default(),
             enter: None,
         });
-        if let Some(reason) = reason {
-            return Ok(DeliveryOutcome::Copied(reason));
-        }
-        let target = pinned.expect("X11 paste target verified");
-        let (keyboard, ctrl, v) = paste.expect("XTEST paste keycodes checked");
-        let mut state = self.focus_state(&target, None);
-        if state == DeliveryOutcome::Pasted && !self.post(&target, generation, keyboard, &[ctrl, v])
-        {
-            if self.owner()? != self.owner {
-                return Err(unsupported(
-                    "X11 clipboard changed before dictation could paste",
-                ));
+
+        let resolved = (|| {
+            let state = self.focus_state(pinned.as_ref(), reason)?;
+            if state != DeliveryOutcome::Pasted {
+                return Ok(state);
             }
-            state = if self.focused(&target) {
-                DeliveryOutcome::Copied(CopyReason::PasteUnavailable)
-            } else {
-                DeliveryOutcome::Copied(CopyReason::TargetChanged)
-            };
-        }
-        match state {
-            DeliveryOutcome::SavedOnlySecureField => self.restore()?,
-            DeliveryOutcome::Copied(_) => {
-                let transfer = self.current.as_mut().expect("X11 clipboard is owned");
-                transfer.secret = false;
-                if append_space {
-                    transfer.bytes.pop();
+            let target = pinned.as_ref().expect("X11 paste target verified");
+            let (keyboard, ctrl, v) = paste.expect("XTEST paste keycodes checked");
+            match self.post(target, generation, keyboard, &[ctrl, v]) {
+                None => Err(unsupported("X11 dictation delivery was superseded")),
+                Some(true) => Ok(DeliveryOutcome::Pasted),
+                Some(false) => {
+                    if self.owner()? != self.owner {
+                        return Err(unsupported(
+                            "X11 clipboard changed before dictation could paste",
+                        ));
+                    }
+                    self.focus_state(Some(target), Some(CopyReason::PasteUnavailable))
                 }
             }
-            DeliveryOutcome::Pasted => {
+        })();
+        match &resolved {
+            Ok(DeliveryOutcome::SavedOnlySecureField) => self.restore()?,
+            Ok(DeliveryOutcome::Copied(_)) => {
+                if self.owner()? != self.owner {
+                    self.current = None;
+                    return Err(unsupported(
+                        "X11 clipboard changed during dictation delivery",
+                    ));
+                }
                 let transfer = self.current.as_mut().expect("X11 clipboard is owned");
-                let now = Instant::now();
-                transfer.wait_for_text = Some(now + TRANSFER_TIMEOUT);
-                transfer.restore_at = opts.keep_clipboard.then_some(now + SETTLE);
-                transfer.enter = opts
-                    .press_enter
-                    .then_some((now + ENTER, target, generation));
+                if DELIVERY_GENERATION
+                    .send_if_current(generation, || {
+                        transfer.secret = false;
+                        transfer.previous = None;
+                        if append_space {
+                            transfer.bytes.pop();
+                        }
+                    })
+                    .is_none()
+                {
+                    self.restore()?;
+                    return Err(unsupported("X11 dictation delivery was superseded"));
+                }
             }
+            Ok(DeliveryOutcome::Pasted) => {
+                let target = pinned.expect("X11 paste target verified");
+                let transfer = self.current.as_mut().expect("X11 clipboard is owned");
+                transfer.target_pid = Some(target.pid);
+                transfer.timing = TransferTiming::awaiting_text(
+                    Instant::now(),
+                    opts.press_enter,
+                    opts.keep_clipboard,
+                );
+                transfer.enter = opts.press_enter.then_some((target, generation));
+            }
+            Err(_) => self.restore()?,
         }
-        Ok(state)
+        resolved
     }
 
-    fn focus_state(&self, target: &TargetApp, reason: Option<CopyReason>) -> DeliveryOutcome {
-        let password = crate::accessibility::focused_password(target.pid);
-        if !self.focused(target) {
-            return DeliveryOutcome::Copied(if reason == Some(CopyReason::CopyOnlyMode) {
-                CopyReason::CopyOnlyMode
-            } else {
-                CopyReason::TargetChanged
-            });
+    fn observed_focus(&self) -> Result<(u32, Option<u32>)> {
+        let window = input_focus(&self.conn)?;
+        Ok((window, window_pid(&self.conn, self.at, self.root, window)))
+    }
+
+    fn focus_state(
+        &self,
+        pinned: Option<&TargetApp>,
+        reason: Option<CopyReason>,
+    ) -> Result<DeliveryOutcome> {
+        let mut focus = self.observed_focus()?;
+        for _ in 0..3 {
+            let password = focus
+                .1
+                .and_then(|pid| crate::accessibility::focused_password(pid).ok());
+            let same_window = pinned.is_some_and(|target| self.focused(target));
+            let next = self.observed_focus()?;
+            if focus == next {
+                return Ok(delivery_state(same_window, password, reason));
+            }
+            focus = next;
         }
-        if matches!(password, Ok(true)) {
-            return DeliveryOutcome::SavedOnlySecureField;
-        }
-        reason
-            .or_else(|| password.is_err().then_some(CopyReason::PasteUnavailable))
-            .map_or(DeliveryOutcome::Pasted, DeliveryOutcome::Copied)
+        Err(unsupported(
+            "X11 focus kept changing during dictation delivery",
+        ))
     }
 
     fn event(&mut self, event: Event) -> Result<()> {
@@ -728,8 +804,12 @@ impl Selection {
             && (request.target == self.at.UTF8_STRING
                 || request.target == u32::from(xproto::AtomEnum::STRING))
             && let Some(transfer) = self.current.as_mut()
+            && transfer.timing.wait_for_text.is_some()
         {
-            transfer.wait_for_text = None;
+            let pid = window_pid(&self.conn, self.at, self.root, request.requestor);
+            transfer
+                .timing
+                .confirm_text(Instant::now(), transfer.target_pid, pid);
         }
     }
 
@@ -741,8 +821,8 @@ impl Selection {
                     bytes,
                     previous: None,
                     secret: true,
-                    wait_for_text: None,
-                    restore_at: None,
+                    target_pid: None,
+                    timing: TransferTiming::default(),
                     enter: None,
                 });
             } else {
@@ -757,22 +837,18 @@ impl Selection {
         let Some(transfer) = self.current.as_mut() else {
             return Ok(());
         };
-        if transfer
-            .wait_for_text
-            .is_some_and(|deadline| now < deadline)
-        {
-            return Ok(());
-        }
-        if transfer.wait_for_text.take().is_some() {
-            // A target that never requests text must not receive a Return.
-            transfer.enter = None;
-        }
-        if transfer.enter.as_ref().is_some_and(|(at, ..)| now >= *at) {
-            let (_, target, generation) = transfer.enter.take().expect("due Return");
-            if DELIVERY_GENERATION.current(generation)
-                && self.focused(&target)
-                && crate::accessibility::focused_password(target.pid)
-                    .is_ok_and(|password| !password)
+        let enter_due = transfer.timing.take_enter(now);
+        if transfer.timing.wait_for_text.is_none() {
+            let enter = transfer
+                .enter
+                .take_if(|_| enter_due || transfer.timing.restore_due(now));
+            if enter_due
+                && let Some((target, generation)) = enter
+                && DELIVERY_GENERATION.current(generation)
+                && matches!(
+                    self.focus_state(Some(&target), None),
+                    Ok(DeliveryOutcome::Pasted)
+                )
                 && let Ok(keyboard) = Keyboard::read(&self.conn)
                 && let Some(key) = keyboard.code(RETURN)
             {
@@ -782,8 +858,7 @@ impl Selection {
         if self
             .current
             .as_ref()
-            .and_then(|transfer| transfer.restore_at)
-            .is_some_and(|at| now >= at)
+            .is_some_and(|transfer| transfer.timing.restore_due(now))
         {
             self.drain_events()?;
             self.restore()?;
@@ -816,7 +891,10 @@ impl Selection {
                 Err(mpsc::TryRecvError::Disconnected) => return,
                 Err(mpsc::TryRecvError::Empty) => {}
             }
-            let deadline = self.current.as_ref().and_then(Transfer::deadline);
+            let deadline = self
+                .current
+                .as_ref()
+                .and_then(|transfer| transfer.timing.deadline());
             match poll::wait(
                 self.conn.stream().as_raw_fd(),
                 libc::POLLIN,

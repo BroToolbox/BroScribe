@@ -29,8 +29,8 @@ use windows::Win32::{
 use windows::core::{PCWSTR, PWSTR, w};
 
 use crate::dictation_policy::{
-    EXCLUDE_CLOUD, EXCLUDE_HISTORY, EXCLUDE_MONITOR, SnapshotBudget, is_elevated_target,
-    skip_format,
+    EXCLUDE_CLOUD, EXCLUDE_HISTORY, EXCLUDE_MONITOR, PrivacyMarker, Snapshot, SnapshotBudget,
+    delivery_state, is_elevated_target, skip_format, snapshot_with_privacy,
 };
 
 pub struct WinDictationOutput;
@@ -221,7 +221,6 @@ impl Drop for Clipboard {
     }
 }
 
-type Snapshot = Vec<(u32, Vec<u8>)>;
 struct PendingRestore {
     sequence: u32,
     snapshot: Snapshot,
@@ -241,19 +240,30 @@ fn privacy_format(name: &str) -> Result<u32> {
     Ok(format)
 }
 
-fn snapshot() -> Snapshot {
-    let mut budget = SnapshotBudget::default();
-    let mut contents = Vec::new();
-    // A full snapshot still needs the privacy attributes of the data it retains.
-    let privacy: Vec<_> = PRIVACY_FORMATS
-        .into_iter()
-        .filter_map(|name| privacy_format(name).ok())
-        .collect();
-    for &format in &privacy {
-        if let Some(copy) = snapshot_format(format, &mut budget) {
-            contents.push((format, copy));
-        }
-    }
+fn snapshot() -> Result<Snapshot> {
+    // Abort before replacing the clipboard if its privacy formats cannot be
+    // registered. A later rollback must never publish text without its markers.
+    let privacy = [
+        privacy_format(EXCLUDE_MONITOR)?,
+        privacy_format(EXCLUDE_HISTORY)?,
+        privacy_format(EXCLUDE_CLOUD)?,
+    ];
+    let mut privacy_budget = SnapshotBudget::default();
+    let markers = privacy.map(|format| {
+        let marker = if unsafe { IsClipboardFormatAvailable(format) }.is_err() {
+            PrivacyMarker::Absent
+        } else {
+            snapshot_format(format, &mut privacy_budget)
+                .map_or(PrivacyMarker::Unreadable, PrivacyMarker::Readable)
+        };
+        (format, marker)
+    });
+    Ok(snapshot_with_privacy(markers, |budget, contents| {
+        snapshot_payload(privacy, budget, contents);
+    }))
+}
+
+fn snapshot_payload(privacy: [u32; 3], budget: &mut SnapshotBudget, contents: &mut Snapshot) {
     let mut format = 0;
     while !budget.full() {
         format = unsafe { EnumClipboardFormats(format) };
@@ -269,11 +279,10 @@ fn snapshot() -> Snapshot {
         {
             continue;
         }
-        if let Some(copy) = snapshot_format(format, &mut budget) {
+        if let Some(copy) = snapshot_format(format, budget) {
             contents.push((format, copy));
         }
     }
-    contents
 }
 
 fn snapshot_format(format: u32, budget: &mut SnapshotBudget) -> Option<Vec<u8>> {
@@ -434,25 +443,78 @@ fn still_target(target: &TargetApp) -> bool {
     })
 }
 
-fn target_state(target: &TargetApp, reason: Option<CopyReason>) -> DeliveryOutcome {
-    // Check integrity before interpreting a UIA error, while honoring any positive
-    // password verdict from the same foreground window.
-    let elevated = reason.is_none() && elevated(target.pid);
-    let password = secure(target.pid);
-    if !still_target(target) {
-        return DeliveryOutcome::Copied(if reason == Some(CopyReason::CopyOnlyMode) {
-            CopyReason::CopyOnlyMode
+type Focus = Option<(HWND, u32)>;
+
+fn target_state(pinned: Focus, reason: Option<CopyReason>) -> Result<(Focus, DeliveryOutcome)> {
+    let mut focus = foreground().ok();
+    for _ in 0..3 {
+        let elevated =
+            focus == pinned && reason.is_none() && focus.is_some_and(|(_, pid)| elevated(pid));
+        let password = focus.and_then(|(_, pid)| secure(pid).ok());
+        let next = foreground().ok();
+        if focus == next {
+            return Ok((
+                focus,
+                delivery_state(pinned, focus, password, reason, elevated),
+            ));
+        }
+        focus = next;
+    }
+    Err(Error::Unsupported(
+        "Windows foreground kept changing during dictation delivery".into(),
+    ))
+}
+
+fn write_delivery(
+    pinned: Focus,
+    mut reason: Option<CopyReason>,
+    raw_text: &str,
+    trailing_space: bool,
+    generation: u64,
+    expected_sequence: u32,
+    before: &Snapshot,
+) -> Result<(DeliveryOutcome, u32)> {
+    for _ in 0..3 {
+        // UI Automation may call another process. Never query it while the
+        // clipboard is open, including when switching to a copy fallback.
+        let (focus, state) = target_state(pinned, reason)?;
+        if state == DeliveryOutcome::SavedOnlySecureField {
+            return Ok((state, expected_sequence));
+        }
+        let paste = state == DeliveryOutcome::Pasted;
+        let mut paste_text;
+        let text = if paste && trailing_space && !raw_text.ends_with(char::is_whitespace) {
+            paste_text = raw_text.to_owned();
+            paste_text.push(' ');
+            &paste_text
         } else {
-            CopyReason::TargetChanged
-        });
+            raw_text
+        };
+        let replacement = contents(text, paste)?;
+        let clipboard = Clipboard::open()?;
+        if foreground().ok() != focus {
+            drop(clipboard);
+            if reason != Some(CopyReason::CopyOnlyMode) {
+                reason = Some(CopyReason::TargetChanged);
+            }
+            continue;
+        }
+        if !DELIVERY_GENERATION.current(generation) {
+            return Err(Error::Unsupported(
+                "Windows dictation delivery was superseded".into(),
+            ));
+        }
+        if unsafe { GetClipboardSequenceNumber() } != expected_sequence {
+            return Err(Error::Unsupported(
+                "Windows clipboard changed during dictation delivery".into(),
+            ));
+        }
+        replace_or_rollback(&replacement, before)?;
+        return Ok((state, unsafe { GetClipboardSequenceNumber() }));
     }
-    if matches!(password, Ok(true)) {
-        return DeliveryOutcome::SavedOnlySecureField;
-    }
-    reason
-        .or_else(|| elevated.then_some(CopyReason::ElevatedTarget))
-        .or_else(|| password.is_err().then_some(CopyReason::PasteUnavailable))
-        .map_or(DeliveryOutcome::Pasted, DeliveryOutcome::Copied)
+    Err(Error::Unsupported(
+        "Windows foreground kept changing during dictation delivery".into(),
+    ))
 }
 
 impl DictationOutput for WinDictationOutput {
@@ -488,26 +550,28 @@ impl DictationOutput for WinDictationOutput {
         {
             return Ok(DeliveryOutcome::SavedOnlySecureField);
         }
-        let (window, pid) = foreground()?;
-        let target = TargetApp {
+        let pinned = foreground().ok();
+        let target = pinned.map(|(window, pid)| TargetApp {
             pid,
             window_id: Some(window.0 as usize as u64),
             bundle_id: None,
             app_name: String::new(),
             secure_input: false,
-        };
-        let reason = if !opts.paste {
+        });
+        let reason = if target.is_none() {
+            Some(CopyReason::TargetChanged)
+        } else if !opts.paste {
             Some(CopyReason::CopyOnlyMode)
-        } else if opts
-            .expected_target
-            .as_ref()
-            .is_some_and(|t| !target_matches(t, &target))
-        {
+        } else if opts.expected_target.as_ref().is_some_and(|expected| {
+            target
+                .as_ref()
+                .is_none_or(|target| !target_matches(expected, target))
+        }) {
             Some(CopyReason::TargetChanged)
         } else {
             None
         };
-        let initial_state = target_state(&target, reason);
+        let (_, initial_state) = target_state(pinned, reason)?;
         if initial_state == DeliveryOutcome::SavedOnlySecureField {
             return Ok(initial_state);
         }
@@ -516,115 +580,90 @@ impl DictationOutput for WinDictationOutput {
         let clipboard = Clipboard::open()?;
         let prior_sequence = unsafe { GetClipboardSequenceNumber() };
         let before = if initial_state == DeliveryOutcome::Pasted {
-            pending
+            match pending
                 .as_ref()
                 .filter(|value| value.sequence == prior_sequence)
-                .map_or_else(snapshot, |value| value.snapshot.clone())
+            {
+                Some(value) => value.snapshot.clone(),
+                None => snapshot()?,
+            }
         } else {
             Snapshot::new()
         };
         let snapshot_sequence = unsafe { GetClipboardSequenceNumber() };
         drop(clipboard);
-
-        // The clipboard owner may provide data during snapshotting. Keep UIA
-        // calls outside OpenClipboard and fence the next write by sequence.
         let reason = match initial_state {
             DeliveryOutcome::Copied(reason) => Some(reason),
             _ => None,
         };
-        let state = target_state(&target, reason);
+        let (state, sequence) = write_delivery(
+            pinned,
+            reason,
+            &raw_text,
+            opts.trailing_space,
+            generation,
+            snapshot_sequence,
+            &before,
+        )?;
         if state == DeliveryOutcome::SavedOnlySecureField {
             return Ok(state);
         }
-        let paste = state == DeliveryOutcome::Pasted;
-        let mut paste_text;
-        let text = if paste && opts.trailing_space && !raw_text.ends_with(char::is_whitespace) {
-            paste_text = raw_text.clone();
-            paste_text.push(' ');
-            &paste_text
-        } else {
-            &raw_text
-        };
-        let replacement = contents(text, paste)?;
-        let clipboard = Clipboard::open()?;
-        if !DELIVERY_GENERATION.current(generation) {
-            return Err(Error::Unsupported(
-                "Windows dictation delivery was superseded".into(),
-            ));
-        }
-        if unsafe { GetClipboardSequenceNumber() } != snapshot_sequence {
-            return Err(Error::Unsupported(
-                "Windows clipboard changed during dictation delivery".into(),
-            ));
-        }
-        let state = if still_target(&target)
-            || state == DeliveryOutcome::Copied(CopyReason::CopyOnlyMode)
-        {
-            state
-        } else {
-            DeliveryOutcome::Copied(CopyReason::TargetChanged)
-        };
-        if paste && state != DeliveryOutcome::Pasted {
-            replace_or_rollback(&contents(&raw_text, false)?, &before)?;
-        } else {
-            replace_or_rollback(&replacement, &before)?;
-        }
-        let sequence = unsafe { GetClipboardSequenceNumber() };
-        drop(clipboard);
         pending.take();
         if state != DeliveryOutcome::Pasted {
             return Ok(state);
         }
 
-        let mut state = target_state(&target, None);
-        if state == DeliveryOutcome::Pasted {
-            state = match DELIVERY_GENERATION.send_if_current(generation, || {
-                if !still_target(&target) {
-                    return DeliveryOutcome::Copied(CopyReason::TargetChanged);
-                }
-                if unsafe { GetClipboardSequenceNumber() } == sequence
-                    && input(&[VK_CONTROL, VIRTUAL_KEY(b'V'.into())])
-                {
-                    DeliveryOutcome::Pasted
-                } else {
-                    DeliveryOutcome::Copied(CopyReason::PasteUnavailable)
-                }
-            }) {
-                Some(state) => state,
-                None => {
-                    replace_if_current(sequence, &before, &before)?;
-                    return Err(Error::Unsupported(
-                        "Windows dictation delivery was superseded".into(),
-                    ));
-                }
-            };
-        }
-        match state {
-            DeliveryOutcome::SavedOnlySecureField => {
-                replace_if_current(sequence, &before, &before)?;
+        let target = target.expect("Windows paste target verified");
+        let paste = (|| {
+            let (_, state) = target_state(pinned, None)?;
+            if state != DeliveryOutcome::Pasted {
                 return Ok(state);
             }
-            DeliveryOutcome::Copied(_) => {
-                let copied = contents(&raw_text, false)
-                    .and_then(|copy| replace_if_current(sequence, &copy, &before));
-                match copied {
-                    Ok(true) => return Ok(state),
-                    Ok(false) => {
-                        return Err(Error::Unsupported(
-                            "Windows clipboard changed before dictation could paste".into(),
-                        ));
+            DELIVERY_GENERATION
+                .send_if_current(generation, || {
+                    if !still_target(&target) {
+                        return DeliveryOutcome::Copied(CopyReason::TargetChanged);
                     }
-                    Err(error) => {
-                        if let Err(rollback) = replace_if_current(sequence, &before, &before) {
-                            return Err(Error::Internal(format!(
-                                "{error}. Restoring Windows clipboard also failed ({rollback})"
-                            )));
-                        }
-                        return Err(error);
+                    if unsafe { GetClipboardSequenceNumber() } == sequence
+                        && input(&[VK_CONTROL, VIRTUAL_KEY(b'V'.into())])
+                    {
+                        DeliveryOutcome::Pasted
+                    } else {
+                        DeliveryOutcome::Copied(CopyReason::PasteUnavailable)
                     }
-                }
+                })
+                .ok_or_else(|| {
+                    Error::Unsupported("Windows dictation delivery was superseded".into())
+                })
+        })();
+        let outcome = match paste {
+            Ok(DeliveryOutcome::Copied(reason)) => write_delivery(
+                pinned,
+                Some(reason),
+                &raw_text,
+                false,
+                generation,
+                sequence,
+                &before,
+            )
+            .map(|(state, _)| state),
+            other => other,
+        };
+        match outcome {
+            Ok(DeliveryOutcome::Pasted) => {}
+            Ok(DeliveryOutcome::SavedOnlySecureField) => {
+                replace_if_current(sequence, &before, &before)?;
+                return Ok(DeliveryOutcome::SavedOnlySecureField);
             }
-            DeliveryOutcome::Pasted => {}
+            Ok(state) => return Ok(state),
+            Err(error) => {
+                if let Err(rollback) = replace_if_current(sequence, &before, &before) {
+                    return Err(Error::Internal(format!(
+                        "{error}. Restoring Windows clipboard also failed ({rollback})"
+                    )));
+                }
+                return Err(error);
+            }
         }
         if opts.keep_clipboard {
             *pending = Some(PendingRestore {
