@@ -906,7 +906,6 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
         "ui.rs",
         &[
             "TrayNoticeKind::key",
-            "SidebarPlace::label_in",
             "CommandNotice::render_texts",
             "MainWindow::new",
             "MainWindow::open_main_menu",
@@ -914,8 +913,6 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
             "MainWindow::sync_route",
             "MainWindow::window_title_text",
             "MainWindow::history_destination",
-            "MainWindow::nav_item",
-            "MainWindow::sidebar",
             "MainWindow::toolbar_title",
             "MainWindow::search_field",
             "MainWindow::main_menu_control",

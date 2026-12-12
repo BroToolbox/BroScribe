@@ -19,7 +19,7 @@
 
 pub mod pages;
 mod render;
-pub(crate) use render::{IndexBanner, LibraryToolbar, render};
+pub(crate) use render::{IndexBanner, render};
 
 use std::collections::BTreeMap;
 use std::path::Path;

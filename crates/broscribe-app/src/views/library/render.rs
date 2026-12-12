@@ -64,52 +64,6 @@ impl gpui::RenderOnce for IndexBanner {
     }
 }
 
-#[derive(IntoElement)]
-pub(crate) struct LibraryToolbar {
-    pub library: Entity<LibraryView>,
-    pub hide_import: bool,
-    pub hide_search: bool,
-}
-
-impl gpui::RenderOnce for LibraryToolbar {
-    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
-        let (controls, actions) = self.library.update(cx, |library, cx| {
-            let empty = library.empty_library(cx);
-            let actions = matches!(
-                library.state.read(cx).route(),
-                crate::state::Route::Search { .. }
-            )
-            .then(|| {
-                kit::text_action(
-                    "search-all-action-items",
-                    "All action items",
-                    cx,
-                    |library, _, cx| {
-                        library.state.update(cx, |state, cx| {
-                            state.navigate(crate::state::Route::Actions, cx);
-                        });
-                    },
-                )
-            });
-            (
-                library.toolbar_controls(self.hide_import, !self.hide_search, empty, cx),
-                actions,
-            )
-        });
-        div()
-            .flex_none()
-            .when_some(actions, |toolbar, actions| {
-                toolbar
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(kit::SPACE_2)
-                    .child(actions)
-            })
-            .child(controls)
-    }
-}
-
 fn labelled_picker(id: impl Into<gpui::ElementId>, label: &'static str, picker: Picker) -> Div {
     div()
         .flex()
@@ -194,6 +148,47 @@ impl LibraryView {
 
     // ---- rendering ----
 
+    fn import_split_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        // The split button's two halves share one reveal target.
+        kit::focus_target(
+            div()
+                .debug_selector(|| "library-import".into())
+                .flex()
+                .flex_none()
+                .items_center()
+                .child(
+                    Button::new("library-import-button")
+                        .debug_selector(|| "library-import-button".into())
+                        .label("Import…")
+                        .ghost()
+                        .tooltip_with_action("Import recordings", &ImportRecordings, None)
+                        .on_click(cx.listener(|this, _, _, cx| this.choose_import(cx)))
+                        .into_native(),
+                )
+                .child(
+                    gpui::component::button::Button::new("library-import-more")
+                        .dropdown_caret(true)
+                        .ghost()
+                        .accessibility_label("More import options")
+                        // The commands' actions bubble from the
+                        // button through the library root, which
+                        // handles them.
+                        .opens_menu("More import options", |menu, _, _| {
+                            menu.item(
+                                kit::MenuItem::new("Import recordings…")
+                                    .icon(gpui::assets::IconName::FileText)
+                                    .action(Box::new(ImportRecordings)),
+                            )
+                            .item(
+                                kit::MenuItem::new("Import folder…")
+                                    .icon(gpui::assets::IconName::Folder)
+                                    .action(Box::new(ImportFolder)),
+                            )
+                        }),
+                ),
+        )
+    }
+
     fn toolbar_controls(
         &self,
         hide_import: bool,
@@ -209,45 +204,7 @@ impl LibraryView {
             .when(show_search, |el| {
                 el.child(self.search_control(search_disabled, cx))
             })
-            .when(!hide_import, |el| {
-                // The split button's two halves share one reveal target.
-                el.child(kit::focus_target(
-                    div()
-                        .debug_selector(|| "library-import".into())
-                        .flex()
-                        .items_center()
-                        .child(
-                            Button::new("library-import-button")
-                                .debug_selector(|| "library-import-button".into())
-                                .label("Import…")
-                                .ghost()
-                                .tooltip_with_action("Import recordings", &ImportRecordings, None)
-                                .on_click(cx.listener(|this, _, _, cx| this.choose_import(cx)))
-                                .into_native(),
-                        )
-                        .child(
-                            gpui::component::button::Button::new("library-import-more")
-                                .dropdown_caret(true)
-                                .ghost()
-                                .accessibility_label("More import options")
-                                // The commands' actions bubble from the
-                                // button through the library root, which
-                                // handles them.
-                                .opens_menu("More import options", |menu, _, _| {
-                                    menu.item(
-                                        kit::MenuItem::new("Import recordings…")
-                                            .icon(gpui::assets::IconName::FileText)
-                                            .action(Box::new(ImportRecordings)),
-                                    )
-                                    .item(
-                                        kit::MenuItem::new("Import folder…")
-                                            .icon(gpui::assets::IconName::Folder)
-                                            .action(Box::new(ImportFolder)),
-                                    )
-                                }),
-                        ),
-                ))
-            })
+            .when(!hide_import, |el| el.child(self.import_split_button(cx)))
     }
 
     fn search_control(&self, disabled: bool, cx: &Context<Self>) -> Stateful<Div> {
@@ -1624,7 +1581,23 @@ impl Render for LibraryView {
             None
         };
         let narrow = window.viewport_size().width < window.rem_size() * INLINE_FILTERS_MIN_WIDTH.0;
+        let empty_header = (self.embedded && empty_library).then(|| {
+            div()
+                .flex()
+                .justify_end()
+                .child(self.import_split_button(cx))
+        });
         let header = (!empty_library).then(|| {
+            let embedded_controls = self.embedded.then(|| {
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(kit::SPACE_2)
+                    .ml_auto()
+                    .when(!narrow, |row| row.child(self.search_control(false, cx)))
+                    .child(self.import_split_button(cx))
+            });
             div()
                 .id("library-list-header")
                 .role(Role::Group)
@@ -1648,9 +1621,7 @@ impl Render for LibraryView {
                                 .text_role(TextRole::Label)
                                 .font_weight(FontWeight::SEMIBOLD)
                         }))
-                        .when(self.embedded && !narrow, |line| {
-                            line.child(self.search_control(false, cx).ml_auto())
-                        }),
+                        .children(embedded_controls),
                 )
         });
         let row_menu = self.row_menu.as_ref().map(|open| open.render());
@@ -1685,6 +1656,7 @@ impl Render for LibraryView {
                 el.child(title("library-title", "Library"))
             })
             .children(toolbar)
+            .children(empty_header)
             .children(header)
             .children(self.state.read(cx).meeting_deletion().map(
                 |(text, attention, details, folder)| {

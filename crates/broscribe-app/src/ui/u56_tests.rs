@@ -6,7 +6,6 @@ use broscribe_core::config::ReadingSize;
 use gpui::{Focusable as _, TestAppContext, VisualTestContext, px, size};
 
 use super::tests::{shell_state, split_meeting, split_shell};
-use super::transient_editors::check;
 use super::*;
 
 /// The main window inside gpui-component's `Root`, as the app opens it, so
@@ -64,29 +63,49 @@ fn job(state: &Entity<AppState>, vcx: &mut VisualTestContext, id: &str) {
     vcx.run_until_parked();
 }
 
-/// ACC-24: Activity opens from the keyboard, Escape closes
-/// it and focus stays on its button.
+/// ACC-24: Activity opens from the sidebar keyboard navigation, F6 cycles
+/// between sidebar and Activity page, and narrow sidebar overlays close on
+/// Escape back to the sidebar toggle.
 #[gpui::test]
 fn jobs_popover_closes_on_escape_back_to_its_button(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let state = shell_state(cx, dir.path());
     let (main, vcx) = root_shell(&state, cx);
     vcx.simulate_resize(size(px(1200.), px(760.)));
-    // Start in the sidebar, as an empty Library opens.
+    // Start in the sidebar, move to Activity with End, and verify Activity loads.
     vcx.update(|window, cx| main.read(cx).sidebar_rows[0].clone().focus(window, cx));
     job(&state, vcx, "synthetic-a");
     job(&state, vcx, "synthetic-b");
-    // F6 reaches the toolbar, then Tab reaches Activity in that area.
-    let toolbar = main.read_with(vcx, |main, _| main.toolbar_focus.clone());
-    for _ in 0..6 {
-        if vcx.update(|window, cx| toolbar.contains_focused(window, cx)) {
-            break;
-        }
-        vcx.simulate_keystrokes("f6");
-        vcx.run_until_parked();
-    }
-    assert!(vcx.update(|window, cx| toolbar.contains_focused(window, cx)));
-    check::keyboard_open_then_escape(vcx, "toolbar-activity", "activity-jobs");
+    vcx.simulate_keystrokes("end");
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        assert_eq!(state.read(cx).route(), &Route::Activity);
+        assert!(main.read(cx).sidebar_rows[SidebarPlace::Activity as usize].is_focused(window));
+        let tree = super::a11y_tree::draw_and_read(window, cx);
+        assert_eq!(
+            tree.read(tree.find("activity-jobs")),
+            ("List", "Background jobs")
+        );
+    });
+    // F6 reaches the Activity page content, Shift-F6 returns to the sidebar Activity row.
+    vcx.simulate_keystrokes("f6");
+    vcx.run_until_parked();
+    assert!(vcx.update(|window, cx| main.read(cx).content_focus.contains_focused(window, cx)));
+    vcx.simulate_keystrokes("shift-f6");
+    vcx.run_until_parked();
+    assert!(vcx.update(|window, cx| {
+        main.read(cx).sidebar_rows[SidebarPlace::Activity as usize].is_focused(window)
+    }));
+    // Below 65.0 rem, ToggleSidebar opens an overlay that closes on Escape back to the toggle.
+    vcx.simulate_resize(size(px(960.), px(760.)));
+    vcx.run_until_parked();
+    vcx.dispatch_action(crate::menu::ToggleSidebar);
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("sidebar-overlay").is_some());
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("sidebar-overlay").is_none());
+    assert!(vcx.update(|window, cx| main.read(cx).sidebar_toggle_focus.is_focused(window)));
 }
 
 /// ACC-07: each view takes focus on its main target when it opens: the

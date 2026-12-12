@@ -28,6 +28,15 @@ pub(super) const SIDEBAR_FULL_WIDTH: Rems = rems(14.5);
 pub(super) const SIDEBAR_RAIL_WIDTH: Rems = rems(3.75);
 pub(super) const SIDEBAR_FULL_BREAKPOINT: f32 = 65.0;
 
+pub(super) fn sidebar_rail_width(host: HostPlatform, fullscreen: bool, rem: Pixels) -> Pixels {
+    let base = SIDEBAR_RAIL_WIDTH.to_pixels(rem);
+    if host == HostPlatform::MacOs && !fullscreen {
+        px(88.).max(base)
+    } else {
+        base
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum SidebarMode {
     #[default]
@@ -151,6 +160,9 @@ impl SidebarPlace {
     }
 }
 
+type SidebarAction = Rc<dyn Fn(&mut Window, &mut App)>;
+type SidebarPlaceAction = Rc<dyn Fn(usize, &mut Window, &mut App)>;
+
 /// K40-safe leaf view for the sidebar's System > Activity navigation row.
 /// Observes activity counts directly so job progress churn never repaints
 /// [`MainWindow`] or sibling surfaces.
@@ -162,7 +174,7 @@ pub(super) struct SidebarActivity {
     tab_stop: bool,
     rail: bool,
     focus: FocusHandle,
-    on_select: Rc<dyn Fn(&mut Window, &mut App)>,
+    on_select: SidebarAction,
     _subscriptions: [Subscription; 3],
 }
 
@@ -172,7 +184,7 @@ impl SidebarActivity {
         focus: FocusHandle,
         tab_stop: bool,
         rail: bool,
-        on_select: Rc<dyn Fn(&mut Window, &mut App)>,
+        on_select: SidebarAction,
         cx: &mut Context<Self>,
     ) -> Self {
         let imports = ImportRuns::global(cx);
@@ -221,7 +233,7 @@ impl SidebarActivity {
 }
 
 impl Render for SidebarActivity {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let locale = i18n::locale(cx);
         let counts = self.counts;
@@ -233,7 +245,6 @@ impl Render for SidebarActivity {
             i18n::fmt_in(locale, Key::NavActivityWithStatus, &[("status", &summary)]).into()
         };
         let total = counts.total();
-        let focused = self.focus.is_focused(window);
         let dot_colour = if counts.failed > 0 {
             Some(theme.danger)
         } else if counts.needs_attention() > 0 {
@@ -245,10 +256,11 @@ impl Render for SidebarActivity {
         };
         let on_select = self.on_select.clone();
         let row = sidebar_row_frame(
-            div().id("nav-activity"),
+            div()
+                .id("nav-activity")
+                .debug_selector(|| "nav-activity".into()),
             SidebarPlace::Activity as usize,
             self.selected,
-            focused,
             self.tab_stop,
             self.rail,
             &self.focus,
@@ -288,7 +300,7 @@ impl Render for SidebarActivity {
                     el.child(badge.debug_selector(|| "nav-activity-badge".into()))
                 })
         };
-        kit::focus_target(row)
+        kit::focus_target(kit::focus_ring(&self.focus, row).rounded(kit::RADIUS_CONTROL))
     }
 }
 
@@ -309,10 +321,10 @@ pub(super) struct SidebarProps<'a> {
     pub sidebar_rows: &'a [FocusHandle; SidebarPlace::ALL.len()],
     pub record_slot: &'a Entity<crate::ui::record_control::SidebarRecordSlot>,
     pub activity: &'a Entity<SidebarActivity>,
-    pub on_toggle_sidebar: Rc<dyn Fn(&mut Window, &mut App)>,
-    pub on_select_place: Rc<dyn Fn(usize, &mut Window, &mut App)>,
-    pub on_open_setup: Rc<dyn Fn(&mut Window, &mut App)>,
-    pub on_open_settings: Rc<dyn Fn(&mut Window, &mut App)>,
+    pub on_toggle_sidebar: SidebarAction,
+    pub on_select_place: SidebarPlaceAction,
+    pub on_open_setup: SidebarAction,
+    pub on_open_settings: SidebarAction,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -320,7 +332,6 @@ fn sidebar_row_frame(
     base: Stateful<Div>,
     index: usize,
     selected: bool,
-    focused: bool,
     tab_stop: bool,
     rail: bool,
     focus: &FocusHandle,
@@ -328,7 +339,7 @@ fn sidebar_row_frame(
     cx: &App,
 ) -> Stateful<Div> {
     let row = base.w_full().flex().text_role(TextRole::Label);
-    let styled = kit::sidebar_item(row, selected, focused, cx)
+    let styled = kit::sidebar_item(row, selected, false, cx)
         .role(Role::ListItem)
         .aria_label(spoken)
         .in_set(index, SidebarPlace::ALL.len())
@@ -353,8 +364,8 @@ fn sidebar_row_frame(
 
 fn status_dot(colour: gpui::Hsla) -> Div {
     div()
-        .w(px(6.))
-        .h(px(6.))
+        .w(rems(0.375))
+        .h(rems(0.375))
         .rounded_full()
         .flex_none()
         .bg(colour)
@@ -374,7 +385,7 @@ fn section_divider(title: Option<&'static str>, cx: &App) -> Div {
         None => div()
             .mx(kit::SPACE_2)
             .my(kit::SPACE_1)
-            .h(px(1.))
+            .h(rems(0.0625))
             .bg(theme.sidebar_border),
     }
 }
@@ -383,7 +394,7 @@ fn nav_row(
     index: usize,
     props: &SidebarProps<'_>,
     rail: bool,
-    window: &Window,
+    _window: &Window,
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
@@ -392,7 +403,6 @@ fn nav_row(
     let label = place.label_in(locale);
     let selected = props.selected_place == Some(index);
     let tab_stop = index == props.cursor;
-    let focused = props.sidebar_rows[index].is_focused(window);
     let progress = (place == SidebarPlace::Review)
         .then_some(props.index_upgrade_progress)
         .flatten()
@@ -443,20 +453,34 @@ fn nav_row(
     };
     let on_select = props.on_select_place.clone();
     let row = sidebar_row_frame(
-        div().id(match place {
-            SidebarPlace::Today => "nav-today",
-            SidebarPlace::Meetings => "nav-meetings",
-            SidebarPlace::Review => "nav-review",
-            SidebarPlace::Actions => "nav-actions",
-            SidebarPlace::People => "nav-people",
-            SidebarPlace::Live => "nav-live",
-            SidebarPlace::Import => "nav-import",
-            SidebarPlace::Dictation => "nav-dictation",
-            SidebarPlace::Activity => "nav-activity",
-        }),
+        div()
+            .id(match place {
+                SidebarPlace::Today => "nav-today",
+                SidebarPlace::Meetings => "nav-meetings",
+                SidebarPlace::Review => "nav-review",
+                SidebarPlace::Actions => "nav-actions",
+                SidebarPlace::People => "nav-people",
+                SidebarPlace::Live => "nav-live",
+                SidebarPlace::Import => "nav-import",
+                SidebarPlace::Dictation => "nav-dictation",
+                SidebarPlace::Activity => "nav-activity",
+            })
+            .debug_selector(move || {
+                match place {
+                    SidebarPlace::Today => "nav-today",
+                    SidebarPlace::Meetings => "nav-meetings",
+                    SidebarPlace::Review => "nav-review",
+                    SidebarPlace::Actions => "nav-actions",
+                    SidebarPlace::People => "nav-people",
+                    SidebarPlace::Live => "nav-live",
+                    SidebarPlace::Import => "nav-import",
+                    SidebarPlace::Dictation => "nav-dictation",
+                    SidebarPlace::Activity => "nav-activity",
+                }
+                .into()
+            }),
         index,
         selected,
-        focused,
         tab_stop,
         rail,
         &props.sidebar_rows[index],
@@ -487,9 +511,9 @@ fn nav_row(
     let row = if rail {
         let dot = if place == SidebarPlace::Review && review_badge.is_some() {
             Some(brand::brand(cx).badge)
-        } else if place == SidebarPlace::Review && review_error.is_some() {
-            Some(theme.danger)
-        } else if place == SidebarPlace::Live && props.in_capture {
+        } else if (place == SidebarPlace::Review && review_error.is_some())
+            || (place == SidebarPlace::Live && props.in_capture)
+        {
             Some(theme.danger)
         } else {
             None
@@ -537,7 +561,8 @@ fn nav_row(
                 .child(kit::glyph(crate::ui::assets::STATUS_FAILED, theme.danger))
         })
     };
-    kit::focus_target(row).into_any_element()
+    kit::focus_target(kit::focus_ring(&props.sidebar_rows[index], row).rounded(kit::RADIUS_CONTROL))
+        .into_any_element()
 }
 
 fn sidebar_drag_strip_height(window: &Window) -> Pixels {
@@ -549,17 +574,11 @@ pub(super) fn render_sidebar(
     window: &mut Window,
     cx: &mut Context<MainWindow>,
 ) -> impl IntoElement {
-    let mac_docked_drag = props.host == HostPlatform::MacOs
+    let mac_sidebar_drag = props.host == HostPlatform::MacOs
         && !window.is_fullscreen()
-        && props.mode == SidebarMode::Full
-        && !props.overlay;
-    let drag_strip = mac_docked_drag.then(|| {
-        chrome::window_drag_strip(
-            "sidebar-drag-strip",
-            sidebar_drag_strip_height(window),
-            window,
-            cx,
-        )
+        && props.mode != SidebarMode::Hidden;
+    let drag_strip = mac_sidebar_drag.then(|| {
+        chrome::window_drag_strip("sidebar-drag-strip", sidebar_drag_strip_height(window))
     });
     let theme = cx.theme();
     let locale = i18n::locale(cx);
@@ -715,16 +734,23 @@ pub(super) fn render_sidebar(
             .on_click(move |_, window, cx| on_setup(window, cx))
     });
 
-    let inner = div()
-        .w_full()
-        .flex_1()
-        .min_h_0()
+    let scroll = kit::scroll_y("sidebar")
+        .debug_selector(|| "main-sidebar".into())
+        .role(Role::Navigation)
+        .aria_label(i18n::t_in(locale, Key::ShellSidebarAria))
+        .track_focus(props.sidebar_focus)
+        .tab_index(1)
+        .tab_group()
+        .capture_key_down(cx.listener(MainWindow::sidebar_key))
         .flex()
         .flex_col()
+        .flex_1()
+        .min_h_0()
+        .w_full()
         .gap(kit::SPACE_2)
         .px(kit::SPACE_2)
         .pb(kit::SPACE_2)
-        .when(!mac_docked_drag, |el| el.pt(kit::SPACE_2))
+        .when(!mac_sidebar_drag, |el| el.pt(kit::SPACE_2))
         .child(brand_header)
         .child(props.record_slot.clone())
         .child(
@@ -751,16 +777,10 @@ pub(super) fn render_sidebar(
         )
         .child(div().flex_1())
         .children(finish_setup)
-        .child(settings_button);
+        .child(settings_button)
+        .child(div().flex_none().h(kit::SPACE_1));
 
-    kit::scroll_y("sidebar")
-        .debug_selector(|| "main-sidebar".into())
-        .role(Role::Navigation)
-        .aria_label(i18n::t_in(locale, Key::ShellSidebarAria))
-        .track_focus(props.sidebar_focus)
-        .tab_index(2)
-        .tab_group()
-        .capture_key_down(cx.listener(MainWindow::sidebar_key))
+    div()
         .flex()
         .flex_col()
         .w_full()
@@ -770,7 +790,7 @@ pub(super) fn render_sidebar(
             el.border_r_1().border_color(theme.sidebar_border)
         })
         .when_some(drag_strip, |el, strip| el.child(strip))
-        .child(inner)
+        .child(scroll)
 }
 
 #[cfg(test)]

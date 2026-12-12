@@ -2622,8 +2622,9 @@ mod tests {
         visual.run_until_parked();
         fixture::reply(dir.path(), confirmation);
         draw(visual);
-        let activity_trigger = visual.debug_bounds("toolbar-activity").unwrap();
+        let activity_trigger = visual.debug_bounds("nav-activity").unwrap();
         visual.simulate_click(activity_trigger.center(), gpui::Modifiers::none());
+        visual.run_until_parked();
         click(visual, "job-try-again", Role::Button);
         visual.run_until_parked();
         let tree = visual.update(draw_and_read);

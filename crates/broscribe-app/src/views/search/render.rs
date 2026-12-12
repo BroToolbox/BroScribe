@@ -2,7 +2,9 @@
 
 use broscribe_core::index::{MeetingHit, MetadataMatch};
 use broscribe_core::render::NameStyle;
-use gpui::component::{ActiveTheme as _, scroll::ScrollableElement as _};
+use gpui::component::{
+    ActiveTheme as _, button::ButtonVariants as _, scroll::ScrollableElement as _,
+};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, Context, Div, ElementId, InteractiveElement as _, IntoElement,
@@ -54,7 +56,26 @@ impl gpui::Render for SearchView {
             .flex_col()
             .gap(kit::SPACE_2)
             .p(padding)
-            .child(self.status(loading, cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_start()
+                    .justify_between()
+                    .gap(kit::SPACE_2)
+                    .child(div().flex_1().min_w_0().child(self.status(loading, cx)))
+                    .child(
+                        kit::Button::new("search-all-action-items")
+                            .debug_selector(|| "search-all-action-items".into())
+                            .ghost()
+                            .label("All action items")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.update(cx, |state, cx| {
+                                    state.navigate(crate::state::Route::Actions, cx);
+                                });
+                            })),
+                    ),
+            )
             .when(prompt || settled_empty, |page| {
                 let (title, body, action, event) = if prompt {
                     (

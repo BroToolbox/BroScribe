@@ -4,18 +4,17 @@ use crate::ui::kit::Button;
 use broscribe_core::activity::{
     ActivityConfirmation, ActivityItem, ActivityKind, ActivityState, ActivityVerb,
 };
-use gpui::base::Selectable as _;
 use gpui::component::button::ButtonVariants as _;
 use gpui::component::{ActiveTheme as _, Sizable as _};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, Context, Div, ElementId, InteractiveElement as _, IntoElement, ParentElement,
-    Role, StatefulInteractiveElement as _, Styled, Window, div,
+    Role, StatefulInteractiveElement as _, Styled, div,
 };
 
 use crate::jobs::activity::CommandStatus;
 use crate::ui::type_scale::{TextRole, TextRoleExt as _, tabular};
-use crate::ui::{Spoken, heading, icons, kit, text_line};
+use crate::ui::{heading, kit, text_line};
 
 use super::actions::Operation;
 use super::model::{self, Row};
@@ -91,106 +90,28 @@ pub(crate) fn summary_text(counts: ActivityCounts) -> (String, &'static str) {
     (text, attention)
 }
 
-pub(super) fn toolbar(
-    view: &ActivityToolbar,
-    rows: &[Row],
-    window: &Window,
-    cx: &Context<ActivityToolbar>,
-) -> AnyElement {
-    let summary = ActivityCounts::from_rows(rows);
-    let (counts, attention) = summary_text(summary);
-    let open = view.popover.is_open(cx);
-    let expanded = if open { "expanded" } else { "collapsed" };
-    let accessible_name = if counts.is_empty() {
-        format!("Activity, {expanded}")
-    } else {
-        format!("Activity, {counts}, {expanded}")
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AnnouncementKind {
+    Alert,
+    Status,
+}
+
+pub(super) fn announcement_row(row: &Row) -> Option<(String, AnnouncementKind, String)> {
+    let item = &row.item;
+    let (kind, words) = match item.state {
+        ActivityState::Failed => (AnnouncementKind::Alert, failure_words(item)),
+        ActivityState::DoneWithProblems => (AnnouncementKind::Status, item.label.clone()),
+        ActivityState::Running => (AnnouncementKind::Status, row.announcement.clone()),
+        ActivityState::Queued if is_confirmation(item) => {
+            (AnnouncementKind::Status, pending_removal_words(item))
+        }
+        _ => return None,
     };
-    let indicator = if summary.failed > 0 {
-        let danger = cx.theme().danger;
-        div()
-            .debug_selector(|| "activity-failed-indicator".into())
-            .flex()
-            .items_center()
-            .gap(kit::SPACE_HALF)
-            .child(
-                gpui::svg()
-                    .path(kit::StatusKind::Failed.glyph_path())
-                    .size(kit::SPACE_2)
-                    .text_color(danger),
-            )
-            .child(
-                kit::badge(
-                    kit::BadgeTone::Neutral,
-                    format!("{} failed", summary.failed),
-                    cx,
-                )
-                .bg(cx.theme().background)
-                .border_color(danger)
-                .text_color(danger)
-                .debug_selector(|| "activity-count-indicator".into()),
-            )
-    } else {
-        let (tone, label) = if summary.partial > 0 {
-            (
-                kit::BadgeTone::Attention,
-                format!("{} {attention}", summary.partial),
-            )
-        } else if summary.confirmations > 0 {
-            (kit::BadgeTone::Attention, summary.confirmations.to_string())
-        } else {
-            (
-                kit::BadgeTone::Neutral,
-                (summary.running + summary.waiting).to_string(),
-            )
-        };
-        kit::badge(tone, label, cx).debug_selector(|| "activity-count-indicator".into())
-    };
-    let trigger = Button::new("toolbar-activity")
-        .ghost()
-        .selected(open)
-        .track_focus(&view.opener)
-        .debug_selector(|| "toolbar-activity".into())
-        .accessibility_label(accessible_name)
-        .icon(gpui::assets::IconName::Activity)
-        .label("Activity")
-        .when(!counts.is_empty(), |trigger| trigger.child(indicator))
-        .on_click(cx.listener(|view, _, window, cx| view.toggle(window, cx)));
-    let announcements = rows.iter().filter_map(|row| {
-        let item = &row.item;
-        let (role, words) = match item.state {
-            ActivityState::Failed => (Role::Alert, failure_words(item)),
-            ActivityState::DoneWithProblems => (Role::Status, item.label.clone()),
-            ActivityState::Running => (Role::Status, row.announcement.clone()),
-            ActivityState::Queued if is_confirmation(item) => {
-                (Role::Status, pending_removal_words(item))
-            }
-            _ => return None,
-        };
-        // The stable name or failure is announced even with Activity closed.
-        // The visible rows keep the changing counts and percentage non-live.
-        Some(
-            div()
-                .id(format!("activity-announcement-{}", item.id))
-                .absolute()
-                .size_0()
-                .spoken(role, words),
-        )
-    });
-    div()
-        .id("activity-toolbar")
-        .relative()
-        .flex_none()
-        .children(announcements)
-        .child(view.popover.render(
-            "activity-popover",
-            trigger,
-            "Activity",
-            || panel(view, rows, counts, cx).into_any_element(),
-            window,
-            cx,
-        ))
-        .into_any_element()
+    Some((item.id.clone(), kind, words))
+}
+
+pub(super) fn announcement_rows(rows: &[Row]) -> Vec<(String, AnnouncementKind, String)> {
+    rows.iter().filter_map(announcement_row).collect()
 }
 
 fn foreign_removal_needs_attention(item: &ActivityItem) -> bool {
@@ -262,46 +183,6 @@ pub(crate) fn cleanup_dismiss_kind(item: &ActivityItem) -> CleanupDismissKind {
     }
 }
 
-fn panel(
-    view: &ActivityToolbar,
-    rows: &[Row],
-    counts: String,
-    cx: &Context<ActivityToolbar>,
-) -> Div {
-    let header = div()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .gap(kit::SPACE_2)
-        .child(heading("activity-heading", "Activity").text_role(TextRole::Subheading))
-        .when(!counts.is_empty(), |header| {
-            header.child(
-                text_line("activity-counts", Role::Label, counts)
-                    .text_role(TextRole::Caption)
-                    .text_color(cx.theme().muted_foreground),
-            )
-        })
-        .child(div().flex_1())
-        .child(kit::focus_target(
-            Button::new("activity-close")
-                .accessibility_label("Close")
-                .icon(icons::DISMISS)
-                .ghost()
-                .small()
-                .track_focus(&view.close_focus)
-                .on_click(cx.listener(|view, _, window, cx| {
-                    view.popover.dismiss(window, cx);
-                })),
-        ));
-    add_feedback_and_jobs(
-        div().flex().flex_col().gap(kit::SPACE_3).child(header),
-        view,
-        rows,
-        false,
-        cx,
-    )
-}
-
 pub(super) fn render_page(
     view: &ActivityToolbar,
     rows: &[Row],
@@ -337,17 +218,35 @@ pub(super) fn render_page(
             .child(header),
         view,
         rows,
-        true,
         cx,
     );
+    let scroll = view.page_scroll.clone();
     div()
         .size_full()
         .min_h_0()
         .flex()
         .flex_col()
         .track_focus(&view.page_focus)
+        .on_key_down(move |event, window, cx| {
+            if !event.keystroke.modifiers.modified() {
+                let offset = scroll.offset();
+                let page = scroll.bounds().size.height;
+                let step = match event.keystroke.key.as_str() {
+                    "pageup" => page,
+                    "pagedown" => -page,
+                    _ => return,
+                };
+                scroll.set_offset(gpui::point(
+                    offset.x,
+                    (offset.y + step).clamp(-scroll.max_offset().y, gpui::Pixels::ZERO),
+                ));
+                window.refresh();
+                cx.stop_propagation();
+            }
+        })
         .child(
             kit::scroll_y("activity-page")
+                .track_scroll(&view.page_scroll)
                 .debug_selector(|| "activity-page".into())
                 .flex_1()
                 .min_h_0()
@@ -362,7 +261,6 @@ fn add_feedback_and_jobs(
     mut container: Div,
     view: &ActivityToolbar,
     rows: &[Row],
-    show_empty: bool,
     cx: &Context<ActivityToolbar>,
 ) -> Div {
     container = container
@@ -384,7 +282,7 @@ fn add_feedback_and_jobs(
                 },
             ))
         });
-    if show_empty && rows.is_empty() {
+    if rows.is_empty() {
         container = container.child(meta(
             "activity-empty",
             "No background jobs or requests right now.".into(),

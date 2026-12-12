@@ -16,7 +16,6 @@ pub(crate) const ADD: IconName = IconName::Plus;
 
 pub(crate) const TODAY: IconName = IconName::Calendar;
 pub(crate) const MEETINGS: IconName = IconName::List;
-pub(crate) const LIBRARY: IconName = IconName::AudioLines;
 pub(crate) const REVIEW_QUEUE: IconName = IconName::Inbox;
 pub(crate) const ACTIONS: IconName = IconName::SquareCheckBig;
 pub(crate) const PEOPLE: IconName = IconName::Users;
@@ -48,7 +47,7 @@ fn every_action_icon_has_a_bundled_lucide_asset() {
         ADD,
         TODAY,
         MEETINGS,
-        LIBRARY,
+        IconName::AudioLines,
         REVIEW_QUEUE,
         ACTIONS,
         PEOPLE,

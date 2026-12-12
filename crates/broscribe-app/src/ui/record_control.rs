@@ -244,55 +244,6 @@ impl CaptureClock {
     }
 }
 
-pub(super) struct SidebarRecording {
-    clock: Entity<CaptureClock>,
-    _clock: Subscription,
-}
-
-impl SidebarRecording {
-    pub(super) fn new(control: &Entity<RecordControl>, cx: &mut Context<Self>) -> Self {
-        let clock = control.read(cx).clock.clone();
-        let watch = cx.observe(&clock, |_, _, cx| cx.notify());
-        Self {
-            clock,
-            _clock: watch,
-        }
-    }
-}
-
-impl Render for SidebarRecording {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let clock = self.clock.read(cx);
-        div().flex_none().children(
-            clock
-                .time
-                .active
-                .as_ref()
-                .filter(|(_, status)| *status == RecordingStatus::Recording)
-                .map(|(session, _)| {
-                    let label = i18n::fmt(
-                        Key::RecordSidebarLabel,
-                        &[("elapsed", &clock.display())],
-                        cx,
-                    );
-                    let a11y = i18n::fmt(Key::RecordShowControlsSuffix, &[("status", &label)], cx);
-                    div()
-                        .id(SharedString::from(format!(
-                            "sidebar-controls-{session}-recording"
-                        )))
-                        .child(open_controls(
-                            Button::new("sidebar-recording")
-                                .ghost()
-                                .flex_none()
-                                .accessibility_label(a11y)
-                                .child(kit::record_dot(false, false, cx))
-                                .child(label),
-                        ))
-                }),
-        )
-    }
-}
-
 pub struct RecordControl {
     state: Entity<AppState>,
     pub(super) focus: FocusHandle,
@@ -1769,7 +1720,7 @@ mod tests {
         struct TestToolbar {
             control: Entity<RecordControl>,
             banners: Entity<RecordBanners>,
-            sidebar: Entity<SidebarRecording>,
+            sidebar: Entity<SidebarRecordSlot>,
         }
         impl Render for TestToolbar {
             fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -1785,7 +1736,7 @@ mod tests {
             let control = cx.new(|cx| RecordControl::new(state.clone(), cx));
             TestToolbar {
                 banners: cx.new(|cx| RecordBanners::new(control.clone(), cx)),
-                sidebar: cx.new(|cx| SidebarRecording::new(&control, cx)),
+                sidebar: cx.new(|cx| SidebarRecordSlot::new(&control, cx)),
                 control,
             }
         });
@@ -1880,7 +1831,7 @@ mod tests {
         inspect(cx, "toolbar-pause", "Pause");
         inspect(
             cx,
-            "sidebar-recording",
+            "sidebar-record-active",
             "Recording · 0:00 · show recording controls",
         );
         inspect(cx, "toolbar-stop", "Stop and save recording");
@@ -1916,7 +1867,7 @@ mod tests {
         visual.run_until_parked();
         inspect(
             cx,
-            "sidebar-recording",
+            "sidebar-record-active",
             "Recording · 0:01 · show recording controls",
         );
 
@@ -1943,13 +1894,11 @@ mod tests {
             "toolbar-recording",
             "Paused · 12:43 · show recording controls",
         );
-        VisualTestContext::from_window(window.into(), cx).update(|window, cx| {
-            assert!(
-                crate::ui::a11y_tree::draw_and_read(window, cx)
-                    .all("sidebar-recording")
-                    .is_empty()
-            );
-        });
+        inspect(
+            cx,
+            "sidebar-record-active",
+            "Paused · 12:43 · show recording controls",
+        );
         control.update(cx, |control, cx| {
             control.request(
                 Call::RecordStop {
@@ -2042,7 +1991,7 @@ mod tests {
         struct TestToolbar {
             control: Entity<RecordControl>,
             banners: Entity<RecordBanners>,
-            sidebar: Entity<SidebarRecording>,
+            sidebar: Entity<SidebarRecordSlot>,
         }
         impl Render for TestToolbar {
             fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -2058,7 +2007,7 @@ mod tests {
             let control = cx.new(|cx| RecordControl::new(state.clone(), cx));
             TestToolbar {
                 banners: cx.new(|cx| RecordBanners::new(control.clone(), cx)),
-                sidebar: cx.new(|cx| SidebarRecording::new(&control, cx)),
+                sidebar: cx.new(|cx| SidebarRecordSlot::new(&control, cx)),
                 control,
             }
         });

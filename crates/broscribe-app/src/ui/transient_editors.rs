@@ -55,7 +55,6 @@ const SURFACES: &[Surface] = &[
     ("views/actions/mod.rs", "new", Field, 1, Persistent),
     ("views/activity/actions.rs", "confirm_cleanup_dismissal_with_actions", Confirm, 1, SharedConfirmation),
     ("views/activity/actions.rs", "confirm_recording_discard", Confirm, 1, SharedConfirmation),
-    ("views/activity/mod.rs", "new", Popover, 1, Component),
     // The kit date field's calendar: a kit popover (Escape returns to its
     // button; actions_date_filter_popover_tab_reveals_and_escape_returns).
     ("ui/kit/date_field.rs", "new", Popover, 1, Component),
@@ -84,9 +83,9 @@ const SURFACES: &[Surface] = &[
     ("views/settings/integrations.rs", "secret_input", Field, 1, Persistent),
     ("views/library/render.rs", "filters_button", Popover, 1, Component),
     ("views/library/render.rs", "import_run_row", Menu, 1, Component),
+    ("views/library/render.rs", "import_split_button", Menu, 1, Component),
     ("views/library/mod.rs", "show_row_menu", Menu, 1, Component),
     ("views/library/mod.rs", "new", Field, 1, Persistent),
-    ("views/library/render.rs", "toolbar_controls", Menu, 1, Component),
     ("views/meeting/mod.rs", "new", Field, 2, In("Add tag and Find in transcript")),
     ("views/meeting/mod.rs", "new", Popover, 2, Component),
     ("views/meeting/mod.rs", "present_export_from", Dialog, 1, Component),
@@ -354,19 +353,6 @@ pub(crate) mod check {
         })
     }
 
-    /// Presses Tab until the element named `Name(id)` has focus.
-    pub(crate) fn tab_to(vcx: &mut VisualTestContext, id: &str) {
-        let wanted = format!("Name({id:?})");
-        for _ in 0..80 {
-            if focused_element(vcx).as_deref() == Some(wanted.as_str()) {
-                return;
-            }
-            vcx.simulate_keystrokes("tab");
-            vcx.run_until_parked();
-        }
-        panic!("Tab never reached {id}");
-    }
-
     /// Simulate a native key press and release for controls that activate on release.
     pub(crate) fn press(visual: &mut gpui::VisualTestContext, key: &'static str) {
         let keystroke = gpui::Keystroke::parse(key).unwrap();
@@ -376,28 +362,6 @@ pub(crate) mod check {
             prefer_character_input: false,
         });
         visual.simulate_event(gpui::KeyUpEvent { keystroke });
-    }
-
-    /// Opens the surface with the keyboard from the button `trigger` (Tab to
-    /// it, Return), checks `content` is drawn, then that Escape closes it and
-    /// leaves focus on `trigger`.
-    pub(crate) fn keyboard_open_then_escape(
-        vcx: &mut VisualTestContext,
-        trigger: &str,
-        content: &str,
-    ) {
-        tab_to(vcx, trigger);
-        press(vcx, "enter");
-        vcx.run_until_parked();
-        assert!(drawn(vcx, content), "{trigger} opened {content}");
-        vcx.simulate_keystrokes("escape");
-        vcx.run_until_parked();
-        assert!(!drawn(vcx, content), "Escape closed {content}");
-        assert_eq!(
-            focused_element(vcx),
-            Some(format!("Name({trigger:?})")),
-            "focus is back on {trigger}"
-        );
     }
 
     /// Whether an element with the ID `id` is drawn, by the accessibility

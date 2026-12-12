@@ -45,8 +45,8 @@ pub mod settings_window;
 pub(crate) mod setup_window;
 mod sidebar;
 use sidebar::{
-    SIDEBAR_FULL_BREAKPOINT, SIDEBAR_FULL_WIDTH, SIDEBAR_RAIL_WIDTH, SidebarActivity, SidebarMode,
-    SidebarPlace, SidebarProps, render_sidebar, sidebar_hosts_inline,
+    SIDEBAR_FULL_BREAKPOINT, SIDEBAR_FULL_WIDTH, SidebarActivity, SidebarMode, SidebarPlace,
+    SidebarProps, render_sidebar, sidebar_hosts_inline, sidebar_rail_width,
 };
 pub(crate) mod terms;
 pub mod type_scale;
@@ -112,12 +112,9 @@ fn macos_top_titlebar_needed(
     host: HostPlatform,
     fullscreen: bool,
     mode: SidebarMode,
-    overlay: bool,
     navigation: bool,
 ) -> bool {
-    host == HostPlatform::MacOs
-        && !fullscreen
-        && (!navigation || mode != SidebarMode::Full || overlay)
+    host == HostPlatform::MacOs && !fullscreen && (!navigation || mode == SidebarMode::Hidden)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -349,6 +346,7 @@ pub struct MainWindow {
     pane_layout: PaneLayout,
     toolbar_focus: gpui::FocusHandle,
     recording_control: Entity<record_control::RecordControl>,
+    identify_record_controls: Entity<record_control::IdentifyRecordControls>,
     sidebar_record_slot: Entity<record_control::SidebarRecordSlot>,
     sidebar_activity: Entity<SidebarActivity>,
     recording_banners: Entity<record_control::RecordBanners>,
@@ -420,6 +418,8 @@ impl MainWindow {
             InputState::new(window, cx).placeholder(i18n::t(Key::ShellSearchPlaceholder, cx))
         });
         let recording_control = cx.new(|cx| record_control::RecordControl::new(state.clone(), cx));
+        let identify_record_controls =
+            cx.new(|cx| record_control::IdentifyRecordControls::new(&recording_control, cx));
         let sidebar_record_slot =
             cx.new(|cx| record_control::SidebarRecordSlot::new(&recording_control, cx));
         let recording_banners =
@@ -732,11 +732,7 @@ impl MainWindow {
             people: None,
             review: None,
             actions: crate::views::actions::Surface::new(&state, window, cx),
-            activity: crate::views::activity::Surface::new(
-                &state,
-                recording_control.read(cx).focus.clone(),
-                cx,
-            ),
+            activity: crate::views::activity::Surface::new(&state, cx),
             search: crate::views::search::Surface::new(&state, window, cx),
             today: crate::views::today::Surface::new(&state, window, cx),
             live_page: cx.new(|cx| crate::views::interim::LiveView::new(&recording_control, cx)),
@@ -759,6 +755,7 @@ impl MainWindow {
             pane_layout: PaneLayout::for_window(window),
             toolbar_focus: cx.focus_handle(),
             recording_control,
+            identify_record_controls,
             sidebar_record_slot,
             sidebar_activity,
             recording_banners,
@@ -1483,7 +1480,9 @@ impl MainWindow {
         !matches!(self.shown.route, Route::Identify { .. }) || self.identify_navigation
     }
 
-    fn toggle_sidebar(&mut self, narrow: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_pane_layout(window, cx);
+        let narrow = self.sidebar_narrow;
         let visible = !self.show_sidebar(narrow);
         if narrow {
             self.sidebar_open_narrow = visible;
@@ -1513,7 +1512,7 @@ impl MainWindow {
         self.sidebar_cursor = index;
         let closing = self.sidebar_open_narrow && !arrow;
         if closing {
-            self.toggle_sidebar(true, window, cx);
+            self.toggle_sidebar(window, cx);
             self.sidebar_toggle_focus.focus(window, cx);
         } else if arrow {
             self.sidebar_rows[index].focus(window, cx);
@@ -1527,18 +1526,23 @@ impl MainWindow {
     }
 
     fn sidebar_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if event.keystroke.modifiers.modified()
-            || !self.sidebar_rows.iter().any(|row| row.is_focused(window))
-        {
+        let Some(current) = self
+            .sidebar_rows
+            .iter()
+            .position(|row| row.is_focused(window))
+        else {
+            return;
+        };
+        if event.keystroke.modifiers.modified() {
             return;
         }
         let count = SidebarPlace::ALL.len();
         let (index, arrow) = match event.keystroke.key.as_str() {
-            "up" => ((self.sidebar_cursor + count - 1) % count, true),
-            "down" => ((self.sidebar_cursor + 1) % count, true),
+            "up" => ((current + count - 1) % count, true),
+            "down" => ((current + 1) % count, true),
             "home" => (0, true),
             "end" => (count - 1, true),
-            "enter" | "space" => (self.sidebar_cursor, false),
+            "enter" | "space" => (current, false),
             _ => return,
         };
         self.choose_section(index, arrow, window, cx);
@@ -1667,7 +1671,6 @@ impl MainWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let narrow = self.sidebar_narrow;
         let shell = cx.weak_entity();
         let props = SidebarProps {
             mode,
@@ -1689,7 +1692,7 @@ impl MainWindow {
             on_toggle_sidebar: std::rc::Rc::new({
                 let shell = shell.clone();
                 move |window, cx| {
-                    let _ = shell.update(cx, |this, cx| this.toggle_sidebar(narrow, window, cx));
+                    let _ = shell.update(cx, |this, cx| this.toggle_sidebar(window, cx));
                 }
             }),
             on_select_place: std::rc::Rc::new({
@@ -1722,7 +1725,7 @@ impl MainWindow {
 
     fn close_sidebar_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.sidebar_open_narrow {
-            self.toggle_sidebar(true, window, cx);
+            self.toggle_sidebar(window, cx);
             self.sidebar_toggle_focus.focus(window, cx);
         }
     }
@@ -1787,10 +1790,11 @@ impl MainWindow {
     }
 
     fn compact_toolbar_search(&self, window: &Window, mode: SidebarMode) -> bool {
-        let width = window.viewport_size().width / window.rem_size();
+        let rem = window.rem_size();
+        let width = window.viewport_size().width / rem;
         let sidebar_rems = match mode {
             SidebarMode::Full => SIDEBAR_FULL_WIDTH.0,
-            SidebarMode::Rail => SIDEBAR_RAIL_WIDTH.0,
+            SidebarMode::Rail => sidebar_rail_width(self.host, window.is_fullscreen(), rem) / rem,
             SidebarMode::Hidden => 0.0,
         };
         (width - sidebar_rems) < 46.0
@@ -1851,7 +1855,7 @@ impl MainWindow {
     /// while leaving its navigation out of the focused layout.
     fn identify_toolbar(
         &self,
-        chrome: ToolbarChrome,
+        _chrome: ToolbarChrome,
         window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
@@ -1874,40 +1878,36 @@ impl MainWindow {
             .px(kit::SPACE_4)
             .py(kit::SPACE_HALF)
             .bg(brand::brand(cx).chrome)
-            .child(self.recording_control.clone())
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(kit::CONTROL_GAP)
-                    .child(self.activity.render_toolbar(window, cx))
-                    .children(self.main_menu_control(cx)),
-            );
-        if chrome == ToolbarChrome::Unified {
-            gpui::component::TitleBar::new()
-                .h_auto()
-                .min_h(gpui::rems(2.5))
-                .bg(brand::brand(cx).chrome)
-                .child(controls.flex_1().w_auto())
+            .child(self.identify_record_controls.clone())
+            .children(self.main_menu_control(cx));
+        if self.host == HostPlatform::MacOs && !window.is_fullscreen() {
+            let min_height = px(40.).max(gpui::rems(2.25).to_pixels(window.rem_size()));
+            div()
+                .w_full()
+                .flex_none()
+                .debug_selector(|| "macos-top-titlebar".into())
+                .child(
+                    gpui::component::TitleBar::new()
+                        .border_b_0()
+                        .h_auto()
+                        .min_h(min_height)
+                        .bg(brand::brand(cx).chrome)
+                        .child(controls.flex_1().w_auto()),
+                )
                 .into_any_element()
         } else {
             controls.into_any_element()
         }
     }
 
-    fn toolbar(
-        &self,
-        mode: SidebarMode,
-        narrow: bool,
-        window: &Window,
-        cx: &Context<Self>,
-    ) -> AnyElement {
+    fn toolbar(&self, mode: SidebarMode, window: &Window, cx: &Context<Self>) -> AnyElement {
         let locale = i18n::locale(cx);
         let theme = cx.theme();
-        let width = window.viewport_size().width / window.rem_size();
+        let rem = window.rem_size();
+        let width = window.viewport_size().width / rem;
         let sidebar_rems = match mode {
             SidebarMode::Full => SIDEBAR_FULL_WIDTH.0,
-            SidebarMode::Rail => SIDEBAR_RAIL_WIDTH.0,
+            SidebarMode::Rail => sidebar_rail_width(self.host, window.is_fullscreen(), rem) / rem,
             SidebarMode::Hidden => 0.0,
         };
         let main_width = (width - sidebar_rems).max(0.0);
@@ -1933,9 +1933,7 @@ impl MainWindow {
                     Some("BroScribeMain"),
                 )
                 .ghost()
-                .on_click(
-                    cx.listener(move |this, _, window, cx| this.toggle_sidebar(narrow, window, cx)),
-                )
+                .on_click(cx.listener(move |this, _, window, cx| this.toggle_sidebar(window, cx)))
         });
         let label = self.toolbar_title(cx);
         let search_in_navigation = wrap && main_width >= 20.;
@@ -2037,7 +2035,7 @@ impl MainWindow {
             .gap(kit::SPACE_1)
             .bg(theme.background)
             .px(kit::SPACE_4)
-            .py(kit::SPACE_2)
+            .py(kit::SPACE_1)
             .border_b_1()
             .border_color(theme.border)
             .child(
@@ -2072,7 +2070,6 @@ impl MainWindow {
         let banner_controls = !self.recording_confirmation_results.is_empty()
             || self.command_notice.is_some()
             || recording_controls
-            || self.shown.setup_progress.is_some()
             || update_banner
                 .as_ref()
                 .is_some_and(crate::views::update::UpdateBannerState::has_controls)
@@ -2149,34 +2146,6 @@ impl MainWindow {
                 )
             })
             .child(self.recording_banners.clone())
-            .when_some(self.shown.setup_progress, |el, completed| {
-                let completed_text = completed.to_string();
-                let total_text = setup::ESSENTIAL_SETUP_COUNT.to_string();
-                el.child(
-                    kit::banner(
-                        "setup-banner",
-                        kit::StatusKind::Attention,
-                        Role::Status,
-                        i18n::fmt(
-                            Key::ShellSetupUnfinished,
-                            &[("completed", &completed_text), ("total", &total_text)],
-                            cx,
-                        ),
-                        cx,
-                    )
-                    .child(
-                        Button::new("finish-setup")
-                            .label(i18n::t(Key::ShellSetupFinish, cx))
-                            .ghost()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Err(error) = setup_window::show(&this.state, &this.deps, cx)
-                                {
-                                    tracing::error!(%error, "cannot open the setup assistant");
-                                }
-                            })),
-                    ),
-                )
-            })
             .child(crate::views::update::UpdateBanner(
                 crate::views::update::UpdateView::shared(&self.state, cx),
             ))
@@ -2204,7 +2173,7 @@ impl MainWindow {
                 )
             });
         div()
-            .tab_index(1)
+            .tab_index(2)
             .tab_stop(false)
             .tab_group()
             .flex()
@@ -2567,23 +2536,27 @@ impl Render for MainWindow {
             self.host,
             window.is_fullscreen(),
             sidebar_mode,
-            sidebar_overlay,
             navigation,
         ) {
-            let min_height = px(50.).max(gpui::rems(2.25).to_pixels(window.rem_size()));
+            let min_height = px(38.);
             Some(
-                gpui::component::TitleBar::new()
-                    .border_b_0()
-                    .h_auto()
-                    .min_h(min_height)
-                    .bg(brand::brand(cx).chrome)
+                div()
+                    .w_full()
+                    .flex_none()
+                    .debug_selector(|| "macos-top-titlebar".into())
+                    .child(
+                        gpui::component::TitleBar::new()
+                            .border_b_0()
+                            .h_auto()
+                            .min_h(min_height)
+                            .bg(brand::brand(cx).chrome),
+                    )
                     .into_any_element(),
             )
         } else {
             None
         };
-        let toolbar =
-            navigation.then(|| self.toolbar(sidebar_mode, self.sidebar_narrow, window, cx));
+        let toolbar = navigation.then(|| self.toolbar(sidebar_mode, window, cx));
         let banners = self.app_banners(window, cx);
         let docked_sidebar =
             (navigation && !sidebar_overlay && sidebar_mode != SidebarMode::Hidden)
@@ -2592,9 +2565,7 @@ impl Render for MainWindow {
             .then(|| self.sidebar_element(SidebarMode::Full, true, window, cx));
         let theme = cx.theme();
         let content = self.content(cx);
-        let body = self
-            .activity
-            .track_content(div(), cx)
+        let body = div()
             .flex()
             .flex_col()
             .flex_1()
@@ -2686,14 +2657,18 @@ impl Render for MainWindow {
         let has_left_strip = navigation
             && ((sidebar_mode != SidebarMode::Hidden && !sidebar_overlay)
                 || (sidebar_overlay && self.sidebar_visible));
+        let has_top_bar = top_bar.is_some();
         let main_card = div()
             .id("main-card-gutter")
+            .debug_selector(|| "main-card-gutter".into())
             .flex_1()
             .min_w_0()
             .min_h_0()
             .h_full()
-            .when(has_left_strip, |el| el.py(kit::SPACE_2).pr(kit::SPACE_2))
-            .when(!has_left_strip, |el| el.p(kit::SPACE_2))
+            .pb(px(8.))
+            .pr(px(8.))
+            .when(!has_top_bar, |el| el.pt(px(8.)))
+            .when(!has_left_strip, |el| el.pl(px(8.)))
             .child(
                 div()
                     .id("main-inset-card")
@@ -2710,10 +2685,11 @@ impl Render for MainWindow {
                     .child(banners)
                     .child(body),
             );
+        let rail_width = sidebar_rail_width(self.host, window.is_fullscreen(), window.rem_size());
         let sidebar_width = if sidebar_mode == SidebarMode::Rail {
-            SIDEBAR_RAIL_WIDTH
+            rail_width
         } else {
-            SIDEBAR_FULL_WIDTH
+            SIDEBAR_FULL_WIDTH.to_pixels(window.rem_size())
         };
         let sidebar_column = docked_sidebar.map(|sidebar| {
             div()
@@ -2729,7 +2705,7 @@ impl Render for MainWindow {
                 .id("sidebar-rail-spacer")
                 .flex_none()
                 .h_full()
-                .w(SIDEBAR_RAIL_WIDTH)
+                .w(rail_width)
         });
         let panes = div()
             .id("main-panes")
@@ -2744,6 +2720,7 @@ impl Render for MainWindow {
                 panes.child(
                     div()
                         .id("sidebar-overlay")
+                        .debug_selector(|| "sidebar-overlay".into())
                         .absolute()
                         .inset_0()
                         .occlude()
@@ -2965,18 +2942,18 @@ impl Render for MainWindow {
             )
             .on_action(
                 cx.listener(|this, _: &crate::menu::ToggleSidebar, window, cx| {
-                    let narrow = this.sidebar_narrow;
+                    this.sync_pane_layout(window, cx);
                     if this.shows_navigation() {
-                        this.toggle_sidebar(narrow, window, cx);
+                        this.toggle_sidebar(window, cx);
                     } else {
                         this.identify_navigation = true;
-                        if this.show_sidebar(narrow) {
+                        if this.show_sidebar(this.sidebar_narrow) {
                             let focus = this.sidebar_rows[this.sidebar_cursor].clone();
                             window.on_next_frame(move |window, cx| focus.focus(window, cx));
                             this.sync_sidebar_targets(cx);
                             cx.notify();
                         } else {
-                            this.toggle_sidebar(narrow, window, cx);
+                            this.toggle_sidebar(window, cx);
                         }
                     }
                     cx.stop_propagation();
@@ -3023,7 +3000,10 @@ impl Render for MainWindow {
                     window.prevent_default();
                 }
             }));
-        let layout = layout.children(top_bar).child(shell);
+        let layout = layout
+            .children(top_bar)
+            .child(self.activity.render_announcements())
+            .child(shell);
         if chrome == ToolbarChrome::Client {
             chrome::framed(self.window_title_text(cx), layout, window)
         } else {
@@ -3034,7 +3014,7 @@ impl Render for MainWindow {
 
 #[cfg(test)]
 pub const NO_TRAY_TEXT: &str =
-    "Your desktop doesn't show tray icons. Recording controls are in this window's toolbar.";
+    "Your desktop doesn't show tray icons. Recording controls are in this window's sidebar.";
 pub(crate) const TRAY_TIP: &str = "BroScribe's icon is under Show hidden icons (^) on the taskbar. To keep it in view, drag it onto the taskbar.";
 
 struct LaunchStatusIconPlace(StatusIconPlace);
@@ -5539,25 +5519,55 @@ mod tests {
                 let diameter = (window.rem_size() / 2.).scale(scale);
                 let recording = brand::brand(cx).recording.into();
                 let snapshots = gpui::base::test_support::snapshots(window);
-                for id in ["toolbar-recording", "sidebar-recording"] {
-                    let button = snapshots
-                        .iter()
-                        .find(|node| {
-                            node.path()
-                                .last()
-                                .is_some_and(|part| part.to_string() == id)
-                        })
-                        .unwrap_or_else(|| panic!("missing {id}"));
-                    let bounds = button.bounds().scale(scale);
-                    assert!(
-                        window.painted_quads().iter().any(|quad| {
-                            quad.background == recording
-                                && quad.bounds.size == size(diameter, diameter)
-                                && bounds.contains(&quad.bounds.center())
-                        }),
-                        "{id} in {mode:?}"
-                    );
-                }
+                let id = "sidebar-record-active";
+                let button = snapshots
+                    .iter()
+                    .find(|node| {
+                        node.path()
+                            .last()
+                            .is_some_and(|part| part.to_string() == id)
+                    })
+                    .unwrap_or_else(|| panic!("missing {id}"));
+                let bounds = button.bounds().scale(scale);
+                assert!(
+                    window.painted_quads().iter().any(|quad| {
+                        quad.background == recording
+                            && quad.bounds.size == size(diameter, diameter)
+                            && bounds.contains(&quad.bounds.center())
+                    }),
+                    "{id} in {mode:?}"
+                );
+            });
+            state.update(visual, |state, cx| {
+                state.navigate(Route::Identify { meeting: None }, cx);
+            });
+            visual.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let scale = window.scale_factor();
+                let diameter = (window.rem_size() / 2.).scale(scale);
+                let recording = brand::brand(cx).recording.into();
+                let snapshots = gpui::base::test_support::snapshots(window);
+                let id = "identify-record-active";
+                let button = snapshots
+                    .iter()
+                    .find(|node| {
+                        node.path()
+                            .last()
+                            .is_some_and(|part| part.to_string() == id)
+                    })
+                    .unwrap_or_else(|| panic!("missing {id}"));
+                let bounds = button.bounds().scale(scale);
+                assert!(
+                    window.painted_quads().iter().any(|quad| {
+                        quad.background == recording
+                            && quad.bounds.size == size(diameter, diameter)
+                            && bounds.contains(&quad.bounds.center())
+                    }),
+                    "{id} in {mode:?}"
+                );
+            });
+            state.update(visual, |state, cx| {
+                state.navigate(Route::Today, cx);
             });
         }
     }
@@ -5706,11 +5716,18 @@ mod tests {
 
         let search = visual.debug_bounds("toolbar-show-search").unwrap();
         let menu = visual.debug_bounds("toolbar-more").unwrap();
-        let actions = visual.debug_bounds("main-toolbar-actions").unwrap();
         let toolbar = visual.debug_bounds("main-toolbar").unwrap();
         assert_eq!(search.center().y, menu.center().y, "{search:?}, {menu:?}");
         assert!(search.right() <= menu.left() && menu.right() <= toolbar.right());
-        assert!(menu.bottom() <= actions.top());
+
+        // Narrower Largest window wraps header actions below navigation without clipping.
+        visual.simulate_resize(size(px(1000.), px(900.)));
+        kit::dialog_gate::draw(visual);
+        let search = visual.debug_bounds("toolbar-show-search").unwrap();
+        let menu = visual.debug_bounds("toolbar-more").unwrap();
+        let toolbar = visual.debug_bounds("main-toolbar").unwrap();
+        assert_eq!(search.center().y, menu.center().y, "{search:?}, {menu:?}");
+        assert!(search.right() <= menu.left() && menu.right() <= toolbar.right());
     }
 
     #[gpui::test]
@@ -5726,8 +5743,8 @@ mod tests {
         });
         let rem = visual.update(|window, _| window.rem_size());
         for (capturing, width, wrapped) in [
-            (false, rem * 60., false),
-            (true, rem * 60., true),
+            (false, rem * 30., true),
+            (true, rem * 60., false),
             (true, rem * 70., false),
         ] {
             visual.update(|_, cx| {
@@ -5743,8 +5760,7 @@ mod tests {
             let toolbar = visual.debug_bounds("main-toolbar").unwrap();
             let navigation = visual.debug_bounds("main-toolbar-navigation").unwrap();
             let actions = visual.debug_bounds("main-toolbar-actions").unwrap();
-            assert_eq!(toolbar.origin, navigation.origin);
-            assert_eq!(toolbar.size.width, navigation.size.width);
+            assert!(navigation.left() >= toolbar.left() && navigation.right() <= toolbar.right());
             assert!(actions.right() <= toolbar.right());
             assert!(actions.bottom() <= toolbar.bottom());
             if wrapped {
@@ -6343,29 +6359,48 @@ mod tests {
             let tree = a11y_tree::draw_and_read(window, cx);
             let sections = tree.find("sidebar-sections");
             assert_eq!(tree.parent(sections), Some(tree.find("sidebar")));
-            let names: Vec<_> = tree.nodes[sections]
-                .children
-                .iter()
-                .map(|&index| tree.nodes[index].name.as_str())
+            let names: Vec<_> = tree
+                .subtree(sections)
+                .into_iter()
+                .filter(|&index| tree.nodes[index].role == "ListItem")
+                .map(|index| tree.nodes[index].name.as_str())
                 .collect();
-            assert_eq!(names, ["Today", "Meetings", "People", "Review"]);
+            let meetings_label = match state.read(cx).meetings_count() {
+                Some(count) => format!("Meetings, {count}"),
+                None => "Meetings".to_owned(),
+            };
+            assert_eq!(
+                names,
+                [
+                    "Today",
+                    meetings_label.as_str(),
+                    "Review",
+                    "Action items",
+                    "People",
+                    "Live",
+                    "Transcribe a file",
+                    "Dictation",
+                    "Activity",
+                ]
+            );
+            assert!(tree.all("setup-banner").is_empty());
             assert_eq!(
                 tree.read(tree.find("finish-setup")),
-                ("Button", "Finish setup")
+                ("Button", "Finish setup, 2 of 4 essentials completed")
             );
             assert_eq!(tree.read(tree.find("sidebar-brand")).1, "BroScribe");
             assert_eq!(tree.read(tree.find("nav-settings")).1, "Settings");
-            assert!(
-                tree.read(tree.find("setup-banner"))
-                    .1
-                    .starts_with("Setup unfinished")
-            );
         });
         for id in [
             "nav-today-icon",
             "nav-meetings-icon",
             "nav-review-icon",
+            "nav-actions-icon",
             "nav-people-icon",
+            "nav-live-icon",
+            "nav-import-icon",
+            "nav-dictation-icon",
+            "nav-activity-icon",
         ] {
             assert_eq!(
                 visual.debug_bounds(id).expect(id).size,
@@ -6626,16 +6661,24 @@ mod tests {
         let state = shell_state(cx, dir.path());
         split_meeting(&state, "Synthetic planning", cx);
         let (main, visual) = split_shell(&state, cx);
-        visual.simulate_resize(size(px(1000.), px(760.)));
+        visual.simulate_resize(size(px(1120.), px(760.)));
         visual.run_until_parked();
         visual.update(|window, cx| {
             let shell = main.read(cx);
             assert_eq!(shell.pane_layout, PaneLayout::Wide);
-            shell.sidebar_toggle_focus.clone().focus(window, cx);
+            assert_eq!(
+                shell.resolved_sidebar_mode(),
+                (crate::ui::sidebar::SidebarMode::Full, false)
+            );
+            shell
+                .toolbar_search
+                .read(cx)
+                .focus_handle(cx)
+                .focus(window, cx);
         });
         visual.update(|window, cx| {
             let mut visited = Vec::new();
-            for _ in 0..24 {
+            for _ in 0..32 {
                 window.draw(cx).clear(cx);
                 let shell = main.read(cx);
                 let area = if shell.toolbar_focus.contains_focused(window, cx) {
@@ -6658,7 +6701,11 @@ mod tests {
                 window.focus_next(cx);
             }
             assert_eq!(visited, [0, 1, 2]);
-            main.read(cx).sidebar_toggle_focus.clone().focus(window, cx);
+            main.read(cx)
+                .toolbar_search
+                .read(cx)
+                .focus_handle(cx)
+                .focus(window, cx);
         });
         visual.simulate_keystrokes("f6");
         visual.update(|window, cx| {
@@ -6670,27 +6717,54 @@ mod tests {
         });
         visual.simulate_keystrokes("shift-f6 end");
         visual.update(|window, cx| {
-            assert!(main.read(cx).sidebar_rows[SidebarPlace::Review as usize].is_focused(window));
-            assert_eq!(state.read(cx).route(), &Route::Review);
+            assert!(main.read(cx).sidebar_rows[SidebarPlace::Activity as usize].is_focused(window));
+            assert_eq!(state.read(cx).route(), &Route::Activity);
         });
+        visual.dispatch_action(crate::menu::ToggleSidebar);
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let shell = main.read(cx);
+            assert_eq!(
+                shell.resolved_sidebar_mode(),
+                (crate::ui::sidebar::SidebarMode::Hidden, false)
+            );
+            assert!(shell.toolbar_focus.contains_focused(window, cx));
+            assert!(shell.sidebar_toggle_focus.is_focused(window));
+        });
+        assert!(visual.debug_bounds("main-sidebar").is_none());
+        visual.dispatch_action(crate::menu::ToggleSidebar);
+        visual.run_until_parked();
         visual.simulate_resize(size(px(999.), px(760.)));
         visual.run_until_parked();
         visual.update(|window, cx| {
             let shell = main.read(cx);
             assert_eq!(shell.pane_layout, PaneLayout::Split);
+            assert_eq!(
+                shell.resolved_sidebar_mode(),
+                (crate::ui::sidebar::SidebarMode::Rail, false)
+            );
             assert!(!shell.show_sidebar(true));
             assert!(shell.sidebar_toggle_focus.is_focused(window));
         });
         visual.dispatch_action(crate::menu::ToggleSidebar);
         visual.run_until_parked();
-        assert!(visual.debug_bounds("main-sidebar").is_some());
+        assert!(visual.debug_bounds("sidebar-overlay").is_some());
+        assert_eq!(
+            main.read_with(visual, |shell, _| shell.resolved_sidebar_mode()),
+            (crate::ui::sidebar::SidebarMode::Full, true)
+        );
         visual.simulate_keystrokes("escape");
+        visual.run_until_parked();
         visual.update(|window, cx| {
             let main = main.read(cx);
-            assert!(!main.activity.opener(cx).is_focused(window));
-            assert!(main.toolbar_focus.contains_focused(window, cx));
+            assert!(main.sidebar_focus.contains_focused(window, cx));
+            assert!(main.sidebar_toggle_focus.is_focused(window));
+            assert_eq!(
+                main.resolved_sidebar_mode(),
+                (crate::ui::sidebar::SidebarMode::Rail, false)
+            );
         });
-        assert!(visual.debug_bounds("main-sidebar").is_none());
+        assert!(visual.debug_bounds("sidebar-overlay").is_none());
         assert_eq!(PaneLayout::at_width(760. / 16.), PaneLayout::Split);
         assert_eq!(PaneLayout::at_width(1000. / 24.), PaneLayout::Single);
     }
@@ -7156,15 +7230,18 @@ mod tests {
             let tree = a11y_tree::draw_and_read(window, cx);
             assert!(tree.all("toggle-sidebar").is_empty());
             assert_eq!(
-                tree.read(tree.find("toolbar-recording")),
+                tree.read(tree.find("identify-record-active")),
                 ("Button", "Recording · 1:03 · show recording controls")
             );
-            assert_eq!(tree.read(tree.find("toolbar-pause")), ("Button", "Pause"));
             assert_eq!(
-                tree.read(tree.find("toolbar-stop")),
+                tree.read(tree.find("identify-record-pause")),
+                ("Button", "Pause")
+            );
+            assert_eq!(
+                tree.read(tree.find("identify-record-stop")),
                 ("Button", "Stop and save recording")
             );
-            tree.find("toolbar-activity");
+            assert!(tree.all("toolbar-activity").is_empty());
             tree.find("toolbar-more");
         });
         let strip = visual.debug_bounds("identify-toolbar").unwrap();
@@ -7173,10 +7250,9 @@ mod tests {
         visual.update(|window, _| {
             let controls = gpui::base::test_support::snapshots(window);
             for id in [
-                "toolbar-recording",
-                "toolbar-pause",
-                "toolbar-stop",
-                "toolbar-activity",
+                "identify-record-active",
+                "identify-record-pause",
+                "identify-record-stop",
                 "toolbar-more",
             ] {
                 let control = controls
@@ -7223,7 +7299,7 @@ mod tests {
                     .find(|node| {
                         node.path()
                             .last()
-                            .is_some_and(|part| part.to_string() == "toolbar-stop")
+                            .is_some_and(|part| part.to_string() == "identify-record-stop")
                     })
                     .unwrap()
                     .bounds()
@@ -7258,7 +7334,7 @@ mod tests {
             "a held stop survived the change to paused controls"
         );
 
-        kit::dialog_gate::click(visual, "toolbar-stop", Role::Button);
+        kit::dialog_gate::click(visual, "identify-record-stop", Role::Button);
         assert!(matches!(
             agent.0.lock().unwrap().as_slice(),
             [Call::RecordStop { session_id }] if session_id == "synthetic-next"
@@ -7504,7 +7580,7 @@ mod tests {
         visual.run_until_parked();
         assert_eq!(
             visual.debug_bounds("main-sidebar").unwrap().size.width,
-            px(200.)
+            px(232.)
         );
         visual.update(|_, cx| {
             assert!(crate::ui_state::sidebar_visible(cx));
@@ -8078,7 +8154,21 @@ mod tests {
 
     fn open_activity(visual: &mut gpui::VisualTestContext) {
         kit::dialog_gate::draw(visual);
-        let trigger = visual.debug_bounds("toolbar-activity").unwrap();
+        let mut trigger = visual.debug_bounds("nav-activity").unwrap();
+        if let Some(sidebar) = visual.debug_bounds("main-sidebar")
+            && (trigger.bottom() > sidebar.bottom() || trigger.top() < sidebar.top())
+        {
+            visual.simulate_event(gpui::ScrollEvent {
+                position: sidebar.center(),
+                delta: gpui::ScrollDelta::Pixels(gpui::point(
+                    px(0.),
+                    sidebar.center().y - trigger.center().y,
+                )),
+                ..Default::default()
+            });
+            kit::dialog_gate::draw(visual);
+            trigger = visual.debug_bounds("nav-activity").unwrap();
+        }
         visual.simulate_click(trigger.center(), gpui::Modifiers::default());
         visual.run_until_parked();
     }
@@ -8148,7 +8238,7 @@ mod tests {
         visual.update(|window, cx| {
             let tree = a11y_tree::draw_and_read(window, cx);
             assert!(
-                tree.read(tree.find("toolbar-activity"))
+                tree.read(tree.find("nav-activity"))
                     .1
                     .contains("1 needs your confirmation")
             );
@@ -8456,15 +8546,19 @@ mod tests {
         assert_eq!(viewport.intersect(&tip), tip);
         assert!(tip.size.height > px(64.), "summary must wrap: {tip:?}");
         open_activity(visual);
-        assert!(visual.update(|_, cx| main.read(cx).activity.is_open(cx)));
+        assert_eq!(
+            state.read_with(visual, |state, _| state.route().clone()),
+            Route::Activity
+        );
         assert!(
             !tooltips(visual),
-            "a background summary must not cover Activity"
+            "navigating to Activity must hide the meeting summary tooltip"
         );
-        visual.simulate_keystrokes("escape");
+        visual.dispatch_action(crate::menu::NavigateBack);
+        visual.run_until_parked();
         assert!(
             tooltips(visual),
-            "closing Activity restores the summary tooltip"
+            "returning from Activity restores the summary tooltip"
         );
         visual.update(|window, cx| {
             main.update(cx, |main, cx| {
@@ -8894,7 +8988,7 @@ mod tests {
             lib.write(|tx| cleanup::put_pending(tx, &entry)).unwrap();
             state.refresh_activity(cx);
         });
-        let (main, visual) = super::u56_tests::root_shell(&state, cx);
+        let (_, visual) = super::u56_tests::root_shell(&state, cx);
         visual.simulate_resize(gpui::size(px(1440.), px(900.)));
         kit::use_text_size(visual, size);
         visual.run_until_parked();
@@ -8903,8 +8997,8 @@ mod tests {
             visual.update(|window, cx| {
                 let tree = a11y_tree::draw_and_read(window, cx);
                 assert_eq!(
-                    tree.read(tree.find("toolbar-activity")).1,
-                    "Activity, 1 needs attention, expanded"
+                    tree.read(tree.find("nav-activity")).1,
+                    "Activity, 1 needs attention"
                 );
             });
         }
@@ -8942,7 +9036,7 @@ mod tests {
             }
         });
         assert!(
-            !visual.update(|_, cx| main.read(cx).activity.is_open(cx)),
+            visual.update(|window, cx| window.has_active_dialog(cx)),
             "{size:?}"
         );
         let viewport =
@@ -8961,7 +9055,10 @@ mod tests {
             !visual.update(|window, cx| window.has_active_dialog(cx)),
             "{size:?}"
         );
-        assert!(visual.update(|_, cx| main.read(cx).activity.is_open(cx)));
+        assert_eq!(
+            state.read_with(visual, |state, _| state.route().clone()),
+            Route::Activity
+        );
         assert!(job_button(visual, &expected).is_some());
         let enter = visual.update(|_, cx| {
             gpui::Keystroke::parse_with_os("enter", cx.platform_info().os).unwrap()
@@ -9050,8 +9147,15 @@ mod tests {
             assert!(tree.all("pending-elapsed").is_empty());
         });
         if !waiting {
-            kit::dialog_gate::click(visual, "activity-close", Role::Button);
-            assert!(visual.debug_bounds("toolbar-activity").is_none());
+            assert!(visual.debug_bounds("nav-activity-badge").is_none());
+            visual.update(|window, cx| {
+                let tree = a11y_tree::draw_and_read(window, cx);
+                assert_eq!(
+                    tree.read(tree.find("nav-activity")),
+                    ("ListItem", "Activity")
+                );
+                assert!(tree.all("activity-jobs").is_empty());
+            });
         }
     }
 
@@ -9061,8 +9165,15 @@ mod tests {
         let state = shell_state(cx, dir.path());
         let (main, visual) = split_shell(&state, cx);
         kit::dialog_gate::draw(visual);
-        assert!(visual.debug_bounds("toolbar-activity").is_none());
+        assert!(visual.debug_bounds("nav-activity-badge").is_none());
         assert!(visual.debug_bounds("main-status-bar").is_none());
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("nav-activity")),
+                ("ListItem", "Activity")
+            );
+        });
         for (idx, kind) in ["enrich", "refresh-vectors", "record-final"]
             .into_iter()
             .enumerate()
@@ -9083,18 +9194,23 @@ mod tests {
             });
         }
         visual.run_until_parked();
+        kit::dialog_gate::draw(visual);
+        assert!(visual.debug_bounds("nav-activity-badge").is_some());
         visual.update(|window, cx| {
             let tree = a11y_tree::draw_and_read(window, cx);
             assert!(tree.all("activity-jobs").is_empty());
             assert_eq!(
-                tree.read(tree.find("toolbar-activity")),
-                ("Button", "Activity, 3 running, collapsed")
+                tree.read(tree.find("nav-activity")),
+                ("ListItem", "Activity, 3 running")
             );
-            window.focus(&main.read(cx).activity.opener(cx), cx);
+            main.read(cx).sidebar_rows[SidebarPlace::Activity as usize]
+                .clone()
+                .focus(window, cx);
         });
         super::transient_editors::check::press(visual, "enter");
         visual.run_until_parked();
         visual.update(|window, cx| {
+            assert_eq!(state.read(cx).route(), &Route::Activity);
             let tree = a11y_tree::draw_and_read(window, cx);
             assert_eq!(
                 tree.read(tree.find("activity-jobs")),
@@ -9116,20 +9232,8 @@ mod tests {
             assert!(
                 tree.nodes
                     .iter()
-                    .any(|node| node.role == "Dialog" && node.name == "Activity")
+                    .any(|node| node.role == "Main" && node.name == "Activity")
             );
-            window.focus_next(cx);
-        });
-        kit::dialog_gate::draw(visual);
-        visual.update(|window, cx| {
-            assert!(main.read(cx).activity.close_focus(cx).is_focused(window))
-        });
-        visual.simulate_keystrokes("escape");
-        visual.run_until_parked();
-        visual.update(|window, cx| {
-            assert!(main.read(cx).activity.opener(cx).is_focused(window));
-            let tree = a11y_tree::draw_and_read(window, cx);
-            assert!(tree.all("activity-jobs").is_empty());
         });
     }
 
@@ -9178,16 +9282,12 @@ mod tests {
                 feed.set_local_items("synthetic", rows, cx);
             });
             kit::dialog_gate::draw(visual);
-            let indicator = visual.debug_bounds("activity-count-indicator").unwrap();
-            assert_eq!(
-                visual.debug_bounds("activity-failed-indicator").is_some(),
-                status == ActivityState::Failed,
-            );
+            let indicator = visual.debug_bounds("nav-activity-badge").unwrap();
             visual.update(|window, cx| {
                 let tree = a11y_tree::draw_and_read(window, cx);
                 assert_eq!(
-                    tree.read(tree.find("toolbar-activity")).1,
-                    format!("Activity, {words}, collapsed")
+                    tree.read(tree.find("nav-activity")).1,
+                    format!("Activity, {words}")
                 );
                 let indicator = indicator.scale(window.scale_factor());
                 let (fill, border) = match status {
@@ -9270,7 +9370,7 @@ mod tests {
         kit::dialog_gate::click(visual, "job-dismiss", Role::Button);
         visual.run_until_parked();
         kit::dialog_gate::draw(visual);
-        assert!(visual.debug_bounds("toolbar-activity").is_none());
+        assert!(visual.debug_bounds("nav-activity-badge").is_none());
         set_run(visual, "2");
         open_activity(visual);
         visual.update(|window, cx| {
@@ -10118,7 +10218,7 @@ mod tests {
             visual.simulate_resize(size(px(width), px(height)));
             kit::dialog_gate::draw(visual);
             let toolbar = visual.debug_bounds("main-toolbar").unwrap();
-            let panel = visual.debug_bounds("kit-popover-panel").unwrap();
+            let panel = visual.debug_bounds("activity-page").unwrap();
             assert!(
                 panel.top() >= toolbar.bottom(),
                 "{panel:?} overlaps {toolbar:?}"
@@ -10129,6 +10229,9 @@ mod tests {
             );
             assert!(panel.bottom() <= px(height), "{panel:?}");
         }
+        visual.update(|window, cx| {
+            main.read(cx).activity.page_focus(cx).focus(window, cx);
+        });
         let first = visual.debug_bounds("activity-row-fixture-0").unwrap();
         visual.simulate_keystrokes("pagedown");
         kit::dialog_gate::draw(visual);
@@ -10151,14 +10254,14 @@ mod tests {
                 node.role == "Button"
                     && node.name == "Cancel, Importing the synthetic telescope recording 0"
             }));
-            assert!(main.read(cx).activity.is_open(cx));
+            assert_eq!(state.read(cx).route(), &Route::Activity);
         });
         let labels = (0..12)
             .map(|i| format!("Cancel, Importing the synthetic telescope recording {i}"))
             .collect::<Vec<_>>();
         let mut required = labels.iter().map(String::as_str).collect::<Vec<_>>();
         required.push("Try again synthetic-busy.json");
-        kit::assert_tab_region(visual, "Activity", "activity-popover-panel", &required);
+        kit::assert_tab_region(visual, "Activity", "activity-page", &required);
     }
 
     #[gpui::test]
@@ -10231,9 +10334,6 @@ mod tests {
         });
         state.update(visual, |state, cx| state.navigate(Route::Activity, cx));
         visual.run_until_parked();
-        visual.update(|_, cx| {
-            assert!(!main.read(cx).activity.is_open(cx));
-        });
         let labels = (0..12)
             .map(|i| format!("Cancel, Importing synthetic sample {i}"))
             .collect::<Vec<_>>();
@@ -10308,18 +10408,16 @@ mod tests {
         state.update(visual, |state, cx| state.refresh_activity(cx));
         visual.run_until_parked();
 
-        // Opening Discard confirmation from Route::Activity keeps popover closed,
-        // and canceling restores focus to the page row button.
+        // Opening Discard confirmation from Route::Activity and canceling restores
+        // focus to the page row button.
         kit::dialog_gate::click(visual, "job-discard-recording", Role::Button);
         visual.run_until_parked();
-        visual.update(|_, cx| {
-            assert!(!main.read(cx).activity.is_open(cx));
-        });
         kit::dialog_gate::click(visual, "activity-discard-cancel", Role::Button);
         visual.run_until_parked();
-        visual.update(|_, cx| {
-            assert!(!main.read(cx).activity.is_open(cx));
-        });
+        assert_eq!(
+            state.read_with(visual, |state, _| state.route().clone()),
+            Route::Activity
+        );
         assert!(
             super::transient_editors::check::focused_element(visual)
                 .as_deref()
@@ -10331,7 +10429,6 @@ mod tests {
         visual.run_until_parked();
         assert!(queue.get(&job).unwrap().failure_dismissed());
         visual.update(|window, cx| {
-            assert!(!main.read(cx).activity.is_open(cx));
             let tree = a11y_tree::draw_and_read(window, cx);
             assert_eq!(tree.all("activity-empty").len(), 1);
             assert_eq!(
@@ -10410,7 +10507,6 @@ mod tests {
         visual.run_until_parked();
         visual.update(|window, cx| {
             assert_eq!(state.read(cx).route(), &Route::Today);
-            assert!(!main.read(cx).activity.is_open(cx));
             assert!(main.read(cx).content_focus.is_focused(window));
             assert!(!main.read(cx).activity.page_focus(cx).is_focused(window));
         });
@@ -10471,7 +10567,7 @@ mod tests {
         lib.write(|tx| cleanup::put_pending(tx, &entry)).unwrap();
         state.update(cx, |state, cx| state.refresh_activity(cx));
 
-        let (main, visual) = super::u56_tests::root_shell(&state, cx);
+        let (_, visual) = super::u56_tests::root_shell(&state, cx);
         visual.simulate_resize(size(px(1200.), px(800.)));
         state.update(visual, |state, cx| state.navigate(Route::Activity, cx));
         visual.run_until_parked();
@@ -10548,7 +10644,6 @@ mod tests {
         visual.update(|window, cx| {
             assert_eq!(state.read(cx).route(), &Route::Activity);
             assert!(!window.has_active_dialog(cx));
-            assert!(!main.read(cx).activity.is_open(cx));
             let feed = state.read(cx).activity().read(cx);
             let row = feed
                 .items()
@@ -10971,17 +11066,21 @@ mod tests {
         visual.run_until_parked();
         visual.update(|window, cx| {
             let main = main.read(cx);
-            assert!(!main.activity.opener(cx).is_focused(window));
-            assert!(main.toolbar_focus.contains_focused(window, cx));
-            assert!(main.recording_control.read(cx).focus.is_focused(window));
+            assert!(main.content_focus.contains_focused(window, cx));
+            assert!(main.activity.page_focus(cx).is_focused(window));
         });
         assert!(state.read_with(visual, |state, _| state.shown_job_failure().is_none()));
         state.update(visual, |state, cx| state.daemon_progress(&event, cx));
         visual.run_until_parked();
         let assert_dismissed = |visual: &mut gpui::VisualTestContext| {
+            assert!(visual.debug_bounds("nav-activity-badge").is_none());
             visual.update(|window, cx| {
                 let tree = a11y_tree::draw_and_read(window, cx);
-                assert!(tree.all("toolbar-activity").is_empty());
+                assert_eq!(
+                    tree.read(tree.find("nav-activity")),
+                    ("ListItem", "Activity")
+                );
+                assert!(tree.all("activity-jobs").is_empty());
             });
         };
         assert_dismissed(visual);
@@ -11055,9 +11154,14 @@ mod tests {
         open_activity(visual);
         kit::dialog_gate::click(visual, "job-dismiss", Role::Button);
         publish(visual, &first);
+        assert!(visual.debug_bounds("nav-activity-badge").is_none());
         visual.update(|window, cx| {
             let tree = a11y_tree::draw_and_read(window, cx);
-            assert!(tree.all("toolbar-activity").is_empty());
+            assert_eq!(
+                tree.read(tree.find("nav-activity")),
+                ("ListItem", "Activity")
+            );
+            assert!(tree.all("activity-jobs").is_empty());
         });
 
         let second = fail();
@@ -11252,11 +11356,14 @@ mod tests {
                 )
             );
         });
-        kit::dialog_gate::click(visual, "activity-close", Role::Button);
-        visual.run_until_parked();
+        assert!(visual.debug_bounds("nav-activity-badge").is_none());
         visual.update(|window, cx| {
             let tree = a11y_tree::draw_and_read(window, cx);
-            assert!(tree.all("toolbar-activity").is_empty());
+            assert_eq!(
+                tree.read(tree.find("nav-activity")),
+                ("ListItem", "Activity")
+            );
+            assert!(tree.all("activity-jobs").is_empty());
         });
 
         // Restarting and failing the recording again surfaces it again. If the
@@ -11352,11 +11459,16 @@ mod tests {
         relaunched.update(cx, |state, cx| state.refresh_activity(cx));
         let (_, relaunched_visual) = split_shell(&relaunched, cx);
         relaunched_visual.run_until_parked();
+        assert!(
+            relaunched_visual
+                .debug_bounds("nav-activity-badge")
+                .is_none()
+        );
         relaunched_visual.update(|window, cx| {
             let tree = a11y_tree::draw_and_read(window, cx);
-            assert!(
-                tree.all("toolbar-activity").is_empty(),
-                "dismissed failure must not return after relaunch"
+            assert_eq!(
+                tree.read(tree.find("nav-activity")),
+                ("ListItem", "Activity")
             );
         });
     }
@@ -12441,7 +12553,10 @@ mod tests {
             window
                 .update(cx, |_, window, cx| {
                     let activity = shell.update(cx, |view, cx| {
-                        spoken_log::while_building(|| view.activity.render_for_test(window, cx)).1
+                        spoken_log::while_building(|| {
+                            view.activity.render_announcements_for_test(window, cx)
+                        })
+                        .1
                     });
                     let tab = meeting.update(cx, |view, cx| {
                         spoken_log::while_building(|| Render::render(view, window, cx)).1
@@ -12982,15 +13097,16 @@ mod tests {
                 "{fraction} stays quiet"
             );
         }
-        window
-            .update(cx, |_, window, cx| {
-                shell.update(cx, |main, cx| main.activity.toggle_for_test(window, cx));
-            })
-            .unwrap();
+        state.update(cx, |state, cx| state.navigate(Route::Activity, cx));
+        cx.run_until_parked();
         let activity = window
             .update(cx, |_, window, cx| {
                 shell.update(cx, |view, cx| {
-                    spoken_log::while_building(|| view.activity.render_for_test(window, cx)).1
+                    spoken_log::while_building(|| {
+                        view.activity.render_announcements_for_test(window, cx);
+                        view.activity.render_page_for_test(window, cx);
+                    })
+                    .1
                 })
             })
             .unwrap();
@@ -16057,6 +16173,410 @@ fn late() -> String { format!(\"{error}\") }\n";
             assert_eq!(tree.read(tree.find("nav-today")).1, "Hoje");
             assert_eq!(tree.read(tree.find("nav-meetings")).1, "Reuniões");
             assert_eq!(tree.read(tree.find("nav-settings")).1, "Configurações");
+        });
+    }
+
+    #[gpui::test]
+    fn macos_five_state_chrome_clears_traffic_lights_and_drags(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = shell_state(cx, dir.path());
+        let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
+        let (main, visual) = super::u56_tests::root_shell(&state, cx);
+        main.update(visual, |main, cx| {
+            main.host = HostPlatform::MacOs;
+            cx.notify();
+        });
+        let window_handle = visual.update(|window, _| window.window_handle());
+        let none = gpui::Modifiers::none();
+
+        let assert_drag_moves = |visual: &mut gpui::VisualTestContext, bounds: Bounds<Pixels>| {
+            let before = visual.window_requests(window_handle).moves;
+            let start = gpui::point(bounds.center().x, bounds.center().y);
+            let next = gpui::point(start.x + px(8.), start.y);
+            visual.simulate_mouse_move(start, None, none);
+            visual.simulate_click(start, none);
+            assert_eq!(visual.window_requests(window_handle).moves, before);
+            visual.simulate_mouse_down(start, gpui::MouseButton::Left, none);
+            assert_eq!(visual.window_requests(window_handle).moves, before);
+            visual.simulate_mouse_move(next, gpui::MouseButton::Left, none);
+            assert_eq!(visual.window_requests(window_handle).moves, before + 1);
+            visual.simulate_mouse_move(start, gpui::MouseButton::Left, none);
+            visual.simulate_mouse_up(start, gpui::MouseButton::Left, none);
+            assert_eq!(visual.window_requests(window_handle).moves, before + 1);
+            visual.simulate_mouse_down(start, gpui::MouseButton::Left, none);
+            visual.simulate_mouse_up(start, gpui::MouseButton::Left, none);
+            // Exercise double-click path without triggering a move.
+            visual.simulate_event(gpui::MouseDownEvent {
+                position: start,
+                modifiers: none,
+                button: gpui::MouseButton::Left,
+                click_count: 2,
+                first_mouse: false,
+            });
+            visual.simulate_event(gpui::MouseUpEvent {
+                position: start,
+                modifiers: none,
+                button: gpui::MouseButton::Left,
+                click_count: 2,
+            });
+            visual.run_until_parked();
+            assert_eq!(visual.window_requests(window_handle).moves, before + 1);
+        };
+
+        for reading in [ReadingSize::Small, ReadingSize::Standard] {
+            let saved = save_reading_size(&data, reading);
+            state.update(visual, |state, cx| state.set_config(saved, cx));
+            visual.update(|window, cx| {
+                apply_reading_size(reading, cx);
+                window.set_rem_size(cx.theme().font_size);
+                window.refresh();
+            });
+            visual.run_until_parked();
+
+            // 1. Full docked sidebar: sidebar owns the drag strip; inset card stays inside gutter.
+            visual.simulate_resize(size(px(1200.), px(760.)));
+            visual.run_until_parked();
+            kit::dialog_gate::draw(visual);
+            visual.update(|window, cx| {
+                main.update(cx, |main, cx| main.focus_on_open(window, cx));
+            });
+            visual.run_until_parked();
+            let drag = visual
+                .debug_bounds("sidebar-drag-strip")
+                .expect("docked macOS sidebar has drag strip");
+            assert!(
+                drag.size.height >= px(48.),
+                "{reading:?} drag strip must clear macOS traffic lights: {drag:?}"
+            );
+            assert!(visual.debug_bounds("macos-top-titlebar").is_none());
+            let gutter = visual.debug_bounds("main-card-gutter").unwrap();
+            let card = visual.debug_bounds("main-inset-card").unwrap();
+            assert!(
+                card.left() >= gutter.left()
+                    && card.top() > gutter.top()
+                    && card.right() < gutter.right()
+                    && card.bottom() < gutter.bottom(),
+                "{reading:?}: card {card:?} must sit inside gutter {gutter:?}"
+            );
+            assert_drag_moves(visual, drag);
+
+            // 2. Rail sidebar: sidebar owns the drag strip; rail clears macOS traffic lights (>= 88px).
+            visual.simulate_resize(size(px(840.), px(760.)));
+            visual.run_until_parked();
+            kit::dialog_gate::draw(visual);
+            let sidebar = visual.debug_bounds("main-sidebar").unwrap();
+            assert!(sidebar.size.width >= px(88.), "{reading:?}: {sidebar:?}");
+            let rail_drag = visual
+                .debug_bounds("sidebar-drag-strip")
+                .expect("rail macOS sidebar has drag strip");
+            assert!(rail_drag.size.height >= px(48.));
+            assert!(visual.debug_bounds("macos-top-titlebar").is_none());
+            assert_drag_moves(visual, rail_drag);
+
+            // 3. Narrow Full overlay: sidebar keeps its drag strip; no top TitleBar.
+            visual.dispatch_action(crate::menu::ToggleSidebar);
+            visual.run_until_parked();
+            kit::dialog_gate::draw(visual);
+            assert!(visual.debug_bounds("sidebar-overlay").is_some());
+            assert!(visual.debug_bounds("macos-top-titlebar").is_none());
+            let overlay_drag = visual.debug_bounds("sidebar-drag-strip").unwrap();
+            assert!(overlay_drag.size.height >= px(48.));
+            visual.simulate_keystrokes("escape");
+            visual.run_until_parked();
+
+            // 4. Hidden wide sidebar: top TitleBar clears traffic lights; toggle-sidebar in toolbar.
+            visual.simulate_resize(size(px(1200.), px(760.)));
+            visual.run_until_parked();
+            visual.dispatch_action(crate::menu::ToggleSidebar);
+            visual.run_until_parked();
+            kit::dialog_gate::draw(visual);
+            let hidden_top_bar = visual.debug_bounds("macos-top-titlebar").unwrap();
+            assert!(hidden_top_bar.size.height >= px(38.));
+            assert!(visual.debug_bounds("sidebar-drag-strip").is_none());
+            assert_drag_moves(visual, hidden_top_bar);
+            visual.update(|window, cx| {
+                let shell = main.read(cx);
+                assert!(shell.toolbar_focus.contains_focused(window, cx));
+                assert!(shell.sidebar_toggle_focus.is_focused(window));
+            });
+            visual.dispatch_action(crate::menu::ToggleSidebar);
+            visual.run_until_parked();
+
+            // 5. Identify route: top TitleBar clears traffic lights; no toolbar-activity.
+            state.update(visual, |state, cx| {
+                state.navigate(Route::Identify { meeting: None }, cx);
+            });
+            visual.run_until_parked();
+            kit::dialog_gate::draw(visual);
+            let id_top_bar = visual.debug_bounds("macos-top-titlebar").unwrap();
+            assert!(id_top_bar.size.height >= px(40.));
+            assert!(visual.debug_bounds("identify-toolbar").is_some());
+            visual.update(|window, cx| {
+                let tree = a11y_tree::draw_and_read(window, cx);
+                assert!(tree.all("toolbar-activity").is_empty());
+            });
+            state.update(visual, |state, cx| state.navigate(Route::Today, cx));
+            visual.run_until_parked();
+
+            // 6. Fullscreen: both top TitleBar and docked drag strip hide.
+            visual.update(|window, _| window.toggle_fullscreen());
+            visual.run_until_parked();
+            kit::dialog_gate::draw(visual);
+            assert!(visual.debug_bounds("sidebar-drag-strip").is_none());
+            assert!(visual.debug_bounds("macos-top-titlebar").is_none());
+            visual.update(|window, _| window.toggle_fullscreen());
+            visual.run_until_parked();
+        }
+    }
+
+    #[gpui::test]
+    fn k40_progress_and_capture_ticks_do_not_repaint_main_window(cx: &mut TestAppContext) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = shell_state(cx, dir.path());
+        let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
+        let lib_dir = state.read_with(cx, |state, _| state.library().root().to_path_buf());
+        let daemon = cx.update(|cx| {
+            crate::daemon::DaemonClient::detached(
+                Arc::new(crate::daemon::SocketTransport::new(data)),
+                cx,
+            )
+        });
+        state.update(cx, |state, cx| state.attach_daemon(daemon.clone(), cx));
+        let (main, visual) = super::u56_tests::root_shell(&state, cx);
+        visual.simulate_resize(size(px(1200.), px(760.)));
+        visual.run_until_parked();
+
+        // Start a running job first so its count (1 running) is already settled.
+        state.update(visual, |state, cx| {
+            state.daemon_progress(
+                &broscribe_ipc::JobProgress {
+                    job_id: "k40-job-1".into(),
+                    kind: "enrich".into(),
+                    phase: "progress".into(),
+                    meeting_id: None,
+                    fraction: Some(0.1),
+                    failure_attempt: None,
+                    message: None,
+                },
+                cx,
+            );
+        });
+        visual.run_until_parked();
+        kit::dialog_gate::draw(visual);
+
+        let main_notifies = Arc::new(AtomicUsize::new(0));
+        let activity_notifies = Arc::new(AtomicUsize::new(0));
+        let slot_notifies = Arc::new(AtomicUsize::new(0));
+        let _watches = visual.update(|_, cx| {
+            let m = main_notifies.clone();
+            let a = activity_notifies.clone();
+            let s = slot_notifies.clone();
+            let activity = main.read(cx).sidebar_activity.clone();
+            let slot = main.read(cx).sidebar_record_slot.clone();
+            vec![
+                cx.observe(&main, move |_, _| {
+                    m.fetch_add(1, Ordering::SeqCst);
+                }),
+                cx.observe(&activity, move |_, _| {
+                    a.fetch_add(1, Ordering::SeqCst);
+                }),
+                cx.observe(&slot, move |_, _| {
+                    s.fetch_add(1, Ordering::SeqCst);
+                }),
+            ]
+        });
+
+        // Progress churn on an existing job leaves ActivityCounts unchanged:
+        // neither MainWindow nor SidebarActivity repaints.
+        for fraction in [0.25, 0.5, 0.8] {
+            state.update(visual, |state, cx| {
+                state.daemon_progress(
+                    &broscribe_ipc::JobProgress {
+                        job_id: "k40-job-1".into(),
+                        kind: "enrich".into(),
+                        phase: "progress".into(),
+                        meeting_id: None,
+                        fraction: Some(fraction),
+                        failure_attempt: None,
+                        message: None,
+                    },
+                    cx,
+                );
+            });
+            visual.run_until_parked();
+        }
+        assert_eq!(main_notifies.load(Ordering::SeqCst), 0);
+        assert_eq!(activity_notifies.load(Ordering::SeqCst), 0);
+
+        // Adding a second job changes ActivityCounts: SidebarActivity updates,
+        // while MainWindow still does not repaint.
+        state.update(visual, |state, cx| {
+            state.daemon_progress(
+                &broscribe_ipc::JobProgress {
+                    job_id: "k40-job-2".into(),
+                    kind: "refresh-vectors".into(),
+                    phase: "started".into(),
+                    meeting_id: None,
+                    fraction: None,
+                    failure_attempt: None,
+                    message: None,
+                },
+                cx,
+            );
+        });
+        visual.run_until_parked();
+        assert!(activity_notifies.load(Ordering::SeqCst) >= 1);
+        assert_eq!(main_notifies.load(Ordering::SeqCst), 0);
+
+        // Active capture state transitions MainWindow once; subsequent elapsed
+        // tick updates repaint SidebarRecordSlot only, never MainWindow.
+        let make_daemon_state = |elapsed_s: f64| -> broscribe_ipc::DaemonState {
+            let mut health = broscribe_ipc::CaptureHealth::starting();
+            health.disk = None;
+            serde_json::from_value(serde_json::json!({
+                "pid": 123,
+                "version": "synthetic",
+                "protocol": broscribe_ipc::PROTOCOL_VERSION,
+                "library": lib_dir.canonicalize().unwrap(),
+                "recording": {
+                    "session_id": "s-k40",
+                    "status": "recording",
+                    "elapsed_s": elapsed_s,
+                    "started_at": "2026-11-23T00:00:00Z",
+                    "health": health,
+                },
+                "jobs": { "running": null, "waiting": 0, "deferred": 0 },
+                "preview": { "state": "off" }
+            }))
+            .unwrap()
+        };
+        daemon.update(visual, |d, cx| {
+            d.received(
+                broscribe_ipc::Event::State(Box::new(make_daemon_state(10.))),
+                cx,
+            );
+        });
+        visual.run_until_parked();
+        kit::dialog_gate::draw(visual);
+        main_notifies.store(0, Ordering::SeqCst);
+        slot_notifies.store(0, Ordering::SeqCst);
+
+        for elapsed in [11., 12., 13.] {
+            daemon.update(visual, |d, cx| {
+                d.received(
+                    broscribe_ipc::Event::State(Box::new(make_daemon_state(elapsed))),
+                    cx,
+                );
+            });
+            visual
+                .executor()
+                .advance_clock(std::time::Duration::from_secs(1));
+            visual.run_until_parked();
+        }
+        assert_eq!(main_notifies.load(Ordering::SeqCst), 0);
+        assert!(slot_notifies.load(Ordering::SeqCst) >= 1);
+    }
+
+    #[gpui::test]
+    fn sidebar_mode_decouples_from_pane_layout_and_keeps_single_focus_handles(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = shell_state(cx, dir.path());
+        split_meeting(&state, "Synthetic orbital sync", cx);
+        split_meeting(&state, "Synthetic launch review", cx);
+        let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
+        let config = Config::update(&data, |config| {
+            config.setup.defer_assistant = true;
+            config.setup.completed_steps =
+                vec!["languages".into(), "models".into(), "permissions".into()];
+            Ok(())
+        })
+        .unwrap()
+        .0;
+        state.update(cx, |state, cx| {
+            state.set_config(config, cx);
+            state.refresh_meetings_count(cx);
+        });
+        cx.run_until_parked();
+
+        let (main, visual) = super::u56_tests::root_shell(&state, cx);
+        visual.update(|window, cx| {
+            main.update(cx, |main, cx| main.focus_on_open(window, cx));
+        });
+        visual.run_until_parked();
+
+        // 63.0 rem (1008px at 16px rem): PaneLayout::Wide (>= 62.5 rem), but SidebarMode::Rail (< 65.0 rem).
+        visual.simulate_resize(size(px(1008.), px(760.)));
+        visual.run_until_parked();
+        kit::dialog_gate::draw(visual);
+        visual.update(|_, cx| {
+            let shell = main.read(cx);
+            assert_eq!(shell.pane_layout, PaneLayout::Wide);
+            assert_eq!(
+                shell.resolved_sidebar_mode(),
+                (crate::ui::sidebar::SidebarMode::Rail, false)
+            );
+        });
+
+        // 65.0 rem (1040px): SidebarMode::Full docked alongside PaneLayout::Wide.
+        visual.simulate_resize(size(px(1040.), px(760.)));
+        visual.run_until_parked();
+        kit::dialog_gate::draw(visual);
+        visual.update(|window, cx| {
+            let shell = main.read(cx);
+            assert_eq!(shell.pane_layout, PaneLayout::Wide);
+            assert_eq!(
+                shell.resolved_sidebar_mode(),
+                (crate::ui::sidebar::SidebarMode::Full, false)
+            );
+            let tree = a11y_tree::draw_and_read(window, cx);
+            let sections = tree.find("sidebar-sections");
+            let items: Vec<_> = tree
+                .subtree(sections)
+                .into_iter()
+                .filter(|&index| tree.nodes[index].role == "ListItem")
+                .collect();
+            assert_eq!(items.len(), 9);
+            assert_eq!(
+                items
+                    .iter()
+                    .map(|&index| tree.nodes[index].position_in_set)
+                    .collect::<Vec<_>>(),
+                (0..9).map(Some).collect::<Vec<_>>()
+            );
+            assert_eq!(
+                tree.read(tree.find("nav-meetings")),
+                ("ListItem", "Meetings, 2")
+            );
+            let setup = tree.find("finish-setup");
+            let settings = tree.find("nav-settings");
+            assert_eq!(tree.nodes[setup].role, "Button");
+            assert_eq!(tree.nodes[settings].role, "Button");
+            assert_ne!(tree.parent(setup), Some(sections));
+            assert_ne!(tree.parent(settings), Some(sections));
+        });
+        assert!(visual.debug_bounds("nav-meetings-count").is_some());
+
+        // Narrow overlay keeps single focus handles (no duplicate sidebar elements mounted).
+        visual.simulate_resize(size(px(1008.), px(760.)));
+        visual.run_until_parked();
+        visual.dispatch_action(crate::menu::ToggleSidebar);
+        visual.run_until_parked();
+        kit::dialog_gate::draw(visual);
+        assert!(visual.debug_bounds("sidebar-overlay").is_some());
+        visual.update(|window, cx| {
+            assert_eq!(
+                main.read(cx).resolved_sidebar_mode(),
+                (crate::ui::sidebar::SidebarMode::Full, true)
+            );
+            let tree = a11y_tree::draw_and_read(window, cx);
+            assert_eq!(tree.all("nav-today").len(), 1);
+            assert_eq!(tree.all("toggle-sidebar").len(), 1);
+            assert_eq!(tree.all("finish-setup").len(), 1);
+            assert_eq!(tree.all("nav-settings").len(), 1);
         });
     }
 }
