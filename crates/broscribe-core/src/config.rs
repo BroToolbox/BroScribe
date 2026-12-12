@@ -289,6 +289,28 @@ impl AppConfig {
     }
 }
 
+/// Normalizes a POSIX/BCP-47 locale tag by stripping any `@modifier`,
+/// `.codeset`, trimming whitespace, and replacing `_` with `-`.
+pub fn normalize_locale_tag(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_modifier = trimmed.split('@').next().unwrap_or(trimmed);
+    let without_codeset = without_modifier
+        .split('.')
+        .next()
+        .unwrap_or(without_modifier);
+    let normalized = without_codeset.trim().replace('_', "-");
+    (!normalized.is_empty()).then_some(normalized)
+}
+
+/// Returns whether a normalized locale tag denotes the default POSIX `C` or
+/// `POSIX` locale.
+pub fn is_posix_c_locale(locale: &str) -> bool {
+    locale.eq_ignore_ascii_case("C") || locale.eq_ignore_ascii_case("POSIX")
+}
+
 /// Supported BroScribe UI locales.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Locale {
@@ -311,6 +333,11 @@ impl Locale {
         }
     }
 
+    /// Matches a canonical saved locale tag (`"en-US"`, `"pt-BR"`, `"fr-FR"`).
+    pub fn from_tag(raw: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|locale| locale.tag() == raw)
+    }
+
     /// Native autonym with region shown in the App language picker.
     pub const fn autonym(self) -> &'static str {
         match self {
@@ -323,20 +350,8 @@ impl Locale {
     /// Maps an OS locale tag (BCP-47 or normalized POSIX) to a supported locale:
     /// checks exact tag first, then primary language subtag.
     pub fn from_os_tag(raw: &str) -> Option<Self> {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return None;
-        }
-        let without_modifier = trimmed.split('@').next().unwrap_or(trimmed);
-        let without_codeset = without_modifier
-            .split('.')
-            .next()
-            .unwrap_or(without_modifier);
-        let normalized = without_codeset.trim().replace('_', "-");
-        if normalized.is_empty()
-            || normalized.eq_ignore_ascii_case("C")
-            || normalized.eq_ignore_ascii_case("POSIX")
-        {
+        let normalized = normalize_locale_tag(raw)?;
+        if is_posix_c_locale(&normalized) {
             return None;
         }
         for locale in Self::ALL {
@@ -414,18 +429,16 @@ impl<'de> Deserialize<'de> for AppLanguage {
         deserializer: D,
     ) -> std::result::Result<Self, D::Error> {
         let raw = String::deserialize(deserializer)?;
-        match raw.as_str() {
-            "system" => Ok(Self::System),
-            "en-US" => Ok(Self::Fixed(Locale::EnUs)),
-            "pt-BR" => Ok(Self::Fixed(Locale::PtBr)),
-            "fr-FR" => Ok(Self::Fixed(Locale::FrFr)),
-            _ => {
-                tracing::warn!(
-                    language = %raw,
-                    "unrecognized [app] language in config; falling back to system"
-                );
-                Ok(Self::Unknown(raw))
-            }
+        if raw == "system" {
+            Ok(Self::System)
+        } else if let Some(locale) = Locale::from_tag(&raw) {
+            Ok(Self::Fixed(locale))
+        } else {
+            tracing::warn!(
+                language = %raw.escape_debug(),
+                "unrecognized [app] language in config; falling back to system"
+            );
+            Ok(Self::Unknown(raw))
         }
     }
 }
@@ -2531,6 +2544,12 @@ mod tests {
 
     #[test]
     fn app_language_resolves_os_preference_order() {
+        assert_eq!(Locale::from_tag("en-US"), Some(Locale::EnUs));
+        assert_eq!(Locale::from_tag("pt-BR"), Some(Locale::PtBr));
+        assert_eq!(Locale::from_tag("fr-FR"), Some(Locale::FrFr));
+        assert_eq!(Locale::from_tag("en-us"), None);
+        assert_eq!(Locale::from_tag("de-DE"), None);
+
         let sys = AppLanguage::System;
         let tags = |items: &[&str]| items.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
         assert_eq!(sys.resolve(&tags(&["fr-CA", "en-US"])), Locale::FrFr);

@@ -76,7 +76,8 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: SettingsCmd) -> Result<()> {
                 Some(raw) => {
                     writeln!(
                         out,
-                        "App language: {language} (unrecognized stored value: {raw})"
+                        "App language: {language} (unrecognized stored value: {})",
+                        raw.escape_debug()
                     )
                 }
                 None => writeln!(out, "App language: {language}"),

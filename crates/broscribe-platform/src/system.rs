@@ -462,24 +462,6 @@ pub trait ResourceUsage: Send + Sync {
     fn self_usage(&self) -> Result<ProcessUsage>;
 }
 
-fn normalize_posix_locale(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let without_modifier = trimmed.split('@').next().unwrap_or(trimmed);
-    let without_codeset = without_modifier
-        .split('.')
-        .next()
-        .unwrap_or(without_modifier);
-    let normalized = without_codeset.trim().replace('_', "-");
-    (!normalized.is_empty()).then_some(normalized)
-}
-
-fn is_posix_c(locale: &str) -> bool {
-    locale.eq_ignore_ascii_case("C") || locale.eq_ignore_ascii_case("POSIX")
-}
-
 /// Parses POSIX locale variables (`LC_ALL`, `LC_MESSAGES`, `LANG`, `LANGUAGE`)
 /// in GNU gettext preference order, returning normalized BCP-47-like tags.
 pub fn parse_posix_locales(
@@ -488,11 +470,17 @@ pub fn parse_posix_locales(
     lang: Option<&str>,
     language: Option<&str>,
 ) -> Vec<String> {
-    let effective = [lc_all, lc_messages, lang]
+    use broscribe_core::config::{is_posix_c_locale, normalize_locale_tag};
+
+    // An absent base locale defaults to POSIX `C`, which also ignores `LANGUAGE`.
+    let Some(effective) = [lc_all, lc_messages, lang]
         .into_iter()
         .flatten()
-        .find_map(normalize_posix_locale);
-    if effective.as_deref().is_some_and(is_posix_c) {
+        .find_map(normalize_locale_tag)
+    else {
+        return Vec::new();
+    };
+    if is_posix_c_locale(&effective) {
         return Vec::new();
     }
     let mut out = Vec::new();
@@ -504,22 +492,23 @@ pub fn parse_posix_locales(
             out.push(tag);
         }
     };
-    let mut stopped_at_c = false;
     if let Some(language_list) = language {
+        let mut saw_entry = false;
         for entry in language_list.split(':') {
-            let Some(normalized) = normalize_posix_locale(entry) else {
+            let Some(normalized) = normalize_locale_tag(entry) else {
                 continue;
             };
-            if is_posix_c(&normalized) {
-                stopped_at_c = true;
-                break;
+            saw_entry = true;
+            if is_posix_c_locale(&normalized) {
+                return out;
             }
             push_unique(normalized);
         }
+        if saw_entry {
+            return out;
+        }
     }
-    if !stopped_at_c && let Some(effective) = effective {
-        push_unique(effective);
-    }
+    push_unique(effective);
     out
 }
 
@@ -615,8 +604,18 @@ mod tests {
             Vec::<String>::new()
         );
         assert_eq!(
-            parse_posix_locales(None, None, Some("POSIX"), Some("pt_BR"),),
+            parse_posix_locales(None, None, Some("POSIX"), Some("pt_BR")),
             Vec::<String>::new()
+        );
+        // When no base locale variable is set, the default C locale ignores `LANGUAGE`.
+        assert_eq!(
+            parse_posix_locales(None, None, None, Some("fr_FR")),
+            Vec::<String>::new()
+        );
+        // A non-empty `LANGUAGE` list is the complete preference list and does not append `LANG`.
+        assert_eq!(
+            parse_posix_locales(None, None, Some("fr_FR.UTF-8"), Some("de_DE")),
+            vec!["de-DE"]
         );
         assert_eq!(
             parse_posix_locales(
@@ -627,14 +626,23 @@ mod tests {
             ),
             vec!["pt-BR", "fr-FR"]
         );
-        // A `C` or `POSIX` item inside `LANGUAGE` halts fallback to `LANG`.
+        // A `C` or `POSIX` item inside `LANGUAGE` halts further entries.
         assert_eq!(
-            parse_posix_locales(None, None, Some("fr_FR.UTF-8"), Some("pt_BR:C:en_US"),),
+            parse_posix_locales(None, None, Some("fr_FR.UTF-8"), Some("pt_BR:C:en_US")),
             vec!["pt-BR"]
         );
         assert_eq!(
-            parse_posix_locales(None, None, None, Some("en_GB.UTF-8::fr_FR")),
+            parse_posix_locales(None, None, Some("fr_FR.UTF-8"), Some("C:en_US")),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            parse_posix_locales(None, None, Some("de_DE.UTF-8"), Some("en_GB.UTF-8::fr_FR"),),
             vec!["en-GB", "fr-FR"]
+        );
+        // An empty `LANGUAGE` value falls back to the base locale.
+        assert_eq!(
+            parse_posix_locales(None, None, Some("fr_FR.UTF-8"), Some("")),
+            vec!["fr-FR"]
         );
     }
 
