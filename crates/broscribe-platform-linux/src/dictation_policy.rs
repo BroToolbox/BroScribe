@@ -1,11 +1,90 @@
+use std::time::{Duration, Instant};
+
 use broscribe_platform::dictation::native::HoldGesture;
-use broscribe_platform::{HotkeyAction, HotkeyBinding, HotkeyKey, HotkeyKind, HotkeyModifiers};
+use broscribe_platform::{
+    CopyReason, DeliveryOutcome, HotkeyAction, HotkeyBinding, HotkeyKey, HotkeyKind,
+    HotkeyModifiers,
+};
 
 pub const CONTROL_R: u32 = 0xffe4;
 pub const CONTROL_L: u32 = 0xffe3;
 pub const ESCAPE: u32 = 0xff1b;
 pub const RETURN: u32 = 0xff0d;
 pub const MAX_CLIPBOARD_BYTES: usize = 4 * 1024 * 1024;
+
+pub fn delivery_state(
+    same_window: bool,
+    password: Option<bool>,
+    reason: Option<CopyReason>,
+) -> DeliveryOutcome {
+    if password == Some(true) {
+        return DeliveryOutcome::SavedOnlySecureField;
+    }
+    if !same_window && reason != Some(CopyReason::CopyOnlyMode) {
+        return DeliveryOutcome::Copied(CopyReason::TargetChanged);
+    }
+    reason
+        .or_else(|| password.is_none().then_some(CopyReason::PasteUnavailable))
+        .map_or(DeliveryOutcome::Pasted, DeliveryOutcome::Copied)
+}
+
+const ENTER: Duration = Duration::from_millis(40);
+const SETTLE: Duration = Duration::from_millis(180);
+const TRANSFER_TIMEOUT: Duration = Duration::from_millis(500);
+
+#[derive(Default)]
+pub struct TransferTiming {
+    pub wait_for_text: Option<Instant>,
+    pub restore_at: Option<Instant>,
+    enter: Option<Instant>,
+}
+
+impl TransferTiming {
+    pub fn awaiting_text(now: Instant, press_enter: bool, restore: bool) -> Self {
+        Self {
+            wait_for_text: Some(now + TRANSFER_TIMEOUT),
+            restore_at: restore.then_some(now + SETTLE),
+            enter: press_enter.then_some(now + ENTER),
+        }
+    }
+
+    pub fn deadline(&self) -> Option<Instant> {
+        self.wait_for_text
+            .or_else(|| self.enter.into_iter().chain(self.restore_at).min())
+    }
+
+    pub fn confirm_text(
+        &mut self,
+        now: Instant,
+        target_pid: Option<u32>,
+        requestor_pid: Option<u32>,
+    ) {
+        if self.wait_for_text.is_some_and(|deadline| now < deadline)
+            && target_pid.is_some()
+            && target_pid == requestor_pid
+        {
+            self.wait_for_text = None;
+            self.enter = self.enter.map(|_| now + ENTER);
+            self.restore_at = self.restore_at.map(|_| now + SETTLE);
+        }
+    }
+
+    pub fn take_enter(&mut self, now: Instant) -> bool {
+        if let Some(deadline) = self.wait_for_text {
+            if now >= deadline {
+                self.wait_for_text = None;
+                self.enter = None;
+                self.restore_at = Some(now);
+            }
+            return false;
+        }
+        self.enter.is_some_and(|at| now >= at) && self.enter.take().is_some()
+    }
+
+    pub fn restore_due(&self, now: Instant) -> bool {
+        self.wait_for_text.is_none() && self.restore_at.is_some_and(|at| now >= at)
+    }
+}
 
 pub fn keysym(key: HotkeyKey) -> Option<u32> {
     Some(match key {
@@ -202,6 +281,57 @@ impl RecordGesture {
 mod tests {
     use super::*;
     use broscribe_platform::parse_hotkey;
+
+    #[test]
+    fn same_process_switch_to_password_suppresses_copy() {
+        let pinned = (1, 42);
+        let focused = (2, 42);
+        for reason in [
+            None,
+            Some(CopyReason::TargetChanged),
+            Some(CopyReason::CopyOnlyMode),
+        ] {
+            assert_eq!(
+                delivery_state(pinned == focused, Some(true), reason),
+                DeliveryOutcome::SavedOnlySecureField
+            );
+        }
+        assert_eq!(
+            delivery_state(pinned == focused, Some(false), None),
+            DeliveryOutcome::Copied(CopyReason::TargetChanged)
+        );
+    }
+
+    #[test]
+    fn clipboard_manager_cannot_start_settle_timers() {
+        let start = Instant::now();
+        let mut timing = TransferTiming::awaiting_text(start, true, true);
+        timing.confirm_text(start + ENTER, Some(42), Some(17));
+        assert_eq!(timing.deadline(), Some(start + TRANSFER_TIMEOUT));
+        assert!(!timing.take_enter(start + SETTLE));
+        assert!(!timing.restore_due(start + SETTLE));
+
+        let consumed = start + SETTLE;
+        timing.confirm_text(consumed, Some(42), Some(42));
+        assert_eq!(timing.deadline(), Some(consumed + ENTER));
+        assert!(!timing.take_enter(consumed));
+        assert!(timing.take_enter(consumed + ENTER));
+        assert!(!timing.take_enter(consumed + ENTER));
+        assert!(!timing.restore_due(consumed + ENTER));
+        assert!(timing.restore_due(consumed + SETTLE));
+    }
+
+    #[test]
+    fn unverified_or_late_reads_do_not_prevent_timeout() {
+        let start = Instant::now();
+        let deadline = start + TRANSFER_TIMEOUT;
+        let mut timing = TransferTiming::awaiting_text(start, true, false);
+        timing.confirm_text(start + ENTER, None, None);
+        timing.confirm_text(deadline, Some(42), Some(42));
+        assert!(!timing.take_enter(deadline));
+        assert!(timing.restore_due(deadline));
+        assert!(!timing.take_enter(deadline + ENTER));
+    }
 
     #[test]
     fn x11_uses_layout_symbols_and_all_lock_combinations() {

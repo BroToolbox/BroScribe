@@ -1,10 +1,82 @@
-use broscribe_platform::{HotkeyBinding, HotkeyKey};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use broscribe_platform::{CopyReason, DeliveryOutcome, HotkeyBinding, HotkeyKey};
 
 pub const RIGHT_CTRL: u32 = 0xa3;
 pub const ESCAPE: u32 = 0x1b;
 pub const EXCLUDE_MONITOR: &str = "ExcludeClipboardContentFromMonitorProcessing";
 pub const EXCLUDE_HISTORY: &str = "CanIncludeInClipboardHistory";
 pub const EXCLUDE_CLOUD: &str = "CanUploadToCloudClipboard";
+
+pub fn delivery_state<T: Eq>(
+    pinned: Option<T>,
+    focused: Option<T>,
+    password: Option<bool>,
+    reason: Option<CopyReason>,
+    elevated: bool,
+) -> DeliveryOutcome {
+    if password == Some(true) {
+        return DeliveryOutcome::SavedOnlySecureField;
+    }
+    if focused.is_none() || (focused != pinned && reason != Some(CopyReason::CopyOnlyMode)) {
+        return DeliveryOutcome::Copied(CopyReason::TargetChanged);
+    }
+    reason
+        .or_else(|| elevated.then_some(CopyReason::ElevatedTarget))
+        .or_else(|| password.is_none().then_some(CopyReason::PasteUnavailable))
+        .map_or(DeliveryOutcome::Pasted, DeliveryOutcome::Copied)
+}
+
+pub enum PrivacyMarker {
+    Absent,
+    Unreadable,
+    Readable(Vec<u8>),
+}
+
+pub type Snapshot = Vec<(u32, Vec<u8>)>;
+
+pub fn snapshot_with_privacy(
+    markers: [(u32, PrivacyMarker); 3],
+    read_payload: impl FnOnce(&mut SnapshotBudget, &mut Snapshot),
+) -> Snapshot {
+    let restrict = markers
+        .iter()
+        .any(|(_, marker)| matches!(marker, PrivacyMarker::Unreadable));
+    let mut contents: Vec<_> = markers
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, (format, marker))| {
+            if restrict {
+                // Monitor exclusion is the first marker. History and cloud use 0.
+                return Some((format, u32::from(index == 0).to_le_bytes().to_vec()));
+            }
+            match marker {
+                PrivacyMarker::Readable(bytes) => Some((format, bytes)),
+                _ => None,
+            }
+        })
+        .collect();
+    let mut budget = SnapshotBudget::default();
+    for (_, bytes) in &contents {
+        budget.include(bytes.len());
+    }
+    read_payload(&mut budget, &mut contents);
+    contents
+}
+
+#[derive(Default)]
+pub struct AbandonOnDrop(pub Arc<AtomicBool>);
+
+impl Drop for AbandonOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+pub fn live_command<T>(command: T, abandoned: &AtomicBool) -> Option<T> {
+    (!abandoned.load(Ordering::Acquire)).then_some(command)
+}
 
 pub fn chord(binding: HotkeyBinding) -> Option<(u32, u32)> {
     let modifiers = binding.modifiers;
@@ -88,6 +160,69 @@ impl SnapshotBudget {
 mod tests {
     use super::*;
     use broscribe_platform::parse_hotkey;
+
+    #[test]
+    fn same_process_switch_to_password_suppresses_copy() {
+        for reason in [
+            None,
+            Some(CopyReason::CopyOnlyMode),
+            Some(CopyReason::TargetChanged),
+        ] {
+            assert_eq!(
+                delivery_state(Some((1, 42)), Some((2, 42)), Some(true), reason, false),
+                DeliveryOutcome::SavedOnlySecureField
+            );
+        }
+        assert_eq!(
+            delivery_state(Some((1, 42)), Some((2, 42)), Some(false), None, false),
+            DeliveryOutcome::Copied(CopyReason::TargetChanged)
+        );
+        assert_eq!(
+            delivery_state(Some((1, 42)), None, None, None, false),
+            DeliveryOutcome::Copied(CopyReason::TargetChanged)
+        );
+    }
+
+    #[test]
+    fn unreadable_privacy_marker_restricts_restored_payload() {
+        let snapshot = snapshot_with_privacy(
+            [
+                (101, PrivacyMarker::Absent),
+                (102, PrivacyMarker::Unreadable),
+                (103, PrivacyMarker::Readable(vec![1, 0, 0, 0])),
+            ],
+            |budget, contents| {
+                let payload = vec![b'x', 0, 0, 0];
+                if budget.include(payload.len()) {
+                    contents.push((13, payload));
+                }
+            },
+        );
+        assert_eq!(
+            snapshot,
+            [
+                (101, vec![1, 0, 0, 0]),
+                (102, vec![0; 4]),
+                (103, vec![0; 4]),
+                (13, vec![b'x', 0, 0, 0]),
+            ]
+        );
+    }
+
+    #[test]
+    fn abandoned_queued_command_is_skipped() {
+        let (send, receive) = std::sync::mpsc::channel();
+        let abandoned = AbandonOnDrop::default();
+        let live = AbandonOnDrop::default();
+        send.send((1, abandoned.0.clone())).unwrap();
+        send.send((2, live.0.clone())).unwrap();
+        drop(abandoned);
+        let live: Vec<_> = receive
+            .try_iter()
+            .filter_map(|(command, abandoned)| live_command(command, &abandoned))
+            .collect();
+        assert_eq!(live, [2]);
+    }
 
     #[test]
     fn maps_chords_and_reserves_ambiguous_keys() {

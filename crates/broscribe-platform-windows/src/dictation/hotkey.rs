@@ -1,5 +1,6 @@
 use std::cell::RefCell;
-use std::sync::mpsc;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
 use broscribe_platform::dictation::native::HoldGesture;
@@ -16,7 +17,7 @@ use windows::Win32::{
     UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 
-use crate::dictation_policy::{ESCAPE, RIGHT_CTRL, chord, is_hold};
+use crate::dictation_policy::{AbandonOnDrop, ESCAPE, RIGHT_CTRL, chord, is_hold, live_command};
 
 const COMMAND: u32 = WM_APP + 1;
 const TOGGLE: i32 = 1;
@@ -30,8 +31,14 @@ enum Command {
     Cancel(bool, mpsc::SyncSender<Result<()>>),
 }
 
+struct QueuedCommand {
+    command: Command,
+    abandoned: Arc<AtomicBool>,
+}
+
 struct Subscription {
-    commands: mpsc::Sender<Command>,
+    commands: mpsc::Sender<QueuedCommand>,
+    posting: Arc<Mutex<()>>,
     thread_id: u32,
     worker: Option<thread::JoinHandle<()>>,
 }
@@ -43,20 +50,32 @@ fn closed() -> Error {
 impl Subscription {
     fn request<T>(&self, command: impl FnOnce(mpsc::SyncSender<T>) -> Command) -> Result<T> {
         let (reply, result) = mpsc::sync_channel(1);
-        self.commands.send(command(reply)).map_err(|_| closed())?;
+        let abandon = AbandonOnDrop::default();
+        let queued = QueuedCommand {
+            command: command(reply),
+            abandoned: abandon.0.clone(),
+        };
         loop {
+            let posting = self.posting.lock().unwrap_or_else(|e| e.into_inner());
             match unsafe { PostThreadMessageW(self.thread_id, COMMAND, WPARAM(0), LPARAM(0)) } {
-                Ok(()) => break,
-                Err(e)
-                    if e.code() == ERROR_NOT_ENOUGH_QUOTA.to_hresult()
-                        && self
+                Ok(()) => {
+                    // Publish under the same lock the receiver uses to drain a wake.
+                    // Earlier wakes cannot execute a command whose post may fail.
+                    self.commands.send(queued).map_err(|_| closed())?;
+                    break;
+                }
+                Err(e) => {
+                    drop(posting);
+                    if e.code() != ERROR_NOT_ENOUGH_QUOTA.to_hresult()
+                        || self
                             .worker
                             .as_ref()
-                            .is_some_and(|worker| !worker.is_finished()) =>
-                {
+                            .is_none_or(|worker| worker.is_finished())
+                    {
+                        return Err(crate::error("posting dictation shortcut command", e));
+                    }
                     thread::sleep(std::time::Duration::from_millis(1));
                 }
-                Err(e) => return Err(crate::error("posting dictation shortcut command", e)),
             }
         }
         result.recv().map_err(|_| closed())
@@ -116,13 +135,16 @@ impl GlobalHotkeyMonitor for WinGlobalHotkeyMonitor {
     ) -> Result<(Box<dyn HotkeySubscription>, HotkeyRegistrationReport)> {
         let (commands, receiver) = mpsc::channel();
         let (ready, running) = mpsc::sync_channel(1);
+        let posting = Arc::new(Mutex::new(()));
+        let worker_posting = posting.clone();
         let worker = thread::Builder::new()
             .name("dictation-hotkeys".into())
-            .spawn(move || run(receiver, ready, on_event))
+            .spawn(move || run(receiver, &worker_posting, ready, on_event))
             .map_err(|e| Error::io("starting Windows dictation shortcuts", e))?;
         let thread_id = running.recv().map_err(|_| closed())?;
         let subscription = Subscription {
             commands,
+            posting,
             thread_id,
             worker: Some(worker),
         };
@@ -309,7 +331,12 @@ impl Drop for Registrations {
     }
 }
 
-fn run(commands: mpsc::Receiver<Command>, ready: mpsc::SyncSender<u32>, callback: HotkeyCallback) {
+fn run(
+    commands: mpsc::Receiver<QueuedCommand>,
+    posting: &Mutex<()>,
+    ready: mpsc::SyncSender<u32>,
+    callback: HotkeyCallback,
+) {
     let mut message = MSG::default();
     let _ = unsafe { PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE) };
     if ready.send(unsafe { GetCurrentThreadId() }).is_err() {
@@ -318,18 +345,28 @@ fn run(commands: mpsc::Receiver<Command>, ready: mpsc::SyncSender<u32>, callback
     let mut bindings = Registrations::default();
     while unsafe { GetMessageW(&mut message, None, 0, 0) }.0 > 0 {
         match message.message {
-            COMMAND => {
-                while let Ok(command) = commands.try_recv() {
-                    match command {
-                        Command::Bind(value, reply) => {
-                            reply.send(bindings.bind(value, &callback)).ok();
-                        }
-                        Command::Cancel(active, reply) => {
-                            reply.send(bindings.set_cancel(active)).ok();
-                        }
+            COMMAND => loop {
+                let queued = {
+                    let _posting = posting.lock().unwrap_or_else(|e| e.into_inner());
+                    commands.try_recv()
+                };
+                let QueuedCommand { command, abandoned } = match queued {
+                    Ok(command) => command,
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => return,
+                };
+                let Some(command) = live_command(command, &abandoned) else {
+                    continue;
+                };
+                match command {
+                    Command::Bind(value, reply) => {
+                        reply.send(bindings.bind(value, &callback)).ok();
+                    }
+                    Command::Cancel(active, reply) => {
+                        reply.send(bindings.set_cancel(active)).ok();
                     }
                 }
-            }
+            },
             WM_HOTKEY => match message.wParam.0 as i32 {
                 TOGGLE if bindings.toggle => emit(&callback, HotkeyAction::Toggle),
                 AI_TOGGLE if bindings.ai => emit(&callback, HotkeyAction::AiToggle),

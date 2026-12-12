@@ -26,7 +26,7 @@ use super::x11::{self, Keyboard, error};
 
 pub struct LinuxGlobalHotkeyMonitor;
 
-pub(super) enum Command {
+enum Command {
     Bind(
         HotkeyBindings,
         mpsc::SyncSender<Result<HotkeyRegistrationReport>>,
@@ -37,7 +37,6 @@ pub(super) enum Command {
 struct Subscription {
     commands: Option<futures::channel::mpsc::UnboundedSender<Command>>,
     wake: Option<Arc<OwnedFd>>,
-    stop_portal: Option<futures::channel::oneshot::Sender<()>>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -69,7 +68,6 @@ impl Drop for Subscription {
         if let Some(wake) = self.wake.take() {
             poll::wake(&wake);
         }
-        self.stop_portal.take();
         if let Some(worker) = self.worker.take() {
             worker.join().ok();
         }
@@ -124,38 +122,26 @@ impl GlobalHotkeyMonitor for LinuxGlobalHotkeyMonitor {
         bindings: HotkeyBindings,
         on_event: HotkeyCallback,
     ) -> Result<(Box<dyn HotkeySubscription>, HotkeyRegistrationReport)> {
-        let wayland = is_wayland();
-        if !wayland && !has_x11_display() {
+        if is_wayland() {
+            return super::portal::start(bindings, on_event);
+        }
+        if !has_x11_display() {
             return Err(super::unsupported(
                 "global shortcuts require a graphical Linux session",
             ));
         }
         let (commands, receiver) = futures::channel::mpsc::unbounded();
         let (ready, started) = mpsc::sync_channel(1);
-        let (read, wake) = if wayland {
-            (None, None)
-        } else {
-            let (read, write) = poll::pipe().map_err(error)?;
-            (Some(read), Some(Arc::new(write)))
-        };
+        let (read, write) = poll::pipe().map_err(error)?;
+        let wake = Arc::new(write);
         let worker_wake = wake.clone();
-        let (stop_portal, shutdown) = futures::channel::oneshot::channel();
         let worker = thread::Builder::new()
             .name("dictation-hotkeys".into())
-            .spawn(move || {
-                if let (Some(read), Some(wake)) = (read, worker_wake) {
-                    run_x11(receiver, ready, on_event, &read, wake);
-                } else {
-                    futures::executor::block_on(super::portal::run(
-                        receiver, ready, on_event, shutdown,
-                    ));
-                }
-            })
+            .spawn(move || run_x11(receiver, ready, on_event, &read, worker_wake))
             .map_err(|e| Error::io("starting Linux dictation shortcuts", e))?;
         let subscription = Subscription {
             commands: Some(commands),
-            wake,
-            stop_portal: Some(stop_portal),
+            wake: Some(wake),
             worker: Some(worker),
         };
         started.recv().map_err(|_| closed())??;
