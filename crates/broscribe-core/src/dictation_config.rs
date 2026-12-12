@@ -221,6 +221,24 @@ impl DictationConfig {
 
     pub fn validate(&self) -> Result<()> {
         validate_history_max(self.history_max)?;
+        if self.asr_model.as_ref().is_some_and(|model| {
+            model.trim().is_empty() || model != model.trim() || model.chars().any(char::is_control)
+        }) {
+            return Err(Error::InvalidInput(
+                "Dictation asr_model must be a non-empty, trimmed model ID without control characters".into(),
+            ));
+        }
+        const MAX_PROMPT_BYTES: usize = 8 * 1024;
+        if self.ai_prompt.as_ref().is_some_and(|prompt| {
+            prompt.len() > MAX_PROMPT_BYTES
+                || prompt
+                    .chars()
+                    .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
+        }) {
+            return Err(Error::InvalidInput(format!(
+                "Dictation ai_prompt must be at most {MAX_PROMPT_BYTES} bytes and may contain only newline and tab as control characters"
+            )));
+        }
         if let DictationUnloadPolicy::Minutes(minutes) = self.unload_after
             && !matches!(minutes, 2 | 5 | 15 | 60)
         {
@@ -461,6 +479,22 @@ fn normalize_language_tag(tag: &str) -> Option<String> {
 mod tests {
     use super::*;
     use crate::config::Config;
+
+    #[test]
+    fn validates_dictation_model_ids_and_custom_instructions() {
+        let mut config = DictationConfig::default();
+        for invalid in ["", "  ", " asr", "asr\n"] {
+            config.asr_model = Some(invalid.into());
+            assert!(config.validate().is_err());
+        }
+        config.asr_model = Some("asr-example".into());
+        config.ai_prompt = Some("First instruction.\n\tSecond instruction.".into());
+        assert!(config.validate().is_ok());
+        for invalid in ["embedded\u{0000} control".into(), "a".repeat(8193)] {
+            config.ai_prompt = Some(invalid);
+            assert!(config.validate().is_err());
+        }
+    }
 
     #[test]
     fn dictation_config_round_trips_and_legacy_omits_defaults() {

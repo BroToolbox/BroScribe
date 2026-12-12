@@ -1212,6 +1212,7 @@ mod tests {
             "dictation/.recents.json.tmp-42-12abcdef",
             "dictation/mute-recovery.json",
             "dictation/.mute-recovery.json.tmp-42-12abcdef",
+            "dictation/.scratch-0123456789abcdef.wav",
             "dictation/audio/d-0123456789abcdef.wav",
             "dictation/audio/.d-0123456789abcdef.wav.tmp-42-12abcdef",
         ];

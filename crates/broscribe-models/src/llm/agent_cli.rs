@@ -10,7 +10,7 @@ use broscribe_core::{Error, Result};
 use serde_json::Value;
 
 use super::detect::{Detection, SearchPaths, agent_child_path, detect};
-use super::json::{check_schema, parse_json_text, unwrap_envelope};
+use super::json::{check_schema, parse_dictation_text, parse_json_text, unwrap_envelope};
 use super::process::{MAX_STDOUT, PromptApproval, RunSpec, Sandbox, child_env, run_authorized};
 use super::registry::{
     OutputSource, PromptTransport, ProviderEntry, ProviderRuntime, ReportedModel, StderrHeader,
@@ -242,8 +242,18 @@ impl AgentCliProvider {
             OutputSource::File => read_capped(&files.output)?,
         };
         sandbox.close()?;
-        let envelope = parse_json_text(&text)
-            .ok_or_else(|| Error::Schema(format!("{id}: the reply is not JSON")))?;
+        let dictation = matches!(scope, Some(RequestScope::Dictation { .. }));
+        let parse = if dictation {
+            parse_dictation_text
+        } else {
+            parse_json_text
+        };
+        let envelope = if dictation && !self.entry.output_keys.is_empty() {
+            serde_json::from_str(&text).ok()
+        } else {
+            parse(&text)
+        }
+        .ok_or_else(|| Error::Schema(format!("{id}: the reply is not JSON")))?;
         if let Some(key) = &self.entry.error_flag_key
             && envelope.get(key) == Some(&Value::Bool(true))
         {
@@ -259,7 +269,7 @@ impl AgentCliProvider {
                 reported_from_stderr(&out.stderr_head, stderr_header)
             }
         };
-        let reply = unwrap_envelope(envelope, &self.entry.output_keys)
+        let reply = unwrap_envelope(envelope, &self.entry.output_keys, parse)
             .map_err(|e| Error::Schema(format!("{id}: {e}")))?;
         check_schema(&reply, schema).map_err(|e| Error::Schema(format!("{id}: {e}")))?;
         Ok(Completion {

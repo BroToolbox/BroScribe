@@ -13,6 +13,7 @@
       "dictation/.lock",
       "dictation/recents.json",
       "dictation/mute-recovery.json",
+      "dictation/.scratch-[.wav",
       "dictation/audio/d-[.wav",
       "daemon-start.lock",
       "ui-state.json",

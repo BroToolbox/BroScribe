@@ -13,7 +13,7 @@
 //! the library. Internal writes through an already-held library writer can
 //! use [`Config::with_current`] to keep the policy stable during the save.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -1252,9 +1252,12 @@ impl Config {
     /// Normalize editor rows using the same rules as adding one hint.
     pub fn normalize_hotwords(words: &[String]) -> Result<Vec<String>> {
         let mut normalized = Vec::new();
+        let mut seen = HashSet::new();
         for word in words {
-            if let Some(trimmed) = Self::hotword_text(word)? {
-                Self::insert_hotword(&mut normalized, trimmed);
+            if let Some(trimmed) = Self::hotword_text(word)?
+                && seen.insert(trimmed.to_lowercase())
+            {
+                normalized.push(trimmed.to_owned());
             }
         }
         Ok(normalized)

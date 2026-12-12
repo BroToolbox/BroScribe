@@ -787,7 +787,7 @@ mod tests {
             !d.shared
                 .reserve_job(job_progress(&candidate, "started", Some(0.0), None))
         );
-        drop(connection);
+        connection.disconnect().await;
         assert!(
             d.shared
                 .reserve_job(job_progress(&candidate, "started", Some(0.0), None))

@@ -110,6 +110,13 @@ pub struct DictationRecentsPage {
     pub next_before: Option<DictationId>,
 }
 
+/// Identifies one audio request and every reply to it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerFence {
+    pub dictation_id: DictationId,
+    pub seq: u64,
+}
+
 /// Worker inputs on stdin. WAV paths refer to private, daemon-owned files.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -117,9 +124,12 @@ pub enum WorkerRequest {
     Warmup,
     TranscribeChunk {
         wav: PathBuf,
-        emit_partials: bool,
+        #[serde(flatten)]
+        fence: WorkerFence,
     },
     Finish {
+        #[serde(flatten)]
+        fence: WorkerFence,
         wav: PathBuf,
         ai_rewrite: bool,
         translate_to: Option<String>,
@@ -128,24 +138,55 @@ pub enum WorkerRequest {
     Shutdown,
 }
 
+impl WorkerRequest {
+    pub fn fence(&self) -> Option<&WorkerFence> {
+        match self {
+            Self::TranscribeChunk { fence, .. } | Self::Finish { fence, .. } => Some(fence),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WorkerReply {
     Ready,
+    WarmupFailed {
+        code: String,
+    },
     Partial {
+        #[serde(flatten)]
+        fence: WorkerFence,
         text: String,
     },
     Recognized {
+        #[serde(flatten)]
+        fence: WorkerFence,
         text: String,
         source_language: Option<String>,
     },
     Finished {
+        #[serde(flatten)]
+        fence: WorkerFence,
         result: DictationText,
     },
-    Cancelled,
     Failed {
+        #[serde(flatten)]
+        fence: WorkerFence,
         code: String,
     },
+}
+
+impl WorkerReply {
+    pub fn fence(&self) -> Option<&WorkerFence> {
+        match self {
+            Self::Partial { fence, .. }
+            | Self::Recognized { fence, .. }
+            | Self::Finished { fence, .. }
+            | Self::Failed { fence, .. } => Some(fence),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]

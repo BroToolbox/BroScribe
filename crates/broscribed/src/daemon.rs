@@ -562,6 +562,15 @@ impl Shared {
         session: &Option<Active>,
         what: &str,
     ) -> Result<Reserved<'_>, IpcError> {
+        self.admit_capture_slot(session, what, false)
+    }
+
+    fn admit_capture_slot(
+        &self,
+        session: &Option<Active>,
+        what: &str,
+        meeting: bool,
+    ) -> Result<Reserved<'_>, IpcError> {
         if self.stopping.load(Ordering::Acquire) || self.shutdown.is_triggered() {
             return Err(IpcError::new(
                 IpcError::SHUTTING_DOWN,
@@ -576,7 +585,10 @@ impl Shared {
                 "BroScribe Agent is still recovering earlier recordings",
             ));
         }
-        if session.is_some() || self.checking_audio.swap(true, Ordering::AcqRel) {
+        if session.is_some()
+            || (!meeting && self.dictation.is_active())
+            || self.checking_audio.swap(true, Ordering::AcqRel)
+        {
             return Err(IpcError::new(
                 IpcError::BUSY,
                 format!("{what} is unavailable while capturing"),
@@ -1074,7 +1086,10 @@ impl Daemon {
         self.shared.shutdown.trigger();
         let shared = Arc::clone(&self.shared);
         let _ = blocking(move || {
-            let _session = lock(&shared.session);
+            {
+                let _session = lock(&shared.session);
+                shared.dictation.invalidate_start();
+            }
             shared.dictation.unload();
             Ok(())
         })
@@ -1179,7 +1194,10 @@ impl Daemon {
             events,
             dictation_events: Some(dictation_events),
             daemon: self.clone(),
-            id: ConnectionId(self.shared.connections.fetch_add(1, Ordering::AcqRel) + 1),
+            lifetime: ConnectionLifetime {
+                closed: Arc::new(AtomicBool::new(false)),
+                id: ConnectionId(self.shared.connections.fetch_add(1, Ordering::AcqRel) + 1),
+            },
         }
     }
 
@@ -1205,17 +1223,30 @@ impl Daemon {
                 )),
             };
         }
+        if matches!(call, Call::Subscribe)
+            && connection
+                .is_some_and(|client| self.shared.dictation.has_dictation_for(client.lifetime.id))
+        {
+            return Response {
+                id,
+                outcome: Err(IpcError::new(
+                    IpcError::BUSY,
+                    "Finish or cancel dictation before subscribing.",
+                )),
+            };
+        }
         if call.is_dictation() {
             let s = Arc::clone(&self.shared);
-            let owner = connection.map(|client| (client.id, client.events.clone()));
+            let owner = connection.map(|client| (client.lifetime.clone(), client.events.clone()));
             let outcome = blocking(move || dictation_call(&s, owner, call)).await;
             return Response { id, outcome };
         }
-        let connection = connection.map(|client| client.id);
+        let connection = connection.map(|client| client.lifetime.clone());
         // Install admission is fenced by its fence and holder connection.
         if call.is_install_admission() {
             let s = Arc::clone(&self.shared);
-            let outcome = blocking(move || crate::daemon::install(&s, connection, &call)).await;
+            let outcome =
+                blocking(move || crate::daemon::install(&s, connection.as_ref(), &call)).await;
             return Response { id, outcome };
         }
         // Reader batches arrive every two seconds per reader and are fenced
@@ -1289,8 +1320,11 @@ impl Daemon {
                 } else {
                     let shared = Arc::clone(&s);
                     blocking(move || {
-                        let _session = lock(&shared.session);
-                        shared.stopping.store(true, Ordering::Release);
+                        {
+                            let _session = lock(&shared.session);
+                            shared.stopping.store(true, Ordering::Release);
+                            shared.dictation.invalidate_start();
+                        }
                         shared.dictation.unload();
                         Ok(())
                     })
@@ -3477,14 +3511,15 @@ fn start_recording(
                 "the detected meeting is no longer on",
             ));
         }
-        let slot = s.admit_capture(&session, "recording")?;
-        s.dictation.preempt();
+        let slot = s.admit_capture_slot(&session, "recording", true)?;
+        s.dictation.reserve_meeting();
         *lock(&s.starting) = Some(Starting {
             session_id: session_id.clone(),
             cancelled: None,
         });
         slot
     };
+    s.dictation.preempt();
     s.refresh_capture_access();
     let opened = open_session(
         s,
@@ -4601,9 +4636,21 @@ fn maintain_index(s: &Shared) {
 /// not confirm.
 pub struct ClientConnection {
     daemon: Daemon,
-    id: ConnectionId,
+    lifetime: ConnectionLifetime,
     events: crate::dictation::Events,
     dictation_events: Option<tokio::sync::mpsc::Receiver<broscribe_ipc::dictation::DictationEvent>>,
+}
+
+#[derive(Clone)]
+struct ConnectionLifetime {
+    id: ConnectionId,
+    closed: Arc<AtomicBool>,
+}
+
+impl ConnectionLifetime {
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
 }
 
 impl ClientConnection {
@@ -4619,26 +4666,60 @@ impl ClientConnection {
     pub async fn handle(&self, req: Request) -> Response {
         self.daemon.handle_on(Some(self), req).await
     }
+    pub(crate) fn is_closed(&self) -> bool {
+        self.lifetime.is_closed()
+    }
+
+    pub(crate) async fn disconnect(&self) {
+        if self.mark_closed() {
+            let shared = self.daemon.shared.clone();
+            let id = self.lifetime.id;
+            let _ = tokio::task::spawn_blocking(move || disconnect_client(&shared, id)).await;
+        }
+    }
+
+    fn mark_closed(&self) -> bool {
+        if self.lifetime.closed.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        self.daemon
+            .shared
+            .dictation
+            .mark_disconnected(self.lifetime.id);
+        true
+    }
 }
 
 impl Drop for ClientConnection {
     fn drop(&mut self) {
-        let s = &self.daemon.shared;
-        let ended = {
-            let _session = lock(&s.session);
-            s.dictation.disconnect(self.id);
-            lock(&s.install).connection_closed(self.id)
-        };
-        if ended {
-            s.kick.notify_one();
-            s.publish_state();
+        if !self.mark_closed() {
+            return;
         }
+        let shared = self.daemon.shared.clone();
+        let id = self.lifetime.id;
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn_blocking(move || disconnect_client(&shared, id));
+        } else {
+            disconnect_client(&shared, id);
+        }
+    }
+}
+
+fn disconnect_client(s: &Shared, id: ConnectionId) {
+    s.dictation.disconnect(id);
+    let ended = {
+        let _session = lock(&s.session);
+        lock(&s.install).connection_closed(id)
+    };
+    if ended {
+        s.kick.notify_one();
+        s.publish_state();
     }
 }
 
 fn dictation_call(
     s: &Shared,
-    owner: Option<(ConnectionId, crate::dictation::Events)>,
+    owner: Option<(ConnectionLifetime, crate::dictation::Events)>,
     call: Call,
 ) -> Result<Value, IpcError> {
     let owner = || {
@@ -4652,19 +4733,21 @@ fn dictation_call(
     match call {
         Call::DictationStart(params) => {
             let (owner, events) = owner()?;
-            let _admitted = admit_dictation(s)?;
-            to_value(&s.dictation.start(owner, events, params)?)
+            let id = admit_dictation(s, Some(&owner))?;
+            to_value(&s.dictation.start(id, owner.id, events, params, || {
+                s.stopping.load(Ordering::Acquire) || s.shutdown.is_triggered() || owner.is_closed()
+            })?)
         }
         Call::DictationWarmup => {
-            let _admitted = admit_dictation(s)?;
-            to_value(&s.dictation.warmup()?)
+            let id = admit_dictation(s, None)?;
+            to_value(&s.dictation.warmup(id)?)
         }
         Call::DictationFinish { dictation_id } => {
-            s.dictation.finish(owner()?.0, &dictation_id)?;
+            s.dictation.finish(owner()?.0.id, &dictation_id)?;
             Ok(json!({"processing": true}))
         }
         Call::DictationCancel { dictation_id } => {
-            s.dictation.cancel(owner()?.0, &dictation_id)?;
+            s.dictation.cancel(owner()?.0.id, &dictation_id)?;
             Ok(json!({"cancelled": true}))
         }
         Call::DictationStatus => to_value(&s.dictation.status()),
@@ -4674,7 +4757,6 @@ fn dictation_call(
         }
         Call::DictationRecentsClear => Ok(json!({"deleted": s.dictation.store().clear()?})),
         Call::DictationUnload => {
-            let _session = lock(&s.session);
             s.dictation.unload();
             to_value(&s.dictation.status())
         }
@@ -4682,8 +4764,17 @@ fn dictation_call(
     }
 }
 
-fn admit_dictation(s: &Shared) -> Result<MutexGuard<'_, Option<Active>>, IpcError> {
+fn admit_dictation(
+    s: &Shared,
+    owner: Option<&ConnectionLifetime>,
+) -> Result<broscribe_core::dictation::DictationId, IpcError> {
     let session = lock(&s.session);
+    if owner.is_some_and(ConnectionLifetime::is_closed) {
+        return Err(IpcError::new(
+            "dictation_connection_closed",
+            "the starting connection closed",
+        ));
+    }
     if s.stopping.load(Ordering::Acquire) || s.shutdown.is_triggered() {
         return Err(IpcError::new(
             IpcError::SHUTTING_DOWN,
@@ -4703,16 +4794,19 @@ fn admit_dictation(s: &Shared) -> Result<MutexGuard<'_, Option<Active>>, IpcErro
             "BroScribe Agent is recovering or another capture is active",
         ));
     }
-    Ok(session)
+    s.dictation.reserve(owner.map(|lifetime| lifetime.id))
 }
 
 /// Reserves shutdown under the same locks as capture and job admission.
 /// Queued work stays durable for the next launch.
 fn admit_idle_shutdown(s: &Shared) -> Result<(), IpcError> {
-    let session = lock(&s.session);
-    let jobs = lock(&s.jobs);
-    check_idle_shutdown(s, &session, &jobs)?;
-    s.stopping.store(true, Ordering::Release);
+    {
+        let session = lock(&s.session);
+        let jobs = lock(&s.jobs);
+        check_idle_shutdown(s, &session, &jobs)?;
+        s.stopping.store(true, Ordering::Release);
+        s.dictation.invalidate_start();
+    }
     s.dictation.unload();
     Ok(())
 }
@@ -4738,7 +4832,8 @@ fn check_idle_shutdown(
         ));
     }
     lock(&s.install).refuse_capture()?;
-    if s.startup_pending.load(Ordering::Acquire)
+    if s.dictation.is_active()
+        || s.startup_pending.load(Ordering::Acquire)
         || s.checking_audio.load(Ordering::Acquire)
         || jobs.running.is_some()
         || s.retention.try_lock().is_err()
@@ -4766,8 +4861,12 @@ fn check_idle_shutdown(
 }
 
 /// Serializes a switch or restarted-agent hold's queue inspection with writers. Keep lock order library → session → jobs → install.
-fn install(s: &Shared, connection: Option<ConnectionId>, call: &Call) -> Result<Value, IpcError> {
-    if matches!(call, Call::LibrarySwitchAcquire | Call::ShutdownAcquire) {
+fn install(
+    s: &Shared,
+    connection: Option<&ConnectionLifetime>,
+    call: &Call,
+) -> Result<Value, IpcError> {
+    let outcome = if matches!(call, Call::LibrarySwitchAcquire | Call::ShutdownAcquire) {
         // Keep the IPC result intact: the outer transaction can fail while
         // taking the library lock, independently of the admission refusal.
         s.lib
@@ -4778,15 +4877,39 @@ fn install(s: &Shared, connection: Option<ConnectionId>, call: &Call) -> Result<
             })?
     } else {
         install_locked(s, connection, call)
+    }?;
+    if is_acquire(call) {
+        // The installed fence now blocks new starts. Wait for any earlier
+        // open, teardown and reap with neither session nor library locked.
+        s.dictation.unload();
     }
+    if matches!(call, Call::InstallRelease { .. }) {
+        s.kick.notify_one();
+    }
+    s.publish_state();
+    Ok(outcome)
+}
+
+fn is_acquire(call: &Call) -> bool {
+    matches!(
+        call,
+        Call::InstallAcquire | Call::LibrarySwitchAcquire | Call::ShutdownAcquire
+    )
 }
 
 fn install_locked(
     s: &Shared,
-    connection: Option<ConnectionId>,
+    connection: Option<&ConnectionLifetime>,
     call: &Call,
 ) -> Result<Value, IpcError> {
     let session = lock(&s.session);
+    if connection.is_some_and(ConnectionLifetime::is_closed) {
+        return Err(IpcError::new(
+            IpcError::ADMISSION_LOST,
+            "the admission connection closed",
+        ));
+    }
+    let connection = connection.map(|lifetime| lifetime.id);
     // Capturing, paused or in its stop grace (all an active session),
     // stopping (its pending-save row appears, under this mutex, only as
     // the stop's marker goes) or stopped and not saved yet; the stopped
@@ -4882,21 +5005,8 @@ fn install_locked(
             format!("{} is not an install admission call", other.method()),
         )),
     };
-    // Keep the session admission held until the dictation process has been reaped.
-    if outcome.is_ok()
-        && matches!(
-            call,
-            Call::InstallAcquire | Call::LibrarySwitchAcquire | Call::ShutdownAcquire
-        )
-    {
-        s.dictation.unload();
-    }
-    drop(session);
-    if outcome.is_ok() {
-        if matches!(call, Call::InstallRelease { .. }) {
-            s.kick.notify_one();
-        }
-        s.publish_state();
+    if outcome.is_ok() && is_acquire(call) {
+        s.dictation.invalidate_start();
     }
     outcome
 }
@@ -9857,7 +9967,7 @@ pub(crate) mod tests {
             IpcError::INSTALLING,
         );
         assert_eq!(queue.get(&id).unwrap().state, JobState::Queued);
-        drop(client);
+        client.disconnect().await;
         assert!(s.reserve_job(progress));
         restarted.finish().await;
     }
@@ -9980,7 +10090,7 @@ pub(crate) mod tests {
                 .code,
             IpcError::ADMISSION_LOST
         );
-        drop(client);
+        client.disconnect().await;
         assert!(d.shared.reserve_job(progress));
         d.finish().await;
     }
@@ -10027,7 +10137,7 @@ pub(crate) mod tests {
         }
         let second = d.connect().handle(call(Call::InstallAcquire)).await;
         assert_eq!(second.outcome.unwrap_err().code, IpcError::BUSY);
-        drop(holder);
+        holder.disconnect().await;
         assert_eq!(d.state().install, None);
         let lost = d.handle(call(Call::InstallConfirm { fence })).await;
         assert_eq!(lost.outcome.unwrap_err().code, IpcError::ADMISSION_LOST);

@@ -744,9 +744,6 @@ pub(super) fn models(ctx: &mut Ctx<'_>, action: ModelsCmd) -> Result<()> {
             } else {
                 None
             };
-            if changed && role == Role::Asr {
-                super::dictate::unload_for_model_change(&data_dir)?;
-            }
             if changed || library.is_some() || require_installed {
                 // Only this role, under the data directory's config lock:
                 // settings another process saved meanwhile survive. Config
@@ -756,6 +753,9 @@ pub(super) fn models(ctx: &mut Ctx<'_>, action: ModelsCmd) -> Result<()> {
                     role_slot(c, role).map(|slot| *slot = id.clone())
                 })?
                 .0;
+            }
+            if changed && role == Role::Asr {
+                super::dictate::unload_for_model_change(&data_dir)?;
             }
             let reembed = embedder
                 .zip(library)
