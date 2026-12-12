@@ -6712,4 +6712,146 @@ mod follow_up_tests {
             );
         }
     }
+
+    #[test]
+    fn merge_never_rebuilds_a_forgotten_voice_through_line_attribution_or_replay() {
+        use crate::import::{ImportOptions, import_file};
+        use crate::testutil;
+        use broscribe_core::ops;
+
+        // Cases (a1: different shown speakers -> S2, a2: same shown speaker S1 -> S1,
+        // and b: drop retained forgotten correction then Undo).
+        for case in ["inherit-cross", "inherit-same", "drop-then-undo"] {
+            let fx = Fixture::new();
+            let cache = fx._tmp.path().join("cache");
+            let model = fx.config.profile.speaker_embedding.clone();
+            let mut m = testutil::models();
+
+            let wav = fx.wav(
+                &format!("forgotten-line-{case}.wav"),
+                &[(Some(0), 3.0), (Some(1), 3.0)],
+            );
+            let out = import_file(&fx.env(), &mut m, &wav, &ImportOptions::default()).unwrap();
+            let s1 = SpeakerId::new(1).unwrap();
+            if case == "inherit-same" {
+                ops::with_index(&fx.lib, |tx, idx| {
+                    let mut meeting = tx.library().load_meeting(&out.meeting_id)?;
+                    for seg in &mut meeting.segments {
+                        seg.speaker = Some(s1);
+                    }
+                    let clean_speech: Vec<[f64; 2]> =
+                        meeting.segments.iter().map(|s| [s.start, s.end]).collect();
+                    if let Some(sp) = meeting.speaker_mut(s1) {
+                        sp.clean_speech = clean_speech;
+                    }
+                    tx.save_meeting(&meeting)?;
+                    idx.upsert_meeting(tx, &meeting)
+                })
+                .unwrap();
+            }
+
+            let loaded = fx.lib.load_meeting(&out.meeting_id).unwrap();
+            assert!(loaded.segments.len() >= 2, "{case}");
+            let kept_seg_idx = 1usize;
+            let fp1 = ops::segment_fingerprint(&loaded.segments[kept_seg_idx]);
+
+            let ana = schema::Person::new(fx.lib.new_person_id(), "Synthetic Ana");
+            ops::with_index(&fx.lib, |tx, idx| {
+                tx.save_person(&ana)?;
+                idx.upsert_person(tx, &ana)?;
+                ops::set_utterance_people(
+                    tx,
+                    idx,
+                    &out.meeting_id,
+                    &[fp1],
+                    Some(ana.id.as_str()),
+                    &model,
+                )?;
+                Ok(())
+            })
+            .unwrap();
+            let _ = super::tests::run(&fx, &cache);
+            assert!(
+                !fx.lib
+                    .load_voiceprints(&ana.id)
+                    .unwrap()
+                    .embeddings
+                    .is_empty(),
+                "{case}: pre-forget line confirmation sample must exist"
+            );
+
+            // `forget_voice` clears voiceprints and writes tombstone while retaining `utterance_people`.
+            ops::with_index(&fx.lib, |tx, idx| {
+                ops::forget_voice(tx, idx, ana.id.as_str())
+            })
+            .unwrap();
+            assert!(
+                fx.lib
+                    .load_meeting(&out.meeting_id)
+                    .unwrap()
+                    .utterance_people
+                    .iter()
+                    .any(|up| up.person_id == ana.id),
+                "{case}: line correction stays after forget_voice"
+            );
+
+            let before_merge = fx.lib.load_meeting(&out.meeting_id).unwrap();
+            let keep = if case == "drop-then-undo" {
+                ops::MergeKeep::First
+            } else {
+                ops::MergeKeep::Second
+            };
+            let spec = ops::plan_line_merge(&before_merge, &[0], keep).unwrap();
+            let (_outcome, edit) = ops::with_index(&fx.lib, |tx, idx| {
+                ops::record_review_edit(tx, idx, &model, |tx, idx| {
+                    ops::merge_transcript_lines(tx, idx, &out.meeting_id, &spec, &model)
+                })
+            })
+            .unwrap();
+            let mut edit = edit.expect("merge produces Undo receipt");
+
+            let _ = super::tests::run(&fx, &cache);
+            assert!(
+                fx.lib
+                    .load_voiceprints(&ana.id)
+                    .unwrap()
+                    .embeddings
+                    .is_empty(),
+                "{case}: initial merge must never recreate forgotten voice"
+            );
+
+            edit.replay(&fx.lib, false).unwrap();
+            let _ = super::tests::run(&fx, &cache);
+            assert!(
+                fx.lib
+                    .load_voiceprints(&ana.id)
+                    .unwrap()
+                    .embeddings
+                    .is_empty(),
+                "{case}: Undo must never recreate forgotten voice"
+            );
+            if case == "drop-then-undo" {
+                assert!(
+                    fx.lib
+                        .load_meeting(&out.meeting_id)
+                        .unwrap()
+                        .utterance_people
+                        .iter()
+                        .any(|up| up.person_id == ana.id),
+                    "Undo of dropped correction restores label without rebuilding voiceprints"
+                );
+            }
+
+            edit.replay(&fx.lib, true).unwrap();
+            let _ = super::tests::run(&fx, &cache);
+            assert!(
+                fx.lib
+                    .load_voiceprints(&ana.id)
+                    .unwrap()
+                    .embeddings
+                    .is_empty(),
+                "{case}: Redo must never recreate forgotten voice"
+            );
+        }
+    }
 }

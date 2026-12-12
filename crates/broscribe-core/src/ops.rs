@@ -1562,7 +1562,7 @@ pub fn name_speaker(
 
     if !regroup.separated.is_empty() {
         meeting.set_generated_stale();
-        live_speaker::line_evidence_changed(tx, &mut meeting)?;
+        let _ = live_speaker::line_evidence_changed(tx, &mut meeting)?;
         vps = lib.load_voiceprints(&pid)?;
         validate_voiceprints_owner(&pid, &vps)?;
     }
@@ -1846,7 +1846,7 @@ pub fn reject_suggestion(
     }
     let retention = if changed {
         if !separated.is_empty() {
-            live_speaker::line_evidence_changed(tx, &mut meeting)?;
+            let _ = live_speaker::line_evidence_changed(tx, &mut meeting)?;
         }
         let revision = TranscriptRevision::capture(&meeting)?;
         learning::request_for_publication(tx, model, &revision)?;

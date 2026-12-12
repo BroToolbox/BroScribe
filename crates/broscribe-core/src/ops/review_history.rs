@@ -802,6 +802,7 @@ impl MergeFiles {
 #[derive(Default)]
 pub(crate) struct ReviewCapture {
     pub(super) incomplete_baseline: bool,
+    explicit_line_consent: bool,
     meetings: BTreeMap<MeetingId, MeetingState>,
     people: BTreeMap<PersonId, ProfileState>,
     merge: Option<MergeFiles>,
@@ -810,6 +811,10 @@ pub(crate) struct ReviewCapture {
 }
 
 impl ReviewCapture {
+    pub(super) fn mark_explicit_line_consent(&mut self) {
+        self.explicit_line_consent = true;
+    }
+
     pub(super) fn enrollment_preflight(&mut self, name: &str, present: bool) {
         if let Some(merge) = &mut self.merge {
             if let Some(copy) = merge.enrollment.iter_mut().find(|copy| copy.name == name) {
@@ -966,6 +971,7 @@ impl ReviewCapture {
             tombstones,
             sample_meetings,
             merge: self.merge,
+            explicit_line_consent: self.explicit_line_consent,
             model: model.to_owned(),
             pending_auto_withdrawals: BTreeMap::new(),
             retrying: false,
@@ -987,6 +993,7 @@ pub struct ReviewEdit {
     tombstones: BTreeMap<PersonId, Option<Vec<u8>>>,
     sample_meetings: BTreeMap<MeetingId, String>,
     merge: Option<MergeFiles>,
+    explicit_line_consent: bool,
     model: String,
     pending_auto_withdrawals: BTreeMap<PersonId, BTreeSet<String>>,
     retrying: bool,
@@ -1204,8 +1211,7 @@ impl ReviewEdit {
                             && reconciled_speakers.insert(sp.id)
                             && let Some(person) = sp.named_person()
                         {
-                            let has_clean_change = change.speaker_clean_speech.contains_key(&sp.id);
-                            reconcile_confirmed_samples(sp.id, person, has_clean_change)?;
+                            reconcile_confirmed_samples(sp.id, person, true)?;
                         }
                     }
                 }
@@ -1384,14 +1390,50 @@ impl ReviewEdit {
             }
             if change.lines.is_some() && self.merge.is_none() {
                 let before = &originals[&meeting.id].utterance_people;
+                let mut lines_to_confirm = Vec::new();
+                for line in meeting
+                    .utterance_people
+                    .iter()
+                    .filter(|line| !before.contains(line))
+                {
+                    let person = &line.person_id;
+                    let fence = live_identity::forget_fence(&lib, person.as_str())?;
+                    let had_withdrawn_line_sample = !redo
+                        && self.people.get(person).is_some_and(|p| {
+                            let fp = SegmentFingerprint::from(line);
+                            p.prints.values().any(|c| {
+                                c.before.as_ref().is_some_and(|vp| {
+                                    vp.source.meeting_id.as_ref() == Some(&meeting.id)
+                                        && vp.source.line.as_ref() == Some(&fp)
+                                })
+                            })
+                        });
+                    let allow = fence == live_identity::NEVER_FORGOTTEN
+                        || (redo && self.explicit_line_consent)
+                        || had_withdrawn_line_sample
+                        || {
+                            let prints = lib.load_voiceprints(person)?;
+                            validate_voiceprints_owner(person, &prints)?;
+                            prints.embeddings.iter().any(|vp| {
+                                vp.source.meeting_id.as_ref() == Some(&meeting.id)
+                                    && vp.source.line.as_ref().is_some_and(|fp| {
+                                        before.iter().any(|b| SegmentFingerprint::from(b) == *fp)
+                                            && meeting.utterance_people.iter().any(|cur| {
+                                                cur.person_id == *person
+                                                    && SegmentFingerprint::from(cur) == *fp
+                                            })
+                                    })
+                            })
+                        };
+                    if allow {
+                        lines_to_confirm.push(line);
+                    }
+                }
                 super::attribution::queue_line_confirmations(
                     tx,
                     &meeting,
                     &self.model,
-                    meeting
-                        .utterance_people
-                        .iter()
-                        .filter(|line| !before.contains(line)),
+                    lines_to_confirm.into_iter(),
                 )?;
                 let revision = crate::publication::TranscriptRevision::capture(&meeting)?;
                 let _ = super::withdraw_line_samples(tx, before, &meeting, Some(&revision))?;

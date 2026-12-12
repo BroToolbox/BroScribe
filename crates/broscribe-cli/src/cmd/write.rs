@@ -765,7 +765,8 @@ pub(super) fn merge_transcript(
     )?;
 
     super::after_identity(ctx, &lib, &config, std::slice::from_ref(&publication));
-    let needs_worker = outcome.reembed_queued || outcome.voiceprints_withdrawn > 0;
+    let needs_worker =
+        outcome.reembed_queued || outcome.voiceprints_withdrawn > 0 || outcome.learning_requested;
     let agent_notified = needs_worker && matches!(super::kick_agent(ctx), Ok(true));
     let mut value = to_value(&outcome)?;
     value["agent_notified"] = json!(agent_notified);

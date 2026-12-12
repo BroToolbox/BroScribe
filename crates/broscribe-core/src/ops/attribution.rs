@@ -352,11 +352,14 @@ pub fn set_utterance_people(
         if overrides_changed {
             live_identity::refresh_review_notes(&mut meeting, &person_names(&lib)?);
         }
-        super::live_speaker::line_evidence_changed(tx, &mut meeting)?;
+        let _ = super::live_speaker::line_evidence_changed(tx, &mut meeting)?;
     }
     // An explicit repeat can supply evidence for a line saved before this
     // feature, or retry an extraction whose audio was unavailable.
     if let Some(person) = &person {
+        if let Some(capture) = &mut tx.review_edit {
+            capture.mark_explicit_line_consent();
+        }
         let lines = meeting.utterance_people.iter().filter(|line| {
             &line.person_id == person
                 && targets.contains(&(

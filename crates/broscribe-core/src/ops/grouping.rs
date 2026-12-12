@@ -766,7 +766,7 @@ pub fn group_speakers(
     meeting.not_same = not_same;
     check_overlay(&meeting, Some(&proven)).map_err(Error::Internal)?;
     let renamed = resolve_kept_against_members(&lib, &mut meeting, model, thresholds)?;
-    super::live_speaker::line_evidence_changed(tx, &mut meeting)?;
+    let _ = super::live_speaker::line_evidence_changed(tx, &mut meeting)?;
     mark_grouping_stale(&mut meeting);
     crate::learning::request_for_publication(tx, model, &TranscriptRevision::capture(&meeting)?)?;
     save_and_index(tx, index, &mut meeting)?;
@@ -825,7 +825,7 @@ pub fn ungroup_speakers(
             not_same_added.extend(add_not_same(&mut meeting, *a, *b));
         }
     }
-    super::live_speaker::line_evidence_changed(tx, &mut meeting)?;
+    let _ = super::live_speaker::line_evidence_changed(tx, &mut meeting)?;
     mark_grouping_stale(&mut meeting);
     save_and_index(tx, index, &mut meeting)?;
     Ok(UngroupOutcome {
@@ -949,7 +949,7 @@ pub fn auto_group_meeting(
         || meeting.review_notes != before.2
         || !renamed.is_empty()
     {
-        super::live_speaker::line_evidence_changed(tx, &mut meeting)?;
+        let _ = super::live_speaker::line_evidence_changed(tx, &mut meeting)?;
         mark_grouping_stale(&mut meeting);
         save_and_index(tx, index, &mut meeting)?;
         super::sync_weak_samples(tx, &meeting, &renamed)?;
