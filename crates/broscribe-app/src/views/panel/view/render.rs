@@ -3,10 +3,157 @@
 use super::*;
 use gpui::assets::IconName;
 use gpui::base::Selectable as _;
+use gpui::component::button::ButtonCustomVariant;
 use kit::{DialogBody as _, SPACE_1, SPACE_2};
 
 const DISCARD_CLEANUP_ATTENTION: &str = "Discard cleanup needs attention";
 const DISCARD_WAITING: &str = "Discard waiting for retry";
+
+/// Compact floating-pill level bars driven directly by `LiveMeters`.
+pub(in crate::views::panel) struct CompactLiveMeters {
+    meters: Entity<crate::daemon::LiveMeters>,
+    _subscription: Subscription,
+}
+
+impl CompactLiveMeters {
+    pub(super) fn new(meters: Entity<crate::daemon::LiveMeters>, cx: &mut Context<Self>) -> Self {
+        let _subscription = cx.observe(&meters, |_, _, cx| cx.notify());
+        Self {
+            meters,
+            _subscription,
+        }
+    }
+}
+
+impl Render for CompactLiveMeters {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        const BAR_WEIGHTS: [f32; 7] = [0.35, 0.65, 0.92, 1.0, 0.88, 0.62, 0.35];
+        let (levels, states) = {
+            let meters = self.meters.read(cx);
+            (meters.levels(), meters.states())
+        };
+        let colours = crate::ui::brand::brand(cx);
+        let track_bars = |id: &'static str,
+                          track: kit::Track,
+                          dbfs: i16,
+                          state: kit::MeterState,
+                          colour: gpui::Hsla| {
+            let label = match track {
+                kit::Track::Me => "Me",
+                kit::Track::Others => "Others",
+            };
+            let dbfs = if state == kit::MeterState::Recording {
+                f32::from(dbfs).clamp(-60., 0.)
+            } else {
+                -60.
+            };
+            let (_, has_sound) = kit::meter_readout(dbfs);
+            let activity = match state {
+                kit::MeterState::Recording => "recording",
+                kit::MeterState::Paused => "paused",
+                kit::MeterState::Retrying => "retrying",
+                kit::MeterState::NoAccess => "no access",
+                kit::MeterState::Unknown => "capture status unavailable",
+                kit::MeterState::Disconnected => "not connected",
+            };
+            let words = if state == kit::MeterState::Recording {
+                let sound = if has_sound { "sound" } else { "silent" };
+                format!("{label}: {activity}, {sound}")
+            } else {
+                format!("{label}: {activity}")
+            };
+            let fraction = if state == kit::MeterState::Recording {
+                kit::meter_fraction(dbfs)
+            } else {
+                0.0
+            };
+            div()
+                .id(id)
+                .role(Role::Meter)
+                .aria_label(SharedString::from(words))
+                .aria_numeric_value(f64::from(dbfs))
+                .aria_min_numeric_value(-60.)
+                .aria_max_numeric_value(0.)
+                .flex()
+                .items_center()
+                .gap(gpui::rems(0.1875))
+                .h(gpui::rems(1.25))
+                .children(BAR_WEIGHTS.into_iter().map(|weight| {
+                    let height = gpui::rems(0.1875 + fraction * 0.9375 * weight);
+                    div()
+                        .w(gpui::rems(0.1875))
+                        .h(height)
+                        .rounded_full()
+                        .bg(colour)
+                }))
+        };
+        div()
+            .id("compact-audio-levels")
+            .debug_selector(|| "compact-audio-levels".into())
+            .role(Role::Group)
+            .aria_label("Audio levels")
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .min_w_0()
+            .max_w_full()
+            .gap(SPACE_2)
+            .child(track_bars(
+                "compact-meter-me",
+                kit::Track::Me,
+                levels[0],
+                states[0],
+                colours.visor_foreground,
+            ))
+            .child(track_bars(
+                "compact-meter-others",
+                kit::Track::Others,
+                levels[1],
+                states[1],
+                colours.visor_accent,
+            ))
+    }
+}
+
+struct CompactIconButton<'a> {
+    id: &'static str,
+    icon: IconName,
+    label: &'static str,
+    tooltip: &'static str,
+    action: Option<&'static dyn gpui::Action>,
+    tint: Option<gpui::Hsla>,
+    ghost: bool,
+    disabled_reason: Option<&'static str>,
+    focus: Option<&'a gpui::FocusHandle>,
+}
+
+fn visor_button_variant(primary: bool) -> kit::ActionVariant {
+    if primary {
+        kit::ActionVariant::VisorPrimary
+    } else {
+        kit::ActionVariant::Visor
+    }
+}
+
+fn pill_shell(cx: &App) -> gpui::Div {
+    let colours = crate::ui::brand::brand(cx);
+    div()
+        .relative()
+        .w_full()
+        .min_h(gpui::rems(2.75))
+        .px(SPACE_2)
+        .py(SPACE_1)
+        .rounded(kit::RADIUS_VISOR)
+        .border_1()
+        .border_color(colours.visor_rim)
+        .bg(colours.visor)
+        .shadow(colours.card_shadow())
+        .text_color(colours.visor_foreground)
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(SPACE_2)
+}
 
 fn transcript_empty(connected: bool, preview: &PreviewState) -> String {
     if !connected {
@@ -64,6 +211,9 @@ fn visor(
                                     |title| title.whitespace_nowrap(),
                                     |title| title.flex_wrap(),
                                 )
+                                .when(face == kit::Face::Recording, |row| {
+                                    row.text_color(crate::ui::brand::brand(cx).visor_recording)
+                                })
                                 .child(
                                     text_line("visor-state", Role::Status, state)
                                         .when(keep_title_together, |state| state.flex_none())
@@ -78,9 +228,7 @@ fn visor(
                             el.child(
                                 text_line("visor-context", Role::Label, context)
                                     .text_role(TextRole::Caption)
-                                    .text_color(
-                                        crate::ui::brand::brand(cx).visor_foreground.opacity(0.8),
-                                    )
+                                    .text_color(crate::ui::brand::brand(cx).visor_accent)
                                     .whitespace_normal(),
                             )
                         }),
@@ -345,11 +493,7 @@ impl RecordingPanel {
                 id,
                 label,
                 kit::ActionStyle {
-                    variant: if primary {
-                        kit::ActionVariant::VisorPrimary
-                    } else {
-                        kit::ActionVariant::Visor
-                    },
+                    variant: visor_button_variant(primary),
                     size: kit::ActionSize::Small,
                     disabled_reason: disabled_reason.clone(),
                     ..Default::default()
@@ -399,11 +543,84 @@ impl RecordingPanel {
                 !paused && !grace,
                 false,
             )))
-            .when(self.compact_layout(), |actions| {
-                actions
-                    .child(self.bookmark_button(session, connected, true, cx))
-                    .child(self.compact_button("Expand view", cx))
+    }
+
+    fn compact_icon_button(
+        &self,
+        spec: CompactIconButton<'_>,
+        cx: &Context<Self>,
+        on_press: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> Button {
+        let theme = cx.theme();
+        let colours = crate::ui::brand::brand(cx);
+        let pill_bg = if spec.ghost {
+            gpui::transparent_black()
+        } else {
+            theme.muted
+        };
+        let fg = if spec.disabled_reason.is_some() {
+            colours.visor_accent
+        } else {
+            spec.tint.unwrap_or(colours.visor_foreground)
+        };
+        let button = Button::new(spec.id)
+            .icon(spec.icon)
+            .small()
+            .accessibility_label(spec.label)
+            .when(spec.disabled_reason.is_none(), |button| {
+                if let Some(action) = spec.action {
+                    button.tooltip_with_action(spec.tooltip, action, None)
+                } else {
+                    button.tooltip(spec.tooltip)
+                }
             })
+            .when_some(spec.disabled_reason, |button, reason| {
+                kit::disable_with_reason(button, true, reason, cx)
+            })
+            .when_some(spec.focus, |button, handle| button.track_focus(handle))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                on_press(this, window, cx);
+            }));
+        let styled = if spec.ghost {
+            button.ghost().text_color(fg)
+        } else {
+            button
+                .custom(
+                    ButtonCustomVariant::new(cx)
+                        .color(pill_bg)
+                        .foreground(fg)
+                        .hover(theme.secondary_hover)
+                        .active(theme.secondary_active),
+                )
+                .bg(pill_bg)
+                .when(spec.disabled_reason.is_some(), |button| {
+                    button.text_color(colours.visor_accent)
+                })
+        };
+        let id = spec.id;
+        styled
+            .rounded_full()
+            .size(kit::CONTROL_SM)
+            .p_0()
+            .debug_selector(move || id.into())
+    }
+
+    fn compact_expand_button(&self, cx: &Context<Self>) -> Button {
+        self.compact_icon_button(
+            CompactIconButton {
+                id: "panel-compact",
+                icon: IconName::Maximize,
+                label: "Expand view",
+                tooltip: "Open recording controls",
+                action: None,
+                tint: None,
+                ghost: true,
+                disabled_reason: None,
+                focus: Some(&self.compact_focus),
+            },
+            cx,
+            |this, window, cx| this.change_compact_mode(window, cx),
+        )
     }
 
     fn bookmark_button(
@@ -705,6 +922,7 @@ impl RecordingPanel {
         cx: &Context<Self>,
     ) -> AnyElement {
         let model = self.model(cx);
+        let selected = |row: &TranscriptRow| row.selected || row.naming;
         self.transcript_rows
             .get(ix)
             .and_then(|row| match &row.key {
@@ -712,6 +930,7 @@ impl RecordingPanel {
                     .turn(id)
                     .map(|turn| self.live_row(turn, row, window, cx)),
                 RowKey::Line(number) => model.line(*number).map(|line| {
+                    let row_selected = selected(row);
                     let (time, speaker, badge, text, spoken) = line.presentation();
                     self.transcript_row_frame(
                         ("live-preview-line", *number),
@@ -720,18 +939,19 @@ impl RecordingPanel {
                         window,
                         cx,
                     )
-                    .child(Self::transcript_time(time, cx))
+                    .child(Self::transcript_time(time, row_selected, cx))
                     .child(
                         Self::transcript_body()
                             .child(Self::transcript_meta(
                                 Some(speaker.to_owned()),
                                 badge.map(|label| (kit::BadgeTone::Outline, label)),
+                                row_selected,
                                 cx,
                             ))
                             .child(
                                 div()
                                     .when(badge.is_none(), |el| {
-                                        el.text_color(cx.theme().muted_foreground)
+                                        el.text_color(kit::row_metadata_colour(row_selected, cx))
                                     })
                                     .child(text.to_owned()),
                             ),
@@ -739,6 +959,7 @@ impl RecordingPanel {
                     .into_any_element()
                 }),
                 RowKey::TrackPause(index) => {
+                    let row_selected = selected(row);
                     let pause = model.recording.as_ref()?.health.track_pauses.get(*index)?;
                     let track = track_label(pause_track(pause)?);
                     let start = format_clock(pause.from_s);
@@ -758,7 +979,7 @@ impl RecordingPanel {
                             window,
                             cx,
                         )
-                        .child(Self::transcript_time(time, cx))
+                        .child(Self::transcript_time(time, row_selected, cx))
                         .child(
                             Self::transcript_body()
                                 .text_role(TextRole::Caption)
@@ -774,6 +995,7 @@ impl RecordingPanel {
                     .iter()
                     .find(|mark| mark.number == *number)
                     .map(|mark| {
+                        let row_selected = selected(row);
                         let kind = mark.kind.label();
                         let mut label = format!("{kind} at {}", spoken_position(mark.at_s));
                         if !mark.text.is_empty() {
@@ -788,7 +1010,11 @@ impl RecordingPanel {
                             cx,
                         );
                         frame
-                            .child(Self::transcript_time(format_clock(mark.at_s), cx))
+                            .child(Self::transcript_time(
+                                format_clock(mark.at_s),
+                                row_selected,
+                                cx,
+                            ))
                             .child(
                                 Self::transcript_body()
                                     .flex_row()
@@ -835,13 +1061,17 @@ impl RecordingPanel {
             .text_role(TextRole::Reading)
     }
 
-    pub(in crate::views::panel) fn transcript_time(time: String, cx: &App) -> gpui::Div {
+    pub(in crate::views::panel) fn transcript_time(
+        time: String,
+        selected: bool,
+        cx: &App,
+    ) -> gpui::Div {
         crate::ui::type_scale::tabular(div())
             .w(gpui::rems(2.75))
             .flex_none()
             .font_family(cx.theme().mono_font_family.clone())
             .text_role(TextRole::Mono)
-            .text_color(cx.theme().muted_foreground)
+            .text_color(kit::row_metadata_colour(selected, cx))
             .child(time)
     }
 
@@ -854,9 +1084,10 @@ impl RecordingPanel {
             .gap(kit::SPACE_HALF)
     }
 
-    pub(super) fn transcript_meta<T: Into<SharedString>>(
+    pub(in crate::views::panel) fn transcript_meta<T: Into<SharedString>>(
         qualifier: Option<String>,
         badge: Option<(kit::BadgeTone, T)>,
+        selected: bool,
         cx: &App,
     ) -> gpui::Div {
         div()
@@ -879,7 +1110,7 @@ impl RecordingPanel {
                     div()
                         .min_w_0()
                         .text_role(TextRole::Caption)
-                        .text_color(cx.theme().muted_foreground)
+                        .text_color(kit::row_metadata_colour(selected, cx))
                         .child(text),
                 )
             })
@@ -1008,9 +1239,11 @@ impl RecordingPanel {
             };
             (tone, turn_badge(turn))
         };
+        let row_selected = state.selected || state.naming;
         let head = Self::transcript_meta(
             Some(turn_qualifier(turn).unwrap_or_else(|| track_label(turn.track).to_owned())),
             Some(badge),
+            row_selected,
             cx,
         )
         .when(!actions.is_empty(), |row| {
@@ -1076,7 +1309,11 @@ impl RecordingPanel {
                 cx,
             )
             .debug_selector(|| selector)
-            .child(Self::transcript_time(format_clock(turn.start_s), cx))
+            .child(Self::transcript_time(
+                format_clock(turn.start_s),
+                row_selected,
+                cx,
+            ))
             .child(
                 Self::transcript_body()
                     .child(head)
@@ -2030,7 +2267,7 @@ impl RecordingPanel {
         );
         if !self.daemon.read(cx).connected {
             return visor(
-                kit::Face::Attention,
+                kit::Face::Failed,
                 "Not connected",
                 false,
                 None,
@@ -2064,9 +2301,7 @@ impl RecordingPanel {
                 cx,
             );
         }
-        let context = if self.compact_layout() {
-            title
-        } else if paused {
+        let context = if paused {
             "Nothing is recorded until you resume"
         } else {
             let capturing =
@@ -2102,8 +2337,10 @@ impl RecordingPanel {
         )
     }
 
-    pub(super) fn new_idle_visor(&self, cx: &Context<Self>) -> (AnyElement, bool) {
-        let model = self.model(cx);
+    fn idle_selection<'a>(
+        &self,
+        model: &'a PanelModel,
+    ) -> (Option<&'a SavedRecording>, Option<&'a StoppedRecording>) {
         let target = self
             .notice_target
             .as_deref()
@@ -2116,12 +2353,508 @@ impl RecordingPanel {
             .or(last_stopped)
             .or_else(|| model.stopped.iter().max_by_key(|entry| entry.stopped_at));
         let saved = last_saved.or_else(|| model.saved.iter().max_by_key(|entry| entry.saved_at));
-        if let Some(saved) = saved
-            && target.is_none()
-            && (last_saved.is_some()
-                || (last_stopped.is_none()
-                    && stopped.is_none_or(|stopped| stopped.stopped_at <= saved.saved_at)))
+        let show_saved = saved.filter(|saved| {
+            target.is_none()
+                && (last_saved.is_some()
+                    || (last_stopped.is_none()
+                        && stopped.is_none_or(|stopped| stopped.stopped_at <= saved.saved_at)))
+        });
+        (show_saved, stopped)
+    }
+
+    pub(super) fn compact_active_visor(
+        &self,
+        recording: &RecordingState,
+        cx: &Context<Self>,
+    ) -> Stateful<gpui::Div> {
+        let model = self.model(cx);
+        let now = Instant::now();
+        let elapsed = model.elapsed_s(now);
+        let connected = self.daemon.read(cx).connected;
+        let paused = recording.status == RecordingStatus::Paused;
+        let colours = crate::ui::brand::brand(cx);
+        let pending_stop = recording
+            .auto_stop
+            .as_ref()
+            .filter(|status| status.pending.is_some() && connected);
+        let face = if !connected {
+            kit::Face::Failed
+        } else if paused && pending_stop.is_none() {
+            kit::Face::Paused
+        } else {
+            kit::Face::Recording
+        };
+        let pill = pill_shell(cx)
+            .id("recording-visor")
+            .debug_selector(|| "recording-visor".into())
+            .role(Role::Group)
+            .aria_label(if !connected {
+                SharedString::from(format!(
+                    "Recording state · Not connected · Last known: {} · {}",
+                    if paused { "paused" } else { "recording" },
+                    format_clock(elapsed)
+                ))
+            } else if paused {
+                SharedString::from(format!(
+                    "Recording state · Paused · {}",
+                    format_clock(elapsed)
+                ))
+            } else {
+                SharedString::from(format!(
+                    "Recording state · Recording · {}",
+                    format_clock(elapsed)
+                ))
+            })
+            .child(kit::compact_visor_face(face, cx));
+
+        if let Some(auto_stop) = pending_stop
+            && let Some(pending) = &auto_stop.pending
         {
+            let remaining = auto_stop_remaining(pending.remaining_s, model.since_state(now));
+            let shown = (recording.session_id.clone(), auto_stop.clone());
+            let busy = self.pending(Control::AutoStop, Some(&recording.session_id));
+            let keep = kit::design_button(
+                "auto-stop-keep",
+                "Keep recording",
+                kit::ActionStyle {
+                    variant: visor_button_variant(true),
+                    size: kit::ActionSize::Small,
+                    disabled_reason: busy
+                        .then(|| "Waiting for BroScribe Agent to answer this action.".into()),
+                    ..Default::default()
+                },
+                cx,
+                move |this, window, cx| this.set_auto_stop(&shown, false, None, window, cx),
+            )
+            .when(!busy, |button| {
+                button.tooltip("Turn off automatic stop for this recording")
+            })
+            .track_focus(&self.urgent_control);
+            return pill
+                .child(
+                    div()
+                        .flex_basis(gpui::rems(8.))
+                        .flex_grow(1.)
+                        .min_w_0()
+                        .max_w_full()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(SPACE_2)
+                        .text_color(colours.visor_recording)
+                        .child(
+                            // Keep a constant accessible alert for the grace reason without
+                            // duplicating the expanded attention box or repeating every second.
+                            div()
+                                .id("auto-stop-pending")
+                                .absolute()
+                                .size_0()
+                                .overflow_hidden()
+                                .spoken(
+                                    Role::Alert,
+                                    format!(
+                                        "{}. Saving automatically unless you keep recording.",
+                                        auto_stop_reason(pending.reason, auto_stop.app.as_ref())
+                                    ),
+                                ),
+                        )
+                        .child(
+                            timer_line(
+                                "auto-stop-countdown",
+                                "Saving in",
+                                spoken_seconds(remaining),
+                                format!("Saving in {}", crate::ui::format::seconds(remaining)),
+                            )
+                            .text_role(TextRole::Visor),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .max_w_full()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(SPACE_1)
+                        .child(kit::focus_target(keep))
+                        .child(kit::focus_target(self.compact_expand_button(cx))),
+                );
+        }
+
+        let center = if !connected {
+            div()
+                .flex_basis(gpui::rems(8.))
+                .flex_grow(1.)
+                .min_w_0()
+                .max_w_full()
+                .flex()
+                .items_center()
+                .child(
+                    text_line("visor-state", Role::Status, "Not connected")
+                        .text_role(TextRole::Visor)
+                        .truncate()
+                        .debug_selector(|| "visor-state".into()),
+                )
+        } else if paused {
+            div()
+                .flex_basis(gpui::rems(8.))
+                .flex_grow(1.)
+                .min_w_0()
+                .max_w_full()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(SPACE_2)
+                .child(
+                    text_line("visor-state", Role::Status, "Paused")
+                        .text_role(TextRole::Visor)
+                        .debug_selector(|| "visor-state".into()),
+                )
+                .child(
+                    crate::ui::type_scale::tabular(timer_line(
+                        "visor-elapsed",
+                        "Elapsed time",
+                        spoken_position(elapsed),
+                        format_clock(elapsed),
+                    ))
+                    .ml_auto()
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_role(TextRole::Mono)
+                    .text_color(colours.visor_accent)
+                    .debug_selector(|| "visor-elapsed".into()),
+                )
+        } else {
+            div()
+                .flex_basis(gpui::rems(8.))
+                .flex_grow(1.)
+                .min_w_0()
+                .max_w_full()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(SPACE_2)
+                .child(self.compact_meters.clone())
+                .child(
+                    crate::ui::type_scale::tabular(timer_line(
+                        "visor-elapsed",
+                        "Elapsed time",
+                        spoken_position(elapsed),
+                        format_clock(elapsed),
+                    ))
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_role(TextRole::Mono)
+                    .text_color(colours.visor_accent)
+                    .debug_selector(|| "visor-elapsed".into()),
+                )
+        };
+
+        let session = &recording.session_id;
+        let busy = self.pending(Control::Session, Some(session));
+        let control_disabled = if !connected {
+            Some(DISCONNECTED_CONTROL)
+        } else if busy {
+            Some("Waiting for BroScribe Agent to answer the recording control.")
+        } else {
+            None
+        };
+        let note_disabled = if !connected {
+            Some(DISCONNECTED_CONTROL)
+        } else if self.pending(Control::Note, Some(session)) {
+            Some("Saving bookmark…")
+        } else {
+            None
+        };
+        let bookmark_session = session.clone();
+        let pause_session = session.clone();
+        let stop_session = session.clone();
+        let (pause_icon, pause_label, pause_action) = if paused {
+            (crate::ui::icons::PLAY, "Resume", SessionCommand::Resume)
+        } else {
+            (crate::ui::icons::PAUSE, "Pause", SessionCommand::Pause)
+        };
+        let controls = div()
+            .id(SharedString::from(format!(
+                "panel-controls-{session}-{paused}"
+            )))
+            .debug_selector(|| "panel-controls".into())
+            .flex()
+            .flex_wrap()
+            .flex_none()
+            .max_w_full()
+            .items_center()
+            .gap(SPACE_1)
+            .child(kit::focus_target(self.compact_icon_button(
+                CompactIconButton {
+                    id: "panel-bookmark",
+                    icon: IconName::Bookmark,
+                    label: "Bookmark",
+                    tooltip: "Mark this moment.",
+                    action: Some(&crate::menu::AddBookmark),
+                    tint: None,
+                    ghost: false,
+                    disabled_reason: note_disabled,
+                    focus: None,
+                },
+                cx,
+                move |this, window, cx| this.bookmark_for(&bookmark_session, true, window, cx),
+            )))
+            .child(kit::focus_target(self.compact_icon_button(
+                CompactIconButton {
+                    id: "panel-pause",
+                    icon: pause_icon,
+                    label: pause_label,
+                    tooltip: pause_label,
+                    action: Some(&crate::menu::PauseOrResumeRecording),
+                    tint: None,
+                    ghost: false,
+                    disabled_reason: control_disabled,
+                    focus: connected.then_some(&self.first_control),
+                },
+                cx,
+                move |this, window, cx| {
+                    if this.model(cx).active_session() == Some(&pause_session) {
+                        this.session_action(&pause_session, pause_action, window, cx);
+                    }
+                },
+            )))
+            .child(kit::focus_target(self.compact_icon_button(
+                CompactIconButton {
+                    id: "panel-stop",
+                    icon: crate::ui::icons::STOP,
+                    label: "Stop and save",
+                    tooltip: "Stop and save",
+                    action: None,
+                    tint: Some(colours.visor_recording),
+                    ghost: false,
+                    disabled_reason: control_disabled,
+                    focus: None,
+                },
+                cx,
+                move |this, window, cx| {
+                    if this.model(cx).active_session() == Some(&stop_session) {
+                        this.watching_stop = Some(stop_session.clone());
+                        this.session_action(&stop_session, SessionCommand::Stop, window, cx);
+                    }
+                },
+            )))
+            .child(kit::focus_target(self.compact_expand_button(cx)));
+
+        pill.child(center).child(controls)
+    }
+
+    pub(super) fn compact_idle_visor(
+        &self,
+        connected: bool,
+        agent_connecting: bool,
+        start_pending: bool,
+        update_waiting: bool,
+        cx: &Context<Self>,
+    ) -> Stateful<gpui::Div> {
+        let colours = crate::ui::brand::brand(cx);
+        let model = self.model(cx);
+        let (saved, stopped) = self.idle_selection(model);
+        let (face, words, busy, action): (kit::Face, String, bool, Option<AnyElement>) =
+            if !connected {
+                let face = if agent_connecting {
+                    kit::Face::Waiting
+                } else {
+                    kit::Face::Failed
+                };
+                let words = if agent_connecting {
+                    "Connecting…".into()
+                } else {
+                    "Not connected".into()
+                };
+                (face, words, agent_connecting, None)
+            } else if let Some(saved) = saved {
+                let target = saved.meeting_id.clone();
+                let revision = self.library_match_revision;
+                let action = self.library_match.as_ref().map(|_| {
+                    let button = kit::design_button(
+                        "visor-open",
+                        "Open",
+                        kit::ActionStyle {
+                            variant: visor_button_variant(true),
+                            size: kit::ActionSize::Small,
+                            ..Default::default()
+                        },
+                        cx,
+                        move |this, _, cx| {
+                            if this.library_link_is_current(Some(revision), cx) {
+                                this.open_meeting(&target, cx);
+                            }
+                        },
+                    )
+                    .accessibility_label(format!(
+                        "Open meeting {}",
+                        meeting_title(saved.title.as_deref())
+                    ));
+                    div()
+                        .id(SharedString::from(format!(
+                            "saved-controls-{}-{}-{revision}",
+                            saved.session_id, saved.meeting_id
+                        )))
+                        .flex_none()
+                        .child(kit::focus_target(button))
+                        .into_any_element()
+                });
+                (kit::Face::Saved, "Saved".into(), false, action)
+            } else if let Some(stopped) = stopped {
+                use StoppedRecordingState::*;
+                let (face, words, busy) = match &stopped.state {
+                    Queued { .. } => (kit::Face::Waiting, stopped_summary(&stopped.state), false),
+                    Running { fraction } => {
+                        let words = fraction
+                            .and_then(crate::ui::format::progress_percent)
+                            .map_or_else(
+                                || "Transcribing…".into(),
+                                |percent| format!("Transcribing · {percent}"),
+                            );
+                        (kit::Face::Working, words, true)
+                    }
+                    Retrying { retry_in_s, .. } => {
+                        let remaining = retry_countdown_remaining(
+                            *retry_in_s,
+                            model.since_state(Instant::now()),
+                        );
+                        (
+                            kit::Face::Attention,
+                            format!("Retrying in {}", crate::ui::format::seconds(remaining)),
+                            false,
+                        )
+                    }
+                    Failed { .. } => (kit::Face::Failed, stopped_summary(&stopped.state), false),
+                    Discarding { .. } => {
+                        let (face, words) = self.discard_phase(stopped, cx);
+                        let busy = face == kit::Face::Working;
+                        (face, words, busy)
+                    }
+                };
+                let failure = save_failure(
+                    &stopped.state,
+                    model
+                        .journal_issues
+                        .iter()
+                        .find(|issue| issue.session_id == stopped.session_id),
+                );
+                let action = (failure == Some(SaveFailure::Manual)).then(|| {
+                    let target = stopped.session_id.clone();
+                    let session = stopped.session_id.as_str();
+                    let disabled_reason = if self.pending(Control::Retry, Some(session)) {
+                        Some("Waiting for BroScribe Agent to answer this action.".into())
+                    } else {
+                        None
+                    };
+                    let notice_target = self.notice_target.as_deref() == Some(session);
+                    kit::focus_target(
+                        kit::design_button(
+                            "visor-retry",
+                            "Try again",
+                            kit::ActionStyle {
+                                variant: visor_button_variant(true),
+                                size: kit::ActionSize::Small,
+                                disabled_reason,
+                                ..Default::default()
+                            },
+                            cx,
+                            move |this, window, cx| this.retry(target.clone(), window, cx),
+                        )
+                        .debug_selector(|| "visor-retry".into())
+                        .when(notice_target, |button| {
+                            button.track_focus(&self.notice_focus)
+                        }),
+                    )
+                    .into_any_element()
+                });
+                (face, words, busy, action)
+            } else {
+                let disabled_reason = if start_pending {
+                    Some("Starting recording…".into())
+                } else if update_waiting {
+                    Some(crate::views::update::RECORDING_HELD.into())
+                } else {
+                    None
+                };
+                let show_start_tooltip = disabled_reason.is_none();
+                let start = kit::focus_target(
+                    kit::design_button(
+                        "panel-start",
+                        if start_pending {
+                            "Starting…"
+                        } else {
+                            "Start recording"
+                        },
+                        kit::ActionStyle {
+                            variant: visor_button_variant(true),
+                            size: kit::ActionSize::Small,
+                            disabled_reason,
+                            ..Default::default()
+                        },
+                        cx,
+                        |this, window, cx| this.start_recording(window, cx),
+                    )
+                    .when(show_start_tooltip, |button| {
+                        button.tooltip_with_action(
+                            "Start recording",
+                            &crate::menu::BeginRecording,
+                            None,
+                        )
+                    })
+                    .track_focus(&self.first_control),
+                )
+                .into_any_element();
+                (kit::Face::Sleep, "Not recording".into(), false, Some(start))
+            };
+
+        pill_shell(cx)
+            .id("recording-visor")
+            .debug_selector(|| "recording-visor".into())
+            .role(Role::Group)
+            .aria_label("Recording state")
+            .child(kit::compact_visor_face(face, cx))
+            .child(
+                div()
+                    .flex_basis(gpui::rems(8.))
+                    .flex_grow(1.)
+                    .min_w_0()
+                    .max_w_full()
+                    .flex()
+                    .items_center()
+                    .gap(SPACE_2)
+                    .when(busy, |row| {
+                        row.child(
+                            gpui::svg()
+                                .path(crate::ui::assets::STATUS_PENDING)
+                                .flex_none()
+                                .size(gpui::rems(0.875))
+                                .text_color(colours.visor_accent),
+                        )
+                    })
+                    .child(
+                        text_line("visor-state", Role::Status, words)
+                            .text_role(TextRole::Visor)
+                            .truncate()
+                            .debug_selector(|| "visor-state".into()),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .max_w_full()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(SPACE_1)
+                    .children(action)
+                    .child(kit::focus_target(self.compact_expand_button(cx))),
+            )
+    }
+
+    pub(super) fn new_idle_visor(&self, cx: &Context<Self>) -> (AnyElement, bool) {
+        let model = self.model(cx);
+        let (saved, stopped) = self.idle_selection(model);
+        if let Some(saved) = saved {
             let count = self.live_reviews(&saved.meeting_id).unwrap_or(0);
             let state = saved_words(count);
             let target = saved.meeting_id.clone();
@@ -2236,7 +2969,7 @@ impl RecordingPanel {
             );
         }
         (
-            visor(kit::Face::Waiting, "Not recording", false, None, None, cx).into_any_element(),
+            visor(kit::Face::Sleep, "Not recording", false, None, None, cx).into_any_element(),
             false,
         )
     }
@@ -2849,6 +3582,7 @@ impl RecordingPanel {
         &self,
         notice: &broscribe_ipc::NotificationRequest,
         first_ask: bool,
+        compact: bool,
         cx: &Context<Self>,
     ) -> AnyElement {
         let ask = notice.is_recording_prompt();
@@ -2873,6 +3607,24 @@ impl RecordingPanel {
                 .spoken(Role::Alert, format!("{title}. {body}"))
                 .child(div().text_role(TextRole::Section).child(title))
                 .child(body)
+        } else if compact {
+            div()
+                .id(SharedString::from(format!("prompt-{id}")))
+                .flex()
+                .flex_col()
+                .gap(SPACE_2)
+                .pt(SPACE_2)
+                .border_t_1()
+                .border_color(cx.theme().border)
+                .child(crate::ui::heading(
+                    SharedString::from(format!("prompt-{id}-title")),
+                    title,
+                ))
+                .child(text_line(
+                    SharedString::from(format!("prompt-{id}-body")),
+                    Role::Label,
+                    body,
+                ))
         } else {
             kit::card(SharedString::from(format!("prompt-{id}")), cx)
                 .child(crate::ui::heading(
@@ -3228,7 +3980,9 @@ impl Render for RecordingPanel {
         if let Some(recording) = &recording
             && connected
         {
-            attention.extend(self.auto_stop_attention(recording, cx));
+            if !compact {
+                attention.extend(self.auto_stop_attention(recording, cx));
+            }
             if compact {
                 attention.extend(
                     self.health_lines(recording, true, cx)
@@ -3276,7 +4030,7 @@ impl Render for RecordingPanel {
             .flex()
             .flex_col()
             .gap(SPACE_2)
-            .when(!active, |header| {
+            .when(!active && !compact, |header| {
                 header.child(
                     div()
                         .flex()
@@ -3291,14 +4045,7 @@ impl Render for RecordingPanel {
                             let title = gpui::base::TestSupportExt::test_support(title);
                             title
                         })
-                        .child(self.compact_button(
-                            if compact {
-                                "Expand view"
-                            } else {
-                                "Compact view"
-                            },
-                            cx,
-                        )),
+                        .child(self.compact_button("Compact view", cx)),
                 )
             });
         let mut urgent_action = self.grace_pending(cx);
@@ -3306,7 +4053,7 @@ impl Render for RecordingPanel {
         let mut informational = Vec::new();
         for notice in self.notifications.read(cx).panel_notices() {
             let ask = notice.is_recording_prompt();
-            let card = self.notification_card(notice, ask && !urgent_action, cx);
+            let card = self.notification_card(notice, ask && !urgent_action, compact, cx);
             if ask || compact {
                 asks.push(card);
                 urgent_action |= ask;
@@ -3428,14 +4175,21 @@ impl Render for RecordingPanel {
                     .into_any_element(),
                 );
             }
-            let controls = self.capture_controls(&recording, cx);
             content = content
                 .when(!compact, |header| header.children(self.saving_stack(cx)))
-                .child(self.recording_visor(&recording, cx).child(controls))
+                .child(if compact {
+                    self.compact_active_visor(&recording, cx).into_any_element()
+                } else {
+                    self.recording_visor(&recording, cx)
+                        .child(self.capture_controls(&recording, cx))
+                        .into_any_element()
+                })
                 .children(self.status_for(Control::Session, &session, cx))
                 .children(self.status_for(Control::Discard, &session, cx))
                 .when(compact, |header| {
-                    header.children(self.status_for(Control::Note, &session, cx))
+                    header
+                        .children(self.status_for(Control::AutoStop, &session, cx))
+                        .children(self.status_for(Control::Note, &session, cx))
                 })
                 .when(!compact, |header| {
                     header
@@ -3464,7 +4218,7 @@ impl Render for RecordingPanel {
                 });
             let upper = content
                 .flex_none()
-                .when(self.tab == RecordingPanelTab::Details, |el| {
+                .when(!compact && self.tab == RecordingPanelTab::Details, |el| {
                     el.border_b_1().border_color(theme.border)
                 });
             header = Some(if compact || live_page || scroll_details_together {
@@ -3867,7 +4621,67 @@ impl Render for RecordingPanel {
                 );
             }
         } else {
-            if connected {
+            if compact {
+                let start_pending =
+                    self.pending(Control::Start, None) || daemon.record_start_pending();
+                let update_waiting = crate::menu::update_waiting(cx);
+                let connecting = matches!(agent_status, Some(AgentStartStatus::Connecting));
+                if connected {
+                    if update_waiting {
+                        attention.push(
+                            kit::stack()
+                                .child(kit::status_line(
+                                    "panel-update-hold",
+                                    kit::StatusKind::Attention,
+                                    crate::views::update::RECORDING_HELD,
+                                    cx,
+                                ))
+                                .child(
+                                    Button::new("panel-open-updates")
+                                        .label("Open update settings")
+                                        .small()
+                                        .outline()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.state.update(cx, |_, cx| {
+                                                cx.emit(crate::state::AppEvent::OpenSettings(
+                                                    Some(crate::state::SettingsPage::Updates),
+                                                ));
+                                            });
+                                        })),
+                                )
+                                .into_any_element(),
+                        );
+                    }
+                    let start_status = self.status_line(&ControlKey::new(Control::Start, None), cx);
+                    if start_status.is_some() || self.start_refusal.is_some() {
+                        attention.push(
+                            kit::stack()
+                                .children(start_status)
+                                .children(self.start_refusal.as_ref().and_then(|refusal| {
+                                    kit::start_recovery_button(
+                                        "panel-start-recovery",
+                                        refusal,
+                                        &self.state,
+                                    )
+                                }))
+                                .into_any_element(),
+                        );
+                    }
+                    if let (_, Some(stopped)) = self.idle_selection(model)
+                        && let Some(retry_status) =
+                            self.status_for(Control::Retry, &stopped.session_id, cx)
+                    {
+                        attention.push(retry_status);
+                    }
+                }
+                content = content.child(self.compact_idle_visor(
+                    connected,
+                    connecting,
+                    start_pending,
+                    update_waiting,
+                    cx,
+                ));
+            } else if connected {
                 let (visor, has_primary) = self.new_idle_visor(cx);
                 let start_pending =
                     self.pending(Control::Start, None) || daemon.record_start_pending();
@@ -3912,7 +4726,7 @@ impl Render for RecordingPanel {
                     if connecting {
                         kit::Face::Waiting
                     } else {
-                        kit::Face::Attention
+                        kit::Face::Failed
                     },
                     if connecting {
                         "Connecting…"
@@ -3925,7 +4739,11 @@ impl Render for RecordingPanel {
                     cx,
                 ));
             }
-            header = Some(content.flex_none().border_b_1().border_color(theme.border));
+            header = Some(
+                content
+                    .flex_none()
+                    .when(!compact, |el| el.border_b_1().border_color(theme.border)),
+            );
             content = div()
                 .id("panel-idle-body")
                 .w_full()
@@ -4011,33 +4829,24 @@ impl Render for RecordingPanel {
         // Where the window system leaves decorations to the app: the
         // title, which moves the window, and Close, never minimise
         // (design §4).
-        let theme = cx.theme();
         let panel = cx.weak_entity();
         let restore_size = self.compact_height.is_some();
+        if !compact
+            && (restore_size || window.viewport_size().height < px(crate::ui_state::PANEL_MIN.1))
+        {
+            window.defer(cx, move |window, cx| {
+                let _ = panel.update(cx, |panel, cx| panel.size_for_layout(px(0.), window, cx));
+            });
+        }
+        let theme = cx.theme();
         let root = div()
-            .on_children_prepainted(move |bounds, window, cx| {
-                if !compact
-                    && !restore_size
-                    && window.viewport_size().height >= px(crate::ui_state::PANEL_MIN.1)
-                {
-                    return;
-                }
-                let chrome = crate::ui::chrome::panel_chrome_height(window);
-                let height = bounds
-                    .iter()
-                    .fold(chrome, |height, bounds| height + bounds.size.height);
-                let panel = panel.clone();
-                window.defer(cx, move |window, cx| {
-                    let _ = panel.update(cx, |panel, cx| panel.size_for_layout(height, window, cx));
-                });
-            })
             .id("recording-panel")
             .role(Role::Main)
             .aria_label("Recording controls")
             .size_full()
             .flex()
             .flex_col()
-            .bg(crate::ui::brand::brand(cx).chrome)
+            .bg(theme.popover)
             .text_color(theme.foreground)
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 if this.tab == RecordingPanelTab::Details
@@ -4080,12 +4889,11 @@ impl Render for RecordingPanel {
                 }))
             });
         // The compact panel scrolls as a whole.
-        let root = kit::ScrollArea::from_div(root)
-            .scrolls(compact)
-            .children(command_notice);
+        let root = kit::ScrollArea::from_div(root).scrolls(compact);
         let attention = (!attention.is_empty()).then(|| {
-            kit::scroll_y("panel-attention")
-                .scrolls(!live_page && !scroll_details_together)
+            let colours = crate::ui::brand::brand(cx);
+            let card = kit::scroll_y("panel-attention")
+                .scrolls(!compact && !live_page && !scroll_details_together)
                 .debug_selector(|| "panel-attention".into())
                 .role(Role::Group)
                 .aria_label("Needs attention")
@@ -4093,21 +4901,69 @@ impl Render for RecordingPanel {
                 .flex_col()
                 .flex_none()
                 .gap(SPACE_2)
-                .px_4()
-                .py(SPACE_2)
-                .when(compact, |el| el.max_h(gpui::rems(10.)))
-                .when(!compact && !live_page && !scroll_details_together, |el| {
-                    el.max_h(gpui::relative(0.3))
-                })
-                .border_b_1()
-                .border_color(theme.border)
+                .when_else(
+                    compact,
+                    |el| {
+                        el.px(kit::SPACE_3)
+                            .py(SPACE_2)
+                            .rounded(kit::RADIUS_CARD)
+                            .bg(colours.visor)
+                            .text_color(colours.visor_foreground)
+                            .border_1()
+                            .border_color(colours.visor_rim)
+                            .shadow(colours.card_shadow())
+                    },
+                    |el| {
+                        el.px_4()
+                            .py(SPACE_2)
+                            .border_b_1()
+                            .border_color(theme.border)
+                            .when(!live_page && !scroll_details_together, |el| {
+                                el.max_h(gpui::relative(0.3))
+                            })
+                    },
+                )
                 .child(
                     crate::ui::heading("panel-attention-heading", "Needs attention")
                         .text_role(TextRole::Label),
                 )
-                .children(attention)
+                .children(attention);
+            if compact {
+                div()
+                    .flex_none()
+                    .px(SPACE_2)
+                    .pb(SPACE_2)
+                    .child(card)
+                    .into_any_element()
+            } else {
+                card.into_any_element()
+            }
         });
-        let root = if live_page || scroll_details_together {
+        let root = if compact {
+            let panel = cx.weak_entity();
+            root.child(
+                div()
+                    .w_full()
+                    .flex_none()
+                    .flex()
+                    .flex_col()
+                    .on_children_prepainted(move |bounds, window, cx| {
+                        let chrome =
+                            crate::ui::chrome::panel_chrome_height(window) + kit::RING_OUTSET * 2.;
+                        let height = bounds
+                            .iter()
+                            .fold(chrome, |height, bounds| height + bounds.size.height);
+                        let panel = panel.clone();
+                        window.defer(cx, move |window, cx| {
+                            let _ = panel
+                                .update(cx, |panel, cx| panel.size_for_layout(height, window, cx));
+                        });
+                    })
+                    .children(command_notice)
+                    .children(header)
+                    .children(attention),
+            )
+        } else if live_page || scroll_details_together {
             // On a short page the note controls follow the roster inside the
             // scroll area. At regular heights they stay at the window edge.
             let scrolling_footer = if short { footer.take() } else { None };
@@ -4116,7 +4972,7 @@ impl Render for RecordingPanel {
             } else {
                 ("live-page-scroll", &self.live_scroll)
             };
-            root.child(
+            root.children(command_notice).child(
                 div()
                     .relative()
                     .flex_1()
@@ -4140,7 +4996,8 @@ impl Render for RecordingPanel {
                     .vertical_scrollbar(scroll),
             )
         } else {
-            root.children(header)
+            root.children(command_notice)
+                .children(header)
                 .children(attention)
                 .children(content.map(|content| {
                     if details_page {

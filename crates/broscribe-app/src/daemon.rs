@@ -331,6 +331,11 @@ impl LiveMeters {
     pub fn levels(&self) -> [i16; 2] {
         self.levels
     }
+
+    /// Capture state for Me, then Others.
+    pub(crate) fn states(&self) -> [crate::ui::kit::MeterState; 2] {
+        self.states
+    }
 }
 impl Render for LiveMeters {
     /// The two tracks as separate labelled meters (never one combined meter),

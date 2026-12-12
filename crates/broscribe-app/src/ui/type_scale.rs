@@ -81,6 +81,15 @@ pub(super) fn visor_art_text<T: Styled>(element: T) -> T {
         .line_height(rems(0.625))
 }
 
+/// The mouth glyph of the compact floating-pill visor face.
+pub(super) fn compact_visor_art_text<T: Styled>(element: T) -> T {
+    element
+        .font_family(fonts::SANS)
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_size(rems(0.375))
+        .line_height(rems(0.4375))
+}
+
 /// The `"Bro_"` artwork text scaled cleanly inside `bro_face`.
 pub(super) fn bro_art_text<T: Styled>(element: T, size: gpui::Pixels) -> T {
     element

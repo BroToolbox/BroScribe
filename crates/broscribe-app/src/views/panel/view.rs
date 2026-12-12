@@ -2,7 +2,7 @@
 //! without owning the agent requests or their fences.
 
 mod render;
-pub(super) use render::TranscriptView;
+pub(super) use render::{CompactLiveMeters, TranscriptView};
 
 use super::*;
 use crate::launch::AgentStartStatus;
@@ -243,6 +243,10 @@ impl RecordingPanel {
             .config()
             .app
             .hide_controls_from_screen_sharing;
+        let compact_meters = {
+            let meters = daemon.read(cx).meters().clone();
+            cx.new(|cx| CompactLiveMeters::new(meters, cx))
+        };
         let mut this = Self {
             tab: RecordingPanelTab::default(),
             compact: false,
@@ -250,6 +254,7 @@ impl RecordingPanel {
             compact_height: None,
             expanded_height: window.viewport_size().height,
             compact_focus: cx.focus_handle(),
+            compact_meters,
             other_recordings_anchor: gpui::ScrollAnchor::for_handle(details_scroll.clone()),
             notice_anchor: gpui::ScrollAnchor::for_handle(details_scroll.clone()),
             details_scroll,
@@ -501,7 +506,7 @@ impl RecordingPanel {
             let target = height
                 .min(available)
                 .min(self.expanded_height)
-                .max(px(160.))
+                .max(px(COMPACT_MIN_HEIGHT))
                 .ceil();
             if self.compact_height.replace(target) == Some(target) {
                 return;
