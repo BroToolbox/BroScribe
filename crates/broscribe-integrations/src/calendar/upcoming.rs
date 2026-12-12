@@ -16,8 +16,8 @@ use serde::{Deserialize, Serialize};
 
 use super::{Attendee, CalendarCache, CalendarEvent};
 use crate::{
-    Capability, IntegrationError, IntegrationId, Result,
-    store::{read_json_opt, write_json_private},
+    Capability, IntegrationId, Result,
+    store::{read_json_opt, remove_file_if_exists, write_json_private},
 };
 
 pub const UPCOMING_DEFAULT: usize = 10;
@@ -198,24 +198,52 @@ pub struct EventPolicyChoice {
     pub explicit_override: bool,
 }
 
-/// Files written before explicit overrides hold the bare policy string.
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum StoredPolicy {
-    Choice(EventPolicyChoice),
-    Legacy(EventRecordingPolicy),
+/// Files written before explicit overrides hold the bare policy string;
+/// new files hold `{policy, explicit_override}`. Anything else (such as a
+/// positional JSON array) is rejected so callers fail closed.
+struct StoredPolicy(EventPolicyChoice);
+
+impl<'de> Deserialize<'de> for StoredPolicy {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = StoredPolicy;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a recording policy string or {policy, explicit_override} object")
+            }
+
+            fn visit_str<E: serde::de::Error>(
+                self,
+                value: &str,
+            ) -> std::result::Result<Self::Value, E> {
+                let policy = EventRecordingPolicy::deserialize(
+                    serde::de::value::StrDeserializer::<E>::new(value),
+                )?;
+                Ok(StoredPolicy(EventPolicyChoice {
+                    policy,
+                    explicit_override: false,
+                }))
+            }
+
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                map: M,
+            ) -> std::result::Result<Self::Value, M::Error> {
+                EventPolicyChoice::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+                    .map(StoredPolicy)
+            }
+        }
+
+        deserializer.deserialize_any(Visitor)
+    }
 }
 
 pub fn event_policy(data_dir: &Path, id: &str) -> Result<Option<EventPolicyChoice>> {
-    Ok(
-        read_json_opt::<StoredPolicy>(&policy_path(data_dir, id)?)?.map(|stored| match stored {
-            StoredPolicy::Choice(choice) => choice,
-            StoredPolicy::Legacy(policy) => EventPolicyChoice {
-                policy,
-                explicit_override: false,
-            },
-        }),
-    )
+    Ok(read_json_opt::<StoredPolicy>(&policy_path(data_dir, id)?)?.map(|stored| stored.0))
 }
 
 pub fn set_event_policy(
@@ -235,13 +263,7 @@ pub fn set_event_policy(
 
 /// Return the occurrence to the app rule. Clearing nothing is not an error.
 pub fn clear_event_policy(data_dir: &Path, id: &str) -> Result<()> {
-    let path = policy_path(data_dir, id)?;
-    match std::fs::remove_file(&path) {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-            Err(IntegrationError::io(&path, error))
-        }
-        _ => Ok(()),
-    }
+    remove_file_if_exists(&policy_path(data_dir, id)?)
 }
 
 /// Unique matches only. A supplied email takes priority; a name or alias alone
@@ -439,6 +461,9 @@ mod tests {
         assert_eq!(event_policy(data.path(), &id).unwrap(), None);
         clear_event_policy(data.path(), &id).unwrap();
         std::fs::write(&path, "not json").unwrap();
+        assert!(event_policy(data.path(), &id).is_err());
+        // A positional JSON array must not deserialize as an explicit override.
+        std::fs::write(&path, r#"["auto",true]"#).unwrap();
         assert!(event_policy(data.path(), &id).is_err());
     }
 }

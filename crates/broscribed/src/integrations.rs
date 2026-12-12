@@ -2947,7 +2947,7 @@ mod tests {
             let error = daemon
                 .handle(Request::new(Call::CalendarPolicy {
                     event_id: event_id.clone(),
-                    policy: Some(policy),
+                    policy,
                     explicit_override: true,
                 }))
                 .await
@@ -2957,10 +2957,8 @@ mod tests {
         }
         assert_eq!(event_policy(&data, &event_id).unwrap(), None);
         let error = daemon
-            .handle(Request::new(Call::CalendarPolicy {
+            .handle(Request::new(Call::CalendarPolicyClear {
                 event_id: event_id.clone(),
-                policy: None,
-                explicit_override: true,
             }))
             .await
             .outcome
@@ -2969,7 +2967,7 @@ mod tests {
         daemon
             .handle(Request::new(Call::CalendarPolicy {
                 event_id: later_id.clone(),
-                policy: Some(EventRecordingPolicy::Never),
+                policy: EventRecordingPolicy::Never,
                 explicit_override: true,
             }))
             .await
@@ -3130,7 +3128,7 @@ mod tests {
                 daemon
                     .handle(Request::new(Call::CalendarPolicy {
                         event_id: zero_length_id,
-                        policy: Some(choice),
+                        policy: choice,
                         explicit_override: false,
                     }))
                     .await
@@ -3163,7 +3161,7 @@ mod tests {
             let saved = daemon
                 .handle(Request::new(Call::CalendarPolicy {
                     event_id: id.clone(),
-                    policy: Some(choice),
+                    policy: choice,
                     // An older caller: the choice can only lower the app rule.
                     explicit_override: false,
                 }))
@@ -3234,6 +3232,12 @@ mod tests {
         for (app_setting, choice, expected, label) in [
             (
                 "off",
+                EventRecordingPolicy::Auto,
+                DetectState::Active,
+                "Will record automatically",
+            ),
+            (
+                "off",
                 EventRecordingPolicy::Ask,
                 DetectState::Asking,
                 "Will ask before recording",
@@ -3257,10 +3261,15 @@ mod tests {
             let id = event.recording_policy_id().unwrap();
             let daemon = calendar_policy_daemon(tmp.path(), Arc::new(accounts), app_setting);
             let call = |policy, explicit_override| {
-                Request::new(Call::CalendarPolicy {
-                    event_id: id.clone(),
-                    policy,
-                    explicit_override,
+                Request::new(match policy {
+                    Some(policy) => Call::CalendarPolicy {
+                        event_id: id.clone(),
+                        policy,
+                        explicit_override,
+                    },
+                    None => Call::CalendarPolicyClear {
+                        event_id: id.clone(),
+                    },
                 })
             };
             let agenda = || async {
@@ -3326,8 +3335,9 @@ mod tests {
                 )
                 .0,
                 PolicyChoice::Override(match choice {
+                    EventRecordingPolicy::Auto => Policy::Auto,
+                    EventRecordingPolicy::Ask => Policy::Ask,
                     EventRecordingPolicy::Never => Policy::Off,
-                    _ => Policy::Ask,
                 })
             );
 
@@ -3376,13 +3386,153 @@ mod tests {
                 call(None, true),
             ] {
                 let outcome = daemon.handle(request).await.outcome;
-                if expected == DetectState::Asking {
+                if matches!(expected, DetectState::Asking | DetectState::Active) {
                     assert_eq!(outcome.unwrap_err().code, "already_detected");
                 } else {
                     outcome.unwrap();
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn calendar_unreadable_config_caps_explicit_auto_at_ask_and_recovers() {
+        use broscribe_core::calendar::EventRecordingPolicy;
+        use broscribe_detect::{DetectState, FakeClock};
+        use broscribe_integrations::upcoming::UpcomingCalendar;
+        use broscribe_ipc::{Call, Request};
+        use broscribe_platform::fakes::{FakeMicUsageMonitor, FakeWindowInspector};
+        use chrono::{TimeDelta, Utc};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let starts = Utc::now() + TimeDelta::minutes(2);
+        let account = remote_ref('a');
+        let mut accounts = remote_fixture(starts);
+        accounts.allow_google_authority = true;
+        let event = &mut accounts.caches.get_mut(&account).unwrap().events[0];
+        event.occurrence_id = Some(starts.to_rfc3339());
+        event.app = Some("teams".into());
+        let id = event.recording_policy_id().unwrap();
+        let daemon = calendar_policy_daemon(tmp.path(), Arc::new(accounts), "off");
+        daemon
+            .start_detection(
+                Box::new(FakeMicUsageMonitor::new(vec![
+                    broscribe_platform::MicUser {
+                        pid: 42,
+                        bundle_id: Some("com.microsoft.teams2".into()),
+                        ..Default::default()
+                    },
+                ])),
+                Box::new(FakeWindowInspector::default()),
+                Box::new(FakeClock::new()),
+            )
+            .unwrap();
+
+        std::fs::write(data.join("config.toml"), "[broken\n").unwrap();
+        daemon
+            .handle(Request::new(Call::DetectReload))
+            .await
+            .outcome
+            .unwrap();
+
+        let saved = daemon
+            .handle(Request::new(Call::CalendarPolicy {
+                event_id: id.clone(),
+                policy: EventRecordingPolicy::Auto,
+                explicit_override: true,
+            }))
+            .await
+            .outcome
+            .unwrap();
+        assert_eq!(saved["effective_policy"], "ask");
+        assert_eq!(saved["policy_label"], "Will ask before recording");
+
+        let agenda: UpcomingCalendar = serde_json::from_value(
+            daemon
+                .handle(Request::new(Call::CalendarUpcoming {
+                    limit: 10,
+                    library: None,
+                }))
+                .await
+                .outcome
+                .unwrap(),
+        )
+        .unwrap();
+        let item = agenda
+            .events
+            .iter()
+            .find(|event| event.event_id.as_deref() == Some(id.as_str()))
+            .unwrap();
+        assert_eq!(item.effective_policy, Some(EventRecordingPolicy::Ask));
+
+        crate::detection::tick(&daemon).await;
+        assert_eq!(
+            lock(&daemon.shared.detector)
+                .as_ref()
+                .unwrap()
+                .state("teams"),
+            DetectState::Asking
+        );
+
+        std::fs::write(
+            data.join("config.toml"),
+            "[detect.policies]\nteams = \"off\"\n",
+        )
+        .unwrap();
+        daemon
+            .handle(Request::new(Call::DetectReload))
+            .await
+            .outcome
+            .unwrap();
+        let recovered: UpcomingCalendar = serde_json::from_value(
+            daemon
+                .handle(Request::new(Call::CalendarUpcoming {
+                    limit: 10,
+                    library: None,
+                }))
+                .await
+                .outcome
+                .unwrap(),
+        )
+        .unwrap();
+        let item = recovered
+            .events
+            .iter()
+            .find(|event| event.event_id.as_deref() == Some(id.as_str()))
+            .unwrap();
+        assert_eq!(item.effective_policy, Some(EventRecordingPolicy::Auto));
+    }
+
+    #[tokio::test]
+    async fn calendar_policy_rejects_missing_policy_without_clearing_saved_never() {
+        use broscribe_core::calendar::EventRecordingPolicy;
+        use broscribe_integrations::upcoming::{event_policy, set_event_policy};
+        use broscribe_ipc::Call;
+        use chrono::{TimeDelta, Utc};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let starts = Utc::now() + TimeDelta::minutes(2);
+        let account = remote_ref('a');
+        let mut accounts = remote_fixture(starts);
+        accounts.allow_google_authority = true;
+        let event = &mut accounts.caches.get_mut(&account).unwrap().events[0];
+        event.occurrence_id = Some(starts.to_rfc3339());
+        event.app = Some("teams".into());
+        let id = event.recording_policy_id().unwrap();
+        let _daemon = calendar_policy_daemon(tmp.path(), Arc::new(accounts), "auto");
+        set_event_policy(&data, &id, EventRecordingPolicy::Never, true).unwrap();
+
+        let malformed = serde_json::json!({
+            "method": "calendar.policy",
+            "params": { "event_id": id }
+        });
+        assert!(serde_json::from_value::<Call>(malformed).is_err());
+        assert_eq!(
+            event_policy(&data, &id).unwrap().map(|c| c.policy),
+            Some(EventRecordingPolicy::Never)
+        );
     }
 
     #[tokio::test]

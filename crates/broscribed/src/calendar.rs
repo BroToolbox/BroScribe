@@ -1,4 +1,5 @@
-//! Serve the agenda from authority-checked local copies and cap new detections.
+//! Serve the agenda from authority-checked local copies and apply
+//! per-occurrence recording policies to new detections.
 
 use std::{cell::OnceCell, collections::BTreeMap, path::Path};
 
@@ -156,6 +157,7 @@ struct AppPolicy {
     configured: Policy,
     /// The rule's cap while window titles are unreadable, when titles matter.
     without_title: Option<Policy>,
+    config_unreadable: bool,
     detected_at: Option<DateTime<Utc>>,
 }
 
@@ -163,6 +165,7 @@ fn app_policies(detector: Option<&Detector>) -> BTreeMap<String, AppPolicy> {
     let Some(detector) = detector else {
         return BTreeMap::new();
     };
+    let config_unreadable = detector.config_unreadable();
     let now = detector.reading().wall;
     let observed = detector.last_observation().filter(|last| {
         now.duration_since(last.at.wall)
@@ -190,6 +193,7 @@ fn app_policies(detector: Option<&Detector>) -> BTreeMap<String, AppPolicy> {
                 AppPolicy {
                     configured,
                     without_title,
+                    config_unreadable,
                     detected_at,
                 },
             ))
@@ -217,8 +221,16 @@ fn describe_policy(
     let detected = facts.detected_at.is_some_and(matching);
 
     // An explicit choice replaces the app rule; a legacy one only lowers it.
+    // An unreadable config.toml still keeps overrides from auto-starting.
     let maximum = match chosen {
-        Some(choice) if choice.explicit_override => to_detection(choice.policy),
+        Some(choice) if choice.explicit_override => {
+            let decided = to_detection(choice.policy);
+            if facts.config_unreadable {
+                decided.min(Policy::Ask)
+            } else {
+                decided
+            }
+        }
         _ => facts.configured.min(to_detection(desired)),
     };
     let minimum = maximum.min(facts.without_title.unwrap_or(maximum));
@@ -498,6 +510,7 @@ mod prop_tests {
         fn prop_describe_policy_respects_app_cap_and_title_dependence(
             configured in policy_strategy(),
             without_title in proptest::option::of(policy_strategy()),
+            config_unreadable in any::<bool>(),
             chosen in proptest::option::of(event_choice_strategy()),
             has_conflict_copy in any::<bool>(),
             has_stable_id in any::<bool>(),
@@ -530,6 +543,7 @@ mod prop_tests {
                 AppPolicy {
                     configured,
                     without_title,
+                    config_unreadable,
                     detected_at: None,
                 },
             );
@@ -545,7 +559,12 @@ mod prop_tests {
                 prop_assert_eq!(policy, Some(desired));
                 let explicit = chosen.is_some_and(|c| c.explicit_override);
                 let decided = if explicit {
-                    to_detection(desired)
+                    let chosen_policy = to_detection(desired);
+                    if config_unreadable {
+                        chosen_policy.min(Policy::Ask)
+                    } else {
+                        chosen_policy
+                    }
                 } else {
                     configured.min(to_detection(desired))
                 };
@@ -553,8 +572,10 @@ mod prop_tests {
                 let uniquely_matched = has_stable_id && !has_conflict_copy;
                 if uniquely_matched && min_without == decided {
                     prop_assert_eq!(effective, Some(from_detection(decided)));
-                    // Only an explicit choice can exceed the configured app policy.
+                    // Only an explicit choice can exceed the configured app policy,
+                    // and unreadable config still caps it at Ask.
                     prop_assert!(explicit || to_detection(effective.unwrap()) <= configured);
+                    prop_assert!(!(config_unreadable && explicit && effective == Some(EventPolicy::Auto)));
                 } else {
                     prop_assert_eq!(effective, None);
                 }

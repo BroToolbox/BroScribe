@@ -168,6 +168,10 @@ impl Detector {
             .reclassify(&self.rules, &self.policies, recording)
     }
 
+    pub fn config_unreadable(&self) -> bool {
+        self.machine.config_unreadable()
+    }
+
     pub fn state(&self, app_id: &str) -> DetectState {
         self.machine.state(app_id)
     }

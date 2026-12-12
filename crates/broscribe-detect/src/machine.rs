@@ -97,6 +97,11 @@ struct Pending {
 #[derive(Clone, Debug)]
 enum AppState {
     Idle,
+    /// An `Off` app held the mic, stayed `Off` after sampling its occurrence
+    /// once, and waits for release before sampling again. Reports `Idle` publicly.
+    OffHeld {
+        released_at: Option<Instant>,
+    },
     Asking {
         released_at: Option<Instant>,
         pending: Pending,
@@ -118,7 +123,7 @@ enum AppState {
 impl AppState {
     fn public(&self) -> DetectState {
         match self {
-            AppState::Idle => DetectState::Idle,
+            AppState::Idle | AppState::OffHeld { .. } => DetectState::Idle,
             AppState::Asking { .. } => DetectState::Asking,
             AppState::Active { .. } => DetectState::Active,
             AppState::Ignored { .. } => DetectState::Ignored,
@@ -225,6 +230,10 @@ impl DetectionMachine {
     /// `config.toml` does not load. Set before applying the policies.
     pub fn set_config_unreadable(&mut self, unreadable: bool) {
         self.config_unreadable = unreadable;
+    }
+
+    pub fn config_unreadable(&self) -> bool {
+        self.config_unreadable
     }
 
     /// The state of one app (`Idle` for apps never seen).
@@ -352,6 +361,21 @@ impl DetectionMachine {
             else {
                 continue;
             };
+            if matches!(state, AppState::OffHeld { .. }) {
+                let base = effective_policy(
+                    rule,
+                    Policies {
+                        overrides,
+                        config_unreadable,
+                    },
+                    false,
+                    None,
+                );
+                if base != Policy::Off {
+                    *state = AppState::Idle;
+                }
+                continue;
+            }
             let asking = matches!(state, AppState::Asking { .. });
             let (AppState::Active {
                 released_at,
@@ -500,9 +524,13 @@ fn advance(
             let policy = effective_policy(rule, policies, titles_unknown, sample.as_ref());
             // An app that is off stays quiet unless the occurrence lifts it; a
             // calendar `never` over an active app ends in `Ignored` below.
+            // Recording `OffHeld` prevents re-polling the calendar every second
+            // (and prevents a later window edge from starting recording) until the
+            // mic is released.
             if policy == Policy::Off
                 && effective_policy(rule, policies, titles_unknown, None) == Policy::Off
             {
+                *state = AppState::OffHeld { released_at: None };
                 return None;
             }
             let pending = Pending {
@@ -546,6 +574,14 @@ fn advance(
                     Some(event)
                 }
             }
+        }
+        AppState::OffHeld { released_at } => {
+            if let Some(released) = released_for(released_at, sighting.should_start(), now)
+                && released >= timing.mic_release_debounce
+            {
+                *state = AppState::Idle;
+            }
+            None
         }
         AppState::Active { released_at, .. } => {
             let released = released_for(released_at, sighting.mic_held, now)?;
@@ -1118,10 +1154,91 @@ mod tests {
             false,
         );
         assert_eq!(tl.machine.state("zoom"), DetectState::Active);
-        // The app rule stays off, then asks: the occurrence choice decides.
+        // A policy reload keeps an explicit override above, then asks:
+        // the occurrence choice decides.
         for app_policy in [Policy::Off, Policy::Ask] {
             assert!(reclassify(&mut tl, &[("zoom", app_policy)], None).is_empty());
             assert_eq!(tl.machine.state("zoom"), DetectState::Active);
         }
+    }
+
+    #[test]
+    fn off_app_samples_calendar_once_per_hold_and_never_starts_at_window_edge() {
+        use std::cell::Cell;
+        let mut tl = Timeline::new();
+        tl.overrides.insert("teams".into(), Policy::Off);
+        let calls = Cell::new(0usize);
+        let poll =
+            |tl: &mut Timeline, secs: u64, mic: Option<Sighting>, choice: Option<PolicyChoice>| {
+                let map = mic
+                    .map(|s| BTreeMap::from([("teams".to_owned(), s)]))
+                    .unwrap_or_default();
+                tl.machine.step_with_event_policy(
+                    tl.t0 + S * secs as u32,
+                    &tl.rules,
+                    &tl.overrides,
+                    &map,
+                    |_| {
+                        calls.set(calls.get() + 1);
+                        choice.map(|choice| PolicySample {
+                            choice,
+                            occurrence_id: Some("synthetic-occ".into()),
+                            detected_at: SystemTime::UNIX_EPOCH,
+                        })
+                    },
+                )
+            };
+        // First poll samples once; polls 2..10 stay Idle without re-sampling even
+        // if an occurrence with explicit `Auto` enters its 5-min window mid-call.
+        for secs in 0..10 {
+            let choice = (secs >= 5).then_some(PolicyChoice::Override(Policy::Auto));
+            let events = poll(&mut tl, secs, Some(held(TitleState::NotRequired)), choice);
+            assert!(events.is_empty(), "sec {secs}: {events:?}");
+            assert_eq!(tl.machine.state("teams"), DetectState::Idle);
+        }
+        assert_eq!(calls.get(), 1);
+        assert!(!tl.machine.has_open_apps());
+
+        // Releasing past debounce resets back to Idle, so a new call samples fresh
+        // (and respects an explicit Override(Off) with one sample too).
+        for secs in 10..=35 {
+            assert!(poll(&mut tl, secs, None, None).is_empty());
+        }
+        let events = poll(
+            &mut tl,
+            36,
+            Some(held(TitleState::NotRequired)),
+            Some(PolicyChoice::Override(Policy::Off)),
+        );
+        assert!(events.is_empty());
+        assert_eq!(calls.get(), 2);
+        assert!(
+            poll(
+                &mut tl,
+                37,
+                Some(held(TitleState::NotRequired)),
+                Some(PolicyChoice::Override(Policy::Auto)),
+            )
+            .is_empty()
+        );
+        assert_eq!(calls.get(), 2);
+    }
+
+    #[test]
+    fn off_held_app_rearms_when_app_rule_upgrades_to_auto() {
+        let mut tl = Timeline::new();
+        tl.overrides.insert("teams".into(), Policy::Off);
+        let map = BTreeMap::from([("teams".to_owned(), held(TitleState::NotRequired))]);
+        assert!(
+            tl.machine
+                .step_with_event_policy(tl.t0, &tl.rules, &tl.overrides, &map, |_| None)
+                .is_empty()
+        );
+        // Upgrading the app rule clears OffHeld so the next poll detects it.
+        assert!(reclassify(&mut tl, &[("teams", Policy::Auto)], None).is_empty());
+        let events =
+            tl.machine
+                .step_with_event_policy(tl.t0 + S, &tl.rules, &tl.overrides, &map, |_| None);
+        assert!(matches!(&events[..], [DetectEvent::MeetingDetected { .. }]));
     }
 }

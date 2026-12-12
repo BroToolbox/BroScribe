@@ -4687,10 +4687,15 @@ fn calendar_policy_sends_explicit_choices_and_default_clears() {
     let server = fake_agent(
         &deps,
         vec![
-            (call(Some(Choice::Auto)), Ok(saved.clone())),
-            (call(Some(Choice::Ask)), Ok(saved.clone())),
-            (call(Some(Choice::Never)), Ok(saved.clone())),
-            (call(None), Ok(saved.clone())),
+            (call(Choice::Auto), Ok(saved.clone())),
+            (call(Choice::Ask), Ok(saved.clone())),
+            (call(Choice::Never), Ok(saved.clone())),
+            (
+                Call::CalendarPolicyClear {
+                    event_id: event.clone(),
+                },
+                Ok(saved.clone()),
+            ),
         ],
     );
     for word in ["auto", "ask", "never", "default"] {

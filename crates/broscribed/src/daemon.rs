@@ -1463,9 +1463,12 @@ impl Daemon {
                 explicit_override,
             } => {
                 blocking(move || {
-                    crate::calendar::set_policy(&s, &event_id, policy, explicit_override)
+                    crate::calendar::set_policy(&s, &event_id, Some(policy), explicit_override)
                 })
                 .await
+            }
+            Call::CalendarPolicyClear { event_id } => {
+                blocking(move || crate::calendar::set_policy(&s, &event_id, None, true)).await
             }
             Call::AudioCheck { seconds } => {
                 blocking(move || crate::audio_check::run(&s, seconds)).await

@@ -1054,7 +1054,7 @@ mod cases {
             matches!(
                 calls.as_slice(),
                 [Call::CalendarUpcoming { library: Some(_), limit: 4 },
-                 Call::CalendarPolicy { event_id: id, policy: Some(super::super::EventRecordingPolicy::Ask), explicit_override: true },
+                 Call::CalendarPolicy { event_id: id, policy: super::super::EventRecordingPolicy::Ask, explicit_override: true },
                  Call::CalendarUpcoming { .. }]
                  if id == &event_id
             ),
@@ -1195,7 +1195,7 @@ mod cases {
         assert!(agent.calls.lock().unwrap().iter().any(|call| matches!(
             call,
             Call::CalendarPolicy {
-                policy: Some(super::super::EventRecordingPolicy::Auto),
+                policy: super::super::EventRecordingPolicy::Auto,
                 explicit_override: true,
                 ..
             }
