@@ -71,6 +71,9 @@ impl Surface {
         self.toolbar.update(cx, |toolbar, cx| {
             if &toolbar.route != route {
                 toolbar.route = route.clone();
+                toolbar.feedback = None;
+                toolbar.feedback_details = None;
+                toolbar.keep_open_for_removal = false;
                 toolbar.popover.dismiss(window, cx);
                 cx.notify();
             }

@@ -342,7 +342,7 @@ pub struct MainWindow {
     deps: SetupDeps,
     library: Entity<LibraryView>,
     meeting: Option<(MeetingId, Entity<MeetingView>)>,
-    retry_confirmations: VecDeque<(MeetingId, Option<serde_json::Value>)>,
+    retry_confirmations: VecDeque<(MeetingId, Option<serde_json::Value>, Option<u64>)>,
     recording_confirmation_results: VecDeque<(String, MeetingWriteResult)>,
     meeting_subscriptions: Option<[Subscription; 2]>,
     library_index_banner: crate::views::library::IndexBannerState,
@@ -530,25 +530,36 @@ impl MainWindow {
                 &state,
                 window,
                 |this, _, event: &crate::state::AppEvent, window, cx| {
-                    if let crate::state::AppEvent::ConfirmRetriedDeletion { id, recording_plan } =
-                        event
+                    if let crate::state::AppEvent::ConfirmRetriedDeletion {
+                        id,
+                        recording_plan,
+                        activity_visit,
+                    } = event
                     {
                         let fence = recording_plan
                             .as_ref()
                             .and_then(|plan| plan["recording_fence"].as_str());
-                        if !this.retry_confirmations.iter().any(|(queued_id, queued)| {
-                            queued_id == id
-                                && queued
-                                    .as_ref()
-                                    .and_then(|plan| plan["recording_fence"].as_str())
-                                    == fence
-                        }) && !this.meeting.as_ref().is_some_and(|(shown, view)| {
-                            shown == id
-                                && fence.is_some()
-                                && view.read(cx).recording_confirmation_fence() == fence
-                        }) {
-                            this.retry_confirmations
-                                .push_back((id.clone(), recording_plan.clone()));
+                        if !this
+                            .retry_confirmations
+                            .iter()
+                            .any(|(queued_id, queued, _)| {
+                                queued_id == id
+                                    && queued
+                                        .as_ref()
+                                        .and_then(|plan| plan["recording_fence"].as_str())
+                                        == fence
+                            })
+                            && !this.meeting.as_ref().is_some_and(|(shown, view)| {
+                                shown == id
+                                    && fence.is_some()
+                                    && view.read(cx).recording_confirmation_fence() == fence
+                            })
+                        {
+                            this.retry_confirmations.push_back((
+                                id.clone(),
+                                recording_plan.clone(),
+                                *activity_visit,
+                            ));
                             cx.notify();
                         }
                     }
@@ -2417,7 +2428,15 @@ impl Render for MainWindow {
                     if window.has_active_dialog(cx) {
                         return;
                     }
-                    let Some((id, plan)) = this.retry_confirmations.front().cloned() else {
+                    while let Some((_, _, Some(visit))) = this.retry_confirmations.front() {
+                        let same_visit = matches!(this.state.read(cx).route(), Route::Activity)
+                            && this.state.read(cx).route_visit() == *visit;
+                        if same_visit {
+                            break;
+                        }
+                        this.retry_confirmations.pop_front();
+                    }
+                    let Some((id, plan, _)) = this.retry_confirmations.front().cloned() else {
                         return;
                     };
                     if this.state.read(cx).route().selected_meeting() != Some(&id) {
@@ -3693,11 +3712,27 @@ pub fn main_window_command(
                     });
                 }
                 AppCommand::ActionItems => {
+                    if this.sidebar_open_narrow {
+                        this.toggle_sidebar(true, window, cx);
+                    }
                     this.state
                         .update(cx, |state, cx| state.navigate(Route::Actions, cx));
                     let view = cx.weak_entity();
                     window.on_next_frame(move |window, cx| {
-                        let _ = view.update(cx, |this, cx| this.content_focus.focus(window, cx));
+                        let _ = view.update(cx, |this, cx| {
+                            let dialog_open = window.root::<Root>().flatten().is_some()
+                                && window.has_active_dialog(cx);
+                            if matches!(this.state.read(cx).route(), Route::Actions)
+                                && !dialog_open
+                                && !this
+                                    .toolbar_search
+                                    .read(cx)
+                                    .focus_handle(cx)
+                                    .is_focused(window)
+                            {
+                                this.content_focus.focus(window, cx);
+                            }
+                        });
                     });
                 }
                 AppCommand::Today
@@ -10341,7 +10376,22 @@ mod tests {
         state.update(visual, |state, cx| state.refresh_activity(cx));
         visual.run_until_parked();
 
-        kit::dialog_gate::click(visual, "job-dismiss", Role::Button);
+        kit::dialog_gate::draw(visual);
+        let center = visual.update(|window, _| {
+            gpui::base::test_support::snapshots(window)
+                .into_iter()
+                .find(|node| {
+                    node.role() == Some(Role::Button)
+                        && node
+                            .path()
+                            .last()
+                            .is_some_and(|part| part.to_string() == "job-dismiss")
+                })
+                .expect("missing Button job-dismiss")
+                .bounds()
+                .center()
+        });
+        visual.simulate_click(center, gpui::Modifiers::none());
         state.update(visual, |state, cx| state.navigate(Route::Today, cx));
         visual.update(|window, cx| {
             let today_focus = main.read(cx).content_focus.clone();
@@ -10351,9 +10401,21 @@ mod tests {
         visual.update(|window, cx| {
             assert_eq!(state.read(cx).route(), &Route::Today);
             assert!(!main.read(cx).activity.is_open(cx));
+            assert!(main.read(cx).content_focus.is_focused(window));
             assert!(!main.read(cx).activity.page_focus(cx).is_focused(window));
         });
         assert!(queue.get(&job).unwrap().failure_dismissed());
+
+        // Returning to Activity after the off-route dismissal shows neither stale
+        // feedback nor stolen focus.
+        state.update(visual, |state, cx| state.navigate(Route::Activity, cx));
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            assert_eq!(state.read(cx).route(), &Route::Activity);
+            assert!(!main.read(cx).activity.page_focus(cx).is_focused(window));
+            let tree = a11y_tree::draw_and_read(window, cx);
+            assert!(tree.all("activity-feedback").is_empty());
+        });
     }
 
     #[gpui::test]

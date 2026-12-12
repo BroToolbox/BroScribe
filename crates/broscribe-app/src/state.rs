@@ -276,6 +276,7 @@ pub enum AppEvent {
     ConfirmRetriedDeletion {
         id: MeetingId,
         recording_plan: Option<serde_json::Value>,
+        activity_visit: Option<u64>,
     },
     OpenMatchedMeetingLine {
         id: MeetingId,
@@ -1402,6 +1403,15 @@ impl AppState {
         reply: &serde_json::Value,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.open_cleanup_retry_confirmation_for_visit(reply, None, cx)
+    }
+
+    pub(crate) fn open_cleanup_retry_confirmation_for_visit(
+        &mut self,
+        reply: &serde_json::Value,
+        activity_visit: Option<u64>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some((id, recording_plan)) = Self::cleanup_retry_confirmation_target(reply) else {
             return false;
         };
@@ -1412,7 +1422,11 @@ impl AppState {
         // Emit after OpenMainWindow so delivery is queued behind activation.
         cx.defer(move |cx| {
             let _ = state.update(cx, |_, cx| {
-                cx.emit(AppEvent::ConfirmRetriedDeletion { id, recording_plan });
+                cx.emit(AppEvent::ConfirmRetriedDeletion {
+                    id,
+                    recording_plan,
+                    activity_visit,
+                });
             });
         });
         true
