@@ -479,12 +479,19 @@ fn retention_expiry(
 }
 
 fn create_private_dir(path: &Path) -> Result<()> {
-    let mut builder = fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt as _;
-        builder.mode(0o700);
-    }
+    let builder = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            let mut builder = fs::DirBuilder::new();
+            builder.mode(0o700);
+            builder
+        }
+        #[cfg(not(unix))]
+        {
+            fs::DirBuilder::new()
+        }
+    };
     match builder.create(path) {
         Ok(()) => {
             let parent = path
