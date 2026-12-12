@@ -225,13 +225,18 @@ fn active_roles(config: &Config, live: Option<&str>, entry: &ModelEntry) -> Vec<
 
 fn write_migration_notes(
     out: &mut dyn std::io::Write,
+    registry: &Registry,
     store: &ModelStore,
     migrations: &[ModelMigration],
 ) -> std::io::Result<()> {
     for m in migrations {
         let role = m.role.as_str();
         let mut actions = Vec::new();
-        if !store.is_installed(&m.to) {
+        let installed = registry.get(&m.to).map_or_else(
+            || store.is_installed(&m.to),
+            |e| store.is_entry_installed(e),
+        );
+        if !installed {
             actions.push(format!("run `broscribe models pull {}`", m.to));
         }
         let save_hint = if role == "speaker_embedding" {
@@ -655,7 +660,7 @@ pub(super) fn models(ctx: &mut Ctx<'_>, action: ModelsCmd) -> Result<()> {
                 if let Some(e) = &orphaned_error {
                     writeln!(out, "orphaned models: {e}")?;
                 }
-                write_migration_notes(out, &store, &migrations)?;
+                write_migration_notes(out, &registry, &store, &migrations)?;
                 for p in &registry.profiles {
                     let active = if p.is_active(&config.profile) {
                         "  active"
@@ -719,7 +724,7 @@ pub(super) fn models(ctx: &mut Ctx<'_>, action: ModelsCmd) -> Result<()> {
             let outcome = match pull(entry, &data_dir, &opts, &mut progress, &ctx.deps.execution) {
                 Ok(outcome) => outcome,
                 Err(_) if cancel.load(Ordering::SeqCst) => {
-                    let kept = if store.is_installed(&id) {
+                    let kept = if store.is_entry_installed(entry) {
                         "; the earlier install is kept"
                     } else {
                         ""
@@ -765,13 +770,7 @@ pub(super) fn models(ctx: &mut Ctx<'_>, action: ModelsCmd) -> Result<()> {
                     "--expect-search requires text_embedding".into(),
                 ));
             }
-            let entry = registry.require(&id)?;
-            if !entry.has_role(role) {
-                return Err(Error::InvalidInput(format!(
-                    "model {id} does not have the {} role",
-                    role_name(role)
-                )));
-            }
+            let entry = registry.require_as(&id, role)?;
             entry.check_license(allow_unverified_license)?;
             let mut next = config.clone();
             let slot = role_slot(&mut next, role)?;
@@ -902,6 +901,11 @@ pub(super) fn models(ctx: &mut Ctx<'_>, action: ModelsCmd) -> Result<()> {
                     "confirm model removal with --yes".into(),
                 ));
             }
+            if registry.get(&id).is_some_and(ModelEntry::is_built_in) {
+                return Err(Error::InvalidInput(format!(
+                    "Model {id} is built into BroScribe and cannot be removed."
+                )));
+            }
             let orphan = registry.get(&id).is_none();
             if orphan && !store.is_recognised_orphan(&registry, &id) {
                 return Err(registry.require(&id).unwrap_err());
@@ -950,11 +954,11 @@ pub(super) fn models(ctx: &mut Ctx<'_>, action: ModelsCmd) -> Result<()> {
             let mut ok = invalid.is_none();
             for e in &registry.models {
                 let active = active_roles(&config, live_id, e);
-                let installed = store.is_installed(&e.id);
+                let installed = store.is_entry_installed(e);
                 if active.is_empty() && !installed {
                     continue;
                 }
-                if installed {
+                if installed && !e.is_built_in() {
                     ctx.note(format!("Verifying {}…", e.id));
                 }
                 let health = store.doctor(e, true)?;
@@ -1012,7 +1016,7 @@ pub(super) fn models(ctx: &mut Ctx<'_>, action: ModelsCmd) -> Result<()> {
                         r["state"].as_str().unwrap_or("")
                     )?;
                 }
-                write_migration_notes(out, &store, &migrations)?;
+                write_migration_notes(out, &registry, &store, &migrations)?;
                 if let Some(l) = &live {
                     write_live(out, l)?;
                 }

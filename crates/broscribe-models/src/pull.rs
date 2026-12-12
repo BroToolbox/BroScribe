@@ -125,6 +125,9 @@ pub fn pull(
         cancel: opts.cancel.as_deref(),
     };
     entry.check_license(opts.allow_unverified_license)?;
+    if entry.is_built_in() {
+        return Ok(PullOutcome::AlreadyInstalled);
+    }
     if entry.files.is_empty() {
         return Err(Error::Unsupported(format!(
             "model {} has no files to download",
@@ -3433,5 +3436,22 @@ mod tests {
             "all unsafe siblings must be skipped and fetched via HTTP"
         );
         assert_eq!(store.doctor(&target, true).unwrap(), Health::Installed);
+    }
+
+    #[test]
+    fn pull_builtin_model_is_already_installed_without_network_or_files() {
+        let data = tempfile::tempdir().unwrap();
+        let reg = crate::Registry::builtin().unwrap();
+        let webrtc = reg.get("webrtc-vad").unwrap();
+        let outcome = pull(
+            webrtc,
+            data.path(),
+            &PullOptions::default(),
+            &mut |_, _| {},
+            &x(),
+        )
+        .unwrap();
+        assert_eq!(outcome, PullOutcome::AlreadyInstalled);
+        assert!(std::fs::read_dir(data.path()).unwrap().next().is_none());
     }
 }

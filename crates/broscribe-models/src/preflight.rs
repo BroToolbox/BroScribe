@@ -91,7 +91,7 @@ impl SherpaProvider {
         let asr = self.load_live(&live)?;
         let load_ms = started.elapsed().as_millis() as u64;
         let started = Instant::now();
-        let speech_regions = run_fixture(&mut vad, &asr, audio)?;
+        let speech_regions = run_fixture(&mut *vad, &asr, audio)?;
         Ok(LiveCheck {
             vad: profile.vad.clone(),
             live_model: live,

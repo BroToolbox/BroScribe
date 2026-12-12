@@ -117,6 +117,9 @@ security-framework = "3.7.0"
 # Offline echo handling (plan M4 §4): FFT cross-correlation and AEC3 (pure Rust, BSD-3).
 rustfft = "6.4.1"
 sonora = "0.3.0"
+# Already locked through sonora = 0.3.0 (pure-Rust WebRTC RNN VAD, BSD-3-Clause).
+sonora-agc2 = "=0.3.0"
+sonora-simd = "=0.3.0"
 
 # The pinned Apache-2.0 base enables selector geometry in release test-support
 # builds. Normal shipping graphs do not enable that dev-only feature.
