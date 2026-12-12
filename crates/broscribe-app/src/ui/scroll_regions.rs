@@ -633,7 +633,7 @@ fn text_only_areas_are_named_keyboard_scrollable_regions() {
             .filter_map(|(at, _)| fn_body(&source[at..], function))
             .any(|body| {
                 (body.contains("text_region(") || body.contains("scroll_text_body("))
-                    && body.contains(&format!("\"{name}\""))
+                    && body_names_text_region(body, name)
             });
         if !builds {
             findings.push(format!(
@@ -698,4 +698,33 @@ fn toolkit_popover_content_is_a_kit_layer() {
         "wrap these popovers' content in kit::layered or kit::popover_layer:\n{}",
         findings.join("\n")
     );
+}
+
+fn body_names_text_region(body: &str, name: &str) -> bool {
+    if body.contains(&format!("\"{name}\"")) {
+        return true;
+    }
+    crate::i18n::Key::ALL.iter().any(|key| {
+        if crate::i18n::t_in(crate::i18n::Locale::EnUs, *key) != name {
+            return false;
+        }
+        let needle = format!("Key::{}", key.variant_name());
+        body.match_indices(&needle).any(|(idx, _)| {
+            !body[idx + needle.len()..]
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        })
+    })
+}
+
+#[test]
+fn text_region_matcher_accepts_literal_and_localized_key() {
+    let literal_body = "scroll_text_body(\"app-banners\", \"Notices\", cx)";
+    let key_body = "scroll_text_body(\"app-banners\", i18n::t(Key::ShellRegionNotices, cx), cx)";
+    let wrong_key_body = "scroll_text_body(\"app-banners\", i18n::t(Key::CommonCancel, cx), cx)";
+
+    assert!(body_names_text_region(literal_body, "Notices"));
+    assert!(body_names_text_region(key_body, "Notices"));
+    assert!(!body_names_text_region(wrong_key_body, "Notices"));
 }

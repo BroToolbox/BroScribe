@@ -5,6 +5,7 @@
 pub mod daemon;
 pub mod entry;
 pub mod generation;
+pub mod i18n;
 pub mod jobs;
 pub mod launch;
 pub mod learning;
