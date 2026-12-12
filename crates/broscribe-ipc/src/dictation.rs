@@ -1,9 +1,17 @@
 //! Connection-local dictation events and daemon/worker pipe messages.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use broscribe_core::dictation::{DictationEntry, DictationId};
 use serde::{Deserialize, Serialize};
+
+pub const WORKER_TIMEOUT: Duration = Duration::from_secs(120);
+pub const RECOGNITION_TIMEOUT: Duration = Duration::from_secs(180);
+pub const TRANSFORM_STAGE_TIMEOUT: Duration = Duration::from_secs(90);
+// One stage each for translation and rewrite, plus provider setup and IPC.
+pub const TRANSFORMS_TIMEOUT: Duration =
+    Duration::from_secs(2 * TRANSFORM_STAGE_TIMEOUT.as_secs() + 20);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

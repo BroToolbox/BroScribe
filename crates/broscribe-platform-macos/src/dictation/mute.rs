@@ -542,18 +542,13 @@ fn recover_with(backend: &dyn AudioBackend, path: &Path) -> Result<bool> {
     let mut remaining = Vec::with_capacity(journal.devices.len());
     let mut recovered_any = false;
     let mut first_error = None;
-    for mut entry in journal.devices {
+    for entry in journal.devices {
         match backend.device_for_uid(&entry.device_uid) {
             Ok(Some(device)) => {
                 let res = (|| {
-                    if entry.pending {
-                        // A successful set can become visible after the first
-                        // confirmation timed out. Keep the durable marker
-                        // until the requested mute is visible and reversed.
-                        entry.control.confirm(backend, device, true)?;
-                        entry.pending = false;
-                    }
-                    if entry.control.is_quiet(backend, device)? {
+                    // A pending write may have taken effect, may still be
+                    // settling, or may never have reached the device.
+                    if entry.pending || entry.control.is_quiet(backend, device)? {
                         entry.control.set(backend, device, false)?;
                         entry.control.confirm(backend, device, false)?;
                     }
@@ -864,20 +859,46 @@ mod tests {
             mute_for_dictation_with(&backend, &path),
             Err(Error::AlreadyExists(_))
         ));
-        assert!(recover_with(&backend, &path).is_err());
-        assert!(
-            path.exists(),
-            "cancel must keep recovery for an unconfirmed mute"
-        );
         {
             let mut devices = backend.devices.borrow_mut();
             let device = devices.get_mut(&1).unwrap();
-            device.freeze_readback = false;
+            // The original mute only becomes visible after the timeout.
             device.muted = Some(true);
         }
+        assert!(recover_with(&backend, &path).is_err());
+        assert!(MarkerJournal::read(&path).unwrap().unwrap().devices[0].pending);
+        backend
+            .devices
+            .borrow_mut()
+            .get_mut(&1)
+            .unwrap()
+            .freeze_readback = false;
         assert!(recover_with(&backend, &path).unwrap());
         assert_eq!(backend.devices.borrow()[&1].muted, Some(false));
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn pending_marker_recovers_when_the_device_is_already_unmuted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mute.json");
+        let backend = FakeAudioBackend::with_device("built-in", Some(false), None);
+        MarkerJournal {
+            devices: vec![Marker {
+                device_uid: "built-in".into(),
+                control: Control::Mute,
+                pending: true,
+            }],
+        }
+        .write(&path)
+        .unwrap();
+
+        assert!(recover_with(&backend, &path).unwrap());
+        assert!(!path.exists());
+        assert_eq!(
+            mute_for_dictation_with(&backend, &path).unwrap(),
+            MuteOutcome::Muted
+        );
     }
 
     #[test]

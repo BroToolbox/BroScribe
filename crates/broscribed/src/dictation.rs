@@ -9,19 +9,21 @@ use std::process::{Child, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use broscribe_core::config::{Config, valid_language_tag};
+use broscribe_core::config::{Config, validate_model_id};
 use broscribe_core::dictation::{
     DictationDeliveryRecord, DictationEntry, DictationId, DictationStore,
 };
 use broscribe_core::dictation_config::{
     DictationAudioRetention, DictationConfig, DictationPopupMode, DictationUnloadPolicy,
+    normalize_translate_language,
 };
 use broscribe_core::schema::now;
 use broscribe_ipc::IpcError;
 use broscribe_ipc::dictation::{
     DictationEvent, DictationMetrics, DictationMode, DictationRecentsPage, DictationStart,
     DictationStarted, DictationState, DictationStatus, DictationText, DictationWorkerState,
-    MAX_CAPTURE_SECONDS, WorkerFence, WorkerReply, WorkerRequest,
+    MAX_CAPTURE_SECONDS, RECOGNITION_TIMEOUT, TRANSFORMS_TIMEOUT, WORKER_TIMEOUT, WorkerFence,
+    WorkerReply, WorkerRequest,
 };
 use broscribe_platform::dictation::MuteOutcome;
 use broscribe_platform::process_tree::{ProcessTreeHandle, wait_tree};
@@ -36,8 +38,6 @@ use crate::worker_cmd::WorkerCommand;
 const CAPTURE_LIMIT: Duration = Duration::from_secs(MAX_CAPTURE_SECONDS);
 const LEVEL_INTERVAL: Duration = Duration::from_millis(100);
 const PARTIAL_WINDOW: Duration = Duration::from_secs(4);
-const WORKER_TIMEOUT: Duration = Duration::from_secs(120);
-const FINISH_TIMEOUT: Duration = Duration::from_secs(180);
 const MAX_SAMPLE_RATE: u32 = 192_000;
 const REPLY_QUEUE_SIZE: usize = 4;
 
@@ -66,6 +66,8 @@ struct State {
     stopping_capture: bool,
     active: Option<Active>,
     worker: Option<Worker>,
+    sending_worker: Option<DictationWorkerState>,
+    pending_unload: bool,
     config: Option<Config>,
     model_stamp: Option<[Option<FileStamp>; 2]>,
     checked_config: Option<Instant>,
@@ -256,17 +258,18 @@ impl Manager {
                 "The target app identifier is too long.",
             ));
         }
-        if let Some(tag) = &mut params.translate_to {
-            *tag = tag.trim().to_ascii_lowercase();
-            if !valid_language_tag(tag) || matches!(tag.as_str(), "off" | "last") {
-                return Err(IpcError::new(
-                    IpcError::INVALID_REQUEST,
-                    "translation needs a BCP 47 language tag",
-                ));
-            }
-        }
-        if params.translate_to.is_none() {
-            params.translate_to = config.dictation.translation_target().map(str::to_owned);
+        if let Some(tag) = params
+            .translate_to
+            .as_deref()
+            .or_else(|| config.dictation.translation_target())
+        {
+            params.translate_to =
+                Some(normalize_translate_language(tag.trim()).ok_or_else(|| {
+                    IpcError::new(
+                        IpcError::INVALID_REQUEST,
+                        "translation needs a BCP 47 language tag",
+                    )
+                })?);
         }
         params.ai_rewrite |= params.mode == DictationMode::Ai;
         params.emit_partials &= config.dictation.popup == DictationPopupMode::WithText;
@@ -446,6 +449,25 @@ impl Manager {
         self.end(End::Cancel);
     }
 
+    /// An explicit unload or a settings change can wait for the current dictation.
+    pub(crate) fn invalidate(&self) -> DictationStatus {
+        let _operation = lock(&self.operation);
+        self.invalidate_worker();
+        self.status()
+    }
+
+    // The caller owns the operation lock.
+    fn invalidate_worker(&self) {
+        let mut state = lock(&self.state);
+        if state.active.is_some() {
+            state.pending_unload = true;
+        } else {
+            let worker = state.worker.take();
+            drop(state);
+            drop(worker);
+        }
+    }
+
     pub(crate) fn preempt(&self) {
         self.reserve_meeting();
         let _operation = lock(&self.operation);
@@ -456,6 +478,9 @@ impl Manager {
         self.with_reservation(&id, || {
             self.refresh()?;
             self.check_start(&id)?;
+            if lock(&self.state).active.is_some() {
+                return Ok(self.status());
+            }
             self.ensure_worker()?;
             if let Err(error) = self.check_start(&id) {
                 self.end(End::Cancel);
@@ -539,7 +564,7 @@ impl Manager {
     fn refresh(&self) -> Result<Config, IpcError> {
         lock(&self.state).checked_config = Some(Instant::now());
         let config = Config::load(&self.data_dir).inspect_err(|error| {
-            self.end(End::Cancel);
+            self.invalidate_worker();
             self.issue(format!(
                 "Dictation settings could not be read ({})",
                 error.code()
@@ -556,10 +581,7 @@ impl Manager {
         };
         let model_stamp = [
             stamp(&self.data_dir.join("models.toml")),
-            if matches!(
-                Path::new(asr).components().next(),
-                Some(std::path::Component::Normal(part)) if part == asr
-            ) {
+            if validate_model_id(asr).is_ok() {
                 stamp(&self.data_dir.join("models").join(asr).join(".verified"))
             } else {
                 None
@@ -567,14 +589,16 @@ impl Manager {
         ];
         let mut state = lock(&self.state);
         let invalidated = state.config.as_ref().is_some_and(|old| {
-            old.dictation.asr_model != config.dictation.asr_model
+            old.dictation
+                .asr_model
+                .as_deref()
+                .unwrap_or(&old.profile.asr)
+                != asr
                 || old.dictation.language != config.dictation.language
                 || old.dictation.remove_hesitations != config.dictation.remove_hesitations
                 || old.dictation.ai_prompt != config.dictation.ai_prompt
                 || old.dictation.mic != config.dictation.mic
-                || old.profile.asr != config.profile.asr
                 || old.profile.llm != config.profile.llm
-                || old.providers != config.providers
         }) || state
             .model_stamp
             .is_some_and(|previous| previous != model_stamp);
@@ -582,7 +606,7 @@ impl Manager {
         state.model_stamp = Some(model_stamp);
         drop(state);
         if invalidated {
-            self.end(End::Cancel);
+            self.invalidate_worker();
         }
         Ok(config)
     }
@@ -601,6 +625,7 @@ impl Manager {
         let (end, mut active, mut worker, config) = {
             let mut state = lock(&self.state);
             let active = state.active.take();
+            state.pending_unload = false;
             let end = if active.as_ref().is_some_and(|active| active.meeting_pending) {
                 End::Meeting
             } else {
@@ -743,7 +768,13 @@ impl Manager {
     ) -> broscribe_core::Result<DictationEntry> {
         let bytes = match (config.keep_audio, wav) {
             (DictationAudioRetention::Never, _) | (_, None) => None,
-            (_, Some(path)) => Some(std::fs::read(path)?),
+            (_, Some(path)) => match std::fs::read(path) {
+                Ok(bytes) => Some(bytes),
+                Err(error) => {
+                    self.issue(format!("Could not keep dictation audio ({})", error.kind()));
+                    None
+                }
+            },
         };
         self.store.append(
             DictationEntry {
@@ -887,7 +918,7 @@ impl Manager {
                 let active = active.as_mut().expect("fenced dictation");
                 if active.recognized.is_none() {
                     active.recognized = Some((text, source_language));
-                    worker.deadline = time + FINISH_TIMEOUT;
+                    worker.deadline = time + TRANSFORMS_TIMEOUT;
                 }
             }
             Some(WorkerReply::Failed { code, .. } | WorkerReply::WarmupFailed { code }) => {
@@ -918,13 +949,16 @@ impl Manager {
                             .expect("configured dictation")
                             .dictation
                             .clone();
+                        let worker = state.take_invalidated_worker();
                         drop(state);
-                        return self.complete(
+                        self.complete(
                             active,
                             &config,
                             result,
                             wav.as_ref().map(tempfile::NamedTempFile::path),
                         );
+                        drop(worker);
+                        return;
                     }
                     _ => unreachable!("progress and errors handled above"),
                 }
@@ -979,8 +1013,19 @@ impl Manager {
                 });
             }
             Err(error) => {
-                lock(&self.state).active = Some(active);
-                self.end(End::Failed(error.code()));
+                let code = error.code();
+                let message = failure_message(code);
+                let mut state = lock(&self.state);
+                state.metrics.failed += 1;
+                state.last_issue = Some(format!("{message} ({code})"));
+                drop(state);
+                // A failed Recents write may already have committed. Never
+                // append the same dictation again with a different result.
+                active.send(DictationEvent::Failed {
+                    dictation_id: active.id.clone(),
+                    code: code.into(),
+                    message: message.into(),
+                });
             }
         }
     }
@@ -1050,9 +1095,12 @@ impl Manager {
         if samples.is_empty() {
             let active = state.active.take().expect("dictation active");
             state.metrics.cancelled += 1;
+            let worker = state.take_invalidated_worker();
+            drop(state);
             active.send(DictationEvent::Cancelled {
                 dictation_id: active.id.clone(),
             });
+            drop(worker);
             return Ok(());
         }
         if recording {
@@ -1066,6 +1114,7 @@ impl Manager {
         let (ai_rewrite, translate_to) =
             (active.params.ai_rewrite, active.params.translate_to.clone());
         active.final_sent = !recording;
+        state.sending_worker = Some(worker.status());
         drop(state);
 
         let sent = (|| {
@@ -1095,7 +1144,9 @@ impl Manager {
             worker.wav = Some(wav);
             Ok(())
         })();
-        lock(&self.state).worker = Some(worker);
+        let mut state = lock(&self.state);
+        state.worker = Some(worker);
+        state.sending_worker = None;
         sent
     }
 }
@@ -1179,6 +1230,14 @@ impl State {
         }
     }
 
+    fn take_invalidated_worker(&mut self) -> Option<Worker> {
+        if std::mem::take(&mut self.pending_unload) {
+            self.worker.take()
+        } else {
+            None
+        }
+    }
+
     fn status(&self) -> DictationStatus {
         DictationStatus {
             state: match &self.active {
@@ -1187,11 +1246,12 @@ impl State {
                 None => DictationState::Idle,
             },
             dictation_id: self.active.as_ref().map(|active| active.id.clone()),
-            worker: match &self.worker {
-                Some(worker) if worker.ready => DictationWorkerState::Ready,
-                Some(_) => DictationWorkerState::Loading,
-                None => DictationWorkerState::Unloaded,
-            },
+            worker: self
+                .worker
+                .as_ref()
+                .map(Worker::status)
+                .or(self.sending_worker)
+                .unwrap_or(DictationWorkerState::Unloaded),
             last_issue: self.last_issue.clone(),
             metrics: self.metrics.clone(),
         }
@@ -1295,6 +1355,14 @@ impl Worker {
         Ok(worker)
     }
 
+    fn status(&self) -> DictationWorkerState {
+        if self.ready {
+            DictationWorkerState::Ready
+        } else {
+            DictationWorkerState::Loading
+        }
+    }
+
     fn send(&mut self, request: &WorkerRequest) -> broscribe_core::Result<()> {
         self.write(request)?;
         self.pending = Some(match request {
@@ -1305,7 +1373,7 @@ impl Worker {
         });
         self.next_seq += u64::from(request.fence().is_some());
         let timeout = if matches!(request, WorkerRequest::Finish { .. }) {
-            FINISH_TIMEOUT
+            RECOGNITION_TIMEOUT
         } else {
             WORKER_TIMEOUT
         };
@@ -1728,7 +1796,8 @@ mod tests {
                 let mut state = lock(&fixture.manager.state);
                 let worker = state.worker.as_mut().unwrap();
                 assert!(
-                    (before + FINISH_TIMEOUT..=after + FINISH_TIMEOUT).contains(&worker.deadline)
+                    (before + TRANSFORMS_TIMEOUT..=after + TRANSFORMS_TIMEOUT)
+                        .contains(&worker.deadline)
                 );
                 if timed_out {
                     worker.deadline = Instant::now();
@@ -2047,13 +2116,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn admitted_lifecycle_holds_end_capture_before_answering() {
+    async fn install_and_library_switch_refuse_active_dictation_and_reap_idle_worker() {
         use broscribe_ipc::{Call, Request};
-        for call in [
-            Call::InstallAcquire,
-            Call::LibrarySwitchAcquire,
-            Call::Shutdown,
-        ] {
+        for call in [Call::InstallAcquire, Call::LibrarySwitchAcquire] {
             let temp = tempfile::tempdir().unwrap();
             let mut daemon = crate::daemon::tests::fake_recording_daemon(temp.path());
             let fixture = Fixture::new(true, CAPTURE_LIMIT);
@@ -2064,31 +2129,146 @@ mod tests {
             let started = source
                 .handle(Request::new(Call::DictationStart(Default::default())))
                 .await;
-            let id: DictationStarted = serde_json::from_value(started.outcome.unwrap()).unwrap();
-            assert!(muter.muted());
+            let started: DictationStarted =
+                serde_json::from_value(started.outcome.unwrap()).unwrap();
             let holder = daemon.connect();
             let response = holder.handle(Request::new(call.clone())).await;
-            assert!(
-                response.outcome.is_ok(),
-                "{}: {:?}",
-                call.method(),
-                response.outcome
-            );
-            assert!(!muter.muted());
+            assert_eq!(response.outcome.unwrap_err().code, IpcError::BUSY);
+            assert!(muter.muted());
             assert_eq!(
-                daemon.shared.dictation.status().worker,
-                DictationWorkerState::Unloaded
+                daemon.shared.dictation.status().dictation_id,
+                Some(started.dictation_id.clone())
             );
-            assert!(
-                matches!(events.try_recv().unwrap(), DictationEvent::Cancelled { dictation_id } if dictation_id == id.dictation_id)
-            );
-            if matches!(call, Call::InstallAcquire | Call::LibrarySwitchAcquire) {
-                let refused = source
-                    .handle(Request::new(Call::DictationStart(Default::default())))
-                    .await;
-                assert_eq!(refused.outcome.unwrap_err().code, IpcError::INSTALLING);
-            }
+            assert!(events.try_recv().is_err());
+
+            // The idle admission path still reaps a warm worker.
+            let manager = &daemon.shared.dictation;
+            source
+                .handle(Request::new(Call::DictationFinish {
+                    dictation_id: started.dictation_id,
+                }))
+                .await
+                .outcome
+                .unwrap();
+            manager.tick();
+            let fence = lock(&fixture.requests)
+                .last()
+                .unwrap()
+                .fence()
+                .unwrap()
+                .clone();
+            fixture
+                .replies
+                .send(WorkerReply::Finished {
+                    fence,
+                    result: DictationText {
+                        text: "Synthetic dictation.".into(),
+                        original_text: None,
+                        source_language: None,
+                        target_language: None,
+                        ai_rewritten: false,
+                    },
+                })
+                .unwrap();
+            manager.tick();
+            assert!(!muter.muted());
+            assert_eq!(manager.status().worker, DictationWorkerState::Ready);
+            holder.handle(Request::new(call)).await.outcome.unwrap();
+            assert_eq!(manager.status().worker, DictationWorkerState::Unloaded);
+            let refused = source
+                .handle(Request::new(Call::DictationStart(Default::default())))
+                .await;
+            assert_eq!(refused.outcome.unwrap_err().code, IpcError::INSTALLING);
         }
+    }
+
+    #[tokio::test]
+    async fn forced_shutdown_ends_capture_before_answering() {
+        use broscribe_ipc::{Call, Request};
+        let temp = tempfile::tempdir().unwrap();
+        let mut daemon = crate::daemon::tests::fake_recording_daemon(temp.path());
+        let fixture = Fixture::new(true, CAPTURE_LIMIT);
+        let muter = fixture.muter.clone();
+        Arc::get_mut(&mut daemon.shared).unwrap().dictation = fixture.manager;
+        let mut source = daemon.connect();
+        let mut events = source.take_dictation_events();
+        source
+            .handle(Request::new(Call::DictationStart(Default::default())))
+            .await
+            .outcome
+            .unwrap();
+        assert!(muter.muted());
+        daemon
+            .handle(Request::new(Call::Shutdown))
+            .await
+            .outcome
+            .unwrap();
+        assert!(!muter.muted());
+        assert_eq!(
+            daemon.shared.dictation.status().worker,
+            DictationWorkerState::Unloaded
+        );
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            DictationEvent::Cancelled { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn recents_clear_replay_keeps_entries_added_after_the_original_request() {
+        use broscribe_ipc::{Call, Request, RequestState};
+
+        let temp = tempfile::tempdir().unwrap();
+        let daemon = crate::daemon::tests::fake_recording_daemon(temp.path());
+        let store = daemon.shared.dictation.store();
+        let save = || {
+            store
+                .append(
+                    DictationEntry {
+                        schema_version: DictationEntry::SCHEMA_VERSION,
+                        id: DictationId::generate(),
+                        created_at: now(),
+                        target_app: None,
+                        text: "Synthetic dictation.".into(),
+                        original_text: None,
+                        source_language: None,
+                        target_language: None,
+                        ai_rewritten: false,
+                        audio_file: None,
+                        audio_expires_at: None,
+                        outcome: DictationDeliveryRecord::SavedOnly { reason: None },
+                    },
+                    None,
+                    10,
+                    DictationAudioRetention::Never,
+                    now(),
+                )
+                .unwrap()
+        };
+        save();
+        let request = Request::new(Call::DictationRecentsClear);
+        let first = daemon
+            .connect()
+            .handle(request.clone())
+            .await
+            .outcome
+            .unwrap();
+        assert_eq!(first["deleted"], 1);
+        let recent = save();
+        let status = daemon
+            .handle(Request::new(Call::RequestStatus {
+                request_id: request.id.clone(),
+            }))
+            .await;
+        assert!(
+            matches!(serde_json::from_value(status.outcome.unwrap()).unwrap(),
+            RequestState::Done { result } if result == first)
+        );
+        assert_eq!(
+            daemon.connect().handle(request).await.outcome.unwrap(),
+            first
+        );
+        assert_eq!(store.list().unwrap(), vec![recent]);
     }
 
     #[test]
@@ -2119,7 +2299,7 @@ mod tests {
     }
 
     #[test]
-    fn warm_worker_expires_and_reloads_on_settings_changes() {
+    fn warm_worker_expires_when_idle() {
         let fixture = Fixture::new(false, CAPTURE_LIMIT);
         fixture
             .manager
@@ -2135,23 +2315,132 @@ mod tests {
             fixture.manager.status().worker,
             DictationWorkerState::Unloaded
         );
+    }
 
+    #[test]
+    fn active_dictation_finishes_before_the_worker_unloads() {
+        for change in ["settings", "unreadable config", "explicit unload"] {
+            let fixture = Fixture::new(true, CAPTURE_LIMIT);
+            let (id, mut events) = fixture.start();
+            match change {
+                "settings" => {
+                    Config::update(&fixture.manager.data_dir, |config| {
+                        config.dictation.asr_model = Some("different-asr".into());
+                        Ok(())
+                    })
+                    .unwrap();
+                }
+                "unreadable config" => {
+                    std::fs::write(Config::path(&fixture.manager.data_dir), "[").unwrap();
+                }
+                _ => {
+                    let status = fixture.manager.invalidate();
+                    assert_eq!(status.state, DictationState::Recording);
+                }
+            }
+            lock(&fixture.manager.state).checked_config = None;
+            fixture.manager.tick();
+            assert_eq!(fixture.manager.status().dictation_id.as_ref(), Some(&id));
+            assert!(fixture.muter.muted());
+            assert!(lock(&fixture.manager.state).pending_unload);
+            let fence = fixture.finish(&id);
+            fixture
+                .replies
+                .send(WorkerReply::Finished {
+                    fence,
+                    result: DictationText {
+                        text: "Finished dictation.".into(),
+                        original_text: None,
+                        source_language: None,
+                        target_language: None,
+                        ai_rewritten: false,
+                    },
+                })
+                .unwrap();
+            fixture.manager.tick();
+
+            let processing = loop {
+                let event = events.try_recv().unwrap();
+                if !matches!(event, DictationEvent::Level { .. }) {
+                    break event;
+                }
+            };
+            assert!(matches!(processing, DictationEvent::Processing { .. }));
+            assert!(
+                matches!(events.try_recv().unwrap(), DictationEvent::Completed { entry, .. }
+                if entry.text == "Finished dictation.")
+            );
+            assert_eq!(
+                fixture.manager.status().worker,
+                DictationWorkerState::Unloaded
+            );
+            assert!(!fixture.muter.muted());
+        }
+    }
+
+    #[test]
+    fn finished_text_is_saved_when_optional_audio_cannot_be_persisted() {
         let fixture = Fixture::new(false, CAPTURE_LIMIT);
-        let (_, mut rec) = fixture.start();
-        Config::update(&fixture.manager.data_dir, |config| {
-            config.dictation.asr_model = Some("different-asr".into());
-            Ok(())
-        })
-        .unwrap();
-        lock(&fixture.manager.state).checked_config = None;
+        let (id, mut events) = fixture.start();
+        let fence = fixture.finish(&id);
+        // A plain file where the audio directory belongs prevents WAV
+        // persistence without affecting the scratch WAV or Recents.
+        std::fs::write(fixture.data.path().join("dictation/audio"), "occupied").unwrap();
+        fixture
+            .replies
+            .send(WorkerReply::Recognized {
+                fence: fence.clone(),
+                text: "Recognized text.".into(),
+                source_language: Some("en".into()),
+            })
+            .unwrap();
+        fixture
+            .replies
+            .send(WorkerReply::Finished {
+                fence,
+                result: DictationText {
+                    text: "Finished rewrite.".into(),
+                    original_text: Some("Recognized text.".into()),
+                    source_language: Some("en".into()),
+                    target_language: Some("fr".into()),
+                    ai_rewritten: true,
+                },
+            })
+            .unwrap();
         fixture.manager.tick();
+        fixture.manager.tick();
+
         assert!(matches!(
-            rec.try_recv().unwrap(),
-            DictationEvent::Cancelled { .. }
+            events.try_recv().unwrap(),
+            DictationEvent::Processing { .. }
         ));
-        assert_eq!(
-            fixture.manager.status().worker,
-            DictationWorkerState::Unloaded
+        let DictationEvent::Completed { entry, .. } = events.try_recv().unwrap() else {
+            panic!("the finished text should be available");
+        };
+        assert_eq!(entry.id, id);
+        assert_eq!(entry.text, "Finished rewrite.");
+        assert_eq!(entry.target_language.as_deref(), Some("fr"));
+        assert!(entry.ai_rewritten);
+        assert!(entry.audio_file.is_none());
+        assert!(entry.audio_expires_at.is_none());
+        assert_eq!(fixture.manager.store.list().unwrap(), vec![*entry]);
+    }
+
+    #[test]
+    fn start_rejects_incomplete_translation_tags() {
+        let fixture = Fixture::new(false, CAPTURE_LIMIT);
+        let (send, _receive) = async_mpsc::channel(32);
+        let result = fixture.manager.start(
+            fixture.manager.reserve(Some(OWNER)).unwrap(),
+            OWNER,
+            send,
+            DictationStart {
+                translate_to: Some("en-a".into()),
+                ..Default::default()
+            },
+            || false,
         );
+        assert_eq!(result.unwrap_err().code, IpcError::INVALID_REQUEST);
+        assert!(!fixture.manager.is_active());
     }
 }

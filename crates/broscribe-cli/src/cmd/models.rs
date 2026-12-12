@@ -1031,8 +1031,12 @@ pub(super) fn models(ctx: &mut Ctx<'_>, action: ModelsCmd) -> Result<()> {
                 return Err(registry.require(&id).unwrap_err());
             }
             check_model_removable(&config, &registry, &id)?;
-            super::dictate::unload_for_model_change(&data_dir)?;
             let lock = store.lock_for_id_removal(&id)?;
+            if lock.is_some()
+                && (orphan || registry.get(&id).is_some_and(|e| e.has_role(Role::Asr)))
+            {
+                super::dictate::unload_before_model_removal(&data_dir)?;
+            }
             let (_, removed) = Config::update(&data_dir, |current| {
                 check_model_removable(current, &registry, &id)?;
                 if orphan && lock.is_some() && !store.is_recognised_orphan(&registry, &id) {

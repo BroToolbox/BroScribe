@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use broscribe_core::config::Profile;
-pub use broscribe_core::config::{ModelMigration, RetiredModel};
+pub use broscribe_core::config::{ModelMigration, RetiredModel, validate_model_id};
 use broscribe_core::{Error, Result};
 use serde::{Deserialize, Serialize};
 
@@ -17,27 +17,6 @@ pub const BUILTIN_RUNTIME: &str = "builtin";
 /// Runtime name for pure-Rust `ocrs` ONNX OCR models.
 pub const OCRS_RUNTIME: &str = "ocrs";
 
-/// Checks that `id` is usable as a model folder name: a single path
-/// component of ASCII `[a-z0-9._-]`, not `.`, `..`, or the reserved `"off"`
-/// sentinel. Model IDs name folders under `<data_dir>/models/` that
-/// `models pull` deletes and recreates, so an ID must never resolve outside
-/// that folder or collide with `models use text_embedding off`.
-pub fn validate_model_id(id: &str) -> Result<()> {
-    let ok = !id.is_empty()
-        && id != "."
-        && id != ".."
-        && id != "off"
-        && id.bytes().all(|b| {
-            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
-        });
-    if ok {
-        Ok(())
-    } else {
-        Err(Error::InvalidInput(format!(
-            "invalid model id {id:?}: use lowercase letters, digits, `.`, `_` and `-` (not \"off\")"
-        )))
-    }
-}
 
 /// Model roles (design §8.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

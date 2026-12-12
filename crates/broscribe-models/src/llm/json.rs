@@ -2,6 +2,7 @@
 //! check. Error messages name JSON paths and expectations only, never values
 //! (they may hold transcript text).
 
+use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 
 /// Parses a reply that should be JSON: the whole text, a fenced ```json block,
@@ -51,6 +52,73 @@ pub(super) fn parse_dictation_text(text: &str) -> Option<Value> {
         .then(|| serde_json::json!({"text": reply.text}))
 }
 
+/// Decode a dictation envelope before any map can collapse duplicate keys.
+pub(super) fn parse_dictation_envelope(text: &str) -> Option<Value> {
+    serde_json::from_str::<UniqueJson>(text)
+        .ok()
+        .map(|value| value.0)
+}
+
+struct UniqueJson(Value);
+
+impl<'de> Deserialize<'de> for UniqueJson {
+    fn deserialize<D: Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
+        decoder.deserialize_any(UniqueJsonVisitor).map(Self)
+    }
+}
+
+struct UniqueJsonVisitor;
+
+impl<'de> Visitor<'de> for UniqueJsonVisitor {
+    type Value = Value;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("JSON without duplicate object keys")
+    }
+
+    fn visit_map<M: MapAccess<'de>>(self, mut input: M) -> Result<Value, M::Error> {
+        let mut object = Map::new();
+        while let Some((key, UniqueJson(value))) = input.next_entry()? {
+            if object.insert(key, value).is_some() {
+                return Err(de::Error::custom("duplicate object key"));
+            }
+        }
+        Ok(Value::Object(object))
+    }
+
+    fn visit_seq<S: SeqAccess<'de>>(self, mut input: S) -> Result<Value, S::Error> {
+        let mut values = Vec::new();
+        while let Some(UniqueJson(value)) = input.next_element()? {
+            values.push(value);
+        }
+        Ok(Value::Array(values))
+    }
+
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<Value, E> {
+        Ok(Value::from(value))
+    }
+
+    fn visit_bool<E: de::Error>(self, value: bool) -> Result<Value, E> {
+        Ok(Value::from(value))
+    }
+
+    fn visit_i64<E: de::Error>(self, value: i64) -> Result<Value, E> {
+        Ok(Value::from(value))
+    }
+
+    fn visit_u64<E: de::Error>(self, value: u64) -> Result<Value, E> {
+        Ok(Value::from(value))
+    }
+
+    fn visit_f64<E: de::Error>(self, value: f64) -> Result<Value, E> {
+        Ok(Value::from(value))
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+}
+
 /// The reply inside a CLI's JSON envelope: the first of `keys` holding an
 /// object (or a string that parses as JSON); with no keys, the whole value.
 pub fn unwrap_envelope(
@@ -79,6 +147,28 @@ pub fn unwrap_envelope(
         "no JSON reply under any of the keys {}",
         keys.join(", ")
     ))
+}
+
+/// Take the first output value supplied by the CLI. A malformed reply at
+/// that key fails the attempt, even when the envelope also includes a result.
+pub(super) fn unwrap_dictation_envelope(envelope: Value, keys: &[String]) -> Result<Value, String> {
+    if keys.is_empty() {
+        return Ok(envelope);
+    }
+    let Value::Object(mut map) = envelope else {
+        return Err("output is not a JSON object".into());
+    };
+    for key in keys {
+        match map.remove(key) {
+            Some(value @ Value::Object(_)) => return Ok(value),
+            Some(Value::String(text)) => {
+                return parse_dictation_text(&text)
+                    .ok_or_else(|| "invalid structured reply".into());
+            }
+            _ => {}
+        }
+    }
+    Err("missing structured reply".into())
 }
 
 /// Checks `value` against the JSON Schema subset BroScribe's schemas use:
