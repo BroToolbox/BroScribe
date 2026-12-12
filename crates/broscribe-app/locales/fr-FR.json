@@ -248,6 +248,7 @@
   "record.saving.transcribing_percent": "Transcription · {percent}",
   "record.saving.retrying": "En attente de fin d’enregistrement",
   "record.saving.failed": "Impossible d’enregistrer la capture",
+  "record.saving.automatic": "Enregistrement automatique",
   "record.saving.in_duration": "Enregistrement dans {duration}",
   "record.sidebar.start": "Enregistrer",
   "record.sidebar.elapsed": "{status} · {elapsed}",

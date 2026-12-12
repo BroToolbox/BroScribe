@@ -259,6 +259,7 @@
   "record.saving.transcribing_percent": "Transcribing · {percent}",
   "record.saving.retrying": "Waiting to finish saving",
   "record.saving.failed": "Couldn't save recording",
+  "record.saving.automatic": "Saving automatically",
   "record.saving.in_duration": "Saving in {duration}",
   "record.sidebar.start": "Record",
   "record.sidebar.elapsed": "{status} · {elapsed}",

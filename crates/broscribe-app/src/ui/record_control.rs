@@ -30,7 +30,25 @@ enum SavingStatus {
     Failed,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SavingDisplay {
+    /// Stable phase name without fast-changing percentages or countdowns, safe
+    /// for a live `Role::Status` region (design §4.2).
+    phase: String,
+    /// Full visible status text shown on the button (non-live `Role::Label`).
+    visible: String,
+}
+
 impl SavingStatus {
+    fn phase_text(self, locale: Locale) -> String {
+        match self {
+            Self::Queued => i18n::t_in(locale, Key::RecordSavingQueued).to_owned(),
+            Self::Transcribing(_) => i18n::t_in(locale, Key::RecordSavingTranscribing).to_owned(),
+            Self::Retrying => i18n::t_in(locale, Key::RecordSavingRetrying).to_owned(),
+            Self::Failed => i18n::t_in(locale, Key::RecordSavingFailed).to_owned(),
+        }
+    }
+
     fn text(self, locale: Locale) -> String {
         match self {
             Self::Queued => i18n::t_in(locale, Key::RecordSavingQueued).to_owned(),
@@ -379,7 +397,7 @@ impl RecordControl {
         }
     }
 
-    fn saving_label(&self, locale: Locale) -> Option<String> {
+    fn saving_display(&self, locale: Locale) -> Option<SavingDisplay> {
         self.snapshot
             .connected
             .then(|| {
@@ -387,17 +405,23 @@ impl RecordControl {
                     .automatic_save
                     .map(|seconds| {
                         let duration = format::seconds_in(locale, seconds);
-                        i18n::fmt_in(
-                            locale,
-                            Key::RecordSavingInDuration,
-                            &[("duration", &duration)],
-                        )
+                        SavingDisplay {
+                            phase: i18n::t_in(locale, Key::RecordSavingAutomatic).to_owned(),
+                            visible: i18n::fmt_in(
+                                locale,
+                                Key::RecordSavingInDuration,
+                                &[("duration", &duration)],
+                            ),
+                        }
                     })
                     .or_else(|| {
                         self.snapshot
                             .saving
                             .as_ref()
-                            .map(|(_, status)| status.text(locale))
+                            .map(|(_, status)| SavingDisplay {
+                                phase: status.phase_text(locale),
+                                visible: status.text(locale),
+                            })
                     })
             })
             .flatten()
@@ -917,21 +941,19 @@ impl Render for SidebarRecordSlot {
         let style = control.slot_style;
         let elapsed = clock.display();
         let active = clock.time.active.as_ref().cloned();
-        let trigger = if let Some((session, status)) = active {
-            let paused = status == RecordingStatus::Paused;
-            let status_label = i18n::t_in(
+        let active_status_label = active.as_ref().map(|(_, status)| {
+            i18n::t_in(
                 locale,
-                if paused {
+                if *status == RecordingStatus::Paused {
                     Key::RecordStatusPaused
                 } else {
                     Key::RecordStatusRecording
                 },
-            );
-            let shown = i18n::fmt_in(
-                locale,
-                Key::RecordSidebarElapsed,
-                &[("status", status_label), ("elapsed", &elapsed)],
-            );
+            )
+        });
+        let trigger = if let Some((session, status)) = active {
+            let paused = status == RecordingStatus::Paused;
+            let status_label = active_status_label.expect("active status label");
             let a11y_label = i18n::fmt_in(
                 locale,
                 Key::RecordToolbarActiveA11y,
@@ -958,16 +980,24 @@ impl Render for SidebarRecordSlot {
                     .bg(active_fill)
                     .border_1()
                     .border_color(active_border)
-                    .when(style != SidebarSlotStyle::CompactToolbar, |button| {
-                        button.w_full()
+                    .when(style == SidebarSlotStyle::Full, |button| {
+                        button
+                            .w_full()
+                            .h_auto()
+                            .min_h(kit::CONTROL_MD)
+                            .py(kit::SPACE_1)
                     })
+                    .when(style == SidebarSlotStyle::Rail, |button| button.w_full())
                     .accessibility_label(a11y_label)
                     .child(active_mark(paused, cx)),
             );
-            let status_text = || text_line("sidebar-record-state", Role::Status, status_label);
             let elapsed_text = format!("· {elapsed}");
             let button = match style {
-                SidebarSlotStyle::Rail => button.justify_center().tooltip(shown),
+                SidebarSlotStyle::Rail => button.justify_center().tooltip(i18n::fmt_in(
+                    locale,
+                    Key::RecordSidebarElapsed,
+                    &[("status", status_label), ("elapsed", &elapsed)],
+                )),
                 SidebarSlotStyle::Full => button.justify_start().child(
                     div()
                         .min_w_0()
@@ -975,33 +1005,23 @@ impl Render for SidebarRecordSlot {
                         .flex_wrap()
                         .items_center()
                         .gap(kit::SPACE_1)
-                        .child(status_text())
+                        .child(status_label)
                         .child(div().flex_none().whitespace_nowrap().child(elapsed_text)),
                 ),
                 SidebarSlotStyle::CompactToolbar => button
                     .justify_start()
-                    .child(status_text())
+                    .child(status_label)
                     .child(div().flex_none().whitespace_nowrap().child(elapsed_text)),
             };
             div()
                 .id(SharedString::from(format!(
                     "sidebar-record-slot-{session}-{paused}"
                 )))
-                .relative()
                 .when(style != SidebarSlotStyle::CompactToolbar, |d| {
                     d.w_full().min_w_0()
                 })
                 .when(style == SidebarSlotStyle::CompactToolbar, |d| d.flex_none())
                 .child(button)
-                .when(style == SidebarSlotStyle::Rail, |d| {
-                    d.child(
-                        div()
-                            .id("sidebar-record-state")
-                            .absolute()
-                            .size_0()
-                            .spoken(Role::Status, status_label),
-                    )
-                })
                 .into_any_element()
         } else {
             let reason = control.start_disabled_reason(cx);
@@ -1088,18 +1108,47 @@ impl Render for SidebarRecordSlot {
 
         let mut slot = if style == SidebarSlotStyle::CompactToolbar {
             div()
+                .relative()
                 .flex()
                 .flex_wrap()
                 .items_center()
                 .gap(kit::SPACE_1)
                 .max_w_full()
         } else {
-            div().w_full().min_w_0().flex().flex_col().gap(kit::SPACE_2)
+            div()
+                .relative()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(kit::SPACE_2)
         }
         .child(trigger);
 
-        if style != SidebarSlotStyle::Rail {
-            if let Some(saving) = control.saving_label(locale) {
+        // Single stable live status owner for active capture across Full, Rail
+        // and CompactToolbar so docked style switches do not re-announce the
+        // same phase and 1 Hz elapsed ticks stay out of live regions.
+        if let Some(status_label) = active_status_label {
+            slot = slot.child(
+                div()
+                    .id("sidebar-record-state")
+                    .absolute()
+                    .size_0()
+                    .overflow_hidden()
+                    .spoken(Role::Status, status_label),
+            );
+        }
+
+        if let Some(saving) = control.saving_display(locale) {
+            slot = slot.child(
+                div()
+                    .id("sidebar-record-saving-phase")
+                    .absolute()
+                    .size_0()
+                    .overflow_hidden()
+                    .spoken(Role::Status, saving.phase),
+            );
+            if style != SidebarSlotStyle::Rail {
                 let saving_button = Button::new("sidebar-record-saving")
                     .ghost()
                     .small()
@@ -1109,28 +1158,30 @@ impl Render for SidebarRecordSlot {
                     .accessibility_label(i18n::fmt_in(
                         locale,
                         Key::RecordShowControlsSuffix,
-                        &[("status", &saving)],
+                        &[("status", &saving.visible)],
                     ))
                     .child(text_line(
                         "sidebar-record-saving-status",
-                        Role::Status,
-                        saving,
+                        Role::Label,
+                        saving.visible,
                     ));
                 slot = slot.child(open_controls(saving_button));
             }
-            if control.effective_card_placement() == CardPlacement::SidebarInline {
-                if !control.snapshot.connected {
-                    slot = slot.children(control.agent_unavailable_sidebar_card(locale, cx));
-                } else if control.failure.is_some() {
-                    slot = slot.children(control.failure_sidebar_card(locale, cx));
-                } else if control.pending && control.snapshot.active.is_some() {
-                    slot = slot.child(kit::status_without_wait_clock(
-                        "sidebar-record-sending",
-                        kit::StatusKind::Pending,
-                        i18n::t_in(locale, Key::RecordPendingSending),
-                        cx,
-                    ));
-                }
+        }
+        if style != SidebarSlotStyle::Rail
+            && control.effective_card_placement() == CardPlacement::SidebarInline
+        {
+            if !control.snapshot.connected {
+                slot = slot.children(control.agent_unavailable_sidebar_card(locale, cx));
+            } else if control.failure.is_some() {
+                slot = slot.children(control.failure_sidebar_card(locale, cx));
+            } else if control.pending && control.snapshot.active.is_some() {
+                slot = slot.child(kit::status_without_wait_clock(
+                    "sidebar-record-sending",
+                    kit::StatusKind::Pending,
+                    i18n::t_in(locale, Key::RecordPendingSending),
+                    cx,
+                ));
             }
         }
         slot
@@ -1202,7 +1253,7 @@ impl Render for LiveRecordControls {
                             .ghost()
                             .accessibility_label(a11y_label)
                             .child(active_mark(paused, cx))
-                            .child(text_line("live-record-state", Role::Status, status_label))
+                            .child(text_line("live-record-state", Role::Label, status_label))
                             .child(format!("· {elapsed}")),
                     ))
                     .child(wire_capture_pause_resume_button(
@@ -1278,16 +1329,20 @@ impl Render for LiveRecordControls {
             );
             layout = layout.child(start);
         }
-        if let Some(saving) = control.saving_label(locale) {
+        if let Some(saving) = control.saving_display(locale) {
             layout = layout.child(open_controls(
                 Button::new("live-record-saving")
                     .ghost()
                     .accessibility_label(i18n::fmt_in(
                         locale,
                         Key::RecordShowControlsSuffix,
-                        &[("status", &saving)],
+                        &[("status", &saving.visible)],
                     ))
-                    .child(text_line("live-record-saving-status", Role::Status, saving)),
+                    .child(text_line(
+                        "live-record-saving-status",
+                        Role::Label,
+                        saving.visible,
+                    )),
             ));
         }
         layout
@@ -1801,7 +1856,87 @@ mod tests {
             });
             cx.notify();
         });
-        inspect(cx, "sidebar-record-saving-status", "Transcribing · 42%");
+        VisualTestContext::from_window(window.into(), cx).update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("sidebar-record-saving-status")),
+                ("Label", "Transcribing · 42%")
+            );
+            assert_eq!(
+                tree.read(tree.find("sidebar-record-saving-phase")),
+                ("Status", "Transcribing")
+            );
+        });
+        daemon.update(cx, |daemon, cx| {
+            daemon.panel.stopped[0].state = StoppedRecordingState::Running {
+                fraction: Some(0.84),
+            };
+            cx.notify();
+        });
+        VisualTestContext::from_window(window.into(), cx).update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("sidebar-record-saving-status")),
+                ("Label", "Transcribing · 84%")
+            );
+            assert_eq!(
+                tree.read(tree.find("sidebar-record-saving-phase")),
+                ("Status", "Transcribing")
+            );
+        });
+        daemon.update(cx, |daemon, cx| {
+            let mut active = recording("synthetic-c", "recording");
+            active.auto_stop = Some(broscribe_ipc::AutoStopStatus {
+                enabled: true,
+                app: None,
+                generation: 1,
+                reader_available: false,
+                pending: Some(broscribe_ipc::AutoStopPending {
+                    reason: broscribe_ipc::AutoStopReason::MicReleasedTimeout,
+                    remaining_s: 5,
+                }),
+                candidates: vec![],
+            });
+            daemon.panel.recording = Some(active);
+            cx.notify();
+        });
+        VisualTestContext::from_window(window.into(), cx).update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("sidebar-record-saving-status")),
+                ("Label", "Saving in 5 s")
+            );
+            assert_eq!(
+                tree.read(tree.find("sidebar-record-saving-phase")),
+                ("Status", "Saving automatically")
+            );
+        });
+        daemon.update(cx, |daemon, cx| {
+            daemon
+                .panel
+                .recording
+                .as_mut()
+                .unwrap()
+                .auto_stop
+                .as_mut()
+                .unwrap()
+                .pending
+                .as_mut()
+                .unwrap()
+                .remaining_s = 4;
+            cx.notify();
+        });
+        VisualTestContext::from_window(window.into(), cx).update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("sidebar-record-saving-status")),
+                ("Label", "Saving in 4 s")
+            );
+            assert_eq!(
+                tree.read(tree.find("sidebar-record-saving-phase")),
+                ("Status", "Saving automatically")
+            );
+        });
     }
 
     #[gpui::test]
@@ -1929,11 +2064,17 @@ mod tests {
             });
             cx.notify();
         });
-        inspect(
-            cx,
-            "sidebar-record-saving-status",
-            "Transcription · 42\u{00a0}%",
-        );
+        VisualTestContext::from_window(window.into(), cx).update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("sidebar-record-saving-status")),
+                ("Label", "Transcription · 42\u{00a0}%")
+            );
+            assert_eq!(
+                tree.read(tree.find("sidebar-record-saving-phase")),
+                ("Status", "Transcription")
+            );
+        });
     }
 
     #[gpui::test]
@@ -2295,11 +2436,19 @@ mod tests {
         visual.update(|window, cx| {
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
             assert_eq!(tree.nodes[tree.find("live-record-pause")].name, "Pause");
-            // Live status stays static (not polluted with 1 Hz elapsed time).
-            assert_eq!(tree.nodes[tree.find("live-record-state")].name, "Recording");
+            // Live view mirrors state as a non-live Label so SidebarRecordSlot
+            // stays the single live Status owner on Route::Live.
             assert_eq!(
-                tree.nodes[tree.find("identify-record-state")].name,
-                "Recording"
+                tree.read(tree.find("live-record-state")),
+                ("Label", "Recording")
+            );
+            assert_eq!(
+                tree.read(tree.find("sidebar-record-state")),
+                ("Status", "Recording")
+            );
+            assert_eq!(
+                tree.read(tree.find("identify-record-state")),
+                ("Status", "Recording")
             );
             assert_eq!(
                 tree.nodes[tree.find("identify-record-stop")].name,

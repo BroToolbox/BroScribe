@@ -248,6 +248,7 @@
   "record.saving.transcribing_percent": "Transcrevendo · {percent}",
   "record.saving.retrying": "Aguardando concluir o salvamento",
   "record.saving.failed": "Não foi possível salvar a gravação",
+  "record.saving.automatic": "Salvamento automático",
   "record.saving.in_duration": "Salvando em {duration}",
   "record.sidebar.start": "Gravar",
   "record.sidebar.elapsed": "{status} · {elapsed}",

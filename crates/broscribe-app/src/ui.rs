@@ -16815,10 +16815,11 @@ fn late() -> String { format!(\"{error}\") }\n";
             main.update(cx, |main, cx| main.focus_on_open(window, cx));
         });
 
-        // At 52.5 rem (840px), Rail has inline toolbar search; opening overlay must not shrink it.
-        // Opening the narrow overlay keeps the retained rail spacer accounted for
-        // so Search doesn't flip between compact and inline behind it.
-        visual.simulate_resize(size(px(800.), px(760.)));
+        // At 49 rem (784px), both macOS (88px rail -> 43.5 rem) and Linux/Windows
+        // (60px rail -> 45.25 rem) stay below the 46 rem inline-search threshold,
+        // whereas omitting the retained rail spacer while the overlay is open
+        // would cross it (49 rem >= 46 rem).
+        visual.simulate_resize(size(px(784.), px(760.)));
         visual.run_until_parked();
         kit::dialog_gate::draw(visual);
         assert!(visual.debug_bounds("toolbar-show-search").is_some());
@@ -16839,6 +16840,8 @@ fn late() -> String { format!(\"{error}\") }\n";
         kit::dialog_gate::draw(visual);
         assert!(!main.read_with(visual, |shell, _| shell.sidebar_open_narrow));
 
+        // At 52.5 rem (840px), Rail has inline toolbar search on every host;
+        // opening the overlay must not shrink it into compact search.
         visual.simulate_resize(size(px(840.), px(760.)));
         visual.run_until_parked();
         kit::dialog_gate::draw(visual);
