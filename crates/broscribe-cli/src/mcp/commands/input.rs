@@ -928,6 +928,37 @@ pub(super) struct TemplateAutoInput {
     pub(super) enabled: bool,
 }
 
+pub(super) struct RequiredNullableString(pub(super) Option<String>);
+
+impl schemars::JsonSchema for RequiredNullableString {
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("RequiredNullableString")
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({ "type": ["string", "null"] })
+    }
+}
+
+fn required_nullable<'de, D>(de: D) -> std::result::Result<RequiredNullableString, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(de).map(RequiredNullableString)
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct DefaultTemplateInput {
+    /// Template ID from list_templates; null for the standard summary.
+    #[serde(deserialize_with = "required_nullable")]
+    pub(super) template: RequiredNullableString,
+}
+
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct InstructionsInput {

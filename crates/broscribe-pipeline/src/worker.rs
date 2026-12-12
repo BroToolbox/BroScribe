@@ -735,6 +735,7 @@ fn processing_job(
     // job done: a worker whose lease was reclaimed publishes nothing.
     let mut reprocessed = None;
     let mut enriched = None;
+    let mut fallback_note = None;
     let result = match kind.as_str() {
         ENRICH_KIND => crate::enrich::run_enrich_job(
             env,
@@ -746,6 +747,7 @@ fn processing_job(
         .map(|run| {
             review_of(run, |outcome| {
                 enriched = outcome.publication;
+                fallback_note = outcome.template_fallback;
                 outcome.needs_review
             })
         }),
@@ -817,6 +819,10 @@ fn processing_job(
             let mut message = match run {
                 QueuedRun::Ran(needs_review) => {
                     let mut message = completion_message(&kind, &needs_review);
+                    if let Some(note) = &fallback_note {
+                        message.push_str("; ");
+                        message.push_str(note);
+                    }
                     if let Some(revision) = &enriched {
                         message.push_str(&auto_templates_note(env, opts, &claimed_input, revision));
                     }
@@ -3420,6 +3426,8 @@ mod tests {
                 decisions: vec![],
                 actions: vec![],
                 instructions: None,
+                template_id: None,
+                template_name: None,
             });
             tx.save_meeting(&m)?;
             index.upsert_meeting(tx, &m)
@@ -5483,6 +5491,129 @@ mod follow_up_tests {
                     .as_deref()
                     .is_some_and(|m| m.contains("worker crashed"))
         }));
+    }
+
+    #[test]
+    fn queued_enrich_reports_deleted_template_fallback_in_job_done_event() {
+        use std::io::{BufRead, BufReader, Read, Write};
+
+        let mut fx = Fixture::new();
+        let id = fx.lib.new_meeting_id().unwrap();
+        let mut m = schema::Meeting::new(id.clone(), schema::Source::Import, schema::now());
+        m.processing.status = schema::ProcessingStatus::Done;
+        m.duration_s = 10.0;
+        m.speakers
+            .push(schema::Speaker::new(SpeakerId::new(1).unwrap(), "t0"));
+        m.segments.push(schema::Segment {
+            original_text: None,
+            speech_overlap: Vec::new(),
+            id: 0,
+            track: "t0".into(),
+            speaker: Some(SpeakerId::new(1).unwrap()),
+            start: 0.0,
+            end: 4.0,
+            text: "Synthetic status update.".into(),
+            words: Vec::new(),
+        });
+        fx.lib
+            .write(|tx| {
+                tx.create_meeting_dir(&m)?;
+                tx.save_meeting(&m)?;
+                Index::open(tx.root())?.upsert_meeting(tx, &m)
+            })
+            .unwrap();
+
+        broscribe_core::templates::save_user(
+            fx._tmp.path(),
+            "weekly",
+            "Weekly focus",
+            "",
+            "Focus on weekly status.",
+        )
+        .unwrap();
+
+        let reply = serde_json::json!({
+            "summary": "{{S1}} gave a synthetic update.",
+            "topics": ["status"],
+            "keywords": [],
+            "tags": [],
+            "decisions": [],
+            "actions": [],
+        });
+        let body = serde_json::json!({
+            "choices": [{"message": {"role": "assistant", "content": reply.to_string()}}]
+        })
+        .to_string();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut req = vec![0u8; len];
+                let _ = reader.read_exact(&mut req);
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(http.as_bytes());
+            }
+        });
+
+        fx.config.providers.insert(
+            "openai-http".into(),
+            broscribe_core::config::ProviderConfig {
+                enabled: true,
+                consented_at: Some(schema::now()),
+                model: Some("synthetic-model".into()),
+                base_url: Some(format!("http://127.0.0.1:{port}/v1")),
+            },
+        );
+        fx.config.save(fx._tmp.path()).unwrap();
+        let registry = broscribe_models::llm::ProviderRegistry::load(fx._tmp.path()).unwrap();
+        let (_, confirmation) =
+            crate::enrich::llm_confirmation(&fx.config, &registry, None).unwrap();
+
+        let job = fx
+            .lib
+            .write(|tx| {
+                crate::enrich::enqueue_enrich_request(
+                    tx,
+                    &id,
+                    None,
+                    None,
+                    None,
+                    Some("weekly"),
+                    Some(&confirmation),
+                )
+            })
+            .unwrap();
+        broscribe_core::templates::delete_user(fx._tmp.path(), "weekly").unwrap();
+
+        let (summary, events) = run_job(&fx, &job);
+        assert_eq!((summary.done, summary.failed), (1, 0), "{events:?}");
+        let stored = fx.lib.load_meeting(&id).unwrap().enrichment.unwrap();
+        assert_eq!((stored.template_id, stored.template_name), (None, None));
+        let done = events
+            .iter()
+            .find(|e| e.event == WorkerEventKind::JobDone && e.kind.as_deref() == Some(ENRICH_KIND))
+            .expect("JobDone event");
+        assert!(
+            done.message
+                .as_deref()
+                .is_some_and(|msg| msg.contains("template weekly is unavailable (not_found)")),
+            "{done:?}"
+        );
     }
 
     #[test]

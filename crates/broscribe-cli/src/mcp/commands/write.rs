@@ -1669,6 +1669,35 @@ impl Server {
     }
 
     #[tool(
+        description = "Choose the template future summaries follow; null restores the standard summary.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn set_default_summary_template(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(p): Parameters<DefaultTemplateInput>,
+    ) -> CallToolResult {
+        self.command_write(
+            &ctx,
+            Command::Enrich {
+                action: Some(EnrichCmd::Template {
+                    action: match p.template.0 {
+                        Some(id) => DefaultTemplateCmd::Set { id },
+                        None => DefaultTemplateCmd::Clear,
+                    },
+                }),
+                args: EnrichArgs::default(),
+            },
+            None,
+        )
+        .await
+    }
+
+    #[tool(
         description = "Set an HTTP provider’s server URL and model. Credentials remain managed by the user.",
         annotations(
             read_only_hint = false,

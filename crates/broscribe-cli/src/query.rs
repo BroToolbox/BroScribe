@@ -182,6 +182,8 @@ pub(crate) fn enrichment_view(m: &Meeting) -> Value {
             "instructions": e.instructions,
             "tags": e.tags,
             "topics": e.topics,
+            "template_id": e.template_id,
+            "template_name": e.template_name,
             "model": e.model,
             "requested_model": e.requested_model,
             "model_reported": e.model_reported,

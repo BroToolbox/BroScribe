@@ -8685,6 +8685,261 @@ fn confirmed_bulk_summary_keeps_its_result_when_retention_changes_after_admissio
 }
 
 #[test]
+fn confirmed_bulk_summary_pins_admitted_template_across_config_change_and_falls_back_when_deleted()
+{
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::sync::{Arc, Mutex};
+
+    fn serve_requests<F: Fn(usize, &str) + Send + 'static>(
+        count: usize,
+        body: String,
+        on_each: F,
+    ) -> (u16, Arc<Mutex<Vec<String>>>, std::thread::JoinHandle<()>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+        let captured_ref = Arc::clone(&captured);
+        let thread = std::thread::spawn(move || {
+            for idx in 0..count {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request = String::new();
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap();
+                    }
+                    request.push_str(&line);
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                }
+                let mut payload = vec![0u8; len];
+                reader.read_exact(&mut payload).unwrap();
+                request.push_str(&String::from_utf8(payload).unwrap());
+                on_each(idx, &request);
+                captured_ref.lock().unwrap().push(request);
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(reply.as_bytes()).unwrap();
+            }
+        });
+        (port, captured, thread)
+    }
+
+    let summary = serde_json::json!({"summary":"A synthetic summary.", "decisions":[], "actions":[], "topics":[], "keywords":[], "tags":[]});
+    let llm_reply =
+        serde_json::json!({"choices":[{"message":{"content":summary.to_string()}}]}).to_string();
+
+    // Part 0: Standard previewed (no default_template) stays Standard even if
+    // `[enrichment] default_template` is set mid-batch after request 1.
+    let f0 = Fixture::new();
+    let s1 = MeetingId::parse(&imported_meeting(&f0, "std-first.wav")).unwrap();
+    let mut second_audio = conversation();
+    second_audio[0] = 0.5;
+    let s2_path = f0.tmp.path().join("in").join("std-second.wav");
+    write_wav(&s2_path, &second_audio);
+    let s2 = MeetingId::parse(
+        f0.json(&["import", s2_path.to_str().unwrap()])["meeting_id"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    broscribe_core::templates::save_user(
+        &f0.data_dir(),
+        "weekly-late",
+        "Weekly Late",
+        "",
+        "SENTINEL_LATE_BODY",
+    )
+    .unwrap();
+    let data_dir0 = f0.data_dir();
+    let (port0, requests0, server0) = serve_requests(2, llm_reply.clone(), move |idx, _| {
+        if idx == 0 {
+            Config::update(&data_dir0, |config| {
+                config.enrichment.default_template = Some("weekly-late".into());
+                Ok(())
+            })
+            .unwrap();
+        }
+    });
+    enable_http(&f0, "openai-http", port0);
+    let preview0 = f0.json(&["enrich", "--all", "--missing-only", "--dry-run"]);
+    assert!(preview0["template"].is_null());
+    f0.json(&[
+        "enrich",
+        "--all",
+        "--missing-only",
+        "--yes",
+        "--expect-preview",
+        preview0["preview_confirmation"].as_str().unwrap(),
+    ]);
+    server0.join().unwrap();
+    let reqs0 = requests0.lock().unwrap();
+    assert_eq!(reqs0.len(), 2);
+    assert!(!reqs0[1].contains("SENTINEL_LATE_BODY"), "{}", reqs0[1]);
+    let lib0 = f0.library();
+    assert_eq!(
+        lib0.load_meeting(&s1)
+            .unwrap()
+            .enrichment
+            .unwrap()
+            .template_id,
+        None
+    );
+    assert_eq!(
+        lib0.load_meeting(&s2)
+            .unwrap()
+            .enrichment
+            .unwrap()
+            .template_id,
+        None
+    );
+
+    // Part 1: changing `[enrichment] default_template` mid-batch does not switch the
+    // template used for subsequent meetings after `--expect-preview` admission.
+    let f = Fixture::new();
+    let m1 = MeetingId::parse(&imported_meeting(&f, "pin-first.wav")).unwrap();
+    let m2_path = f.tmp.path().join("in").join("pin-second.wav");
+    write_wav(&m2_path, &second_audio);
+    let m2 = MeetingId::parse(
+        f.json(&["import", m2_path.to_str().unwrap()])["meeting_id"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_ne!(m1, m2);
+
+    broscribe_core::templates::save_user(
+        &f.data_dir(),
+        "weekly-alpha",
+        "Weekly Alpha",
+        "",
+        "SENTINEL_ALPHA_BODY",
+    )
+    .unwrap();
+    broscribe_core::templates::save_user(
+        &f.data_dir(),
+        "weekly-beta",
+        "Weekly Beta",
+        "",
+        "SENTINEL_BETA_BODY",
+    )
+    .unwrap();
+    f.json(&["enrich", "template", "set", "weekly-alpha"]);
+
+    let data_dir = f.data_dir();
+    let (port, requests, server) = serve_requests(2, llm_reply.clone(), move |idx, _| {
+        if idx == 0 {
+            Config::update(&data_dir, |config| {
+                config.enrichment.default_template = Some("weekly-beta".into());
+                Ok(())
+            })
+            .unwrap();
+        }
+    });
+    enable_http(&f, "openai-http", port);
+    let preview = f.json(&["enrich", "--all", "--missing-only", "--dry-run"]);
+    assert_eq!(preview["meetings"], 2);
+    assert_eq!(preview["template"]["id"], "weekly-alpha");
+    let result = f.json(&[
+        "enrich",
+        "--all",
+        "--missing-only",
+        "--yes",
+        "--expect-preview",
+        preview["preview_confirmation"].as_str().unwrap(),
+    ]);
+    server.join().unwrap();
+    let reqs = requests.lock().unwrap();
+    assert_eq!(reqs.len(), 2);
+    assert!(reqs[0].contains("SENTINEL_ALPHA_BODY"), "{}", reqs[0]);
+    assert!(
+        reqs[1].contains("SENTINEL_ALPHA_BODY") && !reqs[1].contains("SENTINEL_BETA_BODY"),
+        "{}",
+        reqs[1]
+    );
+    let lib = f.library();
+    for id in [&m1, &m2] {
+        let e = lib.load_meeting(id).unwrap().enrichment.unwrap();
+        assert_eq!(e.template_id.as_deref(), Some("weekly-alpha"));
+        assert_eq!(e.template_name.as_deref(), Some("Weekly Alpha"));
+    }
+    assert_eq!(result["enriched"].as_array().unwrap().len(), 2);
+
+    // Part 2: if the admitted template itself is deleted mid-batch, the remaining
+    // meeting still falls back cleanly to Standard with a fallback notice.
+    let f2 = Fixture::new();
+    let d1 = MeetingId::parse(&imported_meeting(&f2, "del-first.wav")).unwrap();
+    let d2_path = f2.tmp.path().join("in").join("del-second.wav");
+    write_wav(&d2_path, &second_audio);
+    let d2 = MeetingId::parse(
+        f2.json(&["import", d2_path.to_str().unwrap()])["meeting_id"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_ne!(d1, d2);
+    broscribe_core::templates::save_user(
+        &f2.data_dir(),
+        "ephemeral-tpl",
+        "Ephemeral Template",
+        "",
+        "EPHEMERAL_BODY",
+    )
+    .unwrap();
+    f2.json(&["enrich", "template", "set", "ephemeral-tpl"]);
+
+    let data_dir2 = f2.data_dir();
+    let (port2, requests2, server2) = serve_requests(2, llm_reply, move |idx, _| {
+        if idx == 0 {
+            broscribe_core::templates::delete_user(&data_dir2, "ephemeral-tpl").unwrap();
+        }
+    });
+    enable_http(&f2, "openai-http", port2);
+    let preview2 = f2.json(&["enrich", "--all", "--missing-only", "--dry-run"]);
+    let result2 = f2.json(&[
+        "enrich",
+        "--all",
+        "--missing-only",
+        "--yes",
+        "--expect-preview",
+        preview2["preview_confirmation"].as_str().unwrap(),
+    ]);
+    server2.join().unwrap();
+    let reqs2 = requests2.lock().unwrap();
+    assert_eq!(reqs2.len(), 2);
+    assert!(reqs2[0].contains("EPHEMERAL_BODY"), "{}", reqs2[0]);
+    assert!(!reqs2[1].contains("EPHEMERAL_BODY"), "{}", reqs2[1]);
+
+    let enriched = result2["enriched"].as_array().unwrap();
+    assert_eq!(enriched.len(), 2);
+    let first_id = MeetingId::parse(enriched[0]["meeting_id"].as_str().unwrap()).unwrap();
+    let second_id = MeetingId::parse(enriched[1]["meeting_id"].as_str().unwrap()).unwrap();
+    assert_ne!(first_id, second_id);
+    assert!([&d1, &d2].contains(&&first_id) && [&d1, &d2].contains(&&second_id));
+    let lib2 = f2.library();
+    let first_enr = lib2.load_meeting(&first_id).unwrap().enrichment.unwrap();
+    let second_enr = lib2.load_meeting(&second_id).unwrap().enrichment.unwrap();
+    assert_eq!(first_enr.template_id.as_deref(), Some("ephemeral-tpl"));
+    assert_eq!(second_enr.template_id, None);
+    assert_eq!(second_enr.template_name, None);
+    let fallback_row = &enriched[1];
+    assert!(
+        fallback_row["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|msg| msg.as_str().unwrap_or("").contains("ephemeral-tpl")),
+        "{fallback_row}"
+    );
+}
+
+#[test]
 fn summary_and_template_refuse_replaced_approved_provider() {
     let f = Fixture::new();
     let meeting = imported_meeting(&f, "generation-destination.wav");

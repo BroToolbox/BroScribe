@@ -1635,6 +1635,8 @@ fn tags_show_in_index_search() {
             decisions: Vec::new(),
             actions: Vec::new(),
             instructions: None,
+            template_id: None,
+            template_name: None,
         });
         tx.save_meeting(&m)
     })
@@ -3627,6 +3629,8 @@ fn forgetting_a_person_removes_their_line_corrections_and_line_references() {
                 }],
                 actions: Vec::new(),
                 instructions: None,
+                template_id: None,
+                template_name: None,
             });
             Ok(())
         })
@@ -3697,6 +3701,8 @@ fn line_corrections_change_the_attribution_revision_and_stale_the_enrichment() {
                     decisions: Vec::new(),
                     actions: Vec::new(),
                     instructions: None,
+                    template_id: None,
+                    template_name: None,
                 });
                 Ok(())
             })

@@ -1,9 +1,11 @@
 //! `enrich <meeting>|--all [--provider id] [--model m] [--yes]
-//! [--instructions-stdin]`, `enrich <meeting> --queue`, `enrich instructions
-//! show|set --stdin|clear` and the enrichment that follows imports (plan M2
-//! §2, §9.8): single imports enrich on their own when `auto_enrich = "new"`
-//! and a provider is enabled with consent; batches (folders, manifests) only
-//! with `--enrich`. Transcript text goes only to providers the user enabled.
+//! [--instructions-stdin] [--template <id>|--no-template]`,
+//! `enrich <meeting> --queue`, `enrich instructions show|set --stdin|clear`,
+//! `enrich template show|set <id>|clear` and the enrichment that follows
+//! imports (plan M2 §2, §9.8): single imports enrich on their own when
+//! `auto_enrich = "new"` and a provider is enabled with consent; batches
+//! (folders, manifests) only with `--enrich`. Transcript text goes only to
+//! providers the user enabled.
 //!
 //! Instructions (what summaries should focus on) come from stdin for one run
 //! (empty text: none) or, without `--instructions-stdin`, from the saved
@@ -29,6 +31,7 @@ use broscribe_core::confirmation::{self, Preview};
 use broscribe_core::index::Index;
 use broscribe_core::publication::TranscriptRevision;
 use broscribe_core::schema::Meeting;
+use broscribe_core::templates;
 use broscribe_core::{Error, Library, MeetingId, Result, ops};
 use broscribe_models::llm::ProviderRegistry;
 use broscribe_pipeline::Env;
@@ -40,7 +43,7 @@ use broscribe_pipeline::retention::PublicationConfirmation;
 use serde_json::{Value, json};
 
 use super::{confirm_on_terminal, meeting_id};
-use crate::cli::{EnrichArgs, InstructionsCmd};
+use crate::cli::{DefaultTemplateCmd, EnrichArgs, InstructionsCmd};
 use crate::{Ctx, to_value};
 
 /// Exit code of an `enrich --all` the user interrupted, after it reported
@@ -223,6 +226,9 @@ fn outcome_line(o: &EnrichOutcome) -> String {
     if o.stale {
         line.push_str(" (the transcript changed meanwhile: marked stale)");
     }
+    for issue in &o.issues {
+        line.push_str(&format!("\nNote: {issue}"));
+    }
     if !o.needs_review.is_empty() {
         line.push_str("\nNeeds review (speaker references cleared by concurrent analysis):");
         for r in &o.needs_review {
@@ -341,7 +347,23 @@ fn bulk_preview(
     revisions: &[TranscriptRevision],
 ) -> Result<Preview<Value>> {
     let count = revisions.len();
-    let mut report = json!({ "dry_run": true, "meetings": count });
+    let template_id = match a.template_choice() {
+        Some("") => None,
+        Some(id) => Some(id),
+        None => config
+            .enrichment
+            .default_template
+            .as_deref()
+            .filter(|id| !id.is_empty()),
+    };
+    let mut report = json!({
+        "dry_run": true,
+        "meetings": count,
+        "template": template_id.map(|id| {
+            let name = templates::get(ctx.data_dir(), id).ok().map(|t| t.name);
+            json!({ "id": id, "name": name })
+        }),
+    });
     if count > 0 {
         match summary_destinations(ctx, config, a, None) {
             Ok(preview) => {
@@ -360,13 +382,17 @@ fn bulk_preview(
         lib,
         "bulk-summary",
         report,
-        &(revisions, &a.provider, &a.model),
+        &(revisions, &a.provider, &a.model, template_id),
     )
 }
 
 pub(super) fn run(ctx: &mut Ctx<'_>, a: EnrichArgs) -> Result<()> {
     if let Some(m) = &a.model {
         validate_model_name(m)?;
+    }
+    if let Some(id) = &a.template {
+        templates::validate_id(id)?;
+        templates::get(ctx.data_dir(), id)?;
     }
     let instructions = if a.instructions_stdin {
         Some(ctx.input_text("enrich --instructions-stdin")?)
@@ -501,6 +527,17 @@ pub(super) fn run(ctx: &mut Ctx<'_>, a: EnrichArgs) -> Result<()> {
     }
     let revisions_by_meeting: std::collections::HashMap<_, _> =
         revisions.iter().map(|rev| (rev.meeting(), rev)).collect();
+    let batch_template = a.template_choice().map(str::to_owned).or_else(|| {
+        a.expect_preview.as_ref().map(|_| {
+            config
+                .enrichment
+                .default_template
+                .as_deref()
+                .filter(|id| !id.is_empty())
+                .unwrap_or("")
+                .to_owned()
+        })
+    });
     let batch = enrich_each(&ids, a.all, &cancelled, |id| {
         let provider_token = a
             .expect_providers
@@ -514,6 +551,7 @@ pub(super) fn run(ctx: &mut Ctx<'_>, a: EnrichArgs) -> Result<()> {
             a.provider.as_deref(),
             a.model.as_deref(),
             instructions.as_deref(),
+            batch_template.as_deref(),
             &cancelled,
             a.missing_only,
             provider_token,
@@ -668,6 +706,7 @@ fn queue(
                 a.provider.as_deref(),
                 a.model.as_deref(),
                 instructions,
+                a.template_choice(),
                 Some(&confirmation),
             )?;
             let run = broscribe_core::queue::Queue::open(tx.root())?
@@ -688,12 +727,12 @@ fn queue(
 }
 
 /// `enrich instructions show|set --stdin|clear`: the saved default
-/// instructions, `{"instructions": string|null}`. Saved on a fresh copy of
-/// the config under the data directory's config lock; no library is opened
-/// or created.
+/// instructions, `{"instructions": string|null, "default_template": string|null}`.
+/// Saved on a fresh copy of the config under the data directory's config
+/// lock; no library is opened or created.
 pub(super) fn instructions(ctx: &mut Ctx<'_>, action: InstructionsCmd) -> Result<()> {
     let saved = match action {
-        InstructionsCmd::Show => ctx.config()?.enrichment.instructions,
+        InstructionsCmd::Show => ctx.config()?.enrichment,
         InstructionsCmd::Set { .. } => {
             let text = ctx.input_text("enrich instructions set")?;
             let value = (!text.is_empty()).then_some(text);
@@ -704,7 +743,6 @@ pub(super) fn instructions(ctx: &mut Ctx<'_>, action: InstructionsCmd) -> Result
             })?
             .0
             .enrichment
-            .instructions
         }
         InstructionsCmd::Clear => {
             Config::update(ctx.data_dir(), |c| {
@@ -714,15 +752,73 @@ pub(super) fn instructions(ctx: &mut Ctx<'_>, action: InstructionsCmd) -> Result
             })?
             .0
             .enrichment
-            .instructions
         }
     };
-    ctx.emit(json!({ "instructions": saved }), |out| match &saved {
-        Some(text) => writeln!(out, "{text}"),
-        None => writeln!(
-            out,
-            "No saved instructions: summaries use the built-in focus."
-        ),
+    ctx.emit(
+        json!({
+            "instructions": saved.instructions,
+            "default_template": saved.default_template,
+        }),
+        |out| {
+            match &saved.instructions {
+                Some(text) => writeln!(out, "{text}")?,
+                None => writeln!(
+                    out,
+                    "No saved instructions: summaries use the built-in focus."
+                )?,
+            }
+            match &saved.default_template {
+                Some(id) => writeln!(out, "Default template: {id}"),
+                None => Ok(()),
+            }
+        },
+    )
+}
+
+/// `enrich template show|set <id>|clear`: the saved default summary
+/// template, `{"default_template": {"id", "name"}|null}` (`name` is `null`
+/// when the template no longer exists: runs then write the standard
+/// summary). `set` takes only a template defined under the config lock, so a
+/// concurrent delete cannot leave a dangling default.
+pub(super) fn default_template(ctx: &mut Ctx<'_>, action: DefaultTemplateCmd) -> Result<()> {
+    let data_dir = ctx.data_dir();
+    let saved = match action {
+        DefaultTemplateCmd::Show => ctx.config()?.enrichment.default_template,
+        DefaultTemplateCmd::Set { id } => {
+            Config::update(data_dir, |c| {
+                ctx.check_request_cancelled()?;
+                c.enrichment.default_template = Some(templates::get(data_dir, &id)?.id);
+                Ok(())
+            })?
+            .0
+            .enrichment
+            .default_template
+        }
+        DefaultTemplateCmd::Clear => {
+            Config::update(data_dir, |c| {
+                ctx.check_request_cancelled()?;
+                c.enrichment.default_template = None;
+                Ok(())
+            })?
+            .0
+            .enrichment
+            .default_template
+        }
+    };
+    let name = saved
+        .as_deref()
+        .and_then(|id| templates::get(data_dir, id).ok())
+        .map(|t| t.name);
+    let shown = saved.as_ref().map(|id| json!({ "id": id, "name": name }));
+    ctx.emit(json!({ "default_template": shown }), |out| match &saved {
+        Some(id) => match &name {
+            Some(name) => writeln!(out, "Summaries follow the template {name} ({id})."),
+            None => writeln!(
+                out,
+                "The default template {id} no longer exists: summaries are standard."
+            ),
+        },
+        None => writeln!(out, "No default template: summaries are standard."),
     })
 }
 
@@ -846,6 +942,7 @@ mod tests {
             stale_user_actions: 0,
             stale: true,
             issues: Vec::new(),
+            template_fallback: None,
             needs_review,
             attempts: Vec::new(),
         }
