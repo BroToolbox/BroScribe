@@ -7,7 +7,7 @@ use broscribe_core::render::{
 };
 use broscribe_core::schema::{Assignment, GroupOrigin, Meeting, Strength};
 use broscribe_core::transcript::{self, TranscriptFilter, TranscriptSegment};
-use broscribe_core::{Error, PersonId, Result, SpeakerId, ops};
+use broscribe_core::{Error, PersonId, Result, SpeakerId, ops, translation};
 use broscribe_integrations::{
     AccountRef, DirectoryPerson, IntegrationError, IntegrationId, MicrosoftAccount, PublicError,
 };
@@ -659,6 +659,38 @@ fn segment_value(
     v
 }
 
+/// Shows `view`'s translation where it is current: the translated text
+/// replaces the line's text in `shown`, and `values` (the JSON of the same
+/// segments, in order) gain `translation`, or `translation_stale` for a line
+/// edited, split or retimed since. Returns how many were stale.
+fn apply_translation<'m>(
+    view: &translation::View<'m>,
+    shown: &mut [TranscriptSegment<'m>],
+    values: Option<&mut Vec<Value>>,
+) -> usize {
+    let mut stale = 0;
+    let mut values = values.map(|v| v.iter_mut());
+    for s in shown.iter_mut() {
+        let value = values.as_mut().and_then(Iterator::next);
+        match view.line(s.segment_id) {
+            translation::Line::Current(text) => {
+                s.text = text;
+                if let Some(v) = value {
+                    v["translation"] = json!(text);
+                }
+            }
+            translation::Line::Stale => {
+                stale += 1;
+                if let Some(v) = value {
+                    v["translation_stale"] = json!(true);
+                }
+            }
+            translation::Line::Blank => {}
+        }
+    }
+    stale
+}
+
 /// `transcript <meeting> [--speaker S|person|label] [--from] [--to]`: the
 /// core transcript projection (order, attribution, labels and filters are
 /// `broscribe_core::transcript`'s). JSON lists segments (the IDs `transcript attribute`
@@ -708,7 +740,12 @@ pub(super) fn transcript(ctx: &mut Ctx<'_>, a: TranscriptArgs) -> Result<()> {
             },
         );
     }
-    let value = json!({
+    let view = a
+        .translation
+        .as_deref()
+        .map(|lang| translation::View::new(&m, lang))
+        .transpose()?;
+    let mut value = json!({
         "meeting_id": m.id,
         "title": m.title,
         "started_at": m.started_at,
@@ -716,8 +753,18 @@ pub(super) fn transcript(ctx: &mut Ctx<'_>, a: TranscriptArgs) -> Result<()> {
         "bookmarks": m.bookmarks,
         "notes": m.notes,
     });
+    let mut shown = segments;
+    if let Some(view) = &view {
+        let stale = apply_translation(view, &mut shown, value["segments"].as_array_mut());
+        value["translation"] = view.header(shown.iter().map(|s| s.segment_id));
+        if stale > 0 {
+            ctx.note(format!(
+                "note: {stale} line(s) changed since the translation and are shown in the original language"
+            ));
+        }
+    }
     ctx.emit(value, |out| {
-        for line in transcript::merge_lines(&segments) {
+        for line in transcript::merge_lines(&shown) {
             writeln!(out, "{}", line.display(NameStyle::Plain))?;
         }
         Ok(())

@@ -1765,25 +1765,29 @@ fn reduce_prompt(
 
 /// Keeps data from closing its wrapper early: wrapper tags
 /// ([`WRAPPER_TAGS`]) inside it (any case, spaces allowed: `</Transcript >`)
-/// lose their angle brackets.
+/// lose their angle brackets, including when nested (`<</segments>>`).
 pub(crate) fn neutralise_tags(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(open) = rest.find('<') {
-        out.push_str(&rest[..open]);
-        let after = &rest[open + 1..];
-        match wrapper_tag_end(after) {
-            Some(close) => {
-                out.push_str(&after[..close]);
-                rest = &after[close + 1..];
-            }
-            None => {
+    let mut opens = Vec::new();
+    for ch in text.chars() {
+        match ch {
+            '<' => {
+                opens.push(out.len());
                 out.push('<');
-                rest = after;
             }
+            '>' => {
+                if let Some(pos) = opens.pop() {
+                    let inner = &out[pos + 1..];
+                    if inner.len() <= 64 && is_wrapper_tag(inner) {
+                        out.remove(pos);
+                        continue;
+                    }
+                }
+                out.push('>');
+            }
+            _ => out.push(ch),
         }
     }
-    out.push_str(rest);
     out
 }
 
@@ -1794,19 +1798,13 @@ const WRAPPER_TAGS: &[&str] = &[
     "preferences",
     "instructions",
     "parts",
+    "segments",
 ];
 
-/// The offset of the `>` closing a wrapper tag that starts `s` (just after
-/// its `<`), if `s` starts one. Tags are short: only a bounded prefix is
-/// searched.
-fn wrapper_tag_end(s: &str) -> Option<usize> {
-    let close = s[..s.floor_char_boundary(64)].find('>')?;
-    let inner = s[..close].trim();
+fn is_wrapper_tag(inner: &str) -> bool {
+    let inner = inner.trim();
     let name = inner.strip_prefix('/').unwrap_or(inner).trim();
-    WRAPPER_TAGS
-        .iter()
-        .any(|t| name.eq_ignore_ascii_case(t))
-        .then_some(close)
+    WRAPPER_TAGS.iter().any(|t| name.eq_ignore_ascii_case(t))
 }
 
 fn status_of(s: ReplyStatus) -> ActionStatus {
@@ -3492,6 +3490,10 @@ endpoint = "chat/completions"
         assert_eq!(
             neutralise_tags(text),
             "a /Transcript  b  notes c /TRANSCRIPT d <b>bold</b> e <transcripts>"
+        );
+        assert_eq!(
+            neutralise_tags("a <</segments>> b </<segments> > c < b </segments> > d"),
+            "a /segments b /segments  c < b /segments > d"
         );
     }
 

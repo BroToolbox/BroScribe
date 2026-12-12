@@ -136,6 +136,10 @@ fn check_command(command: &Command) -> Result<()> {
                 action: DetectCmd::Policy { .. }
             }
             | Command::Enrich { action: None, .. }
+            | Command::Transcript {
+                action: Some(TranscriptCmd::Translate { .. }),
+                ..
+            }
             | Command::Templates {
                 action: TemplatesCmd::Delete { .. }
                     | TemplatesCmd::Reset { .. }
@@ -374,6 +378,8 @@ mod tests {
             &["templates", "reset", "synthetic"],
             &["templates", "run", "m-000001", "synthetic"],
             &["enrich", "m-000001"],
+            &["transcript", "translate", "m-000001", "--to", "pt-BR"],
+            &["transcript", "translate", "m-000001", "--to=es", "--queue"],
             &["queue", "work"],
             &["library", "repair", "--only", "deletions", "--yes"],
             &["library", "switch", "./elsewhere"],

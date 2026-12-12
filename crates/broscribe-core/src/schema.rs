@@ -178,6 +178,12 @@ pub struct Meeting {
     /// the template definitions they came from.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub template_results: Vec<TemplateResult>,
+    /// Read-only translations of the transcript, one per normalized BCP-47
+    /// target tag (design §8.4a); omitted when empty. The transcript itself is
+    /// never rewritten: each entry records the exact source of every segment
+    /// it translated, and reprocessing clears them all.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub translations: BTreeMap<String, TranscriptTranslation>,
     /// One replaceable predecessor per generation target.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_enrichment: Option<Enrichment>,
@@ -241,6 +247,7 @@ impl Meeting {
             processing: Processing::default(),
             enrichment: None,
             template_results: Vec::new(),
+            translations: BTreeMap::new(),
             previous_enrichment: None,
             previous_template_results: BTreeMap::new(),
             published_generation_runs: BTreeMap::new(),
@@ -678,6 +685,36 @@ pub struct Enrichment {
     /// instructions` or the run's own); `None` without any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
+}
+
+/// One translated transcript segment: the segment it came from is identified
+/// as `transcript attribute` identifies lines (`segment_id`, `track`, exact
+/// `start` and `end`, SHA-256 of the source text), so an edit, split or
+/// reprocess leaves it recognisably out of date.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TranslatedSegment {
+    pub segment_id: u32,
+    pub track: String,
+    pub start: f64,
+    pub end: f64,
+    /// Lowercase hex SHA-256 of the source segment's text.
+    pub source_text_sha256: String,
+    pub text: String,
+}
+
+/// A read-only translation of a meeting's transcript into one language.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TranscriptTranslation {
+    /// Normalized BCP-47 tag (the map key).
+    pub target_lang: String,
+    /// Registry provider ID that produced every segment.
+    pub provider: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    pub translated_at: DateTime<FixedOffset>,
+    /// [`crate::translation::source_fingerprint`] of the transcript sent.
+    pub source_fingerprint: String,
+    pub segments: Vec<TranslatedSegment>,
 }
 
 /// The stored output of one meeting template (design §8.4). `markdown`

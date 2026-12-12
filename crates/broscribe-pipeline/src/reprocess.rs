@@ -17,6 +17,11 @@
 //!   rewritten through the same mapping; when the transcript's window
 //!   revision changed each is marked stale (generated again only on request
 //!   or by `auto_enrich`).
+//! - Transcript translations (`Meeting::translations`) describe the old
+//!   segments: reserving the job cancels the meeting's unfinished
+//!   translation jobs, and both publications clear them when replacing the
+//!   transcript (so skipped, rejected or interrupted runs preserve valid
+//!   translations).
 //! - `asr_only` keeps the stored speakers and replaces the text only: words
 //!   go to the stored speaker turns; references stay.
 //! - Line corrections (`utterance_people`) move to the new segment on the
@@ -209,9 +214,20 @@ fn reserve(env: &Env<'_>, input: &ReprocessJobInput) -> Result<JobId> {
 /// holder crashed) restarts with `input` and zero attempts, a `queued` or
 /// live `running` one is `library_busy`, so two requests never run or
 /// publish over each other.
-fn reserve_in(tx: &mut WriteTx<'_>, input: &ReprocessJobInput) -> Result<JobId> {
+///
+/// The same write fences in-flight translations (design §8.4a), for a
+/// full and an ASR-only reprocessing alike: every unfinished translation
+/// job of the meeting is cancelled (a running holder loses its lease and
+/// publishes nothing). Valid completed translations in
+/// `Meeting::translations` stay intact until reprocessing actually publishes
+/// a new transcript; a translation requested after this point is bound to
+/// the transcript it read and fails as stale if reprocessing replaced it.
+pub(crate) fn reserve_in(tx: &mut WriteTx<'_>, input: &ReprocessJobInput) -> Result<JobId> {
     let value = input.to_value()?;
-    Queue::open(tx.root())?.restart_finished(tx, REPROCESS_KIND, input.meeting_id.as_str(), value)
+    let queue = Queue::open(tx.root())?;
+    let job = queue.restart_finished(tx, REPROCESS_KIND, input.meeting_id.as_str(), value)?;
+    queue.cancel_meeting_translations(tx, &input.meeting_id)?;
+    Ok(job)
 }
 
 /// Queues a reprocessing of `meeting_id` on the user's explicit request
@@ -658,6 +674,7 @@ fn reprocess_published(
                 ),
             )?;
             ops::sync_live_promotions(tx, Some(&published), &cur, &model)?;
+            cur.translations.clear();
             let after = meeting_window_revision(&cur);
             let (changed, stale) = mark_stale(&mut cur, &before, &after);
             cur.updated_at = broscribe_core::schema::now();
@@ -843,6 +860,7 @@ fn reprocess_published(
             let sample_speaker = |s: SpeakerId| successor(&plan.raw_links, &plan.eff_map, &old, s);
             let published: Vec<_> = old.speakers.iter().map(|s| s.id).collect();
             ops::migrate_sample_speakers(tx, &mut cur, &published, sample_speaker)?;
+            cur.translations.clear();
             let after = meeting_window_revision(&cur);
             let (changed, stale) = mark_stale(&mut cur, &before, &after);
             // Identity resolution below; groups come last.
@@ -1899,6 +1917,17 @@ mod tests {
                     actions: vec![],
                     instructions: None,
                 });
+                m.translations.insert(
+                    "es".into(),
+                    broscribe_core::schema::TranscriptTranslation {
+                        target_lang: "es".into(),
+                        provider: "fake".into(),
+                        model: None,
+                        translated_at: now(),
+                        source_fingerprint: broscribe_core::translation::source_fingerprint(&m),
+                        segments: Vec::new(),
+                    },
+                );
                 tx.save_meeting(&m)?;
                 Index::open(tx.root())?.upsert_meeting(tx, &m)
             })
@@ -1917,6 +1946,7 @@ mod tests {
             after.enrichment.as_ref().unwrap().summary,
             "{{S1}} met {{S2}}"
         );
+        assert!(after.translations.is_empty());
         assert!(out.mapping.is_empty());
         assert!(out.revision_changed && out.enrichment_stale);
     }
@@ -2086,6 +2116,17 @@ mod tests {
                         words: vec![],
                     },
                 ];
+                m.translations.insert(
+                    "es".into(),
+                    broscribe_core::schema::TranscriptTranslation {
+                        target_lang: "es".into(),
+                        provider: "fake".into(),
+                        model: None,
+                        translated_at: now(),
+                        source_fingerprint: broscribe_core::translation::source_fingerprint(&m),
+                        segments: Vec::new(),
+                    },
+                );
                 tx.save_meeting(&m)?;
                 Index::open(tx.root())?.upsert_meeting(tx, &m)
             })
@@ -2093,6 +2134,7 @@ mod tests {
         let out = reprocess(&fx.env(), &mut models(), &id, ReprocessOptions::default()).unwrap();
         assert_eq!(out.mapping.len(), 2);
         let m = fx.lib.load_meeting(&id).unwrap();
+        assert!(m.translations.is_empty());
         let first_id = out
             .mapping
             .iter()
@@ -2118,7 +2160,26 @@ mod tests {
         assert_eq!(m.speaker(second_id).unwrap().track, "t1");
         assert!(m.segments.iter().any(|s| s.track == "t1" && s.start >= 1.0));
         // ASR-only would transcribe the microphone without echo cancellation:
-        // it is refused and the meeting stays as the full reprocess left it.
+        // it is refused and existing valid translations stay intact.
+        fx.lib
+            .write(|tx| {
+                tx.update_meeting(&id, |m| {
+                    m.translations.insert(
+                        "fr".into(),
+                        broscribe_core::schema::TranscriptTranslation {
+                            target_lang: "fr".into(),
+                            provider: "fake".into(),
+                            model: None,
+                            translated_at: now(),
+                            source_fingerprint: broscribe_core::translation::source_fingerprint(m),
+                            segments: Vec::new(),
+                        },
+                    );
+                    Ok(())
+                })
+                .map(|_| ())
+            })
+            .unwrap();
         let before = fx.lib.load_meeting(&id).unwrap();
         let err = reprocess(
             &fx.env(),
@@ -2159,9 +2220,21 @@ mod tests {
                 let mut m = tx.library().load_meeting(&id)?;
                 m.recording.as_mut().unwrap().state =
                     broscribe_core::schema::RecordingState::Deleted;
+                m.translations.insert(
+                    "es".into(),
+                    broscribe_core::schema::TranscriptTranslation {
+                        target_lang: "es".into(),
+                        provider: "fake".into(),
+                        model: None,
+                        translated_at: now(),
+                        source_fingerprint: broscribe_core::translation::source_fingerprint(&m),
+                        segments: Vec::new(),
+                    },
+                );
                 tx.save_meeting(&m)
             })
             .unwrap();
+        let before = fx.lib.load_meeting(&id).unwrap();
         let out = match run_reprocess_interactive(
             &fx.env(),
             &id,
@@ -2178,6 +2251,10 @@ mod tests {
         };
         assert!(out.skipped.is_some());
         assert!(out.asr_only);
+        assert_eq!(
+            fx.lib.load_meeting(&id).unwrap().translations,
+            before.translations
+        );
         // The skipped run closed its reserved job.
         let queue = broscribe_core::queue::Queue::open(fx.lib.root()).unwrap();
         assert!(queue.list(REPROCESS_KIND).unwrap().is_empty());
@@ -2901,6 +2978,23 @@ mod tests {
         let id = import_file(&fx.env(), &mut models(), &wav, &ImportOptions::default())
             .unwrap()
             .meeting_id;
+        fx.lib
+            .write(|tx| {
+                let mut m = tx.library().load_meeting(&id)?;
+                m.translations.insert(
+                    "es".into(),
+                    broscribe_core::schema::TranscriptTranslation {
+                        target_lang: "es".into(),
+                        provider: "fake".into(),
+                        model: None,
+                        translated_at: now(),
+                        source_fingerprint: broscribe_core::translation::source_fingerprint(&m),
+                        segments: Vec::new(),
+                    },
+                );
+                tx.save_meeting(&m)
+            })
+            .unwrap();
         let before = fx.lib.load_meeting(&id).unwrap();
         let cancelled = AtomicBool::new(true);
         let err = run_reprocess_interactive(

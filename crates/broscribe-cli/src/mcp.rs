@@ -55,6 +55,7 @@ use broscribe_core::publication::RetentionTarget;
 use broscribe_core::render::{self, PeopleLookup};
 use broscribe_core::schema::{ActionStatus, Meeting};
 use broscribe_core::transcript::{self, TranscriptFilter};
+use broscribe_core::translation;
 use broscribe_core::{Error, Library, MeetingId, Result, SpeakerId};
 use broscribe_models::{ExecutionContext, SpeakerEmbedder};
 use broscribe_pipeline::retention::RetentionReport;
@@ -823,6 +824,9 @@ struct TranscriptParams {
     /// Include word timings, track, text_sha256 and original_text.
     #[serde(default)]
     include_words: bool,
+    /// Add the stored translation (BCP-47, e.g. `pt-BR`) as `translation`.
+    #[serde(default)]
+    translation: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1876,11 +1880,19 @@ impl Server {
     ) -> CallToolResult {
         reply(
             self.gated_write(&ctx, move |lib, _, cancel| {
-                use broscribe_core::queue::{JobId, Queue};
+                use broscribe_core::queue::{JobId, Queue, TRANSLATE_KIND};
                 let id = JobId::parse(&p.job_id)?;
                 lib.write_checked(
                     || cancel.check(),
-                    |tx| Queue::open(tx.root())?.cancel_generation(tx, &id, &p.run),
+                    |tx| {
+                        let queue = Queue::open(tx.root())?;
+                        if queue.get(&id).is_ok_and(|job| job.kind == TRANSLATE_KIND) {
+                            return Err(broscribe_core::Error::InvalidInput(
+                                "translation jobs cannot be cancelled through MCP".into(),
+                            ));
+                        }
+                        queue.cancel_generation(tx, &id, &p.run)
+                    },
                 )?;
                 Ok(json!({ "job_id": id, "run": p.run, "cancelled": true }))
             })
@@ -3233,6 +3245,11 @@ fn transcript(lib: &Library, p: &TranscriptParams) -> Result<Value> {
             .transpose()?,
         to_s: p.to.as_deref().map(crate::args::parse_clock).transpose()?,
     };
+    let view = p
+        .translation
+        .as_deref()
+        .map(|lang| translation::View::new(&meeting, lang))
+        .transpose()?;
     let all = transcript::transcript(&meeting, &people, &filter);
     let total = all.len();
     let sliced = p.offset.is_some() || max_count.is_some();
@@ -3271,6 +3288,11 @@ fn transcript(lib: &Library, p: &TranscriptParams) -> Result<Value> {
                 }
             }
             query::provenance(s, &mut u);
+            match view.as_ref().map(|v| v.line(s.segment_id)) {
+                Some(translation::Line::Current(text)) => u["translation"] = json!(text),
+                Some(translation::Line::Stale) => u["translation_stale"] = json!(true),
+                Some(translation::Line::Blank) | None => {}
+            }
             u
         })
         .collect();
@@ -3280,6 +3302,9 @@ fn transcript(lib: &Library, p: &TranscriptParams) -> Result<Value> {
         "started_at": meeting.started_at,
         "utterances": utterances,
     });
+    if let Some(view) = &view {
+        out["translation"] = view.header(all[start..end].iter().map(|s| s.segment_id));
+    }
     if sliced {
         out["total"] = json!(total);
         if end < total {
@@ -4465,7 +4490,8 @@ mod tests {
             // Baseline before NBR: tools/list 120,665 B, combined handshake 125,064 B.
             // Measured after compaction (preserving additionalProperties: false and ID source hints):
             // 86,311 B before adding edit_transcript_text, split_transcript_line and their
-            // edit_meeting_session variants; ~89,700 B with those two tools included.
+            // edit_meeting_session variants; 89,698 B with those two tools included, and
+            // 89,823 B (handshake 90,451 B) with get_transcript's `translation` parameter.
             assert!(
                 tools_bytes <= 92_500,
                 "tools/list grew to {tools_bytes} B (budget <= 92,500 B; baseline 120,665 B)"
@@ -4615,6 +4641,128 @@ mod tests {
                 "expected destructive confirmation schemas to be verified, got {destructive_confirm_count}"
             );
         });
+    }
+
+    #[test]
+    fn get_transcript_reads_a_stored_translation() {
+        use broscribe_core::schema::{TranscriptTranslation, TranslatedSegment, sha256_hex};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let lib_dir = tmp.path().join("library");
+        let data_dir = tmp.path().join("data");
+        let id = seed(&lib_dir);
+        let lib = Library::open_existing(&lib_dir).unwrap();
+        lib.write(|tx| {
+            let mut m = tx.load_meeting(&id)?;
+            let segments: Vec<TranslatedSegment> = m
+                .segments
+                .iter()
+                .map(|s| TranslatedSegment {
+                    segment_id: s.id,
+                    track: s.track.clone(),
+                    start: s.start,
+                    end: s.end,
+                    source_text_sha256: sha256_hex(s.text.as_bytes()),
+                    text: format!("es:{}", s.text),
+                })
+                .collect();
+            m.translations.insert(
+                "es".into(),
+                TranscriptTranslation {
+                    target_lang: "es".into(),
+                    provider: "synthetic".into(),
+                    model: None,
+                    translated_at: broscribe_core::schema::now(),
+                    source_fingerprint: broscribe_core::translation::source_fingerprint(&m),
+                    segments,
+                },
+            );
+            tx.save_meeting(&m)
+        })
+        .unwrap();
+        let deps = deps(tmp.path());
+        let (server, requests) = Server::new(&deps, lib, data_dir);
+        serve_script(&deps, server, requests, move |mut c| async move {
+            c.call(
+                1,
+                "get_transcript",
+                json!({ "meeting_id": id.as_str(), "translation": "ES" }),
+            )
+            .await;
+            let read = c.ok(1).await;
+            assert_eq!(read["translation"]["lang"], "es");
+            assert_eq!(read["translation"]["stale_segments"], 0);
+            let first = &read["utterances"][0];
+            assert_eq!(
+                first["translation"],
+                format!("es:{}", first["text"].as_str().unwrap())
+            );
+            // Without the parameter nothing about translations is added.
+            c.call(2, "get_transcript", json!({ "meeting_id": id.as_str() }))
+                .await;
+            let plain = c.ok(2).await;
+            assert!(plain.get("translation").is_none());
+            assert!(plain["utterances"][0].get("translation").is_none());
+            // A language that was never translated, and a bad tag.
+            for (n, tag, code) in [(3, "fr", "not_found"), (4, "-h", "invalid_input")] {
+                c.call(
+                    n,
+                    "get_transcript",
+                    json!({ "meeting_id": id.as_str(), "translation": tag }),
+                )
+                .await;
+                let bad = c.answer(n).await;
+                assert_eq!(bad["result"]["isError"], true);
+                assert_eq!(bad["result"]["structuredContent"]["error"]["code"], code);
+            }
+        });
+    }
+
+    #[test]
+    fn cancel_generation_refuses_translation_jobs() {
+        use broscribe_core::queue::{JobState, Queue, TRANSLATE_KIND, translate_job_key};
+        let tmp = tempfile::tempdir().unwrap();
+        let lib_dir = tmp.path().join("library");
+        let data_dir = tmp.path().join("data");
+        let id = seed(&lib_dir);
+        let lib = Library::open_existing(&lib_dir).unwrap();
+        let job_id = lib
+            .write(|tx| {
+                Queue::open(tx.root())?.enqueue(
+                    tx,
+                    TRANSLATE_KIND,
+                    &translate_job_key(&id, "es"),
+                    json!({ "meeting_id": id, "lang": "es", "provider": "synthetic" }),
+                )
+            })
+            .unwrap();
+        let run = Queue::open(lib.root())
+            .unwrap()
+            .get(&job_id)
+            .unwrap()
+            .generation_run
+            .unwrap();
+        let deps = deps(tmp.path());
+        let (server, requests) = Server::new(&deps, lib.clone(), data_dir);
+        let call_job_id = job_id.clone();
+        serve_script(&deps, server, requests, move |mut c| async move {
+            c.call(
+                1,
+                "cancel_generation",
+                json!({ "job_id": call_job_id.as_str(), "run": run }),
+            )
+            .await;
+            let err = c.answer(1).await;
+            assert_eq!(err["result"]["isError"], true);
+            assert_eq!(
+                err["result"]["structuredContent"]["error"]["code"],
+                "invalid_input"
+            );
+        });
+        assert_eq!(
+            Queue::open(lib.root()).unwrap().get(&job_id).unwrap().state,
+            JobState::Queued
+        );
     }
 
     #[test]

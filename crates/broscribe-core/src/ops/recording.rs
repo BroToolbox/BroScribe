@@ -9,6 +9,7 @@ use crate::config::{Config, Retention};
 use crate::process::ProcessProbe;
 use crate::queue::{
     ENRICH_KIND, Job, JobId, JobState, PLAYBACK_KIND, Queue, RECORD_FINAL_KIND, TEMPLATE_KIND,
+    TRANSLATE_KIND,
 };
 use crate::retention::{self, PLAYBACK_CACHE_DIR, PLAYBACK_WAV_SUFFIX, RetentionStatus};
 use crate::schema::{
@@ -194,7 +195,7 @@ pub fn set_recording_keep_checked(
 }
 
 /// A job may read the recording until it finishes and releases its lease.
-/// Enrichment blocks retention only while its lease is held. Template jobs
+/// Enrichment blocks retention only while its lease is held. Template and translation jobs
 /// use the transcript alone. A final recording job holds its recording and
 /// capture journal until it reaches `Done` (including after exhausting
 /// retries) so Storage never removes a capture held for recovery.
@@ -205,7 +206,7 @@ pub fn recording_job_in_use(
     now: DateTime<FixedOffset>,
 ) -> bool {
     match job.kind.as_str() {
-        TEMPLATE_KIND => false,
+        TEMPLATE_KIND | TRANSLATE_KIND => false,
         ENRICH_KIND => queue.holder(job, probe, now).running(),
         RECORD_FINAL_KIND => job.state != JobState::Done || queue.holder(job, probe, now).running(),
         _ => {
