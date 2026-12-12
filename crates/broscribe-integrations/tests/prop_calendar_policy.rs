@@ -10,8 +10,10 @@
 //! - `CalendarCache::detection_event_id` returns `Some(id)` iff there is a
 //!   unique stable occurrence matching `(app, at)` and no conflicting copy
 //!   with the same `(ical_uid, occurrence_id)` disagrees on `app`, `start`, or `end`.
-//! - `UpcomingEvent::allows_policy` enforces that an event choice can only
-//!   restrict (never elevate above) the configured app policy.
+//! - `UpcomingEvent::allows_policy` accepts every explicit choice, above or
+//!   below the app policy, exactly when the event has a stable ID.
+//! - A stored choice round-trips with its `explicit_override` flag; a legacy
+//!   bare-string file reads as not explicit; `clear_event_policy` removes it.
 //! - `CalendarCache::upcoming` returns at most `limit` future positive-duration
 //!   events in non-decreasing `start` order with `(policy_id, start)` deduplicated.
 //! - `AttendeeMatcher` prefers unique email over folded name/alias, never
@@ -22,7 +24,10 @@ use std::collections::BTreeSet;
 use broscribe_core::{PersonId, calendar::EventRecordingPolicy, schema::Person};
 use broscribe_integrations::{
     Attendee, CalendarCache, CalendarEvent, IntegrationId,
-    upcoming::{AttendeeMatcher, UpcomingEvent, event_policy, set_event_policy},
+    upcoming::{
+        AttendeeMatcher, EventPolicyChoice, UpcomingEvent, clear_event_policy, event_policy,
+        set_event_policy,
+    },
 };
 use chrono::{DateTime, FixedOffset, TimeDelta, Utc};
 use proptest::prelude::*;
@@ -56,14 +61,6 @@ fn policy_strategy() -> impl Strategy<Value = EventRecordingPolicy> {
         Just(EventRecordingPolicy::Ask),
         Just(EventRecordingPolicy::Never),
     ]
-}
-
-fn policy_rank(p: EventRecordingPolicy) -> u8 {
-    match p {
-        EventRecordingPolicy::Never => 0,
-        EventRecordingPolicy::Ask => 1,
-        EventRecordingPolicy::Auto => 2,
-    }
 }
 
 fn make_event(
@@ -290,19 +287,25 @@ proptest! {
     fn prop_event_policy_round_trips_on_disk(
         uid in "[a-z0-9-]{1,16}",
         policy in policy_strategy(),
+        explicit_override in any::<bool>(),
     ) {
         let tmp = tempfile::tempdir().unwrap();
         let now = base_utc();
         let event = make_event("e1".into(), Some("teams".into()), now, 30, Some(uid), Some(now.to_rfc3339()));
         let id = event.recording_policy_id().unwrap();
         prop_assert_eq!(event_policy(tmp.path(), &id).unwrap(), None);
-        set_event_policy(tmp.path(), &id, policy).unwrap();
-        prop_assert_eq!(event_policy(tmp.path(), &id).unwrap(), Some(policy));
+        set_event_policy(tmp.path(), &id, policy, explicit_override).unwrap();
+        prop_assert_eq!(
+            event_policy(tmp.path(), &id).unwrap(),
+            Some(EventPolicyChoice { policy, explicit_override })
+        );
+        clear_event_policy(tmp.path(), &id).unwrap();
+        prop_assert_eq!(event_policy(tmp.path(), &id).unwrap(), None);
     }
 }
 
 #[test]
-fn prop_allows_policy_never_elevates_above_app_policy() {
+fn prop_allows_policy_accepts_explicit_choices_both_ways_with_a_stable_id() {
     let now = base_utc();
     let policies = [
         EventRecordingPolicy::Auto,
@@ -316,32 +319,31 @@ fn prop_allows_policy_never_elevates_above_app_policy() {
         Some(EventRecordingPolicy::Never),
     ];
     for app_policy in app_policies {
-        for choice in policies {
-            let event = UpcomingEvent {
-                event_id: Some("a".repeat(64)),
-                title: Some("Synthetic".into()),
-                start: now,
-                end: now + TimeDelta::minutes(30),
-                join_links: Vec::new(),
-                app: Some("teams".into()),
-                meeting_app_detected: false,
-                attendees: Vec::new(),
-                policy: app_policy,
-                app_policy,
-                policy_overridden: false,
-                policy_applies: true,
-                effective_policy: app_policy,
-                policy_label: String::new(),
-            };
-            let expected = match app_policy {
-                None => true,
-                Some(app) => policy_rank(choice) <= policy_rank(app),
-            };
-            assert_eq!(
-                event.allows_policy(choice),
-                expected,
-                "app_policy={app_policy:?}, choice={choice:?}"
-            );
+        for event_id in [Some("a".repeat(64)), None] {
+            for choice in policies {
+                let event = UpcomingEvent {
+                    event_id: event_id.clone(),
+                    title: Some("Synthetic".into()),
+                    start: now,
+                    end: now + TimeDelta::minutes(30),
+                    join_links: Vec::new(),
+                    app: Some("teams".into()),
+                    meeting_app_detected: false,
+                    attendees: Vec::new(),
+                    policy: app_policy,
+                    app_policy,
+                    policy_overridden: false,
+                    explicit_override: false,
+                    policy_applies: true,
+                    effective_policy: app_policy,
+                    policy_label: String::new(),
+                };
+                assert_eq!(
+                    event.allows_policy(choice),
+                    event_id.is_some(),
+                    "app_policy={app_policy:?}, choice={choice:?}, event_id={event_id:?}"
+                );
+            }
         }
     }
 }

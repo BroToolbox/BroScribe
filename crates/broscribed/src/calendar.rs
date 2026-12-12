@@ -1,14 +1,15 @@
-//! Serve the agenda from authority-checked local copies and cap new detections.
+//! Serve the agenda from authority-checked local copies and apply
+//! per-occurrence recording policies to new detections.
 
 use std::{cell::OnceCell, collections::BTreeMap, path::Path};
 
 use broscribe_core::calendar::EventRecordingPolicy as EventPolicy;
-use broscribe_detect::{Detector, OpenDetection, Policy};
+use broscribe_detect::{Detector, OpenDetection, Policy, PolicyChoice};
 use broscribe_integrations::{
     CalendarCache, CalendarEvent, IntegrationError,
     upcoming::{
-        AttendeeMatcher, UPCOMING_MAX, UpcomingAttendee, UpcomingCalendar, UpcomingEvent,
-        event_policy, set_event_policy,
+        AttendeeMatcher, EventPolicyChoice, UPCOMING_MAX, UpcomingAttendee, UpcomingCalendar,
+        UpcomingEvent, clear_event_policy, event_policy, set_event_policy,
     },
 };
 use broscribe_ipc::IpcError;
@@ -113,6 +114,7 @@ pub(crate) fn upcoming(
                 policy,
                 app_policy,
                 policy_overridden: chosen.is_some(),
+                explicit_override: chosen.is_some_and(|choice| choice.explicit_override),
                 policy_applies: effective_policy.is_some(),
                 effective_policy,
                 policy_label: policy_label(effective_policy).into(),
@@ -153,7 +155,10 @@ fn pending_for<'a>(
 
 struct AppPolicy {
     configured: Policy,
-    without_title: Policy,
+    /// The rule's cap while window titles are unreadable, when titles matter.
+    without_title: Option<Policy>,
+    config_unreadable: bool,
+    off_held_at: Option<DateTime<Utc>>,
     detected_at: Option<DateTime<Utc>>,
 }
 
@@ -161,6 +166,7 @@ fn app_policies(detector: Option<&Detector>) -> BTreeMap<String, AppPolicy> {
     let Some(detector) = detector else {
         return BTreeMap::new();
     };
+    let config_unreadable = detector.config_unreadable();
     let now = detector.reading().wall;
     let observed = detector.last_observation().filter(|last| {
         now.duration_since(last.at.wall)
@@ -172,11 +178,11 @@ fn app_policies(detector: Option<&Detector>) -> BTreeMap<String, AppPolicy> {
         .iter()
         .filter_map(|rule| {
             let configured = detector.configured_policy(&rule.id)?;
-            let without_title = if rule.needs_title() {
-                rule.policy_without_titles.unwrap_or(configured)
-            } else {
-                configured
-            };
+            let without_title = rule
+                .needs_title()
+                .then_some(rule.policy_without_titles)
+                .flatten();
+            let off_held_at = detector.is_off_held(&rule.id).then(|| now.into());
             let detected_at = observed
                 .filter(|last| {
                     last.sightings
@@ -189,6 +195,8 @@ fn app_policies(detector: Option<&Detector>) -> BTreeMap<String, AppPolicy> {
                 AppPolicy {
                     configured,
                     without_title,
+                    config_unreadable,
+                    off_held_at,
                     detected_at,
                 },
             ))
@@ -201,34 +209,53 @@ fn describe_policy(
     cache: &CalendarCache,
     event: &CalendarEvent,
     event_id: Option<&str>,
-    chosen: Option<EventPolicy>,
+    chosen: Option<EventPolicyChoice>,
 ) -> (Option<EventPolicy>, Option<EventPolicy>, bool) {
     let Some((app, facts)) = event
         .app
         .as_deref()
         .and_then(|app| apps.get(app).map(|facts| (app, facts)))
     else {
-        return (chosen, None, false);
+        return (chosen.map(|choice| choice.policy), None, false);
     };
-    let desired = chosen.unwrap_or_else(|| from_detection(facts.configured));
+    let desired = chosen.map_or_else(|| from_detection(facts.configured), |choice| choice.policy);
     let matching =
         |at| event_id.is_some() && cache.detection_event_id(app, at).as_deref() == event_id;
     let detected = facts.detected_at.is_some_and(matching);
+    // While an `off` app's mic hold stays latched quiet for this call,
+    // keep the agenda consistent with the hold that won't auto-record it.
+    if facts.off_held_at.is_some_and(matching) {
+        return (Some(desired), Some(EventPolicy::Never), detected);
+    }
 
-    let maximum = facts.configured.min(to_detection(desired));
-    let minimum = maximum.min(facts.without_title);
+    // An explicit choice replaces the app rule; a legacy one only lowers it.
+    // An unreadable config.toml still keeps overrides from auto-starting.
+    let maximum = match chosen {
+        Some(choice) if choice.explicit_override => {
+            let decided = to_detection(choice.policy);
+            if facts.config_unreadable {
+                decided.min(Policy::Ask)
+            } else {
+                decided
+            }
+        }
+        _ => facts.configured.min(to_detection(desired)),
+    };
+    let minimum = maximum.min(facts.without_title.unwrap_or(maximum));
     let effective = (minimum == maximum && matching(event.start)).then(|| from_detection(maximum));
     (Some(desired), effective, detected)
 }
 
-/// Sample only once per poll, lazily, if an app actually enters detection.
-/// The machine keeps the resulting cap until this detection ends.
-pub(crate) fn detection_cap(
+/// Sample only once per poll, lazily, when an app with a matching rule holds
+/// the mic. The machine keeps the result until this detection ends. An
+/// explicit occurrence choice replaces the app rule; everything else, including
+/// a legacy saved choice and any failed or incomplete read, can only lower it.
+pub(crate) fn detection_policy(
     shared: &Shared,
     cached: &OnceCell<Option<CalendarRead>>,
     app: &str,
     at: DateTime<Utc>,
-) -> (Policy, Option<String>) {
+) -> (PolicyChoice, Option<String>) {
     let cache = cached.get_or_init(|| match cached_calendars(shared, false) {
         Ok((read, _)) => Some(read),
         Err(error) => {
@@ -241,19 +268,28 @@ pub(crate) fn detection_cap(
         incomplete: false,
     }) = cache
     else {
-        return (Policy::Ask, None);
+        return (PolicyChoice::Cap(Policy::Ask), None);
     };
     let Some(id) = cache.detection_event_id(app, at) else {
-        return (Policy::Auto, None);
+        return (PolicyChoice::Cap(Policy::Auto), None);
     };
-    let cap = match read_policy(shared, &id) {
-        Ok(choice) => choice.map_or(Policy::Auto, to_detection),
-        Err(_) => Policy::Off,
-    };
-    (cap, Some(id))
+    (sampled_choice(read_policy(shared, &id)), Some(id))
 }
 
-fn read_policy(shared: &Shared, id: &str) -> Result<Option<EventPolicy>, IntegrationError> {
+/// A saved explicit choice replaces the app rule. No file leaves it alone, a
+/// legacy file only lowers it, and an unreadable one stops the detection.
+fn sampled_choice(stored: Result<Option<EventPolicyChoice>, IntegrationError>) -> PolicyChoice {
+    match stored {
+        Ok(None) => PolicyChoice::Cap(Policy::Auto),
+        Ok(Some(chosen)) if chosen.explicit_override => {
+            PolicyChoice::Override(to_detection(chosen.policy))
+        }
+        Ok(Some(chosen)) => PolicyChoice::Cap(to_detection(chosen.policy)),
+        Err(_) => PolicyChoice::Cap(Policy::Off),
+    }
+}
+
+fn read_policy(shared: &Shared, id: &str) -> Result<Option<EventPolicyChoice>, IntegrationError> {
     event_policy(&shared.cfg.data_dir, id).inspect_err(|error| {
         tracing::warn!(
             code = error.code(),
@@ -265,7 +301,8 @@ fn read_policy(shared: &Shared, id: &str) -> Result<Option<EventPolicy>, Integra
 pub(crate) fn set_policy(
     shared: &Shared,
     event_id: &str,
-    policy: EventPolicy,
+    policy: Option<EventPolicy>,
+    explicit_override: bool,
 ) -> Result<Value, IpcError> {
     let (CalendarRead { cache, incomplete }, _) = cached_calendars(shared, false)?;
     let now = Utc::now();
@@ -280,7 +317,7 @@ pub(crate) fn set_policy(
     // Polls sample the saved cap under the same lock. Either the write
     // wins and the next detection reads it, or the detection wins and the
     // caller is told that this change cannot govern that call.
-    let detector = lock(&shared.detector);
+    let mut detector = lock(&shared.detector);
     if let Some(detector) = detector.as_ref() {
         let open = detector.open_detections();
         if !open.is_empty()
@@ -295,20 +332,49 @@ pub(crate) fn set_policy(
             ));
         }
     }
-    set_event_policy(&shared.cfg.data_dir, event_id, policy).map_err(|error| {
+    // `None` returns the occurrence to the app rule.
+    let chosen = policy.map(|policy| EventPolicyChoice {
+        policy,
+        explicit_override,
+    });
+    match chosen {
+        Some(chosen) => set_event_policy(
+            &shared.cfg.data_dir,
+            event_id,
+            chosen.policy,
+            chosen.explicit_override,
+        ),
+        None => clear_event_policy(&shared.cfg.data_dir, event_id),
+    }
+    .map_err(|error| {
         let public = error.public();
         IpcError::new(public.code, public.message)
     })?;
+    if !incomplete
+        && let Some(chosen) = chosen
+        && chosen.explicit_override
+        && chosen.policy != EventPolicy::Never
+        && let Some(app) = event.app.as_deref()
+        && let Some(detector) = detector.as_mut()
+        && detector.is_off_held(app)
+        && cache
+            .detection_event_id(app, detector.reading().wall.into())
+            .as_deref()
+            == Some(event_id)
+    {
+        detector.rearm_off_held(app);
+    }
     let effective_policy = if incomplete {
         None
     } else {
         let apps = app_policies(detector.as_ref());
-        describe_policy(&apps, &cache, event, Some(event_id), Some(policy)).1
+        describe_policy(&apps, &cache, event, Some(event_id), chosen).1
     };
     drop(detector);
     Ok(json!({
         "event_id": event_id,
         "policy": policy,
+        "explicit_override": chosen.is_some_and(|chosen| chosen.explicit_override),
         "effective_policy": effective_policy,
         "policy_label": policy_label(effective_policy),
     }))
@@ -395,17 +461,26 @@ mod prop_tests {
         ]
     }
 
+    fn event_choice_strategy() -> impl Strategy<Value = EventPolicyChoice> {
+        (event_policy_strategy(), any::<bool>()).prop_map(|(policy, explicit_override)| {
+            EventPolicyChoice {
+                policy,
+                explicit_override,
+            }
+        })
+    }
+
     #[derive(Clone, Copy, Debug)]
     enum StoredEventChoice {
         None,
-        Choice(EventPolicy),
+        Choice(EventPolicyChoice),
         Corrupt,
     }
 
     fn stored_choice_strategy() -> impl Strategy<Value = StoredEventChoice> {
         prop_oneof![
             Just(StoredEventChoice::None),
-            event_policy_strategy().prop_map(StoredEventChoice::Choice),
+            event_choice_strategy().prop_map(StoredEventChoice::Choice),
             Just(StoredEventChoice::Corrupt),
         ]
     }
@@ -456,8 +531,11 @@ mod prop_tests {
         #[test]
         fn prop_describe_policy_respects_app_cap_and_title_dependence(
             configured in policy_strategy(),
-            without_title in policy_strategy(),
-            chosen in proptest::option::of(event_policy_strategy()),
+            without_title in proptest::option::of(policy_strategy()),
+            config_unreadable in any::<bool>(),
+            off_held in any::<bool>(),
+            detected_now in any::<bool>(),
+            chosen in proptest::option::of(event_choice_strategy()),
             has_conflict_copy in any::<bool>(),
             has_stable_id in any::<bool>(),
             app_known in any::<bool>(),
@@ -489,30 +567,46 @@ mod prop_tests {
                 AppPolicy {
                     configured,
                     without_title,
-                    detected_at: None,
+                    config_unreadable,
+                    off_held_at: off_held.then_some(start),
+                    detected_at: detected_now.then_some(start),
                 },
             );
             let event_id = event.recording_policy_id();
-            let (policy, effective, _detected) =
+            let (policy, effective, detected) =
                 describe_policy(&apps, &cache, &event, event_id.as_deref(), chosen);
 
             if !app_known {
-                prop_assert_eq!(policy, chosen);
+                prop_assert_eq!(policy, chosen.map(|c| c.policy));
                 prop_assert_eq!(effective, None);
+                prop_assert!(!detected);
             } else {
-                let desired = chosen.unwrap_or_else(|| from_detection(configured));
+                let desired = chosen.map_or_else(|| from_detection(configured), |c| c.policy);
                 prop_assert_eq!(policy, Some(desired));
-                let capped = configured.min(to_detection(desired));
-                let min_without = capped.min(without_title);
                 let uniquely_matched = has_stable_id && !has_conflict_copy;
-                if uniquely_matched && min_without == capped {
-                    prop_assert_eq!(effective, Some(from_detection(capped)));
-                    // Configured Off must never yield Auto or Ask.
-                    if configured == Policy::Off {
-                        prop_assert_eq!(effective, Some(EventPolicy::Never));
+                if off_held && uniquely_matched {
+                    prop_assert_eq!(effective, Some(EventPolicy::Never));
+                    prop_assert_eq!(detected, detected_now);
+                    return Ok(());
+                }
+                let explicit = chosen.is_some_and(|c| c.explicit_override);
+                let decided = if explicit {
+                    let chosen_policy = to_detection(desired);
+                    if config_unreadable {
+                        chosen_policy.min(Policy::Ask)
+                    } else {
+                        chosen_policy
                     }
-                    // Effective policy never exceeds configured app policy.
-                    prop_assert!(to_detection(effective.unwrap()) <= configured);
+                } else {
+                    configured.min(to_detection(desired))
+                };
+                let min_without = decided.min(without_title.unwrap_or(decided));
+                if uniquely_matched && min_without == decided {
+                    prop_assert_eq!(effective, Some(from_detection(decided)));
+                    // Only an explicit choice can exceed the configured app policy,
+                    // and unreadable config still caps it at Ask.
+                    prop_assert!(explicit || to_detection(effective.unwrap()) <= configured);
+                    prop_assert!(!(config_unreadable && explicit && effective == Some(EventPolicy::Auto)));
                 } else {
                     prop_assert_eq!(effective, None);
                 }
@@ -548,7 +642,8 @@ mod prop_tests {
             match stored_choice {
                 StoredEventChoice::None => {}
                 StoredEventChoice::Choice(choice) => {
-                    set_event_policy(tmp.path(), &id, choice).unwrap();
+                    set_event_policy(tmp.path(), &id, choice.policy, choice.explicit_override)
+                        .unwrap();
                 }
                 StoredEventChoice::Corrupt => {
                     let dir = tmp.path().join("calendar-policies");
@@ -576,39 +671,43 @@ mod prop_tests {
             let mut detector = Detector::new(rules, Box::new(mic), Box::new(windows), Box::new(clock));
             let mut overrides = PolicyOverrides::new();
             overrides.insert("zoom".into(), app_policy);
-            let _ = detector.set_policies(overrides, None);
+            let _ = detector.set_policies(overrides, None, false);
 
-            // Mirror `calendar::detection_cap` decision logic directly on the generated cache outcome.
-            let compute_cap = |app: &str, at: DateTime<Utc>| -> (Policy, Option<String>) {
+            let compute_choice = |app: &str, at: DateTime<Utc>| -> (PolicyChoice, Option<String>) {
                 match cache_outcome {
-                    CacheReadOutcome::ReadError | CacheReadOutcome::Incomplete => (Policy::Ask, None),
+                    CacheReadOutcome::ReadError | CacheReadOutcome::Incomplete => {
+                        (PolicyChoice::Cap(Policy::Ask), None)
+                    }
                     CacheReadOutcome::OkComplete => {
                         let Some(matched_id) = cache.detection_event_id(app, at) else {
-                            return (Policy::Auto, None);
+                            return (PolicyChoice::Cap(Policy::Auto), None);
                         };
-                        let cap = match event_policy(tmp.path(), &matched_id) {
-                            Ok(choice) => choice.map_or(Policy::Auto, to_detection),
-                            Err(_) => Policy::Off,
-                        };
-                        (cap, Some(matched_id))
+                        (
+                            sampled_choice(event_policy(tmp.path(), &matched_id)),
+                            Some(matched_id),
+                        )
                     }
                 }
             };
 
             let events = detector
-                .poll_with_policy_cap(|app, at| compute_cap(app, at.wall.into()))
+                .poll_with_event_policy(|app, at| compute_choice(app, at.wall.into()))
                 .unwrap();
 
-            let expected_cap = match cache_outcome {
-                CacheReadOutcome::ReadError | CacheReadOutcome::Incomplete => Policy::Ask,
-                CacheReadOutcome::OkComplete if !event_matches => Policy::Auto,
+            // The decision table, written out independently of `sampled_choice`.
+            let decide = |app_policy: Policy| match cache_outcome {
+                CacheReadOutcome::ReadError | CacheReadOutcome::Incomplete => {
+                    app_policy.min(Policy::Ask)
+                }
+                CacheReadOutcome::OkComplete if !event_matches => app_policy,
                 CacheReadOutcome::OkComplete => match stored_choice {
-                    StoredEventChoice::None => Policy::Auto,
-                    StoredEventChoice::Choice(c) => to_detection(c),
+                    StoredEventChoice::None => app_policy,
+                    StoredEventChoice::Choice(c) if c.explicit_override => to_detection(c.policy),
+                    StoredEventChoice::Choice(c) => app_policy.min(to_detection(c.policy)),
                     StoredEventChoice::Corrupt => Policy::Off,
                 },
             };
-            let expected_effective = app_policy.min(expected_cap);
+            let expected_effective = decide(app_policy);
 
             match expected_effective {
                 Policy::Off => {
@@ -630,7 +729,7 @@ mod prop_tests {
                     );
                 }
                 Policy::Auto => {
-                    // Only reachable when cache read succeeded cleanly and neither app nor event restricted it.
+                    // Only reachable when the cache read succeeded cleanly and nothing restricted it.
                     prop_assert!(matches!(cache_outcome, CacheReadOutcome::OkComplete));
                     prop_assert_eq!(events.len(), 1);
                     prop_assert!(
@@ -648,16 +747,16 @@ mod prop_tests {
                 }
             }
 
-            // Reloading app policy afterwards must never raise an open detection above its sampled cap.
+            // Reloading the app policy afterwards never lifts an open detection past
+            // what the same calendar choice allows under the new rule.
             let mut next_overrides = PolicyOverrides::new();
             next_overrides.insert("zoom".into(), reload_to);
-            let reclassified = detector.set_policies(next_overrides, None);
+            let reclassified = detector.set_policies(next_overrides, None, false);
             for ev in &reclassified {
                 if let DetectEvent::MeetingDetected { .. } = ev {
                     prop_assert!(
-                        expected_cap == Policy::Auto && reload_to == Policy::Auto,
-                        "reclassify raised open detection above sampled cap {:?}: {:?}",
-                        expected_cap,
+                        decide(reload_to) == Policy::Auto,
+                        "reclassify raised an open detection above the calendar choice: {:?}",
                         ev
                     );
                 }

@@ -24,7 +24,9 @@ mod settings;
 
 pub use detector::{Clock, ClockReading, Detector, FakeClock, Observation, SystemClock};
 pub use glob::glob_match;
-pub use machine::{Answer, DetectEvent, DetectState, DetectionMachine, EndReason, OpenDetection};
+pub use machine::{
+    Answer, DetectEvent, DetectState, DetectionMachine, EndReason, OpenDetection, PolicyChoice,
+};
 pub use observe::{Sighting, TitleState, observe};
 pub use rules::{AppRule, DetectRules, HelperRule, Policy, PolicyOverrides, Timing};
 pub use settings::Settings;

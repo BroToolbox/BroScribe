@@ -614,6 +614,7 @@ impl TodayView {
             Call::CalendarPolicy {
                 event_id: id.clone(),
                 policy,
+                explicit_override: true,
             },
             cx,
         );
