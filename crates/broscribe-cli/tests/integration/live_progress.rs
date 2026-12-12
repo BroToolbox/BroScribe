@@ -272,3 +272,203 @@ fn first_interrupt_notice_is_written_while_reprocessing_is_still_blocked() {
         .unwrap();
     assert_eq!(after, before);
 }
+
+#[cfg(unix)]
+#[test]
+fn index_rebuild_interrupt_stops_between_batches_and_keeps_completed_vectors() {
+    use broscribe_core::config::{Config, ProviderConfig};
+    use broscribe_core::index::VectorCache;
+    use broscribe_core::schema::{Meeting, Segment, Source, Speaker};
+    use broscribe_core::{Library, MeetingId, SpeakerId};
+    use broscribe_platform::fakes::FakePaths;
+    use broscribe_platform::paths::resolve_paths_from;
+    use std::io::{BufRead, BufReader, Read};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    const CHILD: &str = "BROSCRIBE_TEST_REBUILD_INTERRUPT_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .env(CHILD, "1")
+            .args([
+                "--exact",
+                "live_progress::index_rebuild_interrupt_stops_between_batches_and_keeps_completed_vectors",
+            ])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "rebuild interrupt child failed:\nstdout: {stdout}\nstderr: {stderr}"
+        );
+        return;
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_owned();
+    let library = root.join("lib");
+    let lib = Library::open(&library).unwrap();
+    let batch = broscribe_pipeline::vectors::EMBED_BATCH;
+    let total_windows = batch + 4;
+    let meeting_id = MeetingId::parse("m-0000a1").unwrap();
+    let mut meeting = Meeting::new(
+        meeting_id,
+        Source::Import,
+        chrono::DateTime::parse_from_rfc3339("2026-11-10T10:00:00Z").unwrap(),
+    );
+    meeting.speakers = vec![
+        Speaker::new(SpeakerId::new(1).unwrap(), "t0"),
+        Speaker::new(SpeakerId::new(2).unwrap(), "t0"),
+    ];
+    meeting.segments = (0..u32::try_from(total_windows).unwrap())
+        .map(|i| Segment {
+            original_text: None,
+            speech_overlap: Vec::new(),
+            id: i,
+            track: "t0".into(),
+            speaker: Some(SpeakerId::new((i % 2) + 1).unwrap()),
+            start: f64::from(i) * 60.0,
+            end: f64::from(i) * 60.0 + 1.0,
+            text: format!("Synthetic rebuild window {i}."),
+            words: Vec::new(),
+        })
+        .collect();
+    lib.write(|tx| {
+        tx.create_meeting_dir(&meeting)?;
+        tx.save_meeting(&meeting)
+    })
+    .unwrap();
+
+    // Serve 64-text sub-batches of the first 256-window batch and pause on the
+    // 4th request so SIGINT arrives before outer batch 2 starts.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+    let (release_tx, release_rx) = mpsc::channel();
+    let server_requests = Arc::clone(&requests);
+    let server_stop = Arc::clone(&stop);
+    let server = std::thread::spawn(move || {
+        let mut release_rx = Some(release_rx);
+        while !server_stop.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut len = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        reader.read_line(&mut line).unwrap();
+                        if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                            len = v.trim().parse().unwrap();
+                        }
+                        if line == "\r\n" || line.is_empty() {
+                            break;
+                        }
+                    }
+                    let mut payload = vec![0u8; len];
+                    reader.read_exact(&mut payload).unwrap();
+                    let req: Value = serde_json::from_slice(&payload).unwrap();
+                    let count = req["input"].as_array().unwrap().len();
+                    if server_requests.fetch_add(1, Ordering::SeqCst) + 1 == 4
+                        && let Some(rx) = release_rx.take()
+                    {
+                        let _ = entered_tx.try_send(());
+                        let _ = rx.recv();
+                    }
+                    let body = serde_json::json!({
+                        "data": vec![serde_json::json!({"embedding": [1.0, 0.0]}); count],
+                    })
+                    .to_string();
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream.write_all(reply.as_bytes()).unwrap();
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!("loopback accept failed: {e}"),
+            }
+        }
+    });
+
+    let data_dir = resolve_paths_from(&FakePaths::new(root.join("root")), |_| None)
+        .unwrap()
+        .data_dir;
+    Config::update(&data_dir, |config| {
+        config.providers.insert(
+            "openai-embeddings".into(),
+            ProviderConfig {
+                enabled: true,
+                consented_at: Some(broscribe_core::schema::now()),
+                model: Some("synthetic-model".into()),
+                base_url: Some(format!("http://127.0.0.1:{port}/v1")),
+            },
+        );
+        config.profile.text_embedding = "openai-embeddings".into();
+        Ok(())
+    })
+    .unwrap();
+
+    let (line_tx, line_rx) = mpsc::channel();
+    let worker_root = root.clone();
+    let rebuild_args = vec![
+        OsString::from("broscribe"),
+        OsString::from("--library"),
+        library.as_os_str().to_owned(),
+        OsString::from("--json"),
+        OsString::from("index"),
+        OsString::from("rebuild"),
+    ];
+    let worker = std::thread::spawn(move || {
+        let deps = deps(&worker_root, Box::new(fake_models()));
+        let mut out = Vec::new();
+        let code = run(rebuild_args, &deps, &mut out, &mut Lines::new(line_tx));
+        (code, out)
+    });
+
+    entered_rx
+        .recv_timeout(WAIT)
+        .expect("index rebuild reached fourth embedding request");
+    let signalled = std::process::Command::new("kill")
+        .args(["-INT", &std::process::id().to_string()])
+        .status()
+        .unwrap();
+    assert!(signalled.success());
+
+    let mut lines = Vec::new();
+    while !lines
+        .iter()
+        .any(|l: &String| l.starts_with("Stopping search indexing before the next batch:"))
+    {
+        match line_rx.recv_timeout(WAIT) {
+            Ok(line) => lines.push(line),
+            Err(_) => panic!("missing rebuild interrupt notice; so far: {lines:#?}"),
+        }
+    }
+
+    release_tx.send(()).unwrap();
+    let (code, out) = worker.join().unwrap();
+    stop.store(true, Ordering::SeqCst);
+    server.join().unwrap();
+
+    assert_eq!(code, 1, "{}", String::from_utf8_lossy(&out));
+    let error: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(error["error"]["code"], "interrupted", "{error}");
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("completed batches were kept")),
+        "{error}"
+    );
+    assert_eq!(requests.load(Ordering::SeqCst), 4);
+    assert_eq!(
+        VectorCache::open(&library).unwrap().count(None).unwrap(),
+        batch
+    );
+}

@@ -2084,6 +2084,10 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!(err.code(), "interrupted");
+        assert!(
+            err.to_string().contains("completed batches were kept"),
+            "{err}"
+        );
     }
 
     #[test]

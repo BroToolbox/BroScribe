@@ -2790,6 +2790,18 @@ runtime = "openai-compatible-http"
             Ok(())
         })
         .unwrap();
+        // Plain request_vectors (no requested_model) would attempt HTTP to
+        // 127.0.0.1:9 and fail if vectors_job read raw Config::load.
+        fx.lib
+            .write(|tx| broscribe_core::queue::request_vectors(tx, &out.meeting_id, None))
+            .unwrap();
+        let (summary, events) = run(&fx, &cache);
+        assert_eq!((summary.done, summary.failed), (1, 0), "{events:?}");
+        assert_eq!(
+            Config::load(data_dir).unwrap().profile.text_embedding,
+            "potion-multilingual-128m"
+        );
+
         let local = crate::vectors::search_confirmation(&Config::default(), data_dir).unwrap();
         fx.lib
             .write(|tx| {
