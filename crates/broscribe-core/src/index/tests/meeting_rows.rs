@@ -738,3 +738,47 @@ fn new_filters_bind_transcript_and_meeting_cursors() {
         CURSOR_MISMATCH
     );
 }
+
+#[test]
+fn meeting_count_matches_unfiltered_meeting_listing() {
+    let empty_dir = tempfile::tempdir().unwrap();
+    let empty_lib = Library::open(empty_dir.path().join("lib")).unwrap();
+    rebuild(&empty_lib);
+    let empty_idx = reader(&empty_lib);
+    assert_eq!(empty_idx.meeting_count().unwrap(), 0);
+    assert_eq!(
+        empty_idx
+            .search_meetings_page(&SearchQuery::default(), &CursorRequest::first(20))
+            .unwrap()
+            .items
+            .len(),
+        0
+    );
+
+    let (_tmp, lib) = setup();
+    rebuild(&lib);
+    let idx = reader(&lib);
+    let listed = idx.search_meetings(&SearchQuery::default()).unwrap().len();
+    assert!(listed > 0);
+    assert_eq!(idx.meeting_count().unwrap(), listed);
+    assert_eq!(
+        idx.search_meetings_page(&SearchQuery::default(), &CursorRequest::first(listed + 5))
+            .unwrap()
+            .items
+            .len(),
+        listed
+    );
+
+    drop(idx);
+    fs::remove_dir_all(lib.list_meeting_dirs().unwrap().remove(0)).unwrap();
+    rebuild(&lib);
+    let idx = reader(&lib);
+    assert_eq!(idx.meeting_count().unwrap(), listed - 1);
+    assert_eq!(
+        idx.search_meetings_page(&SearchQuery::default(), &CursorRequest::first(listed + 5))
+            .unwrap()
+            .items
+            .len(),
+        listed - 1
+    );
+}

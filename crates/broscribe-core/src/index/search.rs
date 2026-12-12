@@ -1790,6 +1790,17 @@ impl Index {
         })
     }
 
+    /// Total indexed meetings, matching an unfiltered [`Index::search_meetings_page`].
+    pub fn meeting_count(&self) -> Result<usize> {
+        self.read_snapshot(|| {
+            let count: i64 = self
+                .conn
+                .query_row("SELECT COUNT(*) FROM meetings", [], |r| r.get(0))
+                .map_err(db)?;
+            usize::try_from(count).map_err(|_| Error::Schema("negative meeting count".into()))
+        })
+    }
+
     /// Meetings whose title, tags or participants match the text, with the
     /// same filters as [`Index::search`]. The person filter matches named
     /// speakers, participants (linked person, name or e-mail) and people a

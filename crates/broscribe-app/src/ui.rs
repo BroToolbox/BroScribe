@@ -159,7 +159,12 @@ impl SidebarPlace {
             crate::ui_state::Section::Meetings => Some(Self::Meetings as usize),
             crate::ui_state::Section::People => Some(Self::People as usize),
             crate::ui_state::Section::Review => Some(Self::Review as usize),
-            crate::ui_state::Section::Search | crate::ui_state::Section::Actions => None,
+            crate::ui_state::Section::Search
+            | crate::ui_state::Section::Actions
+            | crate::ui_state::Section::Activity
+            | crate::ui_state::Section::Live
+            | crate::ui_state::Section::Import
+            | crate::ui_state::Section::Dictation => None,
         }
     }
 }
@@ -196,6 +201,7 @@ enum WorkerNotice {
 #[derive(Clone, Debug, PartialEq)]
 struct ShellSnapshot {
     route: Route,
+    meetings_count: Option<usize>,
     review_count: Option<usize>,
     review_count_error: Option<String>,
     index_upgrade_progress: Option<Key>,
@@ -208,6 +214,7 @@ impl ShellSnapshot {
     fn of(state: &AppState) -> Self {
         Self {
             route: state.route().clone(),
+            meetings_count: state.meetings_count(),
             review_count: state.review_count(),
             review_count_error: state.review_count_error().map(str::to_owned),
             index_upgrade_progress: state.index_upgrade().progress_key(),
@@ -999,7 +1006,13 @@ impl MainWindow {
                     self.library.read(cx).list_focus().focus(window, cx);
                 }
             }
-            Route::Today | Route::Search { .. } | Route::Actions => {}
+            Route::Today
+            | Route::Search { .. }
+            | Route::Actions
+            | Route::Activity
+            | Route::Live
+            | Route::Import
+            | Route::Dictation => {}
         }
     }
 
@@ -1035,7 +1048,11 @@ impl MainWindow {
             | Route::Identify { .. }
             | Route::People { .. }
             | Route::Today
-            | Route::Actions => {
+            | Route::Actions
+            | Route::Activity
+            | Route::Live
+            | Route::Import
+            | Route::Dictation => {
                 self.focus_next_area(false, window, cx);
             }
         }
@@ -1500,7 +1517,12 @@ impl MainWindow {
                     areas.push((2, self.content_focus.clone(), Some(review.focus_handle(cx))));
                 }
             }
-            Route::Today | Route::Actions => {
+            Route::Today
+            | Route::Actions
+            | Route::Activity
+            | Route::Live
+            | Route::Import
+            | Route::Dictation => {
                 areas.push((2, self.content_focus.clone(), None));
             }
         }
@@ -2124,6 +2146,14 @@ impl MainWindow {
             Route::People { .. } => people::render(self.people.as_ref()),
             Route::Review => review::render(self.review.as_ref()),
             Route::Identify { .. } => review::render_identify(self.review.as_ref()),
+            Route::Activity | Route::Live | Route::Import | Route::Dictation => div()
+                .flex_1()
+                .p(kit::SPACE_6)
+                .child(heading(
+                    "interim-route-heading",
+                    history_destination_in(&self.shown.route, i18n::locale(cx)),
+                ))
+                .into_any_element(),
         }
     }
 
@@ -2225,6 +2255,10 @@ fn history_destination_in(route: &Route, locale: Locale) -> &'static str {
         Route::Identify { .. } => Key::NavIdentifyVoices,
         Route::Search { .. } => Key::NavSearch,
         Route::Actions => Key::NavActions,
+        Route::Activity => Key::NavActivity,
+        Route::Live => Key::NavLive,
+        Route::Import => Key::NavImport,
+        Route::Dictation => Key::NavDictation,
     };
     i18n::t_in(locale, key)
 }
@@ -2414,7 +2448,15 @@ impl Render for MainWindow {
                         .aria_label(i18n::t(Key::NavMeeting, cx))
                 })
                 .when(
-                    matches!(self.shown.route, Route::Today | Route::Actions),
+                    matches!(
+                        self.shown.route,
+                        Route::Today
+                            | Route::Actions
+                            | Route::Activity
+                            | Route::Live
+                            | Route::Import
+                            | Route::Dictation
+                    ),
                     |area| {
                         area.role(Role::Main)
                             .aria_label(history_destination_in(&self.shown.route, i18n::locale(cx)))
@@ -3632,9 +3674,14 @@ pub fn main_window_command(
                         }
                     });
                 }
-                AppCommand::ActionItems => this
-                    .state
-                    .update(cx, |state, cx| state.navigate(Route::Actions, cx)),
+                AppCommand::ActionItems => {
+                    this.state
+                        .update(cx, |state, cx| state.navigate(Route::Actions, cx));
+                    let view = cx.weak_entity();
+                    window.on_next_frame(move |window, cx| {
+                        let _ = view.update(cx, |this, cx| this.content_focus.focus(window, cx));
+                    });
+                }
                 AppCommand::Today
                 | AppCommand::Library
                 | AppCommand::ReviewQueue
@@ -5924,9 +5971,9 @@ mod tests {
                     "Forward",
                     "Today",
                     "Meetings",
-                    "People",
                     "Review",
                     "Action items",
+                    "People",
                 ]
             );
             assert_eq!(
@@ -5952,7 +5999,7 @@ mod tests {
                 "Tab closes the menu where focus was"
             );
         });
-        visual.simulate_keystrokes("f10 down down down right end up up enter");
+        visual.simulate_keystrokes("f10 down down down right end enter");
         visual.run_until_parked();
         assert_eq!(
             main.read_with(visual, |main, _| main.shown.route.clone()),
@@ -7211,6 +7258,61 @@ mod tests {
             state.read_with(visual, |state, _| state.route().clone()),
             Route::Identify { meeting: Some(id) }
         );
+    }
+
+    #[gpui::test]
+    fn routes_history_back_and_forward_preserve_new_shell_destinations(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = shell_state(cx, dir.path());
+        let (_main, visual) = split_shell(&state, cx);
+        let visits = [
+            (Route::Today, "Back to Today", "Forward to Today"),
+            (
+                Route::Actions,
+                "Back to Action items",
+                "Forward to Action items",
+            ),
+            (Route::Activity, "Back to Activity", "Forward to Activity"),
+            (Route::Live, "Back to Live", "Forward to Live"),
+            (
+                Route::Import,
+                "Back to Transcribe a file",
+                "Forward to Transcribe a file",
+            ),
+            (
+                Route::Dictation,
+                "Back to Dictation",
+                "Forward to Dictation",
+            ),
+        ];
+        for (route, _, _) in &visits {
+            state.update(visual, |state, cx| state.navigate(route.clone(), cx));
+            visual.run_until_parked();
+        }
+        for i in (0..visits.len() - 1).rev() {
+            visual.update(|window, cx| {
+                let tree = a11y_tree::draw_and_read(window, cx);
+                assert_eq!(tree.read(tree.find("history-back")).1, visits[i].1);
+            });
+            kit::dialog_gate::click(visual, "history-back", Role::Button);
+            visual.run_until_parked();
+            assert_eq!(
+                state.read_with(visual, |state, _| state.route().clone()),
+                visits[i].0
+            );
+        }
+        for i in 1..visits.len() {
+            visual.update(|window, cx| {
+                let tree = a11y_tree::draw_and_read(window, cx);
+                assert_eq!(tree.read(tree.find("history-forward")).1, visits[i].2);
+            });
+            kit::dialog_gate::click(visual, "history-forward", Role::Button);
+            visual.run_until_parked();
+            assert_eq!(
+                state.read_with(visual, |state, _| state.route().clone()),
+                visits[i].0
+            );
+        }
     }
 
     #[gpui::test]

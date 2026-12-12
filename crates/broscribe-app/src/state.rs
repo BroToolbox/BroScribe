@@ -111,6 +111,10 @@ pub enum Route {
         query: String,
     },
     Actions,
+    Activity,
+    Live,
+    Import,
+    Dictation,
 }
 
 impl Route {
@@ -309,6 +313,13 @@ struct ReviewCount {
     open_duplicates: std::cell::Cell<bool>,
 }
 
+#[derive(Clone, Debug, Default)]
+struct MeetingsCount {
+    generation: u64,
+    count: Option<usize>,
+    reader: Arc<ReviewReader>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) enum IndexUpgrade {
     #[default]
@@ -412,6 +423,7 @@ pub struct AppState {
     route: Route,
     search: MeetingSearch,
     review: ReviewCount,
+    meetings: MeetingsCount,
     index_upgrade: IndexUpgrade,
     meetings_revision: u64,
     people_revision: u64,
@@ -492,6 +504,7 @@ impl AppState {
             route: Route::Today,
             search: MeetingSearch::default(),
             review: ReviewCount::default(),
+            meetings: MeetingsCount::default(),
             index_upgrade: IndexUpgrade::default(),
             meetings_revision: 0,
             people_revision: 0,
@@ -650,6 +663,15 @@ impl AppState {
             None
         } else {
             self.review.count
+        }
+    }
+
+    /// Indexed meetings; `None` when the index is missing, upgrading or failing.
+    pub fn meetings_count(&self) -> Option<usize> {
+        if self.index_upgrade.blocks_review() {
+            None
+        } else {
+            self.meetings.count
         }
     }
 
@@ -877,6 +899,7 @@ impl AppState {
         self.meetings_revision += 1;
         self.rerun_search(cx);
         self.refresh_review_count(cx);
+        self.refresh_meetings_count(cx);
         self.refresh_recheck(cx);
     }
 
@@ -1526,6 +1549,7 @@ impl AppState {
         }
         self.index_upgrade = IndexUpgrade::Checking;
         self.next_review_read();
+        self.next_meetings_read();
         cx.notify();
         let lib = self.library.clone();
         let root = lib.root().to_owned();
@@ -1564,6 +1588,7 @@ impl AppState {
                 };
                 state.rerun_search(cx);
                 state.refresh_review_count(cx);
+                state.refresh_meetings_count(cx);
             });
         })
         .detach();
@@ -1670,6 +1695,63 @@ impl AppState {
         true
     }
 
+    fn next_meetings_read(&mut self) -> (u64, Arc<ReviewReader>) {
+        self.meetings.generation += 1;
+        let generation = self.meetings.generation;
+        self.meetings
+            .reader
+            .generation
+            .store(generation, Ordering::Release);
+        (generation, Arc::clone(&self.meetings.reader))
+    }
+
+    /// Reads the indexed meeting count; hides the count (`None`) if the index
+    /// is missing, blocked by an upgrade or unreadable.
+    pub fn refresh_meetings_count(&mut self, cx: &mut Context<Self>) {
+        let (generation, reader) = self.next_meetings_read();
+        if self.index_upgrade.blocks_review() {
+            cx.notify();
+            return;
+        }
+        let root = self.library.root().to_path_buf();
+        let task = self.cli.spawn(cx.background_executor(), async move {
+            reader.run(generation, || read_meetings_count(&root))
+        });
+        cx.spawn(async move |this, cx| {
+            if let Some(result) = task.await {
+                this.update(cx, |state, cx| {
+                    state.apply_meetings_count(generation, result, cx)
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
+    /// Applies an indexed meetings count; `false` when stale or blocked.
+    pub fn apply_meetings_count(
+        &mut self,
+        generation: u64,
+        result: Result<usize>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if generation != self.meetings.generation || self.index_upgrade.blocks_review() {
+            return false;
+        }
+        let next = match result {
+            Ok(n) => Some(n),
+            Err(e) => {
+                tracing::warn!(code = e.code(), "reading the meetings count");
+                None
+            }
+        };
+        if self.meetings.count != next {
+            self.meetings.count = next;
+            cx.notify();
+        }
+        true
+    }
+
     // ---- refresh ----
 
     /// Applies external changes reported by the library watcher.
@@ -1696,6 +1778,7 @@ impl AppState {
         if changes.affects_meetings() {
             self.meetings_revision += 1;
             self.rerun_search(cx);
+            self.refresh_meetings_count(cx);
         }
         if changes.affects_people() {
             self.people_revision += 1;
@@ -1721,6 +1804,7 @@ impl AppState {
         self.people_revision += 1;
         self.rerun_search(cx);
         self.refresh_review_count(cx);
+        self.refresh_meetings_count(cx);
         self.process_jobs(cx);
         self.check_generations(cx);
         self.refresh_recheck(cx);
@@ -2115,6 +2199,11 @@ fn read_review_count(root: &Path, config: &Config) -> Result<usize> {
     }
 }
 
+/// Indexed meetings; fails when no index exists so callers keep the count hidden.
+fn read_meetings_count(root: &Path) -> Result<usize> {
+    Index::open_readonly(root)?.meeting_count()
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -2313,6 +2402,35 @@ mod tests {
                 s.review_count_error(),
                 Some("BroScribe couldn't read its library data.")
             );
+        });
+    }
+
+    #[gpui::test]
+    fn meetings_count_hides_missing_blocked_stale_and_failing_indices(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = new_state(cx, dir.path());
+        state.update(cx, |s, cx| s.refresh_meetings_count(cx));
+        cx.run_until_parked();
+        state.read_with(cx, |s, _| assert_eq!(s.meetings_count(), None));
+
+        state.update(cx, |s, cx| {
+            let generation = s.meetings.generation;
+            assert!(!s.apply_meetings_count(generation.saturating_sub(1), Ok(7), cx));
+            assert!(s.apply_meetings_count(generation, Ok(4), cx));
+            assert_eq!(s.meetings_count(), Some(4));
+
+            s.index_upgrade = IndexUpgrade::Updating;
+            assert_eq!(s.meetings_count(), None);
+            assert!(!s.apply_meetings_count(generation, Ok(9), cx));
+
+            s.index_upgrade = IndexUpgrade::Ready;
+            assert_eq!(s.meetings_count(), Some(4));
+            assert!(s.apply_meetings_count(
+                generation,
+                Err(broscribe_core::Error::Schema("corrupt".into())),
+                cx,
+            ));
+            assert_eq!(s.meetings_count(), None);
         });
     }
 

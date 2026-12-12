@@ -631,6 +631,19 @@ fn startup_failed(
     ExitCode::FAILURE
 }
 
+/// Maps transient or session-only sections to Today at launch (D20) while
+/// preserving durable destinations including Actions.
+fn restorable_section(section: ui_state::Section) -> ui_state::Section {
+    match section {
+        ui_state::Section::Search
+        | ui_state::Section::Activity
+        | ui_state::Section::Live
+        | ui_state::Section::Import
+        | ui_state::Section::Dictation => ui_state::Section::Today,
+        section => section,
+    }
+}
+
 fn launched(
     init: AppStateInit,
     args: Args,
@@ -663,11 +676,7 @@ fn launched(
     // (SHL-39).
     ui_state::install(&state.read(cx).paths().data_dir.clone(), cx);
     if let Some(section) = ui_state::main_window_section(cx) {
-        // Search text is session-only. Actions has no saved destination yet.
-        let section = match section {
-            ui_state::Section::Search | ui_state::Section::Actions => ui_state::Section::Meetings,
-            section => section,
-        };
+        let section = restorable_section(section);
         state.update(cx, |state, cx| state.navigate(section.route(), cx));
     }
     let daemon = DaemonClient::attach(
@@ -2509,5 +2518,30 @@ mod tests {
         assert!(matches!(recording_calls.as_slice(),
             [Call::RecordStart(_), Call::RecordStop { session_id }]
                 if session_id == "s-synthetic"));
+    }
+
+    #[test]
+    fn startup_section_restores_actions_and_resets_transient_routes_to_today() {
+        assert_eq!(
+            restorable_section(ui_state::Section::Actions),
+            ui_state::Section::Actions
+        );
+        for persistent in [
+            ui_state::Section::Today,
+            ui_state::Section::Meetings,
+            ui_state::Section::Review,
+            ui_state::Section::People,
+        ] {
+            assert_eq!(restorable_section(persistent), persistent);
+        }
+        for transient in [
+            ui_state::Section::Search,
+            ui_state::Section::Activity,
+            ui_state::Section::Live,
+            ui_state::Section::Import,
+            ui_state::Section::Dictation,
+        ] {
+            assert_eq!(restorable_section(transient), ui_state::Section::Today);
+        }
     }
 }
