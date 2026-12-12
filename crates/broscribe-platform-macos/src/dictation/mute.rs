@@ -17,16 +17,115 @@ use crate::devices::{address, string, value};
 
 const GLOBAL: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal;
 const OUTPUT: AudioObjectPropertyScope = kAudioObjectPropertyScopeOutput;
-// AudioToolbox/AudioHardwareService.h. Some devices expose this master
-// control through AudioObject APIs even when their scalar control is absent.
-const VIRTUAL_MAIN_VOLUME: AudioObjectPropertySelector = u32::from_be_bytes(*b"vmvc");
 const QUIET: f32 = 0.001;
+const VOLUME_RESTORE_TOLERANCE: f32 = 0.02;
 const MAX_MARKER_SIZE: u64 = 4096;
+const MAX_JOURNAL_ENTRIES: usize = 8;
 static MUTE_LOCK: Mutex<()> = Mutex::new(());
 
 pub struct MacSystemAudioMuter;
 
-#[derive(Clone, Copy)]
+trait AudioBackend {
+    fn default_output_device(&self) -> Result<Option<AudioObjectID>>;
+    fn device_uid(&self, device: AudioObjectID) -> Result<String>;
+    fn device_for_uid(&self, uid: &str) -> Result<Option<AudioObjectID>>;
+    fn has_property(&self, device: AudioObjectID, selector: AudioObjectPropertySelector) -> bool;
+    fn is_settable(&self, device: AudioObjectID, selector: AudioObjectPropertySelector) -> bool;
+    fn get_u32(
+        &self,
+        device: AudioObjectID,
+        selector: AudioObjectPropertySelector,
+    ) -> std::result::Result<u32, i32>;
+    fn set_u32(
+        &self,
+        device: AudioObjectID,
+        selector: AudioObjectPropertySelector,
+        val: u32,
+    ) -> Result<()>;
+    fn get_f32(
+        &self,
+        device: AudioObjectID,
+        selector: AudioObjectPropertySelector,
+    ) -> std::result::Result<f32, i32>;
+    fn set_f32(
+        &self,
+        device: AudioObjectID,
+        selector: AudioObjectPropertySelector,
+        val: f32,
+    ) -> Result<()>;
+    fn confirm_timeout(&self) -> Duration {
+        Duration::from_millis(150)
+    }
+    fn poll_interval(&self) -> Duration {
+        Duration::from_millis(10)
+    }
+}
+
+struct CoreAudioBackend;
+
+impl AudioBackend for CoreAudioBackend {
+    fn default_output_device(&self) -> Result<Option<AudioObjectID>> {
+        let device = value::<AudioObjectID>(
+            kAudioObjectSystemObject as AudioObjectID,
+            kAudioHardwarePropertyDefaultOutputDevice,
+            GLOBAL,
+        )
+        .map_err(|status| audio_error("finding the default output device", status))?;
+        Ok((device != kAudioObjectUnknown).then_some(device))
+    }
+
+    fn device_uid(&self, device: AudioObjectID) -> Result<String> {
+        uid(device)
+    }
+
+    fn device_for_uid(&self, uid: &str) -> Result<Option<AudioObjectID>> {
+        device_for_uid(uid)
+    }
+
+    fn has_property(&self, device: AudioObjectID, selector: AudioObjectPropertySelector) -> bool {
+        has(device, selector)
+    }
+
+    fn is_settable(&self, device: AudioObjectID, selector: AudioObjectPropertySelector) -> bool {
+        settable(device, selector)
+    }
+
+    fn get_u32(
+        &self,
+        device: AudioObjectID,
+        selector: AudioObjectPropertySelector,
+    ) -> std::result::Result<u32, i32> {
+        value::<u32>(device, selector, OUTPUT)
+    }
+
+    fn set_u32(
+        &self,
+        device: AudioObjectID,
+        selector: AudioObjectPropertySelector,
+        val: u32,
+    ) -> Result<()> {
+        set(device, selector, val)
+    }
+
+    fn get_f32(
+        &self,
+        device: AudioObjectID,
+        selector: AudioObjectPropertySelector,
+    ) -> std::result::Result<f32, i32> {
+        value::<f32>(device, selector, OUTPUT)
+    }
+
+    fn set_f32(
+        &self,
+        device: AudioObjectID,
+        selector: AudioObjectPropertySelector,
+        val: f32,
+    ) -> Result<()> {
+        set(device, selector, val)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Control {
     Mute,
     Volume {
@@ -36,25 +135,39 @@ enum Control {
 }
 
 impl Control {
-    fn is_quiet(self, device: AudioObjectID) -> Result<bool> {
+    fn is_quiet(self, backend: &dyn AudioBackend, device: AudioObjectID) -> Result<bool> {
         match self {
-            Self::Mute => {
-                value::<u32>(device, kAudioDevicePropertyMute, OUTPUT).map(|current| current != 0)
-            }
-            Self::Volume { selector, .. } => {
-                value::<f32>(device, selector, OUTPUT).map(|current| current.abs() <= QUIET)
-            }
+            Self::Mute => backend
+                .get_u32(device, kAudioDevicePropertyMute)
+                .map(|current| current != 0),
+            Self::Volume { selector, .. } => backend
+                .get_f32(device, selector)
+                .map(|current| current.abs() <= QUIET),
         }
         .map_err(|status| audio_error("checking the dictation output level", status))
     }
 
-    fn apply(self, device: AudioObjectID, mute: bool) -> Result<()> {
+    fn set(self, backend: &dyn AudioBackend, device: AudioObjectID, mute: bool) -> Result<()> {
+        match self {
+            Self::Mute => backend.set_u32(device, kAudioDevicePropertyMute, u32::from(mute)),
+            Self::Volume {
+                selector,
+                prior_volume,
+            } => {
+                let requested = if mute { 0.0 } else { prior_volume };
+                backend.set_f32(device, selector, requested)
+            }
+        }
+    }
+
+    fn confirm(self, backend: &dyn AudioBackend, device: AudioObjectID, mute: bool) -> Result<()> {
         let read_matches = match self {
             Self::Mute => {
                 let requested = u32::from(mute);
-                set(device, kAudioDevicePropertyMute, requested)?;
-                wait_for_value(|| {
-                    value::<u32>(device, kAudioDevicePropertyMute, OUTPUT).map(|v| v == requested)
+                wait_for_value(backend.confirm_timeout(), backend.poll_interval(), || {
+                    backend
+                        .get_u32(device, kAudioDevicePropertyMute)
+                        .map(|v| v == requested)
                 })?
             }
             Self::Volume {
@@ -62,9 +175,14 @@ impl Control {
                 prior_volume,
             } => {
                 let requested = if mute { 0.0 } else { prior_volume };
-                set(device, selector, requested)?;
-                wait_for_value(|| {
-                    value::<f32>(device, selector, OUTPUT).map(|v| (v - requested).abs() <= QUIET)
+                wait_for_value(backend.confirm_timeout(), backend.poll_interval(), || {
+                    backend.get_f32(device, selector).map(|v| {
+                        if mute {
+                            v.abs() <= QUIET
+                        } else {
+                            v > QUIET && (v - requested).abs() <= VOLUME_RESTORE_TOLERANCE
+                        }
+                    })
                 })?
             }
         };
@@ -77,13 +195,14 @@ impl Control {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
 struct Marker {
     device_uid: String,
     control: Control,
 }
 
 impl Marker {
-    fn encode(&self) -> Vec<u8> {
+    fn to_json(&self) -> Value {
         match self.control {
             Control::Mute => json!({
                 "device_uid": self.device_uid,
@@ -100,13 +219,10 @@ impl Marker {
                 "prior_volume": prior_volume
             }),
         }
-        .to_string()
-        .into_bytes()
     }
 
-    fn decode(bytes: &[u8]) -> Result<Self> {
+    fn from_value(data: &Value) -> Result<Self> {
         let invalid = || Error::Schema("invalid dictation mute crash marker".into());
-        let data: Value = serde_json::from_slice(bytes).map_err(|_| invalid())?;
         let device_uid = data["device_uid"]
             .as_str()
             .filter(|uid| !uid.is_empty())
@@ -117,10 +233,7 @@ impl Marker {
                 let selector = data["selector"]
                     .as_u64()
                     .and_then(|n| u32::try_from(n).ok())
-                    .filter(|&selector| {
-                        selector == VIRTUAL_MAIN_VOLUME
-                            || selector == kAudioDevicePropertyVolumeScalar
-                    })
+                    .filter(|&selector| selector == kAudioDevicePropertyVolumeScalar)
                     .ok_or_else(invalid)?;
                 let prior_volume = data["prior_volume"]
                     .as_f64()
@@ -137,6 +250,42 @@ impl Marker {
             device_uid: device_uid.into(),
             control,
         })
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct MarkerJournal {
+    devices: Vec<Marker>,
+}
+
+impl MarkerJournal {
+    fn encode(&self) -> Vec<u8> {
+        json!({
+            "devices": self.devices.iter().map(Marker::to_json).collect::<Vec<_>>()
+        })
+        .to_string()
+        .into_bytes()
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        let invalid = || Error::Schema("invalid dictation mute crash marker".into());
+        let data: Value = serde_json::from_slice(bytes).map_err(|_| invalid())?;
+        let entries = data["devices"].as_array().ok_or_else(invalid)?;
+        if entries.len() > MAX_JOURNAL_ENTRIES {
+            return Err(invalid());
+        }
+        let mut devices = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let marker = Marker::from_value(entry)?;
+            if devices
+                .iter()
+                .any(|existing: &Marker| existing.device_uid == marker.device_uid)
+            {
+                return Err(invalid());
+            }
+            devices.push(marker);
+        }
+        Ok(Self { devices })
     }
 
     fn read(path: &Path) -> Result<Option<Self>> {
@@ -165,6 +314,18 @@ impl Marker {
         }
         Self::decode(&bytes).map(Some)
     }
+
+    fn write(&self, path: &Path) -> Result<()> {
+        if self.devices.is_empty() {
+            match fs::remove_file(path) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(Error::io_at(path, error)),
+            }
+        } else {
+            write_atomic_with_mode(path, &self.encode(), Some(0o600))
+        }
+    }
 }
 
 fn audio_error(operation: &str, status: i32) -> Error {
@@ -184,7 +345,7 @@ fn uid(device: AudioObjectID) -> Result<String> {
     Ok(uid)
 }
 
-fn device_for_uid(uid: &str) -> Result<AudioObjectID> {
+fn device_for_uid(uid: &str) -> Result<Option<AudioObjectID>> {
     let cf_uid = CFString::from_str(uid);
     let qualifier: *const CFString = &*cf_uid;
     let address = address(kAudioHardwarePropertyTranslateUIDToDevice, GLOBAL);
@@ -206,11 +367,9 @@ fn device_for_uid(uid: &str) -> Result<AudioObjectID> {
         return Err(audio_error("finding the dictation output device", status));
     }
     if size as usize != size_of::<AudioObjectID>() || device == kAudioObjectUnknown {
-        return Err(Error::NotFound(
-            "the dictation output device is disconnected; mute recovery is pending".into(),
-        ));
+        return Ok(None);
     }
-    Ok(device)
+    Ok(Some(device))
 }
 
 fn has(device: AudioObjectID, selector: AudioObjectPropertySelector) -> bool {
@@ -259,8 +418,12 @@ fn set<T: Copy>(
 
 // HAL can apply a set asynchronously. Keep the marker if an effect cannot
 // be confirmed. Callers should run these hardware operations on a worker.
-fn wait_for_value(mut check: impl FnMut() -> std::result::Result<bool, i32>) -> Result<bool> {
-    let deadline = Instant::now() + Duration::from_millis(150);
+fn wait_for_value(
+    timeout: Duration,
+    poll_interval: Duration,
+    mut check: impl FnMut() -> std::result::Result<bool, i32>,
+) -> Result<bool> {
+    let deadline = Instant::now() + timeout;
     loop {
         if check().map_err(|status| audio_error("confirming the dictation output level", status))? {
             return Ok(true);
@@ -268,85 +431,140 @@ fn wait_for_value(mut check: impl FnMut() -> std::result::Result<bool, i32>) -> 
         if Instant::now() >= deadline {
             return Ok(false);
         }
-        std::thread::sleep(Duration::from_millis(10));
+        if !poll_interval.is_zero() {
+            std::thread::sleep(poll_interval);
+        }
     }
 }
 
-fn volume_control(device: AudioObjectID) -> Option<Control> {
-    [VIRTUAL_MAIN_VOLUME, kAudioDevicePropertyVolumeScalar]
-        .into_iter()
-        .find_map(|selector| {
-            if !has(device, selector) {
-                return None;
-            }
-            let prior_volume = value::<f32>(device, selector, OUTPUT).ok()?;
-            if !(0.0..=1.0).contains(&prior_volume)
-                || (prior_volume > QUIET && !settable(device, selector))
-            {
-                return None;
-            }
-            Some(Control::Volume {
-                selector,
-                prior_volume,
-            })
-        })
+fn volume_control(backend: &dyn AudioBackend, device: AudioObjectID) -> Option<Control> {
+    let selector = kAudioDevicePropertyVolumeScalar;
+    if !backend.has_property(device, selector) {
+        return None;
+    }
+    let prior_volume = backend.get_f32(device, selector).ok()?;
+    if !(0.0..=1.0).contains(&prior_volume)
+        || (prior_volume > QUIET && !backend.is_settable(device, selector))
+    {
+        return None;
+    }
+    Some(Control::Volume {
+        selector,
+        prior_volume,
+    })
 }
 
-fn recover(path: &Path) -> Result<bool> {
-    let Some(marker) = Marker::read(path)? else {
+fn mute_for_dictation_with(backend: &dyn AudioBackend, path: &Path) -> Result<MuteOutcome> {
+    let Some(device) = backend.default_output_device()? else {
+        return Ok(MuteOutcome::Unsupported);
+    };
+    let mute = Control::Mute;
+    let muted = backend
+        .has_property(device, kAudioDevicePropertyMute)
+        .then(|| mute.is_quiet(backend, device).ok())
+        .flatten();
+    if muted == Some(true) {
+        return Ok(MuteOutcome::AlreadyMuted);
+    }
+    let control = if muted == Some(false) && backend.is_settable(device, kAudioDevicePropertyMute) {
+        mute
+    } else if let Some(volume) = volume_control(backend, device) {
+        if matches!(volume, Control::Volume { prior_volume, .. } if prior_volume <= QUIET) {
+            return Ok(MuteOutcome::AlreadyMuted);
+        }
+        volume
+    } else {
+        return Ok(MuteOutcome::Unsupported);
+    };
+
+    let mut journal = MarkerJournal::read(path)?.unwrap_or_default();
+    let device_uid = backend.device_uid(device)?;
+    if journal
+        .devices
+        .iter()
+        .any(|entry| entry.device_uid == device_uid)
+    {
+        return Err(Error::AlreadyExists(
+            "a dictation mute crash marker for this output device is awaiting recovery".into(),
+        ));
+    }
+    if journal.devices.len() >= MAX_JOURNAL_ENTRIES {
+        return Err(Error::AlreadyExists(
+            "too many pending dictation mute crash markers are awaiting recovery".into(),
+        ));
+    }
+    journal.devices.push(Marker {
+        device_uid: device_uid.clone(),
+        control,
+    });
+    journal.write(path)?;
+
+    if let Err(err) = control.set(backend, device, true) {
+        // Core Audio rejected the write synchronously, so no mute occurred.
+        journal
+            .devices
+            .retain(|entry| entry.device_uid != device_uid);
+        let _ = journal.write(path);
+        return Err(err);
+    }
+    control.confirm(backend, device, true)?;
+    Ok(MuteOutcome::Muted)
+}
+
+fn recover_with(backend: &dyn AudioBackend, path: &Path) -> Result<bool> {
+    let Some(journal) = MarkerJournal::read(path)? else {
         return Ok(false);
     };
-    // Resolve the original UID, even if another device is now the default.
-    // Preserve an unresolved marker so recovery can be retried after reconnect.
-    let device = device_for_uid(&marker.device_uid)?;
-    if marker.control.is_quiet(device)? {
-        marker.control.apply(device, false)?;
+    if journal.devices.is_empty() {
+        journal.write(path)?;
+        return Ok(false);
     }
-    fs::remove_file(path).map_err(|error| Error::io_at(path, error))?;
-    Ok(true)
+    let mut remaining = Vec::with_capacity(journal.devices.len());
+    let mut recovered_any = false;
+    let mut first_error = None;
+    for entry in journal.devices {
+        match backend.device_for_uid(&entry.device_uid) {
+            Ok(Some(device)) => {
+                let res = (|| {
+                    if entry.control.is_quiet(backend, device)? {
+                        entry.control.set(backend, device, false)?;
+                        entry.control.confirm(backend, device, false)?;
+                    }
+                    Ok(())
+                })();
+                match res {
+                    Ok(()) => recovered_any = true,
+                    Err(err) => {
+                        if first_error.is_none() {
+                            first_error = Some(err);
+                        }
+                        remaining.push(entry);
+                    }
+                }
+            }
+            Ok(None) => {
+                // Keep disconnected device entries without blocking other outputs.
+                remaining.push(entry);
+            }
+            Err(err) => {
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+                remaining.push(entry);
+            }
+        }
+    }
+    MarkerJournal { devices: remaining }.write(path)?;
+    if let Some(err) = first_error {
+        return Err(err);
+    }
+    Ok(recovered_any)
 }
 
 impl SystemAudioMuter for MacSystemAudioMuter {
     fn mute_for_dictation(&self, path: &Path) -> Result<MuteOutcome> {
         let _operation = MUTE_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-        let device = value::<AudioObjectID>(
-            kAudioObjectSystemObject as AudioObjectID,
-            kAudioHardwarePropertyDefaultOutputDevice,
-            GLOBAL,
-        )
-        .map_err(|status| audio_error("finding the default output device", status))?;
-        if device == kAudioObjectUnknown {
-            return Ok(MuteOutcome::Unsupported);
-        }
-        let mute = Control::Mute;
-        let muted = has(device, kAudioDevicePropertyMute)
-            .then(|| mute.is_quiet(device).ok())
-            .flatten();
-        if muted == Some(true) {
-            return Ok(MuteOutcome::AlreadyMuted);
-        }
-        let control = if muted == Some(false) && settable(device, kAudioDevicePropertyMute) {
-            mute
-        } else if let Some(volume) = volume_control(device) {
-            if matches!(volume, Control::Volume { prior_volume, .. } if prior_volume <= QUIET) {
-                return Ok(MuteOutcome::AlreadyMuted);
-            }
-            volume
-        } else {
-            return Ok(MuteOutcome::Unsupported);
-        };
-        if Marker::read(path)?.is_some() {
-            return Err(Error::AlreadyExists(
-                "a dictation mute crash marker is awaiting recovery".into(),
-            ));
-        }
-        let marker = Marker {
-            device_uid: uid(device)?,
-            control,
-        };
-        write_atomic_with_mode(path, &marker.encode(), Some(0o600))?;
-        control.apply(device, true)?;
-        Ok(MuteOutcome::Muted)
+        mute_for_dictation_with(&CoreAudioBackend, path)
     }
 
     fn restore(&self, path: &Path) -> Result<()> {
@@ -355,57 +573,330 @@ impl SystemAudioMuter for MacSystemAudioMuter {
 
     fn recover_from_crash_marker(&self, path: &Path) -> Result<bool> {
         let _operation = MUTE_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-        recover(path)
+        recover_with(&CoreAudioBackend, path)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    struct FakeDevice {
+        id: AudioObjectID,
+        uid: String,
+        muted: Option<bool>,
+        volume: Option<f32>,
+        connected: bool,
+        fail_next_set: bool,
+        freeze_readback: bool,
+        quantize_step: Option<f32>,
+    }
+
+    struct FakeAudioBackend {
+        default_uid: RefCell<Option<String>>,
+        devices: RefCell<HashMap<AudioObjectID, FakeDevice>>,
+    }
+
+    impl FakeAudioBackend {
+        fn with_device(uid: &str, muted: Option<bool>, volume: Option<f32>) -> Self {
+            let mut devices = HashMap::new();
+            devices.insert(
+                1,
+                FakeDevice {
+                    id: 1,
+                    uid: uid.into(),
+                    muted,
+                    volume,
+                    connected: true,
+                    fail_next_set: false,
+                    freeze_readback: false,
+                    quantize_step: None,
+                },
+            );
+            Self {
+                default_uid: RefCell::new(Some(uid.into())),
+                devices: RefCell::new(devices),
+            }
+        }
+    }
+
+    impl AudioBackend for FakeAudioBackend {
+        fn default_output_device(&self) -> Result<Option<AudioObjectID>> {
+            let uid = self.default_uid.borrow().clone();
+            Ok(uid.and_then(|uid| {
+                self.devices
+                    .borrow()
+                    .values()
+                    .find(|d| d.connected && d.uid == uid)
+                    .map(|d| d.id)
+            }))
+        }
+
+        fn device_uid(&self, device: AudioObjectID) -> Result<String> {
+            Ok(self.devices.borrow()[&device].uid.clone())
+        }
+
+        fn device_for_uid(&self, uid: &str) -> Result<Option<AudioObjectID>> {
+            Ok(self
+                .devices
+                .borrow()
+                .values()
+                .find(|d| d.connected && d.uid == uid)
+                .map(|d| d.id))
+        }
+
+        fn has_property(
+            &self,
+            device: AudioObjectID,
+            selector: AudioObjectPropertySelector,
+        ) -> bool {
+            let devices = self.devices.borrow();
+            let d = &devices[&device];
+            match selector {
+                s if s == kAudioDevicePropertyMute => d.muted.is_some(),
+                s if s == kAudioDevicePropertyVolumeScalar => d.volume.is_some(),
+                _ => false,
+            }
+        }
+
+        fn is_settable(
+            &self,
+            device: AudioObjectID,
+            selector: AudioObjectPropertySelector,
+        ) -> bool {
+            self.has_property(device, selector)
+        }
+
+        fn get_u32(
+            &self,
+            device: AudioObjectID,
+            selector: AudioObjectPropertySelector,
+        ) -> std::result::Result<u32, i32> {
+            let devices = self.devices.borrow();
+            let d = &devices[&device];
+            if selector == kAudioDevicePropertyMute {
+                d.muted.map(u32::from).ok_or(-1)
+            } else {
+                Err(-1)
+            }
+        }
+
+        fn set_u32(
+            &self,
+            device: AudioObjectID,
+            selector: AudioObjectPropertySelector,
+            val: u32,
+        ) -> Result<()> {
+            let mut devices = self.devices.borrow_mut();
+            let d = devices.get_mut(&device).unwrap();
+            if d.fail_next_set {
+                d.fail_next_set = false;
+                return Err(audio_error("setting the dictation output level", -50));
+            }
+            if selector == kAudioDevicePropertyMute && !d.freeze_readback {
+                d.muted = Some(val != 0);
+            }
+            Ok(())
+        }
+
+        fn get_f32(
+            &self,
+            device: AudioObjectID,
+            selector: AudioObjectPropertySelector,
+        ) -> std::result::Result<f32, i32> {
+            let devices = self.devices.borrow();
+            let d = &devices[&device];
+            if selector == kAudioDevicePropertyVolumeScalar {
+                d.volume.ok_or(-1)
+            } else {
+                Err(-1)
+            }
+        }
+
+        fn set_f32(
+            &self,
+            device: AudioObjectID,
+            selector: AudioObjectPropertySelector,
+            val: f32,
+        ) -> Result<()> {
+            let mut devices = self.devices.borrow_mut();
+            let d = devices.get_mut(&device).unwrap();
+            if d.fail_next_set {
+                d.fail_next_set = false;
+                return Err(audio_error("setting the dictation output level", -50));
+            }
+            if selector == kAudioDevicePropertyVolumeScalar && !d.freeze_readback {
+                let snapped = match d.quantize_step {
+                    Some(step) if val > 0.0 => (val / step).round() * step,
+                    _ => val,
+                };
+                d.volume = Some(snapped.clamp(0.0, 1.0));
+            }
+            Ok(())
+        }
+
+        fn confirm_timeout(&self) -> Duration {
+            Duration::from_millis(2)
+        }
+
+        fn poll_interval(&self) -> Duration {
+            Duration::ZERO
+        }
+    }
 
     #[test]
     fn crash_marker_is_private_and_round_trips_both_controls() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("mute.json");
-        assert!(Marker::read(&path).unwrap().is_none());
+        assert!(MarkerJournal::read(&path).unwrap().is_none());
         for control in [
             Control::Mute,
             Control::Volume {
-                selector: VIRTUAL_MAIN_VOLUME,
+                selector: kAudioDevicePropertyVolumeScalar,
                 prior_volume: 0.5,
             },
         ] {
-            let marker = Marker {
-                device_uid: "test-output".into(),
-                control,
+            let journal = MarkerJournal {
+                devices: vec![Marker {
+                    device_uid: "test-output".into(),
+                    control,
+                }],
             };
-            write_atomic_with_mode(&path, &marker.encode(), Some(0o600)).unwrap();
+            journal.write(&path).unwrap();
             assert_eq!(
                 fs::metadata(&path).unwrap().permissions().mode() & 0o777,
                 0o600
             );
-            let restored = Marker::read(&path).unwrap().unwrap();
-            assert_eq!(restored.encode(), marker.encode());
+            let restored = MarkerJournal::read(&path).unwrap().unwrap();
+            assert_eq!(restored, journal);
         }
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(Marker::read(&path).is_err());
+        assert!(MarkerJournal::read(&path).is_err());
     }
 
     #[test]
     fn crash_marker_rejects_unknown_controls_and_invalid_volumes() {
         for (selector, volume) in [
             (0, 0.5),
-            (VIRTUAL_MAIN_VOLUME, 1.5),
-            (VIRTUAL_MAIN_VOLUME, 0.0),
+            (kAudioDevicePropertyVolumeScalar, 1.5),
+            (kAudioDevicePropertyVolumeScalar, 0.0),
         ] {
             let bytes = json!({
-                "device_uid": "test-output",
-                "kind": "volume",
-                "selector": selector,
-                "prior_volume": volume
+                "devices": [{
+                    "device_uid": "test-output",
+                    "kind": "volume",
+                    "selector": selector,
+                    "prior_volume": volume
+                }]
             })
             .to_string();
-            assert!(Marker::decode(bytes.as_bytes()).is_err());
+            assert!(MarkerJournal::decode(bytes.as_bytes()).is_err());
         }
+    }
+
+    #[test]
+    fn failed_write_clears_marker_while_confirm_timeout_keeps_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mute.json");
+        let backend = FakeAudioBackend::with_device("built-in", Some(false), None);
+        backend
+            .devices
+            .borrow_mut()
+            .get_mut(&1)
+            .unwrap()
+            .fail_next_set = true;
+
+        assert!(mute_for_dictation_with(&backend, &path).is_err());
+        assert!(!path.exists(), "rejected Core Audio write leaves no marker");
+        assert_eq!(
+            mute_for_dictation_with(&backend, &path).unwrap(),
+            MuteOutcome::Muted
+        );
+        assert!(recover_with(&backend, &path).unwrap());
+        assert!(!path.exists());
+
+        // Freeze readback: set succeeds (muting externally), confirm times out, marker stays.
+        backend
+            .devices
+            .borrow_mut()
+            .get_mut(&1)
+            .unwrap()
+            .freeze_readback = true;
+        assert!(mute_for_dictation_with(&backend, &path).is_err());
+        assert!(MarkerJournal::read(&path).unwrap().is_some());
+        assert!(matches!(
+            mute_for_dictation_with(&backend, &path),
+            Err(Error::AlreadyExists(_))
+        ));
+    }
+
+    #[test]
+    fn quantized_volume_restores_and_disconnected_devices_do_not_block_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mute.json");
+        let backend = FakeAudioBackend::with_device("bt-headset", None, Some(0.5));
+        {
+            let mut devs = backend.devices.borrow_mut();
+            let bt = devs.get_mut(&1).unwrap();
+            bt.quantize_step = Some(0.0156);
+            devs.insert(
+                2,
+                FakeDevice {
+                    id: 2,
+                    uid: "speakers".into(),
+                    muted: Some(false),
+                    volume: None,
+                    connected: true,
+                    fail_next_set: false,
+                    freeze_readback: false,
+                    quantize_step: None,
+                },
+            );
+        }
+
+        // Mute BT headset via volume, then disconnect it before restore.
+        assert_eq!(
+            mute_for_dictation_with(&backend, &path).unwrap(),
+            MuteOutcome::Muted
+        );
+        backend.devices.borrow_mut().get_mut(&1).unwrap().connected = false;
+        assert!(!recover_with(&backend, &path).unwrap());
+        assert_eq!(
+            MarkerJournal::read(&path).unwrap().unwrap().devices.len(),
+            1
+        );
+
+        // Switch default output to speakers: pending disconnected headset does not block mute.
+        *backend.default_uid.borrow_mut() = Some("speakers".into());
+        assert_eq!(
+            mute_for_dictation_with(&backend, &path).unwrap(),
+            MuteOutcome::Muted
+        );
+        assert_eq!(
+            MarkerJournal::read(&path).unwrap().unwrap().devices.len(),
+            2
+        );
+
+        // Reconnect headset and recover both devices cleanly, tolerating quantized volume step.
+        backend.devices.borrow_mut().get_mut(&1).unwrap().connected = true;
+        assert!(recover_with(&backend, &path).unwrap());
+        assert!(!path.exists());
+        assert_eq!(backend.devices.borrow()[&2].muted, Some(false));
+        let restored_vol = backend.devices.borrow()[&1].volume.unwrap();
+        assert!((restored_vol - 0.5).abs() <= VOLUME_RESTORE_TOLERANCE);
+    }
+
+    #[test]
+    fn already_muted_device_writes_no_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mute.json");
+        let backend = FakeAudioBackend::with_device("built-in", Some(true), None);
+        assert_eq!(
+            mute_for_dictation_with(&backend, &path).unwrap(),
+            MuteOutcome::AlreadyMuted
+        );
+        assert!(!path.exists());
     }
 }

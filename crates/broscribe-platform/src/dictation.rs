@@ -182,9 +182,22 @@ pub struct HotkeyCapabilities {
 
 pub type HotkeyCallback = Arc<dyn Fn(HotkeyAction) + Send + Sync>;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HotkeyRegistrationIssue {
+    pub kind: HotkeyKind,
+    pub already_in_use: bool,
+    pub permission_missing: bool,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HotkeyRegistrationReport {
+    pub failed: Vec<HotkeyRegistrationIssue>,
+}
+
 /// Owns native registrations. Keep and drop on the UI thread that started it.
 pub trait HotkeySubscription {
-    fn set_bindings(&self, bindings: HotkeyBindings) -> Result<()>;
+    fn set_bindings(&self, bindings: HotkeyBindings) -> Result<HotkeyRegistrationReport>;
     /// Enable global Escape handling for the duration of a dictation only.
     fn set_cancel_active(&self, active: bool) -> Result<()>;
 }
@@ -199,14 +212,14 @@ pub trait GlobalHotkeyMonitor {
         &self,
         bindings: HotkeyBindings,
         on_event: HotkeyCallback,
-    ) -> Result<Box<dyn HotkeySubscription>>;
+    ) -> Result<(Box<dyn HotkeySubscription>, HotkeyRegistrationReport)>;
 }
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct TargetApp {
     pub pid: u32,
     pub bundle_id: Option<String>,
-    pub window_title: Option<String>,
+    pub window_id: Option<u64>,
     pub app_name: String,
     pub secure_input: bool,
 }
@@ -271,7 +284,11 @@ impl GlobalHotkeyMonitor for UnsupportedGlobalHotkeyMonitor {
         HotkeyPermissions::default()
     }
 
-    fn start(&self, _: HotkeyBindings, _: HotkeyCallback) -> Result<Box<dyn HotkeySubscription>> {
+    fn start(
+        &self,
+        _: HotkeyBindings,
+        _: HotkeyCallback,
+    ) -> Result<(Box<dyn HotkeySubscription>, HotkeyRegistrationReport)> {
         Err(Error::Unsupported(
             "global dictation shortcuts are unavailable".into(),
         ))

@@ -1313,6 +1313,7 @@ type FakeHotkeyState = Mutex<(HotkeyBindings, bool, HotkeyCallback)>;
 #[derive(Default)]
 pub struct FakeGlobalHotkeyMonitor {
     pub permissions: HotkeyPermissions,
+    pub registration_issues: Mutex<Vec<HotkeyRegistrationIssue>>,
     calls: Arc<Mutex<Vec<HotkeyCall>>>,
     active: Mutex<std::sync::Weak<FakeHotkeyState>>,
 }
@@ -1348,13 +1349,16 @@ impl FakeGlobalHotkeyMonitor {
 struct FakeHotkeySubscription {
     state: Arc<FakeHotkeyState>,
     calls: Arc<Mutex<Vec<HotkeyCall>>>,
+    issues: Vec<HotkeyRegistrationIssue>,
 }
 
 impl HotkeySubscription for FakeHotkeySubscription {
-    fn set_bindings(&self, bindings: HotkeyBindings) -> Result<()> {
+    fn set_bindings(&self, bindings: HotkeyBindings) -> Result<HotkeyRegistrationReport> {
         lock(&self.state).0 = bindings;
         lock(&self.calls).push(HotkeyCall::BindingsChanged(bindings));
-        Ok(())
+        Ok(HotkeyRegistrationReport {
+            failed: self.issues.clone(),
+        })
     }
 
     fn set_cancel_active(&self, active: bool) -> Result<()> {
@@ -1387,20 +1391,25 @@ impl GlobalHotkeyMonitor for FakeGlobalHotkeyMonitor {
         &self,
         bindings: HotkeyBindings,
         on_event: HotkeyCallback,
-    ) -> Result<Box<dyn HotkeySubscription>> {
+    ) -> Result<(Box<dyn HotkeySubscription>, HotkeyRegistrationReport)> {
         let mut active = lock(&self.active);
         if active.strong_count() != 0 {
             return Err(Error::InvalidInput(
                 "a fake hotkey subscription already exists".into(),
             ));
         }
+        let issues = lock(&self.registration_issues).clone();
         let state = Arc::new(Mutex::new((bindings, false, on_event)));
         *active = Arc::downgrade(&state);
         lock(&self.calls).push(HotkeyCall::Started(bindings));
-        Ok(Box::new(FakeHotkeySubscription {
-            state,
-            calls: self.calls.clone(),
-        }))
+        Ok((
+            Box::new(FakeHotkeySubscription {
+                state,
+                calls: self.calls.clone(),
+                issues: issues.clone(),
+            }),
+            HotkeyRegistrationReport { failed: issues },
+        ))
     }
 }
 
@@ -1449,13 +1458,12 @@ impl DictationOutput for FakeDictationOutput {
                 .is_some_and(|t| t.secure_input)
         {
             DeliveryOutcome::SavedOnlySecureField
-        } else if opts.expected_target.as_ref().is_some_and(|t| {
-            t.pid != target.pid
-                || (t.window_title.is_some() && t.window_title != target.window_title)
-        }) {
-            DeliveryOutcome::Copied(CopyReason::TargetChanged)
         } else if !opts.paste {
             DeliveryOutcome::Copied(CopyReason::CopyOnlyMode)
+        } else if opts.expected_target.as_ref().is_some_and(|t| {
+            t.pid != target.pid || (t.window_id.is_some() && t.window_id != target.window_id)
+        }) {
+            DeliveryOutcome::Copied(CopyReason::TargetChanged)
         } else {
             lock(&self.paste_failure).map_or(DeliveryOutcome::Pasted, DeliveryOutcome::Copied)
         };
@@ -1512,6 +1520,11 @@ impl SystemAudioMuter for FakeSystemAudioMuter {
         }
         if state.muted {
             return Ok(MuteOutcome::AlreadyMuted);
+        }
+        if state.markers.contains(path) {
+            return Err(Error::AlreadyExists(
+                "a dictation mute crash marker is awaiting recovery".into(),
+            ));
         }
         state.markers.insert(path.into());
         state.muted = true;
@@ -2013,18 +2026,26 @@ mod tests {
             },
             ..Default::default()
         };
+        let issue = HotkeyRegistrationIssue {
+            kind: HotkeyKind::Toggle,
+            already_in_use: true,
+            permission_missing: false,
+            message: "taken".into(),
+        };
+        *lock(&monitor.registration_issues) = vec![issue.clone()];
         let actions = Arc::new(Mutex::new(Vec::new()));
         let received = actions.clone();
         let initial = HotkeyBindings {
             hold: Some(parse_hotkey("Fn").unwrap()),
             ..Default::default()
         };
-        let subscription = monitor
+        let (subscription, report) = monitor
             .start(
                 initial,
                 Arc::new(move |action| lock(&received).push(action)),
             )
             .unwrap();
+        assert_eq!(report.failed, std::slice::from_ref(&issue));
         assert_eq!(monitor.permissions(), monitor.permissions);
         assert!(!monitor.emit(HotkeyAction::Cancel));
         assert!(!monitor.emit(HotkeyAction::Toggle));
@@ -2037,7 +2058,8 @@ mod tests {
             toggle: Some(parse_hotkey("Option+Space").unwrap()),
             ..Default::default()
         };
-        subscription.set_bindings(changed).unwrap();
+        let update_report = subscription.set_bindings(changed).unwrap();
+        assert_eq!(update_report.failed, [issue]);
         assert!(!monitor.emit(HotkeyAction::HoldUp));
         assert!(monitor.emit(HotkeyAction::Toggle));
         drop(subscription);
@@ -2069,7 +2091,7 @@ mod tests {
         let output = FakeDictationOutput::new(TargetApp {
             pid: 3,
             bundle_id: None,
-            window_title: Some("Document".into()),
+            window_id: Some(101),
             app_name: "Test Editor".into(),
             secure_input: false,
         });
@@ -2088,10 +2110,19 @@ mod tests {
             output.deliver("sample", &opts).unwrap(),
             DeliveryOutcome::Copied(CopyReason::PermissionMissing)
         );
-        lock(&output.target).window_title = Some("Another document".into());
+        lock(&output.target).window_id = Some(202);
         assert_eq!(
             output.deliver("sample", &opts).unwrap(),
             DeliveryOutcome::Copied(CopyReason::TargetChanged)
+        );
+        let copy_only = DeliveryOptions {
+            paste: false,
+            expected_target: opts.expected_target.clone(),
+            ..Default::default()
+        };
+        assert_eq!(
+            output.deliver("sample", &copy_only).unwrap(),
+            DeliveryOutcome::Copied(CopyReason::CopyOnlyMode)
         );
         lock(&output.target).secure_input = true;
         assert!(output.is_secure_input().unwrap());
@@ -2105,7 +2136,7 @@ mod tests {
             output.deliver("sample", &opts).unwrap(),
             DeliveryOutcome::SavedOnlySecureField
         );
-        assert_eq!(output.take_deliveries().len(), 5);
+        assert_eq!(output.take_deliveries().len(), 6);
     }
 
     #[test]
@@ -2124,10 +2155,16 @@ mod tests {
         muter.set_muted(false);
         assert_eq!(muter.mute_for_dictation(path).unwrap(), MuteOutcome::Muted);
         assert!(muter.muted());
+        muter.set_muted(false);
+        assert!(matches!(
+            muter.mute_for_dictation(path),
+            Err(Error::AlreadyExists(_))
+        ));
+        muter.set_muted(true);
         assert!(muter.recover_from_crash_marker(path).unwrap());
         assert!(!muter.muted());
         assert!(!muter.recover_from_crash_marker(path).unwrap());
-        assert_eq!(muter.calls().len(), 5);
+        assert_eq!(muter.calls().len(), 6);
     }
 
     #[test]
