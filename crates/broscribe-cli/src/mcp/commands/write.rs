@@ -1685,7 +1685,7 @@ impl Server {
             &ctx,
             Command::Enrich {
                 action: Some(EnrichCmd::Template {
-                    action: match p.template {
+                    action: match p.template.0 {
                         Some(id) => DefaultTemplateCmd::Set { id },
                         None => DefaultTemplateCmd::Clear,
                     },

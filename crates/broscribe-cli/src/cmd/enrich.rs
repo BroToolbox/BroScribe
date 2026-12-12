@@ -527,6 +527,17 @@ pub(super) fn run(ctx: &mut Ctx<'_>, a: EnrichArgs) -> Result<()> {
     }
     let revisions_by_meeting: std::collections::HashMap<_, _> =
         revisions.iter().map(|rev| (rev.meeting(), rev)).collect();
+    let batch_template = a.template_choice().map(str::to_owned).or_else(|| {
+        a.expect_preview.as_ref().map(|_| {
+            config
+                .enrichment
+                .default_template
+                .as_deref()
+                .filter(|id| !id.is_empty())
+                .unwrap_or("")
+                .to_owned()
+        })
+    });
     let batch = enrich_each(&ids, a.all, &cancelled, |id| {
         let provider_token = a
             .expect_providers
@@ -540,7 +551,7 @@ pub(super) fn run(ctx: &mut Ctx<'_>, a: EnrichArgs) -> Result<()> {
             a.provider.as_deref(),
             a.model.as_deref(),
             instructions.as_deref(),
-            a.template_choice(),
+            batch_template.as_deref(),
             &cancelled,
             a.missing_only,
             provider_token,

@@ -4560,6 +4560,19 @@ mod tests {
                     assert_eq!(schema["properties"]["limit"]["minimum"], json!(1));
                     assert_eq!(schema["properties"]["limit"]["maximum"], json!(500));
                 }
+                if name == "set_default_summary_template" {
+                    assert!(
+                        schema["required"]
+                            .as_array()
+                            .is_some_and(|r| r.contains(&json!("template"))),
+                        "set_default_summary_template must require template: {schema:?}"
+                    );
+                    assert_eq!(
+                        schema["properties"]["template"]["type"],
+                        json!(["string", "null"]),
+                        "set_default_summary_template template must accept string or null: {schema:?}"
+                    );
+                }
                 if name == "set_theme" {
                     assert_eq!(
                         schema.get("additionalProperties"),
