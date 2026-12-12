@@ -351,6 +351,12 @@ fn validate_catalogs(catalogs: &[(&str, &str, BTreeMap<String, CatalogValue>)]) 
                                 loc_one_ph.is_subset(&loc_other_ph),
                                 "{tag} key {key:?}.one uses placeholders {loc_one_ph:?} not in .other ({loc_other_ph:?})"
                             );
+                            if *tag == "fr-FR" && expected_other_ph.contains("n") {
+                                assert!(
+                                    loc_one_ph.contains("n"),
+                                    "fr-FR key {key:?}.one must retain {{n}} because PluralForm::One handles both 0 and 1"
+                                );
+                            }
                         }
                         other => panic!(
                             "kind mismatch on {tag} key {key:?}: expected plural object, got {other:?}"

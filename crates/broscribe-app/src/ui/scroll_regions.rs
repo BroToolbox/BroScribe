@@ -704,16 +704,18 @@ fn body_names_text_region(body: &str, name: &str) -> bool {
     if body.contains(&format!("\"{name}\"")) {
         return true;
     }
+    let is_ident_char = |ch: char| ch.is_ascii_alphanumeric() || ch == '_';
     crate::i18n::Key::ALL.iter().any(|key| {
         if crate::i18n::t_in(crate::i18n::Locale::EnUs, *key) != name {
             return false;
         }
         let needle = format!("Key::{}", key.variant_name());
         body.match_indices(&needle).any(|(idx, _)| {
-            !body[idx + needle.len()..]
-                .chars()
-                .next()
-                .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+            !body[..idx].chars().next_back().is_some_and(is_ident_char)
+                && !body[idx + needle.len()..]
+                    .chars()
+                    .next()
+                    .is_some_and(is_ident_char)
         })
     })
 }
@@ -723,8 +725,14 @@ fn text_region_matcher_accepts_literal_and_localized_key() {
     let literal_body = "scroll_text_body(\"app-banners\", \"Notices\", cx)";
     let key_body = "scroll_text_body(\"app-banners\", i18n::t(Key::ShellRegionNotices, cx), cx)";
     let wrong_key_body = "scroll_text_body(\"app-banners\", i18n::t(Key::CommonCancel, cx), cx)";
+    let prefix_collision =
+        "scroll_text_body(\"app-banners\", i18n::t(OtherKey::ShellRegionNotices, cx), cx)";
+    let suffix_collision =
+        "scroll_text_body(\"app-banners\", i18n::t(Key::ShellRegionNoticesExtra, cx), cx)";
 
     assert!(body_names_text_region(literal_body, "Notices"));
     assert!(body_names_text_region(key_body, "Notices"));
     assert!(!body_names_text_region(wrong_key_body, "Notices"));
+    assert!(!body_names_text_region(prefix_collision, "Notices"));
+    assert!(!body_names_text_region(suffix_collision, "Notices"));
 }
