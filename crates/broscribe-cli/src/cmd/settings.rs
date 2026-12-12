@@ -332,10 +332,11 @@ fn speaker_naming(
 ) -> Result<()> {
     let mut recheck = None;
     let mut agent_notified = false;
+    let data_dir = ctx.data_dir().to_path_buf();
     let config = if let Some(preset) = preset {
-        let (config, ()) = Config::update(ctx.data_dir(), |config| {
+        let (config, ()) = Config::update(&data_dir, |config| {
             ctx.check_request_cancelled()?;
-            let model = config.profile.speaker_embedding.clone();
+            let model = config.effective_profile(&data_dir).speaker_embedding;
             if expected_model.is_some_and(|expected| expected != model) {
                 return Err(Error::InvalidInput(
                     "The speaker model changed. Choose naming thresholds for the current model."
@@ -360,6 +361,7 @@ fn speaker_naming(
             };
             config.set_speaker_naming(&model, naming)
         })?;
+        let config = config.into_effective(&data_dir);
         let queued = match ctx.library_existing(&config) {
             Ok(lib) => lib
                 .write(|tx| learning::request(tx, &config.profile.speaker_embedding, None))
@@ -407,6 +409,7 @@ fn speaker_naming(
 }
 
 fn speaker_grouping(ctx: &mut Ctx<'_>, preset: Option<SpeakerGroupingCmd>) -> Result<()> {
+    let data_dir = ctx.data_dir().to_path_buf();
     let config = if let Some(preset) = preset {
         let grouping = match preset {
             SpeakerGroupingCmd::Standard => SpeakerGrouping::STANDARD,
@@ -416,13 +419,14 @@ fn speaker_grouping(ctx: &mut Ctx<'_>, preset: Option<SpeakerGroupingCmd>) -> Re
                 auto_merge_at,
             } => SpeakerGrouping::custom(suggest_at, auto_merge_at)?,
         };
-        Config::update(ctx.data_dir(), |config| {
+        Config::update(&data_dir, |config| {
             ctx.check_request_cancelled()?;
-            let model = config.profile.speaker_embedding.clone();
+            let model = config.effective_profile(&data_dir).speaker_embedding;
             config.set_speaker_grouping(&model, grouping);
             Ok(())
         })?
         .0
+        .into_effective(&data_dir)
     } else {
         ctx.config()?
     };

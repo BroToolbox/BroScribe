@@ -13,9 +13,10 @@
 //! the library. Internal writes through an already-held library writer can
 //! use [`Config::with_current`] to keep the policy stable during the save.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, FixedOffset};
@@ -1133,6 +1134,76 @@ pub struct SetupProgress {
     pub voice_session: Option<String>,
 }
 
+/// Built-in retired model entry migrated in memory to `replacement` unless
+/// restored by the user in `<data_dir>/models.toml`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetiredModel {
+    pub id: String,
+    pub role: String,
+    pub replacement: String,
+}
+
+/// A retired model ID migrated in memory when reading an older config.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelMigration {
+    pub role: String,
+    pub from: String,
+    pub to: String,
+}
+
+const RETIRED_MODELS_TOML: &str = include_str!("retired_models.toml");
+
+/// Retired built-in models declared in `retired_models.toml`.
+pub fn retired_models() -> &'static [RetiredModel] {
+    #[derive(Deserialize)]
+    struct Table {
+        #[serde(rename = "retired_model", default)]
+        retired_models: Vec<RetiredModel>,
+    }
+    static RETIRED: OnceLock<Vec<RetiredModel>> = OnceLock::new();
+    RETIRED.get_or_init(|| {
+        toml::from_str::<Table>(RETIRED_MODELS_TOML)
+            .expect("valid built-in retired_models.toml")
+            .retired_models
+    })
+}
+
+fn profile_slot_mut<'a>(profile: &'a mut Profile, role: &str) -> Option<&'a mut String> {
+    match role {
+        "vad" => Some(&mut profile.vad),
+        "asr" => Some(&mut profile.asr),
+        "diarization" => Some(&mut profile.diarization),
+        "speaker_embedding" => Some(&mut profile.speaker_embedding),
+        "text_embedding" => Some(&mut profile.text_embedding),
+        _ => None,
+    }
+}
+
+/// Migrates any retired built-in model IDs referenced by `profile` in memory
+/// whenever `has_model(id)` is `false`.
+pub fn migrate_profile(
+    profile: &mut Profile,
+    has_model: impl Fn(&str) -> bool,
+) -> Vec<ModelMigration> {
+    let mut migrations = Vec::new();
+    for retired in retired_models() {
+        if has_model(&retired.id) {
+            continue;
+        }
+        if let Some(slot) = profile_slot_mut(profile, &retired.role)
+            && *slot == retired.id
+        {
+            *slot = retired.replacement.clone();
+            migrations.push(ModelMigration {
+                role: retired.role.clone(),
+                from: retired.id.clone(),
+                to: retired.replacement.clone(),
+            });
+        }
+    }
+    migrations
+}
+
 impl Config {
     pub fn path(data_dir: &Path) -> PathBuf {
         data_dir.join(CONFIG_FILE)
@@ -1154,7 +1225,9 @@ impl Config {
         let path = Self::path(data_dir);
         let text = match std::fs::read_to_string(&path) {
             Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self::default());
+            }
             Err(e) => return Err(Error::io_at(&path, e)),
         };
         let mut config: Self = toml::from_str(&text)
@@ -1175,6 +1248,69 @@ impl Config {
         config.strip_named_naming_values();
         config.validate(&path)?;
         Ok(config)
+    }
+
+    /// Reads `<data_dir>/models.toml` and returns user-declared model IDs.
+    /// Returns `None` when `models.toml` is unreadable or malformed so callers
+    /// skip retired-model migration cleanly.
+    fn user_model_ids(data_dir: &Path) -> Option<BTreeSet<String>> {
+        match std::fs::read_to_string(data_dir.join("models.toml")) {
+            Ok(text) => {
+                #[derive(Deserialize)]
+                struct UserRegistryIds {
+                    #[serde(rename = "model", default)]
+                    models: Vec<UserModelId>,
+                }
+                #[derive(Deserialize)]
+                struct UserModelId {
+                    #[serde(default)]
+                    id: Option<String>,
+                }
+                toml::from_str::<UserRegistryIds>(&text).ok().map(|user| {
+                    user.models
+                        .into_iter()
+                        .filter_map(|m| m.id)
+                        .collect::<BTreeSet<String>>()
+                })
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(BTreeSet::new()),
+            Err(_) => None,
+        }
+    }
+
+    /// Applies built-in retired-model migrations in memory unless the user
+    /// re-declared those IDs in `<data_dir>/models.toml`.
+    pub fn apply_effective_profile(&mut self, data_dir: &Path) -> Vec<ModelMigration> {
+        let Some(user_ids) = Self::user_model_ids(data_dir) else {
+            return Vec::new();
+        };
+        migrate_profile(&mut self.profile, |id| user_ids.contains(id))
+    }
+
+    /// Returns this config with built-in retired-model migrations applied in memory.
+    pub fn into_effective(mut self, data_dir: &Path) -> Self {
+        let _ = self.apply_effective_profile(data_dir);
+        self
+    }
+
+    /// Returns the effective speech profile without mutating `self`.
+    pub fn effective_profile(&self, data_dir: &Path) -> Profile {
+        let mut profile = self.profile.clone();
+        if let Some(user_ids) = Self::user_model_ids(data_dir) {
+            let _ = migrate_profile(&mut profile, |id| user_ids.contains(id));
+        }
+        profile
+    }
+
+    /// Reads `config.toml` and applies built-in retired-model migrations in
+    /// memory unless the user re-declared those IDs in `<data_dir>/models.toml`.
+    /// An unreadable or malformed `models.toml` skips migration cleanly (a
+    /// missing file is treated as an empty user registry) so non-registry
+    /// commands keep working against the raw config.
+    pub fn load_effective(data_dir: &Path) -> Result<(Self, Vec<ModelMigration>)> {
+        let mut config = Self::load(data_dir)?;
+        let migrations = config.apply_effective_profile(data_dir);
+        Ok((config, migrations))
     }
 
     /// The persisted revision this value was read at or last saved as.
@@ -1528,7 +1664,7 @@ mod tests {
         let standard = SpeakerNaming::named(model, SpeakerNamingPreset::Standard).unwrap();
         let conservative = SpeakerNaming::named(model, SpeakerNamingPreset::Conservative).unwrap();
         assert_eq!(Config::default().speaker_naming(model), standard);
-        assert_eq!(Config::default().thresholds("nemo-titanet-small"), None);
+        assert_eq!(Config::default().thresholds("wespeaker-resnet34-lm"), None);
         std::fs::write(
             Config::path(dir.path()),
             "[identity.\"nemo-titanet-large\"]\nauto_name = 0.79\nsuggest = 0.896\nmargin = 0.12\nmerge = 0.5\nauto_merge = 0.8\n[speaker_grouping_presets]\n\"nemo-titanet-large\" = \"custom\"\n",
@@ -1913,13 +2049,67 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             Config::path(dir.path()),
-            "import_handling = \"move\"\n[profile]\nspeaker_embedding = \"nemo-titanet-small\"\n",
+            "import_handling = \"move\"\n[profile]\nspeaker_embedding = \"wespeaker-resnet34-lm\"\n",
         )
         .unwrap();
         let c = Config::load(dir.path()).unwrap();
         assert_eq!(c.import_handling, Handling::Move);
-        assert_eq!(c.profile.speaker_embedding, "nemo-titanet-small");
+        assert_eq!(c.profile.speaker_embedding, "wespeaker-resnet34-lm");
         assert_eq!(c.profile.asr, "parakeet-tdt-0.6b-v3");
+    }
+
+    #[test]
+    fn effective_load_migrates_retired_models_unless_restored_or_malformed() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            Config::path(dir.path()),
+            "[profile]\nasr = \"whisper-base\"\nspeaker_embedding = \"nemo-titanet-small\"\n",
+        )
+        .unwrap();
+
+        let (eff, migrations) = Config::load_effective(dir.path()).unwrap();
+        assert_eq!(eff.profile.asr, "whisper-small");
+        assert_eq!(eff.profile.speaker_embedding, "nemo-titanet-large");
+        assert_eq!(
+            migrations,
+            [
+                ModelMigration {
+                    role: "asr".into(),
+                    from: "whisper-base".into(),
+                    to: "whisper-small".into(),
+                },
+                ModelMigration {
+                    role: "speaker_embedding".into(),
+                    from: "nemo-titanet-small".into(),
+                    to: "nemo-titanet-large".into(),
+                },
+            ]
+        );
+        // Raw load and no-op Config::update leave config.toml untouched.
+        assert_eq!(
+            Config::load(dir.path()).unwrap().profile.asr,
+            "whisper-base"
+        );
+        Config::update(dir.path(), |_| Ok(())).unwrap();
+        assert_eq!(Config::load(dir.path()).unwrap().revision(), 0);
+
+        // User-restored retired model in models.toml is preserved untouched.
+        std::fs::write(
+            dir.path().join("models.toml"),
+            "[[model]]\nid = \"whisper-base\"\nroles = [\"asr\"]\nruntime = \"whisper\"\n",
+        )
+        .unwrap();
+        let (restored, migrations) = Config::load_effective(dir.path()).unwrap();
+        assert_eq!(restored.profile.asr, "whisper-base");
+        assert_eq!(restored.profile.speaker_embedding, "nemo-titanet-large");
+        assert_eq!(migrations.len(), 1);
+        assert_eq!(migrations[0].from, "nemo-titanet-small");
+
+        // Malformed models.toml falls back to raw config cleanly.
+        std::fs::write(dir.path().join("models.toml"), "[[[").unwrap();
+        let (fallback, migrations) = Config::load_effective(dir.path()).unwrap();
+        assert_eq!(fallback.profile.asr, "whisper-base");
+        assert!(migrations.is_empty());
     }
 
     #[test]

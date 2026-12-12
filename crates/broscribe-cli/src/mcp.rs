@@ -2953,7 +2953,7 @@ fn transcript_uri(id: &MeetingId) -> String {
 /// The current config, or `mcp_disabled` unless `[mcp] enabled = true`. Read
 /// for every request, so turning MCP off stops a running server's access.
 pub(crate) fn enabled_config(data_dir: &Path) -> Result<Config> {
-    let config = Config::load(data_dir)?;
+    let config = Config::load_effective(data_dir)?.0;
     if config.mcp_enabled() {
         Ok(config)
     } else {

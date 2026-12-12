@@ -1346,3 +1346,17 @@ fn reidentify_advances_past_persistently_failing_pending_unconfirm_marker() {
     assert!(pending_path.exists());
     assert_eq!(lab.status().state, JobState::Done);
 }
+
+#[test]
+fn retired_speaker_model_in_config_migrates_before_reidentify_check() {
+    let lab = Lab::new("nemo-titanet-large", usual());
+    let ana = lab.person("Ana Invented", &[e(0)], &[]);
+    let m = lab.meeting(&[e(0)]);
+    // Simulate an unmigrated config.toml still naming retired `nemo-titanet-small`.
+    lab.configure(|c| c.profile.speaker_embedding = "nemo-titanet-small".into());
+
+    lab.request(None);
+    lab.finish();
+    assert_eq!(lab.status().state, JobState::Done);
+    assert_eq!(lab.state(&m, 1), (Assignment::Auto, Some(ana)));
+}

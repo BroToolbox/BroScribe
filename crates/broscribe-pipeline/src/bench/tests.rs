@@ -307,13 +307,13 @@ fn candidate_specs_replace_models_by_role() {
         active
     );
     let p = candidate_profile(
-        "whisper-large-v3-turbo+nemo-titanet-small",
+        "whisper-large-v3-turbo+wespeaker-resnet34-lm",
         &active,
         &registry,
     )
     .unwrap();
     assert_eq!(p.asr, "whisper-large-v3-turbo");
-    assert_eq!(p.speaker_embedding, "nemo-titanet-small");
+    assert_eq!(p.speaker_embedding, "wespeaker-resnet34-lm");
     assert_eq!(p.diarization, active.diarization);
     assert!(
         candidate_profile(
@@ -963,7 +963,7 @@ fn run_scores_candidates_and_stores_figures_only() {
     audio_set(&fx, &data, false);
     let opts = RunOptions {
         set: "s".into(),
-        candidates: vec!["active".into(), "nemo-titanet-small".into()],
+        candidates: vec!["active".into(), "wespeaker-resnet34-lm".into()],
         manifest: None,
         calibrate: false,
     };
@@ -1006,7 +1006,7 @@ fn run_scores_candidates_and_stores_figures_only() {
     assert!(a.estimated_manual_fixes_per_meeting.get().is_none());
     assert_eq!(a.peak_rss_bytes.get(), Some(123_456_789.0));
     let b = &out.results.candidates[1];
-    assert_eq!(b.models.speaker_embedding, "nemo-titanet-small");
+    assert_eq!(b.models.speaker_embedding, "wespeaker-resnet34-lm");
     assert!(b.metrics.as_ref().unwrap().peak_rss_bytes.get().is_none());
 
     assert!(out.path.starts_with(results_dir(&data)));
@@ -1144,7 +1144,7 @@ fn calibration_is_stored_per_model_and_only_active_model_is_reresolved() {
             // The user selects another embedding model while the worker
             // is running. Only the now-active model may re-resolve.
             let mut config = Config::load(&data)?;
-            config.profile.speaker_embedding = "nemo-titanet-small".into();
+            config.profile.speaker_embedding = "wespeaker-resnet34-lm".into();
             config.save(&data)?;
         }
         let mut report = run_worker(
@@ -1175,7 +1175,7 @@ fn calibration_is_stored_per_model_and_only_active_model_is_reresolved() {
     let opts = RunOptions {
         set: "s".into(),
         candidates: vec![
-            "nemo-titanet-small".into(),
+            "wespeaker-resnet34-lm".into(),
             "active".into(),
             "whisper-large-v3-turbo".into(),
         ],
@@ -1191,7 +1191,7 @@ fn calibration_is_stored_per_model_and_only_active_model_is_reresolved() {
         [true, false, true, false, false]
     );
     let config = Config::load(&data).unwrap();
-    assert_eq!(config.thresholds("nemo-titanet-small"), Some(fitted));
+    assert_eq!(config.thresholds("wespeaker-resnet34-lm"), Some(fitted));
     assert_eq!(
         config.thresholds("nemo-titanet-large"),
         Some(Thresholds {
@@ -1199,7 +1199,7 @@ fn calibration_is_stored_per_model_and_only_active_model_is_reresolved() {
             ..fitted
         })
     );
-    assert_eq!(config.profile.speaker_embedding, "nemo-titanet-small");
+    assert_eq!(config.profile.speaker_embedding, "wespeaker-resnet34-lm");
     let inactive = out.results.candidates[1].calibration.as_ref().unwrap();
     assert!(inactive.written);
     assert_eq!(inactive.re_resolved_changes, None);
@@ -1352,6 +1352,12 @@ fn every_excerpt_sets_its_own_hotwords() {
         ) -> broscribe_core::Result<Box<dyn broscribe_models::Vad + Send>> {
             provider().load_vad(model_id)
         }
+        fn load_asr(
+            &self,
+            model_id: &str,
+        ) -> broscribe_core::Result<Box<dyn broscribe_models::Asr + Send>> {
+            provider().load_asr(model_id)
+        }
         fn load_embedder(
             &self,
             model_id: &str,
@@ -1404,4 +1410,75 @@ fn every_excerpt_sets_its_own_hotwords() {
         1,
         "only the meeting's excerpt sees its attendee: {log:?}"
     );
+}
+
+#[test]
+fn calibration_reresolves_active_replacement_when_raw_config_names_retired_model() {
+    let fx = Fixture::new();
+    let data = data_dir(&fx);
+    audio_set(&fx, &data, true);
+    Config::update(&data, |config| {
+        config.profile.speaker_embedding = "nemo-titanet-small".into();
+        Ok(())
+    })
+    .unwrap();
+    let manifest = data.join("hints.json");
+    fsutil::write_json_atomic(
+        &manifest,
+        &serde_json::json!({
+            "format": "broscribe-import-manifest", "version": 1, "meetings": []
+        }),
+    )
+    .unwrap();
+    let fitted = Thresholds {
+        auto_name: Some(0.9),
+        suggest: Some(0.7),
+        margin: Some(0.1),
+        merge: Some(0.95),
+        auto_merge: None,
+    };
+    let env = fx.env();
+    let mut launch = |req: &WorkerRequest| {
+        let mut report = run_worker(
+            &env,
+            &provider(),
+            &data,
+            &WorkerOptions {
+                set: req.set.clone(),
+                candidate: req.candidate.clone(),
+                manifest: None,
+                calibrate_only: false,
+            },
+            &USAGE,
+        )?;
+        if req.calibrate_only {
+            report.calibration = Some(worker::WorkerCalibration {
+                thresholds: Some(fitted),
+                report: serde_json::json!({"thresholds": fitted, "fitted_thresholds": fitted}),
+                ..worker::WorkerCalibration::default()
+            });
+        }
+        Ok(report)
+    };
+    let opts = RunOptions {
+        set: "s".into(),
+        candidates: vec!["active".into()],
+        manifest: Some(manifest),
+        calibrate: true,
+    };
+    let out = run(&env, &data, &opts, &mut launch).unwrap();
+    let cal = out.results.candidates[0].calibration.as_ref().unwrap();
+    assert_eq!(cal.model, "nemo-titanet-large");
+    assert!(cal.written);
+    assert!(cal.re_resolved_changes.is_some());
+    let raw = Config::load(&data).unwrap();
+    assert_eq!(raw.profile.speaker_embedding, "nemo-titanet-small");
+    assert_eq!(
+        raw.thresholds("nemo-titanet-large"),
+        Some(Thresholds {
+            auto_name: Some(0.8),
+            ..fitted
+        })
+    );
+    assert_eq!(cal.thresholds, raw.thresholds("nemo-titanet-large"));
 }

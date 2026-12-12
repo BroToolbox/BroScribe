@@ -219,7 +219,8 @@ impl FieldEdit {
                             id,
                             fingerprints,
                             person.map(PersonId::as_str),
-                            &broscribe_core::config::Config::load(data_dir)?
+                            &broscribe_core::config::Config::load_effective(data_dir)?
+                                .0
                                 .profile
                                 .speaker_embedding,
                         )?;

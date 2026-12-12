@@ -2967,6 +2967,14 @@ fn mcp_uses_bounded_inline_contact_words_and_manifest_inputs() {
             ("import_contacts", json!({"path":text_file})),
             ("enroll_voice", json!({"path":text_file,"confirm":true})),
             ("try_setup_transcription", json!({"path":text_file})),
+            (
+                "try_setup_transcription",
+                json!({"asr_only":true,"model_example":false}),
+            ),
+            (
+                "try_setup_transcription",
+                json!({"asr_only":true,"model_example":true,"session_id":"s1"}),
+            ),
             ("preview_import", json!({"manifest":text_file})),
             ("import_recording", json!({"manifest":text_file})),
             ("import_recording", json!({"path":text_file})),

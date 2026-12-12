@@ -2142,6 +2142,9 @@ mod tests {
             fn load_vad(&self, _: &str) -> Result<Box<dyn broscribe_models::Vad + Send>> {
                 panic!("deleted recordings must not load inference models")
             }
+            fn load_asr(&self, _: &str) -> Result<Box<dyn broscribe_models::Asr + Send>> {
+                panic!("deleted recordings must not load inference models")
+            }
             fn load_embedder(
                 &self,
                 _: &str,

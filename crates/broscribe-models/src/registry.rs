@@ -2,25 +2,31 @@
 //! `<data_dir>/models.toml` (same `[[model]]` format; same `id` replaces).
 //! Profiles (`[[profile]]`) are defined only in the built-in registry.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use broscribe_core::config::Profile;
+pub use broscribe_core::config::{ModelMigration, RetiredModel};
 use broscribe_core::{Error, Result};
 use serde::{Deserialize, Serialize};
 
 const BUILTIN: &str = include_str!("registry.toml");
 pub const USER_REGISTRY_FILE: &str = "models.toml";
+/// Runtime name for models shipped directly inside BroScribe (no downloads).
+pub const BUILTIN_RUNTIME: &str = "builtin";
 /// Runtime name for pure-Rust `ocrs` ONNX OCR models.
 pub const OCRS_RUNTIME: &str = "ocrs";
 
 /// Checks that `id` is usable as a model folder name: a single path
-/// component of ASCII `[a-z0-9._-]`, not `.` or `..`. Model IDs name folders
-/// under `<data_dir>/models/` that `models pull` deletes and recreates, so an
-/// ID must never resolve outside that folder.
+/// component of ASCII `[a-z0-9._-]`, not `.`, `..`, or the reserved `"off"`
+/// sentinel. Model IDs name folders under `<data_dir>/models/` that
+/// `models pull` deletes and recreates, so an ID must never resolve outside
+/// that folder or collide with `models use text_embedding off`.
 pub fn validate_model_id(id: &str) -> Result<()> {
     let ok = !id.is_empty()
         && id != "."
         && id != ".."
+        && id != "off"
         && id.bytes().all(|b| {
             b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
         });
@@ -28,7 +34,7 @@ pub fn validate_model_id(id: &str) -> Result<()> {
         Ok(())
     } else {
         Err(Error::InvalidInput(format!(
-            "invalid model id {id:?}: use lowercase letters, digits, `.`, `_` and `-`"
+            "invalid model id {id:?}: use lowercase letters, digits, `.`, `_` and `-` (not \"off\")"
         )))
     }
 }
@@ -76,6 +82,21 @@ pub struct ModelEntry {
     /// installed with the profile). Unset on a live-capable model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live_model: Option<String>,
+    /// Human-readable runtime label shown in UI/JSON (e.g. `whisper.cpp · GGML q5_0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_label: Option<String>,
+    /// Overall accuracy bar rating (1..=5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accuracy: Option<u8>,
+    /// Overall speed bar rating (1..=5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed: Option<u8>,
+    /// Per-language FLEURS score (`1..=5` measured, `0` unsupported; absent = unmeasured).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub language_scores: BTreeMap<String, u8>,
+    /// Optional provenance disclosure when language scores come from a close proxy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score_proxy_note: Option<String>,
 }
 
 impl ModelEntry {
@@ -83,8 +104,22 @@ impl ModelEntry {
         self.roles.contains(&role)
     }
 
+    pub fn is_built_in(&self) -> bool {
+        self.runtime == BUILTIN_RUNTIME
+    }
+
     pub fn total_bytes(&self) -> u64 {
         self.files.iter().map(|f| f.bytes).sum()
+    }
+
+    /// Whether `lang` (BCP 47 tag, region-stripped) is supported by this entry.
+    pub fn supports_language(&self, lang: &str) -> bool {
+        let norm = normalize_lang_tag(lang);
+        !norm.is_empty()
+            && self
+                .languages
+                .iter()
+                .any(|l| l == "*" || normalize_lang_tag(l) == norm)
     }
 
     /// Gate for `models pull` and `models use`: a model whose licence is not
@@ -201,12 +236,22 @@ pub struct Registry {
     pub models: Vec<ModelEntry>,
     #[serde(rename = "profile", default)]
     pub profiles: Vec<ProfileEntry>,
+    /// Rejected in user `models.toml`; built-in retired models live in
+    /// `broscribe_core::config::retired_models()`.
+    #[serde(
+        rename = "retired_model",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    retired_models: Vec<RetiredModel>,
 }
 
 impl Registry {
     /// The models shipped with BroScribe.
     pub fn builtin() -> Result<Self> {
-        Self::parse(BUILTIN, "built-in registry")
+        let reg = Self::parse(BUILTIN, "built-in registry")?;
+        reg.validate_retired("built-in registry")?;
+        Ok(reg)
     }
 
     /// Built-in models with `<data_dir>/models.toml` applied when it exists.
@@ -219,6 +264,12 @@ impl Registry {
                 if !user.profiles.is_empty() {
                     return Err(Error::InvalidInput(format!(
                         "{}: profiles are defined only in the built-in registry",
+                        path.display()
+                    )));
+                }
+                if !user.retired_models.is_empty() {
+                    return Err(Error::InvalidInput(format!(
+                        "{}: retired models are defined only in the built-in registry",
                         path.display()
                     )));
                 }
@@ -262,8 +313,66 @@ impl Registry {
                     m.id
                 )));
             }
+            if m.is_built_in() && !m.files.is_empty() {
+                return Err(Error::InvalidInput(format!(
+                    "{what}: built-in model {} must declare no download files",
+                    m.id
+                )));
+            }
+            for (field, val) in [("accuracy", m.accuracy), ("speed", m.speed)] {
+                if let Some(score) = val
+                    && !(1..=5).contains(&score)
+                {
+                    return Err(Error::InvalidInput(format!(
+                        "{what}: model {} {field} score {score} must be in 1..=5",
+                        m.id
+                    )));
+                }
+            }
+            for (lang, &score) in &m.language_scores {
+                if lang.len() < 2
+                    || !lang.bytes().all(|b| b.is_ascii_lowercase())
+                    || *lang != normalize_lang_tag(lang)
+                    || score > 5
+                    || !m.supports_language(lang)
+                {
+                    return Err(Error::InvalidInput(format!(
+                        "{what}: model {} has invalid language_scores entry {lang:?} = {score}",
+                        m.id
+                    )));
+                }
+            }
         }
         Ok(reg)
+    }
+
+    fn validate_retired(&self, what: &str) -> Result<()> {
+        let retired = broscribe_core::config::retired_models();
+        for (i, r) in retired.iter().enumerate() {
+            validate_model_id(&r.id).map_err(|_| {
+                Error::InvalidInput(format!("{what}: invalid retired model id {:?}", r.id))
+            })?;
+            if retired[..i].iter().any(|o| o.id == r.id) {
+                return Err(Error::InvalidInput(format!(
+                    "{what}: retired model {} listed twice",
+                    r.id
+                )));
+            }
+            if self.get(&r.id).is_some() {
+                return Err(Error::InvalidInput(format!(
+                    "{what}: retired model {} is still present in [[model]]",
+                    r.id
+                )));
+            }
+            let Some(role) = parse_profile_role(&r.role) else {
+                return Err(Error::InvalidInput(format!(
+                    "{what}: retired model {} targets unsupported profile role {:?}",
+                    r.id, r.role
+                )));
+            };
+            self.require_as(&r.replacement, role)?;
+        }
+        Ok(())
     }
 
     /// Adds `other`'s models, replacing those with the same ID.
@@ -303,7 +412,7 @@ impl Registry {
 
     /// `id` as the model of `role`: listed, holding the role, and on a
     /// runtime that can load it in that role.
-    fn require_as(&self, id: &str, role: Role) -> Result<&ModelEntry> {
+    pub(crate) fn require_as(&self, id: &str, role: Role) -> Result<&ModelEntry> {
         let entry = self.require(id)?;
         if !entry.has_role(role) {
             return Err(Error::InvalidInput(format!(
@@ -336,6 +445,13 @@ impl Registry {
         self.require_as(live, Role::Live)
     }
 
+    /// Migrates any retired model IDs referenced by `profile` in memory when
+    /// those IDs are absent from the effective registry (preserving user
+    /// `<data_dir>/models.toml` overrides).
+    pub fn migrate_profile(&self, profile: &mut Profile) -> Vec<ModelMigration> {
+        broscribe_core::config::migrate_profile(profile, |id| self.get(id).is_some())
+    }
+
     /// Every model `profile` needs, each validated for its role: VAD, ASR,
     /// the live-preview model, diarization and speaker embedding, each listed
     /// once (the live model is the ASR model on live-capable profiles). Text
@@ -356,6 +472,145 @@ impl Registry {
         }
         Ok(out)
     }
+}
+
+fn parse_profile_role(role: &str) -> Option<Role> {
+    match role {
+        "vad" => Some(Role::Vad),
+        "asr" => Some(Role::Asr),
+        "diarization" => Some(Role::Diarization),
+        "speaker_embedding" => Some(Role::SpeakerEmbedding),
+        "text_embedding" => Some(Role::TextEmbedding),
+        _ => None,
+    }
+}
+
+/// Outcome of checking published FLEURS support for one language.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LanguageSupport {
+    Unsupported,
+    Unmeasured,
+    Score(u8),
+}
+
+/// Normalises a BCP 47 tag to its lowercase primary subtag and maps legacy aliases.
+pub fn normalize_lang_tag(tag: &str) -> String {
+    let base = tag
+        .trim()
+        .split(['-', '_'])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match base.as_str() {
+        "nb" | "nn" => "no".into(),
+        "fil" => "tl".into(),
+        "iw" => "he".into(),
+        "in" => "id".into(),
+        "ji" => "yi".into(),
+        "jw" => "jv".into(),
+        _ => base,
+    }
+}
+
+/// Published FLEURS language score (`1..=5`), `Unsupported` (`0` or excluded
+/// language), or `Unmeasured` (when absent from published tables). Never invents
+/// wildcard fallback scores.
+pub fn language_score(entry: &ModelEntry, lang: &str) -> LanguageSupport {
+    let norm = normalize_lang_tag(lang);
+    if norm.is_empty() {
+        return LanguageSupport::Unmeasured;
+    }
+    if !entry.supports_language(&norm) {
+        return LanguageSupport::Unsupported;
+    }
+    match entry.language_scores.get(&norm).copied() {
+        Some(0) => LanguageSupport::Unsupported,
+        Some(n) => LanguageSupport::Score(n),
+        None => LanguageSupport::Unmeasured,
+    }
+}
+
+fn dedup_normalized_langs(langs: &[String]) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for raw in langs {
+        let norm = normalize_lang_tag(raw);
+        if !norm.is_empty() && seen.insert(norm.clone()) {
+            out.push(norm);
+        }
+    }
+    out
+}
+
+/// Average fit score (`0.0..=5.0`) over deduplicated user languages that are
+/// measured or known-unsupported, skipping `Unmeasured`. Returns `None` when
+/// zero languages have a measured/unsupported result.
+pub fn fit_score(entry: &ModelEntry, langs: &[String]) -> Option<f32> {
+    let mut sum = 0.0f32;
+    let mut count = 0usize;
+    for lang in dedup_normalized_langs(langs) {
+        match language_score(entry, &lang) {
+            LanguageSupport::Score(n) => {
+                sum += f32::from(n);
+                count += 1;
+            }
+            LanguageSupport::Unsupported => {
+                count += 1;
+            }
+            LanguageSupport::Unmeasured => {}
+        }
+    }
+    (count > 0).then(|| sum / count as f32)
+}
+
+/// Whether `entry` qualifies for the Recommended filter: supports every language
+/// in `langs` and achieves `fit_score >= 4.0`.
+pub fn is_recommended(entry: &ModelEntry, langs: &[String]) -> bool {
+    let norm_langs = dedup_normalized_langs(langs);
+    !norm_langs
+        .iter()
+        .any(|l| language_score(entry, l) == LanguageSupport::Unsupported)
+        && fit_score(entry, &norm_langs).is_some_and(|score| score >= 4.0)
+}
+
+/// Ranks speech models for `langs`:
+/// - Fewer unsupported user languages first (models supporting every language rank first).
+/// - Then scored models (`fit_score = Some`) before unmeasured compatible models (`None`), higher score first.
+/// - Then smaller download `total_bytes` → `id` ascending.
+pub fn rank_speech_models<'a>(entries: &[&'a ModelEntry], langs: &[String]) -> Vec<&'a ModelEntry> {
+    let norm_langs = dedup_normalized_langs(langs);
+    let unsupported_count = |e: &ModelEntry| {
+        norm_langs
+            .iter()
+            .filter(|l| language_score(e, l) == LanguageSupport::Unsupported)
+            .count()
+    };
+    let mut ranked: Vec<(&'a ModelEntry, usize, Option<f32>)> = entries
+        .iter()
+        .copied()
+        .map(|e| (e, unsupported_count(e), fit_score(e, &norm_langs)))
+        .collect();
+    ranked.sort_by(|(ea, ua, sa), (eb, ub, sb)| {
+        ua.cmp(ub)
+            .then_with(|| match (sa, sb) {
+                (Some(a), Some(b)) => b.total_cmp(a),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            })
+            .then_with(|| ea.total_bytes().cmp(&eb.total_bytes()))
+            .then_with(|| ea.id.cmp(&eb.id))
+    });
+    ranked.into_iter().map(|(e, _, _)| e).collect()
+}
+
+/// Top-ranked speech model for `langs`, if any.
+pub fn best_speech_model<'a>(
+    entries: &[&'a ModelEntry],
+    langs: &[String],
+) -> Option<&'a ModelEntry> {
+    rank_speech_models(entries, langs).into_iter().next()
 }
 
 /// Runtimes the loaders accept for `role`.
@@ -458,7 +713,6 @@ mod tests {
             "parakeet-tdt-0.6b-v3",
             "pyannote-segmentation-3.0",
             "nemo-titanet-large",
-            "nemo-titanet-small",
             "wespeaker-resnet34-lm",
         ] {
             assert_eq!(r.get(id).map(|m| m.runtime.as_str()), Some("onnx"), "{id}");
@@ -478,8 +732,10 @@ mod tests {
         let pyannote = r.get("pyannote-segmentation-3.0").unwrap();
         assert_eq!(pyannote.params["threshold"].as_float(), Some(1.0));
         assert_eq!(pyannote.params["num_threads"].as_integer(), Some(6));
-        assert!(!r.get("nemo-titanet-small").unwrap().license_verified);
-        assert_eq!(r.with_role(Role::SpeakerEmbedding).count(), 3);
+        assert!(r.get("nemo-titanet-small").is_none());
+        assert!(r.get("whisper-base").is_none());
+        assert!(r.profile("whisper-base").is_err());
+        assert_eq!(r.with_role(Role::SpeakerEmbedding).count(), 2);
         assert_eq!(r.require("nope").unwrap_err().code(), "model_missing");
     }
 
@@ -490,7 +746,12 @@ mod tests {
         for m in &r.models {
             assert!(!m.roles.is_empty(), "{}", m.id);
             assert!(!m.runtime.is_empty(), "{}", m.id);
-            assert!(!m.files.is_empty(), "{}", m.id);
+            assert_eq!(
+                m.is_built_in(),
+                m.files.is_empty(),
+                "{}: built-in models iff no download files",
+                m.id
+            );
             assert!(!m.license.is_empty(), "{}", m.id);
             if m.runtime == "onnx" {
                 assert!(!m.accepts_hotwords, "{}", m.id);
@@ -502,6 +763,30 @@ mod tests {
                 assert!(f.url.starts_with("https://"), "{}", f.url);
                 assert_eq!(f.archive, f.file_name().ends_with(".tar.bz2"));
                 assert_eq!(f.archive, f.path_in_archive_root.is_some());
+            }
+        }
+        // Every Whisper runtime_label quantisation tag must match its pinned filename.
+        for m in r.with_role(Role::Asr) {
+            assert!(
+                r.live_model(&Profile {
+                    asr: m.id.clone(),
+                    ..Profile::default()
+                })
+                .is_ok(),
+                "{}",
+                m.id
+            );
+            if m.runtime == crate::whisper::RUNTIME {
+                let label = m.runtime_label.as_deref().expect("whisper runtime_label");
+                let file = m.param_str("model").unwrap().expect("whisper model param");
+                for quant in ["q5_0", "q5_1"] {
+                    assert_eq!(
+                        label.contains(quant),
+                        file.contains(quant),
+                        "{}: label {label:?} vs file {file:?}",
+                        m.id
+                    );
+                }
             }
         }
         let whisper = r.get("whisper-large-v3-turbo").unwrap();
@@ -521,6 +806,13 @@ mod tests {
             whisper.param_str("model").unwrap(),
             Some(whisper.files[0].file_name())
         );
+        let large = r.get("whisper-large-v3").unwrap();
+        assert_eq!(large.runtime, "whisper");
+        assert_eq!(large.roles, [Role::Asr]);
+        assert_eq!(large.live_model.as_deref(), Some("parakeet-tdt-0.6b-v3"));
+        assert_eq!(large.files.len(), 2);
+        assert_eq!(large.files[0].file_name(), "ggml-large-v3-q5_0.bin");
+        assert_eq!(large.files[0].bytes, 1_081_140_203);
         let vad = r.get("silero-vad").unwrap();
         assert_eq!(vad.param_f64("max_speech_duration").unwrap(), Some(28.0));
         assert_eq!(vad.param_i64("window_size").unwrap(), Some(512));
@@ -545,12 +837,25 @@ mod tests {
 
     #[test]
     fn unverified_licence_needs_the_flag() {
-        let r = Registry::builtin().unwrap();
-        let small = r.get("nemo-titanet-small").unwrap();
-        let err = small.check_license(false).unwrap_err();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(USER_REGISTRY_FILE),
+            r#"
+[[model]]
+id = "synthetic-unverified"
+roles = ["speaker_embedding"]
+runtime = "onnx"
+license = "Custom (unverified)"
+license_verified = false
+"#,
+        )
+        .unwrap();
+        let r = Registry::load(dir.path()).unwrap();
+        let unverified = r.get("synthetic-unverified").unwrap();
+        let err = unverified.check_license(false).unwrap_err();
         assert_eq!(err.code(), "invalid_input");
         assert!(err.to_string().contains("--allow-unverified-license"));
-        small.check_license(true).unwrap();
+        unverified.check_license(true).unwrap();
         r.get("nemo-titanet-large")
             .unwrap()
             .check_license(false)
@@ -601,7 +906,7 @@ license = "MIT"
             validate_model_id(good).unwrap();
         }
         for bad in [
-            "", ".", "..", "a/b", "/abs", "/", "a\\b", "Upper", "a b", "../x",
+            "", ".", "..", "off", "a/b", "/abs", "/", "a\\b", "Upper", "a b", "../x",
         ] {
             assert_eq!(
                 validate_model_id(bad).unwrap_err().code(),
@@ -609,6 +914,99 @@ license = "MIT"
                 "{bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn fleurs_scoring_normalizes_tags_skips_unmeasured_and_ranks_deterministically() {
+        let r = Registry::builtin().unwrap();
+        assert_eq!(normalize_lang_tag("pt-BR"), "pt");
+        assert_eq!(normalize_lang_tag("nb"), "no");
+        assert_eq!(normalize_lang_tag("fil_PH"), "tl");
+        assert_eq!(normalize_lang_tag("iw"), "he");
+        assert_eq!(normalize_lang_tag("in"), "id");
+        assert_eq!(normalize_lang_tag("ji"), "yi");
+        assert_eq!(normalize_lang_tag("jw"), "jv");
+        assert_eq!(normalize_lang_tag("jv-ID"), "jv");
+
+        let para = r.get("parakeet-tdt-0.6b-v3").unwrap();
+        let large = r.get("whisper-large-v3").unwrap();
+        let turbo = r.get("whisper-large-v3-turbo").unwrap();
+        let small = r.get("whisper-small").unwrap();
+
+        assert_eq!(language_score(para, "pt-BR"), LanguageSupport::Score(5));
+        assert_eq!(language_score(para, "ja"), LanguageSupport::Unsupported);
+        assert_eq!(language_score(large, "mt"), LanguageSupport::Unmeasured);
+        assert_eq!(language_score(small, "jv"), LanguageSupport::Score(1));
+        assert_eq!(language_score(small, "jw"), LanguageSupport::Score(1));
+        assert_eq!(language_score(turbo, "jv"), LanguageSupport::Unmeasured);
+        assert_eq!(
+            fit_score(para, &["en-US".into(), "pt-BR".into()]),
+            Some(5.0)
+        );
+        // Unmeasured languages never invent scores or dilute measured languages.
+        assert_eq!(fit_score(large, &["pt-BR".into(), "mt".into()]), Some(5.0));
+        // Only unmeasured languages -> None.
+        assert_eq!(fit_score(large, &["mt".into()]), None);
+        assert!(is_recommended(para, &["en".into(), "pt".into()]));
+        assert!(!is_recommended(para, &["en".into(), "ja".into()]));
+        // Even with 5 languages at score 5, 1 unsupported language excludes Recommended.
+        assert!(!is_recommended(
+            para,
+            &[
+                "en".into(),
+                "es".into(),
+                "fr".into(),
+                "de".into(),
+                "it".into(),
+                "ja".into(),
+            ]
+        ));
+
+        // Compatible unmeasured Whisper models must rank ahead of incompatible Parakeet (Basque).
+        let eu_ranked = rank_speech_models(&[para, large, turbo, small], &["eu".into()]);
+        assert_eq!(eu_ranked[0].id, "whisper-small");
+        assert_eq!(eu_ranked.last().unwrap().id, "parakeet-tdt-0.6b-v3");
+        assert_eq!(
+            best_speech_model(&[para, large, turbo, small], &["eu".into()])
+                .unwrap()
+                .id,
+            "whisper-small"
+        );
+
+        // With [en, ja]: Parakeet has 0 on ja (fit = 2.5), Whisper large-v3 has 5.0!
+        let ranked = rank_speech_models(&[para, small, turbo, large], &["en".into(), "ja".into()]);
+        assert_eq!(ranked[0].id, "whisper-large-v3");
+        assert_eq!(
+            best_speech_model(&[para, small, turbo, large], &["pt".into(), "en".into()])
+                .unwrap()
+                .id,
+            "parakeet-tdt-0.6b-v3"
+        );
+
+        // All-unmeasured fallback: deterministic smaller-bytes then id ordering, no panic.
+        let unmeasured_a = ModelEntry {
+            id: "unmeasured-b".into(),
+            display_name: None,
+            roles: vec![Role::Asr],
+            runtime: "whisper".into(),
+            files: vec![],
+            platforms: vec![],
+            languages: vec!["eu".into()],
+            license: "MIT".into(),
+            license_verified: true,
+            accepts_hotwords: false,
+            params: toml::Table::new(),
+            live_model: None,
+            runtime_label: None,
+            accuracy: None,
+            speed: None,
+            language_scores: BTreeMap::new(),
+            score_proxy_note: None,
+        };
+        let mut unmeasured_b = unmeasured_a.clone();
+        unmeasured_b.id = "unmeasured-a".into();
+        let all_unmeasured = rank_speech_models(&[&unmeasured_a, &unmeasured_b], &["eu".into()]);
+        assert_eq!(all_unmeasured[0].id, "unmeasured-a");
     }
 
     #[test]
@@ -778,5 +1176,86 @@ live_model = "parakeet-tdt-0.6b-v3"
             Registry::load(dir.path()).unwrap_err().code(),
             "invalid_input"
         );
+    }
+
+    #[test]
+    fn language_score_key_outside_supported_languages_or_wildcard_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        for (langs, key) in [("[\"en\"]", "pt"), ("[\"*\"]", "\"*\"")] {
+            std::fs::write(
+                dir.path().join(USER_REGISTRY_FILE),
+                format!(
+                    "[[model]]\nid = \"custom-asr\"\nroles = [\"asr\"]\nruntime = \"whisper\"\nlanguages = {langs}\nlanguage_scores = {{ {key} = 5 }}\nlicense = \"MIT\"\n"
+                ),
+            )
+            .unwrap();
+            assert_eq!(
+                Registry::load(dir.path()).unwrap_err().code(),
+                "invalid_input",
+                "key={key}"
+            );
+        }
+    }
+
+    #[test]
+    fn user_registry_cannot_define_retired_models_and_can_restore_them() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(USER_REGISTRY_FILE),
+            "[[retired_model]]\nid = \"x\"\nrole = \"asr\"\nreplacement = \"whisper-small\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            Registry::load(dir.path()).unwrap_err().code(),
+            "invalid_input"
+        );
+
+        let reg = Registry::builtin().unwrap();
+        let mut old = Profile {
+            asr: "whisper-base".into(),
+            speaker_embedding: "nemo-titanet-small".into(),
+            ..Profile::default()
+        };
+        let migrated = reg.migrate_profile(&mut old);
+        assert_eq!(
+            migrated,
+            [
+                ModelMigration {
+                    role: "asr".into(),
+                    from: "whisper-base".into(),
+                    to: "whisper-small".into(),
+                },
+                ModelMigration {
+                    role: "speaker_embedding".into(),
+                    from: "nemo-titanet-small".into(),
+                    to: "nemo-titanet-large".into(),
+                },
+            ]
+        );
+        assert_eq!(old.asr, "whisper-small");
+        assert_eq!(old.speaker_embedding, "nemo-titanet-large");
+
+        // Re-defining a retired ID in user models.toml prevents silent migration.
+        std::fs::write(
+            dir.path().join(USER_REGISTRY_FILE),
+            "[[model]]\nid = \"whisper-base\"\nroles = [\"asr\"]\nruntime = \"whisper\"\nlanguages = [\"*\"]\nlicense = \"MIT\"\nlive_model = \"parakeet-tdt-0.6b-v3\"\n",
+        )
+        .unwrap();
+        let overridden = Registry::load(dir.path()).unwrap();
+        let mut custom = Profile {
+            asr: "whisper-base".into(),
+            speaker_embedding: "nemo-titanet-small".into(),
+            ..Profile::default()
+        };
+        let migrated = overridden.migrate_profile(&mut custom);
+        assert_eq!(
+            migrated,
+            [ModelMigration {
+                role: "speaker_embedding".into(),
+                from: "nemo-titanet-small".into(),
+                to: "nemo-titanet-large".into(),
+            }]
+        );
+        assert_eq!(custom.asr, "whisper-base");
     }
 }

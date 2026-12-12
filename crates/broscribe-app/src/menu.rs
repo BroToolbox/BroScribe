@@ -2961,7 +2961,7 @@ pub fn change_reading_size(
         config.appearance.reading_size = change.apply(config.appearance.reading_size);
         Ok(())
     })
-    .map(|(config, ())| config)
+    .map(|(config, ())| config.into_effective(data_dir))
 }
 
 /// [`change_reading_size`] off the UI loop; the saved config then goes to

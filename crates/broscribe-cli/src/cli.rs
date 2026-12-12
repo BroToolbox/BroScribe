@@ -2739,6 +2739,13 @@ pub(crate) struct TryArgs {
     /// Transcribe the installed speech model's own example without saving it.
     #[arg(long, conflicts_with_all = ["from_file", "device", "seconds", "save_as_meeting"])]
     pub model_example: bool,
+    /// Load and benchmark only the active ASR model on a 5 s sample clip.
+    #[arg(
+        long,
+        requires = "model_example",
+        conflicts_with_all = ["from_file", "device", "seconds", "save_as_meeting", "session"]
+    )]
+    pub asr_only: bool,
     /// Seconds to record from the microphone (at most 25).
     #[arg(long, default_value_t = 20.0, conflicts_with = "from_file")]
     pub seconds: f64,
@@ -3388,6 +3395,11 @@ mod recording_args_tests {
         );
         assert!(Cli::try_parse_from(["broscribe", "setup", "--allow-unverified-license"]).is_err());
         assert!(Cli::try_parse_from(["broscribe", "setup", "--cancel-on-stdin-eof"]).is_err());
+        assert!(
+            Cli::try_parse_from(["broscribe", "setup", "try", "--model-example", "--asr-only"])
+                .is_ok()
+        );
+        assert!(Cli::try_parse_from(["broscribe", "setup", "try", "--asr-only"]).is_err());
         assert!(
             Cli::try_parse_from([
                 "broscribe",

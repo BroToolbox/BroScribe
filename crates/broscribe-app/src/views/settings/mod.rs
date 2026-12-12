@@ -112,7 +112,7 @@ pub(crate) fn edit_config(data_dir: &Path, edit: impl FnOnce(&mut Config)) -> Re
         edit(config);
         Ok(())
     })
-    .map(|(config, ())| config)
+    .map(|(config, ())| config.into_effective(data_dir))
 }
 
 /// [`edit_config`] on the background executor, then hands the saved config
@@ -145,11 +145,12 @@ pub(crate) fn update_config(
 /// Re-reads `config.toml` (after a CLI child changed it) into [`AppState`].
 pub(crate) fn reload_config(state: &Entity<AppState>, cx: &mut App) -> Task<()> {
     let data_dir = state.read(cx).paths().data_dir.clone();
-    let task =
-        state.read(cx).cli().spawn(
-            cx.background_executor(),
-            async move { Config::load(&data_dir) },
-        );
+    let task = state
+        .read(cx)
+        .cli()
+        .spawn(cx.background_executor(), async move {
+            Config::load_effective(&data_dir).map(|(config, _)| config)
+        });
     let state = state.clone();
     cx.spawn(async move |cx| match task.await {
         Ok(config) => state.update(cx, |s, cx| s.set_config(config, cx)),
@@ -852,6 +853,7 @@ fn save_retention_change<V: 'static>(
                 config.retention = proposed;
                 Ok(RetentionWrite::Saved)
             })
+            .map(|(config, outcome)| (config.into_effective(&data_dir), outcome))
         });
     window
         .spawn(cx, async move |cx| {
@@ -2670,6 +2672,7 @@ impl SettingsView {
             .spawn(cx.background_executor(), async move {
                 open_chosen_library(&target)?;
                 Config::update(&data_dir, |config| Ok(config.library.replace(target)))
+                    .map(|(config, previous)| (config.into_effective(&data_dir), previous))
             });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -10767,5 +10770,39 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
                 "{size:?}: Open Voices settings should keep picker focus after one more frame"
             );
         }
+    }
+
+    #[gpui::test]
+    fn unrelated_settings_save_preserves_effective_retired_model_migration(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let cli = synthetic_cli(dir.path());
+        let (state, view, vcx) = settings_root_window_with(cx, dir.path(), Config::default(), cli);
+        let data = state.read_with(vcx, |state, _| state.paths().data_dir.clone());
+        Config::update(&data, |config| {
+            config.profile.speaker_embedding = "nemo-titanet-small".into();
+            Ok(())
+        })
+        .unwrap();
+        let effective = Config::load_effective(&data).unwrap().0;
+        assert_eq!(effective.profile.speaker_embedding, "nemo-titanet-large");
+        state.update(vcx, |state, cx| state.set_config(effective, cx));
+
+        view.update(vcx, |view, cx| {
+            view.set_reading_size(ReadingSize::Large, cx);
+        });
+        vcx.run_until_parked();
+
+        state.read_with(vcx, |state, _| {
+            assert_eq!(state.config().appearance.reading_size, ReadingSize::Large);
+            assert_eq!(
+                state.config().profile.speaker_embedding,
+                "nemo-titanet-large"
+            );
+        });
+        let raw = Config::load(&data).unwrap();
+        assert_eq!(raw.appearance.reading_size, ReadingSize::Large);
+        assert_eq!(raw.profile.speaker_embedding, "nemo-titanet-small");
     }
 }

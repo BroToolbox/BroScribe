@@ -41,7 +41,6 @@ use std::path::Path;
 use std::time::Duration;
 
 use broscribe_core::activity::CleanupReceipt;
-use broscribe_core::config::Config;
 use broscribe_core::index::Index;
 pub use broscribe_core::learning::REIDENTIFY_KIND;
 use broscribe_core::learning::{InFlight, LearningReport, Pass, ReidentifyInput};
@@ -84,7 +83,7 @@ pub fn run(
     let mut state = Run {
         lib,
         search_confirmation: crate::vectors::search_confirmation(
-            &broscribe_core::config::Config::load(data_dir)?,
+            &broscribe_core::config::Config::load_effective(data_dir)?.0,
             data_dir,
         )?,
         ids: lib.list_meeting_ids()?,
@@ -225,7 +224,7 @@ impl Run<'_> {
             return Ok(Step::Continue(None));
         }
 
-        let config = Config::load(data_dir)?;
+        let config = broscribe_core::config::Config::load_effective(data_dir)?.0;
         if input.model != config.profile.speaker_embedding {
             input.pass = None;
             input.source_meetings.clear();

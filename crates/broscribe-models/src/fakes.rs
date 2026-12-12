@@ -266,6 +266,12 @@ impl ModelProvider for FakeModelProvider {
         Ok(Box::new(EnergyVad::default()))
     }
 
+    fn load_asr(&self, _model_id: &str) -> Result<Box<dyn Asr + Send>> {
+        Ok(Box::new(FakeAsr {
+            words: self.asr_words.clone(),
+        }))
+    }
+
     fn load_embedder(&self, model_id: &str) -> Result<Box<dyn SpeakerEmbedder + Send>> {
         Ok(Box::new(ToneEmbedder::new(model_id, self.embed_dim)))
     }
@@ -353,10 +359,19 @@ mod tests {
         assert_eq!(set.embedder.model_id(), "nemo-titanet-large");
         assert!(!set.asr.accepts_hotwords());
         let e = FakeModelProvider::default()
-            .load_embedder("nemo-titanet-small")
+            .load_embedder("wespeaker-resnet34-lm")
             .unwrap();
-        assert_eq!(e.model_id(), "nemo-titanet-small");
+        assert_eq!(e.model_id(), "wespeaker-resnet34-lm");
         assert_eq!(e.dim(), 16);
+    }
+
+    #[test]
+    fn provider_loads_an_asr_model_alone() {
+        let asr = FakeModelProvider::default()
+            .load_asr("parakeet-tdt-0.6b-v3")
+            .unwrap();
+        let out = asr.transcribe(&sine(200.0, 2.0, 0.5)).unwrap();
+        assert_eq!(out.text, "hello world");
     }
 
     #[test]

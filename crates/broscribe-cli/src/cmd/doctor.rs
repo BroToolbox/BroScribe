@@ -468,7 +468,7 @@ pub(super) fn doctor(ctx: &mut Ctx<'_>) -> Result<()> {
     let mut checks = Vec::new();
 
     let config_path = Config::path(&data_dir);
-    let config = match ctx.config() {
+    let mut config = match ctx.raw_config() {
         Ok(c) => {
             let detail = if config_path.is_file() {
                 config_path.display().to_string()
@@ -556,6 +556,24 @@ pub(super) fn doctor(ctx: &mut Ctx<'_>) -> Result<()> {
     // Every model the active profile needs, the live preview's included; an
     // invalid profile (unknown model, wrong role, no live model) fails.
     let registry = Registry::load(&data_dir);
+    if let Ok(r) = &registry {
+        for m in r.migrate_profile(&mut config.profile) {
+            let role = m.role.as_str();
+            let reembed = if role == "speaker_embedding" {
+                " and re-embed saved voices"
+            } else {
+                ""
+            };
+            checks.push(Check::new(
+                "model_migration",
+                false,
+                format!(
+                    "{role} migrated from retired {} to {} in memory; run `{cli} models use {role} {}` to save{reembed}",
+                    m.from, m.to, m.to
+                ),
+            ));
+        }
+    }
     match registry
         .as_ref()
         .map_err(ToString::to_string)

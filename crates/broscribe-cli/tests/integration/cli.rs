@@ -1452,6 +1452,9 @@ impl broscribe_models::ModelProvider for VadOnlyProvider {
         self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         broscribe_models::ModelProvider::load_vad(&FakeModelProvider::default(), model)
     }
+    fn load_asr(&self, _: &str) -> broscribe_core::Result<Box<dyn broscribe_models::Asr + Send>> {
+        panic!("the readiness check must not load a speech-recognition model")
+    }
     fn load_embedder(
         &self,
         _: &str,
@@ -1593,6 +1596,12 @@ impl broscribe_models::ModelProvider for UnembeddableProvider {
         model: &str,
     ) -> broscribe_core::Result<Box<dyn broscribe_models::Vad + Send>> {
         broscribe_models::ModelProvider::load_vad(&FakeModelProvider::default(), model)
+    }
+    fn load_asr(
+        &self,
+        model: &str,
+    ) -> broscribe_core::Result<Box<dyn broscribe_models::Asr + Send>> {
+        broscribe_models::ModelProvider::load_asr(&FakeModelProvider::default(), model)
     }
     fn load_embedder(
         &self,
@@ -2290,6 +2299,12 @@ impl broscribe_models::ModelProvider for RecordingVadProvider {
     fn load_vad(&self, _: &str) -> broscribe_core::Result<Box<dyn broscribe_models::Vad + Send>> {
         Ok(Box::new(RecordingVad(self.0.clone(), Default::default())))
     }
+    fn load_asr(
+        &self,
+        model: &str,
+    ) -> broscribe_core::Result<Box<dyn broscribe_models::Asr + Send>> {
+        broscribe_models::ModelProvider::load_asr(&FakeModelProvider::default(), model)
+    }
     fn load_embedder(
         &self,
         model: &str,
@@ -2377,6 +2392,12 @@ impl broscribe_models::ModelProvider for PhraseProbe {
         model: &str,
     ) -> broscribe_core::Result<Box<dyn broscribe_models::Vad + Send>> {
         broscribe_models::ModelProvider::load_vad(&FakeModelProvider::default(), model)
+    }
+    fn load_asr(
+        &self,
+        model: &str,
+    ) -> broscribe_core::Result<Box<dyn broscribe_models::Asr + Send>> {
+        broscribe_models::ModelProvider::load_asr(&FakeModelProvider::default(), model)
     }
     fn load_embedder(
         &self,
@@ -4566,6 +4587,12 @@ impl broscribe_models::ModelProvider for AbortingProvider {
     ) -> broscribe_core::Result<Box<dyn broscribe_models::Vad + Send>> {
         broscribe_models::ModelProvider::load_vad(&FakeModelProvider::default(), model)
     }
+    fn load_asr(
+        &self,
+        model: &str,
+    ) -> broscribe_core::Result<Box<dyn broscribe_models::Asr + Send>> {
+        broscribe_models::ModelProvider::load_asr(&FakeModelProvider::default(), model)
+    }
     fn load_embedder(
         &self,
         model: &str,
@@ -4669,6 +4696,12 @@ impl broscribe_models::ModelProvider for PausedProvider {
         model: &str,
     ) -> broscribe_core::Result<Box<dyn broscribe_models::Vad + Send>> {
         broscribe_models::ModelProvider::load_vad(&FakeModelProvider::default(), model)
+    }
+    fn load_asr(
+        &self,
+        model: &str,
+    ) -> broscribe_core::Result<Box<dyn broscribe_models::Asr + Send>> {
+        broscribe_models::ModelProvider::load_asr(&FakeModelProvider::default(), model)
     }
     fn load_embedder(
         &self,
@@ -6662,7 +6695,7 @@ fn setup_voice_refuses_a_me_name_from_stdin_before_saving_anything() {
 fn setup_profile_switching_the_speaker_model_reembeds_the_library() {
     let f = Fixture::new();
     let mut c = Config::default();
-    c.profile.speaker_embedding = "nemo-titanet-small".into();
+    c.profile.speaker_embedding = "wespeaker-resnet34-lm".into();
     c.save(&f.data_dir()).unwrap();
     let id = MeetingId::parse(&import_one(&f, "talk.wav")).unwrap();
     let models = |f: &Fixture| -> Vec<String> {
@@ -6674,7 +6707,7 @@ fn setup_profile_switching_the_speaker_model_reembeds_the_library() {
     };
     let before = models(&f);
     assert!(!before.is_empty());
-    assert!(before.iter().all(|m| m == "nemo-titanet-small"));
+    assert!(before.iter().all(|m| m == "wespeaker-resnet34-lm"));
 
     let v = f.json(&["setup", "--non-interactive", "--profile", "default"]);
     assert_eq!(v["reembed"]["model"], "nemo-titanet-large", "{v}");
@@ -6705,6 +6738,12 @@ impl broscribe_models::ModelProvider for InstalledOnlyProvider {
         model: &str,
     ) -> broscribe_core::Result<Box<dyn broscribe_models::Vad + Send>> {
         broscribe_models::ModelProvider::load_vad(&FakeModelProvider::default(), model)
+    }
+    fn load_asr(
+        &self,
+        model: &str,
+    ) -> broscribe_core::Result<Box<dyn broscribe_models::Asr + Send>> {
+        broscribe_models::ModelProvider::load_asr(&FakeModelProvider::default(), model)
     }
     fn load_embedder(
         &self,
@@ -6753,7 +6792,7 @@ fn setup_pull_models_downloads_before_loading_the_new_embedder() {
         data_dir: data.clone(),
     });
     let mut c = Config::default();
-    c.profile.speaker_embedding = "nemo-titanet-small".into();
+    c.profile.speaker_embedding = "wespeaker-resnet34-lm".into();
     c.save(&data).unwrap();
     // The default profile's models, plus the multilingual profile's Whisper
     // (no live role; it declares Parakeet as its live model), served as
@@ -6811,7 +6850,7 @@ fn setup_pull_models_downloads_before_loading_the_new_embedder() {
     ]);
     assert_ne!(code, 0, "{out}{err}");
     assert!(out.contains("model_missing"), "{out}{err}");
-    assert_eq!(speaker(&f), "nemo-titanet-small");
+    assert_eq!(speaker(&f), "wespeaker-resnet34-lm");
 
     let v = f.json(&[
         "setup",
@@ -6870,7 +6909,7 @@ fn model_removal_protects_configured_roles_and_in_progress_downloads() {
     let data = f.data_dir();
     let store = ModelStore::new(&data);
     let whisper = "whisper-small";
-    let unused = "whisper-base";
+    let unused = "whisper-large-v3";
     Config::update(&data, |config| {
         config.profile.asr = whisper.into();
         Ok(())
@@ -7062,6 +7101,12 @@ impl broscribe_models::ModelProvider for PausedEmbedderProvider {
     ) -> broscribe_core::Result<Box<dyn broscribe_models::Vad + Send>> {
         broscribe_models::ModelProvider::load_vad(&FakeModelProvider::default(), model)
     }
+    fn load_asr(
+        &self,
+        model: &str,
+    ) -> broscribe_core::Result<Box<dyn broscribe_models::Asr + Send>> {
+        broscribe_models::ModelProvider::load_asr(&FakeModelProvider::default(), model)
+    }
     fn load_embedder(
         &self,
         model: &str,
@@ -7096,8 +7141,7 @@ fn models_use_keeps_config_written_by_another_process_meanwhile() {
             "models",
             "use",
             "speaker_embedding",
-            "nemo-titanet-small",
-            "--allow-unverified-license",
+            "wespeaker-resnet34-lm",
         ];
         let mut out = Vec::new();
         let mut err = Vec::new();
@@ -7123,9 +7167,391 @@ fn models_use_keeps_config_written_by_another_process_meanwhile() {
     let (code, out) = child.join().unwrap();
     assert_eq!(code, 0, "{out}");
     let c = Config::load(&data).unwrap();
-    assert_eq!(c.profile.speaker_embedding, "nemo-titanet-small");
+    assert_eq!(c.profile.speaker_embedding, "wespeaker-resnet34-lm");
     assert_eq!(c.profile.asr, "synthetic-asr");
     assert!(c.integration.contains_key("synthetic"), "{c:?}");
+}
+
+#[test]
+fn setup_try_asr_only_loads_only_asr_and_leaves_onboarding_incomplete() {
+    struct AsrOnlyProvider(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+    impl broscribe_models::ModelProvider for AsrOnlyProvider {
+        fn load(
+            &self,
+            _: &broscribe_core::config::Profile,
+        ) -> broscribe_core::Result<broscribe_models::ModelSet> {
+            panic!("--asr-only must not load VAD/diarizer/embedder")
+        }
+        fn load_vad(
+            &self,
+            _: &str,
+        ) -> broscribe_core::Result<Box<dyn broscribe_models::Vad + Send>> {
+            panic!("--asr-only must not load VAD")
+        }
+        fn load_asr(
+            &self,
+            model: &str,
+        ) -> broscribe_core::Result<Box<dyn broscribe_models::Asr + Send>> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            broscribe_models::ModelProvider::load_asr(&FakeModelProvider::default(), model)
+        }
+        fn load_embedder(
+            &self,
+            _: &str,
+        ) -> broscribe_core::Result<Box<dyn broscribe_models::SpeakerEmbedder + Send>> {
+            panic!("--asr-only must not load speaker embedder")
+        }
+    }
+
+    let mut f = Fixture::new();
+    let loads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    f.deps.models = Box::new(AsrOnlyProvider(loads.clone()));
+    let v = f.json(&["setup", "try", "--model-example", "--asr-only"]);
+    assert_eq!(loads.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(v["model"], Config::default().profile.asr, "{v}");
+    assert!(
+        (v["duration_s"].as_f64().unwrap() - 5.0).abs() < 0.01,
+        "{v}"
+    );
+    assert!(v["load_ms"].is_u64(), "{v}");
+    assert!(v["transcribe_ms"].is_u64(), "{v}");
+    assert!(v["meeting_id"].is_null(), "{v}");
+    assert_eq!(v["text"], "hello world", "{v}");
+    assert!(v.get("segments").is_none(), "{v}");
+    assert!(
+        !Config::load(&f.data_dir())
+            .unwrap()
+            .setup
+            .completed_steps
+            .iter()
+            .any(|s| s == "try")
+    );
+
+    let (code, _, err) = f.run(&[
+        "setup",
+        "try",
+        "--model-example",
+        "--asr-only",
+        "--session",
+        "s1",
+    ]);
+    assert_ne!(code, 0);
+    assert!(err.contains("--session"), "{err}");
+}
+
+#[test]
+fn orphaned_model_removal_deletes_verified_files_and_refuses_unrecognised_dirs() {
+    let f = Fixture::new();
+    let data = f.data_dir();
+    let store = broscribe_models::ModelStore::new(&data);
+
+    // Recognised orphan left behind by a retired model (`whisper-base`).
+    let orphan_dir = store.model_dir("whisper-base").unwrap();
+    std::fs::create_dir_all(&orphan_dir).unwrap();
+    std::fs::write(orphan_dir.join("ggml-base-q5_1.bin"), b"weights").unwrap();
+    std::fs::write(orphan_dir.join("my-notes.txt"), b"keep me").unwrap();
+    store
+        .mark_verified(&broscribe_models::VerifiedMarker {
+            id: "whisper-base".into(),
+            sources: Vec::new(),
+            files: vec![broscribe_models::store::InstalledFile {
+                path: "ggml-base-q5_1.bin".into(),
+                bytes: 7,
+                sha256: String::new(),
+            }],
+        })
+        .unwrap();
+
+    // Unrecognised folder without .verified/.partial, and an unrelated folder
+    // holding a bogus `.verified` file, must both be left untouched.
+    let stranger_dir = store.model_dir("not-a-broscribe-cache").unwrap();
+    std::fs::create_dir_all(&stranger_dir).unwrap();
+    std::fs::write(stranger_dir.join("notes.txt"), b"leave untouched").unwrap();
+
+    let bogus_dir = store.root().join("bogus-marker-dir");
+    std::fs::create_dir_all(&bogus_dir).unwrap();
+    std::fs::write(bogus_dir.join(".verified"), b"{ not valid json").unwrap();
+
+    // Interrupted replacement cache living only in `.model-replacements/<id>`.
+    let replacement_dir = data.join(".model-replacements/interrupted-orphan");
+    std::fs::create_dir_all(&replacement_dir).unwrap();
+    std::fs::write(replacement_dir.join("weights.bin"), b"1234").unwrap();
+    let rep_marker = broscribe_models::VerifiedMarker {
+        id: "interrupted-orphan".into(),
+        sources: Vec::new(),
+        files: vec![broscribe_models::store::InstalledFile {
+            path: "weights.bin".into(),
+            bytes: 4,
+            sha256: String::new(),
+        }],
+    };
+    broscribe_core::fsutil::write_json_atomic(&replacement_dir.join(".verified"), &rep_marker)
+        .unwrap();
+
+    let list = f.json(&["models", "list"]);
+    let orphans = list["orphaned_models"].as_array().unwrap();
+    let orphan_ids: Vec<&str> = orphans.iter().map(|o| o["id"].as_str().unwrap()).collect();
+    assert_eq!(orphan_ids, ["interrupted-orphan", "whisper-base"], "{list}");
+    assert!(
+        orphans
+            .iter()
+            .all(|o| o["disk_bytes"].as_u64().unwrap() >= 4),
+        "{list}"
+    );
+
+    let removed = f.json(&["models", "remove", "whisper-base", "--yes"]);
+    assert_eq!(removed["removed"], true, "{removed}");
+    assert_eq!(removed["orphan"], true, "{removed}");
+    assert!(!orphan_dir.join("ggml-base-q5_1.bin").exists());
+    assert_eq!(
+        std::fs::read(orphan_dir.join("my-notes.txt")).unwrap(),
+        b"keep me"
+    );
+
+    let removed_rep = f.json(&["models", "remove", "interrupted-orphan", "--yes"]);
+    assert_eq!(removed_rep["removed"], true, "{removed_rep}");
+    assert_eq!(removed_rep["orphan"], true, "{removed_rep}");
+    assert!(!replacement_dir.exists());
+
+    for bad in ["not-a-broscribe-cache", "bogus-marker-dir"] {
+        let (code, out, err) = f.run(&["--json", "models", "remove", bad, "--yes"]);
+        assert_ne!(code, 0, "{bad}: {out}{err}");
+        assert!(out.contains("model_missing"), "{bad}: {out}{err}");
+    }
+    assert!(stranger_dir.join("notes.txt").exists());
+    assert_eq!(
+        std::fs::read(bogus_dir.join(".verified")).unwrap(),
+        b"{ not valid json"
+    );
+}
+
+#[test]
+fn retired_model_migrations_report_in_text_respect_user_registry_and_reembed_on_use() {
+    let f = Fixture::new();
+    let data = f.data_dir();
+    let meeting_id = MeetingId::parse(&import_one(&f, "talk.wav")).unwrap();
+    let lib = f.library();
+    let mut meeting = lib.load_meeting(&meeting_id).unwrap();
+    for speaker in &mut meeting.speakers {
+        if let Some(centroid) = &mut speaker.centroid {
+            centroid.model = "nemo-titanet-small".into();
+        }
+    }
+    lib.write(|tx| tx.save_meeting(&meeting)).unwrap();
+
+    std::fs::write(
+        Config::path(&data),
+        "[profile]\nasr = \"whisper-base\"\nspeaker_embedding = \"nemo-titanet-small\"\n",
+    )
+    .unwrap();
+    let store = broscribe_models::ModelStore::new(&data);
+    let base_dir = store.model_dir("whisper-base").unwrap();
+    std::fs::create_dir_all(&base_dir).unwrap();
+    std::fs::write(base_dir.join("ggml-base.bin"), b"weights").unwrap();
+    store
+        .mark_verified(&broscribe_models::VerifiedMarker {
+            id: "whisper-base".into(),
+            sources: Vec::new(),
+            files: vec![broscribe_models::store::InstalledFile {
+                path: "ggml-base.bin".into(),
+                bytes: 7,
+                sha256: String::new(),
+            }],
+        })
+        .unwrap();
+
+    // `models list` surfaces migrations in JSON and plain text without mutating `config.toml`.
+    let (code, list_text, err) = f.run(&["models", "list"]);
+    assert_eq!(code, 0, "{list_text}{err}");
+    assert!(
+        list_text.contains("migrated asr: whisper-base -> whisper-small"),
+        "{list_text}"
+    );
+    assert!(list_text.contains("re-embed saved voices"), "{list_text}");
+    let list_json = f.json(&["models", "list"]);
+    assert_eq!(
+        list_json["migrations"].as_array().unwrap().len(),
+        2,
+        "{list_json}"
+    );
+    assert_eq!(Config::load(&data).unwrap().revision(), 0);
+
+    let models_doc = f.json(&["models", "doctor"]);
+    assert_eq!(
+        models_doc["migrations"].as_array().unwrap().len(),
+        2,
+        "{models_doc}"
+    );
+
+    let (_code, doc_out, _err) = f.run(&["--json", "doctor"]);
+    let doc_json: Value = serde_json::from_str(&doc_out).unwrap();
+    assert!(
+        doc_json["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["check"] == "model_migration"),
+        "{doc_json}"
+    );
+
+    // Direct import while `config.toml` still says `whisper-base` must record
+    // the migrated `whisper-small` in meeting provenance, and `setup try
+    // --model-example` must look for `whisper-small`, not `whisper-base`.
+    let migrated_wav = f.tmp.path().join("in/migrated.wav");
+    write_wav(&migrated_wav, &sine(330.0, 5.0, 0.5));
+    let imported = MeetingId::parse(
+        f.json(&["import", migrated_wav.to_str().unwrap()])["meeting_id"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        f.library()
+            .load_meeting(&imported)
+            .unwrap()
+            .models
+            .asr
+            .as_deref(),
+        Some("whisper-small")
+    );
+    let (code, try_out, try_err) = f.run(&["--json", "setup", "try", "--model-example"]);
+    assert_ne!(code, 0);
+    assert!(
+        try_out.contains("example clip for whisper-small"),
+        "{try_out}{try_err}"
+    );
+
+    // Since `whisper-base` is not in the effective profile, orphan removal succeeds.
+    let removed = f.json(&["models", "remove", "whisper-base", "--yes"]);
+    assert_eq!(removed["removed"], true, "{removed}");
+
+    // Switching speaker_embedding to the replacement persists the change and re-embeds.
+    let switched = f.json(&["models", "use", "speaker_embedding", "nemo-titanet-large"]);
+    assert_eq!(switched["changed"], true, "{switched}");
+    assert_eq!(switched["previous"], "nemo-titanet-small", "{switched}");
+    assert_eq!(
+        switched["reembed"]["model"], "nemo-titanet-large",
+        "{switched}"
+    );
+    assert!(
+        f.library()
+            .load_meeting(&meeting_id)
+            .unwrap()
+            .speakers
+            .iter()
+            .filter_map(|s| s.centroid.as_ref())
+            .all(|c| c.model == "nemo-titanet-large")
+    );
+    assert_eq!(
+        Config::load(&data).unwrap().profile.speaker_embedding,
+        "nemo-titanet-large"
+    );
+
+    // If the user restores `whisper-base` in `models.toml`, migration leaves it active and removable=false.
+    std::fs::write(Config::path(&data), "[profile]\nasr = \"whisper-base\"\n").unwrap();
+    std::fs::write(
+        data.join(broscribe_models::registry::USER_REGISTRY_FILE),
+        "[[model]]\nid = \"whisper-base\"\nroles = [\"asr\"]\nruntime = \"whisper\"\nlanguages = [\"*\"]\nlicense = \"MIT\"\nlive_model = \"parakeet-tdt-0.6b-v3\"\n",
+    )
+    .unwrap();
+    let custom_list = f.json(&["models", "list"]);
+    assert!(
+        custom_list["migrations"].as_array().unwrap().is_empty(),
+        "{custom_list}"
+    );
+    let custom_row = custom_list["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == "whisper-base")
+        .unwrap();
+    assert_eq!(custom_row["active_for"], serde_json::json!(["asr"]));
+    let (code, out, err) = f.run(&["--json", "models", "remove", "whisper-base", "--yes"]);
+    assert_ne!(code, 0, "{out}{err}");
+    assert!(out.contains("model_in_use"), "{out}{err}");
+}
+
+#[test]
+fn settings_and_setup_use_effective_migrated_speaker_model_without_rewriting_config() {
+    let f = Fixture::new();
+    let data = f.data_dir();
+    let _meeting_id = MeetingId::parse(&import_one(&f, "talk.wav")).unwrap();
+    let lib = f.library();
+    std::fs::write(
+        Config::path(&data),
+        "[profile]\nspeaker_embedding = \"nemo-titanet-small\"\n",
+    )
+    .unwrap();
+
+    // Naming with `--expected-model nemo-titanet-large` succeeds against the
+    // effective model, saves presets and queues learning under `nemo-titanet-large`,
+    // and leaves `config.toml`'s profile field unrewritten.
+    let naming = f.json(&[
+        "settings",
+        "speaker-naming",
+        "--expected-model",
+        "nemo-titanet-large",
+        "conservative",
+    ]);
+    assert_eq!(naming["model"], "nemo-titanet-large", "{naming}");
+    assert_eq!(naming["preset"], "conservative", "{naming}");
+    assert_eq!(f.json(&["settings", "speaker-naming"]), {
+        let mut read = naming.clone();
+        read["recheck"] = serde_json::Value::Null;
+        read["agent_notified"] = serde_json::json!(false);
+        read
+    });
+    let jobs = Queue::open(lib.root())
+        .unwrap()
+        .list(broscribe_core::learning::REIDENTIFY_KIND)
+        .unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].input["model"], "nemo-titanet-large");
+    assert_eq!(
+        Config::load(&data).unwrap().profile.speaker_embedding,
+        "nemo-titanet-small"
+    );
+
+    // Grouping writes and reads also target `nemo-titanet-large`.
+    let grouping = f.json(&["settings", "speaker-grouping", "conservative"]);
+    assert_eq!(grouping["model"], "nemo-titanet-large", "{grouping}");
+    assert_eq!(grouping["preset"], "conservative", "{grouping}");
+    assert_eq!(f.json(&["settings", "speaker-grouping"]), grouping);
+    assert_eq!(
+        Config::load(&data).unwrap().profile.speaker_embedding,
+        "nemo-titanet-small"
+    );
+
+    // Combined `setup --name … --enroll-me … --range …` updates config mid-command
+    // and still enrolls under `nemo-titanet-large`.
+    let wav = f.wav("me.wav");
+    let setup = f.json(&[
+        "setup",
+        "--non-interactive",
+        "--name",
+        "Robin Example",
+        "--enroll-me",
+        wav.to_str().unwrap(),
+        "--range",
+        "0.5-4.5",
+    ]);
+    assert_eq!(
+        setup["enrollment"]["model"], "nemo-titanet-large",
+        "{setup}"
+    );
+    let me_id =
+        broscribe_core::PersonId::parse(setup["me"]["person_id"].as_str().unwrap()).unwrap();
+    let vps = lib.load_voiceprints(&me_id).unwrap();
+    assert!(!vps.embeddings.is_empty());
+    assert!(
+        vps.embeddings
+            .iter()
+            .all(|vp| vp.model == "nemo-titanet-large")
+    );
+    assert_eq!(
+        Config::load(&data).unwrap().profile.speaker_embedding,
+        "nemo-titanet-small"
+    );
 }
 
 #[test]
