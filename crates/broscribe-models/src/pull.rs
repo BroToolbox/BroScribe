@@ -652,6 +652,8 @@ fn prefers_identity_encoding(url: &str) -> bool {
         ".bin",
         ".safetensors",
         ".onnx",
+        ".onnx_data",
+        ".data",
         ".gguf",
     ]
     .iter()
@@ -2523,6 +2525,8 @@ mod tests {
             ("weights.bin", "identity"),
             ("archive.tar.bz2", "identity"),
             ("model.onnx", "identity"),
+            ("model.onnx_data", "identity"),
+            ("weights.data", "identity"),
             ("model.safetensors", "identity"),
             ("tokenizer.json", "gzip"),
             ("tokens.txt", "gzip"),

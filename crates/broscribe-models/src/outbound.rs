@@ -250,6 +250,7 @@ pub enum RequestScope<'a> {
         job: Option<JobApproval<'a>>,
         publication: Option<SearchRevision<'a>>,
         approval: SearchApproval<'a>,
+        cancelled: Option<&'a AtomicBool>,
     },
     Transcript {
         library: &'a Library,
@@ -281,15 +282,23 @@ fn check_job(tx: &broscribe_core::WriteTx<'_>, job: &Option<JobApproval<'_>>) ->
 
 impl RequestScope<'_> {
     pub(crate) fn check_cancelled(&self) -> Result<()> {
-        if let Self::Transcript {
-            cancelled: Some(flag),
-            ..
-        } = self
+        let state = match self {
+            Self::Transcript {
+                cancelled: Some(flag),
+                ..
+            } => Some((*flag, "generation")),
+            Self::Windows {
+                cancelled: Some(flag),
+                ..
+            } => Some((*flag, "search indexing")),
+            Self::Direct | Self::Transcript { .. } | Self::Windows { .. } => None,
+        };
+        if let Some((flag, what)) = state
             && flag.load(Ordering::SeqCst)
         {
             return Err(Error::Service {
                 code: "interrupted",
-                message: "generation was interrupted; nothing was saved".into(),
+                message: format!("{what} was interrupted; nothing was saved"),
             });
         }
         Ok(())
@@ -333,7 +342,9 @@ pub(crate) fn dispatch<T>(
             job,
             publication,
             approval,
+            cancelled: _,
         } => {
+            scope.check_cancelled()?;
             let checked = library.write(|tx| {
                 check_job(tx, job)?;
                 if let Some(publication) = publication {
@@ -522,6 +533,7 @@ mod tests {
                 job: None,
                 publication: Some(SearchRevision::Publication(&revision)),
                 approval: SearchApproval::LocalOnly,
+                cancelled: None,
             },
             || -> Result<()> { panic!("stale Search approval reached transport") },
         )

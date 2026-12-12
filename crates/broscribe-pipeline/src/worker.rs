@@ -1515,6 +1515,7 @@ fn run_vectors_job(
                                     }
                                     _ => broscribe_models::outbound::SearchApproval::LocalOnly,
                                 },
+                                cancelled: None,
                             };
                             crate::vectors::embed_missing_bound(
                                 env.lib,

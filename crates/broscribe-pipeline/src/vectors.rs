@@ -15,6 +15,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 use broscribe_core::config::{Config, ProviderConsent, SearchDestination};
 use broscribe_core::confirmation::{self, Preview};
@@ -27,7 +28,7 @@ use broscribe_models::llm::registry::{ProviderPurpose, ProviderRegistry};
 use broscribe_models::outbound::{
     JobApproval, RequestScope, SearchApproval, SearchRevision, Selection,
 };
-use broscribe_models::text_embedding::{HttpEmbedder, MODEL2VEC_RUNTIME, Model2VecEmbedder};
+use broscribe_models::text_embedding::{HttpEmbedder, RTEN_RUNTIME, RtenTextEmbedder};
 use broscribe_models::{
     ExecutionContext, ModelStore, Registry, Role, TRUST_STORE_UNAVAILABLE, TextEmbedder,
 };
@@ -57,10 +58,19 @@ impl TextModel {
     }
 }
 
+/// Sentinel accepted by `models use text_embedding off` (clears `profile.text_embedding`).
+pub const TEXT_EMBEDDING_OFF: &str = "off";
+
+/// Whether `profile.text_embedding` represents semantic search turned off.
+pub fn is_text_embedding_off(id: &str) -> bool {
+    let trimmed = id.trim();
+    trimmed.is_empty() || trimmed == TEXT_EMBEDDING_OFF
+}
+
 /// Resolve the destination without credentials, model loads or requests.
 pub fn search_destination(config: &Config, data_dir: &Path) -> Result<SearchDestination> {
     let id = config.profile.text_embedding.trim();
-    if id.is_empty() || Registry::load(data_dir)?.get(id).is_some() {
+    if is_text_embedding_off(id) || Registry::load(data_dir)?.get(id).is_some() {
         return Ok(SearchDestination::local());
     }
     let registry = ProviderRegistry::load(data_dir)?;
@@ -129,8 +139,11 @@ pub fn text_model(
             reason,
         })
     };
-    if id.is_empty() {
-        return unavailable("no text-embedding model is configured".into());
+    if is_text_embedding_off(id) {
+        return Ok(TextModel::Unavailable {
+            id: String::new(),
+            reason: "semantic search is turned off".into(),
+        });
     }
     let registry = Registry::load(data_dir)?;
     if let Some(entry) = registry.get(id) {
@@ -139,13 +152,13 @@ pub fn text_model(
                 "model {id} is not a text-embedding model"
             )));
         }
-        if entry.runtime != MODEL2VEC_RUNTIME {
+        if entry.runtime != RTEN_RUNTIME {
             return Err(Error::Unsupported(format!(
                 "text-embedding runtime {} (model {id})",
                 entry.runtime
             )));
         }
-        return match Model2VecEmbedder::new(entry, &ModelStore::new(data_dir)) {
+        return match RtenTextEmbedder::new(entry, &ModelStore::new(data_dir)) {
             Ok(e) => Ok(TextModel::Ready(Box::new(e))),
             Err(e) if e.code() == "model_missing" => unavailable(e.to_string()),
             Err(e) => Err(e),
@@ -208,6 +221,7 @@ pub(crate) struct EmbeddingApproval<'a> {
     pub publication: Option<SearchRevision<'a>>,
     pub job: Option<JobApproval<'a>>,
     pub approval: SearchApproval<'a>,
+    pub cancelled: Option<&'a AtomicBool>,
 }
 
 impl Default for EmbeddingApproval<'_> {
@@ -216,6 +230,7 @@ impl Default for EmbeddingApproval<'_> {
             publication: None,
             job: None,
             approval: SearchApproval::LocalOnly,
+            cancelled: None,
         }
     }
 }
@@ -286,6 +301,7 @@ fn embed_pending(
             job: approval.job,
             publication: approval.publication,
             approval: approval.approval,
+            cancelled: approval.cancelled,
         };
         let texts: Vec<String> = batch.iter().map(|p| p.text.clone()).collect();
         let vectors = embedder.embed_scoped(&texts, &scope)?;
@@ -388,6 +404,7 @@ fn refresh_publication_with(
                     publication: Some(SearchRevision::Publication(publication)),
                     job: None,
                     approval: SearchApproval::Bound(confirmation),
+                    cancelled: None,
                 },
             )?;
         }
@@ -615,10 +632,15 @@ pub fn prepare_search(
             )));
         }
         (TextModel::Unavailable { id, reason }, Some(mode)) => {
-            return Err(Error::InvalidInput(format!(
-                "{} search needs the text model {id}: {reason}",
-                mode_name(mode)
-            )));
+            let message = if id.is_empty() {
+                format!("{} search is unavailable: {reason}", mode_name(mode))
+            } else {
+                format!(
+                    "{} search needs the text model {id}: {reason}",
+                    mode_name(mode)
+                )
+            };
+            return Err(Error::InvalidInput(message));
         }
     };
     let has_vectors = Index::open_readonly(lib.root())?.has_vectors(embedder.model_key())?;
@@ -642,12 +664,7 @@ pub fn prepare_search(
         }
     }
     if let Some(text) = q.text.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
-        let embedded = embedder
-            .embed_scoped(&[text.to_owned()], &RequestScope::Direct)
-            .and_then(|mut v| {
-                v.pop()
-                    .ok_or_else(|| Error::Inference("the text model returned no vector".into()))
-            });
+        let embedded = embedder.embed_query_scoped(text, &RequestScope::Direct);
         let vector = match (embedded, requested) {
             (Ok(v), _) => v,
             // Auto mode never fails on the model: keyword results still come.
@@ -678,7 +695,7 @@ fn mode_name(mode: SearchMode) -> &'static str {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use broscribe_core::index::SearchHit;
     use broscribe_core::ops;
@@ -1017,7 +1034,7 @@ mod tests {
         let TextModel::Unavailable { id, .. } = &model else {
             panic!("model is not installed");
         };
-        assert_eq!(id, "potion-multilingual-128m");
+        assert_eq!(id, "multilingual-e5-small");
         assert_eq!(
             trust.reads.load(Ordering::SeqCst),
             0,
@@ -1213,6 +1230,7 @@ mod tests {
                 publication: Some(SearchRevision::Publication(&publication)),
                 job: None,
                 approval: SearchApproval::LocalOnly,
+                cancelled: None,
             },
         )
         .unwrap_err();
@@ -1233,9 +1251,120 @@ mod tests {
                 publication: Some(SearchRevision::Publication(&publication)),
                 job: None,
                 approval: SearchApproval::LocalOnly,
+                cancelled: None,
             },
         )
         .unwrap();
         assert_eq!(embed_missing(&lib, &fake, None).unwrap().pending, 2);
+    }
+
+    #[test]
+    fn text_embedding_off_sentinel_and_empty_fall_back_to_keyword_cleanly() {
+        let (tmp, lib) = setup();
+        let data = tmp.path().join("data");
+        let secrets = FakeSecretStore::default();
+        let execution = crate::testutil::execution();
+
+        for value in ["", "off", " off "] {
+            let mut config = Config::default();
+            config.profile.text_embedding = value.into();
+            assert!(is_text_embedding_off(&config.profile.text_embedding));
+            assert!(
+                search_destination(&config, &data)
+                    .unwrap()
+                    .preview()
+                    .unwrap()
+                    .label
+                    .is_none()
+            );
+            let model = text_model(&config, &data, &secrets, &execution).unwrap();
+            let TextModel::Unavailable { id, reason } = &model else {
+                panic!("expected off model to be unavailable");
+            };
+            assert!(id.is_empty());
+            assert!(reason.contains("turned off"));
+
+            let mut q = SearchQuery {
+                text: Some("budget".into()),
+                ..Default::default()
+            };
+            let note = prepare_search(&lib, &model, &mut q, None).unwrap();
+            assert!(note.unwrap().contains("turned off"));
+            assert_eq!(q.mode, SearchMode::Keyword);
+
+            let err = prepare_search(&lib, &model, &mut q, Some(SearchMode::Semantic)).unwrap_err();
+            assert_eq!(err.code(), "invalid_input");
+            assert!(
+                err.to_string().contains("semantic search is unavailable"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn prepare_search_dispatches_queries_via_embed_query_scoped() {
+        struct RecordingEmbedder {
+            passage_calls: Arc<AtomicUsize>,
+            query_calls: Arc<AtomicUsize>,
+        }
+        impl TextEmbedder for RecordingEmbedder {
+            fn model_key(&self) -> &str {
+                "fake-text"
+            }
+            fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+                self.passage_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(vec![vec![1.0, 0.0]; texts.len()])
+            }
+            fn embed_query_scoped(
+                &self,
+                query: &str,
+                scope: &RequestScope<'_>,
+            ) -> Result<Vec<f32>> {
+                assert_eq!(query, "budget");
+                assert!(matches!(scope, RequestScope::Direct));
+                self.query_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(vec![1.0, 0.0])
+            }
+        }
+        let (_tmp, lib) = setup();
+        let passage_calls = Arc::new(AtomicUsize::new(0));
+        let query_calls = Arc::new(AtomicUsize::new(0));
+        let rec = RecordingEmbedder {
+            passage_calls: Arc::clone(&passage_calls),
+            query_calls: Arc::clone(&query_calls),
+        };
+        embed_missing(&lib, &rec, None).unwrap();
+        let passage_before_query = passage_calls.load(Ordering::SeqCst);
+        assert!(passage_before_query >= 1);
+        assert_eq!(query_calls.load(Ordering::SeqCst), 0);
+
+        let model = TextModel::Ready(Box::new(rec));
+        let mut q = SearchQuery {
+            text: Some("budget".into()),
+            ..Default::default()
+        };
+        prepare_search(&lib, &model, &mut q, Some(SearchMode::Hybrid)).unwrap();
+        assert!(q.query_vector.is_some());
+        assert_eq!(query_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(passage_calls.load(Ordering::SeqCst), passage_before_query);
+    }
+
+    #[test]
+    fn cancelled_embedding_approval_aborts_embed_missing_bound() {
+        let (_tmp, lib) = setup();
+        let fake = FakeTextEmbedder::new("fake-text", 64);
+        let cancelled = AtomicBool::new(true);
+        let err = embed_missing_bound(
+            &lib,
+            &fake,
+            None,
+            EmbeddingApproval {
+                cancelled: Some(&cancelled),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "interrupted");
+        assert_eq!(fake.calls(), 0);
     }
 }

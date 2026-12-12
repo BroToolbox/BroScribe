@@ -61,9 +61,11 @@ symphonia = { version = "0.6.1", default-features = false, features = ["isomp4",
 sherpa-onnx = "=2.0.1"
 # whisper.cpp built from source (cmake); GPU backends via `broscribe-models/metal`.
 whisper-rs = "0.16.0"
-# Static text embeddings from local files only: no hf-hub (`local-only`);
-# `onig` pre-tokenizer regexes as upstream's default.
-model2vec-rs = { version = "0.4.0", default-features = false, features = ["onig", "local-only"] }
+# Pure-Rust ONNX runtime with memory-mapped external weights (MIT OR Apache-2.0).
+rten = { version = "=0.28.0", features = ["mmap"] }
+# Hugging Face tokenizer loader for local text embeddings (Apache-2.0);
+# `onig` regexes without `http` or progress bars.
+tokenizers = { version = "=0.21.4", default-features = false, features = ["onig"] }
 rmcp = { version = "=3.9.0", features = ["server", "transport-io", "macros"] }
 tokio = "1.54.1"
 schemars = "1.2.3"
@@ -240,6 +242,22 @@ opt-level = 2
 [profile.dev.package.libbz2-rs-sys]
 opt-level = 2
 [profile.dev.package.bzip2-sys]
+opt-level = 2
+[profile.dev.package.rten]
+opt-level = 2
+[profile.dev.package.rten-gemm]
+opt-level = 2
+[profile.dev.package.rten-tensor]
+opt-level = 2
+[profile.dev.package.rten-vecmath]
+opt-level = 2
+[profile.dev.package.rten-simd]
+opt-level = 2
+[profile.dev.package.rten-parallel]
+opt-level = 2
+[profile.dev.package.rten-onnx]
+opt-level = 2
+[profile.dev.package.tokenizers]
 opt-level = 2
 
 # Release executables keep line tables in a separate symbol file (a packed
