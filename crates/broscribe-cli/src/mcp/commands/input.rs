@@ -928,10 +928,19 @@ pub(super) struct TemplateAutoInput {
     pub(super) enabled: bool,
 }
 
+fn required_nullable<'de, D>(de: D) -> std::result::Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(de)
+}
+
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct DefaultTemplateInput {
     /// Template ID from list_templates; null for the standard summary.
+    #[serde(deserialize_with = "required_nullable")]
+    #[schemars(required)]
     pub(super) template: Option<String>,
 }
 

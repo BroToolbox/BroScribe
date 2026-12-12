@@ -455,7 +455,7 @@ fn retry(
     }
     let input = |key| job.input.get(key).and_then(serde_json::Value::as_str);
     let id = meeting.map(|m| m.id.as_str());
-    let mut args = match job.kind.as_str() {
+    let mut args: Vec<String> = match job.kind.as_str() {
         RECORD_FINAL_KIND if state == ActivityState::Failed => {
             let session = input("session_id")
                 .filter(|_| recording_session.is_some_and(|session| session.retryable))?;
@@ -478,30 +478,40 @@ fn retry(
         ENRICH_KIND => vec!["enrich", id?, "--queue"],
         TEMPLATE_KIND => vec!["templates", "run", id?, input("template_id")?, "--queue"],
         _ => return None,
-    };
+    }
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
     if matches!(job.kind.as_str(), ENRICH_KIND | TEMPLATE_KIND) {
         if job.input["instructions"].is_string() {
             // Supply the original instructions over stdin. Their contents
             // stay out of this snapshot and the command's arguments.
-            args.push("--instructions-stdin");
+            args.push("--instructions-stdin".into());
         }
         if job.kind == ENRICH_KIND
             && let Some(template) = input("template")
         {
             // A summary's own template choice: `""` is the standard summary.
+            // `--template=<id>` keeps valid leading hyphens out of flag parsing.
             match template {
-                "" => args.push("--no-template"),
-                id => args.extend(["--template", id]),
+                "" => args.push("--no-template".into()),
+                id if crate::templates::validate_id(id).is_ok() => {
+                    args.push(format!("--template={id}"));
+                }
+                _ => {}
             }
         }
         if let Some(provider) = input("provider") {
-            args.extend(["--provider", provider]);
+            args.extend(["--provider".to_owned(), provider.to_owned()]);
             if let Some(model) = input("model") {
-                args.extend(["--model", model]);
+                args.extend(["--model".to_owned(), model.to_owned()]);
             }
         }
     }
-    Some(ActivityAction::cli(ActivityVerb::Retry, args))
+    Some(ActivityAction::cli(
+        ActivityVerb::Retry,
+        args.iter().map(String::as_str),
+    ))
 }
 
 /// Rows and their next queue refresh deadline.
@@ -2526,8 +2536,19 @@ mod tests {
         );
         assert_eq!(
             retry_args(Some("bant")),
-            [base.as_slice(), &["--template", "bant"]].concat()
+            [base.as_slice(), &["--template=bant"]].concat()
         );
+        assert_eq!(
+            retry_args(Some("-weekly")),
+            [base.as_slice(), &["--template=-weekly"]].concat()
+        );
+        assert_eq!(
+            retry_args(Some("--help")),
+            [base.as_slice(), &["--template=--help"]].concat()
+        );
+        // Invalid stored template IDs are omitted safely rather than injecting flags.
+        assert_eq!(retry_args(Some("Bad Id")), base);
+        assert_eq!(retry_args(Some("../escape")), base);
     }
 
     #[test]

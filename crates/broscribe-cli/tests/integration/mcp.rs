@@ -210,6 +210,8 @@ async fn script(client: Client, id: MeetingId, data_dir: std::path::PathBuf) {
             "instructions": null,
             "tags": ["decision"],
             "topics": ["pricing"],
+            "template_id": null,
+            "template_name": null,
             "model": null,
             "requested_model": null,
             "model_reported": false,
@@ -2568,6 +2570,50 @@ fn mcp_writes_share_cli_validation_and_persist_expected_changes() {
                 .to_string()
                 .contains("\"default_template\":\"meeting-notes\"")
         );
+        // Omitting the required `template` field is refused rather than silently clearing.
+        let omitted = client
+            .call_tool(
+                CallToolRequestParams::new("set_default_summary_template")
+                    .with_arguments(serde_json::Map::new()),
+            )
+            .await;
+        assert!(
+            omitted.is_err() || matches!(omitted, Ok(ref r) if r.is_error == Some(true)),
+            "{omitted:?}"
+        );
+        let kept = ok(&client, "get_summary_instructions", empty()).await;
+        assert_eq!(kept["default_template"], "meeting-notes");
+        // Empty string and unknown template ID fail cleanly with matching codes.
+        for (bad, expected_code) in [("", "invalid_input"), ("nonexistent", "not_found")] {
+            let reply = call(
+                &client,
+                "set_default_summary_template",
+                json!({"template": bad}),
+            )
+            .await;
+            assert_eq!(reply.is_error, Some(true), "{bad}");
+            assert_eq!(
+                reply.structured_content.unwrap()["error"]["code"],
+                expected_code,
+                "{bad}"
+            );
+        }
+        // Explicit `null` clears back to the standard summary and matches the CLI.
+        ok(
+            &client,
+            "set_default_summary_template",
+            json!({"template": Value::Null}),
+        )
+        .await;
+        let cleared = same_cli(
+            &client,
+            &root,
+            "get_summary_instructions",
+            empty(),
+            &["enrich", "instructions", "show"],
+        )
+        .await;
+        assert_eq!(cleared["default_template"], Value::Null);
 
         ok(&client, "create_template", json!({"template_id":"synthetic","name":"Synthetic review","body":"Summarise the synthetic agenda."})).await;
         let original = same_cli(

@@ -1,9 +1,11 @@
 //! `enrich <meeting>|--all [--provider id] [--model m] [--yes]
-//! [--instructions-stdin]`, `enrich <meeting> --queue`, `enrich instructions
-//! show|set --stdin|clear` and the enrichment that follows imports (plan M2
-//! §2, §9.8): single imports enrich on their own when `auto_enrich = "new"`
-//! and a provider is enabled with consent; batches (folders, manifests) only
-//! with `--enrich`. Transcript text goes only to providers the user enabled.
+//! [--instructions-stdin] [--template <id>|--no-template]`,
+//! `enrich <meeting> --queue`, `enrich instructions show|set --stdin|clear`,
+//! `enrich template show|set <id>|clear` and the enrichment that follows
+//! imports (plan M2 §2, §9.8): single imports enrich on their own when
+//! `auto_enrich = "new"` and a provider is enabled with consent; batches
+//! (folders, manifests) only with `--enrich`. Transcript text goes only to
+//! providers the user enabled.
 //!
 //! Instructions (what summaries should focus on) come from stdin for one run
 //! (empty text: none) or, without `--instructions-stdin`, from the saved
@@ -224,6 +226,9 @@ fn outcome_line(o: &EnrichOutcome) -> String {
     if o.stale {
         line.push_str(" (the transcript changed meanwhile: marked stale)");
     }
+    for issue in &o.issues {
+        line.push_str(&format!("\nNote: {issue}"));
+    }
     if !o.needs_review.is_empty() {
         line.push_str("\nNeeds review (speaker references cleared by concurrent analysis):");
         for r in &o.needs_review {
@@ -342,7 +347,23 @@ fn bulk_preview(
     revisions: &[TranscriptRevision],
 ) -> Result<Preview<Value>> {
     let count = revisions.len();
-    let mut report = json!({ "dry_run": true, "meetings": count });
+    let template_id = match a.template_choice() {
+        Some("") => None,
+        Some(id) => Some(id),
+        None => config
+            .enrichment
+            .default_template
+            .as_deref()
+            .filter(|id| !id.is_empty()),
+    };
+    let mut report = json!({
+        "dry_run": true,
+        "meetings": count,
+        "template": template_id.map(|id| {
+            let name = templates::get(ctx.data_dir(), id).ok().map(|t| t.name);
+            json!({ "id": id, "name": name })
+        }),
+    });
     if count > 0 {
         match summary_destinations(ctx, config, a, None) {
             Ok(preview) => {
@@ -361,13 +382,17 @@ fn bulk_preview(
         lib,
         "bulk-summary",
         report,
-        &(revisions, &a.provider, &a.model, a.template_choice()),
+        &(revisions, &a.provider, &a.model, template_id),
     )
 }
 
 pub(super) fn run(ctx: &mut Ctx<'_>, a: EnrichArgs) -> Result<()> {
     if let Some(m) = &a.model {
         validate_model_name(m)?;
+    }
+    if let Some(id) = &a.template {
+        templates::validate_id(id)?;
+        templates::get(ctx.data_dir(), id)?;
     }
     let instructions = if a.instructions_stdin {
         Some(ctx.input_text("enrich --instructions-stdin")?)
@@ -691,12 +716,12 @@ fn queue(
 }
 
 /// `enrich instructions show|set --stdin|clear`: the saved default
-/// instructions, `{"instructions": string|null}`. Saved on a fresh copy of
-/// the config under the data directory's config lock; no library is opened
-/// or created.
+/// instructions, `{"instructions": string|null, "default_template": string|null}`.
+/// Saved on a fresh copy of the config under the data directory's config
+/// lock; no library is opened or created.
 pub(super) fn instructions(ctx: &mut Ctx<'_>, action: InstructionsCmd) -> Result<()> {
     let saved = match action {
-        InstructionsCmd::Show => ctx.config()?.enrichment.instructions,
+        InstructionsCmd::Show => ctx.config()?.enrichment,
         InstructionsCmd::Set { .. } => {
             let text = ctx.input_text("enrich instructions set")?;
             let value = (!text.is_empty()).then_some(text);
@@ -707,7 +732,6 @@ pub(super) fn instructions(ctx: &mut Ctx<'_>, action: InstructionsCmd) -> Result
             })?
             .0
             .enrichment
-            .instructions
         }
         InstructionsCmd::Clear => {
             Config::update(ctx.data_dir(), |c| {
@@ -717,21 +741,22 @@ pub(super) fn instructions(ctx: &mut Ctx<'_>, action: InstructionsCmd) -> Result
             })?
             .0
             .enrichment
-            .instructions
         }
     };
-    let template = ctx.config()?.enrichment.default_template;
     ctx.emit(
-        json!({ "instructions": saved, "default_template": template }),
+        json!({
+            "instructions": saved.instructions,
+            "default_template": saved.default_template,
+        }),
         |out| {
-            match &saved {
+            match &saved.instructions {
                 Some(text) => writeln!(out, "{text}")?,
                 None => writeln!(
                     out,
                     "No saved instructions: summaries use the built-in focus."
                 )?,
             }
-            match &template {
+            match &saved.default_template {
                 Some(id) => writeln!(out, "Default template: {id}"),
                 None => Ok(()),
             }
@@ -906,6 +931,7 @@ mod tests {
             stale_user_actions: 0,
             stale: true,
             issues: Vec::new(),
+            template_fallback: None,
             needs_review,
             attempts: Vec::new(),
         }

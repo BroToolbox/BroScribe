@@ -189,6 +189,65 @@ fn default_template_round_trips_and_leaves_with_its_template() {
 }
 
 #[test]
+fn enrich_validates_explicit_template_upfront_and_allows_leading_hyphen() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tmp.path();
+    let id = seed(&tmp.join("lib"));
+    ok(tmp, &["providers", "enable", "claude-cli", "--accept"], "");
+
+    // Missing or invalid explicit `--template` fails upfront without running a provider.
+    assert_eq!(
+        fails(tmp, &["enrich", &id, "--template", "nowhere"], ""),
+        "not_found"
+    );
+    assert_eq!(
+        fails(tmp, &["enrich", &id, "--template", ""], ""),
+        "invalid_input"
+    );
+    assert_eq!(
+        fails(
+            tmp,
+            &["enrich", "--all", "--template", "Bad Id", "--yes"],
+            ""
+        ),
+        "invalid_input"
+    );
+    assert_eq!(
+        fails(
+            tmp,
+            &["enrich", "--all", "--template", "nowhere", "--yes"],
+            ""
+        ),
+        "not_found"
+    );
+
+    // Leading hyphens in valid template IDs parse with `--template=<id>`.
+    assert_eq!(
+        fails(tmp, &["enrich", &id, "--template=-weekly"], ""),
+        "not_found"
+    );
+    ok(
+        tmp,
+        &["templates", "new", "--stdin", "--", "-weekly"],
+        r#"{"name": "Hyphen weekly", "body": "Summarise the week."}"#,
+    );
+    let queued = ok(tmp, &["enrich", &id, "--queue", "--template=-weekly"], "");
+    let queue = Queue::open(tmp.join("lib")).unwrap();
+    let job = queue
+        .get(&JobId::parse(queued["job_id"].as_str().unwrap()).unwrap())
+        .unwrap();
+    assert_eq!(job.input["template"], "-weekly");
+
+    // Bulk preview reports the effective default template.
+    ok(tmp, &["enrich", "template", "set", "bant"], "");
+    let preview = ok(tmp, &["enrich", "--all", "--missing-only", "--dry-run"], "");
+    assert_eq!(
+        preview["template"],
+        json!({ "id": "bant", "name": "BANT insights" })
+    );
+}
+
+#[test]
 fn run_instructions_reach_the_queued_job() {
     let tmp = tempfile::tempdir().unwrap();
     let tmp = tmp.path();
