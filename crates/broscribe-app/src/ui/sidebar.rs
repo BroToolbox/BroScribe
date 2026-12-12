@@ -154,7 +154,6 @@ impl SidebarPlace {
 /// K40-safe leaf view for the sidebar's System > Activity navigation row.
 /// Observes activity counts directly so job progress churn never repaints
 /// [`MainWindow`] or sibling surfaces.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) struct SidebarActivity {
     state: Entity<AppState>,
     imports: Entity<ImportRuns>,
@@ -167,7 +166,6 @@ pub(super) struct SidebarActivity {
     _subscriptions: [Subscription; 3],
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 impl SidebarActivity {
     pub(super) fn new(
         state: Entity<AppState>,
@@ -294,11 +292,9 @@ impl Render for SidebarActivity {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) struct SidebarProps<'a> {
     pub mode: SidebarMode,
     pub overlay: bool,
-    pub narrow: bool,
     pub host: HostPlatform,
     pub selected_place: Option<usize>,
     pub cursor: usize,
@@ -548,7 +544,6 @@ fn sidebar_drag_strip_height(window: &Window) -> Pixels {
     px(48.).max(rems(2.75).to_pixels(window.rem_size()))
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn render_sidebar(
     props: SidebarProps<'_>,
     window: &mut Window,

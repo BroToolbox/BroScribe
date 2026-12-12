@@ -44,6 +44,10 @@ pub mod settings_window;
 #[path = "views/setup/window.rs"]
 pub(crate) mod setup_window;
 mod sidebar;
+use sidebar::{
+    SIDEBAR_FULL_BREAKPOINT, SIDEBAR_FULL_WIDTH, SIDEBAR_RAIL_WIDTH, SidebarActivity, SidebarMode,
+    SidebarPlace, SidebarProps, render_sidebar, sidebar_hosts_inline,
+};
 pub(crate) mod terms;
 pub mod type_scale;
 use type_scale::{TextRole, TextRoleExt as _, tabular};
@@ -67,7 +71,6 @@ use crate::i18n::{self, Key, Locale, PluralKey};
 use crate::ui::kit::Button;
 use crate::ui::kit::DialogBody as _;
 use crate::ui::kit::Input;
-use crate::ui::kit::{InSet as _, SetSize as _};
 use broscribe_core::MeetingId;
 use broscribe_core::config::{Config, ReadingSize};
 #[cfg(test)]
@@ -100,75 +103,23 @@ use crate::views::people::PeopleView;
 use crate::views::review::ReviewView;
 use crate::views::setup::{self, SetupDeps};
 
-const SIDEBAR_WIDTH: gpui::Rems = gpui::rems(12.5);
-const SIDEBAR_OVERLAY_BREAKPOINT: f32 = 62.5;
+const PANE_WIDE_BREAKPOINT: f32 = 62.5;
 #[cfg(test)]
 const TOOLBAR_SEARCH_LABEL: &str = "Search what was said, people, tags";
 const TOOLBAR_SEARCH_WIDTH: gpui::Rems = gpui::rems(21.5);
 
-#[derive(Clone, Copy)]
-enum SidebarPlace {
-    Today,
-    Meetings,
-    People,
-    Review,
+fn macos_top_titlebar_needed(
+    host: HostPlatform,
+    fullscreen: bool,
+    mode: SidebarMode,
+    overlay: bool,
+    navigation: bool,
+) -> bool {
+    host == HostPlatform::MacOs
+        && !fullscreen
+        && (!navigation || mode != SidebarMode::Full || overlay)
 }
 
-impl SidebarPlace {
-    const ALL: [Self; 4] = [Self::Today, Self::Meetings, Self::People, Self::Review];
-
-    fn route(self) -> Route {
-        match self {
-            Self::Today => Route::Today,
-            Self::Meetings => Route::Meetings,
-            Self::People => Route::people(),
-            Self::Review => Route::Review,
-        }
-    }
-
-    const fn id(self) -> &'static str {
-        match self {
-            Self::Today => "nav-today",
-            Self::Meetings => "nav-meetings",
-            Self::People => "nav-people",
-            Self::Review => "nav-review",
-        }
-    }
-
-    const fn icon(self) -> gpui::assets::IconName {
-        match self {
-            Self::Today => gpui::assets::IconName::Sun,
-            Self::Meetings => icons::LIBRARY,
-            Self::People => icons::PEOPLE,
-            Self::Review => icons::REVIEW_QUEUE,
-        }
-    }
-
-    fn label_in(self, locale: Locale) -> &'static str {
-        let key = match self {
-            Self::Today => Key::NavToday,
-            Self::Meetings => Key::NavMeetings,
-            Self::People => Key::NavPeople,
-            Self::Review => Key::NavReview,
-        };
-        i18n::t_in(locale, key)
-    }
-
-    fn for_route(route: &Route) -> Option<usize> {
-        match crate::ui_state::Section::of(route) {
-            crate::ui_state::Section::Today => Some(Self::Today as usize),
-            crate::ui_state::Section::Meetings => Some(Self::Meetings as usize),
-            crate::ui_state::Section::People => Some(Self::People as usize),
-            crate::ui_state::Section::Review => Some(Self::Review as usize),
-            crate::ui_state::Section::Search
-            | crate::ui_state::Section::Actions
-            | crate::ui_state::Section::Activity
-            | crate::ui_state::Section::Live
-            | crate::ui_state::Section::Import
-            | crate::ui_state::Section::Dictation => None,
-        }
-    }
-}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PaneLayout {
     Single,
@@ -184,7 +135,7 @@ impl PaneLayout {
     fn at_width(rems: f32) -> Self {
         if rems < 47.5 {
             Self::Single
-        } else if rems < SIDEBAR_OVERLAY_BREAKPOINT {
+        } else if rems < PANE_WIDE_BREAKPOINT {
             Self::Split
         } else {
             Self::Wide
@@ -390,6 +341,7 @@ pub struct MainWindow {
     keep_sidebar_focus: bool,
     sidebar_visible: bool,
     sidebar_open_narrow: bool,
+    sidebar_narrow: bool,
     identify_navigation: bool,
     sidebar_cursor: usize,
     sidebar_rows: [gpui::FocusHandle; SidebarPlace::ALL.len()],
@@ -397,7 +349,8 @@ pub struct MainWindow {
     pane_layout: PaneLayout,
     toolbar_focus: gpui::FocusHandle,
     recording_control: Entity<record_control::RecordControl>,
-    sidebar_recording: Entity<record_control::SidebarRecording>,
+    sidebar_record_slot: Entity<record_control::SidebarRecordSlot>,
+    sidebar_activity: Entity<SidebarActivity>,
     recording_banners: Entity<record_control::RecordBanners>,
     host: HostPlatform,
     main_menu_focus: gpui::FocusHandle,
@@ -467,8 +420,8 @@ impl MainWindow {
             InputState::new(window, cx).placeholder(i18n::t(Key::ShellSearchPlaceholder, cx))
         });
         let recording_control = cx.new(|cx| record_control::RecordControl::new(state.clone(), cx));
-        let sidebar_recording =
-            cx.new(|cx| record_control::SidebarRecording::new(&recording_control, cx));
+        let sidebar_record_slot =
+            cx.new(|cx| record_control::SidebarRecordSlot::new(&recording_control, cx));
         let recording_banners =
             cx.new(|cx| record_control::RecordBanners::new(recording_control.clone(), cx));
         let mut capturing = recording_control.read(cx).in_capture();
@@ -528,6 +481,7 @@ impl MainWindow {
             // Follow route changes; repaint only when what the shell shows
             // changed (progress that changes no line repaints nothing).
             cx.observe_in(&state, window, |this, state, window, cx| {
+                this.sync_sidebar_targets(cx);
                 this.sync_route(window, cx);
                 let shown = ShellSnapshot::of(state.read(cx));
                 if shown != this.shown {
@@ -600,6 +554,7 @@ impl MainWindow {
                         }
                     }
                     if let crate::state::AppEvent::OpenMeetingLine { id, segment } = event {
+                        this.sync_sidebar_targets(cx);
                         this.sync_route(window, cx);
                         if let Some((shown, meeting)) = &this.meeting
                             && shown == id
@@ -618,6 +573,7 @@ impl MainWindow {
                         }
                     }
                     if let crate::state::AppEvent::PreviewPeopleMerge(pair) = event {
+                        this.sync_sidebar_targets(cx);
                         this.sync_route(window, cx);
                         if let Some(review) = &this.review {
                             review
@@ -652,6 +608,7 @@ impl MainWindow {
                         let route = entry.route.clone();
                         this.history_target = Some(entry);
                         this.go(route, cx);
+                        this.sync_sidebar_targets(cx);
                         this.sync_route(window, cx);
                     }
                     if matches!(event, crate::state::AppEvent::MeetingDeleted(_)) {
@@ -689,6 +646,7 @@ impl MainWindow {
                     } else {
                         this.state
                             .update(cx, |state, cx| state.open_meeting(id.clone(), cx));
+                        this.sync_sidebar_targets(cx);
                         this.sync_route(window, cx);
                         if let Some((_, meeting)) = &this.meeting {
                             if let Some(action) = action {
@@ -739,6 +697,25 @@ impl MainWindow {
             cx,
         );
         let sidebar_visible = crate::ui_state::sidebar_visible(cx);
+        let sidebar_rows: [gpui::FocusHandle; SidebarPlace::ALL.len()] =
+            std::array::from_fn(|_| cx.focus_handle());
+        let weak_shell = cx.weak_entity();
+        let activity_focus = sidebar_rows[SidebarPlace::Activity as usize].clone();
+        let sidebar_activity = cx.new(|cx| {
+            SidebarActivity::new(
+                state.clone(),
+                activity_focus,
+                false,
+                false,
+                std::rc::Rc::new(move |window, cx| {
+                    let _ = weak_shell.update(cx, |this, cx| {
+                        this.choose_section(SidebarPlace::Activity as usize, false, window, cx);
+                    });
+                }),
+                cx,
+            )
+        });
+        let sidebar_cursor = SidebarPlace::for_route(&shown.route).unwrap_or(0);
         let mut this = Self {
             state: state.clone(),
             deps,
@@ -774,14 +751,16 @@ impl MainWindow {
             keep_sidebar_focus: false,
             sidebar_visible,
             sidebar_open_narrow: false,
+            sidebar_narrow: Self::is_sidebar_narrow(window),
             identify_navigation: false,
-            sidebar_cursor: 0,
-            sidebar_rows: std::array::from_fn(|_| cx.focus_handle()),
+            sidebar_cursor,
+            sidebar_rows,
             sidebar_toggle_focus: cx.focus_handle(),
             pane_layout: PaneLayout::for_window(window),
             toolbar_focus: cx.focus_handle(),
             recording_control,
-            sidebar_recording,
+            sidebar_record_slot,
+            sidebar_activity,
             recording_banners,
             host: broscribe_platform_native::NativePlatform::host_platform(),
             main_menu_focus: cx.focus_handle(),
@@ -799,6 +778,7 @@ impl MainWindow {
             shown,
             _subscriptions: subscriptions,
         };
+        this.sync_sidebar_targets(cx);
         this.sync_route(window, cx);
         this
     }
@@ -938,6 +918,7 @@ impl MainWindow {
         if let Some(index) = SidebarPlace::for_route(&route) {
             self.sidebar_cursor = index;
         }
+        self.sync_sidebar_targets(cx);
         self.last_route = Some(route.clone());
         let query = match &route {
             Route::Search { query } => query.as_str(),
@@ -1090,7 +1071,7 @@ impl MainWindow {
                 {
                     self.library
                         .update(cx, |view, cx| view.focus_list(window, cx));
-                } else if self.show_sidebar(self.pane_layout != PaneLayout::Wide) {
+                } else if self.show_sidebar(self.sidebar_narrow) {
                     self.sidebar_rows[self.sidebar_cursor].focus(window, cx);
                 } else {
                     self.sidebar_toggle_focus.focus(window, cx);
@@ -1112,17 +1093,60 @@ impl MainWindow {
         }
     }
 
+    fn is_sidebar_narrow(window: &Window) -> bool {
+        window.viewport_size().width / window.rem_size() < SIDEBAR_FULL_BREAKPOINT
+    }
+
+    fn resolved_sidebar_mode(&self) -> (SidebarMode, bool) {
+        SidebarMode::resolve(
+            if self.sidebar_narrow {
+                0.0
+            } else {
+                SIDEBAR_FULL_BREAKPOINT
+            },
+            self.sidebar_visible,
+            self.sidebar_open_narrow,
+            self.shows_navigation(),
+        )
+    }
+
+    fn sync_sidebar_targets(&mut self, cx: &mut Context<Self>) {
+        let (mode, overlay) = self.resolved_sidebar_mode();
+        let hosts_inline = sidebar_hosts_inline(mode, overlay);
+        let rail = mode == SidebarMode::Rail;
+        let placement = if hosts_inline {
+            record_control::CardPlacement::SidebarInline
+        } else {
+            record_control::CardPlacement::AppBanners
+        };
+        self.recording_control.update(cx, |control, cx| {
+            control.set_card_placement(placement, cx);
+            control.set_sidebar_rail(rail, cx);
+        });
+        let activity_tab_stop = self.sidebar_cursor == SidebarPlace::Activity as usize;
+        self.sidebar_activity.update(cx, |activity, cx| {
+            activity.set_display(activity_tab_stop, rail, cx);
+        });
+    }
+
     fn sync_pane_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let layout = PaneLayout::for_window(window);
-        if self.pane_layout != layout {
+        let sidebar_narrow = Self::is_sidebar_narrow(window);
+        if self.pane_layout != layout || self.sidebar_narrow != sidebar_narrow {
+            let closing_overlay =
+                self.sidebar_open_narrow && (!sidebar_narrow || self.pane_layout != layout);
             let sidebar_focused = self.sidebar_focus.contains_focused(window, cx);
             self.pane_layout = layout;
-            self.sidebar_open_narrow = false;
-            if sidebar_focused && layout != PaneLayout::Wide {
-                self.sidebar_toggle_focus.focus(window, cx);
+            self.sidebar_narrow = sidebar_narrow;
+            if closing_overlay || !sidebar_narrow {
+                self.sidebar_open_narrow = false;
+                if sidebar_focused && closing_overlay {
+                    self.sidebar_toggle_focus.focus(window, cx);
+                }
             }
             cx.notify();
         }
+        self.sync_sidebar_targets(cx);
     }
 
     fn go(&mut self, route: Route, cx: &mut Context<Self>) {
@@ -1159,7 +1183,7 @@ impl MainWindow {
             || matches!(self.state.read(cx).route(), Route::Search { .. })
         {
             self.clear_toolbar_search(window, cx);
-        } else if self.compact_toolbar_search(window, cx) {
+        } else if self.compact_toolbar_search(window, self.resolved_sidebar_mode().0) {
             self.toolbar_search_button.focus(window, cx);
         } else if is_meeting_list(self.state.read(cx).route()) {
             self.library.read(cx).list_focus().focus(window, cx);
@@ -1244,8 +1268,7 @@ impl MainWindow {
         crate::menu::MainMenuState {
             back: self.history_destination(false, cx).is_some(),
             forward: self.history_destination(true, cx).is_some(),
-            sidebar: self.shows_navigation()
-                && self.show_sidebar(self.pane_layout != PaneLayout::Wide),
+            sidebar: self.shows_navigation() && self.show_sidebar(self.sidebar_narrow),
             fullscreen: window.is_fullscreen(),
             meeting,
             target: Some(self.menu_target(window, cx)),
@@ -1475,6 +1498,7 @@ impl MainWindow {
         if !visible && self.sidebar_focus.contains_focused(window, cx) {
             self.sidebar_toggle_focus.focus(window, cx);
         }
+        self.sync_sidebar_targets(cx);
         cx.notify();
     }
 
@@ -1498,6 +1522,7 @@ impl MainWindow {
             self.keep_sidebar_focus = arrow || closing;
             self.go(route, cx);
         }
+        self.sync_sidebar_targets(cx);
         cx.notify();
     }
 
@@ -1523,14 +1548,15 @@ impl MainWindow {
     }
 
     fn focus_next_area(&mut self, backwards: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let (mode, _) = self.resolved_sidebar_mode();
         let mut areas = Vec::new();
         areas.push((
             0,
             self.toolbar_focus.clone(),
-            self.shows_navigation()
+            (self.shows_navigation() && mode == SidebarMode::Hidden)
                 .then(|| self.sidebar_toggle_focus.clone()),
         ));
-        if self.shows_navigation() && self.show_sidebar(self.pane_layout != PaneLayout::Wide) {
+        if self.shows_navigation() && mode != SidebarMode::Hidden {
             areas.push((
                 1,
                 self.sidebar_focus.clone(),
@@ -1634,186 +1660,64 @@ impl MainWindow {
             .focus(window, cx);
     }
 
-    fn nav_item(&self, index: usize, window: &Window, cx: &Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let locale = i18n::locale(cx);
-        let place = SidebarPlace::ALL[index];
-        let id = place.id();
-        let label = place.label_in(locale);
-        let icon = place.icon();
-        let selected = SidebarPlace::for_route(&self.shown.route) == Some(index);
-        let tab_stop = index == self.sidebar_cursor;
-        let focused = self.sidebar_rows[index].is_focused(window);
-        let progress = (index == SidebarPlace::Review as usize)
-            .then_some(self.shown.index_upgrade_progress)
-            .flatten()
-            .map(|key| i18n::t_in(locale, key));
-        let (spoken, badge, error) = match (
-            index,
-            self.shown.review_count,
-            &self.shown.review_count_error,
-            progress,
-        ) {
-            (_, _, _, Some(progress)) => (
-                i18n::fmt_in(locale, Key::NavReviewProgress, &[("progress", progress)]).into(),
-                None,
-                None,
-            ),
-            (i, _, Some(error), _) if i == SidebarPlace::Review as usize => (
-                i18n::t_in(locale, Key::NavReviewCountUnavailable).into(),
-                None,
-                Some(i18n::fmt_in(
-                    locale,
-                    Key::NavReviewCountError,
-                    &[("error", &crate::jobs::sentence(error))],
-                )),
-            ),
-            (i, Some(count), _, _) if i == SidebarPlace::Review as usize && count > 0 => {
-                let decisions =
-                    i18n::plural_in(locale, PluralKey::NavReviewDecisions, count as u64);
-                (
-                    i18n::fmt_in(
-                        locale,
-                        Key::NavReviewWithCount,
-                        &[("decisions", &decisions)],
-                    )
-                    .into(),
-                    Some(count),
-                    None,
-                )
-            }
-            _ => (SharedString::from(label), None, None),
-        };
-        // Label first: `sidebar_item` sets the selected weight, the only non-colour cue in dark.
-        let row = div().id(id).w_full().flex().text_role(TextRole::Label);
-        kit::sidebar_item(row, selected, focused, cx)
-            .role(Role::ListItem)
-            .aria_label(spoken)
-            .in_set(index, SidebarPlace::ALL.len())
-            .aria_selected(selected)
-            .track_focus(
-                &self.sidebar_rows[index]
-                    .clone()
-                    .tab_index(if tab_stop { 0 } else { -1 })
-                    .tab_stop(tab_stop),
-            )
-            .min_h(kit::CONTROL_MD)
-            .flex_none()
-            .py(kit::SPACE_1)
-            .px(kit::SPACE_2)
-            .flex()
-            .items_center()
-            .on_click(
-                cx.listener(move |this, _, window, cx| {
-                    this.choose_section(index, false, window, cx)
-                }),
-            )
-            .gap(kit::SPACE_2)
-            .child(
-                div()
-                    .debug_selector(move || format!("{id}-icon"))
-                    .size(gpui::rems(1.))
-                    .flex_none()
-                    .child(
-                        icons::icon(icon)
-                            .size(gpui::rems(1.))
-                            .text_color(kit::sidebar_icon_colour(selected, cx)),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .whitespace_normal()
-                    .child(label)
-                    .when_some(progress, |el, progress| {
-                        el.child(div().text_role(TextRole::Caption).child(progress))
-                    }),
-            )
-            .when_some(badge, |el, count| {
-                el.child(kit::count_badge(count, cx).debug_selector(|| "nav-review-badge".into()))
-            })
-            .when_some(error, |el, error| {
-                el.tooltip(kit::title_tooltip(error))
-                    .child(kit::glyph(assets::STATUS_FAILED, theme.danger))
-            })
-    }
-
-    fn sidebar(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let locale = i18n::locale(cx);
-        let settings_label = i18n::t_in(locale, Key::NavSettings);
-        kit::scroll_y("sidebar")
-            .debug_selector(|| "main-sidebar".into())
-            .role(Role::Navigation)
-            .aria_label(i18n::t_in(locale, Key::ShellSidebarAria))
-            .track_focus(&self.sidebar_focus)
-            .tab_index(2)
-            .tab_group()
-            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                this.sidebar_key(event, window, cx)
-            }))
-            .flex()
-            .flex_col()
-            .gap(kit::SPACE_2)
-            .w_full()
-            .h_full()
-            .p_2()
-            .bg(theme.sidebar)
-            .border_r_1()
-            .border_color(theme.sidebar_border)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(kit::SPACE_2)
-                    .px(kit::SPACE_2)
-                    .py(kit::SPACE_3)
-                    .child(kit::bro_logo(px(32.), cx))
-                    .child(heading("sidebar-brand", "BroScribe")),
-            )
-            .child(
-                div()
-                    .id("sidebar-sections")
-                    .role(Role::List)
-                    .aria_label(i18n::t_in(locale, Key::ShellSidebarMainSectionsAria))
-                    .set_size(SidebarPlace::ALL.len())
-                    .flex()
-                    .flex_col()
-                    .flex_none()
-                    .gap(kit::SPACE_HALF)
-                    .children(
-                        (0..SidebarPlace::ALL.len())
-                            .map(|index| kit::focus_target(self.nav_item(index, window, cx))),
-                    ),
-            )
-            .child(div().flex_1())
-            .child(self.sidebar_recording.clone())
-            .child(
-                Button::new("nav-settings")
-                    .tab_stop(true)
-                    .flex_none()
-                    .accessibility_label(settings_label)
-                    .ghost()
-                    .px(kit::SPACE_2)
-                    .child(
-                        div()
-                            .flex()
-                            .w_full()
-                            .items_center()
-                            .gap(kit::SPACE_2)
-                            .text_role(TextRole::Label)
-                            .child(
-                                icons::icon(gpui::assets::IconName::SlidersHorizontal)
-                                    .text_color(theme.muted_foreground),
-                            )
-                            .child(text_line("nav-settings-text", Role::Label, settings_label)),
-                    )
-                    .on_click(cx.listener(|this, _, window, cx| {
+    fn sidebar_element(
+        &self,
+        mode: SidebarMode,
+        overlay: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let narrow = self.sidebar_narrow;
+        let shell = cx.weak_entity();
+        let props = SidebarProps {
+            mode,
+            overlay,
+            host: self.host,
+            selected_place: SidebarPlace::for_route(&self.shown.route),
+            cursor: self.sidebar_cursor,
+            meetings_count: self.shown.meetings_count,
+            review_count: self.shown.review_count,
+            review_count_error: self.shown.review_count_error.as_deref(),
+            index_upgrade_progress: self.shown.index_upgrade_progress,
+            setup_progress: self.shown.setup_progress,
+            in_capture: self.recording_control.read(cx).in_capture(),
+            sidebar_focus: &self.sidebar_focus,
+            sidebar_toggle_focus: &self.sidebar_toggle_focus,
+            sidebar_rows: &self.sidebar_rows,
+            record_slot: &self.sidebar_record_slot,
+            activity: &self.sidebar_activity,
+            on_toggle_sidebar: std::rc::Rc::new({
+                let shell = shell.clone();
+                move |window, cx| {
+                    let _ = shell.update(cx, |this, cx| this.toggle_sidebar(narrow, window, cx));
+                }
+            }),
+            on_select_place: std::rc::Rc::new({
+                let shell = shell.clone();
+                move |index, window, cx| {
+                    let _ =
+                        shell.update(cx, |this, cx| this.choose_section(index, false, window, cx));
+                }
+            }),
+            on_open_setup: std::rc::Rc::new({
+                let shell = shell.clone();
+                move |window, cx| {
+                    let _ = shell.update(cx, |this, cx| {
                         this.close_sidebar_overlay(window, cx);
-                        window.dispatch_action(Box::new(crate::menu::OpenSettings), cx);
-                    })),
-            )
+                        if let Err(error) = setup_window::show(&this.state, &this.deps, cx) {
+                            tracing::error!(%error, "cannot open the setup assistant");
+                        }
+                    });
+                }
+            }),
+            on_open_settings: std::rc::Rc::new(move |window, cx| {
+                let _ = shell.update(cx, |this, cx| {
+                    this.close_sidebar_overlay(window, cx);
+                    window.dispatch_action(Box::new(crate::menu::OpenSettings), cx);
+                });
+            }),
+        };
+        render_sidebar(props, window, cx).into_any_element()
     }
 
     fn close_sidebar_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1882,9 +1786,14 @@ impl MainWindow {
         }
     }
 
-    fn compact_toolbar_search(&self, window: &Window, cx: &App) -> bool {
+    fn compact_toolbar_search(&self, window: &Window, mode: SidebarMode) -> bool {
         let width = window.viewport_size().width / window.rem_size();
-        width < 58. || (width < 74. && self.recording_control.read(cx).in_capture())
+        let sidebar_rems = match mode {
+            SidebarMode::Full => SIDEBAR_FULL_WIDTH.0,
+            SidebarMode::Rail => SIDEBAR_RAIL_WIDTH.0,
+            SidebarMode::Hidden => 0.0,
+        };
+        (width - sidebar_rems) < 46.0
     }
 
     fn search_field(&self, inline: bool, cx: &Context<Self>) -> impl IntoElement {
@@ -1988,29 +1897,22 @@ impl MainWindow {
 
     fn toolbar(
         &self,
+        mode: SidebarMode,
         narrow: bool,
-        chrome: ToolbarChrome,
         window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
         let locale = i18n::locale(cx);
-        let sidebar_label = i18n::t_in(
-            locale,
-            if self.show_sidebar(narrow) {
-                Key::ShellSidebarHide
-            } else {
-                Key::ShellSidebarShow
-            },
-        );
-        let capturing = self.recording_control.read(cx).in_capture();
-        let inline_minimum = match (capturing, chrome) {
-            (true, ToolbarChrome::Unified) => 66.,
-            (true, _) => 62.,
-            (false, _) => 36.,
-        };
+        let theme = cx.theme();
         let width = window.viewport_size().width / window.rem_size();
-        let wrap = width < inline_minimum;
-        let compact_search = self.compact_toolbar_search(window, cx);
+        let sidebar_rems = match mode {
+            SidebarMode::Full => SIDEBAR_FULL_WIDTH.0,
+            SidebarMode::Rail => SIDEBAR_RAIL_WIDTH.0,
+            SidebarMode::Hidden => 0.0,
+        };
+        let main_width = (width - sidebar_rems).max(0.0);
+        let wrap = main_width < 32.0;
+        let compact_search = self.compact_toolbar_search(window, mode);
         let search_focus = self.toolbar_search.read(cx).focus_handle(cx);
         let show_search_row = compact_search
             && (matches!(self.shown.route, Route::Search { .. })
@@ -2019,21 +1921,24 @@ impl MainWindow {
                     .main_menu
                     .as_ref()
                     .is_some_and(|menu| menu.dispatches_from(&search_focus, cx)));
-        let sidebar = Button::new("toggle-sidebar")
-            .track_focus(&self.sidebar_toggle_focus)
-            .icon(icons::SIDEBAR)
-            .accessibility_label(sidebar_label)
-            .tooltip_with_action(
-                sidebar_label,
-                &crate::menu::ToggleSidebar,
-                Some("BroScribeMain"),
-            )
-            .ghost()
-            .on_click(
-                cx.listener(move |this, _, window, cx| this.toggle_sidebar(narrow, window, cx)),
-            );
+        let sidebar = (mode == SidebarMode::Hidden).then(|| {
+            let sidebar_label = i18n::t_in(locale, Key::ShellSidebarShow);
+            Button::new("toggle-sidebar")
+                .track_focus(&self.sidebar_toggle_focus)
+                .icon(icons::SIDEBAR)
+                .accessibility_label(sidebar_label)
+                .tooltip_with_action(
+                    sidebar_label,
+                    &crate::menu::ToggleSidebar,
+                    Some("BroScribeMain"),
+                )
+                .ghost()
+                .on_click(
+                    cx.listener(move |this, _, window, cx| this.toggle_sidebar(narrow, window, cx)),
+                )
+        });
         let label = self.toolbar_title(cx);
-        let search_in_navigation = wrap && width >= 28.;
+        let search_in_navigation = wrap && main_width >= 20.;
         let search_button = || {
             Button::new("toolbar-show-search")
                 .track_focus(&self.toolbar_search_button)
@@ -2049,8 +1954,6 @@ impl MainWindow {
                 )
                 .on_click(cx.listener(|this, _, window, cx| this.focus_toolbar_search(window, cx)))
         };
-        // When the actions do not fit beside the page's name, they move to
-        // a line of their own below it, whole, as in the narrow layout.
         let bar = div()
             .flex()
             .flex_wrap()
@@ -2058,15 +1961,10 @@ impl MainWindow {
             .min_w_0()
             .items_center()
             .gap(kit::SPACE_HALF)
-            .child(sidebar)
+            .children(sidebar)
             .child(self.history_button(false, cx))
             .child(self.history_button(true, cx))
             .child(
-                // The page's name keeps its width: it is a section's short
-                // name, and the actions after it wrap (or, narrower, move to
-                // their own row) before it would be cut. Left to shrink, it
-                // read "Meeti…" at Largest in a short window, and Search's
-                // disappeared.
                 div()
                     .flex_1()
                     .flex()
@@ -2095,7 +1993,7 @@ impl MainWindow {
                                 .min_w_0()
                                 .truncate()
                                 .text_role(TextRole::Caption)
-                                .text_color(cx.theme().muted_foreground),
+                                .text_color(theme.muted_foreground),
                             )
                         },
                     ),
@@ -2118,32 +2016,11 @@ impl MainWindow {
             .when(compact_search && !search_in_navigation, |end| {
                 end.child(search_button())
             })
-            .child(self.activity.render_toolbar(window, cx))
-            .child(crate::views::library::LibraryToolbar {
-                library: self.library.clone(),
-                hide_import: false,
-                hide_search: true,
-            })
-            .child(self.recording_control.clone())
             .when(!wrap, |end| end.children(self.main_menu_control(cx)));
         let (bar, extra) = if wrap {
             (bar, Some(end))
         } else {
             (bar.child(end.max_w_full()), None)
-        };
-        let navigation = if chrome == ToolbarChrome::Unified {
-            gpui::component::TitleBar::new()
-                .h_auto()
-                .min_h(gpui::rems(3.25))
-                .pr(kit::SPACE_4)
-                // When the actions take a line of their own below the
-                // page's name, room above and below for the focus rings.
-                .py(kit::SPACE_1)
-                .bg(brand::brand(cx).chrome)
-                .child(bar)
-                .into_any_element()
-        } else {
-            bar.into_any_element()
         };
         div()
             .id("main-toolbar")
@@ -2158,32 +2035,182 @@ impl MainWindow {
             .flex()
             .flex_col()
             .gap(kit::SPACE_1)
-            .bg(brand::brand(cx).chrome)
-            .when(chrome != ToolbarChrome::Unified, |bar| {
-                bar.px(kit::SPACE_4)
-                    .py(kit::SPACE_2)
-                    .border_b_1()
-                    .border_color(cx.theme().border)
-            })
+            .bg(theme.background)
+            .px(kit::SPACE_4)
+            .py(kit::SPACE_2)
+            .border_b_1()
+            .border_color(theme.border)
             .child(
                 div()
                     .debug_selector(|| "main-toolbar-navigation".into())
-                    .child(navigation),
+                    .child(bar.into_any_element()),
             )
-            .children(extra.map(|actions| {
-                actions.when(chrome == ToolbarChrome::Unified, |row| {
-                    row.px(kit::SPACE_4).pb(kit::SPACE_1)
-                })
-            }))
+            .children(extra)
             .when(show_search_row, |toolbar| {
-                toolbar.child(
-                    div()
-                        .when(chrome == ToolbarChrome::Unified, |row| {
-                            row.px(kit::SPACE_4).pb(kit::SPACE_2)
-                        })
-                        .child(self.search_field(false, cx)),
+                toolbar.child(self.search_field(false, cx))
+            })
+            .into_any_element()
+    }
+
+    fn app_banners(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        // On a short desk, reserve the height of one large action and its
+        // focus ring for notices, and give the rest to the page below them.
+        let height = window.viewport_size().height;
+        let rem = window.rem_size();
+        let banner_height = if height < rem * 30. {
+            kit::CONTROL_LG.to_pixels(rem) + 2. * kit::RING_OUTSET
+        } else {
+            height / 3.
+        };
+        let (recording_banner, recording_controls) =
+            self.recording_banners.read(cx).banner_presence(cx);
+        let update_banner = crate::views::update::UpdateView::shared(&self.state, cx)
+            .read(cx)
+            .banner_state(cx);
+        // Per the scroll-region rules, an area with controls never becomes a
+        // stop itself; when banners are text-only, it is a named text region.
+        let banner_controls = !self.recording_confirmation_results.is_empty()
+            || self.command_notice.is_some()
+            || recording_controls
+            || self.shown.setup_progress.is_some()
+            || update_banner
+                .as_ref()
+                .is_some_and(crate::views::update::UpdateBannerState::has_controls)
+            || self.library_index_banner.has_controls()
+            || self.shown.worker_notice.is_some()
+            || self.tray_notice.is_some();
+        let has_banners = banner_controls
+            || recording_banner
+            || update_banner.is_some()
+            || self.library_index_banner.is_shown();
+        let banners = kit::scroll_y("app-banners")
+            .debug_selector(|| "app-banners".into())
+            .when(!banner_controls, |el| {
+                el.text_region(i18n::t(Key::ShellRegionNotices, cx))
+            })
+            // Room for the focus ring the text region paints outside its edge.
+            .when(!banner_controls && has_banners, |el| el.m(kit::RING_OUTSET))
+            .flex()
+            .flex_col()
+            .flex_none()
+            .max_h(banner_height)
+            .when_some(
+                self.recording_confirmation_results.front().cloned(),
+                |shell, (title, result)| {
+                    let dismiss = Button::new("dismiss-meeting-write-result")
+                        .label(i18n::t(Key::CommonDismiss, cx))
+                        .ghost()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.recording_confirmation_results.pop_front();
+                            cx.notify();
+                        }));
+                    let copy = result.details.map(|details| {
+                        Button::new("copy-meeting-write-result")
+                            .label(i18n::t(Key::CommonCopyDetails, cx))
+                            .ghost()
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(details.clone()));
+                            })
+                            .into_any_element()
+                    });
+                    shell.child(kit::app_banner(
+                        "meeting-write-result",
+                        result.kind,
+                        title,
+                        result.words,
+                        std::iter::once(dismiss.into_any_element()).chain(copy),
+                        cx,
+                    ))
+                },
+            )
+            .when_some(self.command_notice.clone(), |shell, notice| {
+                let (title, detail) = notice.render_texts(cx);
+                shell.child(
+                    kit::app_banner(
+                        "command-notice",
+                        kit::StatusKind::Failed,
+                        title,
+                        detail,
+                        [Button::new("dismiss-command-notice")
+                            .label(i18n::t(Key::CommonDismiss, cx))
+                            .ghost()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.command_notice = None;
+                                cx.notify();
+                            }))
+                            .into_any_element()],
+                        cx,
+                    )
+                    .id("command-notice-banner")
+                    // Leave room either side for floating Recording controls.
+                    .max_w(gpui::rems(32.))
+                    .mx_auto()
+                    .debug_selector(|| "command-notice-banner".into()),
                 )
             })
+            .child(self.recording_banners.clone())
+            .when_some(self.shown.setup_progress, |el, completed| {
+                let completed_text = completed.to_string();
+                let total_text = setup::ESSENTIAL_SETUP_COUNT.to_string();
+                el.child(
+                    kit::banner(
+                        "setup-banner",
+                        kit::StatusKind::Attention,
+                        Role::Status,
+                        i18n::fmt(
+                            Key::ShellSetupUnfinished,
+                            &[("completed", &completed_text), ("total", &total_text)],
+                            cx,
+                        ),
+                        cx,
+                    )
+                    .child(
+                        Button::new("finish-setup")
+                            .label(i18n::t(Key::ShellSetupFinish, cx))
+                            .ghost()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Err(error) = setup_window::show(&this.state, &this.deps, cx)
+                                {
+                                    tracing::error!(%error, "cannot open the setup assistant");
+                                }
+                            })),
+                    ),
+                )
+            })
+            .child(crate::views::update::UpdateBanner(
+                crate::views::update::UpdateView::shared(&self.state, cx),
+            ))
+            .child(crate::views::library::IndexBanner(self.library.clone()))
+            .children(self.processing_notice(cx))
+            .when_some(self.tray_notice, |shell, kind| {
+                shell.child(
+                    kit::banner(
+                        kind.id(),
+                        kit::StatusKind::Info,
+                        Role::Note,
+                        i18n::t(kind.key(), cx),
+                        cx,
+                    )
+                    .child(
+                        Button::new("dismiss-tray-notice")
+                            .label(i18n::t(Key::CommonDismiss, cx))
+                            .ghost()
+                            .self_start()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.tray_notice = None;
+                                cx.notify();
+                            })),
+                    ),
+                )
+            });
+        div()
+            .tab_index(1)
+            .tab_stop(false)
+            .tab_group()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .child(banners)
             .into_any_element()
     }
 
@@ -2497,6 +2524,7 @@ impl Render for MainWindow {
                             }
                         }
                     }
+                    this.sync_sidebar_targets(cx);
                     this.sync_route(window, cx);
                     // Presentation is synchronous. Leave the head in place
                     // while the meeting is loading or has a write in flight.
@@ -2518,104 +2546,190 @@ impl Render for MainWindow {
         // Reading size can change without a window resize.
         self.sync_pane_layout(window, cx);
         self.publish_menu(window, cx);
-        let narrow = self.pane_layout != PaneLayout::Wide;
         let navigation = self.shows_navigation();
+        let width_rems = window.viewport_size().width / window.rem_size();
+        let (sidebar_mode, sidebar_overlay) = SidebarMode::resolve(
+            width_rems,
+            self.sidebar_visible,
+            self.sidebar_open_narrow,
+            navigation,
+        );
         // A platform drag end invalidates the window even when the pointer is
         // no longer over a hitbox (for example, another app took the drag).
         if self.import_drop.is_some() && !cx.has_active_drag() {
             self.import_drop = None;
             self.import_drag_paths.clear();
         }
+        let chrome = ToolbarChrome::for_window(self.host, chrome::client_decorated(window));
+        let top_bar = if !navigation {
+            Some(self.identify_toolbar(chrome, window, cx))
+        } else if macos_top_titlebar_needed(
+            self.host,
+            window.is_fullscreen(),
+            sidebar_mode,
+            sidebar_overlay,
+            navigation,
+        ) {
+            let min_height = px(50.).max(gpui::rems(2.25).to_pixels(window.rem_size()));
+            Some(
+                gpui::component::TitleBar::new()
+                    .border_b_0()
+                    .h_auto()
+                    .min_h(min_height)
+                    .bg(brand::brand(cx).chrome)
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
+        let toolbar =
+            navigation.then(|| self.toolbar(sidebar_mode, self.sidebar_narrow, window, cx));
+        let banners = self.app_banners(window, cx);
+        let docked_sidebar =
+            (navigation && !sidebar_overlay && sidebar_mode != SidebarMode::Hidden)
+                .then(|| self.sidebar_element(sidebar_mode, false, window, cx));
+        let overlay_sidebar = (navigation && sidebar_overlay)
+            .then(|| self.sidebar_element(SidebarMode::Full, true, window, cx));
         let theme = cx.theme();
         let content = self.content(cx);
-        let body = div().flex().flex_col().w_full().h_full().min_w_0().child(
-            div()
-                .id("content-area")
-                .track_focus(&self.content_focus)
-                .tab_index(3)
-                .tab_group()
-                .when(self.meeting.is_some(), |area| {
-                    area.role(Role::Main)
-                        .aria_label(i18n::t(Key::NavMeeting, cx))
-                })
-                .when(
-                    matches!(
-                        self.shown.route,
-                        Route::Today
-                            | Route::Actions
-                            | Route::Activity
-                            | Route::Live
-                            | Route::Import
-                            | Route::Dictation
-                    ),
-                    |area| {
+        let body = self
+            .activity
+            .track_content(div(), cx)
+            .flex()
+            .flex_col()
+            .flex_1()
+            .w_full()
+            .min_w_0()
+            .min_h_0()
+            .child(
+                div()
+                    .id("content-area")
+                    .track_focus(&self.content_focus)
+                    .tab_index(3)
+                    .tab_group()
+                    .when(self.meeting.is_some(), |area| {
                         area.role(Role::Main)
-                            .aria_label(history_destination_in(&self.shown.route, i18n::locale(cx)))
-                    },
-                )
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h_0()
-                .relative()
-                .child(content)
-                .when_some(self.import_drop, |area, accepted| {
-                    area.child(
-                        div()
-                            .absolute()
-                            .inset_2()
-                            .flex()
-                            .justify_center()
-                            .items_center()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .items_center()
-                                    .gap_1()
-                                    .p_4()
-                                    .rounded_lg()
-                                    .border_2()
-                                    .border_color(theme.foreground)
-                                    .bg(theme.popover)
-                                    .child(if accepted {
-                                        text_line(
-                                            "drop-hint-title",
-                                            Role::Status,
-                                            i18n::t(Key::ShellDropTitle, cx),
-                                        )
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    } else {
-                                        kit::status_line(
-                                            "drop-hint-title",
-                                            kit::StatusKind::Failed,
-                                            i18n::t(Key::ShellDropRejected, cx),
-                                            cx,
-                                        )
-                                    })
-                                    .when(accepted, |card| {
-                                        card.child(
-                                            text_line(
-                                                "drop-hint-body",
-                                                Role::Label,
-                                                i18n::t(Key::ShellDropBody, cx),
-                                            )
-                                            .text_role(TextRole::Label)
-                                            .text_color(theme.muted_foreground),
-                                        )
-                                    }),
-                            ),
+                            .aria_label(i18n::t(Key::NavMeeting, cx))
+                    })
+                    .when(
+                        matches!(
+                            self.shown.route,
+                            Route::Today
+                                | Route::Actions
+                                | Route::Activity
+                                | Route::Live
+                                | Route::Import
+                                | Route::Dictation
+                        ),
+                        |area| {
+                            area.role(Role::Main).aria_label(history_destination_in(
+                                &self.shown.route,
+                                i18n::locale(cx),
+                            ))
+                        },
                     )
-                }),
-        );
-        let sidebar = (navigation && self.show_sidebar(narrow)).then(|| {
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .relative()
+                    .child(content)
+                    .when_some(self.import_drop, |area, accepted| {
+                        area.child(
+                            div()
+                                .absolute()
+                                .inset_2()
+                                .flex()
+                                .justify_center()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .items_center()
+                                        .gap_1()
+                                        .p_4()
+                                        .rounded_lg()
+                                        .border_2()
+                                        .border_color(theme.foreground)
+                                        .bg(theme.popover)
+                                        .child(if accepted {
+                                            text_line(
+                                                "drop-hint-title",
+                                                Role::Status,
+                                                i18n::t(Key::ShellDropTitle, cx),
+                                            )
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        } else {
+                                            kit::status_line(
+                                                "drop-hint-title",
+                                                kit::StatusKind::Failed,
+                                                i18n::t(Key::ShellDropRejected, cx),
+                                                cx,
+                                            )
+                                        })
+                                        .when(accepted, |card| {
+                                            card.child(
+                                                text_line(
+                                                    "drop-hint-body",
+                                                    Role::Label,
+                                                    i18n::t(Key::ShellDropBody, cx),
+                                                )
+                                                .text_role(TextRole::Label)
+                                                .text_color(theme.muted_foreground),
+                                            )
+                                        }),
+                                ),
+                        )
+                    }),
+            );
+        let has_left_strip = navigation
+            && ((sidebar_mode != SidebarMode::Hidden && !sidebar_overlay)
+                || (sidebar_overlay && self.sidebar_visible));
+        let main_card = div()
+            .id("main-card-gutter")
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .h_full()
+            .when(has_left_strip, |el| el.py(kit::SPACE_2).pr(kit::SPACE_2))
+            .when(!has_left_strip, |el| el.p(kit::SPACE_2))
+            .child(
+                div()
+                    .id("main-inset-card")
+                    .debug_selector(|| "main-inset-card".into())
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .bg(theme.background)
+                    .rounded(kit::RADIUS_INSET)
+                    .border_1()
+                    .border_color(theme.border)
+                    .overflow_hidden()
+                    .children(toolbar)
+                    .child(banners)
+                    .child(body),
+            );
+        let sidebar_width = if sidebar_mode == SidebarMode::Rail {
+            SIDEBAR_RAIL_WIDTH
+        } else {
+            SIDEBAR_FULL_WIDTH
+        };
+        let sidebar_column = docked_sidebar.map(|sidebar| {
             div()
                 .id("sidebar-pane")
                 .flex_none()
                 .h_full()
-                .w(SIDEBAR_WIDTH)
+                .w(sidebar_width)
                 .max_w_full()
-                .child(self.sidebar(window, cx))
+                .child(sidebar)
+        });
+        let rail_spacer = (navigation && sidebar_overlay && self.sidebar_visible).then(|| {
+            div()
+                .id("sidebar-rail-spacer")
+                .flex_none()
+                .h_full()
+                .w(SIDEBAR_RAIL_WIDTH)
         });
         let panes = div()
             .id("main-panes")
@@ -2623,32 +2737,33 @@ impl Render for MainWindow {
             .size_full()
             .flex()
             // Keep the sidebar before the content in focus order, including as an overlay.
-            .when(!narrow, |panes| panes.children(sidebar))
-            .child(div().flex_1().min_w_0().min_h_0().child(body));
-        let panes = panes.when(navigation && narrow && self.sidebar_open_narrow, |panes| {
-            panes.child(
-                div()
-                    .id("sidebar-overlay")
-                    .absolute()
-                    .inset_0()
-                    .occlude()
-                    .on_click(cx.listener(|this, event: &gpui::ClickEvent, window, cx| {
-                        if event.position().x >= window.rem_size() * 12.5 {
-                            this.close_sidebar_overlay(window, cx);
-                        }
-                    }))
-                    .child(
-                        div()
-                            .id("sidebar-overlay-panel")
-                            .h_full()
-                            .w(SIDEBAR_WIDTH)
-                            .max_w_full()
-                            .occlude()
-                            .shadow_lg()
-                            .child(self.sidebar(window, cx)),
-                    ),
-            )
-        });
+            .children(sidebar_column)
+            .children(rail_spacer)
+            .child(main_card)
+            .when_some(overlay_sidebar, |panes, overlay_panel| {
+                panes.child(
+                    div()
+                        .id("sidebar-overlay")
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .on_click(cx.listener(|this, event: &gpui::ClickEvent, window, cx| {
+                            if event.position().x >= window.rem_size() * SIDEBAR_FULL_WIDTH.0 {
+                                this.close_sidebar_overlay(window, cx);
+                            }
+                        }))
+                        .child(
+                            div()
+                                .id("sidebar-overlay-panel")
+                                .h_full()
+                                .w(SIDEBAR_FULL_WIDTH)
+                                .max_w_full()
+                                .occlude()
+                                .shadow_lg()
+                                .child(overlay_panel),
+                        ),
+                )
+            });
         let shell = div()
             .id("main-window")
             .text_role(TextRole::Body)
@@ -2660,12 +2775,6 @@ impl Render for MainWindow {
             .bg(brand::brand(cx).chrome)
             .text_color(theme.foreground)
             .child(panes);
-        let chrome = ToolbarChrome::for_window(self.host, chrome::client_decorated(window));
-        let toolbar = if navigation {
-            self.toolbar(narrow, chrome, window, cx)
-        } else {
-            self.identify_toolbar(chrome, window, cx)
-        };
         use crate::menu::*;
         let layout = div()
             .size_full()
@@ -2855,7 +2964,8 @@ impl Render for MainWindow {
                 }),
             )
             .on_action(
-                cx.listener(move |this, _: &crate::menu::ToggleSidebar, window, cx| {
+                cx.listener(|this, _: &crate::menu::ToggleSidebar, window, cx| {
+                    let narrow = this.sidebar_narrow;
                     if this.shows_navigation() {
                         this.toggle_sidebar(narrow, window, cx);
                     } else {
@@ -2863,6 +2973,7 @@ impl Render for MainWindow {
                         if this.show_sidebar(narrow) {
                             let focus = this.sidebar_rows[this.sidebar_cursor].clone();
                             window.on_next_frame(move |window, cx| focus.focus(window, cx));
+                            this.sync_sidebar_targets(cx);
                             cx.notify();
                         } else {
                             this.toggle_sidebar(narrow, window, cx);
@@ -2912,192 +3023,11 @@ impl Render for MainWindow {
                     window.prevent_default();
                 }
             }));
-        // On a short desk, reserve the height of one large action and its
-        // focus ring for notices, and give the rest to the page below them.
-        let height = window.viewport_size().height;
-        let rem = window.rem_size();
-        let banner_height = if height < rem * 30. {
-            kit::CONTROL_LG.to_pixels(rem) + 2. * kit::RING_OUTSET
-        } else {
-            height / 3.
-        };
-        let (recording_banner, recording_controls) =
-            self.recording_banners.read(cx).banner_presence(cx);
-        let update_banner = crate::views::update::UpdateView::shared(&self.state, cx)
-            .read(cx)
-            .banner_state(cx);
-        // Per the scroll-region rules, an area with controls never becomes a
-        // stop itself; when banners are text-only, it is a named text region.
-        let banner_controls = !self.recording_confirmation_results.is_empty()
-            || self.command_notice.is_some()
-            || recording_controls
-            || self.shown.setup_progress.is_some()
-            || update_banner
-                .as_ref()
-                .is_some_and(crate::views::update::UpdateBannerState::has_controls)
-            || self.library_index_banner.has_controls()
-            || self.shown.worker_notice.is_some()
-            || self.tray_notice.is_some();
-        let has_banners = banner_controls
-            || recording_banner
-            || update_banner.is_some()
-            || self.library_index_banner.is_shown();
-        let body = self
-            .activity
-            .track_content(div(), cx)
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .child(
-                kit::scroll_y("app-banners")
-                    .debug_selector(|| "app-banners".into())
-                    .when(!banner_controls, |el| {
-                        el.text_region(i18n::t(Key::ShellRegionNotices, cx))
-                    })
-                    // Room for the focus ring the text region paints outside its edge.
-                    .when(!banner_controls && has_banners, |el| el.m(kit::RING_OUTSET))
-                    .flex()
-                    .flex_col()
-                    .flex_none()
-                    .max_h(banner_height)
-                    .when_some(
-                        self.recording_confirmation_results.front().cloned(),
-                        |shell, (title, result)| {
-                            let dismiss = Button::new("dismiss-meeting-write-result")
-                                .label(i18n::t(Key::CommonDismiss, cx))
-                                .ghost()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.recording_confirmation_results.pop_front();
-                                    cx.notify();
-                                }));
-                            let copy = result.details.map(|details| {
-                                Button::new("copy-meeting-write-result")
-                                    .label(i18n::t(Key::CommonCopyDetails, cx))
-                                    .ghost()
-                                    .on_click(move |_, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            details.clone(),
-                                        ));
-                                    })
-                                    .into_any_element()
-                            });
-                            shell.child(kit::app_banner(
-                                "meeting-write-result",
-                                result.kind,
-                                title,
-                                result.words,
-                                std::iter::once(dismiss.into_any_element()).chain(copy),
-                                cx,
-                            ))
-                        },
-                    )
-                    .when_some(self.command_notice.clone(), |shell, notice| {
-                        let (title, detail) = notice.render_texts(cx);
-                        shell.child(
-                            kit::app_banner(
-                                "command-notice",
-                                kit::StatusKind::Failed,
-                                title,
-                                detail,
-                                [Button::new("dismiss-command-notice")
-                                    .label(i18n::t(Key::CommonDismiss, cx))
-                                    .ghost()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.command_notice = None;
-                                        cx.notify();
-                                    }))
-                                    .into_any_element()],
-                                cx,
-                            )
-                            .id("command-notice-banner")
-                            // Leave room either side for floating Recording controls.
-                            .max_w(gpui::rems(32.))
-                            .mx_auto()
-                            .debug_selector(|| "command-notice-banner".into()),
-                        )
-                    })
-                    .child(self.recording_banners.clone())
-                    .when_some(self.shown.setup_progress, |el, completed| {
-                        let completed_text = completed.to_string();
-                        let total_text = setup::ESSENTIAL_SETUP_COUNT.to_string();
-                        el.child(
-                            kit::banner(
-                                "setup-banner",
-                                kit::StatusKind::Attention,
-                                Role::Status,
-                                i18n::fmt(
-                                    Key::ShellSetupUnfinished,
-                                    &[("completed", &completed_text), ("total", &total_text)],
-                                    cx,
-                                ),
-                                cx,
-                            )
-                            .child(
-                                Button::new("finish-setup")
-                                    .label(i18n::t(Key::ShellSetupFinish, cx))
-                                    .ghost()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Err(error) =
-                                        setup_window::show(&this.state, &this.deps, cx)
-                                    {
-                                        tracing::error!(%error, "cannot open the setup assistant");
-                                    }
-                                })),
-                            ),
-                        )
-                    })
-                    .child(crate::views::update::UpdateBanner(
-                        crate::views::update::UpdateView::shared(&self.state, cx),
-                    ))
-                    .child(crate::views::library::IndexBanner(self.library.clone()))
-                    .children(self.processing_notice(cx))
-                    .when_some(self.tray_notice, |shell, kind| {
-                        shell.child(
-                            kit::banner(
-                                kind.id(),
-                                kit::StatusKind::Info,
-                                Role::Note,
-                                i18n::t(kind.key(), cx),
-                                cx,
-                            )
-                            .child(
-                                Button::new("dismiss-tray-notice")
-                                    .label(i18n::t(Key::CommonDismiss, cx))
-                                    .ghost()
-                                    .self_start()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.tray_notice = None;
-                                        cx.notify();
-                                    })),
-                            ),
-                        )
-                    })
-                    .map(|banners| {
-                        div()
-                            .tab_index(1)
-                            .tab_stop(false)
-                            .tab_group()
-                            .flex()
-                            .flex_col()
-                            .flex_none()
-                            .child(banners)
-                    }),
-            )
-            .child(shell);
+        let layout = layout.children(top_bar).child(shell);
         if chrome == ToolbarChrome::Client {
-            layout.child(chrome::framed(
-                self.window_title_text(cx),
-                div()
-                    .size_full()
-                    .flex()
-                    .flex_col()
-                    .child(toolbar)
-                    .child(body),
-                window,
-            ))
+            chrome::framed(self.window_title_text(cx), layout, window)
         } else {
-            layout.child(toolbar).child(body)
+            layout.into_any_element()
         }
     }
 }
@@ -3816,6 +3746,7 @@ pub fn main_window_command(
                                     }
                                 }
                                 SidebarPlace::Today => this.content_focus.focus(window, cx),
+                                _ => {}
                             }
                         });
                     });
