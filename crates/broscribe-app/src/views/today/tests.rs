@@ -114,7 +114,7 @@ mod cases {
         config.set_review_min_speech_s(2.0).unwrap();
         let rows = LibraryRows::read(&lib, &config, true).unwrap();
         assert_eq!(rows.review.len(), 1);
-        assert_eq!(rows.review[0].title, "1 voice to name");
+        assert_eq!(rows.review[0].title, "1 speaker to check");
         for recent in &rows.recent {
             assert_eq!(recent.hit.row.unnamed_voice_count, Some(1));
             assert_eq!(recent.hit.row.short_voice_count, Some(0));
@@ -544,10 +544,23 @@ mod cases {
             daemon.panel.access = permission_granted();
         });
         state.update(cx, |state, cx| {
-            state.set_config(saved, cx);
+            state.set_config(saved.clone(), cx);
             state.attach_daemon(daemon, cx);
             state.refresh_review_count(cx);
         });
+        let rows = LibraryRows::read(&library, &saved, true).unwrap();
+        assert_eq!(
+            rows.review
+                .iter()
+                .map(|r| r.title.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Is this Robin Example?", "2 speakers to check"]
+        );
+        assert_eq!(rows.recent[0].hit.row.unnamed_voice_count, Some(2));
+        assert_eq!(
+            broscribe_core::ops::meeting_needs_names_count(&library, &saved, &meeting).unwrap(),
+            2
+        );
         let (width, height) = (pixels(1440.), pixels(900.));
         let handle = cx.open_window(gpui::size(width, height), |window, cx| {
             let main = cx.new(|cx| {
@@ -570,7 +583,7 @@ mod cases {
             let tree = a11y_tree::draw_and_read(window, cx);
             assert_eq!(
                 tree.read(tree.find("today-review-row-1")),
-                ("Label", "1 voice to name")
+                ("Label", "2 speakers to check")
             );
             tree.find("today-review-action-0");
             tree.find("today-review-action-1");

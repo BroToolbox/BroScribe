@@ -233,7 +233,8 @@ fn review_needs(work: ops::ReviewWork) -> Vec<ReviewNeed> {
                 detail: Some(title.to_owned()),
                 destination: ReviewDestination::Identify(item.meeting_id.clone()),
             });
-        } else if entry.needs_name() {
+        }
+        if entry.needs_name() {
             voices
                 .entry(item.meeting_id.clone())
                 .or_insert((title, 0))
@@ -247,7 +248,7 @@ fn review_needs(work: ops::ReviewWork) -> Vec<ReviewNeed> {
             .into_iter()
             .take(1)
             .map(|(id, (title, count))| ReviewNeed {
-                title: format!("{} to name", plural(count, "voice")),
+                title: broscribe_core::ops::speakers_to_check(count),
                 detail: Some(title.to_owned()),
                 destination: ReviewDestination::Identify(id),
             }),

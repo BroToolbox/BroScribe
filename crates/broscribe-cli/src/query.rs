@@ -295,8 +295,9 @@ pub(crate) fn template_hits(
 
 /// The export of `export` and `export_meeting`: `include` names sections
 /// (`transcript`, `summary`, `decisions`, `actions`, `notes`, `template:<id>`);
-/// empty means every section the meeting has. `srt` is the transcript as
-/// timed cues: only `transcript` may be named, and `timestamps` is ignored.
+/// empty means every section the meeting has except private Saved Notes
+/// (`notes_body`), which require `include: ["notes"]`. `srt` is the transcript
+/// as timed cues: only `transcript` may be named, and `timestamps` is ignored.
 pub(crate) fn export_doc(
     lib: &Library,
     meeting: &MeetingId,
@@ -304,10 +305,11 @@ pub(crate) fn export_doc(
     format: ExportFormat,
     timestamps: bool,
 ) -> Result<ExportDoc> {
-    let m = lib.load_meeting(meeting)?;
+    let mut m = lib.load_meeting(meeting)?;
     let sections = if include.is_empty() && format == ExportFormat::Srt {
         vec![ExportSection::Transcript]
     } else if include.is_empty() {
+        m.notes_body = None;
         export::available_sections(&m)
     } else {
         include

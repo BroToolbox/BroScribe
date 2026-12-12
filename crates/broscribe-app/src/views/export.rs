@@ -53,7 +53,8 @@ pub struct SectionChoice {
 }
 
 /// The sections of `meeting`: transcript, summary, decisions, action items,
-/// then each template result; every available one checked.
+/// bookmarks/notes, then each template result; available sections are checked
+/// except `Notes` when private Saved Notes (`notes_body`) are set.
 pub fn section_choices(meeting: &Meeting) -> Vec<SectionChoice> {
     let available = available_sections(meeting);
     let enrichment_stale = meeting.enrichment.is_some() && ops::enrichment_is_stale(meeting);
@@ -90,12 +91,13 @@ pub fn section_choices(meeting: &Meeting) -> Vec<SectionChoice> {
     out.into_iter()
         .map(|(section, label, stale)| {
             let has = available.contains(&section);
+            let checked = has && (section != ExportSection::Notes || meeting.notes_body.is_none());
             SectionChoice {
                 section,
                 label,
                 available: has,
                 stale: has && stale,
-                checked: has,
+                checked,
             }
         })
         .collect()
@@ -827,5 +829,22 @@ mod tests {
                 Some(dir.path().canonicalize().unwrap())
             )
         });
+    }
+
+    #[test]
+    fn notes_section_with_saved_notes_is_available_but_not_checked_by_default() {
+        let mut meeting = Meeting::new(
+            MeetingId::random(),
+            broscribe_core::schema::Source::Import,
+            broscribe_core::schema::now(),
+        );
+        meeting.notes_body = Some("Private saved note".into());
+        let choices = section_choices(&meeting);
+        let notes = choices
+            .iter()
+            .find(|c| c.section == ExportSection::Notes)
+            .unwrap();
+        assert!(notes.available);
+        assert!(!notes.checked);
     }
 }

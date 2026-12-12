@@ -2260,7 +2260,7 @@ mod tests {
             let (role, name) = tree.read(tree.find("library-meeting-1"));
             assert_eq!(role, "ListBoxOption");
             assert!(
-                name.contains("1 voice to name, Participants: Nori Example"),
+                name.contains("1 speaker to check, Participants: Nori Example"),
                 "{name}"
             );
             assert_eq!(

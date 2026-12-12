@@ -131,9 +131,11 @@ pub struct ExportDoc {
 }
 
 /// The sections `meeting` can export, in output order: summary, decisions
-/// and action items when the enrichment has them, each template result,
-/// then the transcript when it has lines. The export form offers these and
-/// checks them all by default.
+/// and action items when the enrichment has them, notes when bookmarks,
+/// timed notes or Saved Notes are present, each template result, then the
+/// transcript when it has lines. Implicit/default callers (`export_doc`
+/// without `include`) clear Saved Notes beforehand so they export only
+/// when `notes` is requested explicitly.
 pub fn available_sections(meeting: &Meeting) -> Vec<ExportSection> {
     let mut out = Vec::new();
     if let Some(e) = &meeting.enrichment {

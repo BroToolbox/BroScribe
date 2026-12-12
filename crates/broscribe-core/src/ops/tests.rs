@@ -7759,8 +7759,8 @@ fn assert_counts_agree(lib: &Library, config: &Config, expected: &[(&str, usize)
     let library = library_review_speaker_counts(lib, config).unwrap();
     assert_eq!(library.per_meeting, expected);
     assert_eq!(library.total, expected.values().sum::<usize>());
-    assert_eq!(queue_counts(lib, config), expected);
     if Index::path(lib.root()).exists() {
+        assert_eq!(queue_counts(lib, config), expected);
         assert_eq!(review_naming_counts(lib, config).unwrap(), expected);
     }
     for id in lib.list_meeting_ids().unwrap() {
@@ -7813,10 +7813,39 @@ fn every_speaker_count_surface_agrees() {
     config.set_review_min_speech_s(0.0).unwrap();
     assert_counts_agree(&lib, &config, &[(MA, 4), (MB, 4), (MC, 2)]);
 
-    // Without an index every surface falls back to the saved meetings.
+    // Recurring 2s voice centroids across two meetings sum to 4s >= 3s and stay
+    // promoted across indexed reads, index removal, and index rebuild.
+    let recurring_a = {
+        let mut m = meeting(MD, 13, vec![spk(1, Some(basis(0)))]);
+        m.speakers[0].talk_s = 2.0;
+        m
+    };
+    let recurring_b = {
+        let mut m = meeting(ME, 14, vec![spk(1, Some(basis(0)))]);
+        m.speakers[0].talk_s = 2.0;
+        m
+    };
+    lib.write(|tx| {
+        let index = Index::open(tx.root())?;
+        let mut index = index;
+        for m in [&recurring_a, &recurring_b] {
+            tx.create_meeting_dir(m)?;
+            tx.save_meeting(m)?;
+            index.upsert_meeting(tx, m)?;
+        }
+        Ok(())
+    })
+    .unwrap();
     config.set_review_min_speech_s(3.0).unwrap();
+    let expected_with_recurring = [(MA, 3), (MB, 3), (MC, 1), (MD, 1), (ME, 1)];
+    assert_counts_agree(&lib, &config, &expected_with_recurring);
+
+    // Without an index every surface falls back to the saved meetings and keeps recurring promotion.
     fs::remove_dir_all(Index::path(lib.root()).parent().unwrap()).unwrap();
-    let counts = library_review_speaker_counts(&lib, &config).unwrap();
-    assert_eq!(counts.total, 7);
-    assert_eq!(counts.per_meeting.len(), 3);
+    assert!(!Index::path(lib.root()).exists());
+    assert_counts_agree(&lib, &config, &expected_with_recurring);
+
+    // After rebuilding the index, every surface still reports the exact same counts.
+    lib.write(|tx| Index::rebuild(tx)).unwrap();
+    assert_counts_agree(&lib, &config, &expected_with_recurring);
 }

@@ -3538,7 +3538,8 @@ fn inline_single_use_defs(root: &mut serde_json::Map<String, Value>) {
     }
 }
 
-/// The rendered `meeting.md` of a `meeting://<id>/transcript.md` URI.
+/// The rendered `meeting.md` of a `meeting://<id>/transcript.md` URI, omitting
+/// private Saved Notes (`notes_body`, which require an explicit read/export).
 fn read_transcript_resource(lib: &Library, uri: &str) -> Result<String> {
     let id = uri
         .strip_prefix(URI_PREFIX)
@@ -3548,7 +3549,8 @@ fn read_transcript_resource(lib: &Library, uri: &str) -> Result<String> {
                 "unknown resource {uri:?} (expected {URI_TEMPLATE})"
             ))
         })?;
-    let meeting = lib.load_meeting(&meeting_id(id)?)?;
+    let mut meeting = lib.load_meeting(&meeting_id(id)?)?;
+    meeting.notes_body = None;
     render::render_meeting_md(&meeting, &lib.people_lookup()?)
 }
 

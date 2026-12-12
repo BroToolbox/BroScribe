@@ -525,14 +525,126 @@ fn srt_cues_never_overlap_when_segments_do() {
         assert!(*start >= previous_end && end > start, "{found:?}");
         previous_end = *end;
     }
-    // The first segment keeps its span; the one it overlaps starts as it ends.
+    // The overlapping segment stays on time by clamping the preceding cue's end.
     let long = found.iter().find(|c| c.2[0].ends_with("long one")).unwrap();
-    assert_eq!((long.0, long.1), (0, 6_000));
+    assert_eq!((long.0, long.1), (1_000, 4_000));
     let over = found
         .iter()
         .find(|c| c.2[0].ends_with("overlapping"))
         .unwrap();
-    assert_eq!((over.0, over.1), (6_000, 9_000));
+    assert_eq!((over.0, over.1), (4_000, 5_000));
+}
+
+#[test]
+fn srt_clamps_long_segment_cue_for_overlapping_short_interjection() {
+    let mut m = meeting();
+    let (text, words) = timed_words(0.0, 1.0, 30);
+    m.segments = vec![
+        segment(0, 1, 0.0, 30.0, &text, words),
+        segment(1, 2, 10.0, 10.8, "Yeah.", vec![]),
+    ];
+    let found = cues(&srt(&m));
+    let mut previous_end = 0;
+    for (start, end, _) in &found {
+        assert!(*start >= previous_end && end > start, "{found:?}");
+        previous_end = *end;
+    }
+    let yeah_idx = found
+        .iter()
+        .position(|c| c.2.iter().any(|l| l.contains("Yeah.")))
+        .unwrap();
+    assert_eq!((found[yeah_idx].0, found[yeah_idx].1), (10_000, 10_800));
+    assert_eq!(found[yeah_idx - 1].1, 10_000);
+}
+
+#[test]
+fn srt_never_emits_orphan_label_cue_for_slow_first_word_or_long_speaker_name() {
+    let mut m = meeting();
+    m.segments = vec![segment(0, 1, 10.0, 18.0, "Hello.", vec![])];
+    let found = cues(&srt(&m));
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!((found[0].0, found[0].1), (10_000, 18_000));
+    assert_eq!(found[0].2, ["Ana Example: Hello."]);
+
+    // Multi-word speaker name wider than 42 chars must stay attached to its spoken text.
+    let long_id = PersonId::parse("p-c3c3c3").unwrap();
+    let long_person = Person::new(
+        long_id.clone(),
+        "Prof. Dr. Bartholomew-Wellington-Smythe-Jones",
+    );
+    let mut m2 = meeting();
+    m2.speakers[0].person_id = Some(long_id);
+    m2.speakers[0].assignment = crate::schema::Assignment::Confirmed;
+    m2.segments = vec![segment(0, 1, 1.0, 3.0, "Hello. World.", vec![])];
+    let doc = crate::export::render_export(
+        &m2,
+        &PeopleLookup::new([long_person]),
+        &[crate::export::ExportSection::Transcript],
+        crate::export::ExportFormat::Srt,
+        true,
+    )
+    .unwrap()
+    .content;
+    let found2 = cues(&doc);
+    assert_eq!(found2.len(), 1, "{found2:?}");
+    assert_eq!(
+        found2[0].2,
+        [
+            "Prof. Dr. Bartholomew-Wellington-Smythe-Jones:",
+            "Hello. World."
+        ]
+    );
+}
+
+#[test]
+fn srt_subdivides_oversized_ascii_and_unspaced_cjk_tokens() {
+    // 100-char unbroken ASCII token over 20s must split across <=7s cues and <=42-char lines.
+    let mut m = meeting();
+    let ascii = "x".repeat(100);
+    m.segments = vec![segment(0, 1, 0.0, 20.0, &ascii, vec![])];
+    let found = cues(&srt(&m));
+    assert!(found.len() >= 2, "{found:?}");
+    assert!(found[0].2.join(" ").contains(&ascii[..20]), "{found:?}");
+    for (start, end, lines) in &found {
+        assert!(*end - *start <= 7_000, "{start}..{end} {lines:?}");
+        assert!(lines.len() <= 2);
+        assert!(lines.iter().all(|l| l.chars().count() <= 42), "{lines:?}");
+    }
+    let joined_ascii: String = found
+        .iter()
+        .flat_map(|c| c.2.iter())
+        .map(|l| {
+            l.strip_prefix("Ana Example:")
+                .map(str::trim_start)
+                .unwrap_or(l)
+        })
+        .collect::<Vec<_>>()
+        .concat();
+    assert_eq!(joined_ascii, ascii);
+
+    // 90-char unspaced CJK sentence over 12s stays Unicode-safe and within limits.
+    let cjk = "今日議論された計画来週月曜日までに各担当者が確認して共有する予定です".repeat(3);
+    assert!(cjk.chars().count() > 90);
+    let mut m2 = meeting();
+    m2.segments = vec![segment(0, 1, 0.0, 12.0, &cjk, vec![])];
+    let found_cjk = cues(&srt(&m2));
+    assert!(found_cjk.len() >= 2, "{found_cjk:?}");
+    for (start, end, lines) in &found_cjk {
+        assert!(*end - *start <= 7_000, "{start}..{end} {lines:?}");
+        assert!(lines.len() <= 2);
+        assert!(lines.iter().all(|l| l.chars().count() <= 42), "{lines:?}");
+    }
+    let joined_cjk: String = found_cjk
+        .iter()
+        .flat_map(|c| c.2.iter())
+        .map(|l| {
+            l.strip_prefix("Ana Example:")
+                .map(str::trim_start)
+                .unwrap_or(l)
+        })
+        .collect::<Vec<_>>()
+        .concat();
+    assert_eq!(joined_cjk, cjk);
 }
 
 #[test]
@@ -676,4 +788,20 @@ fn saved_notes_join_the_notes_section_of_every_format() {
     let json = render_export(&m, &people(), &only, ExportFormat::Json, true).unwrap();
     assert!(!json.content.contains("notes_body"));
     assert!(srt(&meeting()).contains("Ana Example"));
+
+    // An implicit export with no section filter omits Saved Notes (`notes_body`).
+    let m_default = {
+        let mut copy = meeting();
+        copy.notes_body = Some("PRIVATE_SAVED_NOTE_BODY".into());
+        copy
+    };
+    let explicit_default = render_export(
+        &m_default,
+        &people(),
+        &[ExportSection::Transcript],
+        ExportFormat::Markdown,
+        true,
+    )
+    .unwrap();
+    assert!(!explicit_default.content.contains("PRIVATE_SAVED_NOTE_BODY"));
 }
