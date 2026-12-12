@@ -165,7 +165,8 @@ pub(super) fn unwrap_dictation_envelope(envelope: Value, keys: &[String]) -> Res
                 return parse_dictation_text(&text)
                     .ok_or_else(|| "invalid structured reply".into());
             }
-            _ => {}
+            None | Some(Value::Null) => {}
+            Some(_) => return Err("invalid structured reply".into()),
         }
     }
     Err("missing structured reply".into())
@@ -333,6 +334,13 @@ mod tests {
             json!({"x":2})
         );
         assert!(unwrap_envelope(json!({"result":"plain words"}), &keys, parse_json_text).is_err());
+        assert!(
+            unwrap_dictation_envelope(
+                json!({"structured_output": [1], "result": {"text": "fallback"}}),
+                &keys
+            )
+            .is_err()
+        );
         assert_eq!(
             unwrap_envelope(json!({"y":1}), &[], parse_json_text).unwrap(),
             json!({"y":1})

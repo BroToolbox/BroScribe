@@ -166,6 +166,9 @@ async fn accept_retry<S, T>(
     }
 }
 
+const REQUEST_CHANNEL_CAPACITY: usize = 16;
+const MAX_BUFFERED_REQUESTS: usize = 64;
+
 /// One connection: its requests are answered on its own [`ClientConnection`],
 /// so an install admission it acquired and did not confirm ends when it
 /// closes (read end, error or abort drop the connection handle).
@@ -173,7 +176,7 @@ pub(crate) async fn serve_connection(daemon: Daemon, connection: Connection) -> 
     let (read, write) = connection.into_split();
     let mut client = daemon.connect();
     let events = client.take_dictation_events();
-    let (send, recv) = tokio::sync::mpsc::channel(16);
+    let (send, recv) = tokio::sync::mpsc::channel(REQUEST_CHANNEL_CAPACITY);
     let requests = serve_requests(&daemon, &client, write, recv, events);
     tokio::pin!(requests);
     tokio::select! {
@@ -196,12 +199,39 @@ async fn read_requests(
     mut read: ConnectionReader,
     send: tokio::sync::mpsc::Sender<String>,
 ) -> io::Result<()> {
-    while let Some(line) = read.read_line().await? {
-        if send.send(line).await.is_err() {
-            break;
+    let mut pending = std::collections::VecDeque::new();
+    loop {
+        if pending.is_empty() {
+            let Some(line) = read.read_line().await? else {
+                return Ok(());
+            };
+            match send.try_send(line) {
+                Ok(()) => {}
+                Err(tokio::sync::mpsc::error::TrySendError::Full(line)) => pending.push_back(line),
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return Ok(()),
+            }
+            continue;
+        }
+        tokio::select! {
+            biased;
+            permit = send.reserve() => {
+                let Ok(permit) = permit else { return Ok(()) };
+                permit.send(pending.pop_front().expect("pending request"));
+            }
+            next = read.read_line() => match next? {
+                Some(line) => {
+                    if pending.len() >= MAX_BUFFERED_REQUESTS {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "too many pipelined requests",
+                        ));
+                    }
+                    pending.push_back(line);
+                }
+                None => return Ok(()),
+            }
         }
     }
-    Ok(())
 }
 
 async fn serve_requests(

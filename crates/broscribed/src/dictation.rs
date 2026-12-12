@@ -2443,4 +2443,73 @@ mod tests {
         assert_eq!(result.unwrap_err().code, IpcError::INVALID_REQUEST);
         assert!(!fixture.manager.is_active());
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn saturated_pipeline_still_cancels_on_peer_eof_during_slow_rpc() {
+        use broscribe_ipc::{Call, Request};
+        use broscribe_platform_native::ipc::{Endpoint, Listener};
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::UnixStream;
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut daemon = crate::daemon::tests::fake_recording_daemon(temp.path());
+        let fixture = Fixture::new(true, CAPTURE_LIMIT);
+        let muter = fixture.muter.clone();
+        let mic = fixture.mic.clone();
+        Arc::get_mut(&mut daemon.shared).unwrap().dictation = fixture.manager;
+        let endpoint = Endpoint::new(temp.path());
+        let mut listener = Listener::bind(temp.path()).unwrap();
+        let server_daemon = daemon.clone();
+        let server = tokio::spawn(async move {
+            crate::server::serve_connection(server_daemon, listener.accept().await.unwrap()).await
+        });
+
+        let socket = endpoint.socket_location().unwrap().path.clone();
+        let start = Request::new(Call::DictationStart(Default::default()))
+            .to_line()
+            .unwrap();
+        let mut peer = UnixStream::connect(socket).await.unwrap();
+        peer.write_all(format!("{start}\n").as_bytes())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !muter.muted() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("dictation should mute output");
+
+        let history_lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(fixture.data.path().join("dictation/.lock"))
+            .unwrap();
+        history_lock.lock().unwrap();
+
+        let mut batch = format!(
+            "{}\n",
+            Request::new(Call::DictationRecentsClear).to_line().unwrap()
+        );
+        for _ in 0..24 {
+            batch.push_str(&Request::new(Call::Ping).to_line().unwrap());
+            batch.push('\n');
+        }
+        peer.write_all(batch.as_bytes()).await.unwrap();
+        drop(peer);
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while muter.muted() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("EOF must still release dictation when the queue is saturated");
+        assert!(!server.is_finished(), "the blocked RPC is still waiting");
+        assert_eq!(mic.stopped.load(std::sync::atomic::Ordering::Acquire), 1);
+        history_lock.unlock().unwrap();
+        server.await.unwrap().unwrap();
+    }
 }

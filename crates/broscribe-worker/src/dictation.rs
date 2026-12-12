@@ -32,6 +32,7 @@ pub fn run(data_dir: &Path) -> Result<()> {
     let mut worker = Worker {
         data_dir,
         asr: None,
+        local_config: None,
     };
     while let Ok((request, cancelled)) = receive.recv() {
         if stopped.load(Ordering::Acquire) || matches!(request, WorkerRequest::Shutdown) {
@@ -103,6 +104,7 @@ fn read_commands(
 struct Worker<'a> {
     data_dir: &'a Path,
     asr: Option<Box<dyn Asr + Send>>,
+    local_config: Option<Config>,
 }
 
 impl Worker<'_> {
@@ -113,7 +115,17 @@ impl Worker<'_> {
         progress: &mut impl FnMut(WorkerReply) -> Result<()>,
     ) -> Result<WorkerReply> {
         check_cancelled(cancelled)?;
-        let config = Config::load(self.data_dir)?;
+        let (config, fresh_err) = match (&request, Config::load(self.data_dir)) {
+            (_, Ok(config)) => {
+                self.local_config = Some(config.clone());
+                (config, None)
+            }
+            (WorkerRequest::Warmup, Err(error)) => return Err(error),
+            (_, Err(error)) => match self.local_config.clone() {
+                Some(saved) => (saved, Some(error)),
+                None => return Err(error),
+            },
+        };
         if self.asr.is_none() && matches!(request, WorkerRequest::Warmup) {
             let model = config
                 .dictation
@@ -166,6 +178,9 @@ impl Worker<'_> {
                 source_language: result.source_language.clone(),
             })?;
             check_cancelled(cancelled)?;
+            if let Some(error) = fresh_err {
+                return Err(error);
+            }
             let (providers, _) = broscribe_pipeline::enrich::open_llm_providers_at(
                 &config,
                 &ProviderRegistry::load(self.data_dir)?,
@@ -449,5 +464,105 @@ mod tests {
         let (_, flag) = receive.recv().unwrap();
         assert!(flag.load(Ordering::Acquire));
         assert!(stopped.load(Ordering::Acquire));
+    }
+
+    fn write_speech_wav(path: &Path) {
+        let samples = TARGET_RATE / 4;
+        let data_bytes = samples * 2;
+        let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&TARGET_RATE.to_le_bytes());
+        wav.extend_from_slice(&(TARGET_RATE * 2).to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_bytes.to_le_bytes());
+        for i in 0..samples {
+            let sample = if i % 2 == 0 { 8192i16 } else { -8192i16 };
+            wav.extend_from_slice(&sample.to_le_bytes());
+        }
+        std::fs::write(path, wav).unwrap();
+    }
+
+    #[test]
+    fn unreadable_config_preserves_local_recognition_before_outbound_check() {
+        use broscribe_core::dictation::DictationId;
+        use broscribe_ipc::dictation::WorkerFence;
+
+        let dir = tempfile::tempdir().unwrap();
+        let wav = dir.path().join("chunk.wav");
+        write_speech_wav(&wav);
+        let mut config = Config::default();
+        config.dictation.language = Some("en".into());
+        config.save(dir.path()).unwrap();
+
+        let mut worker = Worker {
+            data_dir: dir.path(),
+            asr: Some(Box::new(TestAsr::default())),
+            local_config: None,
+        };
+        let cancel = AtomicBool::new(false);
+        assert!(matches!(
+            worker
+                .handle(WorkerRequest::Warmup, &cancel, &mut |_| Ok(()))
+                .unwrap(),
+            WorkerReply::Ready
+        ));
+
+        std::fs::write(dir.path().join("config.toml"), "not = [valid").unwrap();
+
+        let plain = WorkerFence {
+            dictation_id: DictationId::generate(),
+            seq: 1,
+        };
+        let reply = worker
+            .handle(
+                WorkerRequest::Finish {
+                    fence: plain.clone(),
+                    wav: wav.clone(),
+                    ai_rewrite: false,
+                    translate_to: None,
+                },
+                &cancel,
+                &mut |_| Ok(()),
+            )
+            .unwrap();
+        assert!(matches!(
+            reply,
+            WorkerReply::Finished { fence, result }
+            if fence == plain && result.text == "Synthetic speech"
+        ));
+
+        let mut progress = Vec::new();
+        let rewrite = WorkerFence {
+            dictation_id: DictationId::generate(),
+            seq: 2,
+        };
+        let err = worker
+            .handle(
+                WorkerRequest::Finish {
+                    fence: rewrite.clone(),
+                    wav,
+                    ai_rewrite: true,
+                    translate_to: None,
+                },
+                &cancel,
+                &mut |reply| {
+                    progress.push(reply);
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err.code(), "invalid_input");
+        assert!(matches!(
+            progress.as_slice(),
+            [WorkerReply::Recognized { fence, text, .. }]
+            if *fence == rewrite && text == "Synthetic speech"
+        ));
     }
 }

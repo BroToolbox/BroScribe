@@ -101,7 +101,6 @@ fn complete_chain<T>(
             let budget = remaining_budget(timeout, deadline)?;
             let reply = provider.complete_scoped(prompt, schema, budget, scope);
             scope.check_cancelled()?;
-            remaining_budget(timeout, deadline)?;
             let (outcome, permanent) = match reply {
                 Err(e)
                     if matches!(
@@ -271,7 +270,7 @@ mod tests {
                 self.0.lock().unwrap().push(timeout);
                 std::thread::sleep(timeout);
                 Ok(super::super::Completion {
-                    value: json!({"n": 20}),
+                    value: json!({"n": -1}),
                     reported_model: None,
                 })
             }
