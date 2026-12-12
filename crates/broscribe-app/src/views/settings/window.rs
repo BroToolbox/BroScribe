@@ -233,7 +233,7 @@ fn window_options(page: SettingsPage, cx: &App) -> WindowOptions {
             ),
             ..Default::default()
         }),
-        ..assets::window_options()
+        ..assets::window_options(cx)
     }
 }
 

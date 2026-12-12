@@ -75,12 +75,10 @@ impl SetupAssistant {
                     cx,
                 )
                 .role(Role::ListItem)
+                .group("setup-step")
                 .flex_none()
                 .aria_selected(step == self.step)
                 .debug_selector(|| format!("setup-step-{}", step.id()))
-                .when(step == self.step, |row| {
-                    row.font_weight(FontWeight::SEMIBOLD)
-                })
                 .aria_label(self.step_name(step, cx))
                 .in_set(i, Step::DISPLAYED.len())
                 .min_h(kit::CONTROL_MD)
@@ -116,7 +114,12 @@ impl SetupAssistant {
                                     status.debug_selector(|| "setup-current-step-status".into())
                                 })
                                 .text_role(TextRole::Caption)
-                                .text_color(theme.muted_foreground)
+                                .text_color(kit::row_metadata_colour(step == self.step, cx))
+                                // Muted ink is under 4.5:1 on the row's hover fill.
+                                .group_hover("setup-step", {
+                                    let ink = theme.foreground;
+                                    move |style| style.text_color(ink)
+                                })
                                 .child(self.step_download_percent(step, cx).map_or_else(
                                     || {
                                         if done {

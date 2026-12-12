@@ -1578,7 +1578,8 @@ impl MainWindow {
             }
             _ => (SharedString::from(label), None, None),
         };
-        let row = div().id(id).w_full().flex();
+        // Label first: `sidebar_item` sets the selected weight, the only non-colour cue in dark.
+        let row = div().id(id).w_full().flex().text_role(TextRole::Label);
         kit::sidebar_item(row, selected, focused, cx)
             .role(Role::ListItem)
             .aria_label(spoken)
@@ -1596,7 +1597,6 @@ impl MainWindow {
             .px(kit::SPACE_2)
             .flex()
             .items_center()
-            .text_role(TextRole::Label)
             .on_click(
                 cx.listener(move |this, _, window, cx| {
                     this.choose_section(index, false, window, cx)
@@ -1663,10 +1663,7 @@ impl MainWindow {
                     .gap(kit::SPACE_2)
                     .px(kit::SPACE_2)
                     .py(kit::SPACE_3)
-                    .child(kit::glyph(
-                        assets::WAVEFORM,
-                        kit::sidebar_icon_colour(true, cx),
-                    ))
+                    .child(kit::bro_logo(px(32.), cx))
                     .child(heading("sidebar-brand", "BroScribe")),
             )
             .child(
@@ -3394,7 +3391,7 @@ fn fixed_window_options(
             title: Some(windows::title_in(i18n::locale(cx), title).into()),
             ..Default::default()
         }),
-        ..crate::ui::assets::window_options()
+        ..crate::ui::assets::window_options(cx)
     }
 }
 
@@ -3570,7 +3567,7 @@ fn main_window_options(cx: &App) -> WindowOptions {
             appears_transparent: unified,
             traffic_light_position: unified.then(|| gpui::point(px(20.), px(18.))),
         }),
-        ..crate::ui::assets::window_options()
+        ..crate::ui::assets::window_options(cx)
     }
 }
 

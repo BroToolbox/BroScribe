@@ -493,9 +493,9 @@ impl Render for AboutView {
             .items_center()
             .gap_1()
             .pb_3()
-            .child(crate::ui::kit::mascot(
-                crate::ui::assets::TILE_HERO,
-                crate::ui::kit::ABOUT_TILE_SIZE,
+            .child(crate::ui::kit::bro_logo(
+                gpui::px(crate::ui::kit::ABOUT_TILE_SIZE),
+                cx,
             ))
             .child(title("about-name", "BroScribe"))
             .child(
@@ -630,7 +630,7 @@ fn about_window_options(cx: &App) -> WindowOptions {
             title: Some(crate::ui::windows::title(WINDOW_TITLE).into()),
             ..Default::default()
         }),
-        ..crate::ui::assets::window_options()
+        ..crate::ui::assets::window_options(cx)
     }
 }
 

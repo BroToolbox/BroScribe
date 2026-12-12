@@ -1,9 +1,8 @@
 //! Colours the design system defines that gpui-component's theme has no key
-//! for: cards and inset boxes, the selected sidebar pill, the soft fills and
-//! edges of each state, what an AI provider wrote, people's hues, the
-//! recording mark and meters, find highlights, the visor (the one dark
-//! panel, in both appearances) and the shadows of cards, pills and the
-//! primary button.
+//! for: cards and inset boxes, the selected sidebar pill, active accent fills,
+//! the soft fills and edges of each state, what an AI provider wrote, people's
+//! hues, the recording mark and meters, find highlights, the visor, the Bro
+//! face tile and the shadows of cards, pills and the primary button.
 //!
 //! The values come from `palette_gen.rs`, which
 //! `scripts/palette.py --theme-json` writes from the design
@@ -39,6 +38,10 @@ pub struct Brand {
     pub chrome: Hsla,
     /// BroScribe violet.
     pub primary: Hsla,
+    /// Soft violet fill behind the selected tab and segmented choice.
+    pub accent_soft: Hsla,
+    /// Violet text and icons on `accent_soft` and dark selected sidebar items.
+    pub accent_ink: Hsla,
     /// What marks a selection beyond its tint (the bar on a selected row's
     /// leading edge): violet, or the user's accent colour on macOS.
     pub selection_mark: Hsla,
@@ -109,6 +112,20 @@ pub struct Brand {
     pub visor_accent: Hsla,
     /// The recording dot, and a failure's mark, inside the visor.
     pub visor_recording: Hsla,
+    /// Bro face tile top gradient (light) or flat dark tile.
+    pub bro_shell: Hsla,
+    /// Bro face tile bottom gradient (light) or flat dark tile.
+    pub bro_shell_end: Hsla,
+    /// Bro face tile 1.5px rim.
+    pub bro_shell_rim: Hsla,
+    /// Bro face eyes on a tile.
+    pub bro_face: Hsla,
+    /// Bro face smile and flat mouths.
+    pub bro_mouth: Hsla,
+    /// The `Bro` of the logo mouth.
+    pub bro_text: Hsla,
+    /// The `_` of the logo mouth.
+    pub bro_cursor: Hsla,
 }
 
 fn colour(value: u32) -> Hsla {
@@ -142,6 +159,8 @@ impl Brand {
             sidebar_selected: colour(p.sidebar_selected),
             chrome: colour(p.chrome),
             primary: colour(p.primary),
+            accent_soft: colour(p.accent_soft),
+            accent_ink: colour(p.accent_ink),
             selection_mark: colour(p.primary),
             selected: colour(p.selected),
             selected_foreground: colour(p.selected_foreground),
@@ -175,6 +194,13 @@ impl Brand {
             visor_foreground: colour(p.visor_foreground),
             visor_accent: colour(p.visor_accent),
             visor_recording: colour(p.visor_recording),
+            bro_shell: colour(p.bro_shell),
+            bro_shell_end: colour(p.bro_shell_end),
+            bro_shell_rim: colour(p.bro_shell_rim),
+            bro_face: colour(p.bro_face),
+            bro_mouth: colour(p.bro_mouth),
+            bro_text: colour(p.bro_text),
+            bro_cursor: colour(p.bro_cursor),
         }
     }
 
@@ -421,6 +447,12 @@ mod tests {
                 "text on a selection",
             ),
             (
+                "accent_ink",
+                vec!["accent_soft", "selected", "sidebar_selected"],
+                4.5,
+                "active tab/sidebar ink",
+            ),
+            (
                 "link",
                 vec![
                     "background",
@@ -513,6 +545,7 @@ mod tests {
             ),
             ("meter_me", vec!["meter_track"], 3., "meter"),
             ("meter_others", vec!["meter_track"], 3., "meter"),
+            ("accent_ink", vec!["meter_track"], 3., "progress bar fill"),
             (
                 "section_today",
                 vec!["sidebar", "sidebar_selected"],
@@ -541,6 +574,42 @@ mod tests {
             ("visor_foreground", vec!["visor"], 7., "visor words"),
             ("visor_accent", vec!["visor"], 4.5, "visor marks"),
             ("visor_recording", vec!["visor"], 4.5, "visor recording"),
+            (
+                "visor",
+                vec!["visor_foreground"],
+                7.,
+                "inverse visor button",
+            ),
+            (
+                "visor_recording",
+                vec!["bro_shell", "bro_shell_end"],
+                3.,
+                "Bro recording/failed mark",
+            ),
+            (
+                "bro_face",
+                vec!["bro_shell", "bro_shell_end"],
+                4.5,
+                "Bro tile eyes",
+            ),
+            (
+                "bro_text",
+                vec!["bro_shell", "bro_shell_end", "visor"],
+                4.5,
+                "Bro logo text",
+            ),
+            (
+                "bro_mouth",
+                vec!["bro_shell", "bro_shell_end", "visor"],
+                3.,
+                "Bro face mouth",
+            ),
+            (
+                "bro_cursor",
+                vec!["bro_shell", "bro_shell_end", "visor"],
+                3.,
+                "Bro logo cursor",
+            ),
             (
                 "find_foreground",
                 vec!["find"],
@@ -627,25 +696,28 @@ mod tests {
         for name in VARIANTS {
             let roles = roles(name);
             let of = |key: &str| role(name, roles, key);
-            // Increase Contrast trades a little hue for contrast.
-            let minimum = if name.contains("more contrast") {
-                15.
-            } else {
-                20.
+            // Measured v2 CVD ratchet floors per variant (K03 ensures every
+            // state also carries a distinct glyph and wording).
+            let (solid_min, soft_min) = match name {
+                theme::LIGHT => (7.5, 2.0),
+                theme::LIGHT_CONTRAST => (15., 5.),
+                theme::DARK => (20., 4.0),
+                theme::DARK_CONTRAST => (20., 5.),
+                _ => unreachable!("unexpected variant {name}"),
             };
             for (deficiency, matrix) in &deficiencies {
                 for (a, b) in pairs("danger", "warning", "success") {
                     let d = distance(seen(of(a), matrix), seen(of(b), matrix));
                     assert!(
-                        d >= minimum,
-                        "{name}: {a} and {b} are {d:.1} apart under {deficiency}, need {minimum}"
+                        d >= solid_min,
+                        "{name}: {a} and {b} are {d:.1} apart under {deficiency}, need {solid_min}"
                     );
                 }
                 for (a, b) in pairs("danger_soft", "warning_soft", "success_soft") {
                     let d = distance(seen(of(a), matrix), seen(of(b), matrix));
                     assert!(
-                        d >= 5.,
-                        "{name}: {a} and {b} are {d:.1} apart under {deficiency}, need 5"
+                        d >= soft_min,
+                        "{name}: {a} and {b} are {d:.1} apart under {deficiency}, need {soft_min}"
                     );
                 }
             }

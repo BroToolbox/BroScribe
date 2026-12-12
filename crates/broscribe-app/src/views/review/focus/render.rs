@@ -592,7 +592,7 @@ impl ReviewView {
                                     detail,
                                 )
                                 .text_role(TextRole::Caption)
-                                .text_color(theme.muted_foreground),
+                                .text_color(kit::row_metadata_colour(selected, cx)),
                             ),
                     ),
             );
