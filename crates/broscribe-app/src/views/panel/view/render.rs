@@ -2435,6 +2435,12 @@ impl RecordingPanel {
             let remaining = auto_stop_remaining(pending.remaining_s, model.since_state(now));
             let shown = (recording.session_id.clone(), auto_stop.clone());
             let busy = self.pending(Control::AutoStop, Some(&recording.session_id));
+            let grace = SharedString::from(format!(
+                "auto-stop-grace-{}-{}-{}",
+                recording.session_id,
+                recording.status == RecordingStatus::Paused,
+                auto_stop.generation
+            ));
             let keep = kit::design_button(
                 "auto-stop-keep",
                 "Keep recording",
@@ -2498,7 +2504,7 @@ impl RecordingPanel {
                         .flex_wrap()
                         .items_center()
                         .gap(SPACE_1)
-                        .child(kit::focus_target(keep))
+                        .child(div().id(grace).flex_none().child(kit::focus_target(keep)))
                         .child(kit::focus_target(self.compact_expand_button(cx))),
                 );
         }
@@ -2556,6 +2562,14 @@ impl RecordingPanel {
                 .items_center()
                 .justify_between()
                 .gap(SPACE_2)
+                .child(
+                    div()
+                        .id("visor-state")
+                        .absolute()
+                        .size_0()
+                        .overflow_hidden()
+                        .spoken(Role::Status, "Recording"),
+                )
                 .child(self.compact_meters.clone())
                 .child(
                     crate::ui::type_scale::tabular(timer_line(
@@ -2676,6 +2690,8 @@ impl RecordingPanel {
         let colours = crate::ui::brand::brand(cx);
         let model = self.model(cx);
         let (saved, stopped) = self.idle_selection(model);
+        // A changing value (progress, retry countdown) stays out of the live status.
+        let mut value: Option<AnyElement> = None;
         let (face, words, busy, action): (kit::Face, String, bool, Option<AnyElement>) =
             if !connected {
                 let face = if agent_connecting {
@@ -2727,24 +2743,37 @@ impl RecordingPanel {
                 let (face, words, busy) = match &stopped.state {
                     Queued { .. } => (kit::Face::Waiting, stopped_summary(&stopped.state), false),
                     Running { fraction } => {
-                        let words = fraction
-                            .and_then(crate::ui::format::progress_percent)
-                            .map_or_else(
-                                || "Transcribing…".into(),
-                                |percent| format!("Transcribing · {percent}"),
-                            );
-                        (kit::Face::Working, words, true)
+                        let percent = fraction.and_then(crate::ui::format::progress_percent);
+                        let words = if percent.is_some() {
+                            "Transcribing"
+                        } else {
+                            "Transcribing…"
+                        };
+                        value = percent.map(|percent| {
+                            text_line("visor-progress", Role::Label, percent)
+                                .text_role(TextRole::Visor)
+                                .flex_none()
+                                .into_any_element()
+                        });
+                        (kit::Face::Working, words.into(), true)
                     }
                     Retrying { retry_in_s, .. } => {
                         let remaining = retry_countdown_remaining(
                             *retry_in_s,
                             model.since_state(Instant::now()),
                         );
-                        (
-                            kit::Face::Attention,
-                            format!("Retrying in {}", crate::ui::format::seconds(remaining)),
-                            false,
-                        )
+                        value = Some(
+                            timer_line(
+                                "visor-retry-countdown",
+                                "Retrying in",
+                                spoken_seconds(remaining),
+                                crate::ui::format::seconds(remaining),
+                            )
+                            .text_role(TextRole::Visor)
+                            .flex_none()
+                            .into_any_element(),
+                        );
+                        (kit::Face::Attention, "Retrying in".into(), false)
                     }
                     Failed { .. } => (kit::Face::Failed, stopped_summary(&stopped.state), false),
                     Discarding { .. } => {
@@ -2769,25 +2798,29 @@ impl RecordingPanel {
                         None
                     };
                     let notice_target = self.notice_target.as_deref() == Some(session);
-                    kit::focus_target(
-                        kit::design_button(
-                            "visor-retry",
-                            "Try again",
-                            kit::ActionStyle {
-                                variant: visor_button_variant(true),
-                                size: kit::ActionSize::Small,
-                                disabled_reason,
-                                ..Default::default()
-                            },
-                            cx,
-                            move |this, window, cx| this.retry(target.clone(), window, cx),
-                        )
-                        .debug_selector(|| "visor-retry".into())
-                        .when(notice_target, |button| {
-                            button.track_focus(&self.notice_focus)
-                        }),
-                    )
-                    .into_any_element()
+                    let controls = SharedString::from(format!("stopped-controls-{session}"));
+                    div()
+                        .id(controls)
+                        .flex_none()
+                        .child(kit::focus_target(
+                            kit::design_button(
+                                "visor-retry",
+                                "Try again",
+                                kit::ActionStyle {
+                                    variant: visor_button_variant(true),
+                                    size: kit::ActionSize::Small,
+                                    disabled_reason,
+                                    ..Default::default()
+                                },
+                                cx,
+                                move |this, window, cx| this.retry(target.clone(), window, cx),
+                            )
+                            .debug_selector(|| "visor-retry".into())
+                            .when(notice_target, |button| {
+                                button.track_focus(&self.notice_focus)
+                            }),
+                        ))
+                        .into_any_element()
                 });
                 (face, words, busy, action)
             } else {
@@ -2858,7 +2891,8 @@ impl RecordingPanel {
                             .text_role(TextRole::Visor)
                             .truncate()
                             .debug_selector(|| "visor-state".into()),
-                    ),
+                    )
+                    .children(value),
             )
             .child(
                 div()

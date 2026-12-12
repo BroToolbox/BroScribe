@@ -10850,6 +10850,45 @@ mod tests {
     }
 
     #[gpui::test]
+    fn compact_pill_live_status_stays_stable(cx: &mut TestAppContext) {
+        use crate::ui::a11y_tree;
+        let h = Harness::new(cx);
+        h.event(cx, recording("s1"));
+        h.act(cx, |panel, _, cx| {
+            panel.compact = true;
+            cx.notify();
+        });
+        let vcx = &mut gpui::VisualTestContext::from_window(h.window.into(), cx);
+        vcx.simulate_resize(size(px(420.), px(160.)));
+        let tree = vcx.update(a11y_tree::draw_and_read);
+        assert_eq!(tree.read(tree.find("visor-state")), ("Status", "Recording"));
+        let h = Harness::new(cx);
+        let mut entry = stopped_entry("s1", Some("Synthetic"));
+        entry["state"] = json!({"phase": "running", "fraction": 0.42});
+        h.event(cx, daemon_state(None, json!([entry.clone()]), json!([])));
+        h.act(cx, |panel, _, cx| {
+            panel.compact = true;
+            cx.notify();
+        });
+        let vcx = &mut gpui::VisualTestContext::from_window(h.window.into(), cx);
+        vcx.simulate_resize(size(px(420.), px(160.)));
+        let tree = vcx.update(a11y_tree::draw_and_read);
+        assert_eq!(
+            tree.read(tree.find("visor-state")),
+            ("Status", "Transcribing")
+        );
+        assert_eq!(tree.read(tree.find("visor-progress")), ("Label", "42%"));
+        entry["state"] = json!({"phase": "retrying", "attempts": 1, "retry_in_s": 30});
+        h.event(vcx, daemon_state(None, json!([entry]), json!([])));
+        let tree = vcx.update(a11y_tree::draw_and_read);
+        assert_eq!(
+            tree.read(tree.find("visor-state")),
+            ("Status", "Retrying in")
+        );
+        assert_eq!(tree.read(tree.find("visor-retry-countdown")).0, "Timer");
+    }
+
+    #[gpui::test]
     fn idle_recording_controls_explain_the_update_hold(cx: &mut TestAppContext) {
         use crate::views::update::{RECORDING_HELD, UpdateNotices, parse_status};
         let h = Harness::new(cx);
