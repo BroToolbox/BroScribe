@@ -1578,7 +1578,8 @@ impl MainWindow {
             }
             _ => (SharedString::from(label), None, None),
         };
-        let row = div().id(id).w_full().flex();
+        // Label first: `sidebar_item` sets the selected weight, the only non-colour cue in dark.
+        let row = div().id(id).w_full().flex().text_role(TextRole::Label);
         kit::sidebar_item(row, selected, focused, cx)
             .role(Role::ListItem)
             .aria_label(spoken)
@@ -1596,7 +1597,6 @@ impl MainWindow {
             .px(kit::SPACE_2)
             .flex()
             .items_center()
-            .text_role(TextRole::Label)
             .on_click(
                 cx.listener(move |this, _, window, cx| {
                     this.choose_section(index, false, window, cx)
