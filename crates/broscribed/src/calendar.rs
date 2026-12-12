@@ -158,6 +158,7 @@ struct AppPolicy {
     /// The rule's cap while window titles are unreadable, when titles matter.
     without_title: Option<Policy>,
     config_unreadable: bool,
+    off_held: bool,
     detected_at: Option<DateTime<Utc>>,
 }
 
@@ -181,6 +182,7 @@ fn app_policies(detector: Option<&Detector>) -> BTreeMap<String, AppPolicy> {
                 .needs_title()
                 .then_some(rule.policy_without_titles)
                 .flatten();
+            let off_held = detector.is_off_held(&rule.id);
             let detected_at = observed
                 .filter(|last| {
                     last.sightings
@@ -194,6 +196,7 @@ fn app_policies(detector: Option<&Detector>) -> BTreeMap<String, AppPolicy> {
                     configured,
                     without_title,
                     config_unreadable,
+                    off_held,
                     detected_at,
                 },
             ))
@@ -219,6 +222,11 @@ fn describe_policy(
     let matching =
         |at| event_id.is_some() && cache.detection_event_id(app, at).as_deref() == event_id;
     let detected = facts.detected_at.is_some_and(matching);
+    // While an `off` app's mic hold stays latched quiet for this call,
+    // keep the agenda consistent with the hold that won't auto-record it.
+    if facts.off_held && detected {
+        return (Some(desired), Some(EventPolicy::Never), true);
+    }
 
     // An explicit choice replaces the app rule; a legacy one only lowers it.
     // An unreadable config.toml still keeps overrides from auto-starting.
@@ -309,7 +317,7 @@ pub(crate) fn set_policy(
     // Polls sample the saved cap under the same lock. Either the write
     // wins and the next detection reads it, or the detection wins and the
     // caller is told that this change cannot govern that call.
-    let detector = lock(&shared.detector);
+    let mut detector = lock(&shared.detector);
     if let Some(detector) = detector.as_ref() {
         let open = detector.open_detections();
         if !open.is_empty()
@@ -342,6 +350,23 @@ pub(crate) fn set_policy(
         let public = error.public();
         IpcError::new(public.code, public.message)
     })?;
+    if !incomplete
+        && let Some(chosen) = chosen
+        && chosen.explicit_override
+        && chosen.policy != EventPolicy::Never
+        && let Some(app) = event.app.as_deref()
+        && let Some(detector) = detector.as_mut()
+        && detector.is_off_held(app)
+    {
+        let apps = app_policies(Some(&*detector));
+        if apps
+            .get(app)
+            .and_then(|facts| facts.detected_at)
+            .is_some_and(|at| cache.detection_event_id(app, at).as_deref() == Some(event_id))
+        {
+            detector.rearm_off_held(app);
+        }
+    }
     let effective_policy = if incomplete {
         None
     } else {
@@ -511,6 +536,8 @@ mod prop_tests {
             configured in policy_strategy(),
             without_title in proptest::option::of(policy_strategy()),
             config_unreadable in any::<bool>(),
+            off_held in any::<bool>(),
+            detected_now in any::<bool>(),
             chosen in proptest::option::of(event_choice_strategy()),
             has_conflict_copy in any::<bool>(),
             has_stable_id in any::<bool>(),
@@ -544,19 +571,27 @@ mod prop_tests {
                     configured,
                     without_title,
                     config_unreadable,
-                    detected_at: None,
+                    off_held,
+                    detected_at: detected_now.then_some(start),
                 },
             );
             let event_id = event.recording_policy_id();
-            let (policy, effective, _detected) =
+            let (policy, effective, detected) =
                 describe_policy(&apps, &cache, &event, event_id.as_deref(), chosen);
 
             if !app_known {
                 prop_assert_eq!(policy, chosen.map(|c| c.policy));
                 prop_assert_eq!(effective, None);
+                prop_assert!(!detected);
             } else {
                 let desired = chosen.map_or_else(|| from_detection(configured), |c| c.policy);
                 prop_assert_eq!(policy, Some(desired));
+                let uniquely_matched = has_stable_id && !has_conflict_copy;
+                if off_held && detected_now && uniquely_matched {
+                    prop_assert_eq!(effective, Some(EventPolicy::Never));
+                    prop_assert!(detected);
+                    return Ok(());
+                }
                 let explicit = chosen.is_some_and(|c| c.explicit_override);
                 let decided = if explicit {
                     let chosen_policy = to_detection(desired);
@@ -569,7 +604,6 @@ mod prop_tests {
                     configured.min(to_detection(desired))
                 };
                 let min_without = decided.min(without_title.unwrap_or(decided));
-                let uniquely_matched = has_stable_id && !has_conflict_copy;
                 if uniquely_matched && min_without == decided {
                     prop_assert_eq!(effective, Some(from_detection(decided)));
                     // Only an explicit choice can exceed the configured app policy,

@@ -176,6 +176,16 @@ impl Detector {
         self.machine.state(app_id)
     }
 
+    /// Whether `app_id` is currently latched quiet for an ongoing mic hold.
+    pub fn is_off_held(&self, app_id: &str) -> bool {
+        self.machine.is_off_held(app_id)
+    }
+
+    /// Rearms a latched `OffHeld` app so the next poll re-evaluates its policy.
+    pub fn rearm_off_held(&mut self, app_id: &str) {
+        self.machine.rearm_off_held(app_id);
+    }
+
     /// Apps whose meeting is detected or asked about.
     pub fn open_detections(&self) -> Vec<OpenDetection> {
         self.machine.open_detections()

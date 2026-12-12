@@ -243,6 +243,18 @@ impl DetectionMachine {
             .map_or(DetectState::Idle, AppState::public)
     }
 
+    /// Whether `app_id` is currently latched quiet for an ongoing mic hold.
+    pub fn is_off_held(&self, app_id: &str) -> bool {
+        matches!(self.states.get(app_id), Some(AppState::OffHeld { .. }))
+    }
+
+    /// Rearms a latched `OffHeld` app so the next poll re-evaluates its policy.
+    pub fn rearm_off_held(&mut self, app_id: &str) {
+        if matches!(self.states.get(app_id), Some(AppState::OffHeld { .. })) {
+            self.states.insert(app_id.to_owned(), AppState::Idle);
+        }
+    }
+
     /// Whether any app is past `Idle`/`Cooldown` (the poller then keeps
     /// reading windows to confirm ends).
     pub fn has_open_apps(&self) -> bool {
@@ -518,6 +530,15 @@ fn advance(
                 return None;
             }
             let titles_unknown = sighting.title == TitleState::Unknown;
+            // Defer calendar sampling and stay `Idle` while a temporary
+            // unreadable-title cap independently prohibits detection, so a
+            // subsequent matching title can evaluate this call normally.
+            if rule.needs_title()
+                && titles_unknown
+                && rule.policy_without_titles == Some(Policy::Off)
+            {
+                return None;
+            }
             // An explicit occurrence choice can lift an app that is off or asks,
             // so the calendar is sampled even then.
             let sample = event_policy(&rule.id);
@@ -576,7 +597,7 @@ fn advance(
             }
         }
         AppState::OffHeld { released_at } => {
-            if let Some(released) = released_for(released_at, sighting.should_start(), now)
+            if let Some(released) = released_for(released_at, sighting.mic_held, now)
                 && released >= timing.mic_release_debounce
             {
                 *state = AppState::Idle;
@@ -1240,5 +1261,99 @@ mod tests {
             tl.machine
                 .step_with_event_policy(tl.t0 + S, &tl.rules, &tl.overrides, &map, |_| None);
         assert!(matches!(&events[..], [DetectEvent::MeetingDetected { .. }]));
+    }
+
+    #[test]
+    fn off_held_survives_nonmatching_title_while_mic_remains_held() {
+        use std::cell::Cell;
+        let mut tl = Timeline::new();
+        tl.overrides.insert("meet".into(), Policy::Off);
+        let calls = Cell::new(0usize);
+        let poll =
+            |tl: &mut Timeline, secs: u64, title: TitleState, choice: Option<PolicyChoice>| {
+                let map = BTreeMap::from([("meet".to_owned(), held(title))]);
+                tl.machine.step_with_event_policy(
+                    tl.t0 + S * secs as u32,
+                    &tl.rules,
+                    &tl.overrides,
+                    &map,
+                    |_| {
+                        calls.set(calls.get() + 1);
+                        choice.map(|choice| PolicySample {
+                            choice,
+                            occurrence_id: Some("synthetic-occ".into()),
+                            detected_at: SystemTime::UNIX_EPOCH,
+                        })
+                    },
+                )
+            };
+        assert!(poll(&mut tl, 0, TitleState::Matched("Meet - a".into()), None).is_empty());
+        assert!(tl.machine.is_off_held("meet"));
+        assert_eq!(calls.get(), 1);
+        // Switching tabs while holding the mic for past debounce (> 20 s) must NOT rearm OffHeld.
+        for secs in 1..=25 {
+            assert!(poll(&mut tl, secs, TitleState::NotMatched, None).is_empty());
+            assert!(tl.machine.is_off_held("meet"));
+        }
+        assert!(
+            poll(
+                &mut tl,
+                26,
+                TitleState::Matched("Meet - a".into()),
+                Some(PolicyChoice::Override(Policy::Auto)),
+            )
+            .is_empty()
+        );
+        assert_eq!(calls.get(), 1);
+        assert!(tl.machine.is_off_held("meet"));
+    }
+
+    #[test]
+    fn unknown_title_with_policy_without_titles_off_evaluates_when_title_matches() {
+        use std::cell::Cell;
+        for app_policy in [Policy::Auto, Policy::Ask] {
+            let mut tl = Timeline::new();
+            tl.rules
+                .apply_override(
+                    r#"
+[[apps]]
+id = "slack"
+name = "Slack huddle"
+bundle_ids = ["com.tinyspeck.slackmacgap"]
+title_patterns = ["*huddle*"]
+policy = "auto"
+policy_without_titles = "off"
+"#,
+                    "test",
+                )
+                .unwrap();
+            tl.overrides.insert("slack".into(), app_policy);
+            let calls = Cell::new(0usize);
+            let poll = |tl: &mut Timeline, secs: u64, title: TitleState| {
+                let map = BTreeMap::from([("slack".to_owned(), held(title))]);
+                tl.machine.step_with_event_policy(
+                    tl.t0 + S * secs as u32,
+                    &tl.rules,
+                    &tl.overrides,
+                    &map,
+                    |_| {
+                        calls.set(calls.get() + 1);
+                        None
+                    },
+                )
+            };
+            // While titles are unknown, stay Idle without latching OffHeld or sampling calendar.
+            assert!(poll(&mut tl, 0, TitleState::Unknown).is_empty());
+            assert!(!tl.machine.is_off_held("slack"));
+            assert_eq!(calls.get(), 0);
+            // Once a matching title arrives in the same mic hold, evaluate normally.
+            let events = poll(&mut tl, 1, TitleState::Matched("Team huddle".into()));
+            assert_eq!(calls.get(), 1);
+            if app_policy == Policy::Auto {
+                assert!(matches!(&events[..], [DetectEvent::MeetingDetected { .. }]));
+            } else {
+                assert!(matches!(&events[..], [DetectEvent::AskUser { .. }]));
+            }
+        }
     }
 }

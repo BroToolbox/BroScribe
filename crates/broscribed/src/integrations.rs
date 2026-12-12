@@ -3536,6 +3536,156 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn calendar_off_held_early_join_reports_never_and_explicit_policy_rearms_the_call() {
+        use broscribe_core::{calendar::EventRecordingPolicy, fsutil};
+        use broscribe_detect::{Clock as _, DetectState, FakeClock};
+        use broscribe_integrations::upcoming::{UpcomingCalendar, set_event_policy};
+        use broscribe_ipc::{Call, Request};
+        use broscribe_platform::{
+            MicUser,
+            fakes::{FakeMicUsageMonitor, FakeWindowInspector},
+        };
+        use chrono::{TimeDelta, Utc};
+
+        // 1. Joining an off-app call before the 5-minute window latches OffHeld;
+        // once the occurrence enters the window, no recording starts and the
+        // agenda reports "Won’t record automatically" for that hold.
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let clock = FakeClock::new();
+        let now: chrono::DateTime<Utc> = clock.wall().into();
+        let starts = now + TimeDelta::minutes(10);
+        let mut accounts = remote_fixture(now);
+        let stamp = GoogleCalendarStamp {
+            generation: 7,
+            selection_generation: 11,
+        };
+        accounts.caches.clear();
+        lock(&accounts.accounts).clear();
+        accounts.allow_google_authority = true;
+        accounts.google_authority = Some(stamp);
+
+        let dir = broscribe_integrations::account_dir(&data, IntegrationId::Google);
+        std::fs::create_dir_all(&dir).unwrap();
+        fsutil::write_json_atomic(
+            &dir.join("state.json"),
+            &AccountState {
+                generation: stamp.generation,
+                selection_generation: stamp.selection_generation,
+                status: AccountStatus::Active,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut event = broscribe_integrations::CalendarEvent {
+            id: "ev-early".into(),
+            integration: IntegrationId::Google,
+            title: Some("Early join".into()),
+            start: starts,
+            end: starts + TimeDelta::minutes(30),
+            join_links: Vec::new(),
+            app: Some("teams".into()),
+            attendees: Vec::new(),
+            account_generation: None,
+            remote: None,
+            google: Some(stamp),
+            ical_uid: Some("uid-early".into()),
+            occurrence_id: Some(starts.to_rfc3339()),
+        };
+        let id = event.recording_policy_id().unwrap();
+        CalendarCache {
+            events: vec![event.clone()],
+        }
+        .save_private(&dir.join("calendar.json"))
+        .unwrap();
+        set_event_policy(&data, &id, EventRecordingPolicy::Auto, true).unwrap();
+
+        let daemon = calendar_policy_daemon(tmp.path(), Arc::new(accounts), "off");
+        daemon
+            .start_detection(
+                Box::new(FakeMicUsageMonitor::new(vec![MicUser {
+                    pid: 42,
+                    bundle_id: Some("com.microsoft.teams2".into()),
+                    ..Default::default()
+                }])),
+                Box::new(FakeWindowInspector::default()),
+                Box::new(clock),
+            )
+            .unwrap();
+        crate::detection::tick(&daemon).await;
+        assert!(
+            lock(&daemon.shared.detector)
+                .as_ref()
+                .unwrap()
+                .is_off_held("teams")
+        );
+
+        // Shift start into the 5-minute matching window while keeping the same occurrence ID.
+        event.start = now + TimeDelta::minutes(2);
+        event.end = now + TimeDelta::minutes(32);
+        CalendarCache {
+            events: vec![event.clone()],
+        }
+        .save_private(&dir.join("calendar.json"))
+        .unwrap();
+        crate::detection::tick(&daemon).await;
+        assert_eq!(
+            lock(&daemon.shared.detector)
+                .as_ref()
+                .unwrap()
+                .state("teams"),
+            DetectState::Idle
+        );
+        let agenda: UpcomingCalendar = serde_json::from_value(
+            daemon
+                .handle(Request::new(Call::CalendarUpcoming {
+                    limit: 10,
+                    library: None,
+                }))
+                .await
+                .outcome
+                .unwrap(),
+        )
+        .unwrap();
+        let row = agenda
+            .events
+            .iter()
+            .find(|e| e.event_id.as_deref() == Some(id.as_str()))
+            .unwrap();
+        assert!(row.meeting_app_detected);
+        assert_eq!(row.effective_policy, Some(EventRecordingPolicy::Never));
+        assert_eq!(row.policy_label, "Won’t record automatically");
+
+        // 2. Deliberately choosing explicit Auto during a detected OffHeld call
+        // rearms the hold so the next tick detects and starts it.
+        let saved = daemon
+            .handle(Request::new(Call::CalendarPolicy {
+                event_id: id.clone(),
+                policy: EventRecordingPolicy::Auto,
+                explicit_override: true,
+            }))
+            .await
+            .outcome
+            .unwrap();
+        assert_eq!(saved["effective_policy"], "auto");
+        assert_eq!(saved["policy_label"], "Will record automatically");
+        assert!(
+            !lock(&daemon.shared.detector)
+                .as_ref()
+                .unwrap()
+                .is_off_held("teams")
+        );
+        crate::detection::tick(&daemon).await;
+        assert_eq!(
+            lock(&daemon.shared.detector)
+                .as_ref()
+                .unwrap()
+                .state("teams"),
+            DetectState::Active
+        );
+    }
+
+    #[tokio::test]
     async fn daemon_account_authority_and_snapshots_never_swap_equal_account_calendar_generations()
     {
         use broscribe_ipc::{Call, Request};
