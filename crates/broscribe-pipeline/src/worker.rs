@@ -6853,5 +6853,145 @@ mod follow_up_tests {
                 "{case}: Redo must never recreate forgotten voice"
             );
         }
+
+        // Unrelated renewed line in the same meeting must not grant Undo/Redo consent
+        // to an un-renewed pre-forget line, whereas merging into the renewed line itself
+        // learns on execution and replays across Undo/Redo under the same forget fence.
+        for case in [
+            "unrelated-renewed-drop-preforget",
+            "unrelated-renewed-keep-preforget",
+            "renewed-line-merges-and-replays",
+        ] {
+            let fx = Fixture::new();
+            let cache = fx._tmp.path().join("cache");
+            let model = fx.config.profile.speaker_embedding.clone();
+            let mut m = testutil::models();
+
+            let wav = fx.wav(
+                &format!("forgotten-line-{case}.wav"),
+                &[
+                    (Some(0), 4.0),
+                    (None, 1.0),
+                    (Some(1), 4.0),
+                    (None, 1.0),
+                    (Some(2), 4.0),
+                ],
+            );
+            let out = import_file(&fx.env(), &mut m, &wav, &ImportOptions::default()).unwrap();
+            let loaded = fx.lib.load_meeting(&out.meeting_id).unwrap();
+            assert!(loaded.segments.len() >= 3, "{case}");
+            let fp0 = ops::segment_fingerprint(&loaded.segments[0]);
+            let fp1 = ops::segment_fingerprint(&loaded.segments[1]);
+            let fp2 = ops::segment_fingerprint(&loaded.segments[2]);
+
+            let ana = schema::Person::new(fx.lib.new_person_id(), "Synthetic Ana");
+            ops::with_index(&fx.lib, |tx, idx| {
+                tx.save_person(&ana)?;
+                idx.upsert_person(tx, &ana)?;
+                ops::set_utterance_people(
+                    tx,
+                    idx,
+                    &out.meeting_id,
+                    std::slice::from_ref(&fp0),
+                    Some(ana.id.as_str()),
+                    &model,
+                )?;
+                Ok(())
+            })
+            .unwrap();
+            let _ = super::tests::run(&fx, &cache);
+            assert_eq!(
+                fx.lib.load_voiceprints(&ana.id).unwrap().embeddings.len(),
+                1
+            );
+
+            ops::with_index(&fx.lib, |tx, idx| {
+                ops::forget_voice(tx, idx, ana.id.as_str())
+            })
+            .unwrap();
+
+            // Explicitly renew an unrelated line (segment 2) after forget_voice.
+            ops::with_index(&fx.lib, |tx, idx| {
+                ops::set_utterance_people(
+                    tx,
+                    idx,
+                    &out.meeting_id,
+                    std::slice::from_ref(&fp2),
+                    Some(ana.id.as_str()),
+                    &model,
+                )?;
+                Ok(())
+            })
+            .unwrap();
+            let _ = super::tests::run(&fx, &cache);
+            let renewed_prints = fx.lib.load_voiceprints(&ana.id).unwrap().embeddings;
+            assert_eq!(renewed_prints.len(), 1, "{case}: expected vp_C only");
+            assert_eq!(renewed_prints[0].source.line.as_ref(), Some(&fp2));
+
+            let before_merge = fx.lib.load_meeting(&out.meeting_id).unwrap();
+            let spec = match case {
+                "unrelated-renewed-drop-preforget" => {
+                    ops::plan_line_merge(&before_merge, &[0], ops::MergeKeep::Second).unwrap()
+                }
+                "unrelated-renewed-keep-preforget" => {
+                    ops::plan_line_merge(&before_merge, &[0], ops::MergeKeep::First).unwrap()
+                }
+                _ => ops::plan_line_merge(&before_merge, &[1], ops::MergeKeep::Second).unwrap(),
+            };
+            let (_outcome, edit) = ops::with_index(&fx.lib, |tx, idx| {
+                ops::record_review_edit(tx, idx, &model, |tx, idx| {
+                    ops::merge_transcript_lines(tx, idx, &out.meeting_id, &spec, &model)
+                })
+            })
+            .unwrap();
+            let mut edit = edit.expect("merge produces Undo receipt");
+
+            let line_sources = || {
+                fx.lib
+                    .load_voiceprints(&ana.id)
+                    .unwrap()
+                    .embeddings
+                    .into_iter()
+                    .map(|vp| vp.source.line)
+                    .collect::<Vec<_>>()
+            };
+
+            let _ = super::tests::run(&fx, &cache);
+            if case == "renewed-line-merges-and-replays" {
+                let sources = line_sources();
+                assert_eq!(sources.len(), 2, "{case}: merge creates sample for seg 1");
+                assert!(sources.contains(&Some(fp1.clone())));
+                assert!(sources.contains(&Some(fp2.clone())));
+            } else {
+                assert_eq!(
+                    line_sources(),
+                    vec![Some(fp2.clone())],
+                    "{case}: initial merge must keep only unrelated vp_C"
+                );
+            }
+
+            edit.replay(&fx.lib, false).unwrap();
+            let _ = super::tests::run(&fx, &cache);
+            assert_eq!(
+                line_sources(),
+                vec![Some(fp2.clone())],
+                "{case}: Undo must leave only unrelated vp_C"
+            );
+
+            edit.replay(&fx.lib, true).unwrap();
+            let _ = super::tests::run(&fx, &cache);
+            if case == "renewed-line-merges-and-replays" {
+                let sources = line_sources();
+                assert_eq!(sources.len(), 2, "{case}: Redo re-creates sample for seg 1");
+                assert!(sources.contains(&Some(fp1)));
+                assert!(sources.contains(&Some(fp2)));
+            } else {
+                assert_eq!(
+                    line_sources(),
+                    vec![Some(fp2)],
+                    "{case}: Redo must keep only unrelated vp_C"
+                );
+            }
+        }
     }
 }

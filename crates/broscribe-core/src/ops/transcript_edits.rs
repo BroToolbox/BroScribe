@@ -2289,6 +2289,20 @@ pub fn merge_transcript_lines(
         )));
     }
 
+    let kept_line_consented = if !added_lines.is_empty()
+        && let Some(person) = &kept_person
+    {
+        !line_voice_is_forgotten(&lib, &before_meeting, &kept_fps, person)?
+    } else {
+        false
+    };
+    if kept_line_consented
+        && let Some(person) = &kept_person
+        && let Some(capture) = &mut tx.review_edit
+    {
+        capture.mark_explicit_line_consent(&lib, person)?;
+    }
+
     let live_change = live_speaker::line_evidence_changed(tx, &mut meeting)?;
     let revision = TranscriptRevision::capture(&meeting)?;
     let mut voiceprints_withdrawn = live_change.voiceprints_withdrawn
@@ -2408,10 +2422,7 @@ pub fn merge_transcript_lines(
             queue_reconfirm_speaker(tx, &queue, &meeting, sp_id, &pid, model, &key, &revision)?;
             reembed_queued = true;
         }
-        if !added_lines.is_empty()
-            && let Some(person) = &kept_person
-            && !line_voice_is_forgotten(&lib, &before_meeting, &kept_fps, person)?
-        {
+        if kept_line_consented {
             reembed_queued |= queue_line_confirmations(tx, &meeting, model, added_lines.iter())?;
         }
     }

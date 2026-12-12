@@ -802,7 +802,7 @@ impl MergeFiles {
 #[derive(Default)]
 pub(crate) struct ReviewCapture {
     pub(super) incomplete_baseline: bool,
-    explicit_line_consent: bool,
+    explicit_line_consent: BTreeMap<PersonId, String>,
     meetings: BTreeMap<MeetingId, MeetingState>,
     people: BTreeMap<PersonId, ProfileState>,
     merge: Option<MergeFiles>,
@@ -811,8 +811,14 @@ pub(crate) struct ReviewCapture {
 }
 
 impl ReviewCapture {
-    pub(super) fn mark_explicit_line_consent(&mut self) {
-        self.explicit_line_consent = true;
+    pub(super) fn mark_explicit_line_consent(
+        &mut self,
+        lib: &Library,
+        person: &PersonId,
+    ) -> Result<()> {
+        let fence = live_identity::forget_fence(lib, person.as_str())?;
+        self.explicit_line_consent.insert(person.clone(), fence);
+        Ok(())
     }
 
     pub(super) fn enrollment_preflight(&mut self, name: &str, present: bool) {
@@ -993,7 +999,7 @@ pub struct ReviewEdit {
     tombstones: BTreeMap<PersonId, Option<Vec<u8>>>,
     sample_meetings: BTreeMap<MeetingId, String>,
     merge: Option<MergeFiles>,
-    explicit_line_consent: bool,
+    explicit_line_consent: BTreeMap<PersonId, String>,
     model: String,
     pending_auto_withdrawals: BTreeMap<PersonId, BTreeSet<String>>,
     retrying: bool,
@@ -1409,22 +1415,8 @@ impl ReviewEdit {
                             })
                         });
                     let allow = fence == live_identity::NEVER_FORGOTTEN
-                        || (redo && self.explicit_line_consent)
-                        || had_withdrawn_line_sample
-                        || {
-                            let prints = lib.load_voiceprints(person)?;
-                            validate_voiceprints_owner(person, &prints)?;
-                            prints.embeddings.iter().any(|vp| {
-                                vp.source.meeting_id.as_ref() == Some(&meeting.id)
-                                    && vp.source.line.as_ref().is_some_and(|fp| {
-                                        before.iter().any(|b| SegmentFingerprint::from(b) == *fp)
-                                            && meeting.utterance_people.iter().any(|cur| {
-                                                cur.person_id == *person
-                                                    && SegmentFingerprint::from(cur) == *fp
-                                            })
-                                    })
-                            })
-                        };
+                        || (redo && self.explicit_line_consent.get(person) == Some(&fence))
+                        || had_withdrawn_line_sample;
                     if allow {
                         lines_to_confirm.push(line);
                     }

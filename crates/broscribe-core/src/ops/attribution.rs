@@ -358,7 +358,7 @@ pub fn set_utterance_people(
     // feature, or retry an extraction whose audio was unavailable.
     if let Some(person) = &person {
         if let Some(capture) = &mut tx.review_edit {
-            capture.mark_explicit_line_consent();
+            capture.mark_explicit_line_consent(&lib, person)?;
         }
         let lines = meeting.utterance_people.iter().filter(|line| {
             &line.person_id == person
