@@ -314,7 +314,13 @@ pub(super) fn render_page(
         .flex_wrap()
         .items_center()
         .gap(kit::SPACE_2)
-        .child(heading("activity-heading", "Activity").text_role(TextRole::Title))
+        .child(
+            heading(
+                "activity-heading",
+                crate::i18n::t(crate::i18n::Key::NavActivity, cx),
+            )
+            .text_role(TextRole::Title),
+        )
         .when(!counts.is_empty(), |header| {
             header.child(
                 text_line("activity-counts", Role::Label, counts)

@@ -337,12 +337,33 @@ impl CommandNotice {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RetryConfirmationScope {
+    Unscoped,
+    ActivityVisit(u64),
+    MeetingVisit { id: MeetingId, visit: u64 },
+}
+
+impl RetryConfirmationScope {
+    fn is_live(&self, state: &AppState) -> bool {
+        match self {
+            Self::Unscoped => true,
+            Self::ActivityVisit(visit) => {
+                matches!(state.route(), Route::Activity) && state.route_visit() == *visit
+            }
+            Self::MeetingVisit { id, visit } => {
+                state.route().selected_meeting() == Some(id) && state.route_visit() == *visit
+            }
+        }
+    }
+}
+
 pub struct MainWindow {
     state: Entity<AppState>,
     deps: SetupDeps,
     library: Entity<LibraryView>,
     meeting: Option<(MeetingId, Entity<MeetingView>)>,
-    retry_confirmations: VecDeque<(MeetingId, Option<serde_json::Value>, Option<u64>)>,
+    retry_confirmations: VecDeque<(MeetingId, Option<serde_json::Value>, RetryConfirmationScope)>,
     recording_confirmation_results: VecDeque<(String, MeetingWriteResult)>,
     meeting_subscriptions: Option<[Subscription; 2]>,
     library_index_banner: crate::views::library::IndexBannerState,
@@ -386,6 +407,7 @@ pub struct MainWindow {
     toolbar_search_button: gpui::FocusHandle,
     sidebar_focus: gpui::FocusHandle,
     content_focus: gpui::FocusHandle,
+    command_focus_gen: u64,
     last_area_focus: [Option<gpui::WeakFocusHandle>; 4],
     command_notice: Option<CommandNotice>,
     tray_notice: Option<TrayNoticeKind>,
@@ -536,19 +558,32 @@ impl MainWindow {
                         activity_visit,
                     } = event
                     {
+                        this.prune_stale_retry_confirmations(cx);
+                        let incoming_scope = activity_visit.map_or(
+                            RetryConfirmationScope::Unscoped,
+                            RetryConfirmationScope::ActivityVisit,
+                        );
                         let fence = recording_plan
                             .as_ref()
                             .and_then(|plan| plan["recording_fence"].as_str());
-                        if !this
+                        if let Some((_, _, existing_scope)) = this
                             .retry_confirmations
-                            .iter()
-                            .any(|(queued_id, queued, _)| {
+                            .iter_mut()
+                            .find(|(queued_id, queued, _)| {
                                 queued_id == id
                                     && queued
                                         .as_ref()
                                         .and_then(|plan| plan["recording_fence"].as_str())
                                         == fence
                             })
+                        {
+                            if *existing_scope != RetryConfirmationScope::Unscoped
+                                && incoming_scope == RetryConfirmationScope::Unscoped
+                            {
+                                *existing_scope = RetryConfirmationScope::Unscoped;
+                                cx.notify();
+                            }
+                        } else if incoming_scope.is_live(this.state.read(cx))
                             && !this.meeting.as_ref().is_some_and(|(shown, view)| {
                                 shown == id
                                     && fence.is_some()
@@ -558,7 +593,7 @@ impl MainWindow {
                             this.retry_confirmations.push_back((
                                 id.clone(),
                                 recording_plan.clone(),
-                                *activity_visit,
+                                incoming_scope,
                             ));
                             cx.notify();
                         }
@@ -755,6 +790,7 @@ impl MainWindow {
             toolbar_search_button: cx.focus_handle(),
             sidebar_focus: cx.focus_handle(),
             content_focus: cx.focus_handle(),
+            command_focus_gen: 0,
             last_area_focus: std::array::from_fn(|_| None),
             command_notice: None,
             tray_notice,
@@ -1133,7 +1169,14 @@ impl MainWindow {
         window.prevent_default();
     }
 
+    fn prune_stale_retry_confirmations(&mut self, cx: &App) {
+        let state = self.state.read(cx);
+        self.retry_confirmations
+            .retain(|(_, _, scope)| scope.is_live(state));
+    }
+
     fn focus_toolbar_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.command_focus_gen = self.command_focus_gen.wrapping_add(1);
         let search = self.toolbar_search.clone();
         let focus = move |window: &mut Window, cx: &mut App| {
             search.update(cx, |input, cx| {
@@ -2421,22 +2464,18 @@ impl Render for MainWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Reading the modal state here schedules a redraw when it closes.
         // Wait to change routes as well, so the existing dialog can finish.
-        if !self.retry_confirmations.is_empty() && !window.has_active_dialog(cx) {
+        let has_dialog = window.root::<Root>().flatten().is_some() && window.has_active_dialog(cx);
+        if !self.retry_confirmations.is_empty() && !has_dialog {
             let this = cx.weak_entity();
             window.defer(cx, move |window, cx| {
                 let _ = this.update(cx, |this, cx| {
-                    if window.has_active_dialog(cx) {
+                    let has_dialog =
+                        window.root::<Root>().flatten().is_some() && window.has_active_dialog(cx);
+                    if has_dialog {
                         return;
                     }
-                    while let Some((_, _, Some(visit))) = this.retry_confirmations.front() {
-                        let same_visit = matches!(this.state.read(cx).route(), Route::Activity)
-                            && this.state.read(cx).route_visit() == *visit;
-                        if same_visit {
-                            break;
-                        }
-                        this.retry_confirmations.pop_front();
-                    }
-                    let Some((id, plan, _)) = this.retry_confirmations.front().cloned() else {
+                    this.prune_stale_retry_confirmations(cx);
+                    let Some((id, plan, scope)) = this.retry_confirmations.front().cloned() else {
                         return;
                     };
                     if this.state.read(cx).route().selected_meeting() != Some(&id) {
@@ -2448,7 +2487,14 @@ impl Render for MainWindow {
                             return;
                         }
                         this.state
-                            .update(cx, |state, cx| state.open_meeting(id, cx));
+                            .update(cx, |state, cx| state.open_meeting(id.clone(), cx));
+                        if matches!(scope, RetryConfirmationScope::ActivityVisit(_)) {
+                            let visit = this.state.read(cx).route_visit();
+                            if let Some((_, _, front_scope)) = this.retry_confirmations.front_mut()
+                            {
+                                *front_scope = RetryConfirmationScope::MeetingVisit { id, visit };
+                            }
+                        }
                     }
                     this.sync_route(window, cx);
                     // Presentation is synchronous. Leave the head in place
@@ -3717,18 +3763,17 @@ pub fn main_window_command(
                     }
                     this.state
                         .update(cx, |state, cx| state.navigate(Route::Actions, cx));
+                    this.sync_route(window, cx);
+                    this.command_focus_gen = this.command_focus_gen.wrapping_add(1);
+                    let focus_gen = this.command_focus_gen;
                     let view = cx.weak_entity();
                     window.on_next_frame(move |window, cx| {
                         let _ = view.update(cx, |this, cx| {
                             let dialog_open = window.root::<Root>().flatten().is_some()
                                 && window.has_active_dialog(cx);
-                            if matches!(this.state.read(cx).route(), Route::Actions)
+                            if this.command_focus_gen == focus_gen
+                                && matches!(this.state.read(cx).route(), Route::Actions)
                                 && !dialog_open
-                                && !this
-                                    .toolbar_search
-                                    .read(cx)
-                                    .focus_handle(cx)
-                                    .is_focused(window)
                             {
                                 this.content_focus.focus(window, cx);
                             }
@@ -10391,7 +10436,30 @@ mod tests {
                 .bounds()
                 .center()
         });
-        visual.simulate_click(center, gpui::Modifiers::none());
+        visual.update(|window, cx| {
+            use gpui::InputEvent as _;
+            window.dispatch_event(
+                gpui::MouseDownEvent {
+                    position: center,
+                    modifiers: gpui::Modifiers::none(),
+                    button: gpui::MouseButton::Left,
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(
+                gpui::MouseUpEvent {
+                    position: center,
+                    modifiers: gpui::Modifiers::none(),
+                    button: gpui::MouseButton::Left,
+                    click_count: 1,
+                }
+                .to_platform_input(),
+                cx,
+            );
+        });
         state.update(visual, |state, cx| state.navigate(Route::Today, cx));
         visual.update(|window, cx| {
             let today_focus = main.read(cx).content_focus.clone();
@@ -10550,6 +10618,78 @@ mod tests {
     }
 
     #[gpui::test]
+    fn activity_page_recording_retry_confirmation_opens_after_meeting_loads(
+        cx: &mut TestAppContext,
+    ) {
+        use broscribe_core::cleanup::{self, Doubt, PendingEntry, PendingItem, Target};
+        use gpui::component::WindowExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let started_at = broscribe_core::schema::now();
+        let started_at_for_cli = started_at;
+        let state = shell_state_with_fake_cli(cx, dir.path(), move |req, _| {
+            let args = req.full_joined();
+            if args.contains("cleanup retry ")
+                && let Some(target) = args
+                    .split_whitespace()
+                    .find(|part| part.starts_with("recording:"))
+            {
+                return Ok(serde_json::json!({
+                    "target": target,
+                    "state": "confirm_recording",
+                    "recording_preview": {
+                        "verdict": "delete",
+                        "reason": "override",
+                        "recording_fence": "synthetic",
+                        "meeting_title": "Synthetic recording confirm",
+                        "meeting_started_at": started_at_for_cli,
+                    },
+                }));
+            }
+            crate::test_support::cli_result_raw(0, b"")
+        });
+        let meeting = split_meeting(&state, "Synthetic recording confirm", cx);
+        let lib = state.read_with(cx, |state, _| state.library().clone());
+        let entry = PendingEntry {
+            target: Target::Recording(meeting.clone()),
+            title: Some("Synthetic recording confirm".into()),
+            items: vec![PendingItem {
+                path: lib.root().join("synthetic-pending-recording"),
+                reason: Doubt::Unreadable,
+            }],
+            advice: cleanup::ADVICE.into(),
+            at: started_at,
+            profile: None,
+            origin_profile: None,
+            dismissed_at: None,
+            identity: Default::default(),
+            capture_files: None,
+            delete_now: false,
+            untouched: true,
+            preview_only: false,
+        };
+        lib.write(|tx| cleanup::put_pending(tx, &entry)).unwrap();
+        state.update(cx, |state, cx| state.refresh_activity(cx));
+
+        let (_, visual) = super::u56_tests::root_shell(&state, cx);
+        visual.simulate_resize(size(px(1200.), px(800.)));
+        state.update(visual, |state, cx| state.navigate(Route::Activity, cx));
+        visual.run_until_parked();
+
+        kit::dialog_gate::click(visual, "job-try-again", Role::Button);
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            assert_eq!(state.read(cx).route().selected_meeting(), Some(&meeting));
+            assert!(window.has_active_dialog(cx));
+            let tree = a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("delete-recording-title")).1,
+                "Delete the recording of \u{201c}Synthetic recording confirm\u{201d}?"
+            );
+        });
+    }
+
+    #[gpui::test]
     fn show_action_items_bubbles_to_app_handler_and_focuses_content(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let state = shell_state(cx, dir.path());
@@ -10573,6 +10713,44 @@ mod tests {
         visual.update(|window, cx| {
             assert_eq!(state.read(cx).route(), &Route::Actions);
             assert!(main.read(cx).content_focus.is_focused(window));
+        });
+
+        // Pressing Cmd+4 while focus is in toolbar_search moves focus to Actions content.
+        state.update(visual, |state, cx| state.navigate(Route::Today, cx));
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let search_focus = main.read(cx).toolbar_search.read(cx).focus_handle(cx);
+            search_focus.focus(window, cx);
+            assert!(search_focus.is_focused(window));
+        });
+        visual.dispatch_action(crate::menu::ShowActionItems);
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            window.simulate_next_frame(cx);
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            assert_eq!(state.read(cx).route(), &Route::Actions);
+            assert!(main.read(cx).content_focus.is_focused(window));
+        });
+
+        // A Search command issued right after ActionItems retains focus in toolbar_search.
+        state.update(visual, |state, cx| state.navigate(Route::Today, cx));
+        visual.run_until_parked();
+        visual.update(|_, cx| {
+            main_window_command(root_handle, crate::menu::AppCommand::ActionItems, cx);
+            main_window_command(root_handle, crate::menu::AppCommand::Search, cx);
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            window.simulate_next_frame(cx);
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            assert_eq!(state.read(cx).route(), &Route::Actions);
+            let search_focus = main.read(cx).toolbar_search.read(cx).focus_handle(cx);
+            assert!(search_focus.is_focused(window));
+            assert!(!main.read(cx).content_focus.is_focused(window));
         });
     }
 

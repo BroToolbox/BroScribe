@@ -22,6 +22,8 @@ use crate::views::setup::ModelDownloads;
 
 use super::{ActivityToolbar, model};
 
+const DIALOG_BLOCKED_RETRY: &str = "Close the open dialog, then try again.";
+
 fn on_activity_page(view: &ActivityToolbar, cx: &App) -> bool {
     matches!(view.state.read(cx).route(), Route::Activity)
 }
@@ -263,6 +265,11 @@ fn activate_item(
         let cancel_entity = entity.clone();
         let cancel_request = (item.id.clone(), action.clone());
         let (item, action) = (item.clone(), action.clone());
+        if dialog_is_open(window, cx) {
+            view.feedback = Some((kit::StatusKind::Attention, DIALOG_BLOCKED_RETRY.into()));
+            cx.notify();
+            return;
+        }
         dismiss_popover_if_open(view, opened_from_page, window, cx);
         if !confirm_recording_discard(
             name.as_deref(),
@@ -327,10 +334,7 @@ fn activate_item(
                 });
             },
         ) {
-            view.feedback = Some((
-                kit::StatusKind::Attention,
-                "Close the open dialog, then try again.".into(),
-            ));
+            view.feedback = Some((kit::StatusKind::Attention, DIALOG_BLOCKED_RETRY.into()));
             cx.notify();
         }
     } else if action.dismisses_foreign_cleanup() || action.keeps_discard() {
@@ -355,6 +359,11 @@ fn activate_item(
         let cancel_entity = entity.clone();
         let cancel_request = (item.id.clone(), action.clone());
         let (item, action) = (item.clone(), action.clone());
+        if dialog_is_open(window, cx) {
+            view.feedback = Some((kit::StatusKind::Attention, DIALOG_BLOCKED_RETRY.into()));
+            cx.notify();
+            return;
+        }
         dismiss_popover_if_open(view, opened_from_page, window, cx);
         if !confirm_cleanup_dismissal_with_actions(
             (&target, name.as_deref()),
@@ -392,10 +401,7 @@ fn activate_item(
                 },
             ),
         ) {
-            view.feedback = Some((
-                kit::StatusKind::Attention,
-                "Close the open dialog, then try again.".into(),
-            ));
+            view.feedback = Some((kit::StatusKind::Attention, DIALOG_BLOCKED_RETRY.into()));
             cx.notify();
         }
     } else if let Some(command) = &action.command {
@@ -477,6 +483,9 @@ fn restore_cleanup_action(
         let (entity, id, action) = (entity.clone(), id.clone(), action.clone());
         window.defer(cx, move |window, cx| {
             let _ = entity.update(cx, |view, cx| {
+                if dialog_is_open(window, cx) {
+                    return;
+                }
                 if opened_from_page && !same_activity_visit(view, visit, cx) {
                     return;
                 }
@@ -637,8 +646,16 @@ fn run_cli(
         }
         let _ = view.update_in(cx, |view, window, cx| {
             if confirm {
-                dismiss_popover_if_open(view, opened_from_page, window, cx);
                 if let Some(review) = discard {
+                    if dialog_is_open(window, cx) {
+                        if !opened_from_page || same_activity_visit(view, visit, cx) {
+                            view.feedback =
+                                Some((kit::StatusKind::Attention, DIALOG_BLOCKED_RETRY.into()));
+                            cx.notify();
+                        }
+                        return;
+                    }
+                    dismiss_popover_if_open(view, opened_from_page, window, cx);
                     let entity = cx.weak_entity();
                     let shown = review.open_with_cancel(
                         window,
@@ -665,12 +682,12 @@ fn run_cli(
                         },
                     );
                     if !shown && (!opened_from_page || same_activity_visit(view, visit, cx)) {
-                        view.feedback = Some((
-                            kit::StatusKind::Attention,
-                            "Close the open dialog, then try again.".into(),
-                        ));
+                        view.feedback =
+                            Some((kit::StatusKind::Attention, DIALOG_BLOCKED_RETRY.into()));
                         cx.notify();
                     }
+                } else {
+                    dismiss_popover_if_open(view, opened_from_page, window, cx);
                 }
                 return;
             }
