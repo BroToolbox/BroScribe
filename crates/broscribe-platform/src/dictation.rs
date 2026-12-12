@@ -7,6 +7,9 @@ use std::sync::Arc;
 
 use crate::{Error, Result};
 
+#[doc(hidden)]
+pub mod native;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HotkeyKind {
     Hold,
@@ -177,6 +180,8 @@ pub struct HotkeyCapabilities {
     /// Whether the platform's hold shortcut needs Input Monitoring.
     pub requires_input_monitoring: bool,
     pub requires_accessibility_for_paste: bool,
+    /// Whether the OS prevents paste into higher-integrity applications.
+    pub elevated_targets_copy_only: bool,
     pub notes: Option<String>,
 }
 
@@ -227,7 +232,9 @@ pub struct TargetApp {
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct DeliveryOptions {
     pub paste: bool,
+    /// Restore the previous clipboard contents after a successful paste.
     pub keep_clipboard: bool,
+    /// Append a space to pasted text when it has no trailing whitespace.
     pub trailing_space: bool,
     pub press_enter: bool,
     pub expected_target: Option<TargetApp>,

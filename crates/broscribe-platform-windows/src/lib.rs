@@ -2,10 +2,13 @@
 //!
 //! Everything here is Windows-only except the pure policy modules
 //! (`secret_chunks`, `process_tree`, `pipe_naming`, `install_location`,
-//! `mount_point`), which build and are unit-tested on every OS.
+//! `mount_point`, `dictation_policy`), which build and are unit-tested on every OS.
 #![cfg_attr(not(target_os = "windows"), allow(dead_code))]
 
 mod about;
+#[cfg(target_os = "windows")]
+mod dictation;
+mod dictation_policy;
 mod install_location;
 mod mount_point;
 mod pipe_naming;
@@ -69,6 +72,7 @@ mod windows_only {
     pub use crate::about::WinAboutReader;
     pub use crate::audio::{WinMicCapture, WinMicUsageMonitor, WinSystemAudioCapture};
     pub use crate::devices::WinDeviceInfo;
+    pub use crate::dictation::{WinDictationOutput, WinGlobalHotkeyMonitor, WinSystemAudioMuter};
     pub use crate::display::WinDisplayAccessibility;
     pub use crate::ipc::{
         PipeSecurity, WinPipeStream, agent_instance_held, app_pipe_name, current_user_sid,

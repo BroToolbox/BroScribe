@@ -7,7 +7,7 @@ use windows::{
     core::BOOL,
 };
 #[path = "ax.rs"]
-mod ax;
+pub(crate) mod ax;
 #[path = "status.rs"]
 mod status;
 pub use ax::WinAppUiReader;

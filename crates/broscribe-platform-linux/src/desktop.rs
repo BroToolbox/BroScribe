@@ -10,12 +10,12 @@ impl LinuxWindowInspector {
     }
 }
 
-fn is_wayland() -> bool {
+pub(crate) fn is_wayland() -> bool {
     std::env::var_os("WAYLAND_DISPLAY").is_some()
         || std::env::var("XDG_SESSION_TYPE").is_ok_and(|s| s.eq_ignore_ascii_case("wayland"))
 }
 
-fn has_x11_display() -> bool {
+pub(crate) fn has_x11_display() -> bool {
     std::env::var_os("DISPLAY").is_some_and(|d| !d.is_empty())
 }
 

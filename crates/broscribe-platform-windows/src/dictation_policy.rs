@@ -1,0 +1,112 @@
+use broscribe_platform::{HotkeyBinding, HotkeyKey};
+
+pub const RIGHT_CTRL: u32 = 0xa3;
+pub const ESCAPE: u32 = 0x1b;
+pub const EXCLUDE_MONITOR: &str = "ExcludeClipboardContentFromMonitorProcessing";
+pub const EXCLUDE_HISTORY: &str = "CanIncludeInClipboardHistory";
+pub const EXCLUDE_CLOUD: &str = "CanUploadToCloudClipboard";
+
+pub fn chord(binding: HotkeyBinding) -> Option<(u32, u32)> {
+    let modifiers = binding.modifiers;
+    // RegisterHotKey cannot distinguish AltGr from Ctrl+Alt.
+    if modifiers.option && (modifiers.ctrl || binding.key == HotkeyKey::Space) {
+        return None;
+    }
+    let vk = match binding.key {
+        HotkeyKey::Space => 0x20,
+        HotkeyKey::Enter => 0x0d,
+        HotkeyKey::Tab => 0x09,
+        HotkeyKey::Backspace => 0x08,
+        HotkeyKey::Left => 0x25,
+        HotkeyKey::Up => 0x26,
+        HotkeyKey::Right => 0x27,
+        HotkeyKey::Down => 0x28,
+        HotkeyKey::Function(n @ 1..=24) => 0x6f + u32::from(n),
+        HotkeyKey::Character(c) => match c.to_ascii_uppercase() {
+            c @ ('A'..='Z' | '0'..='9') => u32::from(c),
+            ';' => 0xba,
+            '=' => 0xbb,
+            ',' => 0xbc,
+            '-' => 0xbd,
+            '.' => 0xbe,
+            '/' => 0xbf,
+            '`' => 0xc0,
+            '[' => 0xdb,
+            '\\' => 0xdc,
+            ']' => 0xdd,
+            '\'' => 0xde,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let flags = u32::from(modifiers.option)
+        | (u32::from(modifiers.ctrl) << 1)
+        | (u32::from(modifiers.shift) << 2)
+        | (u32::from(modifiers.command) << 3);
+    Some((flags, vk))
+}
+
+pub fn is_hold(binding: HotkeyBinding) -> bool {
+    binding.key == HotkeyKey::RightCtrl && binding.modifiers == Default::default()
+}
+
+pub fn is_elevated_target(current: (bool, u32), target: (bool, u32)) -> bool {
+    target.1 > current.1 || (target.0 && !current.0)
+}
+
+pub fn skip_format(format: u32, name: &str) -> bool {
+    matches!(name, EXCLUDE_MONITOR | EXCLUDE_HISTORY | EXCLUDE_CLOUD)
+        || matches!(format, 0x0200..=0x03ff | 0x0080..=0x008e)
+}
+
+#[derive(Default)]
+pub struct SnapshotBudget {
+    formats: usize,
+    bytes: usize,
+}
+
+impl SnapshotBudget {
+    pub fn include(&mut self, bytes: usize) -> bool {
+        const MAX_BYTES: usize = 4 * 1024 * 1024;
+        if self.formats >= 16 || bytes > MAX_BYTES - self.bytes {
+            return false;
+        }
+        self.formats += 1;
+        self.bytes += bytes;
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use broscribe_platform::parse_hotkey;
+
+    #[test]
+    fn maps_chords_and_reserves_ambiguous_keys() {
+        for unsupported in ["Esc", "Ctrl+Alt+K", "Alt+Space", "RightCtrl", "Fn"] {
+            assert_eq!(chord(parse_hotkey(unsupported).unwrap()), None);
+        }
+        assert!(is_hold(parse_hotkey("RightCtrl").unwrap()));
+        assert_eq!(
+            chord(parse_hotkey("Ctrl+Shift+Space").unwrap()),
+            Some((6, 0x20))
+        );
+        assert_eq!(chord(parse_hotkey("Win+F24").unwrap()), Some((8, 0x87)));
+    }
+
+    #[test]
+    fn clipboard_bounds_and_integrity_gate() {
+        assert!(skip_format(0xc001, EXCLUDE_HISTORY));
+        assert!(skip_format(0x0200, ""));
+        assert!(!skip_format(13, ""));
+        let mut budget = SnapshotBudget::default();
+        assert!(budget.include(4 * 1024 * 1024));
+        assert!(!budget.include(1));
+        let mut budget = SnapshotBudget::default();
+        assert!((0..16).all(|_| budget.include(1)));
+        assert!(!budget.include(1));
+        assert!(is_elevated_target((false, 0x2000), (true, 0x3000)));
+        assert!(!is_elevated_target((true, 0x3000), (true, 0x3000)));
+    }
+}
