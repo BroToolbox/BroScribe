@@ -2342,6 +2342,21 @@ impl RecordingPanel {
         )
     }
 
+    /// Where Show Recording Controls puts keyboard focus. The idle compact pill mounts
+    /// `first_control` only on Start, so a saved or stopped pill focuses Expand.
+    pub(in crate::views::panel) fn command_focus(&self, cx: &App) -> gpui::FocusHandle {
+        let model = self.model(cx);
+        let (saved, stopped) = self.idle_selection(model);
+        if self.compact_layout()
+            && model.active_session().is_none()
+            && (saved.is_some() || stopped.is_some())
+        {
+            self.compact_focus.clone()
+        } else {
+            self.first_control.clone()
+        }
+    }
+
     fn idle_selection<'a>(
         &self,
         model: &'a PanelModel,
@@ -4669,6 +4684,7 @@ impl Render for RecordingPanel {
                                         "panel-start-recovery",
                                         refusal,
                                         &self.state,
+                                        cx,
                                     )
                                 }))
                                 .into_any_element(),

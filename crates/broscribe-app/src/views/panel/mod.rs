@@ -2283,7 +2283,7 @@ fn focus_from_command(window: &mut Window, reason: PanelReason, panel: WeakEntit
                             )
                             .is_some_and(|status| status.recovery().is_some())
                         {
-                            panel.first_control.focus(window, cx);
+                            panel.command_focus(cx).focus(window, cx);
                         } else {
                             window.focus_next(cx);
                         }
@@ -7302,6 +7302,31 @@ mod tests {
         assert_eq!(fake.calls().last(), Some(&OverlayCall::ReturnUserFocus));
         assert!(shown.panel_alive());
         assert!(shown.agent.calls().is_empty());
+    }
+
+    #[gpui::test]
+    fn show_controls_on_a_saved_compact_pill_focuses_expand(cx: &mut TestAppContext) {
+        use broscribe_platform::fakes::FakeRecordingOverlay;
+        let fake = Rc::new(FakeRecordingOverlay::new(
+            OverlayCapability::NonactivatingPanel,
+        ));
+        let mut shown = Shown::new(cx, fake.clone());
+        deliver(&shown.daemon, cx, saved("s1"));
+        shown.show(cx, PanelReason::Automatic);
+        let panel = shown.panel();
+        cx.update(|cx| {
+            panel.update(cx, |panel, cx| {
+                panel.compact = true;
+                cx.notify();
+            })
+        });
+        shown.show(cx, PanelReason::Command);
+        let vcx = &mut gpui::VisualTestContext::from_window(shown.handle().into(), cx);
+        for _ in 0..3 {
+            vcx.update(|window, cx| window.simulate_next_frame(cx));
+            vcx.run_until_parked();
+        }
+        assert!(vcx.update(|window, cx| panel.read(cx).compact_focus.is_focused(window)));
     }
 
     #[gpui::test]
