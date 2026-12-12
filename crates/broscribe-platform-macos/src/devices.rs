@@ -229,7 +229,7 @@ fn details(
     })
 }
 
-fn address(
+pub(crate) fn address(
     selector: AudioObjectPropertySelector,
     scope: AudioObjectPropertyScope,
 ) -> AudioObjectPropertyAddress {
@@ -240,7 +240,7 @@ fn address(
     }
 }
 
-fn value<T: Copy>(
+pub(crate) fn value<T: Copy>(
     id: AudioObjectID,
     selector: AudioObjectPropertySelector,
     scope: AudioObjectPropertyScope,
@@ -324,7 +324,7 @@ fn array<T: Copy>(
     Ok(out)
 }
 
-fn string(
+pub(crate) fn string(
     id: AudioObjectID,
     selector: AudioObjectPropertySelector,
     scope: AudioObjectPropertyScope,

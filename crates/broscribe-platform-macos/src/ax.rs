@@ -189,14 +189,14 @@ fn application(pid: u32, timeout_s: f32) -> Result<CFRetained<AXUIElement>> {
 }
 
 /// Bounds how long one unresponsive element may block a call on it.
-fn set_timeout(element: &AXUIElement, timeout_s: f32) {
+pub(crate) fn set_timeout(element: &AXUIElement, timeout_s: f32) {
     // SAFETY: plain setter on a valid element; a timeout set on one element
     // applies to that element only, so every element read gets its own.
     let _ = unsafe { element.set_messaging_timeout(timeout_s) };
 }
 
 /// One attribute of `element`; `Err` carries the AX error.
-fn copy_attribute(
+pub(crate) fn copy_attribute(
     element: &AXUIElement,
     name: &str,
 ) -> std::result::Result<CFRetained<CFType>, AXError> {

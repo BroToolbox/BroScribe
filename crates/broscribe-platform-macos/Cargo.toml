@@ -91,6 +91,8 @@ objc2-app-kit = { workspace = true, features = [
     "NSEvent",
     "NSScreen",
     "NSWindow",
+    "NSPasteboard",
+    "NSPasteboardItem",
     # Live status and alert announcements (`NSAccessibilityAnnouncementRequestedNotification`).
     "NSAccessibilityConstants",
     # Increase Contrast and Reduce Transparency (`NSWorkspace` accessibility
@@ -126,6 +128,7 @@ objc2-core-foundation = { workspace = true, features = [
     "CFNumber",
     # Accessibility observers attach to the caller's run loop.
     "CFRunLoop",
+    "CFMachPort",
     # Meeting readers: a web document's URL (call identity, plan H).
     "CFURL",
 ] }
@@ -142,6 +145,11 @@ objc2-core-graphics = { workspace = true, features = [
     "CGContext",
     "CGImage",
     "CGWindow",
+    "CGEvent",
+    "CGEventSource",
+    "CGEventTypes",
+    "CGRemoteOperation",
+    "libc",
 ] }
 # Meeting-app readers: AXUIElement snapshots and AXObserver notifications.
 objc2-application-services = { workspace = true, features = [

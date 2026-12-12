@@ -18,13 +18,15 @@
 //! screen-configuration notification, owned by the returned presence and
 //! removed when the panel (which owns that presence) is dropped.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ptr::NonNull;
+use std::rc::{Rc, Weak as RcWeak};
 
 use block2::RcBlock;
 use broscribe_platform::overlay::{
-    CaptureExclusion, OVERLAY_INSET, OverlayCapability, OverlayFocus, OverlayPlacement,
-    OverlayPresence, OverlayRect, RecordingOverlay, clamp_into, pick_screen, right_center,
+    CaptureExclusion, DictationOverlayPlacement, NotchGeometry, OVERLAY_INSET, OverlayCapability,
+    OverlayFocus, OverlayPlacement, OverlayPresence, OverlayRect, RecordingOverlay, clamp_into,
+    dictation_notch_frame, dictation_pill_frame, pick_screen, right_center,
 };
 use broscribe_platform::{Error, Result};
 use objc2::MainThreadMarker;
@@ -32,8 +34,8 @@ use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
 use objc2_app_kit::{
     NSApplication, NSApplicationDidChangeScreenParametersNotification, NSEvent,
-    NSFloatingWindowLevel, NSScreen, NSView, NSWindow, NSWindowCollectionBehavior,
-    NSWindowSharingType, NSWindowStyleMask,
+    NSFloatingWindowLevel, NSScreen, NSStatusWindowLevel, NSView, NSWindow,
+    NSWindowCollectionBehavior, NSWindowSharingType, NSWindowStyleMask,
 };
 use objc2_foundation::{
     NSNotification, NSNotificationCenter, NSOperationQueue, NSPoint, NSProcessInfo, NSRect, NSSize,
@@ -44,6 +46,7 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 #[derive(Default)]
 pub struct MacRecordingOverlay {
     previous_key: RefCell<Option<Weak<NSWindow>>>,
+    dictation_popups: RefCell<Vec<RcWeak<DictationPopup>>>,
 }
 
 fn rect(r: NSRect) -> OverlayRect {
@@ -89,6 +92,164 @@ fn first_screen(mtm: MainThreadMarker) -> Option<Retained<NSScreen>> {
     screens.into_iter().nth(index)
 }
 
+fn notch_geometry(screen: &NSScreen) -> Option<NotchGeometry> {
+    let frame = rect(screen.frame());
+    let top_inset = screen.safeAreaInsets().top;
+    let left = rect(screen.auxiliaryTopLeftArea());
+    let right = rect(screen.auxiliaryTopRightArea());
+    let left_edge = left.right();
+    let right_edge = right.x;
+    if top_inset <= 0.0
+        || left.width <= 0.0
+        || right.width <= 0.0
+        || !(frame.x < left_edge && left_edge < right_edge && right_edge < frame.right())
+    {
+        return None;
+    }
+    Some(NotchGeometry {
+        screen_frame: frame,
+        notch_rect: OverlayRect::new(
+            left_edge,
+            frame.top() - top_inset,
+            right_edge - left_edge,
+            top_inset,
+        ),
+        top_inset,
+    })
+}
+
+fn configure_panel(panel: &NSWindow) -> Result<()> {
+    // GPUI must create a hidden PopUp window. Changing the style after
+    // creation cannot make an ordinary AppKit window nonactivating.
+    if !panel
+        .styleMask()
+        .contains(NSWindowStyleMask::NonactivatingPanel)
+    {
+        return Err(unsupported(
+            "the overlay was not created as a nonactivating panel",
+        ));
+    }
+    panel.setHidesOnDeactivate(false);
+    panel.setCollectionBehavior(
+        NSWindowCollectionBehavior::CanJoinAllSpaces
+            | NSWindowCollectionBehavior::FullScreenAuxiliary,
+    );
+    Ok(())
+}
+
+struct DictationPopup {
+    panel: Weak<NSWindow>,
+    placement: Cell<DictationOverlayPlacement>,
+    content_size: Cell<NSSize>,
+    applied_size: Cell<NSSize>,
+    applied_top_inset: Cell<f64>,
+}
+
+fn resolve_content_size(
+    frame_size: (f64, f64),
+    applied_size: (f64, f64),
+    applied_top_inset: f64,
+    previous_content: (f64, f64),
+) -> (f64, f64) {
+    if frame_size == applied_size {
+        previous_content
+    } else {
+        (frame_size.0, (frame_size.1 - applied_top_inset).max(1.0))
+    }
+}
+
+fn restored_content_frame(
+    frame: (f64, f64, f64, f64),
+    applied_size: (f64, f64),
+    applied_top_inset: f64,
+    previous_content: (f64, f64),
+) -> Option<(f64, f64, f64, f64)> {
+    if applied_top_inset <= 0.0 {
+        return None;
+    }
+    let content = resolve_content_size(
+        (frame.2, frame.3),
+        applied_size,
+        applied_top_inset,
+        previous_content,
+    );
+    let delta = frame.3 - content.1;
+    (delta > 0.0).then_some((frame.0, frame.1 + delta, frame.2, content.1))
+}
+
+impl Drop for DictationPopup {
+    fn drop(&mut self) {
+        if MainThreadMarker::new().is_none() {
+            return;
+        }
+        let Some(panel) = self.panel.load() else {
+            return;
+        };
+        let frame = panel.frame();
+        if let Some((x, y, width, height)) = restored_content_frame(
+            (
+                frame.origin.x,
+                frame.origin.y,
+                frame.size.width,
+                frame.size.height,
+            ),
+            (
+                self.applied_size.get().width,
+                self.applied_size.get().height,
+            ),
+            self.applied_top_inset.get(),
+            (
+                self.content_size.get().width,
+                self.content_size.get().height,
+            ),
+        ) {
+            panel.setFrame_display(ns_rect(OverlayRect::new(x, y, width, height)), false);
+        }
+    }
+}
+
+impl DictationPopup {
+    fn place(&self, panel: &NSWindow, screen: &NSScreen, display: bool) {
+        let size = panel.frame().size;
+        let content = resolve_content_size(
+            (size.width, size.height),
+            (
+                self.applied_size.get().width,
+                self.applied_size.get().height,
+            ),
+            self.applied_top_inset.get(),
+            (
+                self.content_size.get().width,
+                self.content_size.get().height,
+            ),
+        );
+        let size = NSSize::new(content.0, content.1);
+        self.content_size.set(size);
+        let placement = self.placement.get();
+        let notch = (placement == DictationOverlayPlacement::Notch)
+            .then(|| notch_geometry(screen))
+            .flatten();
+        let frame = if let Some(geometry) = notch {
+            panel.setLevel(NSStatusWindowLevel + 1);
+            dictation_notch_frame(geometry, size.width, size.height)
+        } else {
+            panel.setLevel(NSFloatingWindowLevel);
+            dictation_pill_frame(
+                rect(screen.visibleFrame()),
+                size.width,
+                size.height,
+                placement,
+            )
+        };
+        let frame = ns_rect(frame);
+        self.applied_top_inset
+            .set((frame.size.height - size.height).max(0.0));
+        self.applied_size.set(frame.size);
+        panel.setFrame_display(frame, display);
+        self.applied_size.set(panel.frame().size);
+    }
+}
+
 /// Moves `window` back inside its screen (the main one when it is on none)
 /// only when it no longer fits there; a window the user placed stays put.
 fn reclamp(window: &NSWindow, mtm: MainThreadMarker) {
@@ -107,6 +268,25 @@ fn reclamp(window: &NSWindow, mtm: MainThreadMarker) {
 /// Keeps the panel placed while it exists.
 struct MacOverlayPresence {
     observer: Retained<ProtocolObject<dyn NSObjectProtocol>>,
+}
+
+fn observe_screens(on_change: impl Fn(MainThreadMarker) + 'static) -> Box<dyn OverlayPresence> {
+    let block = RcBlock::new(move |_note: NonNull<NSNotification>| {
+        if let Some(mtm) = MainThreadMarker::new() {
+            on_change(mtm);
+        }
+    });
+    // SAFETY: this is AppKit's own notification and is delivered on the
+    // main queue. The returned presence removes the observer.
+    let observer = unsafe {
+        NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
+            Some(NSApplicationDidChangeScreenParametersNotification),
+            None,
+            Some(&NSOperationQueue::mainQueue()),
+            &block,
+        )
+    };
+    Box::new(MacOverlayPresence { observer })
 }
 
 impl OverlayPresence for MacOverlayPresence {}
@@ -134,22 +314,8 @@ impl RecordingOverlay for MacRecordingOverlay {
         let mtm = MainThreadMarker::new()
             .ok_or_else(|| unsupported("the recording overlay runs on the main thread only"))?;
         let panel = ns_window(window, mtm)?;
-        // Only a panel created nonactivating may float over other apps
-        // without taking focus; its style cannot be changed afterwards.
-        if !panel
-            .styleMask()
-            .contains(NSWindowStyleMask::NonactivatingPanel)
-        {
-            return Err(unsupported(
-                "recording controls was not created as a nonactivating panel",
-            ));
-        }
+        configure_panel(&panel)?;
         panel.setLevel(NSFloatingWindowLevel);
-        panel.setHidesOnDeactivate(false);
-        panel.setCollectionBehavior(
-            NSWindowCollectionBehavior::CanJoinAllSpaces
-                | NSWindowCollectionBehavior::FullScreenAuxiliary,
-        );
         match placement {
             OverlayPlacement::RightEdge => {
                 if let Some(screen) = first_screen(mtm) {
@@ -170,23 +336,11 @@ impl RecordingOverlay for MacRecordingOverlay {
         panel.orderFrontRegardless();
 
         let weak = Weak::from_retained(&panel);
-        let block = RcBlock::new(move |_note: NonNull<NSNotification>| {
-            if let (Some(panel), Some(mtm)) = (weak.load(), MainThreadMarker::new()) {
+        Ok(observe_screens(move |mtm| {
+            if let Some(panel) = weak.load() {
                 reclamp(&panel, mtm);
             }
-        });
-        // SAFETY: the name is AppKit's own notification; the block runs on
-        // the main queue (where `weak` and AppKit may be used) and only until
-        // the presence removes it.
-        let observer = unsafe {
-            NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
-                Some(NSApplicationDidChangeScreenParametersNotification),
-                None,
-                Some(&NSOperationQueue::mainQueue()),
-                &block,
-            )
-        };
-        Ok(Box::new(MacOverlayPresence { observer }))
+        }))
     }
 
     fn present_existing(&self, window: &dyn HasWindowHandle) -> Result<()> {
@@ -195,6 +349,102 @@ impl RecordingOverlay for MacRecordingOverlay {
         let panel = ns_window(window, mtm)?;
         reclamp(&panel, mtm);
         panel.orderFrontRegardless();
+        Ok(())
+    }
+
+    fn notch_geometry_at_pointer(&self) -> Option<NotchGeometry> {
+        first_screen(MainThreadMarker::new()?).and_then(|screen| notch_geometry(&screen))
+    }
+
+    fn present_dictation_popup(
+        &self,
+        window: &dyn HasWindowHandle,
+        placement: DictationOverlayPlacement,
+    ) -> Result<Box<dyn OverlayPresence>> {
+        let mtm = MainThreadMarker::new()
+            .ok_or_else(|| unsupported("the dictation popup requires the main thread"))?;
+        let panel = ns_window(window, mtm)?;
+        configure_panel(&panel)?;
+        let screen =
+            first_screen(mtm).ok_or_else(|| unsupported("no display for the dictation popup"))?;
+        let frame_size = panel.frame().size;
+        let seeded_content = {
+            let mut popups = self.dictation_popups.borrow_mut();
+            popups.retain(|popup| popup.strong_count() != 0);
+            popups
+                .iter()
+                .rev()
+                .filter_map(RcWeak::upgrade)
+                .find(|existing| {
+                    existing.panel.load().is_some_and(|candidate| {
+                        Retained::as_ptr(&candidate) == Retained::as_ptr(&panel)
+                    })
+                })
+                .map(|existing| {
+                    let content = resolve_content_size(
+                        (frame_size.width, frame_size.height),
+                        (
+                            existing.applied_size.get().width,
+                            existing.applied_size.get().height,
+                        ),
+                        existing.applied_top_inset.get(),
+                        (
+                            existing.content_size.get().width,
+                            existing.content_size.get().height,
+                        ),
+                    );
+                    // Ownership of this panel's notch clearance transfers to the new presentation.
+                    existing.applied_top_inset.set(0.0);
+                    NSSize::new(content.0, content.1)
+                })
+        };
+        let popup = Rc::new(DictationPopup {
+            panel: Weak::from_retained(&panel),
+            placement: Cell::new(placement),
+            content_size: Cell::new(seeded_content.unwrap_or(frame_size)),
+            applied_size: Cell::new(frame_size),
+            applied_top_inset: Cell::new(0.0),
+        });
+        {
+            self.dictation_popups
+                .borrow_mut()
+                .push(Rc::downgrade(&popup));
+        }
+        popup.place(&panel, &screen, false);
+        panel.orderFrontRegardless();
+        Ok(observe_screens(move |mtm| {
+            if let Some(panel) = popup.panel.load()
+                && let Some(screen) = panel.screen().or_else(|| first_screen(mtm))
+            {
+                popup.place(&panel, &screen, true);
+            }
+        }))
+    }
+
+    fn reposition_dictation_popup(
+        &self,
+        window: &dyn HasWindowHandle,
+        placement: DictationOverlayPlacement,
+    ) -> Result<()> {
+        let mtm = MainThreadMarker::new()
+            .ok_or_else(|| unsupported("the dictation popup requires the main thread"))?;
+        let panel = ns_window(window, mtm)?;
+        let popup = self
+            .dictation_popups
+            .borrow()
+            .iter()
+            .rev()
+            .filter_map(RcWeak::upgrade)
+            .find(|popup| {
+                popup.panel.load().is_some_and(|candidate| {
+                    Retained::as_ptr(&candidate) == Retained::as_ptr(&panel)
+                })
+            })
+            .ok_or_else(|| unsupported("the dictation popup has not been presented"))?;
+        let screen =
+            first_screen(mtm).ok_or_else(|| unsupported("no display for the dictation popup"))?;
+        popup.placement.set(placement);
+        popup.place(&panel, &screen, true);
         Ok(())
     }
 
@@ -264,5 +514,71 @@ impl RecordingOverlay for MacRecordingOverlay {
             return Ok(true);
         }
         Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notch_resize_and_pill_transition_preserve_content_height() {
+        let geometry = NotchGeometry {
+            screen_frame: OverlayRect::new(0.0, 0.0, 1512.0, 982.0),
+            notch_rect: OverlayRect::new(656.0, 950.0, 200.0, 32.0),
+            top_inset: 32.0,
+        };
+        let visible = OverlayRect::new(0.0, 0.0, 1512.0, 950.0);
+
+        let content0 = (240.0, 40.0);
+        let placed1 = dictation_notch_frame(geometry, content0.0, content0.1);
+        assert_eq!((placed1.width, placed1.height), (240.0, 72.0));
+        let top_inset1 = placed1.height - content0.1;
+        assert_eq!(top_inset1, 32.0);
+
+        // Width resize updates window width without re-accumulating top_inset into height.
+        let content2 = resolve_content_size(
+            (300.0, 72.0),
+            (placed1.width, placed1.height),
+            top_inset1,
+            content0,
+        );
+        assert_eq!(content2, (300.0, 40.0));
+        let placed2 = dictation_notch_frame(geometry, content2.0, content2.1);
+        assert_eq!((placed2.width, placed2.height), (300.0, 72.0));
+
+        // Transitioning back to a bottom pill restores original 40pt height cleanly.
+        let content3 = resolve_content_size(
+            (placed2.width, placed2.height),
+            (placed2.width, placed2.height),
+            32.0,
+            content2,
+        );
+        assert_eq!(content3, (300.0, 40.0));
+        let pill = dictation_pill_frame(
+            visible,
+            content3.0,
+            content3.1,
+            DictationOverlayPlacement::Bottom,
+        );
+        assert_eq!((pill.width, pill.height), (300.0, 40.0));
+        assert_eq!(
+            restored_content_frame(
+                (placed2.x, placed2.y, placed2.width, placed2.height),
+                (placed2.width, placed2.height),
+                32.0,
+                content2,
+            ),
+            Some((placed2.x, placed2.y + 32.0, 300.0, 40.0))
+        );
+        assert_eq!(
+            restored_content_frame(
+                (pill.x, pill.y, pill.width, pill.height),
+                (pill.width, pill.height),
+                0.0,
+                content3,
+            ),
+            None
+        );
     }
 }
