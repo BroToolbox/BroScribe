@@ -150,6 +150,41 @@ fn carbon_chord(binding: HotkeyBinding) -> Result<CarbonChord> {
     })
 }
 
+type PlannedBindings = (
+    Vec<(HotkeyKind, CarbonChord, HotkeyAction)>,
+    Vec<HotkeyRegistrationIssue>,
+);
+
+fn plan_carbon_bindings(bindings: HotkeyBindings) -> Result<PlannedBindings> {
+    let mut desired = Vec::new();
+    let mut failed = Vec::new();
+    for (kind, binding, action) in [
+        (HotkeyKind::Toggle, bindings.toggle, HotkeyAction::Toggle),
+        (HotkeyKind::AiToggle, bindings.ai, HotkeyAction::AiToggle),
+    ] {
+        let Some(binding) = binding else {
+            continue;
+        };
+        match carbon_chord(binding) {
+            Ok(chord) => desired.push((kind, chord, action)),
+            Err(err) => failed.push(HotkeyRegistrationIssue {
+                kind,
+                already_in_use: false,
+                permission_missing: false,
+                message: err.to_string(),
+            }),
+        }
+    }
+    if desired.iter().any(|(_, chord, _)| *chord == ESC)
+        || matches!(desired.as_slice(), [(_, a, _), (_, b, _)] if a == b)
+    {
+        return Err(Error::InvalidInput(
+            "dictation shortcuts must be distinct; Escape is reserved for cancel".into(),
+        ));
+    }
+    Ok((desired, failed))
+}
+
 struct RegisteredHotkey {
     native: CarbonRef,
     chord: CarbonChord,
@@ -247,6 +282,15 @@ unsafe extern "C" fn carbon_event(_: CarbonRef, event: CarbonRef, context: *mut 
     0
 }
 
+fn has_other_modifiers(flags: CGEventFlags) -> bool {
+    flags.intersects(
+        CGEventFlags::MaskShift
+            | CGEventFlags::MaskControl
+            | CGEventFlags::MaskAlternate
+            | CGEventFlags::MaskCommand,
+    )
+}
+
 #[derive(Default)]
 struct FnHold(Cell<bool>);
 
@@ -255,12 +299,19 @@ impl FnHold {
         self.0.get()
     }
 
-    fn flags_changed(&self, down: bool) -> Option<HotkeyAction> {
+    fn flags_changed(&self, down: bool, other_modifiers: bool) -> Option<HotkeyAction> {
+        if other_modifiers {
+            return self.cancel();
+        }
         (self.0.replace(down) != down).then_some(if down {
             HotkeyAction::HoldDown
         } else {
             HotkeyAction::HoldUp
         })
+    }
+
+    fn other_flags_changed(&self, other_modifiers: bool) -> Option<HotkeyAction> {
+        other_modifiers.then(|| self.cancel()).flatten()
     }
 
     fn cancel(&self) -> Option<HotkeyAction> {
@@ -292,14 +343,17 @@ unsafe extern "C-unwind" fn fn_event(
         CGEventType::FlagsChanged => {
             // SAFETY: a flags event points to the live event for this callback.
             let received = Some(unsafe { event.as_ref() });
+            let flags = CGEvent::flags(received);
+            let other = has_other_modifiers(flags);
             if CGEvent::integer_value_field(received, CGEventField::KeyboardEventKeycode)
                 != FN_KEYCODE
             {
-                return event.as_ptr();
+                state.hold.other_flags_changed(other)
+            } else {
+                state
+                    .hold
+                    .flags_changed(flags.contains(CGEventFlags::MaskSecondaryFn), other)
             }
-            state
-                .hold
-                .flags_changed(CGEvent::flags(received).contains(CGEventFlags::MaskSecondaryFn))
         }
         other if other.0 == NX_SYSDEFINED && state.hold.is_down() => {
             let is_media_key = autoreleasepool(|_| {
@@ -445,25 +499,10 @@ impl HotkeySubscription for MacHotkeySubscription {
             }) if modifiers == HotkeyModifiers::default() => true,
             Some(_) => return Err(Error::InvalidInput("macOS hold-to-dictate uses Fn".into())),
         };
-        let desired = [
-            (HotkeyKind::Toggle, bindings.toggle, HotkeyAction::Toggle),
-            (HotkeyKind::AiToggle, bindings.ai, HotkeyAction::AiToggle),
-        ]
-        .into_iter()
-        .filter_map(|(kind, binding, action)| {
-            binding.map(|binding| carbon_chord(binding).map(|chord| (kind, chord, action)))
-        })
-        .collect::<Result<Vec<_>>>()?;
-        if desired.iter().any(|(_, chord, _)| *chord == ESC)
-            || matches!(desired.as_slice(), [(_, a, _), (_, b, _)] if a == b)
-        {
-            return Err(Error::InvalidInput(
-                "dictation shortcuts must be distinct; Escape is reserved for cancel".into(),
-            ));
-        }
+        let (desired, failed) = plan_carbon_bindings(bindings)?;
 
         let state = self.state();
-        let mut report = HotkeyRegistrationReport::default();
+        let mut report = HotkeyRegistrationReport { failed };
         let mut chords = state.chords.borrow_mut();
         let mut tap = self.tap.borrow_mut();
         chords.retain(|entry| {
@@ -637,12 +676,56 @@ mod tests {
     #[test]
     fn fn_combo_cancels_once_and_release_does_not_deliver() {
         let hold = FnHold::default();
-        assert_eq!(hold.flags_changed(true), Some(HotkeyAction::HoldDown));
-        assert_eq!(hold.flags_changed(true), None);
-        assert_eq!(hold.cancel(), Some(HotkeyAction::Cancel));
+        assert_eq!(
+            hold.flags_changed(true, false),
+            Some(HotkeyAction::HoldDown)
+        );
+        assert_eq!(hold.flags_changed(true, false), None);
+        assert_eq!(hold.other_flags_changed(false), None);
+        assert_eq!(hold.other_flags_changed(true), Some(HotkeyAction::Cancel));
         assert_eq!(hold.cancel(), None);
-        assert_eq!(hold.flags_changed(false), None);
-        assert_eq!(hold.flags_changed(true), Some(HotkeyAction::HoldDown));
-        assert_eq!(hold.flags_changed(false), Some(HotkeyAction::HoldUp));
+        assert_eq!(hold.flags_changed(false, false), None);
+        // Pressing another modifier together with Fn never starts a hold.
+        assert_eq!(hold.flags_changed(true, true), None);
+        assert_eq!(hold.flags_changed(false, false), None);
+        // An unmodified Fn hold still completes cleanly.
+        assert_eq!(
+            hold.flags_changed(true, false),
+            Some(HotkeyAction::HoldDown)
+        );
+        assert_eq!(hold.flags_changed(false, false), Some(HotkeyAction::HoldUp));
+    }
+
+    #[test]
+    fn unsupported_carbon_mapping_reports_per_shortcut_without_dropping_valid_sibling() {
+        let bindings = HotkeyBindings {
+            toggle: Some(parse_hotkey("Ctrl+F21").unwrap()),
+            ai: Some(parse_hotkey("Ctrl+Option+Space").unwrap()),
+            ..Default::default()
+        };
+        let (desired, failed) = plan_carbon_bindings(bindings).unwrap();
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].kind, HotkeyKind::Toggle);
+        assert_eq!(desired.len(), 1);
+        assert_eq!(desired[0].0, HotkeyKind::AiToggle);
+
+        let duplicate = HotkeyBindings {
+            toggle: Some(parse_hotkey("Option+Space").unwrap()),
+            ai: Some(parse_hotkey("Option+Space").unwrap()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            plan_carbon_bindings(duplicate),
+            Err(Error::InvalidInput(_))
+        ));
+
+        let reserved_esc = HotkeyBindings {
+            toggle: Some(parse_hotkey("Esc").unwrap()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            plan_carbon_bindings(reserved_esc),
+            Err(Error::InvalidInput(_))
+        ));
     }
 }
