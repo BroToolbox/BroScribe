@@ -605,44 +605,6 @@ impl RecordingPanel {
             .debug_selector(move || id.into())
     }
 
-    /// Stop and save for `session`, the same control with or without automatic-stop grace.
-    fn compact_stop_button(
-        &self,
-        session: &str,
-        connected: bool,
-        cx: &Context<Self>,
-    ) -> AnyElement {
-        let control_disabled = if !connected {
-            Some(DISCONNECTED_CONTROL)
-        } else if self.pending(Control::Session, Some(session)) {
-            Some("Waiting for BroScribe Agent to answer the recording control.")
-        } else {
-            None
-        };
-        let stop_session = session.to_owned();
-        kit::focus_target(self.compact_icon_button(
-            CompactIconButton {
-                id: "panel-stop",
-                icon: crate::ui::icons::STOP,
-                label: "Stop and save",
-                tooltip: "Stop and save",
-                action: None,
-                tint: Some(crate::ui::brand::brand(cx).visor_recording),
-                ghost: false,
-                disabled_reason: control_disabled,
-                focus: None,
-            },
-            cx,
-            move |this, window, cx| {
-                if this.model(cx).active_session() == Some(&stop_session) {
-                    this.watching_stop = Some(stop_session.clone());
-                    this.session_action(&stop_session, SessionCommand::Stop, window, cx);
-                }
-            },
-        ))
-        .into_any_element()
-    }
-
     fn compact_expand_button(&self, cx: &Context<Self>) -> Button {
         self.compact_icon_button(
             CompactIconButton {
@@ -2624,6 +2586,7 @@ impl RecordingPanel {
         };
         let bookmark_session = session.clone();
         let pause_session = session.clone();
+        let stop_session = session.clone();
         let (pause_icon, pause_label, pause_action) = if paused {
             (crate::ui::icons::PLAY, "Resume", SessionCommand::Resume)
         } else {
@@ -2675,7 +2638,26 @@ impl RecordingPanel {
                     }
                 },
             )))
-            .child(self.compact_stop_button(session, connected, cx))
+            .child(kit::focus_target(self.compact_icon_button(
+                CompactIconButton {
+                    id: "panel-stop",
+                    icon: crate::ui::icons::STOP,
+                    label: "Stop and save",
+                    tooltip: "Stop and save",
+                    action: None,
+                    tint: Some(colours.visor_recording),
+                    ghost: false,
+                    disabled_reason: control_disabled,
+                    focus: None,
+                },
+                cx,
+                move |this, window, cx| {
+                    if this.model(cx).active_session() == Some(&stop_session) {
+                        this.watching_stop = Some(stop_session.clone());
+                        this.session_action(&stop_session, SessionCommand::Stop, window, cx);
+                    }
+                },
+            )))
             .child(kit::focus_target(self.compact_expand_button(cx)));
 
         pill.child(center).child(controls)
