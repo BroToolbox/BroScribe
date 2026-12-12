@@ -78,8 +78,8 @@ pub(crate) struct StartRefusal {
 }
 
 impl StartRefusal {
-    pub(crate) fn words_in(&self, locale: crate::i18n::Locale) -> String {
-        let cause: std::borrow::Cow<'_, str> = match &self.kind {
+    pub(crate) fn cause_in(&self, locale: crate::i18n::Locale) -> String {
+        match &self.kind {
             StartRefusalKind::DiskLow => {
                 let mb =
                     (broscribe_ipc::recording_words::MIN_FREE_BYTES / (1024 * 1024)).to_string();
@@ -90,34 +90,38 @@ impl StartRefusal {
                     crate::i18n::Key::RecordRefusalDiskLow,
                     &[("mb", &mb), ("minutes", &minutes)],
                 )
-                .into()
             }
             StartRefusalKind::BusySetup => {
-                crate::i18n::t_in(locale, crate::i18n::Key::RecordRefusalBusySetup).into()
+                crate::i18n::t_in(locale, crate::i18n::Key::RecordRefusalBusySetup).to_owned()
             }
             StartRefusalKind::BusyAgent => {
-                crate::i18n::t_in(locale, crate::i18n::Key::RecordRefusalBusyAgent).into()
+                crate::i18n::t_in(locale, crate::i18n::Key::RecordRefusalBusyAgent).to_owned()
             }
             StartRefusalKind::Installing => {
-                crate::i18n::t_in(locale, crate::i18n::Key::RecordUpdateHeld).into()
+                crate::i18n::t_in(locale, crate::i18n::Key::RecordUpdateHeld).to_owned()
             }
             StartRefusalKind::AdmissionDamaged => {
-                crate::i18n::t_in(locale, crate::i18n::Key::RecordRefusalAdmissionDamaged).into()
+                crate::i18n::t_in(locale, crate::i18n::Key::RecordRefusalAdmissionDamaged)
+                    .to_owned()
             }
             StartRefusalKind::ShuttingDown => {
-                crate::i18n::t_in(locale, crate::i18n::Key::RecordRefusalShuttingDown).into()
+                crate::i18n::t_in(locale, crate::i18n::Key::RecordRefusalShuttingDown).to_owned()
             }
             StartRefusalKind::MicrophonePrivacy => {
-                crate::i18n::t_in(locale, crate::i18n::Key::RecordRefusalMicrophonePrivacy).into()
+                crate::i18n::t_in(locale, crate::i18n::Key::RecordRefusalMicrophonePrivacy)
+                    .to_owned()
             }
             StartRefusalKind::DeviceFailed => {
-                crate::i18n::t_in(locale, crate::i18n::Key::RecordRefusalDeviceFailed).into()
+                crate::i18n::t_in(locale, crate::i18n::Key::RecordRefusalDeviceFailed).to_owned()
             }
-            StartRefusalKind::Fallback(cause) => cause.as_str().into(),
-        };
+            StartRefusalKind::Fallback(cause) => cause.clone(),
+        }
+    }
+
+    pub(crate) fn words_in(&self, locale: crate::i18n::Locale) -> String {
         crate::jobs::failure_text(
             crate::i18n::t_in(locale, crate::i18n::Key::RecordErrorStart),
-            &cause,
+            &self.cause_in(locale),
             "",
         )
     }

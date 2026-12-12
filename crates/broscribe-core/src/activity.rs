@@ -133,6 +133,13 @@ pub enum ActivityState {
     DoneRecently,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivityConfirmation {
+    Discard,
+    RecordingDeletion,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActivityMeeting {
     pub id: MeetingId,
@@ -207,6 +214,8 @@ pub struct ActivityItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
     pub state: ActivityState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmation: Option<ActivityConfirmation>,
     pub progress: ActivityProgress,
     /// The first claim, or the time the request entered the queue.
     pub started_at: DateTime<FixedOffset>,
@@ -847,6 +856,7 @@ impl CleanupReceipt {
             } else {
                 ActivityState::DoneRecently
             },
+            confirmation: None,
             progress: ActivityProgress {
                 fraction: None,
                 words: record.words,
@@ -937,6 +947,7 @@ pub fn snapshot_with_recording_sessions(
                     meeting: None,
                     target: None,
                     state: ActivityState::Failed,
+                    confirmation: None,
                     progress: ActivityProgress {
                         fraction: None,
                         words: "Restore access to the job queue, then choose Try again.".into(),
@@ -978,6 +989,7 @@ pub fn snapshot_with_recording_sessions(
             meeting: None,
             target: None,
             state: ActivityState::Failed,
+            confirmation: None,
             progress: ActivityProgress {
                 fraction: None,
                 words: "This profile is using its existing data folder. Restore access to the profile claims registry, then restart BroScribe.".into(),
@@ -1004,6 +1016,7 @@ pub fn snapshot_with_recording_sessions(
             meeting: None,
             target: None,
             state: ActivityState::DoneRecently,
+            confirmation: None,
             progress: ActivityProgress {
                 fraction: None,
                 words: "New recordings use this profile. Unfinished recordings and cleanup requests stay with the original profile.".into(),
@@ -1038,6 +1051,7 @@ fn older_storage(lib: &Library, snapshot: &mut ActivitySnapshot) -> Result<()> {
         meeting: None,
         target: None,
         state: ActivityState::DoneWithProblems,
+        confirmation: None,
         progress: ActivityProgress {
             fraction: None,
             words: notice.words(),
@@ -1500,6 +1514,7 @@ fn queue_activity(
             }),
             target,
             state,
+            confirmation: None,
             progress: ActivityProgress { fraction, words },
             started_at: job.started_at.unwrap_or(if job.state == JobState::Queued {
                 job.updated_at
@@ -1572,6 +1587,7 @@ fn pending_removals(
                 meeting: None,
                 target: None,
                 state: ActivityState::Failed,
+                confirmation: None,
                 progress: ActivityProgress {
                     fraction: None,
                     words: format!("BroScribe can’t read pending removal requests. {advice} The file is named {file}."),
@@ -1625,9 +1641,16 @@ fn pending_removals(
             _ => None,
         };
         let wait = entry.wait_message();
-        let confirmation = entry.needs_confirmation();
+        let owns_confirmation = owns && entry.needs_confirmation();
         let discard_confirmation = owns && entry.needs_discard_confirmation();
-        let words = if owns && confirmation {
+        let confirmation = if discard_confirmation {
+            Some(ActivityConfirmation::Discard)
+        } else if owns_confirmation {
+            Some(ActivityConfirmation::RecordingDeletion)
+        } else {
+            None
+        };
+        let words = if owns_confirmation {
             entry.advice.clone()
         } else if owns {
             entry.message()
@@ -1711,11 +1734,12 @@ fn pending_removals(
             .into(),
             meeting,
             target: None,
-            state: if wait.is_some() || confirmation || discard_confirmation {
+            state: if wait.is_some() || confirmation.is_some() {
                 ActivityState::Queued
             } else {
                 ActivityState::Failed
             },
+            confirmation,
             progress: ActivityProgress {
                 fraction: None,
                 words,
@@ -2834,4 +2858,134 @@ fn r93_restored_interrupted_recording_removal_uses_interrupted_heading() {
         !own_details.to_ascii_lowercase().contains("waiting"),
         "{own_details}"
     );
+}
+
+#[test]
+fn cleanup_rows_emit_structured_confirmations_only_when_owned() {
+    use crate::cleanup;
+    use crate::cleanup::{Doubt, PendingEntry, PendingItem, Target};
+
+    struct Probe;
+    impl ProcessProbe for Probe {
+        fn is_alive(&self, _pid: u32) -> bool {
+            false
+        }
+        fn current_pid(&self) -> u32 {
+            92
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let lib_root = temp.path().join("library");
+    Library::open(&lib_root).unwrap();
+    let owner = temp.path().join("profiles").join("owner");
+    let other = temp.path().join("profiles").join("other");
+    let owner_lib = Library::open(&lib_root)
+        .unwrap()
+        .with_cleanup_profile(&owner);
+    let foreign_lib = Library::open(&lib_root)
+        .unwrap()
+        .with_cleanup_profile(&other);
+
+    let recording_deletion = PendingEntry {
+        target: Target::Recording(MeetingId::parse("m-22bc01").unwrap()),
+        title: Some("Synthetic recording deletion".into()),
+        items: Vec::new(),
+        advice: "Confirm recording deletion.".into(),
+        at: crate::schema::now(),
+        profile: None,
+        origin_profile: None,
+        dismissed_at: None,
+        identity: Default::default(),
+        capture_files: None,
+        delete_now: false,
+        untouched: true,
+        preview_only: true,
+    };
+    let waiting_recording_deletion = PendingEntry {
+        target: Target::Meeting(MeetingId::parse("m-22bc02").unwrap()),
+        title: Some("Synthetic waiting confirmation".into()),
+        items: vec![PendingItem {
+            path: lib_root.join("m-22bc02/waiting.m4a"),
+            reason: Doubt::RecordingInUse,
+        }],
+        advice: "Confirm meeting deletion.".into(),
+        at: crate::schema::now(),
+        profile: None,
+        origin_profile: None,
+        dismissed_at: None,
+        identity: Default::default(),
+        capture_files: None,
+        delete_now: false,
+        untouched: true,
+        preview_only: true,
+    };
+    let discard_confirmation = PendingEntry {
+        target: Target::Session("s-20260101-090000-conf".into()),
+        title: Some("Synthetic discard confirmation".into()),
+        items: vec![PendingItem {
+            path: temp.path().join("journal/audio.caf"),
+            reason: Doubt::ConfirmDiscard,
+        }],
+        advice: cleanup::DISCARD_CONFIRM_ADVICE.into(),
+        at: crate::schema::now(),
+        profile: None,
+        origin_profile: None,
+        dismissed_at: None,
+        identity: Default::default(),
+        capture_files: None,
+        delete_now: false,
+        untouched: true,
+        preview_only: false,
+    };
+    owner_lib
+        .write(|tx| {
+            cleanup::put_pending(tx, &recording_deletion)?;
+            cleanup::put_pending(tx, &waiting_recording_deletion)?;
+            cleanup::put_pending(tx, &discard_confirmation)
+        })
+        .unwrap();
+
+    let own = snapshot(&owner_lib, &Probe, crate::schema::now()).unwrap();
+    let owned_rec = own
+        .items
+        .iter()
+        .find(|item| item.id == "cleanup-recording:m-22bc01")
+        .unwrap();
+    assert_eq!(
+        owned_rec.confirmation,
+        Some(ActivityConfirmation::RecordingDeletion)
+    );
+    assert_eq!(owned_rec.state, ActivityState::Queued);
+
+    // Waiting item overrides `label` with `waiting_heading()` — `confirmation` must remain unset
+    // because `needs_confirmation()` requires `items.is_empty()`.
+    let waiting_row = own
+        .items
+        .iter()
+        .find(|item| item.id == "cleanup-meeting:m-22bc02")
+        .unwrap();
+    assert_eq!(waiting_row.confirmation, None);
+    assert_eq!(waiting_row.state, ActivityState::Queued);
+
+    let owned_discard = own
+        .items
+        .iter()
+        .find(|item| item.id == "cleanup-session:s-20260101-090000-conf")
+        .unwrap();
+    assert_eq!(
+        owned_discard.confirmation,
+        Some(ActivityConfirmation::Discard)
+    );
+    assert_eq!(owned_discard.state, ActivityState::Queued);
+
+    // Another profile cannot confirm a preview-only deletion: `confirmation` is None and state is Failed.
+    let foreign = snapshot(&foreign_lib, &Probe, crate::schema::now()).unwrap();
+    let foreign_rec = foreign
+        .items
+        .iter()
+        .find(|item| item.id == "cleanup-recording:m-22bc01")
+        .unwrap();
+    assert_eq!(foreign_rec.confirmation, None);
+    assert_eq!(foreign_rec.state, ActivityState::Failed);
 }

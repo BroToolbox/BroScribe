@@ -2365,13 +2365,13 @@ fn command_menus(state: &NativeMenuState, host: broscribe_platform::HostPlatform
         separator(),
         MenuItem::action(i18n::t_in(locale, Key::NavToday), ShowToday).disabled(variant),
         MenuItem::action(i18n::t_in(locale, Key::NavMeetings), ShowLibrary).disabled(variant),
-        MenuItem::action(i18n::t_in(locale, Key::NavPeople), ShowPeople).disabled(variant),
         MenuItem::action(i18n::t_in(locale, Key::NavReview), ShowReviewQueue).disabled(variant),
         MenuItem::action(
             i18n::t_menu_in(locale, MenuKey::MenuGoActionItems, mac),
             ShowActionItems,
         )
         .disabled(variant),
+        MenuItem::action(i18n::t_in(locale, Key::NavPeople), ShowPeople).disabled(variant),
     ];
 
     use RecordingOperation::*;
@@ -4368,9 +4368,9 @@ mod tests {
                 "Forward",
                 "Today",
                 "Meetings",
-                "People",
                 "Review",
-                "Action Items"
+                "Action Items",
+                "People"
             ]
             .map(|label| (label.to_owned(), ["Back", "Forward"].contains(&label)))
         );

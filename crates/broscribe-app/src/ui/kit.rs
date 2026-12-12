@@ -130,15 +130,15 @@ fn confirm_danger_style(button: Button) -> Button {
 }
 
 /// The record dot a Start recording button carries before its label: the
-/// recording red on a secondary button, the label's own colour on a primary
-/// one (the muted label's when it is disabled). Decorative: the label says
-/// what the button does.
+/// muted label's colour when disabled, the label's own colour on a
+/// primary button, and the recording red on a secondary one. Decorative:
+/// the label says what the button does.
 pub fn record_dot(on_primary: bool, disabled: bool, cx: &App) -> Div {
     let theme = cx.theme();
     let colour = match (on_primary, disabled) {
+        (_, true) => theme.muted_foreground,
         (true, false) => theme.primary_foreground,
-        (true, true) => theme.muted_foreground,
-        (false, _) => brand(cx).recording,
+        (false, false) => brand(cx).recording,
     };
     div()
         .debug_selector(|| "record-dot".into())
@@ -3623,7 +3623,7 @@ mod tests {
 
     /// A selected row has a violet bar on its leading edge; what an AI
     /// wrote has a violet rule; the record dot is red on a secondary
-    /// button and the label colour on a primary one.
+    /// button, the label colour on a primary one, and muted when disabled.
     #[gpui::test]
     fn selection_ai_results_and_the_record_dot_use_their_roles(cx: &mut TestAppContext) {
         struct Probe;
@@ -3647,6 +3647,16 @@ mod tests {
                             .debug_selector(|| "on-primary".into())
                             .child(record_dot(true, false, cx)),
                     )
+                    .child(
+                        div()
+                            .debug_selector(|| "disabled-secondary".into())
+                            .child(record_dot(false, true, cx)),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(|| "disabled-primary".into())
+                            .child(record_dot(true, true, cx)),
+                    )
             }
         }
         cx.update(crate::ui::theme::init);
@@ -3654,7 +3664,13 @@ mod tests {
         visual.update(|window, cx| window.draw(cx).clear(cx));
         let row = visual.debug_bounds("row").unwrap();
         let rule = visual.debug_bounds("ai-rule").unwrap();
-        let dots = ["secondary", "on-primary"].map(|id| visual.debug_bounds(id).unwrap());
+        let dots = [
+            "secondary",
+            "on-primary",
+            "disabled-secondary",
+            "disabled-primary",
+        ]
+        .map(|id| visual.debug_bounds(id).unwrap());
         visual.update(|window, cx| {
             let colours = brand(cx);
             let theme = cx.theme();
@@ -3671,10 +3687,12 @@ mod tests {
             assert!(quads.iter().any(|quad| {
                 quad.bounds == rule.scale(scale) && quad.background == colours.ai_border.into()
             }));
-            for (parent, colour) in dots
-                .iter()
-                .zip([colours.recording, theme.primary_foreground])
-            {
+            for (parent, colour) in dots.iter().zip([
+                colours.recording,
+                theme.primary_foreground,
+                theme.muted_foreground,
+                theme.muted_foreground,
+            ]) {
                 assert!(quads.iter().any(|quad| {
                     quad.bounds.intersects(&parent.scale(scale)) && quad.background == colour.into()
                 }));

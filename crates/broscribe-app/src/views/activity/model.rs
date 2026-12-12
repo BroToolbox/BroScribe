@@ -228,6 +228,7 @@ fn transient(
         meeting,
         target: None,
         state,
+        confirmation: None,
         progress: ActivityProgress {
             fraction: None,
             words: String::new(),

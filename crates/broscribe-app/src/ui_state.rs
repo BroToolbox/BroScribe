@@ -147,16 +147,24 @@ pub enum Section {
     Review,
     Search,
     Actions,
+    Activity,
+    Live,
+    Import,
+    Dictation,
 }
 
 impl Section {
-    const ALL: [Section; 6] = [
+    const ALL: [Section; 10] = [
         Self::Today,
         Self::Meetings,
         Self::People,
         Self::Review,
         Self::Search,
         Self::Actions,
+        Self::Activity,
+        Self::Live,
+        Self::Import,
+        Self::Dictation,
     ];
 
     pub fn key(self) -> &'static str {
@@ -167,6 +175,10 @@ impl Section {
             Self::Review => "review",
             Self::Search => "search",
             Self::Actions => "actions",
+            Self::Activity => "activity",
+            Self::Live => "live",
+            Self::Import => "import",
+            Self::Dictation => "dictation",
         }
     }
 
@@ -188,6 +200,10 @@ impl Section {
             Route::Review | Route::Identify { .. } => Self::Review,
             Route::Search { .. } => Self::Search,
             Route::Actions => Self::Actions,
+            Route::Activity => Self::Activity,
+            Route::Live => Self::Live,
+            Route::Import => Self::Import,
+            Route::Dictation => Self::Dictation,
         }
     }
 
@@ -201,6 +217,10 @@ impl Section {
                 query: String::new(),
             },
             Self::Actions => Route::Actions,
+            Self::Activity => Route::Activity,
+            Self::Live => Route::Live,
+            Self::Import => Route::Import,
+            Self::Dictation => Route::Dictation,
         }
     }
 }
@@ -1295,6 +1315,11 @@ mod tests {
         );
         assert_eq!(Section::of(&Route::Review), Section::Review);
         assert_eq!(Section::of(&Route::people()), Section::People);
+        assert_eq!(Section::of(&Route::Actions), Section::Actions);
+        assert_eq!(Section::of(&Route::Activity), Section::Activity);
+        assert_eq!(Section::of(&Route::Live), Section::Live);
+        assert_eq!(Section::of(&Route::Import), Section::Import);
+        assert_eq!(Section::of(&Route::Dictation), Section::Dictation);
         for section in Section::ALL {
             assert_eq!(Section::from_key(section.key()), Some(section));
             assert_eq!(Section::of(&section.route()), section);

@@ -1,12 +1,14 @@
 //! Cards for the operations exposed by Settings.
 
-use broscribe_core::activity::{ActivityAction, ActivityItem, ActivityState, ActivityVerb};
+use broscribe_core::activity::{
+    ActivityAction, ActivityConfirmation, ActivityItem, ActivityState, ActivityVerb,
+};
 use gpui::ClipboardItem;
 
 use crate::jobs::activity::ActivityFeed;
 use crate::ui::kit::Checkbox;
 use crate::views::activity::{
-    DiscardReview, cleanup_dismiss_label, cleanup_feedback, cleanup_result_details,
+    DiscardReview, cleanup_dismiss_kind, cleanup_feedback, cleanup_result_details,
     confirm_cleanup_dismissal, pending_removal_title, pending_removal_words,
 };
 
@@ -119,17 +121,19 @@ impl SettingsView {
                 });
                 let (button_id, verb, confirmation) = if dismiss {
                     let target = feed.cleanup_target(&id)?;
+                    let kind = cleanup_dismiss_kind(item);
                     (
                         "settings-cleanup-dismiss-foreign",
-                        cleanup_dismiss_label(item),
+                        kind.label(),
                         Some((
+                            kind,
                             target.clone(),
                             target_name.map(str::to_owned),
                             feed.cleanup_interruption_warning(&id),
                             details.clone(),
                         )),
                     )
-                } else if item.label == broscribe_core::activity::DISCARD_NEEDS_CONFIRMATION {
+                } else if item.confirmation == Some(ActivityConfirmation::Discard) {
                     ("settings-cleanup-retry", "Review discard", None)
                 } else {
                     ("settings-cleanup-retry", "Try again", None)
@@ -148,12 +152,12 @@ impl SettingsView {
                         enabled,
                         cx,
                         move |view, window, cx| {
-                            if let Some((target, name, warning, details)) = &confirmation {
+                            if let Some((kind, target, name, warning, details)) = &confirmation {
                                 let (entity, id, action) =
                                     (cx.weak_entity(), id.clone(), action.clone());
                                 confirm_cleanup_dismissal(
                                     (target, name.as_deref()),
-                                    verb,
+                                    *kind,
                                     *warning,
                                     details.clone(),
                                     window,
@@ -201,9 +205,7 @@ impl SettingsView {
         kit::stack()
             .child(kit::status_without_wait_clock(
                 ("settings-cleanup-item", index),
-                if item.state == ActivityState::Queued
-                    && item.label != broscribe_core::activity::DISCARD_NEEDS_CONFIRMATION
-                {
+                if item.state == ActivityState::Queued && item.confirmation.is_none() {
                     StatusKind::Pending
                 } else {
                     StatusKind::Attention
