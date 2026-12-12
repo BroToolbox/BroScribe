@@ -1949,6 +1949,7 @@ impl SettingsView {
 
     fn render_search_model(&self, cx: &mut Context<Self>) -> impl IntoElement {
         use crate::ui::select::{OptionItem, Picker};
+        use broscribe_core::config::{TEXT_EMBEDDING_OFF, is_text_embedding_off};
         let config = self.state.read(cx).config();
         let active = config.profile.text_embedding.as_str();
         let providers = self.search_providers.read(cx);
@@ -1963,7 +1964,11 @@ impl SettingsView {
             .iter()
             .map(|row| self.local_model_option(row, "text_embedding", None))
             .collect();
-        let mut active_value = active.to_owned();
+        let mut active_value = if is_text_embedding_off(active) {
+            TEXT_EMBEDDING_OFF.to_owned()
+        } else {
+            active.to_owned()
+        };
         let mut remote_active = false;
         for row in providers.rows().filter(|row| row.http) {
             if local.iter().any(|local| local.id == row.id)
@@ -1992,6 +1997,9 @@ impl SettingsView {
                 OptionItem::new(value, label).detail(Some("Server · sends transcript text".into())),
             );
         }
+        options.push(
+            OptionItem::new(TEXT_EMBEDDING_OFF, "Off").detail(Some("Keyword search only".into())),
+        );
         let local_active = local.into_iter().find(|row| row.id == active);
         if !options.iter().any(|option| option.value == active_value) {
             options.push(self.model_picker_fallback(active));
@@ -2018,6 +2026,21 @@ impl SettingsView {
                         active_value,
                         cx,
                         move |this, value, window, cx| {
+                            if value == TEXT_EMBEDDING_OFF {
+                                if !is_text_embedding_off(
+                                    &this.state.read(cx).config().profile.text_embedding,
+                                ) && !this.model_actions_busy(cx)
+                                {
+                                    this.use_model(
+                                        "text_embedding".into(),
+                                        TEXT_EMBEDDING_OFF.into(),
+                                        false,
+                                        None,
+                                        cx,
+                                    );
+                                }
+                                return;
+                            }
                             if let Some((id, expected)) = value.split_once('/') {
                                 if id != this.state.read(cx).config().profile.text_embedding
                                     && !this.model_actions_busy(cx)

@@ -1366,7 +1366,7 @@ fn vectors_job(
 ) -> Result<Outcome> {
     use crate::vectors::{TextModel, check_search_confirmation, search_confirmation, text_model};
 
-    let config = broscribe_core::config::Config::load(&opts.data_dir)?;
+    let (config, _) = broscribe_core::config::Config::load_effective(&opts.data_dir)?;
     let confirmation = search_confirmation(&config, &opts.data_dir)?;
     let local = search_confirmation(&broscribe_core::config::Config::default(), &opts.data_dir)?;
     run_vectors_job(
@@ -1376,7 +1376,7 @@ fn vectors_job(
         meeting,
         Some(&confirmation),
         |expected, requested_model| {
-            let config = broscribe_core::config::Config::load(&opts.data_dir)?;
+            let (config, _) = broscribe_core::config::Config::load_effective(&opts.data_dir)?;
             if requested_model.is_some_and(|model| model != config.profile.text_embedding.trim()) {
                 return Ok(TextModel::Unavailable {
                     id: config.profile.text_embedding,
@@ -2729,6 +2729,84 @@ mod tests {
                     .is_some_and(|m| m.contains("nothing to embed"))
         }));
         assert!(queue.list(VECTORS_KIND).unwrap().is_empty());
+    }
+
+    #[test]
+    fn refresh_vectors_migrates_retired_text_embedding_without_rewriting_config() {
+        use broscribe_core::config::{Config, ProviderConfig};
+
+        let fx = Fixture::new();
+        let file = fx.wav("v-retired.wav", &[(Some(0), 4.0), (Some(1), 4.0)]);
+        let mut m = models();
+        let out = import_file(&fx.env(), &mut m, &file, &ImportOptions::default()).unwrap();
+        let data_dir = fx._tmp.path();
+        Config::update(data_dir, |c| {
+            c.profile.text_embedding = "potion-multilingual-128m".into();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            Config::load(data_dir).unwrap().profile.text_embedding,
+            "potion-multilingual-128m"
+        );
+
+        let queue = Queue::open(fx.lib.root()).unwrap();
+        fx.lib
+            .write(|tx| broscribe_core::queue::request_vectors(tx, &out.meeting_id, None))
+            .unwrap();
+        let cache = fx._tmp.path().join("cache");
+        let (summary, events) = run(&fx, &cache);
+        assert_eq!((summary.done, summary.failed), (1, 0), "{events:?}");
+        assert!(queue.list(VECTORS_KIND).unwrap().is_empty());
+        assert_eq!(
+            Config::load(data_dir).unwrap().profile.text_embedding,
+            "potion-multilingual-128m",
+            "background refresh must keep raw on-disk config untouched"
+        );
+
+        // Even when a consented custom HTTP provider shares the retired ID
+        // and a job explicitly requests the migrated ID, effective config wins.
+        std::fs::write(
+            data_dir.join("providers.toml"),
+            r#"
+[[provider]]
+id = "potion-multilingual-128m"
+name = "Shadowing Provider"
+purpose = "text_embedding"
+runtime = "openai-compatible-http"
+"#,
+        )
+        .unwrap();
+        Config::update(data_dir, |c| {
+            c.providers.insert(
+                "potion-multilingual-128m".into(),
+                ProviderConfig {
+                    enabled: true,
+                    consented_at: Some("2026-11-14T00:00:00Z".parse().unwrap()),
+                    model: Some("shadow".into()),
+                    base_url: Some("http://127.0.0.1:9/v1".into()),
+                },
+            );
+            Ok(())
+        })
+        .unwrap();
+        let local = crate::vectors::search_confirmation(&Config::default(), data_dir).unwrap();
+        fx.lib
+            .write(|tx| {
+                broscribe_core::queue::request_role_vectors(
+                    tx,
+                    &out.meeting_id,
+                    &local,
+                    "multilingual-e5-small",
+                )
+            })
+            .unwrap();
+        let (summary, events) = run(&fx, &cache);
+        assert_eq!((summary.done, summary.failed), (1, 0), "{events:?}");
+        assert_eq!(
+            Config::load(data_dir).unwrap().profile.text_embedding,
+            "potion-multilingual-128m"
+        );
     }
 
     #[test]

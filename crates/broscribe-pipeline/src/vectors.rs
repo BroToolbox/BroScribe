@@ -58,14 +58,7 @@ impl TextModel {
     }
 }
 
-/// Sentinel accepted by `models use text_embedding off` (clears `profile.text_embedding`).
-pub const TEXT_EMBEDDING_OFF: &str = "off";
-
-/// Whether `profile.text_embedding` represents semantic search turned off.
-pub fn is_text_embedding_off(id: &str) -> bool {
-    let trimmed = id.trim();
-    trimmed.is_empty() || trimmed == TEXT_EMBEDDING_OFF
-}
+pub use broscribe_core::config::{TEXT_EMBEDDING_OFF, is_text_embedding_off};
 
 /// Resolve the destination without credentials, model loads or requests.
 pub fn search_destination(config: &Config, data_dir: &Path) -> Result<SearchDestination> {
@@ -538,19 +531,21 @@ pub struct RebuildOutcome {
 #[cfg(test)]
 fn rebuild_index(lib: &Library, embedder: Option<&dyn TextEmbedder>) -> Result<RebuildOutcome> {
     let (index, snapshot) = lib.write(|tx| rebuild_snapshot(tx, embedder))?;
-    Ok(complete_rebuild(
+    complete_rebuild(
         lib,
         index,
         embedder,
         snapshot,
         SearchApproval::LocalOnly,
-    ))
+        None,
+    )
 }
 
 /// Resolve the choice in the same writer that rebuilds the index. The
 /// captured approval follows the snapshot to every outbound batch.
 pub fn rebuild_index_checked(
     lib: &Library,
+    cancelled: Option<&AtomicBool>,
     admit: impl FnOnce() -> Result<(Option<TextModel>, String)>,
 ) -> Result<RebuildOutcome> {
     let (index, snapshot, model, approval) =
@@ -559,13 +554,14 @@ pub fn rebuild_index_checked(
                 rebuild_snapshot(tx, model.as_ref().and_then(TextModel::embedder))?;
             Ok((index, snapshot, model, approval))
         })?;
-    Ok(complete_rebuild(
+    complete_rebuild(
         lib,
         index,
         model.as_ref().and_then(TextModel::embedder),
         snapshot,
         SearchApproval::RebuildBound(&approval),
-    ))
+        cancelled,
+    )
 }
 
 fn rebuild_snapshot(
@@ -583,7 +579,8 @@ fn complete_rebuild(
     embedder: Option<&dyn TextEmbedder>,
     snapshot: Option<Result<PendingEmbeddings>>,
     approval: SearchApproval<'_>,
-) -> RebuildOutcome {
+    cancelled: Option<&AtomicBool>,
+) -> Result<RebuildOutcome> {
     let mut out = RebuildOutcome {
         index,
         ..RebuildOutcome::default()
@@ -591,14 +588,21 @@ fn complete_rebuild(
     if let Some((e, snapshot)) = embedder.zip(snapshot) {
         let approval = EmbeddingApproval {
             approval,
+            cancelled,
             ..Default::default()
         };
         match snapshot.and_then(|snapshot| embed_pending(lib, e, snapshot, approval)) {
             Ok(r) => out.vectors = Some(r),
+            Err(
+                err @ Error::Service {
+                    code: "interrupted" | "cancelled",
+                    ..
+                },
+            ) => return Err(err),
             Err(err) => out.vectors_error = Some(err.to_string()),
         }
     }
-    out
+    Ok(out)
 }
 
 /// Prepares a search: picks the mode and embeds the query text.
@@ -1366,5 +1370,56 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.code(), "interrupted");
         assert_eq!(fake.calls(), 0);
+    }
+
+    #[test]
+    fn rebuild_index_checked_stops_between_batches_when_cancelled() {
+        struct CancellingEmbedder {
+            cancel: Arc<AtomicBool>,
+            calls: Arc<AtomicUsize>,
+        }
+        impl TextEmbedder for CancellingEmbedder {
+            fn model_key(&self) -> &str {
+                "fake-text"
+            }
+            fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                self.cancel.store(true, Ordering::SeqCst);
+                Ok(vec![vec![1.0, 0.0]; texts.len()])
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = Library::open(tmp.path()).unwrap();
+        let segments: Vec<Segment> = (0..(EMBED_BATCH + 4) as u32)
+            .map(|i| seg(i, (i % 2) + 1, f64::from(i) * 5.0, &format!("window {i}")))
+            .collect();
+        let big = meeting(MA, "2026-11-10T10:00:00Z", &["sync"], segments);
+        lib.write(|tx| {
+            tx.create_meeting_dir(&big)?;
+            tx.save_meeting(&big)?;
+            Index::rebuild(tx)
+        })
+        .unwrap();
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let err = rebuild_index_checked(&lib, Some(&cancel), || {
+            let confirmation = SearchDestination::local().preview()?.token;
+            Ok((
+                Some(TextModel::Ready(Box::new(CancellingEmbedder {
+                    cancel: Arc::clone(&cancel),
+                    calls: Arc::clone(&calls),
+                }))),
+                confirmation,
+            ))
+        })
+        .unwrap_err();
+        assert_eq!(err.code(), "interrupted");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            VectorCache::open(lib.root()).unwrap().count(None).unwrap(),
+            EMBED_BATCH
+        );
     }
 }

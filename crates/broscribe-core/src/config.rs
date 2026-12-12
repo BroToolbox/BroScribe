@@ -899,6 +899,15 @@ pub fn validate_model_name(model: &str) -> Result<()> {
     }
 }
 
+/// Sentinel accepted by `models use text_embedding off` (clears `profile.text_embedding`).
+pub const TEXT_EMBEDDING_OFF: &str = "off";
+
+/// Whether `profile.text_embedding` represents semantic search turned off.
+pub fn is_text_embedding_off(id: &str) -> bool {
+    let id = id.trim();
+    id.is_empty() || id.eq_ignore_ascii_case(TEXT_EMBEDDING_OFF)
+}
+
 /// Active model per role (design §8.3 `[profile.default]`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]

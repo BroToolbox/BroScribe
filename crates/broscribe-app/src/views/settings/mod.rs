@@ -3472,6 +3472,8 @@ impl SettingsView {
                 || self.models.list.model_name(&id),
                 |provider| provider.name.clone(),
             );
+        let is_search_off =
+            role == "text_embedding" && broscribe_core::config::is_text_embedding_off(&id);
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
@@ -3487,11 +3489,16 @@ impl SettingsView {
                 let message = match result {
                     Ok(v) => {
                         this.models.doctor = None;
-                        let mut text = format!(
-                            "{name} is now used for {}.",
-                            role_label(&role).to_lowercase()
-                        );
-                        if v["installed"].as_bool() == Some(false) {
+                        let mut text = if is_search_off {
+                            "Search by meaning is turned off. Keyword search still works."
+                                .to_owned()
+                        } else {
+                            format!(
+                                "{name} is now used for {}.",
+                                role_label(&role).to_lowercase()
+                            )
+                        };
+                        if !is_search_off && v["installed"].as_bool() == Some(false) {
                             text.push_str(" It is not downloaded yet.");
                         }
                         if v["live_model"]["platform_supported"].as_bool() == Some(false) {
@@ -3511,7 +3518,11 @@ impl SettingsView {
                         Ok(text)
                     }
                     Err(e) => Err(failure_text(
-                        &format!("Couldn't switch to {name}."),
+                        &if is_search_off {
+                            "Couldn't turn off search by meaning.".to_owned()
+                        } else {
+                            format!("Couldn't switch to {name}.")
+                        },
                         &e.user_text(),
                         "",
                     )),
@@ -6511,6 +6522,68 @@ mod tests {
         let (_, reopened, visual) = settings_root_window_with(cx, root, saved, cli);
         open_search(&reopened, visual);
         inspect(visual);
+    }
+
+    #[gpui::test]
+    fn search_picker_can_turn_off_semantic_search_and_reopens_as_off(cx: &mut TestAppContext) {
+        use super::providers::tests::{args_log, synthetic_providers_cli};
+        use crate::ui::kit::dialog_gate::{click, draw};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let paths = resolve_paths(&FakePaths::new(root)).unwrap();
+        let cli = synthetic_providers_cli(root, &paths.data_dir);
+        let mut off_cfg = Config::default();
+        off_cfg.profile.text_embedding.clear();
+        off_cfg.save(&root.join("staged-selection")).unwrap();
+
+        let open_search = |view: &Entity<SettingsView>, visual: &mut gpui::VisualTestContext| {
+            visual.update(|window, cx| {
+                view.update(cx, |view, cx| {
+                    view.set_page(SettingsPage::Search, window, cx)
+                });
+            });
+            visual.run_until_parked();
+            draw(visual);
+        };
+        let (_, view, visual) = settings_root_window_with(cx, root, Config::default(), cli.clone());
+        open_search(&view, visual);
+
+        click(visual, "settings-search-picker", Role::ComboBox);
+        visual.simulate_input("Off");
+        visual.simulate_keystrokes("enter");
+        visual.run_until_parked();
+
+        let local_token = broscribe_core::config::SearchDestination::local()
+            .preview()
+            .unwrap()
+            .token;
+        assert!(args_log(root).contains(&format!(
+            "models use text_embedding off --require-installed --expect-search {local_token}"
+        )));
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("text_embedding-model-result-off")),
+                (
+                    "Status",
+                    "Search by meaning is turned off. Keyword search still works."
+                )
+            );
+        });
+
+        visual.update(|window, _| window.remove_window());
+        let saved = Config::load(&paths.data_dir).unwrap();
+        assert_eq!(saved.profile.text_embedding, "");
+        let (_, reopened, visual) = settings_root_window_with(cx, root, saved, cli);
+        open_search(&reopened, visual);
+        visual.update(|window, _cx| {
+            let picker = gpui::base::test_support::snapshots(window)
+                .into_iter()
+                .find(|node| node.role() == Some(Role::ComboBox))
+                .unwrap();
+            assert_eq!(picker.value(), Some("Off"));
+        });
     }
 
     #[gpui::test]

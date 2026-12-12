@@ -1214,7 +1214,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Select a model for a role (changing speaker_embedding may re-embed).",
+        description = "Select a model for a role (pass `off` for `text_embedding` to turn off semantic search; changing `speaker_embedding` may re-embed).",
         annotations(
             read_only_hint = false,
             destructive_hint = false,

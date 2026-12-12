@@ -1176,7 +1176,7 @@ To benchmark, not to assume:
 |---|---|
 | ASR | Parakeet TDT 0.6B v3 (25 European languages), Whisper large-v3 / turbo |
 | Joint | [MOSS-Transcribe-Diarize 0.9B](https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize) (Apache-2.0, 50+ languages, hotwords) |
-| Diarization | pyannote segmentation-3.0 + embedding clustering (sherpa-onnx, default); pyannote community-1 (gated on Hugging Face, needs an access token and the `pyannote.audio` Python pipeline, so only through the `subprocess` adapter); Sortformer 4spk v1 (deferred: NVIDIA Open Model License requires commercial/legal review beyond Apache-2.0/MIT/CC-BY, ~493 MB download, and offline-only without sherpa-onnx streaming support — revisit when an Apache-2.0/MIT streaming-compatible diarizer is available) |
+| Diarization | pyannote segmentation-3.0 + embedding clustering (sherpa-onnx, default); pyannote community-1 (gated on Hugging Face, needs an access token and the `pyannote.audio` Python pipeline, so only through the `subprocess` adapter); Sortformer 4spk v1 (deferred: NVIDIA's model card licenses it under CC-BY-NC-4.0, which is non-commercial and incompatible with BroScribe's Apache-2.0 licence, and sherpa-onnx has no streaming adapter for it — revisit if an Apache-2.0/MIT streaming-compatible diarizer becomes available) |
 | Speaker embedding | NeMo TitaNet Large (default, CC-BY-4.0), 3D-Speaker CAM++ (`3dspeaker-campplus-en`, Apache-2.0), WeSpeaker ResNet34-LM (`wespeaker-resnet34-lm`, CC-BY-4.0) |
 | LLM | any provider in §8.4, Ollama or LM Studio, or an API |
 
@@ -1616,7 +1616,7 @@ Candidate crates, all checked on crates.io on 2026-11-14. Versions used by M1–
 | macOS | `objc2-core-audio`, `objc2-av-foundation`, `objc2-screen-capture-kit`, `objc2-app-kit`, `accessibility-sys`, `security-framework` |
 | Portable | `cpal`, `rubato`, `symphonia`, `keyring` |
 | Echo cancellation | `sonora` 0.3.0, pure-Rust AEC3; synthetic ERLE bar passed; real-speaker acceptance *verify* |
-| ML | `sherpa-onnx` (M1), `whisper-rs`, `mlx-rs`; `ort` or `parakeet-rs` only in a binary without `sherpa-onnx` (§8.2) |
+| ML | `sherpa-onnx` (M1), `whisper-rs`, `rten` + `tokenizers` (local text embeddings), `mlx-rs`; `ort` or `parakeet-rs` only in a binary without `sherpa-onnx` (§8.2) |
 | Data | `rusqlite` (FTS5), `sqlite-vec` |
 | Agents | `rmcp` (official MCP Rust SDK), `clap` |
 
