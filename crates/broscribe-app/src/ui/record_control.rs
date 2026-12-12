@@ -1401,33 +1401,30 @@ impl Render for LiveRecordControls {
             );
             let entity = self.control.clone();
             let start = kit::disable_action(
-                kit::primary(
-                    Button::new("live-record-start")
-                        .accessibility_label(words)
-                        .child(kit::record_dot(true, held, cx))
-                        .child(words)
-                        .tooltip_with_action(
-                            i18n::t_in(locale, Key::RecordButtonStart),
-                            &BeginRecording,
-                            None,
-                        )
-                        .when_some(reason, |button, reason| {
-                            button
-                                .accessibility_label(i18n::fmt_in(
-                                    locale,
-                                    Key::RecordButtonUnavailableA11y,
-                                    &[("label", words), ("reason", &reason)],
-                                ))
-                                .tooltip(reason)
-                        })
-                        .on_click(move |_, _, cx| {
-                            entity.update(cx, |control, cx| {
-                                control.request(Call::RecordStart(Default::default()), None, cx);
-                            });
-                        }),
-                    held,
-                    cx,
-                ),
+                Button::new("live-record-start")
+                    .outline()
+                    .accessibility_label(words)
+                    .child(kit::record_dot(false, held, cx))
+                    .child(words)
+                    .tooltip_with_action(
+                        i18n::t_in(locale, Key::RecordButtonStart),
+                        &BeginRecording,
+                        None,
+                    )
+                    .when_some(reason, |button, reason| {
+                        button
+                            .accessibility_label(i18n::fmt_in(
+                                locale,
+                                Key::RecordButtonUnavailableA11y,
+                                &[("label", words), ("reason", &reason)],
+                            ))
+                            .tooltip(reason)
+                    })
+                    .on_click(move |_, _, cx| {
+                        entity.update(cx, |control, cx| {
+                            control.request(Call::RecordStart(Default::default()), None, cx);
+                        });
+                    }),
                 held,
                 cx,
             );

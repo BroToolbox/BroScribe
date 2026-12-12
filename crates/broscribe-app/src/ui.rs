@@ -7314,28 +7314,28 @@ mod tests {
             state.update(visual, |state, cx| state.navigate(route.clone(), cx));
             visual.run_until_parked();
         }
-        for i in (0..visits.len() - 1).rev() {
+        for (route, back, _) in visits[..visits.len() - 1].iter().rev() {
             visual.update(|window, cx| {
                 let tree = a11y_tree::draw_and_read(window, cx);
-                assert_eq!(tree.read(tree.find("history-back")).1, visits[i].1);
+                assert_eq!(tree.read(tree.find("history-back")).1, *back);
             });
             kit::dialog_gate::click(visual, "history-back", Role::Button);
             visual.run_until_parked();
             assert_eq!(
                 state.read_with(visual, |state, _| state.route().clone()),
-                visits[i].0
+                *route
             );
         }
-        for i in 1..visits.len() {
+        for (route, _, forward) in visits.iter().skip(1) {
             visual.update(|window, cx| {
                 let tree = a11y_tree::draw_and_read(window, cx);
-                assert_eq!(tree.read(tree.find("history-forward")).1, visits[i].2);
+                assert_eq!(tree.read(tree.find("history-forward")).1, *forward);
             });
             kit::dialog_gate::click(visual, "history-forward", Role::Button);
             visual.run_until_parked();
             assert_eq!(
                 state.read_with(visual, |state, _| state.route().clone()),
-                visits[i].0
+                *route
             );
         }
     }
