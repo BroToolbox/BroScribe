@@ -159,6 +159,43 @@ pub(crate) fn panel_chrome_height(window: &Window) -> gpui::Pixels {
     }
 }
 
+/// Top-edge drag strip for docked regions that sit beside macOS traffic lights.
+/// Single-click drags move the window via [`follow_drag`]; double-clicks ask
+/// the platform for the titlebar zoom/miniaturize action.
+pub(crate) fn window_drag_strip(
+    id: &'static str,
+    height: impl Into<gpui::Length> + Clone,
+    window: &mut Window,
+    cx: &mut App,
+) -> Stateful<Div> {
+    let drag = window.use_keyed_state(id, cx, |_, _| DragState::default());
+    div()
+        .id(id)
+        .debug_selector(move || id.into())
+        .window_control_area(WindowControlArea::Drag)
+        .w_full()
+        .h(height.clone())
+        .min_h(height)
+        .flex_none()
+        .on_mouse_down(
+            MouseButton::Left,
+            window.listener_for(&drag, |state, event: &MouseDownEvent, window, cx| {
+                if event.click_count == 1 && !window.default_prevented() {
+                    state.armed = true;
+                    if cx.has_global::<GlobalState>() {
+                        GlobalState::suppress_text_selection(cx);
+                    }
+                }
+            }),
+        )
+        .on_click(|event: &ClickEvent, window, _| {
+            if event.click_count() == 2 {
+                window.titlebar_double_click();
+            }
+        })
+        .child(follow_drag(drag))
+}
+
 /// Which controls a bar offers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Controls {

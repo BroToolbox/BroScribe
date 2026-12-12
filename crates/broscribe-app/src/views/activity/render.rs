@@ -63,7 +63,7 @@ pub(super) fn is_confirmation(item: &ActivityItem) -> bool {
     item.confirmation.is_some()
 }
 
-fn summary_text(counts: ActivityCounts) -> (String, &'static str) {
+pub(crate) fn summary_text(counts: ActivityCounts) -> (String, &'static str) {
     let attention = if counts.partial == 1 {
         "needs attention"
     } else {

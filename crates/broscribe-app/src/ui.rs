@@ -43,6 +43,7 @@ pub(crate) mod select;
 pub mod settings_window;
 #[path = "views/setup/window.rs"]
 pub(crate) mod setup_window;
+mod sidebar;
 pub(crate) mod terms;
 pub mod type_scale;
 use type_scale::{TextRole, TextRoleExt as _, tabular};

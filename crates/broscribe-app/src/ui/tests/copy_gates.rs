@@ -761,6 +761,7 @@ enum LocalizedScope {
 /// Populated as views migrate in P0-3+.
 const LOCALIZED_SOURCES: &[LocalizedScope] = &[
     LocalizedScope::WholeFile("ui/keymap.rs"),
+    LocalizedScope::WholeFile("ui/sidebar.rs"),
     LocalizedScope::WholeFile("views/interim.rs"),
     LocalizedScope::WholeFile("views/settings/general.rs"),
     LocalizedScope::WholeFile("views/settings/window.rs"),
@@ -2199,6 +2200,7 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                             | "scroll_y"
                             | "scroll_x"
                             | "scroll_both"
+                            | "window_drag_strip"
                             | "a11y_host"
                             | "var"
                             | "var_os"

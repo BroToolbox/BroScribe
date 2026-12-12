@@ -20,10 +20,12 @@ pub(crate) use actions::{
     CleanupDismissKind, DISMISS_FOREIGN, DISMISS_LEGACY, DiscardReview, cleanup_feedback,
     cleanup_result_details, confirm_cleanup_dismissal, dismissal_details, dismissal_title,
 };
+pub(crate) use model::counts_for;
 #[cfg(test)]
 pub(crate) use model::{failed_job_text, job_label};
 pub(crate) use render::{
     ActivityCounts, cleanup_dismiss_kind, pending_removal_title, pending_removal_words,
+    summary_text,
 };
 
 pub struct Surface {
