@@ -352,11 +352,14 @@ pub fn set_utterance_people(
         if overrides_changed {
             live_identity::refresh_review_notes(&mut meeting, &person_names(&lib)?);
         }
-        super::live_speaker::line_evidence_changed(tx, &mut meeting)?;
+        let _ = super::live_speaker::line_evidence_changed(tx, &mut meeting)?;
     }
     // An explicit repeat can supply evidence for a line saved before this
     // feature, or retry an extraction whose audio was unavailable.
     if let Some(person) = &person {
+        if let Some(capture) = &mut tx.review_edit {
+            capture.mark_explicit_line_consent(&lib, person)?;
+        }
         let lines = meeting.utterance_people.iter().filter(|line| {
             &line.person_id == person
                 && targets.contains(&(
@@ -372,7 +375,7 @@ pub fn set_utterance_people(
         return Ok(meeting);
     }
     let revision = TranscriptRevision::capture(&meeting)?;
-    withdraw_line_samples(tx, &before, &meeting, Some(&revision))?;
+    let _ = withdraw_line_samples(tx, &before, &meeting, Some(&revision))?;
     mark_generated_stale(&mut meeting);
     save_and_index(tx, index, &mut meeting)?;
     Ok(meeting)
@@ -537,19 +540,22 @@ pub fn line_sample_supported(meeting: &Meeting, print: &Voiceprint, person: &Per
 
 /// Withdraw line samples whose attribution or clean audio changed, across models.
 /// The pre-edit attributions identify the profiles that can carry those samples.
+/// Returns the number of withdrawn voiceprints.
 pub fn withdraw_line_samples(
     tx: &mut WriteTx<'_>,
     before: &[UtterancePerson],
     meeting: &Meeting,
     publication: Option<&TranscriptRevision>,
-) -> Result<()> {
+) -> Result<usize> {
     let people: BTreeSet<_> = before
         .iter()
         .filter(|line| line.live_decision.is_none())
         .map(|line| &line.person_id)
         .collect();
+    let mut withdrawn = 0usize;
     for person in people {
         let mut prints = tx.library().load_voiceprints(person)?;
+        let before_len = prints.embeddings.len();
         let mut affected_models = BTreeSet::new();
         prints.embeddings.retain(|print| {
             let withdraw = print.source.line.is_some()
@@ -560,6 +566,7 @@ pub fn withdraw_line_samples(
             }
             !withdraw
         });
+        withdrawn += before_len - prints.embeddings.len();
         if !affected_models.is_empty() {
             for model in affected_models {
                 if let Some(revision) = publication {
@@ -573,7 +580,7 @@ pub fn withdraw_line_samples(
             tx.save_voiceprints(&prints)?;
         }
     }
-    Ok(())
+    Ok(withdrawn)
 }
 
 /// Refused: the live review item changed since it was shown (its
@@ -678,7 +685,10 @@ pub fn dismiss_live_review(
 /// Whether live record `a` names someone over one of `lines`: its mapped
 /// range overlaps the line on the same track beyond rounding. A clear, a
 /// forgotten record or an unmapped range claims nothing.
-fn claims_any_line(a: &live_identity::LiveAttribution, lines: &[SegmentFingerprint]) -> bool {
+pub(super) fn claims_any_line(
+    a: &live_identity::LiveAttribution,
+    lines: &[SegmentFingerprint],
+) -> bool {
     if a.action == LiveAction::Clear || a.person_id.is_none() {
         return false;
     }

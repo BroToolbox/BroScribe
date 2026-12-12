@@ -731,9 +731,14 @@ pub trait GeneratedContent {
     fn attribution_revision(&self) -> &str;
     /// Calls `f` with each prose text that may hold placeholders and what it
     /// is (for review notes).
+    fn for_each_text(&self, f: &mut dyn FnMut(&str, &str));
+    /// Mutable counterpart of [`Self::for_each_text`].
     fn for_each_text_mut(&mut self, f: &mut dyn FnMut(&str, &mut String));
-    /// Calls `f` with each speaker reference field and the provider name
-    /// beside it (decisions' `by_*`, actions' `owner_*`) and what it is.
+    /// Calls `f` with each speaker reference field (decisions' `by_*`, actions'
+    /// `owner_*`) and what it is.
+    fn for_each_speaker_ref(&self, f: &mut dyn FnMut(&str, Option<SpeakerId>));
+    /// Mutable counterpart of [`Self::for_each_speaker_ref`], also exposing
+    /// the provider-written name beside each field.
     fn for_each_speaker_ref_mut(&mut self, f: &mut SpeakerRefVisitor<'_>);
 }
 
@@ -760,6 +765,15 @@ impl GeneratedContent for Enrichment {
     fn attribution_revision(&self) -> &str {
         &self.attribution_revision
     }
+    fn for_each_text(&self, f: &mut dyn FnMut(&str, &str)) {
+        f("summary", &self.summary);
+        for d in &self.decisions {
+            f(&format!("decision {}", d.id), &d.text);
+        }
+        for a in &self.actions {
+            f(&format!("action {}", a.id), &a.text);
+        }
+    }
     fn for_each_text_mut(&mut self, f: &mut dyn FnMut(&str, &mut String)) {
         f("summary", &mut self.summary);
         for d in &mut self.decisions {
@@ -767,6 +781,17 @@ impl GeneratedContent for Enrichment {
         }
         for a in &mut self.actions {
             f(&format!("action {}", a.id), &mut a.text);
+        }
+    }
+    fn for_each_speaker_ref(&self, f: &mut dyn FnMut(&str, Option<SpeakerId>)) {
+        for d in &self.decisions {
+            f(&format!("decision {} by", d.id), d.by_speaker);
+        }
+        for a in &self.actions {
+            f(&format!("action {} owner", a.id), a.owner_speaker);
+            if let Some(owner) = &a.original_owner {
+                f(&format!("action {} original owner", a.id), owner.speaker);
+            }
         }
     }
     fn for_each_speaker_ref_mut(&mut self, f: &mut SpeakerRefVisitor<'_>) {
@@ -813,10 +838,15 @@ impl GeneratedContent for TemplateResult {
     fn attribution_revision(&self) -> &str {
         &self.attribution_revision
     }
+    fn for_each_text(&self, f: &mut dyn FnMut(&str, &str)) {
+        let what = format!("template {}", self.template_id);
+        f(&what, &self.markdown);
+    }
     fn for_each_text_mut(&mut self, f: &mut dyn FnMut(&str, &mut String)) {
         let what = format!("template {}", self.template_id);
         f(&what, &mut self.markdown);
     }
+    fn for_each_speaker_ref(&self, _f: &mut dyn FnMut(&str, Option<SpeakerId>)) {}
     fn for_each_speaker_ref_mut(&mut self, _f: &mut SpeakerRefVisitor<'_>) {}
 }
 

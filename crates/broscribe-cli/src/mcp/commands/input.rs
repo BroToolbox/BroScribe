@@ -177,7 +177,6 @@ pub(super) struct Fingerprint {
     pub(super) track: String,
     pub(super) start: f64,
     pub(super) end: f64,
-    /// Lowercase hex SHA-256 of segment text.
     pub(super) text_sha256: String,
 }
 
@@ -586,6 +585,20 @@ pub(super) struct SplitTranscriptLineInput {
     pub(super) split_at_s: Option<f64>,
     /// Existing speaker ID (`S2`); omit for new voice.
     pub(super) speaker_id: Option<String>,
+    pub(super) fence: Option<TranscriptFence>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct MergeTranscriptLinesInput {
+    pub(super) meeting_id: String,
+    pub(super) into: Vec<Fingerprint>,
+    pub(super) from: Vec<Fingerprint>,
+    pub(super) into_person: Option<String>,
+    pub(super) from_person: Option<String>,
+    /// Expected speaker revisions by ID (e.g. S1).
+    #[serde(default)]
+    pub(super) speaker_revisions: std::collections::BTreeMap<String, String>,
     pub(super) fence: Option<TranscriptFence>,
 }
 
