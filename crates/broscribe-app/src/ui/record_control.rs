@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use crate::ui::kit::Button;
 use broscribe_ipc::{Call, CaptureWarning, DiskLevel, RecordingStatus, StoppedRecordingState};
-use gpui::component::button::ButtonVariants as _;
+use gpui::component::button::{ButtonCustomVariant, ButtonVariants as _};
 use gpui::component::{ActiveTheme as _, Disableable as _, Sizable as _};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -20,7 +20,7 @@ use crate::menu::{BeginRecording, PauseOrResumeRecording, ShowRecordingControls}
 use crate::state::{AppEvent, AppState};
 
 use super::type_scale::{TextRole, TextRoleExt as _};
-use super::{Spoken as _, assets, format, icons, kit, text_line};
+use super::{Spoken as _, assets, brand, format, icons, kit, text_line};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SavingStatus {
@@ -196,7 +196,7 @@ struct CaptureTime {
     seconds: u64,
 }
 
-/// The elapsed display shares the panel's monotonic clock. Only the two
+/// The elapsed display shares the panel's monotonic clock. Only the three
 /// small recording views subscribe to it, and the timer stops on pause.
 struct CaptureClock {
     time: CaptureTime,
@@ -279,7 +279,7 @@ impl RecordControl {
             daemon: daemon.clone(),
             tick: None,
         });
-        let mut subscriptions = vec![cx.observe(&clock, |_, _, cx| cx.notify())];
+        let mut subscriptions = Vec::new();
         let mut snapshot = Snapshot::default();
         if let Some(daemon) = &daemon {
             snapshot = Snapshot::read(daemon.read(cx));
@@ -937,34 +937,71 @@ impl Render for SidebarRecordSlot {
                 Key::RecordToolbarActiveA11y,
                 &[("status", status_label), ("elapsed", &elapsed)],
             );
+            let (active_fill, active_border) = {
+                let colours = brand::brand(cx);
+                if paused {
+                    (colours.warning_soft, colours.warning_border)
+                } else {
+                    (colours.danger_soft, colours.danger_border)
+                }
+            };
             let button = open_controls(
                 Button::new("sidebar-record-active")
                     .track_focus(&control.focus)
-                    .outline()
+                    .custom(
+                        ButtonCustomVariant::new(cx)
+                            .color(active_fill)
+                            .foreground(cx.theme().foreground)
+                            .hover(active_fill.opacity(0.85))
+                            .active(active_fill.opacity(0.72)),
+                    )
+                    .bg(active_fill)
+                    .border_1()
+                    .border_color(active_border)
                     .when(style != SidebarSlotStyle::CompactToolbar, |button| {
                         button.w_full()
                     })
                     .accessibility_label(a11y_label)
                     .child(active_mark(paused, cx)),
             );
+            let status_text = || text_line("sidebar-record-state", Role::Status, status_label);
+            let elapsed_text = format!("· {elapsed}");
             let button = match style {
                 SidebarSlotStyle::Rail => button.justify_center().tooltip(shown),
-                SidebarSlotStyle::Full => button
-                    .justify_start()
-                    .child(div().min_w_0().whitespace_normal().child(shown)),
+                SidebarSlotStyle::Full => button.justify_start().child(
+                    div()
+                        .min_w_0()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(kit::SPACE_1)
+                        .child(status_text())
+                        .child(div().flex_none().whitespace_nowrap().child(elapsed_text)),
+                ),
                 SidebarSlotStyle::CompactToolbar => button
                     .justify_start()
-                    .child(div().flex_none().whitespace_nowrap().child(shown)),
+                    .child(status_text())
+                    .child(div().flex_none().whitespace_nowrap().child(elapsed_text)),
             };
             div()
                 .id(SharedString::from(format!(
                     "sidebar-record-slot-{session}-{paused}"
                 )))
+                .relative()
                 .when(style != SidebarSlotStyle::CompactToolbar, |d| {
                     d.w_full().min_w_0()
                 })
                 .when(style == SidebarSlotStyle::CompactToolbar, |d| d.flex_none())
                 .child(button)
+                .when(style == SidebarSlotStyle::Rail, |d| {
+                    d.child(
+                        div()
+                            .id("sidebar-record-state")
+                            .absolute()
+                            .size_0()
+                            .spoken(Role::Status, status_label),
+                    )
+                })
                 .into_any_element()
         } else {
             let reason = control.start_disabled_reason(cx);
@@ -1050,7 +1087,12 @@ impl Render for SidebarRecordSlot {
         };
 
         let mut slot = if style == SidebarSlotStyle::CompactToolbar {
-            div().flex().flex_none().items_center().gap(kit::SPACE_1)
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(kit::SPACE_1)
+                .max_w_full()
         } else {
             div().w_full().min_w_0().flex().flex_col().gap(kit::SPACE_2)
         }
@@ -1634,6 +1676,7 @@ mod tests {
             cx.notify();
         });
         inspect(cx, "identify-record-state", "Recording");
+        inspect(cx, "sidebar-record-state", "Recording");
         inspect(cx, "identify-record-pause", "Pause");
         inspect(
             cx,
@@ -1664,18 +1707,21 @@ mod tests {
             cx.notify();
         });
         assert_eq!(observed.get(), after_capture);
-        // No daemon event is needed for the visible elapsed time to advance.
+        // No daemon event is needed for the visible elapsed time to advance,
+        // and 1 Hz ticks notify only the small views, not `RecordControl`.
         daemon.update(cx, |daemon, _| {
             daemon.panel.recording.as_mut().unwrap().elapsed_s = 1.;
         });
         let visual = VisualTestContext::from_window(window.into(), cx);
         visual.executor().advance_clock(Duration::from_secs(1));
         visual.run_until_parked();
+        assert_eq!(observed.get(), after_capture);
         inspect(
             cx,
             "sidebar-record-active",
             "Recording · 0:01 · show recording controls",
         );
+        inspect(cx, "sidebar-record-state", "Recording");
 
         control.update(cx, |control, cx| {
             control.request(
@@ -1694,6 +1740,7 @@ mod tests {
             cx.notify();
         });
         inspect(cx, "identify-record-state", "Paused");
+        inspect(cx, "sidebar-record-state", "Paused");
         inspect(cx, "identify-record-resume", "Resume");
         inspect(
             cx,
@@ -2347,13 +2394,28 @@ mod tests {
             [Call::RecordStop { session_id }] if session_id == "synthetic-d"
         ));
 
-        // Verify SidebarRecordSlot renders cleanly in Rail and CompactToolbar modes too.
+        // Verify SidebarRecordSlot renders live state across Full, Rail and CompactToolbar modes.
         control.update(cx, |control, cx| {
             control.set_slot_style(SidebarSlotStyle::Rail, cx);
         });
         visual.update(|window, cx| {
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
             assert_eq!(tree.all("sidebar-record-active").len(), 1);
+            assert_eq!(
+                tree.read(tree.find("sidebar-record-state")),
+                ("Status", "Recording")
+            );
+        });
+        daemon.update(&mut visual, |daemon, cx| {
+            daemon.panel.recording.as_mut().unwrap().status = RecordingStatus::Paused;
+            cx.notify();
+        });
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("sidebar-record-state")),
+                ("Status", "Paused")
+            );
         });
         control.update(cx, |control, cx| {
             control.set_slot_style(SidebarSlotStyle::CompactToolbar, cx);
@@ -2361,6 +2423,10 @@ mod tests {
         visual.update(|window, cx| {
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
             assert_eq!(tree.all("sidebar-record-active").len(), 1);
+            assert_eq!(
+                tree.read(tree.find("sidebar-record-state")),
+                ("Status", "Paused")
+            );
         });
 
         // Disconnecting while `panel.recording` stays cached flips `in_capture()` to false.

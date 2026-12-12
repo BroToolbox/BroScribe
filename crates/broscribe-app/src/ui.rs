@@ -1830,10 +1830,14 @@ impl MainWindow {
     }
 
     fn docked_sidebar_rems(&self, mode: SidebarMode, overlay: bool, window: &Window) -> f32 {
-        if overlay {
-            return 0.0;
-        }
         let rem = window.rem_size();
+        if overlay {
+            return if self.sidebar_visible {
+                sidebar_rail_width(self.host, window.is_fullscreen(), rem) / rem
+            } else {
+                0.0
+            };
+        }
         match mode {
             SidebarMode::Full => SIDEBAR_FULL_WIDTH.0,
             SidebarMode::Rail => sidebar_rail_width(self.host, window.is_fullscreen(), rem) / rem,
@@ -3060,7 +3064,7 @@ impl Render for MainWindow {
 
 #[cfg(test)]
 pub const NO_TRAY_TEXT: &str =
-    "Your desktop doesn't show tray icons. Recording controls are in this window's sidebar.";
+    "Your desktop doesn't show tray icons. Recording controls are in this window.";
 pub(crate) const TRAY_TIP: &str = "BroScribe's icon is under Show hidden icons (^) on the taskbar. To keep it in view, drag it onto the taskbar.";
 
 struct LaunchStatusIconPlace(StatusIconPlace);
@@ -16812,11 +16816,13 @@ fn late() -> String { format!(\"{error}\") }\n";
         });
 
         // At 52.5 rem (840px), Rail has inline toolbar search; opening overlay must not shrink it.
-        visual.simulate_resize(size(px(840.), px(760.)));
+        // Opening the narrow overlay keeps the retained rail spacer accounted for
+        // so Search doesn't flip between compact and inline behind it.
+        visual.simulate_resize(size(px(800.), px(760.)));
         visual.run_until_parked();
         kit::dialog_gate::draw(visual);
-        assert!(visual.debug_bounds("toolbar-search-field").is_some());
-        assert!(visual.debug_bounds("toolbar-show-search").is_none());
+        assert!(visual.debug_bounds("toolbar-show-search").is_some());
+        assert!(visual.debug_bounds("toolbar-search-field").is_none());
 
         let open_overlay = |visual: &mut gpui::VisualTestContext| {
             visual.dispatch_action(crate::menu::ToggleSidebar);
@@ -16825,6 +16831,20 @@ fn late() -> String { format!(\"{error}\") }\n";
             visual.run_until_parked();
             kit::dialog_gate::draw(visual);
         };
+        open_overlay(visual);
+        assert!(visual.debug_bounds("toolbar-show-search").is_some());
+        assert!(visual.debug_bounds("toolbar-search-field").is_none());
+        visual.simulate_keystrokes("escape");
+        visual.run_until_parked();
+        kit::dialog_gate::draw(visual);
+        assert!(!main.read_with(visual, |shell, _| shell.sidebar_open_narrow));
+
+        visual.simulate_resize(size(px(840.), px(760.)));
+        visual.run_until_parked();
+        kit::dialog_gate::draw(visual);
+        assert!(visual.debug_bounds("toolbar-search-field").is_some());
+        assert!(visual.debug_bounds("toolbar-show-search").is_none());
+
         open_overlay(visual);
         assert!(visual.debug_bounds("toolbar-search-field").is_some());
         assert!(visual.debug_bounds("toolbar-show-search").is_none());
