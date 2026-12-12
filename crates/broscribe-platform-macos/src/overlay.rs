@@ -158,6 +158,56 @@ fn resolve_content_size(
     }
 }
 
+fn restored_content_frame(
+    frame: (f64, f64, f64, f64),
+    applied_size: (f64, f64),
+    applied_top_inset: f64,
+    previous_content: (f64, f64),
+) -> Option<(f64, f64, f64, f64)> {
+    if applied_top_inset <= 0.0 {
+        return None;
+    }
+    let content = resolve_content_size(
+        (frame.2, frame.3),
+        applied_size,
+        applied_top_inset,
+        previous_content,
+    );
+    let delta = frame.3 - content.1;
+    (delta > 0.0).then_some((frame.0, frame.1 + delta, frame.2, content.1))
+}
+
+impl Drop for DictationPopup {
+    fn drop(&mut self) {
+        if MainThreadMarker::new().is_none() {
+            return;
+        }
+        let Some(panel) = self.panel.load() else {
+            return;
+        };
+        let frame = panel.frame();
+        if let Some((x, y, width, height)) = restored_content_frame(
+            (
+                frame.origin.x,
+                frame.origin.y,
+                frame.size.width,
+                frame.size.height,
+            ),
+            (
+                self.applied_size.get().width,
+                self.applied_size.get().height,
+            ),
+            self.applied_top_inset.get(),
+            (
+                self.content_size.get().width,
+                self.content_size.get().height,
+            ),
+        ) {
+            panel.setFrame_display(ns_rect(OverlayRect::new(x, y, width, height)), false);
+        }
+    }
+}
+
 impl DictationPopup {
     fn place(&self, panel: &NSWindow, screen: &NSScreen, display: bool) {
         let size = panel.frame().size;
@@ -317,18 +367,48 @@ impl RecordingOverlay for MacRecordingOverlay {
         configure_panel(&panel)?;
         let screen =
             first_screen(mtm).ok_or_else(|| unsupported("no display for the dictation popup"))?;
-        let size = panel.frame().size;
+        let frame_size = panel.frame().size;
+        let seeded_content = {
+            let mut popups = self.dictation_popups.borrow_mut();
+            popups.retain(|popup| popup.strong_count() != 0);
+            popups
+                .iter()
+                .rev()
+                .filter_map(RcWeak::upgrade)
+                .find(|existing| {
+                    existing.panel.load().is_some_and(|candidate| {
+                        Retained::as_ptr(&candidate) == Retained::as_ptr(&panel)
+                    })
+                })
+                .map(|existing| {
+                    let content = resolve_content_size(
+                        (frame_size.width, frame_size.height),
+                        (
+                            existing.applied_size.get().width,
+                            existing.applied_size.get().height,
+                        ),
+                        existing.applied_top_inset.get(),
+                        (
+                            existing.content_size.get().width,
+                            existing.content_size.get().height,
+                        ),
+                    );
+                    // Ownership of this panel's notch clearance transfers to the new presentation.
+                    existing.applied_top_inset.set(0.0);
+                    NSSize::new(content.0, content.1)
+                })
+        };
         let popup = Rc::new(DictationPopup {
             panel: Weak::from_retained(&panel),
             placement: Cell::new(placement),
-            content_size: Cell::new(size),
-            applied_size: Cell::new(size),
+            content_size: Cell::new(seeded_content.unwrap_or(frame_size)),
+            applied_size: Cell::new(frame_size),
             applied_top_inset: Cell::new(0.0),
         });
         {
-            let mut popups = self.dictation_popups.borrow_mut();
-            popups.retain(|popup| popup.strong_count() != 0);
-            popups.push(Rc::downgrade(&popup));
+            self.dictation_popups
+                .borrow_mut()
+                .push(Rc::downgrade(&popup));
         }
         popup.place(&panel, &screen, false);
         panel.orderFrontRegardless();
@@ -482,5 +562,23 @@ mod tests {
             DictationOverlayPlacement::Bottom,
         );
         assert_eq!((pill.width, pill.height), (300.0, 40.0));
+        assert_eq!(
+            restored_content_frame(
+                (placed2.x, placed2.y, placed2.width, placed2.height),
+                (placed2.width, placed2.height),
+                32.0,
+                content2,
+            ),
+            Some((placed2.x, placed2.y + 32.0, 300.0, 40.0))
+        );
+        assert_eq!(
+            restored_content_frame(
+                (pill.x, pill.y, pill.width, pill.height),
+                (pill.width, pill.height),
+                0.0,
+                content3,
+            ),
+            None
+        );
     }
 }

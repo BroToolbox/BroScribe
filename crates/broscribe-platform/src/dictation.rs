@@ -255,7 +255,9 @@ pub trait DictationOutput: Send + Sync {
     fn is_secure_input(&self) -> Result<bool>;
     /// Delivers the text or reports why paste was skipped. For a secure input
     /// field the caller keeps its saved text and the platform leaves input and
-    /// clipboard alone. Clipboard restoration can complete after this returns.
+    /// clipboard alone. Starting a new delivery supersedes any pending delayed
+    /// `Return` from an earlier delivery (dropped rather than flushed onto the
+    /// newer text). Clipboard restoration can complete after this returns.
     fn deliver(&self, text: &str, opts: &DeliveryOptions) -> Result<DeliveryOutcome>;
 }
 

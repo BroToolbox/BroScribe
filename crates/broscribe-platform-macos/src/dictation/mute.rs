@@ -323,7 +323,13 @@ impl MarkerJournal {
                 Err(error) => Err(Error::io_at(path, error)),
             }
         } else {
-            write_atomic_with_mode(path, &self.encode(), Some(0o600))
+            let bytes = self.encode();
+            if bytes.len() as u64 > MAX_MARKER_SIZE {
+                return Err(Error::InvalidInput(
+                    "dictation mute crash marker exceeds maximum size".into(),
+                ));
+            }
+            write_atomic_with_mode(path, &bytes, Some(0o600))
         }
     }
 }
@@ -504,7 +510,11 @@ fn mute_for_dictation_with(backend: &dyn AudioBackend, path: &Path) -> Result<Mu
         journal
             .devices
             .retain(|entry| entry.device_uid != device_uid);
-        let _ = journal.write(path);
+        if let Err(rollback_err) = journal.write(path) {
+            return Err(Error::Unsupported(format!(
+                "{err}; additionally failed to roll back mute crash marker (recovery required): {rollback_err}"
+            )));
+        }
         return Err(err);
     }
     control.confirm(backend, device, true)?;
@@ -597,6 +607,7 @@ mod tests {
     struct FakeAudioBackend {
         default_uid: RefCell<Option<String>>,
         devices: RefCell<HashMap<AudioObjectID, FakeDevice>>,
+        on_next_fail_set: RefCell<Option<Box<dyn FnMut()>>>,
     }
 
     impl FakeAudioBackend {
@@ -618,6 +629,7 @@ mod tests {
             Self {
                 default_uid: RefCell::new(Some(uid.into())),
                 devices: RefCell::new(devices),
+                on_next_fail_set: RefCell::new(None),
             }
         }
     }
@@ -693,6 +705,10 @@ mod tests {
             let d = devices.get_mut(&device).unwrap();
             if d.fail_next_set {
                 d.fail_next_set = false;
+                drop(devices);
+                if let Some(mut cb) = self.on_next_fail_set.borrow_mut().take() {
+                    cb();
+                }
                 return Err(audio_error("setting the dictation output level", -50));
             }
             if selector == kAudioDevicePropertyMute && !d.freeze_readback {
@@ -898,5 +914,47 @@ mod tests {
             MuteOutcome::AlreadyMuted
         );
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn oversized_journal_entry_is_rejected_before_muting_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mute.json");
+        let uid = "x".repeat(MAX_MARKER_SIZE as usize + 64);
+        let backend = FakeAudioBackend::with_device(&uid, Some(false), None);
+
+        assert!(matches!(
+            mute_for_dictation_with(&backend, &path),
+            Err(Error::InvalidInput(_))
+        ));
+        assert!(!path.exists());
+        assert_eq!(backend.devices.borrow()[&1].muted, Some(false));
+    }
+
+    #[test]
+    fn rollback_failure_after_core_audio_rejection_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mute.json");
+        let backend = FakeAudioBackend::with_device("built-in", Some(false), None);
+        backend
+            .devices
+            .borrow_mut()
+            .get_mut(&1)
+            .unwrap()
+            .fail_next_set = true;
+        let blocked_path = path.clone();
+        *backend.on_next_fail_set.borrow_mut() = Some(Box::new(move || {
+            // Replace the marker file with a directory so journal.write's remove_file fails
+            // deterministically without relying on chmod behavior under root.
+            fs::remove_file(&blocked_path).unwrap();
+            fs::create_dir(&blocked_path).unwrap();
+        }));
+
+        let err = mute_for_dictation_with(&backend, &path).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("Core Audio failed"), "{msg}");
+        assert!(msg.contains("roll back mute crash marker"), "{msg}");
+        assert_eq!(backend.devices.borrow()[&1].muted, Some(false));
+        fs::remove_dir(&path).unwrap();
     }
 }

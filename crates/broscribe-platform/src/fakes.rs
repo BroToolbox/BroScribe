@@ -1346,6 +1346,20 @@ impl FakeGlobalHotkeyMonitor {
     }
 }
 
+fn effective_bindings(
+    mut bindings: HotkeyBindings,
+    issues: &[HotkeyRegistrationIssue],
+) -> HotkeyBindings {
+    for issue in issues {
+        match issue.kind {
+            HotkeyKind::Hold => bindings.hold = None,
+            HotkeyKind::Toggle => bindings.toggle = None,
+            HotkeyKind::AiToggle => bindings.ai = None,
+        }
+    }
+    bindings
+}
+
 struct FakeHotkeySubscription {
     state: Arc<FakeHotkeyState>,
     calls: Arc<Mutex<Vec<HotkeyCall>>>,
@@ -1354,7 +1368,7 @@ struct FakeHotkeySubscription {
 
 impl HotkeySubscription for FakeHotkeySubscription {
     fn set_bindings(&self, bindings: HotkeyBindings) -> Result<HotkeyRegistrationReport> {
-        lock(&self.state).0 = bindings;
+        lock(&self.state).0 = effective_bindings(bindings, &self.issues);
         lock(&self.calls).push(HotkeyCall::BindingsChanged(bindings));
         Ok(HotkeyRegistrationReport {
             failed: self.issues.clone(),
@@ -1399,7 +1413,11 @@ impl GlobalHotkeyMonitor for FakeGlobalHotkeyMonitor {
             ));
         }
         let issues = lock(&self.registration_issues).clone();
-        let state = Arc::new(Mutex::new((bindings, false, on_event)));
+        let state = Arc::new(Mutex::new((
+            effective_bindings(bindings, &issues),
+            false,
+            on_event,
+        )));
         *active = Arc::downgrade(&state);
         lock(&self.calls).push(HotkeyCall::Started(bindings));
         Ok((
@@ -2056,20 +2074,22 @@ mod tests {
         assert!(!monitor.emit(HotkeyAction::Cancel));
         let changed = HotkeyBindings {
             toggle: Some(parse_hotkey("Option+Space").unwrap()),
+            ai: Some(parse_hotkey("Ctrl+Option+Space").unwrap()),
             ..Default::default()
         };
         let update_report = subscription.set_bindings(changed).unwrap();
         assert_eq!(update_report.failed, [issue]);
         assert!(!monitor.emit(HotkeyAction::HoldUp));
-        assert!(monitor.emit(HotkeyAction::Toggle));
-        drop(subscription);
         assert!(!monitor.emit(HotkeyAction::Toggle));
+        assert!(monitor.emit(HotkeyAction::AiToggle));
+        drop(subscription);
+        assert!(!monitor.emit(HotkeyAction::AiToggle));
         assert_eq!(
             *lock(&actions),
             [
                 HotkeyAction::HoldDown,
                 HotkeyAction::Cancel,
-                HotkeyAction::Toggle
+                HotkeyAction::AiToggle
             ]
         );
         assert_eq!(
