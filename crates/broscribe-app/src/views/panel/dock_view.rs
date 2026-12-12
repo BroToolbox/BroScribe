@@ -676,7 +676,7 @@ impl RecordingPanel {
                             .font_weight(gpui::FontWeight::SEMIBOLD),
                     )
                     .when_some(target, |row, turn| {
-                        row.child(Self::transcript_time(format_clock(turn.start_s), cx))
+                        row.child(Self::transcript_time(format_clock(turn.start_s), false, cx))
                             .child(
                                 kit::badge(
                                     kit::BadgeTone::Outline,
