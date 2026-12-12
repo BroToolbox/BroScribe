@@ -180,6 +180,9 @@ impl AgentCliProvider {
         timeout: Duration,
         scope: Option<&RequestScope<'_>>,
     ) -> Result<Completion> {
+        if let Some(scope) = scope {
+            scope.check_cancelled()?;
+        }
         let id = &self.entry.id;
         let sandbox = Sandbox::new()?;
         let schema_json = serde_json::to_string(schema)

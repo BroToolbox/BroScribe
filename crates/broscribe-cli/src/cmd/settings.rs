@@ -1,5 +1,3 @@
-use std::collections::HashSet;
-
 use broscribe_core::config::{
     AutoEnrich, Config, ReadingSize, SpeakerGrouping, SpeakerNaming, SpeakerNamingPreset,
 };
@@ -290,22 +288,7 @@ fn replace_words(ctx: &mut Ctx<'_>) -> Result<()> {
                 ),
                 other => other,
             })?;
-    let mut seen = HashSet::new();
-    let mut replacement = Vec::new();
-    for word in &words {
-        if word
-            .chars()
-            .any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}'))
-        {
-            return Err(Error::InvalidInput(
-                "Supply one line per word or phrase, without control characters.".into(),
-            ));
-        }
-        let word = word.trim();
-        if !word.is_empty() && seen.insert(word) {
-            replacement.push(word.to_owned());
-        }
-    }
+    let replacement = Config::normalize_hotwords(&words)?;
     let (saved, changed) = Config::update(ctx.data_dir(), |config| {
         ctx.check_request_cancelled()?;
         if config.hotwords != baseline {

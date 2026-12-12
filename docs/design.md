@@ -38,7 +38,7 @@ Existing meeting recorders tend to fail in the same places:
 flowchart LR
   APP["broscribe-app (GPUI)"] <-- "local IPC" --> D["broscribed (agent)"]
   CLI["broscribe CLI / MCP"] <-- "control IPC" --> D
-  D --> W["broscribe-worker (one job / live preview)"]
+  D --> W["broscribe-worker (job, live preview or dictation)"]
   D --> CAP["capture + detection + journal"]
   APP --> READ["session-scoped app readers"]
   READ --> D
@@ -49,7 +49,9 @@ flowchart LR
 
 - **`broscribed`** owns capture, detection, session journals, queue scheduling, integration maintenance and retention. On macOS it runs inside `BroScribe.app/Contents/Library/LoginItems/BroScribe Agent.app`, registered with `SMAppService.agent` using `BundleProgram`. The helper has its own permission descriptions, the same signing identity and hardened runtime as the app, and the audio-input and calendars entitlements; the app declares the same ones because macOS attributes the helper's permission requests to it (§10.0). Development LaunchAgent installation also targets this helper, never a bare binary. Recording survives closing or crashing the UI.
   - **Windows agent lifecycle.** The agent's pipe is keyed by the user's SID and the data folder, not by Windows session. An agent that outlived the SSH (network-logon, non-interactive) session that started it would keep serving that data folder for the later desktop session without tray or notifications, and possibly without Credential Manager or the microphone (*verify*). So it dies with the session that launched it, as on macOS (launchd GUI domain) and Linux (systemd user unit), and detached startup is unchanged: the desktop agent starts at logon from the per-user Run key or from the app, and `broscribe daemon start` from SSH or CI runs it only for that session's lifetime.
-- **`broscribe-worker`** runs exactly one leased queue job and exits; the agent starts a separate process for each job. Interrupted jobs are reclaimed and retried with backoff. Failures and takeovers of a crashed holder's lease count attempts; plain claims don't (manifest batches claim each job once per phase). Taking over a running job counts a crashed run after its holder dies or passes the holder grace; when that is its third attempt the job is marked `failed` ("worker crashed") instead of running again, so a job runs at most three times. Automatic retries (worker resume, recovery) keep the count; re-enqueueing the same kind and key (an explicit user retry or a new direct import) resets a failed job to `queued` with zero attempts and the new input. Live inference is a separate `broscribe-worker live <session-id>` process, never ML in the daemon. The idle daemon holds no models.
+- **`broscribe-worker`** runs exactly one leased queue job and exits; the agent starts a separate process for each job. Interrupted jobs are reclaimed and retried with backoff. Failures and takeovers of a crashed holder's lease count attempts; plain claims don't (manifest batches claim each job once per phase). Taking over a running job counts a crashed run after its holder dies or passes the holder grace; when that is its third attempt the job is marked `failed` ("worker crashed") instead of running again, so a job runs at most three times. Automatic retries (worker resume, recovery) keep the count; re-enqueueing the same kind and key (an explicit user retry or a new direct import) resets a failed job to `queued` with zero attempts and the new input. Live inference is a separate `broscribe-worker live <session-id>` process, never ML in the daemon. The daemon holds no models.
+- **Dictation capture** runs in the agent with a single microphone lease and a five-minute cap. Starting it requires the original IPC connection to stay open. The agent returns a generated dictation ID and accepts finish and cancel only from that connection and for that ID. Level, partial, processing and terminal frames use the connection's private queue, outside the global event bus. Closing the connection stops capture, restores system audio and cancels processing. Meeting admission stops capture and keeps any recognized text in Recents for copying before releasing the dictation worker.
+- **`broscribe-worker dictate`** takes normal-mode admission and loads ASR on an explicit warmup or start. Audio reaches it in a private WAV addressed over the stdin JSON pipe. The worker runs recognition in energy-bounded windows of at most 28 seconds. Full transcript previews are opt-in and require the text popup. The agent reaps the child after the `[dictation].unload_after` idle interval and before update install, library switch, shutdown admission, daemon stop or meeting capture. Relevant settings and model changes also invalidate the worker. Native microphone and device recovery acceptance remains *verify*.
 - **`broscribe-app`** owns GPUI's sole UI loop, menu-bar item, side panel, library, settings, Accessibility observations and notifications. Readers stream session evidence to the agent over IPC. One app instance runs per data directory (`<data_dir>/run/app.lock`): a second launch in accessory mode exits; a normal launch asks the running instance to show its window through the app's own single-instance channel. Windows taskbar launches use that channel for their chosen command. A failed handoff reports the running app. When the agent starts and `[app] open_at_login` is on (absent = on), it starts the app in accessory mode: the menu-bar item without a window. The agent itself is the login item, so an agent restart (update, crash recovery) also shows the menu-bar item again if the user had quit the app. Observed on the signed build (2026-11-15): opening `BroScribe.app` through LaunchServices (`open`) while the agent-started menu-bar instance ran showed the window in that same process, leaving one process; whether LaunchServices reactivated it or a second launch handed off via `app.show` was not distinguished. A Dock or Finder double-click — *verify*.
 - **Offline maintenance (combined workspace/native acceptance *verify*).** `maintenance status|enable|disable --json` controls a non-expiring request at `<data_dir>/maintenance.request`, independently of config validity. Every new profile actor takes shared admission on the never-unlinked `maintenance.lock` before protected effects; offline mode changes require exclusive admission, no responding/ambiguous legacy endpoint and no pending replacement, install record, handoff or durable admission. Idle MCP servers and open clients must stop too. No force, implicit interruption or automatic resume: disable changes only the request, then a later explicit launch resumes normal operation.
   - A maintenance agent is a genuine control responder, chosen before config/library/native adapters, capture, models, recovery, retention, readers, integration refresh and accessory launch. It answers only `ping` and `daemon.stop`; all other calls, including status/subscription/install admission, return typed `maintenance`. Unscanned inventory is unassessed, never empty/idle/healthy. The GUI mounts only an informational control screen, not normal library/setup/settings views, and never starts the agent in this mode. CLI/MCP permit only proven local non-repairing reads; existing index-backed reads are denied because `Index::open_readonly` can migrate schemas.
@@ -962,8 +964,10 @@ entries first. Appends and retention sweeps keep the newest 5, 10 (default), 25,
 The retention choices are 3, 14, or 90 days from creation. A sweep immediately
 applies a lower cap or shorter retention, removes expired and orphaned audio,
 and cleans up interrupted atomic writes. Longer retention leaves existing
-expiration dates in effect. `uninstall --remove-data` removes the Recents store,
-including its audio and recognized temporary files.
+expiration dates in effect. The agent recovers system output from
+`<data_dir>/dictation/mute-recovery.json` before serving dictation. A successful
+restore removes the marker. `uninstall --remove-data` removes the Recents store,
+its audio, the mute marker and their recognized atomic-write files.
 
 **Dictation shortcuts.** Unset shortcut fields resolve per platform while
 conflicts are checked against all supported platform defaults: macOS uses `Fn`
@@ -1132,6 +1136,14 @@ The built-in registry defines the profiles the setup assistant and `setup --prof
 Commands: `broscribe models list | pull <id> | use <role> <id> [--require-installed] | remove <id> --yes | doctor | bench <ids…>`. Every model records its licence, size, revision, hash and supported platforms.
 
 ### 8.4 Agent CLIs as LLM providers
+
+Dictation translation and AI rewrite run in the dictation worker. They send text
+through `RequestScope::Dictation`, which checks cancellation and applies manual
+provider approval with a fresh consent and destination check at dispatch. Audio
+and embeddings stay local. Each transform accepts only a JSON object containing
+one non-empty `text` string. `[dictation].ai_prompt` can provide rewrite instructions
+and `[dictation].asr_model` overrides the active profile's ASR model.
+
 
 BroScribe detects installed agent CLIs and uses each one through the vendor's documented non-interactive mode, under the user's own login and subscription. It never reads or reuses their credentials.
 
@@ -1409,6 +1421,22 @@ The agenda reports the selected policy or the configured app default in `policy`
 | Applicability is unknown, including no linked app, no stable match, disabled detection or a title-dependent outcome | Recording policy unconfirmed |
 
 ## 11. Agent interface
+
+`broscribe dictate status|warmup|unload` controls the dictation worker.
+`broscribe dictate start [--ai] [--translate <tag>] [--duration <secs>]` captures
+microphone audio and prints the final text. At a terminal, Enter finishes an
+untimed capture. Ctrl+C closes the connection and cancels it. The CLI leaves
+clipboard and paste actions to the desktop client.
+`broscribe dictate recents list|delete <id>|clear` accesses the profile history.
+All of these commands accept `--json`.
+
+The agent exposes `dictation.start`, `dictation.finish`, `dictation.cancel`,
+`dictation.status`, `dictation.warmup`, `dictation.unload`, and
+`dictation.recents.list|delete|clear` on control IPC. Listed history pages carry
+a `next_before` cursor when more entries remain. Private `dictation_event` frames
+carry the originating dictation ID. The maintenance responder refuses every
+dictation method.
+
 
 **CLI** (`broscribe`, `--json` on every command):
 

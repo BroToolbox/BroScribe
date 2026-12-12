@@ -147,7 +147,14 @@ impl OpenAiHttpProvider {
         let sent = provider_dispatch(self.outbound.as_ref(), Some(&self.model), scope, || {
             Ok(req.send(body))
         })?;
-        read_reply_with_limit(&self.id, sent, self.reply_limit)
+        if let Some(scope) = scope {
+            scope.check_cancelled()?;
+        }
+        let reply = read_reply_with_limit(&self.id, sent, self.reply_limit);
+        if let Some(scope) = scope {
+            scope.check_cancelled()?;
+        }
+        reply
     }
 }
 

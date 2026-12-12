@@ -309,6 +309,7 @@ pub(crate) struct Shared {
     requests: Mutex<RequestLog>,
     pub jobs: Mutex<JobsState>,
     pub session: Mutex<Option<Active>>,
+    pub(crate) dictation: crate::dictation::Manager,
     /// `DaemonState.preview` and the recording that owns it: set at a
     /// start's commit and released at its stop, both under the session
     /// mutex, so a stopped recording's late supervisor never overwrites the
@@ -870,6 +871,13 @@ impl Daemon {
         // caused: no capture opens until the updater releases it.
         let install_state = Admission::load(&cfg.data_dir);
         let bus = EventBus::new(cfg.subscriber_capacity);
+        let dictation = crate::dictation::Manager::new(
+            &cfg.data_dir,
+            lib.root(),
+            cfg.worker.clone(),
+            Arc::from(broscribe_platform_native::NativePlatform::mic_capture()),
+            broscribe_platform_native::NativePlatform::system_audio_muter(),
+        );
         let daemon = Self {
             shared: Arc::new(Shared {
                 cfg,
@@ -880,6 +888,7 @@ impl Daemon {
                 engine,
                 requests: Mutex::new(RequestLog::default()),
                 session: Mutex::new(None),
+                dictation,
                 jobs: Mutex::new(JobsState::default()),
                 preview: Mutex::new(PreviewSlot::default()),
                 pending: Mutex::new(HashMap::new()),
@@ -1030,6 +1039,7 @@ impl Daemon {
         let startup = self.clone();
         tokio::task::spawn_blocking(move || startup.finish_startup());
         tokio::spawn(crate::detection::run(self.clone()));
+        tokio::spawn(crate::dictation::run(Arc::clone(&self.shared)));
         let s = Arc::clone(&self.shared);
         *lock(&self.shared.scheduler_task) = Some(tokio::spawn(scheduler::run(s)));
         let s = Arc::clone(&self.shared);
@@ -1062,6 +1072,13 @@ impl Daemon {
     /// streams; called once the accept loop stopped.
     pub async fn finish(&self) {
         self.shared.shutdown.trigger();
+        let shared = Arc::clone(&self.shared);
+        let _ = blocking(move || {
+            let _session = lock(&shared.session);
+            shared.dictation.unload();
+            Ok(())
+        })
+        .await;
         cancel_start(&self.shared, "BroScribe Agent is stopping");
         if self.shared.is_recording()
             && let Err(e) = stop_recording(Arc::clone(&self.shared), None).await
@@ -1157,7 +1174,10 @@ impl Daemon {
     /// A client connection: install admissions it acquires are bound to it
     /// and end, unless confirmed, when it is dropped ([`ClientConnection`]).
     pub fn connect(&self) -> ClientConnection {
+        let (events, dictation_events) = tokio::sync::mpsc::channel(32);
         ClientConnection {
+            events,
+            dictation_events: Some(dictation_events),
             daemon: self.clone(),
             id: ConnectionId(self.shared.connections.fetch_add(1, Ordering::AcqRel) + 1),
         }
@@ -1171,7 +1191,7 @@ impl Daemon {
 
     /// Answers one request. Mutating requests are remembered by ID: a
     /// repeat returns the first outcome without running it again.
-    async fn handle_on(&self, connection: Option<ConnectionId>, req: Request) -> Response {
+    async fn handle_on(&self, connection: Option<&ClientConnection>, req: Request) -> Response {
         let Request { id, call } = req;
         if call
             .reconciliation_id()
@@ -1185,6 +1205,13 @@ impl Daemon {
                 )),
             };
         }
+        if call.is_dictation() {
+            let s = Arc::clone(&self.shared);
+            let owner = connection.map(|client| (client.id, client.events.clone()));
+            let outcome = blocking(move || dictation_call(&s, owner, call)).await;
+            return Response { id, outcome };
+        }
+        let connection = connection.map(|client| client.id);
         // Install admission is fenced by its fence and holder connection.
         if call.is_install_admission() {
             let s = Arc::clone(&self.shared);
@@ -1234,6 +1261,17 @@ impl Daemon {
     async fn execute(&self, call: Call) -> Result<Value, IpcError> {
         let s = Arc::clone(&self.shared);
         match call {
+            Call::DictationStart(_)
+            | Call::DictationFinish { .. }
+            | Call::DictationCancel { .. }
+            | Call::DictationStatus
+            | Call::DictationRecentsList { .. }
+            | Call::DictationRecentsDelete { .. }
+            | Call::DictationRecentsClear
+            | Call::DictationWarmup
+            | Call::DictationUnload => {
+                unreachable!("dictation calls are handled on the connection")
+            }
             Call::Ping => to_value(&AgentPing::normal(
                 s.cfg.build.as_ref(),
                 s.startup_pending.load(Ordering::Acquire),
@@ -1249,7 +1287,14 @@ impl Daemon {
                     let shared = Arc::clone(&s);
                     blocking(move || admit_idle_shutdown(&shared)).await?;
                 } else {
-                    s.stopping.store(true, Ordering::Release);
+                    let shared = Arc::clone(&s);
+                    blocking(move || {
+                        let _session = lock(&shared.session);
+                        shared.stopping.store(true, Ordering::Release);
+                        shared.dictation.unload();
+                        Ok(())
+                    })
+                    .await?;
                     cancel_start(&s, "BroScribe Agent is stopping");
                 }
                 // Capture is stopped and durable before the CLI may unload
@@ -3433,6 +3478,7 @@ fn start_recording(
             ));
         }
         let slot = s.admit_capture(&session, "recording")?;
+        s.dictation.preempt();
         *lock(&s.starting) = Some(Starting {
             session_id: session_id.clone(),
             cancelled: None,
@@ -4556,12 +4602,22 @@ fn maintain_index(s: &Shared) {
 pub struct ClientConnection {
     daemon: Daemon,
     id: ConnectionId,
+    events: crate::dictation::Events,
+    dictation_events: Option<tokio::sync::mpsc::Receiver<broscribe_ipc::dictation::DictationEvent>>,
 }
 
 impl ClientConnection {
+    pub(crate) fn take_dictation_events(
+        &mut self,
+    ) -> tokio::sync::mpsc::Receiver<broscribe_ipc::dictation::DictationEvent> {
+        self.dictation_events
+            .take()
+            .expect("one private event stream per connection")
+    }
+
     /// Answers one request on this connection.
     pub async fn handle(&self, req: Request) -> Response {
-        self.daemon.handle_on(Some(self.id), req).await
+        self.daemon.handle_on(Some(self), req).await
     }
 }
 
@@ -4570,6 +4626,7 @@ impl Drop for ClientConnection {
         let s = &self.daemon.shared;
         let ended = {
             let _session = lock(&s.session);
+            s.dictation.disconnect(self.id);
             lock(&s.install).connection_closed(self.id)
         };
         if ended {
@@ -4579,6 +4636,76 @@ impl Drop for ClientConnection {
     }
 }
 
+fn dictation_call(
+    s: &Shared,
+    owner: Option<(ConnectionId, crate::dictation::Events)>,
+    call: Call,
+) -> Result<Value, IpcError> {
+    let owner = || {
+        owner.clone().ok_or_else(|| {
+            IpcError::new(
+                IpcError::INVALID_REQUEST,
+                "dictation capture requires a client connection",
+            )
+        })
+    };
+    match call {
+        Call::DictationStart(params) => {
+            let (owner, events) = owner()?;
+            let _admitted = admit_dictation(s)?;
+            to_value(&s.dictation.start(owner, events, params)?)
+        }
+        Call::DictationWarmup => {
+            let _admitted = admit_dictation(s)?;
+            to_value(&s.dictation.warmup()?)
+        }
+        Call::DictationFinish { dictation_id } => {
+            s.dictation.finish(owner()?.0, &dictation_id)?;
+            Ok(json!({"processing": true}))
+        }
+        Call::DictationCancel { dictation_id } => {
+            s.dictation.cancel(owner()?.0, &dictation_id)?;
+            Ok(json!({"cancelled": true}))
+        }
+        Call::DictationStatus => to_value(&s.dictation.status()),
+        Call::DictationRecentsList { before } => to_value(&s.dictation.recents(before.as_ref())?),
+        Call::DictationRecentsDelete { id } => {
+            Ok(json!({"deleted": s.dictation.store().remove(&id)?}))
+        }
+        Call::DictationRecentsClear => Ok(json!({"deleted": s.dictation.store().clear()?})),
+        Call::DictationUnload => {
+            let _session = lock(&s.session);
+            s.dictation.unload();
+            to_value(&s.dictation.status())
+        }
+        _ => unreachable!("only dictation calls are routed here"),
+    }
+}
+
+fn admit_dictation(s: &Shared) -> Result<MutexGuard<'_, Option<Active>>, IpcError> {
+    let session = lock(&s.session);
+    if s.stopping.load(Ordering::Acquire) || s.shutdown.is_triggered() {
+        return Err(IpcError::new(
+            IpcError::SHUTTING_DOWN,
+            "the daemon is stopping",
+        ));
+    }
+    lock(&s.install).refuse_capture()?;
+    if session.is_some() || lock(&s.starting).is_some() || !lock(&s.stopping_sessions).is_empty() {
+        return Err(IpcError::new(
+            IpcError::RECORDING_ACTIVE,
+            "a meeting recording is active",
+        ));
+    }
+    if s.startup_pending.load(Ordering::Acquire) || s.checking_audio.load(Ordering::Acquire) {
+        return Err(IpcError::new(
+            IpcError::BUSY,
+            "BroScribe Agent is recovering or another capture is active",
+        ));
+    }
+    Ok(session)
+}
+
 /// Reserves shutdown under the same locks as capture and job admission.
 /// Queued work stays durable for the next launch.
 fn admit_idle_shutdown(s: &Shared) -> Result<(), IpcError> {
@@ -4586,6 +4713,7 @@ fn admit_idle_shutdown(s: &Shared) -> Result<(), IpcError> {
     let jobs = lock(&s.jobs);
     check_idle_shutdown(s, &session, &jobs)?;
     s.stopping.store(true, Ordering::Release);
+    s.dictation.unload();
     Ok(())
 }
 
@@ -4754,6 +4882,15 @@ fn install_locked(
             format!("{} is not an install admission call", other.method()),
         )),
     };
+    // Keep the session admission held until the dictation process has been reaped.
+    if outcome.is_ok()
+        && matches!(
+            call,
+            Call::InstallAcquire | Call::LibrarySwitchAcquire | Call::ShutdownAcquire
+        )
+    {
+        s.dictation.unload();
+    }
     drop(session);
     if outcome.is_ok() {
         if matches!(call, Call::InstallRelease { .. }) {

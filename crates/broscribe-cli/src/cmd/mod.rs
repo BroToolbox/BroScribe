@@ -33,6 +33,7 @@ mod cleanup;
 pub(crate) mod daemon;
 mod detect;
 pub(crate) mod diagnostics;
+mod dictate;
 mod doctor;
 mod enrich;
 mod export;
@@ -386,6 +387,7 @@ pub(crate) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<()> {
             Some(SetupCmd::Resume) => setup::set_deferred(ctx, false),
         },
         Command::Doctor => doctor::doctor(ctx),
+        Command::Dictate { action } => dictate::run(ctx, action),
         Command::Settings { action } => settings::run(ctx, action),
         Command::Library { action } => match action {
             LibraryCmd::Switch { path, timeout } => settings::switch_library(ctx, &path, timeout),

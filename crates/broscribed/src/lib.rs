@@ -6,6 +6,7 @@ pub mod bus;
 mod calendar;
 pub mod daemon;
 mod detection;
+mod dictation;
 pub mod integrations;
 pub mod live;
 pub mod live_identity;

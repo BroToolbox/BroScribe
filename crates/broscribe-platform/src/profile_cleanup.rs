@@ -1210,6 +1210,8 @@ mod tests {
             "dictation/.lock",
             "dictation/recents.json",
             "dictation/.recents.json.tmp-42-12abcdef",
+            "dictation/mute-recovery.json",
+            "dictation/.mute-recovery.json.tmp-42-12abcdef",
             "dictation/audio/d-0123456789abcdef.wav",
             "dictation/audio/.d-0123456789abcdef.wav.tmp-42-12abcdef",
         ];

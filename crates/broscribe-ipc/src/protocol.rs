@@ -246,6 +246,33 @@ pub enum SystemCalendarAction {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "method", content = "params")]
 pub enum Call {
+    #[serde(rename = "dictation.start")]
+    DictationStart(crate::dictation::DictationStart),
+    #[serde(rename = "dictation.finish")]
+    DictationFinish {
+        dictation_id: broscribe_core::dictation::DictationId,
+    },
+    #[serde(rename = "dictation.cancel")]
+    DictationCancel {
+        dictation_id: broscribe_core::dictation::DictationId,
+    },
+    #[serde(rename = "dictation.status")]
+    DictationStatus,
+    #[serde(rename = "dictation.recents.list")]
+    DictationRecentsList {
+        #[serde(default)]
+        before: Option<broscribe_core::dictation::DictationId>,
+    },
+    #[serde(rename = "dictation.recents.delete")]
+    DictationRecentsDelete {
+        id: broscribe_core::dictation::DictationId,
+    },
+    #[serde(rename = "dictation.recents.clear")]
+    DictationRecentsClear,
+    #[serde(rename = "dictation.warmup")]
+    DictationWarmup,
+    #[serde(rename = "dictation.unload")]
+    DictationUnload,
     /// Liveness check; result `{"pid","version","protocol","build"}`
     /// (`build`: [`AgentBuild`] or null when unknown).
     #[serde(rename = "ping")]
@@ -578,6 +605,15 @@ impl Call {
     /// The wire method name.
     pub fn method(&self) -> &'static str {
         match self {
+            Call::DictationStart(_) => "dictation.start",
+            Call::DictationFinish { .. } => "dictation.finish",
+            Call::DictationCancel { .. } => "dictation.cancel",
+            Call::DictationStatus => "dictation.status",
+            Call::DictationRecentsList { .. } => "dictation.recents.list",
+            Call::DictationRecentsDelete { .. } => "dictation.recents.delete",
+            Call::DictationRecentsClear => "dictation.recents.clear",
+            Call::DictationWarmup => "dictation.warmup",
+            Call::DictationUnload => "dictation.unload",
             Call::Ping => "ping",
             Call::Status => "status",
             Call::RequestStatus { .. } => "request.status",
@@ -638,13 +674,20 @@ impl Call {
         }
     }
 
-    /// Whether the call changes state: its outcome is remembered by request
-    /// ID and a repeat with the same ID does not run it again.
+    /// The separate, connection-scoped dictation protocol.
+    pub fn is_dictation(&self) -> bool {
+        self.method().starts_with("dictation.")
+    }
+
+    /// Whether a call changes state. Connection-scoped calls reconcile
+    /// using their connection and session ID.
     pub fn is_mutating(&self) -> bool {
         !matches!(
             self,
             Call::Ping
                 | Call::Status
+                | Call::DictationStatus
+                | Call::DictationRecentsList { .. }
                 | Call::RequestStatus { .. }
                 | Call::Subscribe
                 | Call::AppShow
@@ -1608,6 +1651,7 @@ impl Event {
 /// A line from the daemon: a response or an event.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ServerMessage {
+    Dictation(crate::dictation::DictationEvent),
     Response(Response),
     Event(Event),
 }
@@ -1619,6 +1663,12 @@ impl ServerMessage {
         let Value::Object(mut map) = value else {
             return Err(IpcError::protocol("a message is a JSON object"));
         };
+        if let Some(event) = map.remove("dictation_event") {
+            check_version(map.remove("v"))?;
+            let event = serde_json::from_value(event)
+                .map_err(|_| IpcError::protocol("invalid private dictation event"))?;
+            return Ok(Self::Dictation(event));
+        }
         if map.contains_key("event") {
             check_version(map.remove("v"))?;
             let event: Event = serde_json::from_value(Value::Object(map))

@@ -64,46 +64,48 @@ pub fn complete_with_fallback<T>(
     for provider in providers {
         let mut flawed: Option<(T, Vec<String>, Option<String>)> = None;
         for _ in 0..2 {
-            let (outcome, permanent) =
-                match provider.complete_scoped(prompt, schema, timeout, scope) {
-                    Err(e)
-                        if matches!(
-                            e.code(),
-                            "interrupted"
-                                | "lease_lost"
-                                | "consent_required"
-                                | broscribe_core::publication::STALE_TRANSCRIPT
-                        ) =>
-                    {
-                        return Err(e);
+            scope.check_cancelled()?;
+            let reply = provider.complete_scoped(prompt, schema, timeout, scope);
+            scope.check_cancelled()?;
+            let (outcome, permanent) = match reply {
+                Err(e)
+                    if matches!(
+                        e.code(),
+                        "interrupted"
+                            | "lease_lost"
+                            | "consent_required"
+                            | broscribe_core::publication::STALE_TRANSCRIPT
+                    ) =>
+                {
+                    return Err(e);
+                }
+                Err(e) => {
+                    let permanent = is_permanent_provider_error(&e);
+                    (e.to_string(), permanent)
+                }
+                Ok(reply) => match check(&reply.value) {
+                    Verdict::Accept(value) => {
+                        attempts.push(Attempt {
+                            provider: provider.id().to_string(),
+                            outcome: "ok".into(),
+                        });
+                        return Ok(ChainOutput {
+                            value,
+                            provider: provider.id().to_string(),
+                            requested_model: provider.model().map(str::to_string),
+                            reported_model: reply.reported_model,
+                            attempts,
+                            issues: Vec::new(),
+                        });
                     }
-                    Err(e) => {
-                        let permanent = is_permanent_provider_error(&e);
-                        (e.to_string(), permanent)
+                    Verdict::Flawed { value, issues } => {
+                        let outcome = format!("flawed: {}", issues.join("; "));
+                        flawed = Some((value, issues, reply.reported_model));
+                        (outcome, false)
                     }
-                    Ok(reply) => match check(&reply.value) {
-                        Verdict::Accept(value) => {
-                            attempts.push(Attempt {
-                                provider: provider.id().to_string(),
-                                outcome: "ok".into(),
-                            });
-                            return Ok(ChainOutput {
-                                value,
-                                provider: provider.id().to_string(),
-                                requested_model: provider.model().map(str::to_string),
-                                reported_model: reply.reported_model,
-                                attempts,
-                                issues: Vec::new(),
-                            });
-                        }
-                        Verdict::Flawed { value, issues } => {
-                            let outcome = format!("flawed: {}", issues.join("; "));
-                            flawed = Some((value, issues, reply.reported_model));
-                            (outcome, false)
-                        }
-                        Verdict::Reject(why) => (format!("rejected: {why}"), false),
-                    },
-                };
+                    Verdict::Reject(why) => (format!("rejected: {why}"), false),
+                },
+            };
             attempts.push(Attempt {
                 provider: provider.id().to_string(),
                 outcome,

@@ -1245,26 +1245,48 @@ impl Config {
 
     /// Adds one recognition hint and reports whether the word list changed.
     pub fn add_hotword(&mut self, word: &str) -> Result<bool> {
-        let trimmed = word.trim();
-        if trimmed.is_empty()
-            || word
-                .chars()
-                .any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}'))
-        {
-            return Err(Error::InvalidInput(
-                "Supply a word or phrase on one line, without control characters.".into(),
-            ));
+        let trimmed = Self::hotword_text(word)?.ok_or_else(Self::invalid_hotword)?;
+        Ok(Self::insert_hotword(&mut self.hotwords, trimmed))
+    }
+
+    /// Normalize editor rows using the same rules as adding one hint.
+    pub fn normalize_hotwords(words: &[String]) -> Result<Vec<String>> {
+        let mut normalized = Vec::new();
+        for word in words {
+            if let Some(trimmed) = Self::hotword_text(word)? {
+                Self::insert_hotword(&mut normalized, trimmed);
+            }
         }
+        Ok(normalized)
+    }
+
+    fn hotword_text(word: &str) -> Result<Option<&str>> {
+        if word
+            .chars()
+            .any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}'))
+        {
+            return Err(Self::invalid_hotword());
+        }
+        let trimmed = word.trim();
+        Ok((!trimmed.is_empty()).then_some(trimmed))
+    }
+
+    fn invalid_hotword() -> Error {
+        Error::InvalidInput(
+            "Supply a word or phrase on one line, without control characters.".into(),
+        )
+    }
+
+    fn insert_hotword(words: &mut Vec<String>, trimmed: &str) -> bool {
         let folded = trimmed.to_lowercase();
-        if self
-            .hotwords
+        if words
             .iter()
             .any(|saved| saved.trim().to_lowercase() == folded)
         {
-            return Ok(false);
+            return false;
         }
-        self.hotwords.push(trimmed.to_owned());
-        Ok(true)
+        words.push(trimmed.to_owned());
+        true
     }
 
     /// Removes a saved recognition hint by its exact text.

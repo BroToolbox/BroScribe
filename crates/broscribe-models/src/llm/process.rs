@@ -288,7 +288,12 @@ pub(super) fn run_authorized(
     execution: &ExecutionContext,
     approval: &PromptApproval<'_>,
 ) -> Result<RunOutput> {
-    run_inner(spec, None, execution, Some(approval))
+    run_inner(
+        spec,
+        approval.scope.and_then(|scope| scope.cancellation()),
+        execution,
+        Some(approval),
+    )
 }
 
 fn run_inner(
