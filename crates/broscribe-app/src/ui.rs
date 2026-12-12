@@ -2531,11 +2531,15 @@ impl Render for MainWindow {
                         }
                         this.state
                             .update(cx, |state, cx| state.open_meeting(id.clone(), cx));
-                        if matches!(scope, RetryConfirmationScope::ActivityVisit(_)) {
-                            let visit = this.state.read(cx).route_visit();
-                            if let Some((_, _, front_scope)) = this.retry_confirmations.front_mut()
-                            {
-                                *front_scope = RetryConfirmationScope::MeetingVisit { id, visit };
+                        if !matches!(scope, RetryConfirmationScope::Unscoped) {
+                            let next_scope = RetryConfirmationScope::MeetingVisit {
+                                id,
+                                visit: this.state.read(cx).route_visit(),
+                            };
+                            for (_, _, queued_scope) in &mut this.retry_confirmations {
+                                if *queued_scope == scope {
+                                    *queued_scope = next_scope.clone();
+                                }
                             }
                         }
                     }
@@ -10768,6 +10772,75 @@ mod tests {
                 "Delete the recording of \u{201c}Synthetic recording confirm\u{201d}?"
             );
         });
+    }
+
+    #[gpui::test]
+    fn activity_page_queued_confirmations_survive_queue_navigation_in_order(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::component::WindowExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = shell_state(cx, dir.path());
+        let first = split_meeting(&state, "Synthetic first queued", cx);
+        let second = split_meeting(&state, "Synthetic second queued", cx);
+        let (_, visual) = super::u56_tests::root_shell(&state, cx);
+        visual.simulate_resize(size(px(1200.), px(800.)));
+        state.update(visual, |state, cx| state.navigate(Route::Activity, cx));
+        visual.run_until_parked();
+
+        visual.update(|window, cx| {
+            let visit = state.read(cx).route_visit();
+            window.open_alert_dialog(cx, |dialog, _, _| {
+                dialog.title(crate::ui::heading(
+                    "queued-blocking-dialog",
+                    "Existing dialog",
+                ))
+            });
+            state.update(cx, |state, cx| {
+                for id in [&first, &second] {
+                    let meeting = state.library().load_meeting(id).unwrap();
+                    assert!(state.open_cleanup_retry_confirmation_for_visit(
+                        &serde_json::json!({
+                            "target": format!("recording:{id}"),
+                            "state": "confirm_recording",
+                            "recording_preview": {
+                                "verdict": "delete",
+                                "reason": "override",
+                                "recording_fence": format!("synthetic-{id}"),
+                                "meeting_title": meeting.title,
+                                "meeting_started_at": meeting.started_at,
+                            },
+                        }),
+                        Some(visit),
+                        cx,
+                    ));
+                }
+            });
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            a11y_tree::draw_and_read(window, cx).find("queued-blocking-dialog");
+            window.close_dialog(cx);
+        });
+        visual.run_until_parked();
+
+        for (id, title) in [
+            (first, "Synthetic first queued"),
+            (second, "Synthetic second queued"),
+        ] {
+            visual.update(|window, cx| {
+                assert_eq!(state.read(cx).route().selected_meeting(), Some(&id));
+                let tree = a11y_tree::draw_and_read(window, cx);
+                assert_eq!(
+                    tree.read(tree.find("delete-recording-title")).1,
+                    format!("Delete the recording of \u{201c}{title}\u{201d}?")
+                );
+            });
+            kit::dialog_gate::click(visual, "delete-recording-cancel", Role::Button);
+            visual.run_until_parked();
+        }
+        visual.update(|window, cx| assert!(!window.has_active_dialog(cx)));
     }
 
     #[gpui::test]
