@@ -6,6 +6,7 @@ pub mod bounded;
 pub mod calendar;
 pub mod capture;
 pub mod devices;
+pub mod dictation;
 pub mod encoder;
 pub mod fakes;
 pub mod ffmpeg_decoder;
@@ -46,8 +47,10 @@ pub use capture::{
     SystemAudioCapture,
 };
 pub use devices::{DeviceDetails, DeviceInfo, DeviceTransport};
+pub use dictation::*;
 pub use encoder::{AudioEncoder, EncodeSettings, EncodedTrack, EncoderTrack, PcmSource};
 pub use media::{DecoderChain, MediaDecoder, MediaInfo, PcmSink, TrackInfo};
+pub use overlay::{DictationOverlayPlacement, NotchGeometry};
 pub use paths::{AppPaths, ResolvedPaths, resolve_paths};
 pub use player::{AudioPlayer, PlayerState};
 pub use priority::{PriorityClass, ProcessPriority};

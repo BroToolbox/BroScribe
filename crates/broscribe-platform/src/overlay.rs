@@ -156,6 +156,55 @@ pub fn pick_screen(
         .or((!screens.is_empty()).then_some(0))
 }
 
+/// Camera housing and the screen it belongs to, in bottom-left coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NotchGeometry {
+    pub screen_frame: OverlayRect,
+    pub notch_rect: OverlayRect,
+    pub top_inset: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DictationOverlayPlacement {
+    Bottom,
+    Top,
+    Notch,
+}
+
+/// Centers a pill within the visible screen, using bottom-left coordinates.
+/// With no notch, a notch placement falls back to the top pill.
+pub fn dictation_pill_frame(
+    visible: OverlayRect,
+    width: f64,
+    height: f64,
+    placement: DictationOverlayPlacement,
+) -> OverlayRect {
+    let inset_x = OVERLAY_INSET.min(visible.width / 4.0);
+    let inset_y = OVERLAY_INSET.min(visible.height / 4.0);
+    let width = width.clamp(0.0, visible.width - 2.0 * inset_x);
+    let height = height.clamp(0.0, visible.height - 2.0 * inset_y);
+    let y = match placement {
+        DictationOverlayPlacement::Bottom => visible.y + inset_y,
+        DictationOverlayPlacement::Top | DictationOverlayPlacement::Notch => {
+            visible.top() - inset_y - height
+        }
+    };
+    OverlayRect::new(visible.x + (visible.width - width) / 2.0, y, width, height)
+}
+
+/// Centers the window on the camera housing, flush with the full screen's
+/// top. The top strip is reserved for the notch. The caller can lay out the
+/// content below that strip with [`NotchGeometry::top_inset`].
+pub fn dictation_notch_frame(notch: NotchGeometry, width: f64, content_height: f64) -> OverlayRect {
+    let screen = notch.screen_frame;
+    let housing = notch.notch_rect;
+    let width = width.max(housing.width).min(screen.width);
+    let clearance = notch.top_inset.max(screen.top() - housing.y);
+    let height = (content_height + clearance).min(screen.height);
+    let x = (housing.x + (housing.width - width) / 2.0).clamp(screen.x, screen.right() - width);
+    OverlayRect::new(x, screen.top() - height, width, height)
+}
+
 /// Where a new panel goes when it is first shown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OverlayPlacement {
@@ -229,6 +278,26 @@ pub trait RecordingOverlay {
         Ok(())
     }
 
+    fn notch_geometry_at_pointer(&self) -> Option<NotchGeometry> {
+        None
+    }
+
+    fn present_dictation_popup(
+        &self,
+        _window: &dyn HasWindowHandle,
+        _placement: DictationOverlayPlacement,
+    ) -> Result<Box<dyn OverlayPresence>> {
+        Err(unsupported())
+    }
+
+    fn reposition_dictation_popup(
+        &self,
+        _window: &dyn HasWindowHandle,
+        _placement: DictationOverlayPlacement,
+    ) -> Result<()> {
+        Err(unsupported())
+    }
+
     fn capture_exclusion_supported(&self) -> bool {
         false
     }
@@ -272,6 +341,44 @@ impl RecordingOverlay for StandardOverlay {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dictation_pills_center_at_the_visible_edges() {
+        let visible = laptop_visible();
+        use DictationOverlayPlacement::*;
+        for (placement, y) in [(Bottom, 96.0), (Top, 819.0), (Notch, 819.0)] {
+            assert_eq!(
+                dictation_pill_frame(visible, 240.0, 40.0, placement),
+                OverlayRect::new(600.0, y, 240.0, 40.0)
+            );
+        }
+    }
+
+    #[test]
+    fn dictation_pills_fit_a_small_secondary_display() {
+        let screen = OverlayRect::new(-120.0, -60.0, 120.0, 60.0);
+        let frame = dictation_pill_frame(screen, 500.0, 90.0, DictationOverlayPlacement::Top);
+        assert!(screen.contains(&frame));
+        assert_eq!(frame, OverlayRect::new(-104.0, -45.0, 88.0, 30.0));
+    }
+
+    #[test]
+    fn dictation_notch_uses_housing_center_and_keeps_content_below_it() {
+        let notch = NotchGeometry {
+            screen_frame: OverlayRect::new(-800.0, -600.0, 800.0, 600.0),
+            notch_rect: OverlayRect::new(-550.0, -32.0, 160.0, 32.0),
+            top_inset: 32.0,
+        };
+        let frame = dictation_notch_frame(notch, 210.0, 40.0);
+        assert_eq!(frame, OverlayRect::new(-575.0, -72.0, 210.0, 72.0));
+        assert_eq!(frame.y + 40.0, notch.notch_rect.y);
+        assert!(frame.contains(&notch.notch_rect));
+        assert_eq!(dictation_notch_frame(notch, 10.0, 40.0).width, 160.0);
+        assert_eq!(
+            dictation_notch_frame(notch, 900.0, 900.0),
+            notch.screen_frame
+        );
+    }
 
     /// A 1440×900 screen whose menu bar (25) and Dock (80, bottom) are
     /// outside the visible area, in bottom-left coordinates.

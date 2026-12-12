@@ -59,6 +59,7 @@ fn system_settings_panes_are_unsupported_on_linux() {
         SettingsPane::Microphone,
         SettingsPane::SystemAudio,
         SettingsPane::Accessibility,
+        SettingsPane::InputMonitoring,
         SettingsPane::Notifications,
         SettingsPane::LoginItems,
         SettingsPane::Taskbar,
