@@ -2342,12 +2342,14 @@ impl RecordingPanel {
         )
     }
 
-    /// Where Show Recording Controls puts keyboard focus. The idle compact pill mounts
-    /// `first_control` only on Start, so a saved or stopped pill focuses Expand.
+    /// Where Show Recording Controls puts keyboard focus. In the idle compact pill
+    /// `first_control` is mounted only by Start and the agent recovery button, so a
+    /// connected pill showing a saved or stopped recording focuses Expand.
     pub(in crate::views::panel) fn command_focus(&self, cx: &App) -> gpui::FocusHandle {
         let model = self.model(cx);
         let (saved, stopped) = self.idle_selection(model);
         if self.compact_layout()
+            && self.daemon.read(cx).connected
             && model.active_session().is_none()
             && (saved.is_some() || stopped.is_some())
         {
