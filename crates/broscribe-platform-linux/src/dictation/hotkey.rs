@@ -1,9 +1,8 @@
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
-use std::sync::mpsc;
+use std::sync::{Arc, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use broscribe_platform::dictation::native::HoldGesture;
 use broscribe_platform::{
     Error, GlobalHotkeyMonitor, HotkeyAction, HotkeyBindings, HotkeyCallback, HotkeyCapabilities,
     HotkeyKey, HotkeyKind, HotkeyPermissions, HotkeyRegistrationIssue, HotkeyRegistrationReport,
@@ -17,7 +16,11 @@ use x11rb::protocol::{ErrorKind, Event};
 use x11rb::rust_connection::RustConnection;
 
 use crate::desktop::{has_x11_display, is_wayland};
-use crate::dictation_policy::{CONTROL_R, ESCAPE, keysym, lock_variations, modifier_mask};
+use crate::dictation_policy::{
+    CONTROL_R, ESCAPE, RecordGesture, RecordKey, keysym, lock_variations, modifier_mask,
+};
+
+use super::poll;
 
 use super::x11::{self, Keyboard, error};
 
@@ -33,6 +36,8 @@ pub(super) enum Command {
 
 struct Subscription {
     commands: Option<futures::channel::mpsc::UnboundedSender<Command>>,
+    wake: Option<Arc<OwnedFd>>,
+    stop_portal: Option<futures::channel::oneshot::Sender<()>>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -51,6 +56,9 @@ impl Subscription {
             .ok_or_else(closed)?
             .unbounded_send(command(reply))
             .map_err(|_| closed())?;
+        if let Some(wake) = &self.wake {
+            poll::wake(wake);
+        }
         result.recv().map_err(|_| closed())?
     }
 }
@@ -58,6 +66,10 @@ impl Subscription {
 impl Drop for Subscription {
     fn drop(&mut self) {
         self.commands.take();
+        if let Some(wake) = self.wake.take() {
+            poll::wake(&wake);
+        }
+        self.stop_portal.take();
         if let Some(worker) = self.worker.take() {
             worker.join().ok();
         }
@@ -76,24 +88,31 @@ impl HotkeySubscription for Subscription {
 
 impl GlobalHotkeyMonitor for LinuxGlobalHotkeyMonitor {
     fn capabilities(&self) -> HotkeyCapabilities {
-        if is_wayland() {
-            return HotkeyCapabilities {
-                hold_supported: super::portal::available(),
-                notes: Some("Wayland shortcut binding depends on the desktop portal".into()),
-                ..Default::default()
-            };
-        }
-        let x11 = has_x11_display();
-        let hold_supported = x11
-            && x11::connect().is_ok_and(|(conn, _)| {
-                conn.extension_information(record::X11_EXTENSION_NAME)
-                    .is_ok_and(|extension| extension.is_some())
-            });
-        HotkeyCapabilities {
-            hold_supported,
-            cancel_supported: x11,
-            ..Default::default()
-        }
+        static CAPABILITIES: OnceLock<HotkeyCapabilities> = OnceLock::new();
+        CAPABILITIES
+            .get_or_init(|| {
+                if is_wayland() {
+                    return HotkeyCapabilities {
+                        hold_supported: super::portal::available(),
+                        notes: Some(
+                            "Wayland shortcut binding depends on the desktop portal".into(),
+                        ),
+                        ..Default::default()
+                    };
+                }
+                let x11 = has_x11_display();
+                let hold_supported = x11
+                    && x11::connect().is_ok_and(|(conn, _)| {
+                        conn.extension_information(record::X11_EXTENSION_NAME)
+                            .is_ok_and(|extension| extension.is_some())
+                    });
+                HotkeyCapabilities {
+                    hold_supported,
+                    cancel_supported: x11,
+                    ..Default::default()
+                }
+            })
+            .clone()
     }
 
     fn permissions(&self) -> HotkeyPermissions {
@@ -113,18 +132,30 @@ impl GlobalHotkeyMonitor for LinuxGlobalHotkeyMonitor {
         }
         let (commands, receiver) = futures::channel::mpsc::unbounded();
         let (ready, started) = mpsc::sync_channel(1);
+        let (read, wake) = if wayland {
+            (None, None)
+        } else {
+            let (read, write) = poll::pipe().map_err(error)?;
+            (Some(read), Some(Arc::new(write)))
+        };
+        let worker_wake = wake.clone();
+        let (stop_portal, shutdown) = futures::channel::oneshot::channel();
         let worker = thread::Builder::new()
             .name("dictation-hotkeys".into())
             .spawn(move || {
-                if wayland {
-                    futures::executor::block_on(super::portal::run(receiver, ready, on_event));
+                if let (Some(read), Some(wake)) = (read, worker_wake) {
+                    run_x11(receiver, ready, on_event, &read, wake);
                 } else {
-                    run_x11(receiver, ready, on_event);
+                    futures::executor::block_on(super::portal::run(
+                        receiver, ready, on_event, shutdown,
+                    ));
                 }
             })
             .map_err(|e| Error::io("starting Linux dictation shortcuts", e))?;
         let subscription = Subscription {
             commands: Some(commands),
+            wake,
+            stop_portal: Some(stop_portal),
             worker: Some(worker),
         };
         started.recv().map_err(|_| closed())??;
@@ -261,6 +292,7 @@ impl X11 {
         &mut self,
         bindings: HotkeyBindings,
         callback: &HotkeyCallback,
+        wake: &Arc<OwnedFd>,
     ) -> HotkeyRegistrationReport {
         for grab in std::mem::take(&mut self.grabs) {
             self.ungrab(&grab);
@@ -274,7 +306,15 @@ impl X11 {
                 self.keyboard
                     .code(CONTROL_R)
                     .ok_or_else(|| super::unsupported("RightCtrl is absent from the X11 keyboard"))
-                    .and_then(|code| RecordHold::start(code, self.locks, callback.clone()))
+                    .and_then(|code| {
+                        let mods = self.keyboard.modifier_codes(&self.conn)?;
+                        let pressed = self.keyboard.pressed(&self.conn)?;
+                        RecordHold::start(
+                            RecordGesture::new(code, mods, pressed),
+                            callback.clone(),
+                            wake.clone(),
+                        )
+                    })
             } else {
                 Err(super::unsupported("X11 hold requires RightCtrl"))
             };
@@ -343,6 +383,8 @@ fn run_x11(
     mut commands: futures::channel::mpsc::UnboundedReceiver<Command>,
     ready: mpsc::SyncSender<Result<()>>,
     callback: HotkeyCallback,
+    read: &OwnedFd,
+    wake: Arc<OwnedFd>,
 ) {
     let x = X11::connect();
     let mut x = match x {
@@ -357,17 +399,25 @@ fn run_x11(
     }
     let mut release = None;
     loop {
-        match commands.try_recv() {
-            Ok(Command::Bind(bindings, reply)) => {
-                reply.send(Ok(x.bind(bindings, &callback))).ok();
+        poll::drain(read);
+        loop {
+            match commands.try_recv() {
+                Ok(Command::Bind(bindings, reply)) => {
+                    reply.send(Ok(x.bind(bindings, &callback, &wake))).ok();
+                }
+                Ok(Command::Cancel(active, reply)) => {
+                    reply.send(x.cancel(active)).ok();
+                }
+                Err(futures::channel::mpsc::TryRecvError::Closed) => return,
+                Err(futures::channel::mpsc::TryRecvError::Empty) => break,
             }
-            Ok(Command::Cancel(active, reply)) => {
-                reply.send(x.cancel(active)).ok();
-            }
-            Err(futures::channel::mpsc::TryRecvError::Closed) => break,
-            Err(futures::channel::mpsc::TryRecvError::Empty) => {}
         }
-        for _ in 0..64 {
+        if let Some(hold) = x.hold.as_mut()
+            && !hold.dispatch()
+        {
+            x.hold.take();
+        }
+        loop {
             match x.conn.poll_for_event() {
                 Ok(Some(Event::KeyRelease(event))) => release = Some((event.detail, event.time)),
                 Ok(Some(Event::KeyPress(event))) => {
@@ -388,7 +438,16 @@ fn run_x11(
                 Err(_) => return,
             }
         }
-        thread::sleep(Duration::from_millis(8));
+        let deadline = x.hold.as_ref().and_then(|hold| hold.release_at);
+        match poll::wait(
+            x.conn.stream().as_raw_fd(),
+            libc::POLLIN,
+            Some(read),
+            deadline,
+        ) {
+            Ok((events, _)) if events == 0 || events & libc::POLLIN != 0 => {}
+            _ => return,
+        }
     }
 }
 
@@ -397,10 +456,14 @@ struct RecordHold {
     worker: Option<JoinHandle<()>>,
     control: RustConnection,
     context: u32,
+    events: mpsc::Receiver<Vec<RecordKey>>,
+    gesture: RecordGesture,
+    callback: HotkeyCallback,
+    release_at: Option<Instant>,
 }
 
 impl RecordHold {
-    fn start(key: u8, locks: u16, callback: HotkeyCallback) -> Result<Self> {
+    fn start(gesture: RecordGesture, callback: HotkeyCallback, wake: Arc<OwnedFd>) -> Result<Self> {
         let (control, _) = x11::connect()?;
         let (data, _) = x11::connect()?;
         let fd = data.stream().as_fd().try_clone_to_owned().map_err(error)?;
@@ -427,6 +490,7 @@ impl RecordHold {
             .check()
             .map_err(error)?;
         let (ready, started) = mpsc::sync_channel(1);
+        let (sender, events) = mpsc::channel();
         let worker = thread::Builder::new()
             .name("dictation-right-control".into())
             .spawn(move || {
@@ -438,28 +502,40 @@ impl RecordHold {
                 {
                     return;
                 }
-                let mut hold = HoldGesture::default();
                 for event in events {
                     let Ok(event) = event else { break };
                     if event.category != 0 || event.client_swapped {
                         continue;
                     }
-                    for bytes in event.data.as_chunks::<32>().0 {
-                        let down = bytes[0] == xproto::KEY_PRESS_EVENT;
-                        if !down && bytes[0] != xproto::KEY_RELEASE_EVENT {
-                            continue;
+                    let keys: Vec<_> = event
+                        .data
+                        .as_chunks::<32>()
+                        .0
+                        .iter()
+                        .filter_map(|bytes| {
+                            let down = match bytes[0] {
+                                xproto::KEY_PRESS_EVENT => true,
+                                xproto::KEY_RELEASE_EVENT => false,
+                                _ => return None,
+                            };
+                            Some(RecordKey {
+                                code: bytes[1],
+                                down,
+                                time: u32::from_ne_bytes(
+                                    bytes[4..8].try_into().expect("X11 timestamp"),
+                                ),
+                            })
+                        })
+                        .collect();
+                    if !keys.is_empty() {
+                        if sender.send(keys).is_err() {
+                            break;
                         }
-                        let state = u16::from_ne_bytes([bytes[28], bytes[29]]);
-                        if let Some(action) =
-                            hold.key(bytes[1] == key, down, state & 0xff & !locks != 0)
-                        {
-                            callback(action);
-                        }
+                        poll::wake(&wake);
                     }
                 }
-                if let Some(action) = hold.cancel() {
-                    callback(action);
-                }
+                drop(sender);
+                poll::wake(&wake);
             })
             .map_err(error)?;
         let hold = Self {
@@ -467,16 +543,49 @@ impl RecordHold {
             worker: Some(worker),
             control,
             context,
+            events,
+            gesture,
+            callback,
+            release_at: None,
         };
         started
             .recv_timeout(Duration::from_secs(2))
             .map_err(|e| crate::platform_error("starting X11 RightCtrl observation", e))?;
         Ok(hold)
     }
+
+    fn dispatch(&mut self) -> bool {
+        loop {
+            match self.events.try_recv() {
+                Ok(keys) => {
+                    for key in keys {
+                        self.gesture.key(key, |action| (self.callback)(action));
+                        // A repeat press may arrive in a separate RECORD reply.
+                        self.release_at = self
+                            .gesture
+                            .release_pending()
+                            .then(|| Instant::now() + Duration::from_millis(8));
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => return false,
+            }
+        }
+        if self.release_at.is_some_and(|at| Instant::now() >= at) {
+            self.release_at = None;
+            if let Some(action) = self.gesture.flush_release() {
+                (self.callback)(action);
+            }
+        }
+        true
+    }
 }
 
 impl Drop for RecordHold {
     fn drop(&mut self) {
+        if let Some(action) = self.gesture.cancel() {
+            (self.callback)(action);
+        }
         // Closing the reader wakes a blocked RECORD reply even if the server
         // has disconnected or never acknowledged EnableContext.
         unsafe { libc::shutdown(self.fd.as_raw_fd(), libc::SHUT_RDWR) };

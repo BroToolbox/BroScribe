@@ -482,7 +482,9 @@ impl NativePlatform {
         #[cfg(target_os = "windows")]
         return Box::new(imp::WinGlobalHotkeyMonitor);
         #[cfg(target_os = "linux")]
-        Box::new(imp::LinuxGlobalHotkeyMonitor)
+        return Box::new(imp::LinuxGlobalHotkeyMonitor);
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        Box::new(broscribe_platform::UnsupportedGlobalHotkeyMonitor)
     }
 
     pub fn dictation_output() -> Box<dyn broscribe_platform::DictationOutput> {
@@ -491,7 +493,9 @@ impl NativePlatform {
         #[cfg(target_os = "windows")]
         return Box::new(imp::WinDictationOutput);
         #[cfg(target_os = "linux")]
-        Box::new(imp::LinuxDictationOutput::default())
+        return Box::new(imp::LinuxDictationOutput::default());
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        Box::new(broscribe_platform::UnsupportedDictationOutput)
     }
 
     pub fn system_audio_muter() -> Box<dyn broscribe_platform::SystemAudioMuter> {
@@ -500,7 +504,9 @@ impl NativePlatform {
         #[cfg(target_os = "windows")]
         return Box::new(imp::WinSystemAudioMuter);
         #[cfg(target_os = "linux")]
-        Box::new(imp::LinuxSystemAudioMuter)
+        return Box::new(imp::LinuxSystemAudioMuter);
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        Box::new(broscribe_platform::UnsupportedSystemAudioMuter)
     }
 
     /// AccessKit's AT-SPI adapter exposes only numeric Value interfaces.

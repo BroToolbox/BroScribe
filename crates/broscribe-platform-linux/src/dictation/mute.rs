@@ -65,8 +65,10 @@ impl SinkGraph {
     }
 
     fn sync(&self) -> Result<()> {
-        roundtrip(self.loop_.loop_(), &self.core, &self.error)?;
-        if let Some(error) = self.error.borrow().as_ref() {
+        let result = roundtrip(self.loop_.loop_(), &self.core, &self.error);
+        let reported = self.error.borrow_mut().take();
+        result?;
+        if let Some(error) = reported {
             return Err(crate::platform_error("reading PipeWire output", error));
         }
         Ok(())
@@ -222,6 +224,7 @@ impl SystemAudioMuter for LinuxSystemAudioMuter {
             return Ok(false);
         };
         journal.recover(path, |entry| {
+            graph.error.borrow_mut().take();
             if entry.control != MuteControl::Mute {
                 return Ok(false);
             }

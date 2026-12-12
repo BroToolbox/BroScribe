@@ -55,7 +55,7 @@ pub fn is_elevated_target(current: (bool, u32), target: (bool, u32)) -> bool {
 }
 
 pub fn skip_format(format: u32, name: &str) -> bool {
-    matches!(name, EXCLUDE_MONITOR | EXCLUDE_HISTORY | EXCLUDE_CLOUD)
+    matches!(name, "DataObject" | "Ole Private Data")
         || matches!(format, 0x0200..=0x03ff | 0x0080..=0x008e)
 }
 
@@ -66,9 +66,16 @@ pub struct SnapshotBudget {
 }
 
 impl SnapshotBudget {
+    pub fn full(&self) -> bool {
+        self.formats >= 16
+    }
+
+    pub fn fits(&self, bytes: usize) -> bool {
+        !self.full() && bytes <= 4 * 1024 * 1024 - self.bytes
+    }
+
     pub fn include(&mut self, bytes: usize) -> bool {
-        const MAX_BYTES: usize = 4 * 1024 * 1024;
-        if self.formats >= 16 || bytes > MAX_BYTES - self.bytes {
+        if !self.fits(bytes) {
             return false;
         }
         self.formats += 1;
@@ -97,7 +104,11 @@ mod tests {
 
     #[test]
     fn clipboard_bounds_and_integrity_gate() {
-        assert!(skip_format(0xc001, EXCLUDE_HISTORY));
+        for name in [EXCLUDE_MONITOR, EXCLUDE_HISTORY, EXCLUDE_CLOUD] {
+            assert!(!skip_format(0xc001, name));
+        }
+        assert!(skip_format(0xc001, "DataObject"));
+        assert!(skip_format(0xc001, "Ole Private Data"));
         assert!(skip_format(0x0200, ""));
         assert!(!skip_format(13, ""));
         let mut budget = SnapshotBudget::default();

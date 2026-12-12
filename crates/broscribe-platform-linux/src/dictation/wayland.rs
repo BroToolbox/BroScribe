@@ -9,6 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use broscribe_platform::Result;
+use wayland_client::backend::WaylandError;
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{wl_registry, wl_seat};
 use wayland_client::{Connection, Dispatch, QueueHandle, delegate_noop};
@@ -17,12 +18,16 @@ use wayland_protocols::ext::data_control::v1::client::{
     ext_data_control_offer_v1 as offer, ext_data_control_source_v1 as source,
 };
 
+use super::poll;
+
+const WRITE_IDLE: Duration = Duration::from_secs(2);
 const UTF8: &str = "text/plain;charset=utf-8";
 const PLAIN: &str = "text/plain";
 
 pub struct Clipboard {
     stop: Arc<AtomicBool>,
     socket: Arc<Mutex<Option<OwnedFd>>>,
+    wake: Option<OwnedFd>,
     worker: Option<thread::JoinHandle<()>>,
 }
 
@@ -32,14 +37,18 @@ impl Clipboard {
         let stopped = stop.clone();
         let socket = Arc::new(Mutex::new(None));
         let worker_socket = socket.clone();
+        let (read, write) = poll::pipe().map_err(|e| {
+            broscribe_platform::Error::io("creating Wayland clipboard wake pipe", e)
+        })?;
         let (ready, started) = mpsc::sync_channel(1);
         let worker = thread::Builder::new()
             .name("dictation-wayland-clipboard".into())
-            .spawn(move || run(text, &ready, &stopped, &worker_socket))
+            .spawn(move || run(text, &ready, &stopped, &worker_socket, read))
             .map_err(|e| broscribe_platform::Error::io("starting Wayland clipboard owner", e))?;
         let owner = Self {
             stop,
             socket,
+            wake: Some(write),
             worker: Some(worker),
         };
         if started.recv_timeout(Duration::from_secs(2)).is_err() {
@@ -54,6 +63,7 @@ impl Clipboard {
 impl Drop for Clipboard {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        self.wake.take();
         let socket = self.socket.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(socket) = socket {
             unsafe { libc::shutdown(socket.as_raw_fd(), libc::SHUT_RDWR) };
@@ -67,6 +77,7 @@ impl Drop for Clipboard {
 struct State {
     text: String,
     cancelled: bool,
+    wake: OwnedFd,
 }
 
 delegate_noop!(State: ignore wl_seat::WlSeat);
@@ -127,13 +138,25 @@ impl Dispatch<source::ExtDataControlSourceV1, ()> for State {
                 }
                 let mut file = std::fs::File::from(fd);
                 let mut remaining = state.text.as_bytes();
-                let deadline = Instant::now() + Duration::from_millis(250);
+                let mut deadline = Instant::now() + WRITE_IDLE;
                 while !remaining.is_empty() && Instant::now() < deadline {
                     match file.write(remaining) {
                         Ok(0) => break,
-                        Ok(bytes) => remaining = &remaining[bytes..],
+                        Ok(bytes) => {
+                            remaining = &remaining[bytes..];
+                            deadline = Instant::now() + WRITE_IDLE;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(5))
+                            match poll::wait(
+                                fd_number,
+                                libc::POLLOUT,
+                                Some(&state.wake),
+                                Some(deadline),
+                            ) {
+                                Ok((events, false)) if events & libc::POLLOUT != 0 => {}
+                                _ => break,
+                            }
                         }
                         Err(_) => break,
                     }
@@ -150,6 +173,7 @@ fn run(
     ready: &mpsc::SyncSender<()>,
     stop: &AtomicBool,
     socket: &Mutex<Option<OwnedFd>>,
+    wake: OwnedFd,
 ) {
     // A fresh connection owns the selection and closes it on drop. A
     // compositor without ext-data-control fails before any clipboard write.
@@ -187,23 +211,39 @@ fn run(
     let mut state = State {
         text,
         cancelled: false,
+        wake,
     };
     if queue.roundtrip(&mut state).is_err() || state.cancelled || ready.send(()).is_err() {
         return;
     }
     while !stop.load(Ordering::Acquire) && !state.cancelled {
-        if queue.dispatch_pending(&mut state).is_err() || queue.flush().is_err() {
+        if queue.dispatch_pending(&mut state).is_err() || state.cancelled {
             break;
         }
-        if let Some(guard) = queue.prepare_read() {
-            let mut poll = libc::pollfd {
-                fd: guard.connection_fd().as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            if unsafe { libc::poll(&mut poll, 1, 20) } > 0 && guard.read().is_err() {
-                break;
+        let interests = match queue.flush() {
+            Ok(()) => libc::POLLIN,
+            Err(WaylandError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                libc::POLLIN | libc::POLLOUT
             }
+            Err(_) => break,
+        };
+        let Some(guard) = queue.prepare_read() else {
+            continue;
+        };
+        match poll::wait(
+            guard.connection_fd().as_raw_fd(),
+            interests,
+            Some(&state.wake),
+            None,
+        ) {
+            Ok((events, false))
+                if events & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) == 0 =>
+            {
+                if events & libc::POLLIN != 0 && guard.read().is_err() {
+                    break;
+                }
+            }
+            _ => break,
         }
     }
     source.destroy();
