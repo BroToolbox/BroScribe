@@ -1,123 +1,182 @@
 //! Opening follow-up drafts (design §3.2): an unsent e-mail, a calendar
 //! invite and system reminders. The core renders and validates the `.eml` and
 //! `.ics` text; an implementation stages it in a private file under the cache
-//! folder and hands the file's path to the operating system, so a draft's
-//! text never appears in a child process's arguments.
+//! folder (`follow-up/<16 random chars>/follow-up.eml|.ics`) and hands the
+//! file's path to the operating system, so no draft text or meeting title ever
+//! appears in a child process's arguments or I/O errors.
 
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-pub use broscribe_core::follow_up::{CalendarInviteDraft, EmailDraft, TaskDraft};
+pub use broscribe_core::follow_up::{
+    CalendarInviteDraft, EmailDraft, TaskDraft, validate_task_drafts,
+};
 
-use crate::{Result, write_atomic_with_mode};
+use crate::{Error, Result, write_atomic_with_mode};
 
-/// Cache subfolder that holds staged drafts: `follow-up/<16 letters and digits>/<stem>.<ext>`.
+/// Cache subfolder that holds staged drafts: `follow-up/<16 letters and digits>/follow-up.<ext>`.
 pub const FOLLOW_UP_DIR: &str = "follow-up";
 /// Staged drafts older than this are removed the next time one is staged.
 const STAGED_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
-const MAX_STEM_CHARS: usize = 40;
-const DEFAULT_STEM: &str = "follow-up";
+const STAGED_FOLDER_LEN: usize = 16;
+const MAIL_FILENAME: &str = "follow-up.eml";
+const INVITE_FILENAME: &str = "follow-up.ics";
 
 pub trait FollowUpLauncher: Send + Sync {
     /// Opens `draft` in the default mail client as an unsent message.
     fn open_mail_draft(&self, draft: &EmailDraft) -> Result<()>;
-    /// Opens `draft` in the default calendar app. `filename_stem` names the
-    /// staged file; it is sanitised, so any text is safe.
-    fn open_calendar_invite(&self, draft: &CalendarInviteDraft, filename_stem: &str) -> Result<()>;
+    /// Opens `draft` in the default calendar app.
+    fn open_calendar_invite(&self, draft: &CalendarInviteDraft) -> Result<()>;
     /// Whether [`Self::create_reminders`] can write to the system reminders.
     fn supports_native_reminders(&self) -> bool;
     /// Adds `tasks` to the system reminders and returns how many were added.
     fn create_reminders(&self, tasks: &[TaskDraft]) -> Result<usize>;
 }
 
-/// Renders `draft` and stages it as `<cache>/follow-up/<id>/<stem>.eml`.
+/// Renders `draft` and stages it as `<cache>/follow-up/<id>/follow-up.eml`.
 pub fn stage_mail_draft(cache_dir: &Path, draft: &EmailDraft) -> Result<PathBuf> {
-    stage(cache_dir, DEFAULT_STEM, "eml", &draft.render_eml()?)
+    stage(cache_dir, MAIL_FILENAME, &draft.render_eml()?)
 }
 
-/// Renders `draft` and stages it as `<cache>/follow-up/<id>/<stem>.ics`.
-pub fn stage_calendar_invite(
-    cache_dir: &Path,
-    draft: &CalendarInviteDraft,
-    filename_stem: &str,
-) -> Result<PathBuf> {
-    stage(cache_dir, filename_stem, "ics", &draft.render_ics()?)
+/// Renders `draft` and stages it as `<cache>/follow-up/<id>/follow-up.ics`.
+pub fn stage_calendar_invite(cache_dir: &Path, draft: &CalendarInviteDraft) -> Result<PathBuf> {
+    stage(cache_dir, INVITE_FILENAME, &draft.render_ics()?)
 }
 
-/// A file stem of ASCII letters, digits, `-` and `_` only, so it can never
-/// name another folder; anything else becomes `-`.
-pub fn sanitize_stem(stem: &str) -> String {
-    let mut clean = String::new();
-    for c in stem.chars() {
-        let c = if c.is_ascii_alphanumeric() || c == '_' {
-            c
-        } else {
-            '-'
-        };
-        if c != '-' || !clean.ends_with('-') {
-            clean.push(c);
-        }
-    }
-    let clean = clean.trim_matches('-');
-    match clean
-        .get(..MAX_STEM_CHARS)
-        .unwrap_or(clean)
-        .trim_end_matches('-')
-    {
-        "" => DEFAULT_STEM.to_owned(),
-        stem => stem.to_owned(),
-    }
-}
-
-fn stage(cache_dir: &Path, stem: &str, extension: &str, text: &str) -> Result<PathBuf> {
+fn stage(cache_dir: &Path, filename: &str, text: &str) -> Result<PathBuf> {
     let root = cache_dir.join(FOLLOW_UP_DIR);
-    create_private_dir(&root)?;
+    ensure_private_dir(&root)?;
     remove_stale(&root);
     // A fresh folder with a random 16-character name, owner-only on Unix.
-    let mut folder = tempfile::Builder::new();
-    folder.prefix("").rand_bytes(16);
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("").rand_bytes(STAGED_FOLDER_LEN);
     #[cfg(unix)]
-    folder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
-    let folder = folder.tempdir_in(&root)?.keep();
-    let path = folder.join(format!("{}.{extension}", sanitize_stem(stem)));
+    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+    let folder = builder.tempdir_in(&root)?;
+    let path = folder.path().join(filename);
     write_atomic_with_mode(&path, text.as_bytes(), Some(0o600))?;
-    Ok(path)
+    // Keep only after the atomic write succeeds, so a failed write leaves no empty folder.
+    let kept = folder.keep();
+    Ok(kept.join(filename))
 }
 
-fn create_private_dir(path: &Path) -> Result<()> {
+/// Creates `path` (and missing parents) if absent, refuses symlinks or
+/// Windows reparse points, checks ownership and tightens mode to `0700` on
+/// Unix.
+fn ensure_private_dir(path: &Path) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| Error::io_at(parent, e))?;
+    }
     let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(path)?;
+    match builder.create(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(Error::io_at(path, e)),
+    }
+    let meta = std::fs::symlink_metadata(path).map_err(|e| Error::io_at(path, e))?;
+    if meta.file_type().is_symlink() || crate::release_layout::is_reparse(&meta) || !meta.is_dir() {
+        return Err(Error::io_at(
+            path,
+            std::io::Error::new(ErrorKind::PermissionDenied, "not a plain directory"),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        // SAFETY: `geteuid` has no preconditions and always succeeds.
+        let uid = unsafe { libc::geteuid() };
+        if meta.uid() != uid {
+            return Err(Error::io_at(
+                path,
+                std::io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    "directory belongs to another user",
+                ),
+            ));
+        }
+        if meta.mode() & 0o077 != 0 {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+                .map_err(|e| Error::io_at(path, e))?;
+        }
+    }
     Ok(())
 }
 
-/// Best effort: removes staged files past their lifetime, then their folders
-/// if they are empty. Anything else in the folder is left alone.
+fn is_staged_folder_name(name: &std::ffi::OsStr) -> bool {
+    name.to_str().is_some_and(|s| {
+        s.len() == STAGED_FOLDER_LEN && s.bytes().all(|b| b.is_ascii_alphanumeric())
+    })
+}
+
+fn is_stale(meta: &std::fs::Metadata) -> bool {
+    meta.modified()
+        .ok()
+        .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+        .is_some_and(|age| age > STAGED_LIFETIME)
+}
+
+/// Best effort: removes staged files past their lifetime inside verified
+/// 16-character staging folders, then removes a folder only if it is empty and
+/// either had a stale draft removed or is itself past the lifetime (so a
+/// concurrent staging call's brand-new empty folder is never removed). Symlinks,
+/// Windows reparse points and anything else in `root` are never followed or
+/// touched.
 fn remove_stale(root: &Path) {
+    let Ok(root_meta) = std::fs::symlink_metadata(root) else {
+        return;
+    };
+    if root_meta.file_type().is_symlink()
+        || crate::release_layout::is_reparse(&root_meta)
+        || !root_meta.is_dir()
+    {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(root) else {
         return;
     };
-    for folder in entries.flatten().map(|entry| entry.path()) {
+    for entry in entries.flatten() {
+        if !is_staged_folder_name(&entry.file_name()) {
+            continue;
+        }
+        let folder = entry.path();
+        let Ok(folder_meta) = std::fs::symlink_metadata(&folder) else {
+            continue;
+        };
+        if folder_meta.file_type().is_symlink()
+            || crate::release_layout::is_reparse(&folder_meta)
+            || !folder_meta.is_dir()
+        {
+            continue;
+        }
+        let folder_stale = is_stale(&folder_meta);
         let Ok(files) = std::fs::read_dir(&folder) else {
             continue;
         };
-        for file in files.flatten().map(|entry| entry.path()) {
-            let staged = matches!(
-                file.extension().and_then(|e| e.to_str()),
-                Some("eml" | "ics")
-            );
-            let stale = std::fs::symlink_metadata(&file)
-                .and_then(|meta| meta.modified())
-                .ok()
-                .and_then(|modified| SystemTime::now().duration_since(modified).ok())
-                .is_some_and(|age| age > STAGED_LIFETIME);
-            if staged && stale {
-                let _ = std::fs::remove_file(&file);
+        let mut removed_any = false;
+        for file_entry in files.flatten() {
+            let name = file_entry.file_name();
+            if name != MAIL_FILENAME && name != INVITE_FILENAME {
+                continue;
+            }
+            let file = file_entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&file) else {
+                continue;
+            };
+            if !meta.file_type().is_symlink()
+                && !crate::release_layout::is_reparse(&meta)
+                && meta.is_file()
+                && is_stale(&meta)
+                && std::fs::remove_file(&file).is_ok()
+            {
+                removed_any = true;
             }
         }
-        let _ = std::fs::remove_dir(&folder);
+        if removed_any || folder_stale {
+            let _ = std::fs::remove_dir(&folder);
+        }
     }
 }
 
@@ -138,7 +197,7 @@ mod tests {
     fn invite() -> CalendarInviteDraft {
         CalendarInviteDraft {
             uid: "synthetic-1@broscribe.invalid".into(),
-            title: "Plan".into(),
+            title: "Confidential Acquisition".into(),
             start: Utc.with_ymd_and_hms(2026, 12, 14, 9, 0, 0).unwrap(),
             duration_minutes: 30,
             attendees: vec![],
@@ -148,33 +207,19 @@ mod tests {
     }
 
     #[test]
-    fn stems_cannot_name_another_folder() {
-        for (stem, expected) in [
-            ("../../etc/passwd", "etc-passwd"),
-            ("..\\..\\x", "x"),
-            ("Weekly sync: Q4", "Weekly-sync-Q4"),
-            ("réunion", "r-union"),
-            ("", "follow-up"),
-            ("///", "follow-up"),
-            (".", "follow-up"),
-        ] {
-            assert_eq!(sanitize_stem(stem), expected, "{stem:?}");
-        }
-        let long = sanitize_stem(&"a-".repeat(60));
-        assert!(long.len() <= 40 && !long.ends_with('-'), "{long}");
-    }
-
-    #[test]
-    fn staged_drafts_sit_in_a_private_folder_of_the_cache() {
+    fn staged_drafts_use_fixed_names_in_a_private_folder_of_the_cache() {
         let cache = tempfile::tempdir().unwrap();
         let eml = stage_mail_draft(cache.path(), &mail()).unwrap();
-        let ics = stage_calendar_invite(cache.path(), &invite(), "../Plan 1").unwrap();
-        for (path, name) in [(&eml, "follow-up.eml"), (&ics, "Plan-1.ics")] {
+        let ics = stage_calendar_invite(cache.path(), &invite()).unwrap();
+        for (path, name) in [(&eml, MAIL_FILENAME), (&ics, INVITE_FILENAME)] {
             assert_eq!(path.file_name().unwrap(), name);
             let folder = path.parent().unwrap();
             assert_eq!(folder.parent().unwrap(), cache.path().join(FOLLOW_UP_DIR));
-            let id = folder.file_name().unwrap().to_str().unwrap();
-            assert!(id.len() == 16 && id.bytes().all(|b| b.is_ascii_alphanumeric()));
+            assert!(is_staged_folder_name(folder.file_name().unwrap()));
+            assert!(
+                !path.to_string_lossy().contains("Confidential"),
+                "staged path must never carry meeting title words: {path:?}"
+            );
         }
         assert!(
             std::fs::read_to_string(&eml)
@@ -210,12 +255,17 @@ mod tests {
     }
 
     #[test]
-    fn staging_removes_only_stale_drafts() {
+    fn staging_removes_only_stale_drafts_and_keeps_fresh_empty_dirs() {
         let cache = tempfile::tempdir().unwrap();
         let old = stage_mail_draft(cache.path(), &mail()).unwrap();
         let fresh = stage_mail_draft(cache.path(), &mail()).unwrap();
         let note = old.parent().unwrap().join("notes.txt");
         std::fs::write(&note, "kept").unwrap();
+        let concurrent = cache.path().join(FOLLOW_UP_DIR).join("Ab3dE6gH9jK2mN5p");
+        std::fs::create_dir(&concurrent).unwrap();
+        let other_dir = cache.path().join(FOLLOW_UP_DIR).join("custom");
+        std::fs::create_dir(&other_dir).unwrap();
+
         let day_ago = SystemTime::now() - STAGED_LIFETIME - Duration::from_secs(60);
         std::fs::File::options()
             .write(true)
@@ -227,5 +277,42 @@ mod tests {
         assert!(!old.exists());
         assert!(fresh.exists());
         assert!(note.exists(), "files that are not staged drafts stay");
+        assert!(concurrent.exists(), "fresh empty staged folder stays");
+        assert!(other_dir.exists(), "unrelated folder stays");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_never_follows_symlinks_and_root_rejects_symlinks_and_tightens_mode() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let cache = tempfile::tempdir().unwrap();
+        let external = tempfile::tempdir().unwrap();
+        let victim = external.path().join(INVITE_FILENAME);
+        std::fs::write(&victim, "external invite").unwrap();
+        let day_ago = SystemTime::now() - STAGED_LIFETIME - Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(&victim)
+            .unwrap()
+            .set_modified(day_ago)
+            .unwrap();
+
+        let root = cache.path().join(FOLLOW_UP_DIR);
+        std::fs::create_dir(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        symlink(external.path(), root.join("Z0abcDEF12345678")).unwrap();
+
+        stage_mail_draft(cache.path(), &mail()).unwrap();
+        assert!(victim.exists(), "external file behind symlink must survive");
+        assert_eq!(
+            std::fs::metadata(&root).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        let bad_cache = tempfile::tempdir().unwrap();
+        symlink(external.path(), bad_cache.path().join(FOLLOW_UP_DIR)).unwrap();
+        assert!(stage_mail_draft(bad_cache.path(), &mail()).is_err());
+        assert!(victim.exists());
     }
 }

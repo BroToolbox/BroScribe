@@ -1672,9 +1672,15 @@ mod parity {
             ("cache", "follow-up/Ab3dE6gH9jK2mN5p", "dir", true),
             (
                 "cache",
-                "follow-up/Ab3dE6gH9jK2mN5p/Plan-1.ics",
+                "follow-up/Ab3dE6gH9jK2mN5p/follow-up.ics",
                 "file",
                 true,
+            ),
+            (
+                "cache",
+                "follow-up/Ab3dE6gH9jK2mN5p/other.ics",
+                "file",
+                false,
             ),
             (
                 "cache",

@@ -1,5 +1,6 @@
 use broscribe_platform::follow_up::{
-    CalendarInviteDraft, EmailDraft, TaskDraft, stage_calendar_invite, stage_mail_draft,
+    CalendarInviteDraft, EmailDraft, FOLLOW_UP_DIR, TaskDraft, stage_calendar_invite,
+    stage_mail_draft,
 };
 use broscribe_platform::{
     AppPaths, Autostart, BrowserLauncher, Error, FollowUpLauncher, HostPlatform, LoginJob,
@@ -13,12 +14,13 @@ use std::{
 use windows::{
     Win32::{
         Foundation::{
-            ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, GENERIC_READ, GENERIC_WRITE, HANDLE,
-            PROPERTYKEY, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+            ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, GENERIC_READ,
+            GENERIC_WRITE, HANDLE, PROPERTYKEY, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
         },
         Security::SECURITY_ATTRIBUTES,
         Storage::FileSystem::{
-            CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+            CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ,
+            FILE_SHARE_WRITE, OPEN_EXISTING,
         },
         System::{
             Com::{
@@ -183,21 +185,33 @@ impl WinFollowUpLauncher {
     }
 }
 
+fn ensure_private_follow_up_dir(cache_dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(cache_dir).map_err(|e| Error::io_at(cache_dir, e))?;
+    let root = cache_dir.join(FOLLOW_UP_DIR);
+    let root_wide = crate::wide(&root);
+    let security = crate::ipc::PipeSecurity::private_directory()
+        .map_err(|e| Error::io("securing the follow-up folder", e))?;
+    match unsafe { CreateDirectoryW(PCWSTR(root_wide.as_ptr()), Some(security.attributes())) } {
+        Ok(()) => Ok(()),
+        Err(e) if e.code() == ERROR_ALREADY_EXISTS.to_hresult() => Ok(()),
+        Err(e) => Err(crate::error("creating the private follow-up folder", e)),
+    }
+}
+
 fn open_staged(path: &Path, operation: &'static str) -> Result<()> {
-    let path = path
-        .to_str()
-        .ok_or_else(|| Error::InvalidInput("the draft path is not valid text".into()))?;
-    open_url(path, operation)
+    open_shell_target(plain_verbatim(path), operation)
 }
 
 impl FollowUpLauncher for WinFollowUpLauncher {
     fn open_mail_draft(&self, draft: &EmailDraft) -> Result<()> {
+        ensure_private_follow_up_dir(&self.cache_dir)?;
         let path = stage_mail_draft(&self.cache_dir, draft)?;
         open_staged(&path, "opening the mail draft")
     }
 
-    fn open_calendar_invite(&self, draft: &CalendarInviteDraft, filename_stem: &str) -> Result<()> {
-        let path = stage_calendar_invite(&self.cache_dir, draft, filename_stem)?;
+    fn open_calendar_invite(&self, draft: &CalendarInviteDraft) -> Result<()> {
+        ensure_private_follow_up_dir(&self.cache_dir)?;
+        let path = stage_calendar_invite(&self.cache_dir, draft)?;
         open_staged(&path, "opening the calendar invite")
     }
 
@@ -241,13 +255,17 @@ impl SystemSettingsOpener for WinSystemSettings {
 }
 
 fn open_url(url: &str, operation: &'static str) -> Result<()> {
-    let url = crate::wide(url);
+    open_shell_target(url, operation)
+}
+
+fn open_shell_target(target: impl AsRef<std::ffi::OsStr>, operation: &'static str) -> Result<()> {
+    let target = crate::wide(target);
     let verb = crate::wide("open");
     let result = unsafe {
         ShellExecuteW(
             None,
             PCWSTR(verb.as_ptr()),
-            PCWSTR(url.as_ptr()),
+            PCWSTR(target.as_ptr()),
             PCWSTR::null(),
             PCWSTR::null(),
             SW_SHOWNORMAL,
@@ -1595,6 +1613,19 @@ exit 0"#,
         assert_eq!(
             read_run_value(&key, LEGACY_RUN_NAME).unwrap(),
             Some(unrelated)
+        );
+    }
+
+    #[test]
+    fn reminders_are_unsupported_on_windows() {
+        let launcher = WinFollowUpLauncher::new(PathBuf::from(r"C:\Synthetic\Cache"));
+        assert!(!launcher.supports_native_reminders());
+        assert_eq!(
+            launcher
+                .create_reminders(&[TaskDraft::default()])
+                .unwrap_err()
+                .code(),
+            "unsupported"
         );
     }
 }

@@ -8,6 +8,7 @@ use std::process::{Command, Stdio};
 
 use broscribe_platform::follow_up::{
     CalendarInviteDraft, EmailDraft, TaskDraft, stage_calendar_invite, stage_mail_draft,
+    validate_task_drafts,
 };
 use broscribe_platform::{Error, FollowUpLauncher, Result};
 use objc2_app_kit::NSWorkspace;
@@ -28,12 +29,8 @@ impl FollowUpLauncher for MacFollowUpLauncher {
         open_staged(&stage_mail_draft(&self.cache_dir, draft)?)
     }
 
-    fn open_calendar_invite(&self, draft: &CalendarInviteDraft, filename_stem: &str) -> Result<()> {
-        open_staged(&stage_calendar_invite(
-            &self.cache_dir,
-            draft,
-            filename_stem,
-        )?)
+    fn open_calendar_invite(&self, draft: &CalendarInviteDraft) -> Result<()> {
+        open_staged(&stage_calendar_invite(&self.cache_dir, draft)?)
     }
 
     fn supports_native_reminders(&self) -> bool {
@@ -49,17 +46,21 @@ impl FollowUpLauncher for MacFollowUpLauncher {
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()?;
-        child
-            .stdin
-            .take()
-            .ok_or_else(|| Error::Internal("osascript has no input".into()))?
-            .write_all(script.as_bytes())?;
+        let write_result = match child.stdin.take() {
+            Some(mut stdin) => stdin.write_all(script.as_bytes()),
+            None => {
+                let _ = child.wait();
+                return Err(Error::Internal("osascript has no input".into()));
+            }
+        };
+        // Always reap `osascript` and classify stderr first so an early exit
+        // (BrokenPipe) surfaces the AppleScript refusal instead of leaking a zombie.
         let output = child.wait_with_output()?;
-        if output.status.success() {
-            Ok(tasks.len())
-        } else {
-            Err(reminders_error(&output.stderr))
+        if !output.status.success() {
+            return Err(reminders_error(&output.stderr));
         }
+        write_result?;
+        Ok(tasks.len())
     }
 }
 
@@ -87,19 +88,23 @@ fn osascript_command() -> Command {
 /// One `make new reminder` per task in the default list. Every task text is
 /// an escaped AppleScript string literal.
 fn reminders_script(tasks: &[TaskDraft]) -> Result<String> {
-    if tasks.is_empty() {
-        return Err(Error::InvalidInput("there are no tasks to add".into()));
-    }
+    validate_task_drafts(tasks)?;
     let mut script = String::from("tell application \"Reminders\"\n");
     for task in tasks {
-        if task.title.trim().is_empty() {
-            return Err(Error::InvalidInput("a task has no title".into()));
-        }
         let notes: Vec<String> = task
             .owner
-            .iter()
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(|owner| format!("Owner: {owner}"))
-            .chain(task.due.iter().map(|due| format!("Due: {due}")))
+            .into_iter()
+            .chain(
+                task.due
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|due| format!("Due: {due}")),
+            )
             .collect();
         let body = if notes.is_empty() {
             String::new()
@@ -115,15 +120,20 @@ fn reminders_script(tasks: &[TaskDraft]) -> Result<String> {
     Ok(script)
 }
 
-/// A double-quoted AppleScript literal: `\` and `"` escaped, line breaks as
-/// `\n`, other control characters dropped.
+/// A double-quoted AppleScript literal: `\` and `"` escaped, CRLF/CR/LF as
+/// a single `\n`, other control characters dropped.
 fn applescript_string(text: &str) -> String {
     let mut out = String::from("\"");
-    for c in text.chars() {
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
         match c {
             '\\' => out.push_str("\\\\"),
             '"' => out.push_str("\\\""),
-            '\n' | '\r' => out.push_str("\\n"),
+            '\r' => {
+                chars.next_if_eq(&'\n');
+                out.push_str("\\n");
+            }
+            '\n' => out.push_str("\\n"),
             c if c.is_control() => {}
             c => out.push(c),
         }
@@ -161,7 +171,7 @@ mod tests {
     fn script_carries_every_task_as_an_escaped_literal() {
         let script = reminders_script(&[
             task("Send \"notes\" \\ today", Some("Ada"), Some("Friday")),
-            task("Line one\nLine two\u{7}", None, None),
+            task("Line one\r\nLine two\u{7}", Some("  "), Some("")),
         ])
         .unwrap();
         assert_eq!(

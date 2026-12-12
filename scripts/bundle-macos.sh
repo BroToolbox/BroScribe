@@ -282,6 +282,8 @@ cat > "$app/Contents/Info.plist" <<PLIST
     <string>BroScribe records the other side of meetings using system audio. Audio stays on this Mac.</string>
     <key>NSCalendarsFullAccessUsageDescription</key>
     <string>BroScribe reads only the calendars you select, to name meetings and participants. It never changes events.</string>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>BroScribe creates reminders from meeting action items only when you ask.</string>
 </dict>
 </plist>
 PLIST

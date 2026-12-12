@@ -11,11 +11,14 @@ use crate::{Error, Result};
 
 /// An RFC 5545 content line may hold at most 75 octets before folding.
 const ICS_LINE_OCTETS: usize = 75;
-/// Source bytes per RFC 2047 encoded word: 45 bytes encode to 60 base64
-/// characters, so `=?UTF-8?B?…?=` stays within the 75-character limit.
-const ENCODED_WORD_BYTES: usize = 45;
-/// A header line holds at most 78 characters, `Subject: ` included.
-const PLAIN_SUBJECT_CHARS: usize = 69;
+/// Source bytes per RFC 2047 encoded word: 39 bytes encode to 52 base64
+/// characters, so `Subject: =?UTF-8?B?…?=` (9 + 64 = 73) stays within the
+/// RFC 2047 §2 76-character header-line limit.
+const ENCODED_WORD_BYTES: usize = 39;
+/// A plain ASCII header line holds at most 76 characters, `Subject: ` included.
+const PLAIN_SUBJECT_CHARS: usize = 67;
+/// RFC 2045 §6.7 quoted-printable soft-break limit (76 including trailing `=`).
+const QP_LINE_OCTETS: usize = 75;
 
 /// An unsent e-mail for the person's mail client to open.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -60,12 +63,12 @@ impl EmailDraft {
         }
         let mut out = String::from("MIME-Version: 1.0\r\nX-Unsent: 1\r\n");
         if !self.to.is_empty() {
-            out.push_str(&format!("To: {}\r\n", self.to.join(", ")));
+            out.push_str(&format!("To: {}\r\n", self.to.join(",\r\n ")));
         }
         out.push_str(&format!("Subject: {}\r\n", encode_subject(&self.subject)));
         out.push_str("Content-Type: text/plain; charset=utf-8\r\n");
-        out.push_str("Content-Transfer-Encoding: 8bit\r\n\r\n");
-        out.push_str(&crlf(&self.body));
+        out.push_str("Content-Transfer-Encoding: quoted-printable\r\n\r\n");
+        out.push_str(&encode_quoted_printable(&crlf(&self.body)));
         Ok(out)
     }
 }
@@ -77,6 +80,11 @@ impl CalendarInviteDraft {
         check_header_text("uid", &self.uid)?;
         if self.uid.is_empty() {
             return Err(Error::InvalidInput("the invite needs a UID".into()));
+        }
+        if self.duration_minutes == 0 {
+            return Err(Error::InvalidInput(
+                "the invite duration must be at least one minute".into(),
+            ));
         }
         for address in &self.attendees {
             check_address(address)?;
@@ -113,6 +121,20 @@ impl CalendarInviteDraft {
     }
 }
 
+/// Validates tasks before creating native reminders (non-empty list, every
+/// task has a non-blank title). Shared by real launchers and test fakes.
+pub fn validate_task_drafts(tasks: &[TaskDraft]) -> Result<()> {
+    if tasks.is_empty() {
+        return Err(Error::InvalidInput("there are no tasks to add".into()));
+    }
+    for task in tasks {
+        if task.title.trim().is_empty() {
+            return Err(Error::InvalidInput("a task has no title".into()));
+        }
+    }
+    Ok(())
+}
+
 /// One line per task: `- [ ] Title (Owner, due Friday)`.
 pub fn format_task_list(tasks: &[TaskDraft]) -> String {
     let one_line = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -124,7 +146,14 @@ pub fn format_task_list(tasks: &[TaskDraft]) -> String {
                 .owner
                 .iter()
                 .map(|owner| one_line(owner))
-                .chain(task.due.iter().map(|due| format!("due {}", one_line(due))))
+                .filter(|owner| !owner.is_empty())
+                .chain(
+                    task.due
+                        .iter()
+                        .map(|due| one_line(due))
+                        .filter(|due| !due.is_empty())
+                        .map(|due| format!("due {due}")),
+                )
                 .collect();
             if !details.is_empty() {
                 line.push_str(&format!(" ({})", details.join(", ")));
@@ -136,13 +165,14 @@ pub fn format_task_list(tasks: &[TaskDraft]) -> String {
 }
 
 /// An address shared by `To:` and `ATTENDEE`: one `@`, and no control
-/// character, whitespace or delimiter that could end the value early.
+/// character, whitespace, header delimiter or URI query/fragment character
+/// (`?`, `#`, `%`) that could end or reshape `mailto:`.
 fn check_address(address: &str) -> Result<()> {
     let ok = address.split_once('@').is_some_and(|(local, domain)| {
         !local.is_empty() && !domain.is_empty() && !domain.contains('@')
     }) && !address
         .chars()
-        .any(|c| c.is_control() || c.is_whitespace() || "<>,;:\"\\".contains(c));
+        .any(|c| c.is_control() || c.is_whitespace() || "<>,;:\"\\?#%".contains(c));
     if ok {
         Ok(())
     } else {
@@ -186,6 +216,44 @@ fn crlf(text: &str) -> String {
     text.replace("\r\n", "\n")
         .replace('\r', "\n")
         .replace('\n', "\r\n")
+}
+
+/// RFC 2045 §6.7 quoted-printable encoding for a CRLF-normalised UTF-8 body,
+/// keeping every output line within 76 octets (RFC 5322 §2.1.1).
+fn encode_quoted_printable(text: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(text.len());
+    for (idx, line) in text.split("\r\n").enumerate() {
+        if idx > 0 {
+            out.push_str("\r\n");
+        }
+        let bytes = line.as_bytes();
+        let mut col = 0usize;
+        for (i, &b) in bytes.iter().enumerate() {
+            let is_last = i + 1 == bytes.len();
+            let literal =
+                matches!(b, 33..=60 | 62..=126) || ((b == b' ' || b == b'\t') && !is_last);
+            let token_len = if literal { 1 } else { 3 };
+            let max_col = if is_last {
+                QP_LINE_OCTETS + 1
+            } else {
+                QP_LINE_OCTETS
+            };
+            if col + token_len > max_col {
+                out.push_str("=\r\n");
+                col = 0;
+            }
+            if literal {
+                out.push(b as char);
+            } else {
+                out.push('=');
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0F) as usize] as char);
+            }
+            col += token_len;
+        }
+    }
+    out
 }
 
 /// RFC 5545 TEXT: escape `\`, `;`, `,` and line breaks; drop other control
@@ -283,6 +351,9 @@ mod tests {
         for bad in [
             "a@example.invalid\r\nATTENDEE:mailto:b@example.invalid",
             "a@example.invalid\0",
+            "a@example.invalid?subject=x",
+            "a@example.invalid#frag",
+            "a%20@example.invalid",
             "no-at-sign",
             "a b@example.invalid",
             "",
@@ -291,6 +362,9 @@ mod tests {
             draft.attendees = vec![bad.into()];
             assert_eq!(draft.render_ics().unwrap_err().code(), "invalid_input");
         }
+        let mut draft = invite();
+        draft.duration_minutes = 0;
+        assert_eq!(draft.render_ics().unwrap_err().code(), "invalid_input");
         let mut draft = invite();
         draft.uid = "x\r\nEND:VEVENT".into();
         assert_eq!(draft.render_ics().unwrap_err().code(), "invalid_input");
@@ -310,18 +384,54 @@ mod tests {
         assert_eq!(
             eml,
             "MIME-Version: 1.0\r\nX-Unsent: 1\r\n\
-             To: ada@example.invalid, bo@example.invalid\r\n\
+             To: ada@example.invalid,\r\n bo@example.invalid\r\n\
              Subject: Notes\r\n\
              Content-Type: text/plain; charset=utf-8\r\n\
-             Content-Transfer-Encoding: 8bit\r\n\r\n\
+             Content-Transfer-Encoding: quoted-printable\r\n\r\n\
              one\r\ntwo\r\nthree\r\nfour"
         );
+    }
+
+    #[test]
+    fn eml_wraps_long_utf8_bodies_within_rfc_line_limits() {
+        let long_body = format!("{} = trailing ", "Résumé ".repeat(200));
+        let eml = EmailDraft {
+            to: (0..40)
+                .map(|i| format!("person{i}@example.invalid"))
+                .collect(),
+            subject: "a".repeat(70),
+            body: long_body.clone(),
+        }
+        .render_eml()
+        .unwrap();
+        for line in eml.split("\r\n") {
+            assert!(line.len() <= 76, "line {} bytes: {line}", line.len());
+        }
+        let encoded_body = eml.split("\r\n\r\n").nth(1).unwrap();
+        let joined = encoded_body.replace("=\r\n", "");
+        let bytes = joined.as_bytes();
+        let mut decoded = Vec::new();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'=' {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap();
+                decoded.push(u8::from_str_radix(hex, 16).unwrap());
+                i += 3;
+            } else {
+                decoded.push(bytes[i]);
+                i += 1;
+            }
+        }
+        assert_eq!(String::from_utf8(decoded).unwrap(), long_body);
     }
 
     #[test]
     fn eml_encodes_non_ascii_and_long_subjects() {
         let decode = |eml: &str| {
             let header = eml.split("\r\n\r\n").next().unwrap();
+            for line in header.split("\r\n") {
+                assert!(line.len() <= 76, "header line {} bytes: {line}", line.len());
+            }
             let subject = header.split("Subject: ").nth(1).unwrap();
             let subject = subject.split("\r\nContent-Type").next().unwrap();
             subject
@@ -336,7 +446,12 @@ mod tests {
                 })
                 .collect::<String>()
         };
-        for subject in ["Résumé de la réunion", &"é".repeat(60), &"long ".repeat(30)] {
+        for subject in [
+            "Résumé de la réunion",
+            &"é".repeat(60),
+            &"a".repeat(70),
+            &"long ".repeat(30),
+        ] {
             let eml = EmailDraft {
                 subject: subject.to_string(),
                 ..EmailDraft::default()
@@ -386,7 +501,8 @@ mod tests {
             },
             TaskDraft {
                 title: "Archive".into(),
-                ..TaskDraft::default()
+                owner: Some("   ".into()),
+                due: Some("\t".into()),
             },
         ];
         assert_eq!(
@@ -397,5 +513,19 @@ mod tests {
              - [ ] Archive"
         );
         assert_eq!(format_task_list(&[]), "");
+        assert!(validate_task_drafts(&tasks).is_ok());
+        assert_eq!(
+            validate_task_drafts(&[]).unwrap_err().code(),
+            "invalid_input"
+        );
+        assert_eq!(
+            validate_task_drafts(&[TaskDraft {
+                title: " \n ".into(),
+                ..TaskDraft::default()
+            }])
+            .unwrap_err()
+            .code(),
+            "invalid_input"
+        );
     }
 }

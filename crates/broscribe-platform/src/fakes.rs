@@ -1019,8 +1019,7 @@ impl BrowserLauncher for FakeBrowserLauncher {
 #[derive(Default)]
 pub struct FakeFollowUpLauncher {
     pub mail: Mutex<Vec<EmailDraft>>,
-    /// Each invite with the file stem it was opened under.
-    pub invites: Mutex<Vec<(CalendarInviteDraft, String)>>,
+    pub invites: Mutex<Vec<CalendarInviteDraft>>,
     pub reminders: Mutex<Vec<TaskDraft>>,
     /// Whether [`FollowUpLauncher::supports_native_reminders`] answers yes.
     pub native_reminders: bool,
@@ -1052,10 +1051,10 @@ impl FollowUpLauncher for FakeFollowUpLauncher {
         Ok(())
     }
 
-    fn open_calendar_invite(&self, draft: &CalendarInviteDraft, filename_stem: &str) -> Result<()> {
+    fn open_calendar_invite(&self, draft: &CalendarInviteDraft) -> Result<()> {
         draft.render_ics()?;
         self.check_failure()?;
-        lock(&self.invites).push((draft.clone(), filename_stem.to_owned()));
+        lock(&self.invites).push(draft.clone());
         Ok(())
     }
 
@@ -1067,6 +1066,7 @@ impl FollowUpLauncher for FakeFollowUpLauncher {
         if !self.native_reminders {
             return Err(Error::Unsupported("reminders are unavailable".into()));
         }
+        crate::follow_up::validate_task_drafts(tasks)?;
         self.check_failure()?;
         lock(&self.reminders).extend_from_slice(tasks);
         Ok(tasks.len())
@@ -2091,6 +2091,20 @@ mod tests {
             "unsupported"
         );
         let follow_up = FakeFollowUpLauncher::with_native_reminders();
+        assert_eq!(
+            follow_up.create_reminders(&[]).unwrap_err().code(),
+            "invalid_input"
+        );
+        assert_eq!(
+            follow_up
+                .create_reminders(&[TaskDraft {
+                    title: "   ".into(),
+                    ..TaskDraft::default()
+                }])
+                .unwrap_err()
+                .code(),
+            "invalid_input"
+        );
         assert_eq!(
             follow_up
                 .create_reminders(std::slice::from_ref(&task))

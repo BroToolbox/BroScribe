@@ -54,8 +54,8 @@ impl FollowUpLauncher for LinuxFollowUpLauncher {
         launch_detached(Command::new("xdg-open").arg(path), OPENER_WAIT)
     }
 
-    fn open_calendar_invite(&self, draft: &CalendarInviteDraft, filename_stem: &str) -> Result<()> {
-        let path = stage_calendar_invite(&self.cache_dir, draft, filename_stem)?;
+    fn open_calendar_invite(&self, draft: &CalendarInviteDraft) -> Result<()> {
+        let path = stage_calendar_invite(&self.cache_dir, draft)?;
         launch_detached(Command::new("xdg-open").arg(path), OPENER_WAIT)
     }
 
