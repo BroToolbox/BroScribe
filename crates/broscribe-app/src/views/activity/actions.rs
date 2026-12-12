@@ -32,6 +32,19 @@ fn same_activity_visit(view: &ActivityToolbar, visit: u64, cx: &App) -> bool {
     on_activity_page(view, cx) && view.state.read(cx).route_visit() == visit
 }
 
+fn same_activity_surface(
+    view: &ActivityToolbar,
+    opened_from_page: bool,
+    visit: u64,
+    cx: &App,
+) -> bool {
+    if opened_from_page {
+        same_activity_visit(view, visit, cx)
+    } else {
+        !on_activity_page(view, cx)
+    }
+}
+
 fn dialog_is_open(window: &mut Window, cx: &mut App) -> bool {
     window.root::<gpui::component::Root>().flatten().is_some() && window.has_active_dialog(cx)
 }
@@ -598,11 +611,7 @@ fn run_cli(
         });
         let allow_confirm_prompt = view
             .read_with(cx, |view, cx| {
-                if opened_from_page {
-                    on_activity_page(view, cx) && view.state.read(cx).route_visit() == visit
-                } else {
-                    !on_activity_page(view, cx)
-                }
+                same_activity_surface(view, opened_from_page, visit, cx)
             })
             .unwrap_or(false);
         let confirm = if allow_confirm_prompt {
@@ -648,7 +657,7 @@ fn run_cli(
             if confirm {
                 if let Some(review) = discard {
                     if dialog_is_open(window, cx) {
-                        if !opened_from_page || same_activity_visit(view, visit, cx) {
+                        if same_activity_surface(view, opened_from_page, visit, cx) {
                             view.feedback =
                                 Some((kit::StatusKind::Attention, DIALOG_BLOCKED_RETRY.into()));
                             cx.notify();
@@ -681,7 +690,7 @@ fn run_cli(
                             });
                         },
                     );
-                    if !shown && (!opened_from_page || same_activity_visit(view, visit, cx)) {
+                    if !shown && same_activity_surface(view, opened_from_page, visit, cx) {
                         view.feedback =
                             Some((kit::StatusKind::Attention, DIALOG_BLOCKED_RETRY.into()));
                         cx.notify();
@@ -691,7 +700,7 @@ fn run_cli(
                 }
                 return;
             }
-            if opened_from_page && !same_activity_visit(view, visit, cx) {
+            if !same_activity_surface(view, opened_from_page, visit, cx) {
                 return;
             }
             view.feedback_details = result.as_ref().ok().and_then(cleanup_result_details);
@@ -780,7 +789,7 @@ fn dismiss_queue_job(
         let kept_recording_notice = result.is_ok() && keeps_unsaved_recording;
         feed.update(cx, |feed, cx| feed.finish_command(&job_id, dismissed, cx));
         let _ = view.update_in(cx, |view, window, cx| {
-            if opened_from_page && !same_activity_visit(view, visit, cx) {
+            if !same_activity_surface(view, opened_from_page, visit, cx) {
                 return;
             }
             match &result {

@@ -3741,6 +3741,9 @@ pub fn main_window_command(
             let Ok(root) = root.downcast::<Root>() else {
                 return;
             };
+            if window.has_active_dialog(cx) {
+                return;
+            }
             let Ok(view) = root.read(cx).view().clone().downcast::<MainWindow>() else {
                 return;
             };
@@ -3748,7 +3751,7 @@ pub fn main_window_command(
                 AppCommand::Search => {
                     this.focus_toolbar_search(window, cx);
                 }
-                AppCommand::Import { folder } if !window.has_active_dialog(cx) => {
+                AppCommand::Import { folder } => {
                     this.library.update(cx, |library, cx| {
                         if folder {
                             library.choose_folder(cx);
@@ -3793,19 +3796,26 @@ pub fn main_window_command(
                     this.choose_section(place as usize, false, window, cx);
                     let view = cx.weak_entity();
                     window.on_next_frame(move |window, cx| {
-                        let _ = view.update(cx, |this, cx| match place {
-                            SidebarPlace::Meetings => this.focus_on_open(window, cx),
-                            SidebarPlace::Review => {
-                                if let Some(review) = &this.review {
-                                    review.focus_handle(cx).focus(window, cx);
-                                }
+                        let _ = view.update(cx, |this, cx| {
+                            let dialog_open = window.root::<Root>().flatten().is_some()
+                                && window.has_active_dialog(cx);
+                            if dialog_open {
+                                return;
                             }
-                            SidebarPlace::People => {
-                                if let Some(people) = &this.people {
-                                    people.focus_handle(cx).focus(window, cx);
+                            match place {
+                                SidebarPlace::Meetings => this.focus_on_open(window, cx),
+                                SidebarPlace::Review => {
+                                    if let Some(review) = &this.review {
+                                        review.focus_handle(cx).focus(window, cx);
+                                    }
                                 }
+                                SidebarPlace::People => {
+                                    if let Some(people) = &this.people {
+                                        people.focus_handle(cx).focus(window, cx);
+                                    }
+                                }
+                                SidebarPlace::Today => this.content_focus.focus(window, cx),
                             }
-                            SidebarPlace::Today => this.content_focus.focus(window, cx),
                         });
                     });
                 }
@@ -10752,6 +10762,61 @@ mod tests {
             assert!(search_focus.is_focused(window));
             assert!(!main.read(cx).content_focus.is_focused(window));
         });
+    }
+
+    #[gpui::test]
+    fn show_action_items_does_not_interrupt_open_delete_dialog(cx: &mut TestAppContext) {
+        use gpui::component::WindowExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = shell_state(cx, dir.path());
+        let meeting = split_meeting(&state, "Synthetic protected delete", cx);
+        let (main, visual) = super::u56_tests::root_shell(&state, cx);
+        let root_handle =
+            visual.update(|window, _| window.window_handle().downcast::<Root>().unwrap());
+        state.update(visual, |state, cx| state.open_meeting(meeting.clone(), cx));
+        visual.run_until_parked();
+
+        visual.update(|window, cx| {
+            cx.on_action(move |_: &crate::menu::ShowActionItems, cx| {
+                main_window_command(root_handle, crate::menu::AppCommand::ActionItems, cx);
+            });
+            let meeting_view = main.read(cx).meeting.as_ref().unwrap().1.clone();
+            meeting_view.update(cx, |view, cx| view.present_delete(window, cx));
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            assert!(window.has_active_dialog(cx));
+            let tree = a11y_tree::draw_and_read(window, cx);
+            tree.find("delete-meeting-cancel");
+        });
+        assert!(
+            super::transient_editors::check::focused_element(visual)
+                .as_deref()
+                .is_some_and(|id| id.contains("delete-meeting-cancel"))
+        );
+
+        visual.dispatch_action(crate::menu::ShowActionItems);
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            window.simulate_next_frame(cx);
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            assert_eq!(state.read(cx).route(), &Route::meeting(meeting.clone()));
+            assert_eq!(
+                main.read(cx).meeting.as_ref().map(|(id, _)| id),
+                Some(&meeting)
+            );
+            assert!(window.has_active_dialog(cx));
+            let tree = a11y_tree::draw_and_read(window, cx);
+            tree.find("delete-meeting-cancel");
+        });
+        assert!(
+            super::transient_editors::check::focused_element(visual)
+                .as_deref()
+                .is_some_and(|id| id.contains("delete-meeting-cancel"))
+        );
     }
 
     #[gpui::test]
