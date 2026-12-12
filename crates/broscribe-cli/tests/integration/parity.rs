@@ -350,6 +350,23 @@ impl Fixture {
             .collect()
     }
 
+    /// The error code of one stdin-fed CLI command that must fail.
+    fn cli_stdin_error(&self, args: &[&str], input: &str) -> String {
+        let mut argv: Vec<OsString> = vec![
+            "broscribe".into(),
+            "--json".into(),
+            "--library".into(),
+            self.lib().into(),
+        ];
+        argv.extend(args.iter().map(OsString::from));
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_with_input(argv, &self.deps, Some(input.to_owned()), &mut out, &mut err);
+        assert_eq!(code, 1, "{args:?}");
+        let v: Value = serde_json::from_slice(&out).unwrap();
+        v["error"]["code"].as_str().unwrap().to_owned()
+    }
+
     /// Human (non-JSON) stdout of a successful command.
     fn cli_text(&self, args: &[&str]) -> String {
         let mut argv: Vec<OsString> =
@@ -2742,6 +2759,145 @@ fn queue_dismiss_and_mcp_dismiss_failed_job_durably_hide_activity_failures() {
     let after = fixture.cli_ok(&["activity"]);
     assert_eq!(after["items"], json!([]));
     assert_eq!(fixture.mcp(vec![("list_activity", json!({}))]), [after]);
+}
+
+fn segment_fingerprint_of(transcript: &Value, at: usize) -> Value {
+    let seg = &transcript["segments"][at];
+    json!({
+        "track": seg["track"],
+        "start": seg["start"],
+        "end": seg["end"],
+        "text_sha256": seg["text_sha256"],
+    })
+}
+
+#[test]
+fn transcript_merge_cli_mcp_and_session_parity() {
+    let fixture = Fixture::with_meetings(4);
+    let (id0, id1, id2, id3) = (
+        fixture.ids[0].as_str(),
+        fixture.ids[1].as_str(),
+        fixture.ids[2].as_str(),
+        fixture.ids[3].as_str(),
+    );
+
+    // CLI: the line holding segment 0 absorbs the next line's speaker. S2 stays: an
+    // enrichment decision still names it.
+    let merged = fixture.cli_ok(&["transcript", "merge", id0, "--segment", "0"]);
+    assert_eq!(merged["speaker"], "S1");
+    assert_eq!(merged["previous_speaker"], "S2");
+    assert_eq!(merged["moved_segment_ids"], json!([1]));
+    assert_eq!(merged["speaker_removed"], false);
+    assert_eq!(merged["agent_notified"], false);
+    let after = fixture.cli_ok(&["transcript", id0, "--words"]);
+    assert_eq!(after["segments"].as_array().unwrap().len(), 2);
+    assert_eq!(after["segments"][0]["speaker"], "S1");
+    assert_eq!(after["segments"][1]["speaker"], "S1");
+    // Nothing is left to merge with, and the refusal changes nothing.
+    assert_eq!(
+        fixture.cli_error(&["transcript", "merge", id0, "--segment", "1"]),
+        "invalid_input"
+    );
+
+    // CLI --spec-stdin: fingerprints travel on stdin, `keep` chooses the later speaker.
+    let t2 = fixture.cli_ok(&["transcript", id2, "--words"]);
+    let spec = json!({
+        "first": [segment_fingerprint_of(&t2, 0)],
+        "second": [segment_fingerprint_of(&t2, 1)],
+        "keep": "second",
+    });
+    let by_spec = fixture.cli_stdin_ok(
+        &["transcript", "merge", id2, "--spec-stdin"],
+        &spec.to_string(),
+    );
+    assert_eq!(by_spec["speaker"], "S2");
+    assert_eq!(by_spec["moved_segment_ids"], json!([0]));
+    // A stale fingerprint is refused.
+    let mut stale = spec.clone();
+    stale["first"][0]["text_sha256"] = json!("00".repeat(32));
+    assert_eq!(
+        fixture.cli_stdin_error(
+            &["transcript", "merge", id1, "--spec-stdin"],
+            &stale.to_string()
+        ),
+        "invalid_input"
+    );
+
+    // MCP session: merge, undo, redo; the reverse direction keeps the later speaker.
+    let t1 = fixture.cli_ok(&["transcript", id1, "--words"]);
+    let (fp0, fp1) = (
+        segment_fingerprint_of(&t1, 0),
+        segment_fingerprint_of(&t1, 1),
+    );
+    let replies = fixture.mcp(vec![
+        (
+            "edit_meeting_session",
+            json!({ "edit": {
+                "action": "merge_transcript_lines",
+                "meeting": id1,
+                "into": [fp0],
+                "from": [fp1],
+            } }),
+        ),
+        (
+            "edit_meeting_session",
+            json!({ "edit": { "action": "undo" } }),
+        ),
+        (
+            "edit_meeting_session",
+            json!({ "edit": { "action": "redo" } }),
+        ),
+        (
+            "edit_meeting_session",
+            json!({ "edit": { "action": "undo" } }),
+        ),
+        (
+            "edit_meeting_session",
+            json!({ "edit": {
+                "action": "merge_transcript_lines",
+                "meeting": id1,
+                "into": [fp1],
+                "from": [fp0],
+            } }),
+        ),
+    ]);
+    assert_eq!(replies[0]["result"]["speaker"], "S1");
+    assert_eq!(replies[0]["can_undo"], true);
+    assert_eq!(replies[1]["result"], "undone");
+    assert_eq!(replies[2]["result"], "redone");
+    assert_eq!(replies[3]["result"], "undone");
+    assert_eq!(replies[4]["result"]["speaker"], "S2");
+    assert_eq!(replies[4]["result"]["moved_segment_ids"], json!([0]));
+    let reversed = fixture.cli_ok(&["transcript", id1, "--words"]);
+    assert_eq!(reversed["segments"][0]["speaker"], "S2");
+    assert_eq!(reversed["segments"][1]["speaker"], "S2");
+
+    // The narrow MCP tool matches the CLI, and refuses a stale line without writing.
+    let t3 = fixture.cli_ok(&["transcript", id3, "--words"]);
+    let (fp0, fp1) = (
+        segment_fingerprint_of(&t3, 0),
+        segment_fingerprint_of(&t3, 1),
+    );
+    let mut stale_fp = fp1.clone();
+    stale_fp["text_sha256"] = json!("00".repeat(32));
+    assert_eq!(
+        fixture.mcp_error(
+            "merge_transcript_lines",
+            json!({ "meeting_id": id3, "into": [fp0], "from": [stale_fp] })
+        ),
+        "invalid_input"
+    );
+    let unchanged = fixture.cli_ok(&["transcript", id3, "--words"]);
+    assert_eq!(unchanged["segments"][1]["speaker"], "S2");
+    let mcp_merge = fixture.mcp(vec![(
+        "merge_transcript_lines",
+        json!({ "meeting_id": id3, "into": [fp0], "from": [fp1] }),
+    )]);
+    assert_eq!(mcp_merge[0]["speaker"], "S1");
+    assert_eq!(
+        fixture.cli_ok(&["transcript", id3, "--words"])["segments"][1]["speaker"],
+        "S1"
+    );
 }
 
 #[test]

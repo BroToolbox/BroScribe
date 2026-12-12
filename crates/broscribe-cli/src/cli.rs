@@ -1939,6 +1939,33 @@ pub(crate) enum TranscriptCmd {
         #[arg(long)]
         spec_stdin: bool,
     },
+    /// Merge two adjacent lines: the moved line takes the kept line's speaker and line correction.
+    #[command(group(ArgGroup::new("source").required(true).args(["segment", "spec_stdin"])))]
+    Merge {
+        /// Meeting ID (m-…).
+        meeting: String,
+        /// Any segment ID of the earlier line; it merges with the line right after it.
+        #[arg(long = "segment", value_name = "ID", conflicts_with = "spec_stdin")]
+        segment: Option<u32>,
+        /// Which line's speaker survives.
+        #[arg(
+            long,
+            value_enum,
+            default_value = "first",
+            conflicts_with = "spec_stdin"
+        )]
+        keep: KeepLine,
+        /// Read a JSON `MergeLinesSpec` (fingerprints of both lines) from stdin instead.
+        #[arg(long)]
+        spec_stdin: bool,
+    },
+}
+
+/// Which of two merged lines keeps its speaker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub(crate) enum KeepLine {
+    First,
+    Second,
 }
 
 #[derive(Debug, Subcommand)]

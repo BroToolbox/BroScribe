@@ -848,6 +848,8 @@ impl ReviewCapture {
                         .speakers
                         .iter()
                         .flat_map(|change| [&change.before, &change.after])
+                        .chain(&change.speakers_removed)
+                        .chain(&change.speakers_added)
                         .flat_map(|speaker| {
                             speaker
                                 .person_id
@@ -1346,8 +1348,12 @@ impl ReviewEdit {
             {
                 vector_err.get_or_insert(err);
             }
-            // Re-embed any newly added or cleared-centroid speakers when audio is available.
-            if (!change.speakers_added.is_empty() || !change.speaker_centroids.is_empty())
+            // Re-embed any newly added, restored or cleared-centroid speakers when audio is
+            // available. A speaker an edit emptied and removed comes back on Undo through
+            // `speakers_removed` and may have no centroid to restore.
+            if (!change.speakers_added.is_empty()
+                || !change.speakers_removed.is_empty()
+                || !change.speaker_centroids.is_empty())
                 && meeting
                     .recording
                     .as_ref()
@@ -1356,6 +1362,7 @@ impl ReviewEdit {
                 let needs_centroid: Vec<SpeakerId> = change
                     .speakers_added
                     .iter()
+                    .chain(&change.speakers_removed)
                     .map(|s| s.id)
                     .chain(change.speaker_centroids.keys().copied())
                     .filter(|&id| meeting.speaker(id).is_some_and(|s| s.centroid.is_none()))
@@ -1479,5 +1486,72 @@ mod tests {
         assert_eq!(unknown.err().map(|e| e.code()), Some("io"));
         let known = MergeFiles::load(&lib, &request).unwrap();
         assert!(known.enrollment[0].already_in_keep);
+    }
+
+    /// Cleanup class (receipt coverage): a speaker an edit removes or adds is
+    /// part of the decision, so the people it names or suggests are captured
+    /// for forget fences, not only people on speakers the edit changed.
+    #[test]
+    fn removed_and_added_speakers_contribute_their_people_to_the_receipt() {
+        use crate::schema::{ProcessingStatus, Source, Suggestion, Track, TrackRole};
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = Library::open(tmp.path().join("library")).unwrap();
+        let carl = PersonId::parse("p-c3c3c3").unwrap();
+        let mut m = Meeting::new(
+            MeetingId::parse("m-445566").unwrap(),
+            Source::Import,
+            schema::now(),
+        );
+        m.processing.status = ProcessingStatus::Done;
+        m.tracks = vec![Track {
+            id: "t0".into(),
+            role: TrackRole::Mixed,
+        }];
+        let mut s1 = Speaker::new(SpeakerId::new(1).unwrap(), "t0");
+        s1.talk_s = 4.0;
+        let mut s2 = Speaker::new(SpeakerId::new(2).unwrap(), "t0");
+        s2.talk_s = 3.0;
+        s2.assignment = Assignment::Suggested;
+        s2.suggestion = Some(Suggestion {
+            person_id: carl.clone(),
+            score: 0.7,
+        });
+        m.speakers = vec![s1, s2];
+        for (id, speaker, start, end, text) in [
+            (0, 1, 0.0, 4.0, "Synthetic first line."),
+            (1, 2, 5.0, 8.0, "Synthetic second line."),
+        ] {
+            m.segments.push(Segment {
+                id,
+                track: "t0".into(),
+                speaker: Some(SpeakerId::new(speaker).unwrap()),
+                start,
+                end,
+                text: text.into(),
+                original_text: None,
+                words: Vec::new(),
+                speech_overlap: Vec::new(),
+            });
+        }
+        lib.write(|tx| {
+            tx.create_meeting_dir(&m)?;
+            tx.save_meeting(&m)?;
+            Index::rebuild(tx)
+        })
+        .unwrap();
+        let spec = crate::ops::plan_line_merge(&m, &[0], crate::ops::MergeKeep::First).unwrap();
+        let (outcome, edit) = crate::ops::with_index(&lib, |tx, index| {
+            record_review_edit(tx, index, "model", |tx, index| {
+                crate::ops::merge_transcript_lines(tx, index, &m.id, &spec, "model")
+            })
+        })
+        .unwrap();
+        assert!(outcome.speaker_removed);
+        let edit = edit.unwrap();
+        assert!(
+            edit.tombstones.contains_key(&carl),
+            "the removed speaker's suggestion must be fenced for Undo"
+        );
+        assert_eq!(edit.meetings[&m.id].speakers_removed.len(), 1);
     }
 }

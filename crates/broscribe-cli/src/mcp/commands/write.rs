@@ -553,6 +553,42 @@ impl Server {
     }
 
     #[tool(
+        description = "Move adjacent line `from` under line `into`'s speaker. `*_person`: its corrected person ID, if any.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn merge_transcript_lines(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(p): Parameters<MergeTranscriptLinesInput>,
+    ) -> CallToolResult {
+        let spec = json!({
+            "into": p.into,
+            "from": p.from,
+            "into_person": p.into_person,
+            "from_person": p.from_person,
+            "fence": p.fence,
+        });
+        self.command_write(
+            &ctx,
+            Command::Transcript {
+                action: Some(TranscriptCmd::Merge {
+                    meeting: p.meeting_id,
+                    segment: None,
+                    keep: KeepLine::First,
+                    spec_stdin: true,
+                }),
+                args: TranscriptArgs::default(),
+            },
+            Some(spec.to_string()),
+        )
+        .await
+    }
+
+    #[tool(
         description = "Queue transcription or full reprocessing of an existing meeting.",
         annotations(
             read_only_hint = false,

@@ -133,9 +133,10 @@ pub use short_review::{
     preview_short_reviews,
 };
 pub use transcript_edits::{
-    EditTextOutcome, LineWordSlot, MAX_SEGMENT_TEXT_BYTES, SegmentSplitPoint, SegmentTextEdit,
-    SpeakerCentroidsInput, SplitOutcome, SplitSegmentSpec, SplitSpeakerTarget,
-    apply_transcript_text_edits, edit_transcript_text, line_restore_fingerprints, line_word_slots,
+    EditTextOutcome, LineWordSlot, MAX_SEGMENT_TEXT_BYTES, MergeKeep, MergeLinesOutcome,
+    MergeLinesSpec, SegmentSplitPoint, SegmentTextEdit, SpeakerCentroidsInput, SplitOutcome,
+    SplitSegmentSpec, SplitSpeakerTarget, apply_transcript_text_edits, edit_transcript_text,
+    line_restore_fingerprints, line_word_slots, merge_transcript_lines, plan_line_merge,
     plan_line_split, plan_line_text_edits, realign_words, reconfirm_job_key,
     restore_transcript_text, split_transcript_line, validate_transcript_text,
 };

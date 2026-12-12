@@ -11,6 +11,9 @@
 //!   and `talk_s`, clears contaminated centroids and withdraws contaminated voice
 //!   samples from the original speaker's person, and queues background centroid
 //!   re-embedding + confirmation-sample refreshes so both voices learn cleanly.
+//! - [`merge_transcript_lines`]: the inverse. Two adjacent displayed lines become
+//!   one by reassigning the moved line's segments to the kept line's speaker and
+//!   line correction; segments themselves are never concatenated or deleted.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1556,6 +1559,652 @@ pub fn split_transcript_line(
         new_speaker: target_speaker_id,
         speaker_created,
         split_at_s,
+        voiceprints_withdrawn,
+        reembed_queued,
+    })
+}
+
+// ---- Merging adjacent lines ----
+
+/// Which of two adjacent displayed lines keeps its speaker and line attribution.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MergeKeep {
+    /// The earlier line's speaker and attribution win (default).
+    #[default]
+    First,
+    /// The later line's speaker and attribution win.
+    Second,
+}
+
+/// Request to merge two adjacent displayed lines into one by giving the moved
+/// line's segments the kept line's speaker and line attribution.
+///
+/// Segments are only reassigned: IDs, word timings, `original_text` and voice
+/// sample spans stay intact.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MergeLinesSpec {
+    /// Every non-empty segment of the earlier displayed line, in order.
+    pub first: Vec<SegmentFingerprint>,
+    /// Every non-empty segment of the following displayed line, in order.
+    pub second: Vec<SegmentFingerprint>,
+    #[serde(default)]
+    pub keep: MergeKeep,
+    /// Line correction the earlier line shows (`None`: none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_person: Option<PersonId>,
+    /// Line correction the later line shows (`None`: none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub second_person: Option<PersonId>,
+    /// [`speaker_revision`](super::speaker_revision) of each shown speaker, as read.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub speaker_revisions: BTreeMap<SpeakerId, String>,
+    /// Optional speaker fence from the caller's view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fence: Option<SpeakerFence>,
+}
+
+impl MergeLinesSpec {
+    /// A spec that moves the line `from` into the speaker and line correction
+    /// of the adjacent line `into`, whichever comes first in the transcript.
+    pub fn joining(
+        into: Vec<SegmentFingerprint>,
+        from: Vec<SegmentFingerprint>,
+        into_person: Option<PersonId>,
+        from_person: Option<PersonId>,
+        fence: Option<SpeakerFence>,
+    ) -> Self {
+        let into_first = match (into.first(), from.first()) {
+            (Some(i), Some(f)) => i.start.total_cmp(&f.start).is_le(),
+            _ => true,
+        };
+        let (first, second, first_person, second_person, keep) = if into_first {
+            (into, from, into_person, from_person, MergeKeep::First)
+        } else {
+            (from, into, from_person, into_person, MergeKeep::Second)
+        };
+        Self {
+            first,
+            second,
+            keep,
+            first_person,
+            second_person,
+            speaker_revisions: BTreeMap::new(),
+            fence,
+        }
+    }
+}
+
+/// Result of [`merge_transcript_lines`].
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct MergeLinesOutcome {
+    pub meeting_id: MeetingId,
+    /// Shown speaker of the merged line.
+    pub speaker: SpeakerId,
+    /// Segment IDs given the kept line's speaker and attribution.
+    pub moved_segment_ids: Vec<u32>,
+    /// Shown speaker of the moved line before the merge.
+    pub previous_speaker: SpeakerId,
+    /// Whether the previous speaker was left without lines and removed.
+    pub speaker_removed: bool,
+    /// Contaminated voiceprints withdrawn from the affected people.
+    pub voiceprints_withdrawn: usize,
+    /// Whether a background centroid/voice-learning refresh job was queued.
+    pub reembed_queued: bool,
+}
+
+/// Plans a [`MergeLinesSpec`] merging the displayed line holding
+/// `first_line_segment_ids` (all within one line) with the line right after it.
+pub fn plan_line_merge(
+    meeting: &Meeting,
+    first_line_segment_ids: &[u32],
+    keep: MergeKeep,
+) -> Result<MergeLinesSpec> {
+    let stale = || Error::InvalidInput("the transcript changed; reload".into());
+    if first_line_segment_ids.is_empty() {
+        return Err(Error::InvalidInput("no transcript line given".into()));
+    }
+    let wanted = first_line_segment_ids
+        .iter()
+        .map(|id| {
+            meeting
+                .segments
+                .iter()
+                .position(|s| s.id == *id)
+                .ok_or_else(stale)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let runs = chronological_line_runs(meeting, false);
+    let at = runs
+        .iter()
+        .position(|run| wanted.iter().all(|idx| run.contains(idx)))
+        .ok_or_else(stale)?;
+    let second = runs
+        .get(at + 1)
+        .ok_or_else(|| Error::InvalidInput("There is no following line to merge with.".into()))?;
+    let attribution = super::effective_attribution(meeting);
+    let fps = |run: &[usize]| -> Vec<SegmentFingerprint> {
+        run.iter()
+            .map(|&i| segment_fingerprint(&meeting.segments[i]))
+            .collect()
+    };
+    let person = |run: &[usize]| attribution[run[0]].line_person().cloned();
+    let mut speaker_revisions = BTreeMap::new();
+    for run in [&runs[at], second] {
+        if let Some(id) = meeting.segments[run[0]]
+            .speaker
+            .map(|s| effective_speaker(meeting, s))
+            && let Some(speaker) = meeting.speaker(id)
+        {
+            speaker_revisions.insert(id, super::speaker_revision(meeting, speaker));
+        }
+    }
+    Ok(MergeLinesSpec {
+        first: fps(&runs[at]),
+        second: fps(second),
+        keep,
+        first_person: person(&runs[at]),
+        second_person: person(second),
+        speaker_revisions,
+        fence: Some(SpeakerFence::of(meeting)),
+    })
+}
+
+/// Segments with no text that sit inside or right beside `run` and are shown
+/// as `shown`: they move with their line so Restore keeps finding them.
+fn attached_empty_segments(
+    meeting: &Meeting,
+    run: &[usize],
+    shown: Option<SpeakerId>,
+) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..meeting.segments.len()).collect();
+    order.sort_by(|&a, &b| {
+        meeting.segments[a]
+            .start
+            .total_cmp(&meeting.segments[b].start)
+            .then(meeting.segments[a].id.cmp(&meeting.segments[b].id))
+    });
+    let position = |i: usize| order.iter().position(|&o| o == i);
+    let (Some(lo), Some(hi)) = (
+        run.iter().filter_map(|&i| position(i)).min(),
+        run.iter().filter_map(|&i| position(i)).max(),
+    ) else {
+        return Vec::new();
+    };
+    let empty = |i: usize| meeting.segments[i].text.trim().is_empty();
+    let (mut from, mut to) = (lo, hi);
+    while from > 0 && empty(order[from - 1]) {
+        from -= 1;
+    }
+    while to + 1 < order.len() && empty(order[to + 1]) {
+        to += 1;
+    }
+    order[from..=to]
+        .iter()
+        .copied()
+        .filter(|&i| {
+            let seg = &meeting.segments[i];
+            empty(i)
+                && !run.contains(&i)
+                && seg.speech_overlap.is_empty()
+                && seg.speaker.map(|id| effective_speaker(meeting, id)) == shown
+        })
+        .collect()
+}
+
+/// An emptied speaker may be removed only when nothing else refers to it and
+/// nobody decided anything about it.
+fn speaker_is_removable(meeting: &Meeting, id: SpeakerId) -> bool {
+    let Some(speaker) = meeting.speaker(id) else {
+        return false;
+    };
+    if meeting.segments.iter().any(|s| s.speaker == Some(id))
+        || meeting.speaker_groups.iter().any(|g| g.contains(id))
+        || meeting.not_same.iter().any(|pair| pair.contains(&id))
+        || speaker.assignment == Assignment::Confirmed
+        || !speaker.rejected_person_ids.is_empty()
+        || speaker.review_dismissed_at.is_some()
+        || speaker.live_promotion.is_some()
+        || speaker.live_suggestion_lines.is_some()
+        || speaker.live_speaker_override
+        || speaker.identity_conflict.is_some()
+    {
+        return false;
+    }
+    let mut probe = meeting.clone();
+    let mut referenced = false;
+    for generated in probe.generated_mut() {
+        generated.for_each_speaker_ref_mut(&mut |_, speaker_ref, _| {
+            referenced |= *speaker_ref == Some(id);
+        });
+    }
+    !referenced
+}
+
+/// A moved-from speaker whose centroid includes the moved speech loses it,
+/// and any voice-derived name or suggestion built on it.
+fn drop_contaminated_identity(sp: &mut Speaker) {
+    sp.centroid = None;
+    if sp.assignment == Assignment::Auto && sp.auto_source == Some(AutoNameSource::Voice) {
+        sp.assignment = Assignment::None;
+        sp.person_id = None;
+        sp.auto_source = None;
+        sp.score = None;
+    } else if sp.assignment == Assignment::Suggested && sp.live_suggestion_lines.is_none() {
+        sp.assignment = Assignment::None;
+        sp.suggestion = None;
+    }
+}
+
+/// Merges two adjacent displayed lines by giving the moved line's segments the
+/// kept line's speaker and line attribution. Nothing is concatenated or
+/// deleted: segment IDs, words, `original_text` and sample spans stay.
+///
+/// Fenced by both lines' complete segment fingerprints (rechecked as full
+/// displayed runs against the whole transcript), their line corrections, the
+/// speakers' revisions and the speaker fence. Refuses non-adjacent lines,
+/// overlapping speech, lines without a speaker, another audio track and
+/// merges that change nothing. Voice evidence follows [`split_transcript_line`]:
+/// moved audio leaves the previous speaker's clean speech, talk time,
+/// centroid and voiceprints, and joins the kept speaker's. A previous speaker
+/// left without lines is removed only when nothing refers to it. Queues
+/// `CONFIRM_KIND` follow-ups only; the caller schedules search vectors.
+pub fn merge_transcript_lines(
+    tx: &mut WriteTx<'_>,
+    index: &mut Index,
+    meeting_id: &MeetingId,
+    spec: &MergeLinesSpec,
+    model: &str,
+) -> Result<MergeLinesOutcome> {
+    let stale = || Error::InvalidInput("the transcript changed; reload".into());
+    if spec.first.is_empty() || spec.second.is_empty() {
+        return Err(Error::InvalidInput(
+            "Give both lines to merge as their segment fingerprints.".into(),
+        ));
+    }
+    let lib = tx.library().clone();
+    let before_meeting = editable_meeting(
+        tx,
+        meeting_id,
+        "merging transcript lines",
+        EditBusy::ExceptConfirmAndVectors,
+    )?;
+    if let Some(fence) = &spec.fence {
+        check_speaker_fence(&before_meeting, fence)?;
+    }
+    for (&id, revision) in &spec.speaker_revisions {
+        super::check_speaker_revision(&before_meeting, id, revision)?;
+    }
+    let mut meeting = before_meeting.clone();
+
+    // Revalidate both complete displayed runs against the whole transcript.
+    let resolve = |fps: &[SegmentFingerprint]| -> Result<Vec<usize>> {
+        let mut seen = BTreeSet::new();
+        fps.iter()
+            .map(|fp| {
+                let idx = find_segment_by_fingerprint(&meeting, fp).ok_or_else(stale)?;
+                if !seen.insert(idx) {
+                    return Err(Error::InvalidInput(
+                        "duplicate segment in transcript merge".into(),
+                    ));
+                }
+                Ok(idx)
+            })
+            .collect()
+    };
+    let first = resolve(&spec.first)?;
+    let second = resolve(&spec.second)?;
+    let runs = chronological_line_runs(&meeting, false);
+    let first_at = runs.iter().position(|r| *r == first).ok_or_else(stale)?;
+    let second_at = runs.iter().position(|r| *r == second).ok_or_else(stale)?;
+    if second_at != first_at + 1 {
+        return Err(Error::InvalidInput(
+            "Only adjacent transcript lines can be merged.".into(),
+        ));
+    }
+    let attribution = super::effective_attribution(&meeting);
+    let person_of = |run: &[usize]| attribution[run[0]].line_person().cloned();
+    if person_of(&first) != spec.first_person || person_of(&second) != spec.second_person {
+        return Err(stale());
+    }
+    let shown_of = |idx: usize| {
+        meeting.segments[idx]
+            .speaker
+            .map(|id| effective_speaker(&meeting, id))
+    };
+    for &idx in first.iter().chain(&second) {
+        if !meeting.segments[idx].speech_overlap.is_empty() {
+            return Err(Error::InvalidInput(
+                "Overlapping speech lines can't be merged.".into(),
+            ));
+        }
+    }
+    let (Some(first_shown), Some(second_shown)) = (shown_of(first[0]), shown_of(second[0])) else {
+        return Err(Error::InvalidInput(
+            "Lines without a speaker can't be merged.".into(),
+        ));
+    };
+    let (kept_run, moved_run, kept_shown, moved_shown) = match spec.keep {
+        MergeKeep::First => (&first, &second, first_shown, second_shown),
+        MergeKeep::Second => (&second, &first, second_shown, first_shown),
+    };
+    let kept_person = person_of(kept_run);
+    let moved_person = person_of(moved_run);
+    if kept_shown == moved_shown && kept_person == moved_person {
+        return Err(Error::InvalidInput(
+            "These lines already share one speaker.".into(),
+        ));
+    }
+    let track = meeting.segments[kept_run[0]].track.clone();
+    if first
+        .iter()
+        .chain(&second)
+        .any(|&i| meeting.segments[i].track != track)
+        || meeting
+            .speaker(kept_shown)
+            .is_none_or(|speaker| speaker.track != track)
+    {
+        return Err(Error::InvalidInput(
+            "Lines on different audio tracks can't be merged.".into(),
+        ));
+    }
+
+    // Every segment of the moved line (and its emptied neighbours) now shown as
+    // another speaker is reassigned; the voice evidence moves with it.
+    let mut moved_all: Vec<usize> = moved_run.clone();
+    moved_all.extend(attached_empty_segments(
+        &meeting,
+        moved_run,
+        Some(moved_shown),
+    ));
+    let reassigned: Vec<usize> = moved_all
+        .iter()
+        .copied()
+        .filter(|&i| shown_of(i) != Some(kept_shown))
+        .collect();
+    let moved_fps: Vec<SegmentFingerprint> = moved_run
+        .iter()
+        .map(|&i| segment_fingerprint(&meeting.segments[i]))
+        .collect();
+
+    let mut removed_by_speaker: BTreeMap<SpeakerId, Vec<(f64, f64)>> = BTreeMap::new();
+    let mut lost_talk_by_speaker: BTreeMap<SpeakerId, f64> = BTreeMap::new();
+    let mut gained_talk_s = 0.0_f64;
+    for &idx in &reassigned {
+        let seg = &meeting.segments[idx];
+        let dur = (seg.end - seg.start).max(0.0);
+        gained_talk_s += dur;
+        if let Some(sp) = seg.speaker {
+            *lost_talk_by_speaker.entry(sp).or_default() += dur;
+            if seg.end > seg.start {
+                removed_by_speaker
+                    .entry(sp)
+                    .or_default()
+                    .push((seg.start, seg.end));
+            }
+        }
+    }
+
+    // Preflight every person whose voiceprints could change, and capture them
+    // for Undo before anything is written.
+    let mut people_to_check: BTreeSet<PersonId> = BTreeSet::new();
+    let mut candidate_speakers: BTreeSet<SpeakerId> = removed_by_speaker.keys().copied().collect();
+    candidate_speakers.insert(moved_shown);
+    for &sp in candidate_speakers
+        .iter()
+        .chain(std::iter::once(&kept_shown))
+    {
+        if let Some(person) = meeting.speaker(sp).and_then(Speaker::named_person) {
+            people_to_check.insert(person.clone());
+        }
+    }
+    people_to_check.extend(kept_person.iter().chain(&moved_person).cloned());
+    for up in &meeting.utterance_people {
+        if up.live_decision.is_none() && moved_fps.iter().any(|fp| utterance_matches_fp(up, fp)) {
+            people_to_check.insert(up.person_id.clone());
+        }
+    }
+    for person in &people_to_check {
+        let prints = lib.load_voiceprints(person)?;
+        validate_voiceprints_owner(person, &prints)?;
+        let _ = live_identity::forget_fence(&lib, person.as_str())?;
+        if let Some(capture) = &mut tx.review_edit {
+            capture.person(&lib, person)?;
+        }
+    }
+
+    // Reassign the segments.
+    let moved_segment_ids: Vec<u32> = reassigned.iter().map(|&i| meeting.segments[i].id).collect();
+    for &idx in &reassigned {
+        meeting.segments[idx].speaker = Some(kept_shown);
+    }
+
+    // Carve clean speech and talk time from the previous raw speakers into the kept one.
+    let mut carved_clean: Vec<[f64; 2]> = Vec::new();
+    let mut speakers_to_reembed: BTreeSet<SpeakerId> = BTreeSet::new();
+    for (&sp_id, removed_spans) in &removed_by_speaker {
+        if let Some(orig_before) = before_meeting.speaker(sp_id) {
+            carved_clean.extend(intersect_ranges(&orig_before.clean_speech, removed_spans));
+        }
+        if let Some(sp) = meeting.speaker_mut(sp_id) {
+            sp.clean_speech = subtract_ranges(&sp.clean_speech, removed_spans);
+            let lost = lost_talk_by_speaker.get(&sp_id).copied().unwrap_or(0.0);
+            sp.talk_s = (sp.talk_s - lost).max(0.0);
+            if centroid_is_contaminated(sp.centroid.as_ref(), removed_spans) {
+                drop_contaminated_identity(sp);
+                speakers_to_reembed.insert(sp_id);
+            }
+        }
+    }
+    if let Some(kept) = meeting.speaker_mut(kept_shown) {
+        let mut combined = std::mem::take(&mut kept.clean_speech);
+        combined.extend(carved_clean);
+        kept.clean_speech = merge_ranges(combined);
+        kept.talk_s += gained_talk_s;
+        if kept.centroid.is_none() {
+            speakers_to_reembed.insert(kept_shown);
+        }
+    }
+
+    // Harmonize line corrections: the moved line takes the kept line's.
+    let before_utterance_people = meeting.utterance_people.clone();
+    let mut added_lines: Vec<UtterancePerson> = Vec::new();
+    let mut overrides_changed = false;
+    if moved_person != kept_person {
+        let mut overridden: BTreeSet<u64> = BTreeSet::new();
+        meeting.utterance_people.retain(|up| {
+            if moved_fps.iter().any(|fp| utterance_matches_fp(up, fp)) {
+                overridden.extend(up.live_decision);
+                false
+            } else {
+                true
+            }
+        });
+        overridden.extend(
+            meeting
+                .live_attributions
+                .iter()
+                .filter(|a| super::attribution::claims_any_line(a, &moved_fps))
+                .map(|a| a.decision),
+        );
+        for a in &mut meeting.live_attributions {
+            if overridden.contains(&a.decision) && !a.user_override {
+                a.user_override = true;
+                overrides_changed = true;
+            }
+        }
+        if let Some(person) = &kept_person {
+            let at = schema::now();
+            for fp in &moved_fps {
+                added_lines.push(UtterancePerson {
+                    track: fp.track.clone(),
+                    start: fp.start,
+                    end: fp.end,
+                    text_sha256: fp.text_sha256.clone(),
+                    person_id: person.clone(),
+                    at,
+                    live_decision: None,
+                });
+            }
+            meeting.utterance_people.extend(added_lines.iter().cloned());
+        }
+        meeting.utterance_people.sort_by(|a, b| {
+            a.start
+                .total_cmp(&b.start)
+                .then(a.track.cmp(&b.track))
+                .then(a.end.total_cmp(&b.end))
+        });
+        if overrides_changed {
+            live_identity::refresh_review_notes(&mut meeting, &super::person_names(&lib)?);
+        }
+    }
+
+    // Remove previous speakers left with nothing at all.
+    let mut speaker_removed = false;
+    for &sp_id in removed_by_speaker.keys() {
+        if speaker_is_removable(&meeting, sp_id) {
+            meeting.speakers.retain(|s| s.id != sp_id);
+            speakers_to_reembed.remove(&sp_id);
+            speaker_removed |= sp_id == moved_shown;
+        }
+    }
+    if let Err(why) = super::check_overlay(&meeting, None) {
+        return Err(Error::InvalidInput(format!(
+            "merging these lines would break the speaker groups: {why}"
+        )));
+    }
+
+    live_speaker::line_evidence_changed(tx, &mut meeting)?;
+    let revision = TranscriptRevision::capture(&meeting)?;
+    withdraw_line_samples(tx, &before_utterance_people, &meeting, Some(&revision))?;
+
+    // Withdraw voiceprints learned from the moved speech from the previous speakers' people.
+    let all_removed: Vec<(f64, f64)> = removed_by_speaker.values().flatten().copied().collect();
+    let mut voiceprints_withdrawn = 0usize;
+    let mut reconfirm_speakers: BTreeSet<(SpeakerId, PersonId)> = BTreeSet::new();
+    // Only a merge that moves audio between speakers can contaminate samples.
+    for &sp_id in candidate_speakers.iter().filter(|_| !reassigned.is_empty()) {
+        let Some(before_sp) = before_meeting.speaker(sp_id) else {
+            continue;
+        };
+        let Some(person_id) = before_sp.named_person() else {
+            continue;
+        };
+        let auto_id = unique_weak_sample_id(&before_meeting, sp_id, person_id)?;
+        let mut prints = lib.load_voiceprints(person_id)?;
+        let mut removed_ids = BTreeSet::new();
+        let mut affected_models = BTreeSet::new();
+        prints.embeddings.retain(|vp| {
+            let contaminated = sample_of_speaker(vp, &before_meeting, sp_id, auto_id.as_ref())
+                && (vp.source.ranges.is_empty()
+                    || ranges_overlap_any(vp.source.audio_ranges(), &all_removed));
+            if contaminated {
+                removed_ids.insert(vp.id.clone());
+                affected_models.insert(vp.model.clone());
+            }
+            !contaminated
+        });
+        if !removed_ids.is_empty() {
+            voiceprints_withdrawn += removed_ids.len();
+            for m in affected_models {
+                learning::request_for_publication(tx, &m, &revision)?;
+            }
+            tx.save_voiceprints(&prints)?;
+            identity_checks::clear_sample_kept_checks(tx, person_id, &removed_ids)?;
+            if let Some(after_sp) = meeting.speaker(sp_id)
+                && after_sp.assignment == Assignment::Confirmed
+                && let Some(pid) = after_sp.named_person()
+            {
+                reconfirm_speakers.insert((sp_id, pid.clone()));
+            }
+        }
+    }
+    // A confirmed kept speaker learns from the newly joined clean audio.
+    if !reassigned.is_empty()
+        && let Some(kept) = meeting.speaker(kept_shown)
+        && kept.assignment == Assignment::Confirmed
+        && let Some(pid) = kept.named_person()
+    {
+        reconfirm_speakers.insert((kept_shown, pid.clone()));
+    }
+
+    meeting.set_generated_stale();
+    save_and_index(tx, index, &mut meeting)?;
+
+    let mut reembed_queued = false;
+    let audio_available = meeting
+        .recording
+        .as_ref()
+        .is_some_and(|r| r.state == RecordingState::Available);
+    if audio_available {
+        let queue = Queue::open(tx.root())?;
+        let mut deferred_reconfirm = BTreeMap::new();
+        let mut immediate_reconfirm = Vec::new();
+        for (sp_id, pid) in reconfirm_speakers {
+            if meeting.speaker(sp_id).is_none() {
+                continue;
+            }
+            let shown = effective_speaker(&meeting, sp_id);
+            if shown != sp_id && group_of(&meeting, sp_id).is_some() {
+                continue;
+            }
+            if speakers_to_reembed.contains(&sp_id) {
+                let fence = live_identity::forget_fence(&lib, pid.as_str())?;
+                deferred_reconfirm.insert(sp_id, (pid, fence));
+            } else {
+                immediate_reconfirm.push((sp_id, pid));
+            }
+        }
+        if !speakers_to_reembed.is_empty() {
+            let mut forget_fences = BTreeMap::new();
+            for &sp_id in &speakers_to_reembed {
+                if let Some(pid) = meeting.speaker(sp_id).and_then(Speaker::named_person) {
+                    let fence = live_identity::forget_fence(&lib, pid.as_str())?;
+                    forget_fences.insert(sp_id, (pid.clone(), fence));
+                }
+            }
+            let input = SpeakerCentroidsInput {
+                meeting_id: meeting.id.clone(),
+                model: model.to_owned(),
+                speaker_namespace: meeting.speaker_namespace.clone(),
+                speakers: speakers_to_reembed.into_iter().collect(),
+                forget_fences,
+                person_forget_fences: live_identity::forget_fences(&lib)?,
+                reconfirm_speakers: deferred_reconfirm,
+            };
+            let value = serde_json::to_value(&input)
+                .map_err(|e| Error::Internal(format!("speaker centroids input: {e}")))?;
+            let key = format!("{}/centroids/{:032x}", meeting.id, rand::random::<u128>());
+            queue.enqueue_confirmation(tx, &key, value, &revision)?;
+            reembed_queued = true;
+        }
+        for (sp_id, pid) in immediate_reconfirm {
+            let key = reconfirm_job_key(&meeting.id, sp_id, &pid, model);
+            queue.enqueue_confirmation(
+                tx,
+                &key,
+                serde_json::json!({
+                    "meeting_id": meeting.id,
+                    "speaker_id": sp_id,
+                    "person_id": pid,
+                    "model": model,
+                }),
+                &revision,
+            )?;
+            reembed_queued = true;
+        }
+        if !added_lines.is_empty() {
+            reembed_queued |= queue_line_confirmations(tx, &meeting, model, added_lines.iter())?;
+        }
+    }
+
+    Ok(MergeLinesOutcome {
+        meeting_id: meeting.id,
+        speaker: kept_shown,
+        moved_segment_ids,
+        previous_speaker: moved_shown,
+        speaker_removed,
         voiceprints_withdrawn,
         reembed_queued,
     })
@@ -3221,6 +3870,435 @@ mod tests {
             lib.load_meeting(&m.id)
                 .unwrap()
                 .speaker(split_out.new_speaker)
+                .is_none()
+        );
+    }
+
+    // ---- merging adjacent lines ----
+
+    fn available_recording() -> schema::Recording {
+        schema::Recording {
+            state: RecordingState::Available,
+            handling: schema::Handling::Copy,
+            path: "audio.wav".into(),
+            original_path: None,
+            sha256: "aa".repeat(32),
+            bytes: 100,
+            source_sha256: None,
+            sources: Vec::new(),
+            retention_override: None,
+            delete_after: None,
+        }
+    }
+
+    fn merge_library(
+        m: &Meeting,
+        people: &[&schema::Person],
+    ) -> (tempfile::TempDir, crate::Library) {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = crate::Library::open(tmp.path()).unwrap();
+        lib.write(|tx| {
+            for person in people {
+                tx.save_person(person)?;
+            }
+            tx.create_meeting_dir(m)?;
+            tx.save_meeting(m)?;
+            Index::rebuild(tx)?;
+            Ok(())
+        })
+        .unwrap();
+        (tmp, lib)
+    }
+
+    fn recorded_merge(
+        lib: &crate::Library,
+        meeting: &MeetingId,
+        spec: &MergeLinesSpec,
+    ) -> (MergeLinesOutcome, ReviewEdit) {
+        let (outcome, edit) = super::super::with_index(lib, |tx, idx| {
+            super::super::record_review_edit(tx, idx, "nemo-titanet-large", |tx, idx| {
+                merge_transcript_lines(tx, idx, meeting, spec, "nemo-titanet-large")
+            })
+        })
+        .unwrap();
+        (outcome, edit.expect("a merge leaves an Undo receipt"))
+    }
+
+    use super::super::ReviewEdit;
+
+    /// Segments, line corrections and the speakers' evidence: what Undo restores.
+    fn evidence(m: &Meeting) -> String {
+        let speakers: Vec<_> = m
+            .speakers
+            .iter()
+            .map(|s| {
+                (
+                    s.id,
+                    s.talk_s.to_bits(),
+                    s.clean_speech.clone(),
+                    s.centroid.is_some(),
+                )
+            })
+            .collect();
+        format!("{:?}\n{:?}\n{speakers:?}", m.segments, m.utterance_people)
+    }
+
+    fn queued_centroid_speakers(lib: &crate::Library) -> BTreeSet<SpeakerId> {
+        crate::queue::Queue::open(lib.root())
+            .unwrap()
+            .list(crate::queue::CONFIRM_KIND)
+            .unwrap()
+            .iter()
+            .filter(|j| j.key.contains("/centroids/"))
+            .filter_map(|j| serde_json::from_value::<SpeakerCentroidsInput>(j.input.clone()).ok())
+            .flat_map(|input| input.speakers)
+            .collect()
+    }
+
+    #[test]
+    fn merge_reassigns_without_touching_segments_removes_emptied_speaker_and_undo_restores_it() {
+        let mut m = test_meeting();
+        m.recording = Some(available_recording());
+        let (_tmp, lib) = merge_library(&m, &[]);
+        let spec = plan_line_merge(&m, &[0], MergeKeep::First).unwrap();
+        assert_eq!(spec.first.len(), 2);
+        assert_eq!(spec.second.len(), 1);
+
+        let (outcome, mut edit) = recorded_merge(&lib, &m.id, &spec);
+        assert_eq!(outcome.speaker, sid(1));
+        assert_eq!(outcome.previous_speaker, sid(2));
+        assert_eq!(outcome.moved_segment_ids, vec![2]);
+        assert!(outcome.speaker_removed);
+        assert!(
+            !outcome.reembed_queued,
+            "S1 keeps its centroid; nothing to rebuild"
+        );
+
+        let merged = lib.load_meeting(&m.id).unwrap();
+        // Segments are reassigned, never rewritten or dropped.
+        assert_eq!(merged.segments.len(), 3);
+        for (before, after) in m.segments.iter().zip(&merged.segments) {
+            let mut expected = before.clone();
+            if before.id == 2 {
+                expected.speaker = Some(sid(1));
+            }
+            assert_eq!(*after, expected);
+        }
+        assert_eq!(merged.speakers.len(), 1);
+        let s1 = merged.speaker(sid(1)).unwrap();
+        assert!((s1.talk_s - 13.0).abs() < 1e-9);
+        assert_eq!(
+            s1.clean_speech,
+            vec![[1.0, 9.0], [12.0, 14.0], [15.0, 18.0]]
+        );
+        assert_eq!(chronological_line_runs(&merged, false).len(), 1);
+        // The core op never queues search vectors; its caller does.
+        let queue = crate::queue::Queue::open(lib.root()).unwrap();
+        assert!(queue.list(crate::queue::VECTORS_KIND).unwrap().is_empty());
+
+        edit.replay(&lib, false).unwrap();
+        let undone = lib.load_meeting(&m.id).unwrap();
+        assert_eq!(evidence(&undone), evidence(&m));
+        assert_eq!(undone.speakers.len(), 2);
+        assert_eq!(
+            undone.speaker(sid(2)).unwrap().clean_speech,
+            vec![[15.0, 18.0]]
+        );
+        assert!(
+            queued_centroid_speakers(&lib).contains(&sid(2)),
+            "Undo restores S2 without a centroid and must schedule re-embedding"
+        );
+
+        edit.replay(&lib, true).unwrap();
+        let redone = lib.load_meeting(&m.id).unwrap();
+        assert_eq!(evidence(&redone), evidence(&merged));
+        assert!(redone.speaker(sid(2)).is_none());
+    }
+
+    #[test]
+    fn merge_into_the_later_speaker_withdraws_contaminated_voiceprints_and_undo_returns_them() {
+        let mut m = test_meeting();
+        m.recording = Some(available_recording());
+        let ana = schema::Person::new(pid("p-a1a1a1"), "Ana Example");
+        m.speakers[0].person_id = Some(ana.id.clone());
+        m.speakers[0].assignment = Assignment::Confirmed;
+        let mut prints = schema::Voiceprints::empty(ana.id.clone());
+        for (id, from, to) in [("vp-a", 1.0_f32, 9.0_f32), ("vp-b", 12.0, 14.0)] {
+            prints.embeddings.push(Voiceprint {
+                id: id.into(),
+                model: "nemo-titanet-large".into(),
+                dim: 2,
+                vector_b64: schema::encode_vector(&[0.6, 0.8]),
+                source: schema::VoiceprintSource {
+                    kind: VoiceprintKind::Confirmation,
+                    meeting_id: Some(m.id.clone()),
+                    sha256: Some("aa".repeat(32)),
+                    start: f64::from(from),
+                    end: f64::from(to),
+                    ranges: vec![[from, to]],
+                    speaker_id: Some(sid(1)),
+                    speaker_namespace: String::new(),
+                    line: None,
+                },
+                device: None,
+                strength: Strength::Confirmed,
+                created_at: schema::now(),
+            });
+        }
+        let (_tmp, lib) = merge_library(&m, &[&ana]);
+        lib.write(|tx| tx.save_voiceprints(&prints)).unwrap();
+
+        // Ana's two lines join the later speaker's line.
+        let spec = plan_line_merge(&m, &[0], MergeKeep::Second).unwrap();
+        let (outcome, mut edit) = recorded_merge(&lib, &m.id, &spec);
+        assert_eq!(outcome.speaker, sid(2));
+        assert_eq!(outcome.moved_segment_ids, vec![0, 1]);
+        assert_eq!(outcome.voiceprints_withdrawn, 2);
+        assert!(outcome.reembed_queued);
+        assert!(
+            !outcome.speaker_removed,
+            "a confirmed speaker is a decision and is never removed"
+        );
+
+        let merged = lib.load_meeting(&m.id).unwrap();
+        let s1 = merged.speaker(sid(1)).unwrap();
+        assert_eq!(s1.assignment, Assignment::Confirmed);
+        assert!(s1.centroid.is_none());
+        assert!(s1.clean_speech.is_empty());
+        assert!(s1.talk_s.abs() < 1e-9);
+        assert!(lib.load_voiceprints(&ana.id).unwrap().embeddings.is_empty());
+        assert!(queued_centroid_speakers(&lib).contains(&sid(1)));
+
+        edit.replay(&lib, false).unwrap();
+        assert_eq!(lib.load_voiceprints(&ana.id).unwrap().embeddings.len(), 2);
+        assert_eq!(evidence(&lib.load_meeting(&m.id).unwrap()), evidence(&m));
+        edit.replay(&lib, true).unwrap();
+        assert!(lib.load_voiceprints(&ana.id).unwrap().embeddings.is_empty());
+    }
+
+    #[test]
+    fn merge_refuses_unsafe_requests_and_leaves_the_meeting_untouched() {
+        let mut m = test_meeting();
+        m.segments[1].speaker = Some(sid(2));
+        m.segments[2].speaker = Some(sid(1));
+        m.segments[0].words.clear();
+        let (_tmp, lib) = merge_library(&m, &[]);
+        let before = lib.load_meeting(&m.id).unwrap();
+        let try_merge = |spec: &MergeLinesSpec| {
+            super::super::with_index(&lib, |tx, idx| {
+                merge_transcript_lines(tx, idx, &m.id, spec, "nemo-titanet-large")
+            })
+            .unwrap_err()
+        };
+        let good = plan_line_merge(&m, &[0], MergeKeep::First).unwrap();
+        assert_eq!(good.first.len(), 1);
+
+        // Non-adjacent lines: S1 [0] and S1 [2] have S2 between them.
+        let mut far = good.clone();
+        far.second = vec![segment_fingerprint(&m.segments[2])];
+        assert!(try_merge(&far).to_string().contains("adjacent"));
+
+        // A displayed line must be given complete.
+        let mut partial = good.clone();
+        partial.second.clear();
+        assert!(try_merge(&partial).to_string().contains("Give both lines"));
+        let mut stale_text = good.clone();
+        stale_text.second[0].text_sha256 = "00".repeat(32);
+        assert!(try_merge(&stale_text).to_string().contains("changed"));
+
+        // Wrong expectation of the line corrections.
+        let mut person = good.clone();
+        person.second_person = Some(pid("p-b2b2b2"));
+        assert!(try_merge(&person).to_string().contains("changed"));
+
+        // Stale speaker fence or revision.
+        let mut fence = good.clone();
+        fence.fence = Some(SpeakerFence {
+            speaker_namespace: m.speaker_namespace.clone(),
+            grouping_revision: "other".into(),
+        });
+        assert_eq!(try_merge(&fence).code(), "speakers_regrouped");
+        let mut revision = good.clone();
+        revision.speaker_revisions.insert(sid(2), "stale".into());
+        assert_eq!(try_merge(&revision).code(), "speaker_changed");
+
+        assert_eq!(lib.load_meeting(&m.id).unwrap(), before);
+
+        // Overlapping speech.
+        let mut overlap = m.clone();
+        overlap.segments[1].speech_overlap = vec![[12.0, 13.0]];
+        lib.write(|tx| tx.save_meeting(&overlap)).unwrap();
+        let spec = plan_line_merge(&overlap, &[0], MergeKeep::First).unwrap();
+        assert!(try_merge(&spec).to_string().contains("Overlapping"));
+
+        // Speakers on different audio tracks.
+        let mut tracks = m.clone();
+        tracks.speakers[1].track = "t1".into();
+        tracks.segments[1].track = "t1".into();
+        lib.write(|tx| tx.save_meeting(&tracks)).unwrap();
+        let spec = plan_line_merge(&tracks, &[0], MergeKeep::First).unwrap();
+        assert!(try_merge(&spec).to_string().contains("audio tracks"));
+
+        // No line follows the last one.
+        assert!(plan_line_merge(&m, &[2], MergeKeep::First).is_err());
+    }
+
+    #[test]
+    fn merge_harmonizes_line_corrections_and_undo_restores_them() {
+        let mut m = test_meeting();
+        m.recording = Some(available_recording());
+        let bob = schema::Person::new(pid("p-b2b2b2"), "Bruno Example");
+        let (_tmp, lib) = merge_library(&m, &[&bob]);
+        let fp2 = segment_fingerprint(&m.segments[2]);
+        super::super::with_index(&lib, |tx, idx| {
+            super::super::set_utterance_people(
+                tx,
+                idx,
+                &m.id,
+                &[fp2],
+                Some(bob.id.as_str()),
+                "nemo-titanet-large",
+            )
+        })
+        .unwrap();
+        let attributed = lib.load_meeting(&m.id).unwrap();
+        assert_eq!(attributed.utterance_people.len(), 1);
+
+        // Keeping the earlier line drops the later line's correction.
+        let spec = plan_line_merge(&attributed, &[0], MergeKeep::First).unwrap();
+        assert_eq!(spec.second_person.as_ref(), Some(&bob.id));
+        let (_, mut edit) = recorded_merge(&lib, &m.id, &spec);
+        let merged = lib.load_meeting(&m.id).unwrap();
+        assert!(merged.utterance_people.is_empty());
+        assert_eq!(chronological_line_runs(&merged, false).len(), 1);
+        edit.replay(&lib, false).unwrap();
+        assert_eq!(
+            evidence(&lib.load_meeting(&m.id).unwrap()),
+            evidence(&attributed)
+        );
+
+        // Keeping the later line gives the earlier segments its correction.
+        let spec = plan_line_merge(&attributed, &[0], MergeKeep::Second).unwrap();
+        let (outcome, mut edit) = recorded_merge(&lib, &m.id, &spec);
+        assert_eq!(outcome.moved_segment_ids, vec![0, 1]);
+        let merged = lib.load_meeting(&m.id).unwrap();
+        assert_eq!(merged.utterance_people.len(), 3);
+        assert!(
+            merged
+                .utterance_people
+                .iter()
+                .all(|up| up.person_id == bob.id)
+        );
+        let runs = chronological_line_runs(&merged, false);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].len(), 3);
+        edit.replay(&lib, false).unwrap();
+        assert_eq!(
+            evidence(&lib.load_meeting(&m.id).unwrap()),
+            evidence(&attributed)
+        );
+        edit.replay(&lib, true).unwrap();
+        assert_eq!(
+            evidence(&lib.load_meeting(&m.id).unwrap()),
+            evidence(&merged)
+        );
+    }
+
+    #[test]
+    fn merge_keeps_an_emptied_speaker_that_something_still_refers_to() {
+        let mut m = test_meeting();
+        m.not_same = vec![[sid(1), sid(2)]];
+        let (_tmp, lib) = merge_library(&m, &[]);
+        let spec = plan_line_merge(&m, &[0], MergeKeep::First).unwrap();
+        let (outcome, _) = recorded_merge(&lib, &m.id, &spec);
+        assert!(!outcome.speaker_removed);
+        let merged = lib.load_meeting(&m.id).unwrap();
+        let s2 = merged.speaker(sid(2)).expect("`not_same` still names S2");
+        assert!(s2.talk_s.abs() < 1e-9);
+        assert_eq!(merged.not_same, m.not_same);
+    }
+
+    #[test]
+    fn edit_split_merge_chain_undoes_and_redoes_step_by_step() {
+        let mut m = test_meeting();
+        m.recording = Some(available_recording());
+        let (_tmp, lib) = merge_library(&m, &[]);
+        let model = "nemo-titanet-large";
+        let mut states = vec![evidence(&m)];
+        let mut edits = Vec::new();
+
+        // 1. Correct a word.
+        let edit_spec = vec![SegmentTextEdit {
+            fingerprint: segment_fingerprint(&m.segments[0]),
+            text: "Sim, concordo. Beleza, vou enviar amanhã.".into(),
+        }];
+        let (_, edit) = super::super::with_index(&lib, |tx, idx| {
+            super::super::record_review_edit(tx, idx, model, |tx, idx| {
+                edit_transcript_text(tx, idx, &m.id, &edit_spec, None, Some(model))
+            })
+        })
+        .unwrap();
+        edits.push(edit.expect("edit receipt"));
+        let edited = lib.load_meeting(&m.id).unwrap();
+        states.push(evidence(&edited));
+
+        // 2. Split after the second word into a new speaker.
+        let split_spec = plan_line_split(&edited, &[0], 2, SplitSpeakerTarget::NewSpeaker).unwrap();
+        let (split, edit) = super::super::with_index(&lib, |tx, idx| {
+            super::super::record_review_edit(tx, idx, model, |tx, idx| {
+                split_transcript_line(tx, idx, &m.id, &split_spec, model)
+            })
+        })
+        .unwrap();
+        edits.push(edit.expect("split receipt"));
+        let split_meeting = lib.load_meeting(&m.id).unwrap();
+        states.push(evidence(&split_meeting));
+        assert!(split_meeting.speaker(split.new_speaker).is_some());
+
+        // 3. Merge the halves back under the first speaker.
+        let merge_spec = plan_line_merge(&split_meeting, &[0], MergeKeep::First).unwrap();
+        assert_eq!(merge_spec.second.len(), 1);
+        let (merged, edit) = super::super::with_index(&lib, |tx, idx| {
+            super::super::record_review_edit(tx, idx, model, |tx, idx| {
+                merge_transcript_lines(tx, idx, &m.id, &merge_spec, model)
+            })
+        })
+        .unwrap();
+        edits.push(edit.expect("merge receipt"));
+        assert!(merged.speaker_removed);
+        assert_eq!(merged.previous_speaker, split.new_speaker);
+        let merged_meeting = lib.load_meeting(&m.id).unwrap();
+        states.push(evidence(&merged_meeting));
+        assert!(merged_meeting.speaker(split.new_speaker).is_none());
+        // Two segments of the original line stay two segments: nothing was joined.
+        assert_eq!(merged_meeting.segments.len(), 4);
+        assert_eq!(merged_meeting.segments[0].text, "Sim, concordo.");
+        assert_eq!(
+            merged_meeting.segments[1].text,
+            "Beleza, vou enviar amanhã."
+        );
+        assert_eq!(merged_meeting.segments[1].speaker, Some(sid(1)));
+
+        // Undo all three, newest first; each step lands on the saved state.
+        for step in (0..3).rev() {
+            edits[step].replay(&lib, false).unwrap();
+            assert_eq!(evidence(&lib.load_meeting(&m.id).unwrap()), states[step]);
+            if step == 2 {
+                assert!(queued_centroid_speakers(&lib).contains(&split.new_speaker));
+            }
+        }
+        // Redo them in order.
+        for step in 0..3 {
+            edits[step].replay(&lib, true).unwrap();
+            assert_eq!(
+                evidence(&lib.load_meeting(&m.id).unwrap()),
+                states[step + 1]
+            );
+        }
+        assert!(
+            lib.load_meeting(&m.id)
+                .unwrap()
+                .speaker(split.new_speaker)
                 .is_none()
         );
     }

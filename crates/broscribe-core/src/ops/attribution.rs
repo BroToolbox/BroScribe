@@ -678,7 +678,10 @@ pub fn dismiss_live_review(
 /// Whether live record `a` names someone over one of `lines`: its mapped
 /// range overlaps the line on the same track beyond rounding. A clear, a
 /// forgotten record or an unmapped range claims nothing.
-fn claims_any_line(a: &live_identity::LiveAttribution, lines: &[SegmentFingerprint]) -> bool {
+pub(super) fn claims_any_line(
+    a: &live_identity::LiveAttribution,
+    lines: &[SegmentFingerprint],
+) -> bool {
     if a.action == LiveAction::Clear || a.person_id.is_none() {
         return false;
     }
