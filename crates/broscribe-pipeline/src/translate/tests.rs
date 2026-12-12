@@ -1005,3 +1005,85 @@ fn loopback_http_allows_metadata_edits_and_blocks_consent_or_segment_changes() {
         assert!(fx.lib.load_meeting(&id).unwrap().translations.is_empty());
     }
 }
+
+#[test]
+fn published_translation_completes_index_repair_on_retry_without_re_calling_provider() {
+    let fx = Fixture::new();
+    let id = basic(&fx);
+    let job = enqueue(&fx, &id, "es").unwrap();
+    let queue = Queue::open(fx.lib.root()).unwrap();
+    let queued = queue.get(&job).unwrap();
+    let expected_run = queued.generation_run.clone().unwrap();
+
+    // Back up the valid SQLite index (including WAL/SHM files) and corrupt
+    // its header while keeping `broscribe.sqlite` a regular file, so canonical
+    // `save_meeting` lands in `meeting.json` while `Index::open` fails during
+    // `publish`.
+    let index_path = Index::path(fx.lib.root());
+    let index_files: Vec<_> = [
+        "broscribe.sqlite",
+        "broscribe.sqlite-wal",
+        "broscribe.sqlite-shm",
+    ]
+    .into_iter()
+    .map(|name| {
+        let p = index_path.with_file_name(name);
+        let bytes = std::fs::read(&p).ok();
+        (p, bytes)
+    })
+    .collect();
+    for (p, _) in &index_files[1..] {
+        let _ = std::fs::remove_file(p);
+    }
+    std::fs::write(&index_path, b"not-a-sqlite-db").unwrap();
+
+    let llm = Echo::new();
+    let (out1, lease1) = run_job(&fx, &job, &llm);
+    assert!(out1.is_err());
+    assert_eq!(llm.inner.prompts().len(), 1);
+    lease1
+        .fail(&fx.lib, "simulated index update failure")
+        .unwrap();
+    lease1.release(&fx.lib).unwrap();
+
+    let after_fail = fx.lib.load_meeting(&id).unwrap();
+    assert!(after_fail.translations.contains_key("es"));
+    assert_eq!(
+        after_fail.published_generation_runs.get(job.as_str()),
+        Some(&expected_run)
+    );
+    assert_eq!(queue.get(&job).unwrap().state, JobState::Failed);
+
+    // Restore the index (behind the newly saved translation, still listed in
+    // `.index/pending.json`) and claim the failed retryable job immediately.
+    // With no consented provider configured in `fx.input`, retry must still
+    // repair the index locally and finish without calling any provider.
+    for (p, bytes) in &index_files {
+        match bytes {
+            Some(data) => std::fs::write(p, data).unwrap(),
+            None => {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+    assert!(!Index::health(fx.lib.root()).unwrap().is_current());
+    let secrets = broscribe_platform::fakes::FakeSecretStore::default();
+    let lease2 = queue.claim(&fx.lib, &job, &fx.probe).unwrap().unwrap();
+    let inp2 = parse_job_input(&lease2.claimed_job().input).unwrap();
+    let out2 = run_translate_job(
+        &fx.env(),
+        &lease2.claimed_job().input,
+        &fx.input,
+        &secrets,
+        Some(&lease2),
+    )
+    .unwrap();
+    lease2.release(&fx.lib).unwrap();
+
+    assert_eq!(out2.chunks, 0);
+    assert_eq!(out2.segments, 3);
+    assert_eq!(out2.provider, inp2.provider);
+    assert_eq!(llm.inner.prompts().len(), 1);
+    assert_eq!(queue.get(&job).unwrap().state, JobState::Done);
+    assert!(Index::health(fx.lib.root()).unwrap().is_current());
+}

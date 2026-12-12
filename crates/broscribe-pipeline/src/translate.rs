@@ -45,7 +45,7 @@ use broscribe_core::queue::{
 };
 use broscribe_core::schema::{self, Meeting, TranscriptTranslation, TranslatedSegment, sha256_hex};
 use broscribe_core::translation::{normalize_lang, source_fingerprint};
-use broscribe_core::{Error, MeetingId, Result, WriteTx};
+use broscribe_core::{Error, Library, MeetingId, Result, WriteTx};
 use broscribe_models::llm::detect::SearchPaths;
 use broscribe_models::llm::{
     Attempt, DEFAULT_TIMEOUT, LlmProvider, ProviderRegistry, TranslationExpectation,
@@ -309,6 +309,60 @@ pub fn run_translate_job(
     )
 }
 
+/// When a worker retry claims a translation whose canonical publication already
+/// landed in `meeting.json`, repair only the derived search index and finish the
+/// queue job without calling any provider again.
+fn finish_already_published(
+    lib: &Library,
+    input: &TranslateJobInput,
+    lease: Option<&LeaseHandle>,
+) -> Result<Option<TranslateOutcome>> {
+    let Some(lease) = lease else {
+        return Ok(None);
+    };
+    let job = lease.claimed_job();
+    let Some(run) = job.generation_run.as_deref() else {
+        return Ok(None);
+    };
+    let meeting = lib.load_meeting(&input.meeting_id)?;
+    let published = meeting
+        .published_generation_runs
+        .get(job.id.as_str())
+        .is_some_and(|saved| saved == run);
+    if !published {
+        return Ok(None);
+    }
+    let current = publish(lib, Some(lease), |tx| {
+        let current = tx.library().load_meeting(&input.meeting_id)?;
+        if !current
+            .published_generation_runs
+            .get(job.id.as_str())
+            .is_some_and(|saved| saved == run)
+        {
+            return Err(Error::Internal(
+                "generation publication receipt disappeared".into(),
+            ));
+        }
+        let dir = tx.library().meeting_dir(&input.meeting_id)?;
+        Index::repair_meeting(tx, &current, &dir)?;
+        Ok(current)
+    })?;
+    let (provider, model, segments) = match current.translations.get(&input.lang) {
+        Some(t) => (t.provider.clone(), t.model.clone(), t.segments.len()),
+        None => (input.provider.clone(), input.model.clone(), 0),
+    };
+    Ok(Some(TranslateOutcome {
+        meeting_id: input.meeting_id.clone(),
+        lang: input.lang.clone(),
+        provider,
+        model,
+        chunks: 0,
+        segments,
+        issues: Vec::new(),
+        attempts: Vec::new(),
+    }))
+}
+
 /// Opens exactly the pinned provider and runs [`translate_published`].
 #[allow(clippy::too_many_arguments)]
 fn run_with_providers(
@@ -321,6 +375,9 @@ fn run_with_providers(
     lease: Option<&LeaseHandle>,
     cancelled: Option<&AtomicBool>,
 ) -> Result<TranslateOutcome> {
+    if let Some(done) = finish_already_published(env.lib, input, lease)? {
+        return Ok(done);
+    }
     let only = Some(input.provider.as_str());
     let expected = input.provider_confirmation.as_deref();
     require_job_confirmation(config, registry, only, expected)?;
@@ -521,6 +578,9 @@ fn translate_published(
         _ => Ok(()),
     };
     go_on()?;
+    if let Some(done) = finish_already_published(env.lib, input, lease)? {
+        return Ok(done);
+    }
     let meeting = env.lib.load_meeting(meeting_id)?;
     // The transcript this job was requested for, before anything is sent.
     if source_fingerprint(&meeting) != input.source_fingerprint {

@@ -459,8 +459,11 @@ fn retry(
     }
     let input = |key| job.input.get(key).and_then(serde_json::Value::as_str);
     let id = meeting.map(|m| m.id.as_str());
-    // One argument (`--to=<lang>`), so a tag never reads as an option.
+    // One argument per value (`--to=<lang>`, etc.), so values starting with `-`
+    // or matching global flags never read as options.
     let to_arg;
+    let provider_arg;
+    let expect_arg;
     let mut args = match job.kind.as_str() {
         RECORD_FINAL_KIND if state == ActivityState::Failed => {
             let session = input("session_id")
@@ -490,10 +493,12 @@ fn retry(
             );
             let mut args = vec!["transcript", "translate", id?, &to_arg, "--queue"];
             if let Some(provider) = input("provider") {
-                args.extend(["--provider", provider]);
+                provider_arg = format!("--provider={provider}");
+                args.push(&provider_arg);
             }
             if let Some(expected) = input("provider_confirmation") {
-                args.extend(["--expect-providers", expected]);
+                expect_arg = format!("--expect-providers={expected}");
+                args.push(&expect_arg);
             }
             args
         }
@@ -2562,10 +2567,8 @@ mod tests {
                 "m-123abc",
                 "--to=pt-BR",
                 "--queue",
-                "--provider",
-                "synthetic",
-                "--expect-providers",
-                "synthetic-confirm",
+                "--provider=synthetic",
+                "--expect-providers=synthetic-confirm",
             ]
         );
         assert!(snap.generation_failures.contains_key(job.as_str()));
