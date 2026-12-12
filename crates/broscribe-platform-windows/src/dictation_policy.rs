@@ -19,7 +19,7 @@ pub fn delivery_state<T: Eq>(
     if password == Some(true) {
         return DeliveryOutcome::SavedOnlySecureField;
     }
-    if focused.is_none() || (focused != pinned && reason != Some(CopyReason::CopyOnlyMode)) {
+    if (focused.is_none() || focused != pinned) && reason != Some(CopyReason::CopyOnlyMode) {
         return DeliveryOutcome::Copied(CopyReason::TargetChanged);
     }
     reason
@@ -180,6 +180,16 @@ mod tests {
         assert_eq!(
             delivery_state(Some((1, 42)), None, None, None, false),
             DeliveryOutcome::Copied(CopyReason::TargetChanged)
+        );
+        assert_eq!(
+            delivery_state(
+                None::<u64>,
+                None,
+                None,
+                Some(CopyReason::CopyOnlyMode),
+                false
+            ),
+            DeliveryOutcome::Copied(CopyReason::CopyOnlyMode)
         );
     }
 
