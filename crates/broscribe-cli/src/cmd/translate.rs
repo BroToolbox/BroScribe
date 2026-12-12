@@ -17,7 +17,7 @@ use broscribe_core::queue::Queue;
 use broscribe_core::translation::normalize_lang;
 use broscribe_models::llm::ProviderRegistry;
 use broscribe_pipeline::translate::{
-    InteractiveTranslate, TranslateOutcome, enqueue_translate_request, resolve_destination,
+    InteractiveTranslate, TranslateOutcome, enqueue_translate_request, resolve_destination_for,
     run_translate_interactive,
 };
 use serde_json::json;
@@ -38,14 +38,35 @@ fn outcome_line(o: &TranslateOutcome) -> String {
     line
 }
 
-pub(crate) fn run(ctx: &mut Ctx<'_>, meeting: &str, to: &str, queue: bool) -> Result<()> {
+pub(crate) fn run(
+    ctx: &mut Ctx<'_>,
+    meeting: &str,
+    to: &str,
+    provider: Option<&str>,
+    expect_providers: Option<&str>,
+    queue: bool,
+) -> Result<()> {
     let lang = normalize_lang(to)?;
     let id = meeting_id(meeting)?;
     let config = ctx.config()?;
     let lib = ctx.library_existing(&config)?;
     // Nothing goes anywhere without consent; the run checks it again.
-    let registry = ProviderRegistry::load(ctx.data_dir())?;
-    let dest = resolve_destination(&config, &registry)?;
+    let dest = broscribe_core::confirmation::admit(expect_providers, || {
+        let registry = ProviderRegistry::load(ctx.data_dir())?;
+        resolve_destination_for(&config, &registry, provider)
+            .map(|dest| broscribe_core::confirmation::Preview {
+                token: dest.confirmation.clone(),
+                label: dest,
+            })
+            .map_err(|error| {
+                if expect_providers.is_some() {
+                    broscribe_core::confirmation::changed()
+                } else {
+                    error
+                }
+            })
+    })?
+    .label;
     ctx.note(format!(
         "Sending the transcript text (speakers only as S1, S2, …) to {}{} to translate it into {lang}.",
         dest.label,

@@ -27,8 +27,8 @@
 //!   `stale_transcript`, which is terminal (never retried), and nothing is
 //!   written. The publication happens under the library lock inside the job's
 //!   lease commit and sets only `translations[lang]`; reprocessing cancels
-//!   unfinished translation jobs and clears the translations when it takes
-//!   the meeting (`reprocess::reserve_in`).
+//!   unfinished translation jobs and clears existing translations only
+//!   when reprocessing publishes a new transcript (`reprocess`).
 //! - One queue job per (meeting, language) ([`TRANSLATE_KIND`],
 //!   `queue::translate_job_key`).
 
@@ -38,7 +38,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use broscribe_core::config::Config;
-use broscribe_core::publication::stale_transcript;
+use broscribe_core::index::Index;
+use broscribe_core::publication::stale_translation;
 use broscribe_core::queue::{
     JobId, LeaseHandle, Queue, REPROCESS_KIND, TRANSLATE_KIND as KIND, translate_job_key,
 };
@@ -50,18 +51,15 @@ use broscribe_models::llm::{
     Attempt, DEFAULT_TIMEOUT, LlmProvider, ProviderRegistry, TranslationExpectation,
     check_translation, complete_with_fallback, translation_schema,
 };
-use broscribe_models::outbound::{
-    AutoApproval, JobApproval, RequestScope, llm_confirmation, llm_provider_ids,
-};
+use broscribe_models::outbound::{JobApproval, RequestScope, llm_confirmation, llm_provider_ids};
 use broscribe_platform::SecretStore;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::Env;
 use crate::enrich::{
-    bind_generation_input, check_llm_confirmation, check_request, claim_and_run, interrupted,
-    neutralise_tags, open_llm_providers_at, publish, record_generation_publication,
-    require_job_confirmation,
+    check_llm_confirmation, check_request, claim_and_run, interrupted, neutralise_tags,
+    open_llm_providers_at, publish, record_generation_publication, require_job_confirmation,
 };
 
 /// Queue kind for transcript translations.
@@ -90,11 +88,16 @@ pub struct Destination {
     pub confirmation: String,
 }
 
-/// The first usable provider of the profile's `llm` list (or, without a
-/// list, of the consented ones) and its consent binding. Fails
-/// (`invalid_input` / `consent_required`) when none is enabled with consent.
-pub fn resolve_destination(config: &Config, registry: &ProviderRegistry) -> Result<Destination> {
-    let provider = llm_provider_ids(config, registry, None)?
+/// Resolves `only` when given, else the first usable provider of the
+/// profile's `llm` list (or, without a list, of the consented ones) and its
+/// consent binding. Fails (`invalid_input` / `consent_required`) when none is
+/// enabled with consent.
+pub fn resolve_destination_for(
+    config: &Config,
+    registry: &ProviderRegistry,
+    only: Option<&str>,
+) -> Result<Destination> {
+    let provider = llm_provider_ids(config, registry, only)?
         .into_iter()
         .next()
         .ok_or_else(|| Error::InvalidInput("no LLM provider is enabled with consent".into()))?;
@@ -113,11 +116,17 @@ pub fn resolve_destination(config: &Config, registry: &ProviderRegistry) -> Resu
     })
 }
 
+/// The first usable provider of the profile's `llm` list (or, without a
+/// list, of the consented ones) and its consent binding. Fails
+/// (`invalid_input` / `consent_required`) when none is enabled with consent.
+pub fn resolve_destination(config: &Config, registry: &ProviderRegistry) -> Result<Destination> {
+    resolve_destination_for(config, registry, None)
+}
+
 /// Input of a translation job:
-/// `{"meeting_id":"m-…","lang":"pt-BR","provider":"id","model":"optional","source_fingerprint":"…","provider_confirmation":"…","interactive":false}`
-/// plus the `transcript_revision` / `publication_revision` every generation
-/// job carries ([`bind_generation_input`]). `source_fingerprint` is the
-/// transcript's [`source_fingerprint`] when the job was requested.
+/// `{"meeting_id":"m-…","lang":"pt-BR","provider":"id","model":"optional","source_fingerprint":"…","provider_confirmation":"…","interactive":false}`.
+/// `source_fingerprint` is the transcript's [`source_fingerprint`] when the job
+/// was requested.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct TranslateJobInput {
     pub meeting_id: MeetingId,
@@ -220,10 +229,7 @@ fn request_input(
         provider_confirmation: Some(dest.confirmation.clone()),
     };
     input.check()?;
-    Ok((
-        lang,
-        bind_generation_input(tx, meeting_id, input.to_value()?)?,
-    ))
+    Ok((lang, input.to_value()?))
 }
 
 /// Enqueues an explicit translation request (`transcript translate … --queue`):
@@ -518,7 +524,7 @@ fn translate_published(
     let meeting = env.lib.load_meeting(meeting_id)?;
     // The transcript this job was requested for, before anything is sent.
     if source_fingerprint(&meeting) != input.source_fingerprint {
-        return Err(stale_transcript());
+        return Err(stale_translation());
     }
     let units = units(&meeting);
     if units.is_empty() {
@@ -526,14 +532,14 @@ fn translate_published(
             "{meeting_id} has no transcript text to translate"
         )));
     }
-    let scope = RequestScope::Transcript {
+    let scope = RequestScope::Translation {
         library: env.lib,
         snapshot: &meeting,
+        source_fingerprint: &input.source_fingerprint,
         job: lease.map(|lease| JobApproval {
             lease,
             input: &lease.claimed_job().input,
         }),
-        auto: AutoApproval::Manual,
         cancelled,
     };
     let schema = translation_schema();
@@ -613,13 +619,14 @@ fn translate_published(
         // The reprocess fence: the live transcript must still be the one
         // this job was requested for. Nothing is written otherwise.
         if source_fingerprint(&current) != input.source_fingerprint {
-            return Err(stale_transcript());
+            return Err(stale_translation());
         }
         current
             .translations
             .insert(input.lang.clone(), translation.clone());
         record_generation_publication(&mut current, lease);
         tx.save_meeting(&current)?;
+        Index::open(tx.root())?.upsert_meeting(tx, &current)?;
         Ok(())
     })?;
     Ok(TranslateOutcome {

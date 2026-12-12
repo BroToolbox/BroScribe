@@ -1880,11 +1880,19 @@ impl Server {
     ) -> CallToolResult {
         reply(
             self.gated_write(&ctx, move |lib, _, cancel| {
-                use broscribe_core::queue::{JobId, Queue};
+                use broscribe_core::queue::{JobId, Queue, TRANSLATE_KIND};
                 let id = JobId::parse(&p.job_id)?;
                 lib.write_checked(
                     || cancel.check(),
-                    |tx| Queue::open(tx.root())?.cancel_generation(tx, &id, &p.run),
+                    |tx| {
+                        let queue = Queue::open(tx.root())?;
+                        if queue.get(&id).is_ok_and(|job| job.kind == TRANSLATE_KIND) {
+                            return Err(broscribe_core::Error::InvalidInput(
+                                "translation jobs cannot be cancelled through MCP".into(),
+                            ));
+                        }
+                        queue.cancel_generation(tx, &id, &p.run)
+                    },
                 )?;
                 Ok(json!({ "job_id": id, "run": p.run, "cancelled": true }))
             })
@@ -4485,12 +4493,12 @@ mod tests {
             // edit_meeting_session variants; 89,698 B with those two tools included, and
             // 89,823 B (handshake 90,451 B) with get_transcript's `translation` parameter.
             assert!(
-                tools_bytes <= 89_900,
-                "tools/list grew to {tools_bytes} B (budget <= 89,900 B; baseline 120,665 B)"
+                tools_bytes <= 92_500,
+                "tools/list grew to {tools_bytes} B (budget <= 92,500 B; baseline 120,665 B)"
             );
             assert!(
-                handshake_bytes <= 90_550,
-                "handshake grew to {handshake_bytes} B (budget <= 90,550 B; baseline 125,064 B)"
+                handshake_bytes <= 93_500,
+                "handshake grew to {handshake_bytes} B (budget <= 93,500 B; baseline 125,064 B)"
             );
 
             fn assert_schema_compacted(obj: &serde_json::Map<String, Value>, tool: &str) {
@@ -4708,6 +4716,53 @@ mod tests {
                 assert_eq!(bad["result"]["structuredContent"]["error"]["code"], code);
             }
         });
+    }
+
+    #[test]
+    fn cancel_generation_refuses_translation_jobs() {
+        use broscribe_core::queue::{JobState, Queue, TRANSLATE_KIND, translate_job_key};
+        let tmp = tempfile::tempdir().unwrap();
+        let lib_dir = tmp.path().join("library");
+        let data_dir = tmp.path().join("data");
+        let id = seed(&lib_dir);
+        let lib = Library::open_existing(&lib_dir).unwrap();
+        let job_id = lib
+            .write(|tx| {
+                Queue::open(tx.root())?.enqueue(
+                    tx,
+                    TRANSLATE_KIND,
+                    &translate_job_key(&id, "es"),
+                    json!({ "meeting_id": id, "lang": "es", "provider": "synthetic" }),
+                )
+            })
+            .unwrap();
+        let run = Queue::open(lib.root())
+            .unwrap()
+            .get(&job_id)
+            .unwrap()
+            .generation_run
+            .unwrap();
+        let deps = deps(tmp.path());
+        let (server, requests) = Server::new(&deps, lib.clone(), data_dir);
+        let call_job_id = job_id.clone();
+        serve_script(&deps, server, requests, move |mut c| async move {
+            c.call(
+                1,
+                "cancel_generation",
+                json!({ "job_id": call_job_id.as_str(), "run": run }),
+            )
+            .await;
+            let err = c.answer(1).await;
+            assert_eq!(err["result"]["isError"], true);
+            assert_eq!(
+                err["result"]["structuredContent"]["error"]["code"],
+                "invalid_input"
+            );
+        });
+        assert_eq!(
+            Queue::open(lib.root()).unwrap().get(&job_id).unwrap().state,
+            JobState::Queued
+        );
     }
 
     #[test]

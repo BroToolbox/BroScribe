@@ -488,7 +488,14 @@ fn retry(
                 "--to={}",
                 crate::translation::normalize_lang(input("lang")?).ok()?
             );
-            vec!["transcript", "translate", id?, &to_arg, "--queue"]
+            let mut args = vec!["transcript", "translate", id?, &to_arg, "--queue"];
+            if let Some(provider) = input("provider") {
+                args.extend(["--provider", provider]);
+            }
+            if let Some(expected) = input("provider_confirmation") {
+                args.extend(["--expect-providers", expected]);
+            }
+            args
         }
         _ => return None,
     };
@@ -2518,7 +2525,12 @@ mod tests {
                     tx,
                     TRANSLATE_KIND,
                     &crate::queue::translate_job_key(&meeting.id, "pt-BR"),
-                    json!({"meeting_id": meeting.id, "lang": "pt-BR", "provider": "synthetic"}),
+                    json!({
+                        "meeting_id": meeting.id,
+                        "lang": "pt-BR",
+                        "provider": "synthetic",
+                        "provider_confirmation": "synthetic-confirm"
+                    }),
                 )
             })
             .unwrap();
@@ -2549,7 +2561,11 @@ mod tests {
                 "translate",
                 "m-123abc",
                 "--to=pt-BR",
-                "--queue"
+                "--queue",
+                "--provider",
+                "synthetic",
+                "--expect-providers",
+                "synthetic-confirm",
             ]
         );
         assert!(snap.generation_failures.contains_key(job.as_str()));

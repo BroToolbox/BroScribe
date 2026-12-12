@@ -1904,6 +1904,12 @@ pub(crate) enum TranscriptCmd {
         /// Target language: a BCP-47 tag such as pt-BR, es or zh-Hant.
         #[arg(long, value_name = "BCP47")]
         to: String,
+        /// Use only this provider (default: the profile's first usable llm provider).
+        #[arg(long, value_name = "ID")]
+        provider: Option<String>,
+        /// Require the translation destination resolved when requested.
+        #[arg(long)]
+        expect_providers: Option<String>,
         /// Queue the translation for the background worker and return its job ID.
         #[arg(long)]
         queue: bool,

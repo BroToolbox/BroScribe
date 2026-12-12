@@ -258,6 +258,13 @@ pub enum RequestScope<'a> {
         auto: AutoApproval<'a>,
         cancelled: Option<&'a AtomicBool>,
     },
+    Translation {
+        library: &'a Library,
+        snapshot: &'a Meeting,
+        source_fingerprint: &'a str,
+        job: Option<JobApproval<'a>>,
+        cancelled: Option<&'a AtomicBool>,
+    },
 }
 
 fn denied(message: &str) -> Error {
@@ -281,12 +288,11 @@ fn check_job(tx: &broscribe_core::WriteTx<'_>, job: &Option<JobApproval<'_>>) ->
 
 impl RequestScope<'_> {
     pub(crate) fn check_cancelled(&self) -> Result<()> {
-        if let Self::Transcript {
-            cancelled: Some(flag),
-            ..
-        } = self
-            && flag.load(Ordering::SeqCst)
-        {
+        let cancelled = match self {
+            Self::Transcript { cancelled, .. } | Self::Translation { cancelled, .. } => *cancelled,
+            Self::Direct | Self::Windows { .. } => None,
+        };
+        if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
             return Err(Error::Service {
                 code: "interrupted",
                 message: "generation was interrupted; nothing was saved".into(),
@@ -444,6 +450,27 @@ pub(crate) fn dispatch<T>(
                 error => error,
             })?;
         }
+        RequestScope::Translation {
+            library,
+            snapshot,
+            source_fingerprint,
+            job,
+            ..
+        } => {
+            let checked = library.write(|tx| {
+                check_job(tx, job)?;
+                let current = tx.load_meeting(&snapshot.id)?;
+                if broscribe_core::translation::source_fingerprint(&current) != *source_fingerprint
+                {
+                    return Err(broscribe_core::publication::stale_translation());
+                }
+                check_destination(AutoApproval::Manual, *job)
+            });
+            checked.map_err(|error| match error {
+                Error::ConsentRequired(_) => denied(PROVIDER_APPROVAL_CHANGED),
+                error => error,
+            })?;
+        }
     }
     send()
 }
@@ -528,6 +555,78 @@ mod tests {
         .unwrap_err();
         assert!(
             matches!(error, Error::ConsentRequired(message) if message == SEARCH_APPROVAL_CHANGED)
+        );
+    }
+
+    #[test]
+    fn translation_scope_ignores_metadata_edits_and_refuses_segment_edits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let library = Library::open(tmp.path()).unwrap();
+        let mut meeting = Meeting::new(MeetingId::random(), Source::Import, now());
+        meeting.segments.push(broscribe_core::schema::Segment {
+            id: 0,
+            track: "mic".into(),
+            speaker: None,
+            start: 0.0,
+            end: 2.0,
+            text: "Original line".into(),
+            original_text: None,
+            words: Vec::new(),
+            speech_overlap: Vec::new(),
+        });
+        library
+            .write(|tx| {
+                tx.create_meeting_dir(&meeting)?;
+                tx.save_meeting(&meeting)
+            })
+            .unwrap();
+        let snapshot = meeting.clone();
+        let fingerprint = broscribe_core::translation::source_fingerprint(&snapshot);
+        meeting.notes.push(broscribe_core::schema::Note {
+            at_s: 0.5,
+            text: "Synthetic note.".into(),
+        });
+        meeting.bookmarks.push(broscribe_core::schema::Bookmark {
+            at_s: 1.0,
+            label: Some("Synthetic bookmark".into()),
+        });
+        meeting.title = Some("Renamed meeting".into());
+        library.write(|tx| tx.save_meeting(&meeting)).unwrap();
+
+        let allowed = dispatch(
+            None,
+            None,
+            &RequestScope::Translation {
+                library: &library,
+                snapshot: &snapshot,
+                source_fingerprint: &fingerprint,
+                job: None,
+                cancelled: None,
+            },
+            || Ok("sent"),
+        )
+        .unwrap();
+        assert_eq!(allowed, "sent");
+
+        meeting.segments[0].text = "Changed line".into();
+        library.write(|tx| tx.save_meeting(&meeting)).unwrap();
+        let error = dispatch(
+            None,
+            None,
+            &RequestScope::Translation {
+                library: &library,
+                snapshot: &snapshot,
+                source_fingerprint: &fingerprint,
+                job: None,
+                cancelled: None,
+            },
+            || -> Result<()> { panic!("stale translation reached transport") },
+        )
+        .unwrap_err();
+        assert_eq!(error.code(), broscribe_core::publication::STALE_TRANSCRIPT);
+        assert_eq!(
+            error.to_string(),
+            broscribe_core::publication::TRANSLATION_TRANSCRIPT_CHANGED
         );
     }
 }

@@ -210,9 +210,20 @@ pub(crate) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<()> {
                 restore,
                 spec_stdin,
             }) => write::edit_transcript(ctx, &meeting, segment, text_stdin, restore, spec_stdin),
-            Some(TranscriptCmd::Translate { meeting, to, queue }) => {
-                translate::run(ctx, &meeting, &to, queue)
-            }
+            Some(TranscriptCmd::Translate {
+                meeting,
+                to,
+                provider,
+                expect_providers,
+                queue,
+            }) => translate::run(
+                ctx,
+                &meeting,
+                &to,
+                provider.as_deref(),
+                expect_providers.as_deref(),
+                queue,
+            ),
             Some(TranscriptCmd::Split {
                 meeting,
                 segment,

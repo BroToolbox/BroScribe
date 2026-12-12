@@ -7,9 +7,9 @@ use std::time::Duration;
 
 use broscribe_core::Library;
 use broscribe_core::activity::{
-    self, ActivityAction, ActivityItem, ActivityKind, ActivityProgress, ActivityState,
-    ActivityVerb, CleanupDetails, JobFailureDetails, RECENT_FOR, RecordingSessionLookup,
-    UNREADABLE_CLEANUP_LIST_ROW,
+    self, ActivityAction, ActivityItem, ActivityKind, ActivityProgress, ActivitySnapshot,
+    ActivityState, ActivityVerb, CleanupDetails, JobFailureDetails, RECENT_FOR,
+    RecordingSessionLookup, UNREADABLE_CLEANUP_LIST_ROW,
 };
 use broscribe_core::cleanup::LeftItem;
 use broscribe_core::schema::now;
@@ -488,18 +488,7 @@ impl ActivityFeed {
                 },
             )
             .map(|mut snapshot| {
-                for item in &mut snapshot.items {
-                    if let Some(error) = snapshot.generation_failures.get(&item.id) {
-                        let cause = crate::generation::generation_cause(error);
-                        let cause = crate::generation::generation_recovery(
-                            &cause,
-                            item.kind == ActivityKind::Template,
-                        );
-                        if !cause.is_empty() {
-                            item.progress.words = format!("{}. {cause}", item.label);
-                        }
-                    }
-                }
+                apply_generation_failures(&mut snapshot);
                 snapshot
             });
             (snapshot, sessions)
@@ -787,6 +776,18 @@ pub(crate) fn download_item(
             .and_then(|at| at.checked_add_signed(RECENT_FOR)),
         related_meetings: Vec::new(),
         import_path: None,
+    }
+}
+
+fn apply_generation_failures(snapshot: &mut ActivitySnapshot) {
+    for item in &mut snapshot.items {
+        if let Some(error) = snapshot.generation_failures.get(&item.id) {
+            let cause = crate::generation::generation_cause(error);
+            let cause = crate::generation::generation_recovery(&cause, item.kind);
+            if !cause.is_empty() {
+                item.progress.words = format!("{}. {cause}", item.label);
+            }
+        }
     }
 }
 
@@ -1181,5 +1182,54 @@ mod tests {
             feed.publish(cx);
             assert!(feed.items().is_empty());
         });
+    }
+
+    #[test]
+    fn translation_generation_failures_use_translation_recovery_text() {
+        let stale_id = "translate-stale".to_owned();
+        let inference_id = "translate-inference".to_owned();
+        let item = |id: &str| ActivityItem {
+            id: id.into(),
+            kind: ActivityKind::Translation,
+            label: "Translation failed".into(),
+            meeting: None,
+            target: None,
+            state: ActivityState::Failed,
+            failure_attempt: None,
+            needs_model: false,
+            holds_only_copy: false,
+            started_at: now(),
+            progress: ActivityProgress {
+                fraction: None,
+                words: "Failed".into(),
+            },
+            actions: Vec::new(),
+            expires_at: None,
+            related_meetings: Vec::new(),
+            import_path: None,
+        };
+        let mut snapshot = ActivitySnapshot {
+            items: vec![item(&stale_id), item(&inference_id)],
+            generation_failures: HashMap::from([
+                (
+                    stale_id,
+                    broscribe_core::publication::TRANSCRIPT_CHANGED.to_owned(),
+                ),
+                (
+                    inference_id,
+                    "inference error: synthetic returned /private/path".to_owned(),
+                ),
+            ]),
+            ..ActivitySnapshot::default()
+        };
+        apply_generation_failures(&mut snapshot);
+        assert_eq!(
+            snapshot.items[0].progress.words,
+            "Translation failed. The transcript changed. Translate again."
+        );
+        assert_eq!(
+            snapshot.items[1].progress.words,
+            format!("Translation failed. {}", crate::generation::AI_UNUSABLE)
+        );
     }
 }

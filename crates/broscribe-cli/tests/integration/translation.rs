@@ -177,3 +177,72 @@ fn a_translation_request_needs_a_valid_tag_and_a_consented_provider() {
             .is_empty()
     );
 }
+
+#[test]
+fn retry_expect_providers_refuses_when_destination_changes() {
+    use broscribe_core::config::{Config, ProviderConfig};
+    use broscribe_models::llm::ProviderRegistry;
+    use broscribe_models::outbound::llm_confirmation;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tmp.path();
+    let id = seed(&tmp.join("lib"));
+    let data = tmp.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+
+    let registry = ProviderRegistry::load(&data).unwrap();
+    let mut cfg = Config::default();
+    cfg.providers.insert(
+        "openai-http".into(),
+        ProviderConfig {
+            enabled: true,
+            consented_at: Some(broscribe_core::schema::now()),
+            model: Some("model-v1".into()),
+            base_url: Some("http://127.0.0.1:9/v1".into()),
+        },
+    );
+    cfg.save(&data).unwrap();
+    let (_, token) = llm_confirmation(&cfg, &registry, Some("openai-http")).unwrap();
+
+    // Change the model (and thus destination confirmation) before retrying:
+    // `--expect-providers` must refuse with `preview_changed` and queue nothing.
+    cfg.providers.get_mut("openai-http").unwrap().model = Some("model-v2".into());
+    cfg.save(&data).unwrap();
+    let (ok, v, _, _) = run(
+        tmp,
+        &[
+            "transcript",
+            "translate",
+            &id,
+            "--to=es",
+            "--queue",
+            "--provider",
+            "openai-http",
+            "--expect-providers",
+            &token,
+        ],
+    );
+    assert!(!ok, "{v}");
+    assert_eq!(v["error"]["code"], "preview_changed", "{v}");
+
+    // Matching `--expect-providers` queues cleanly with the pinned provider.
+    let (_, updated) = llm_confirmation(&cfg, &registry, Some("openai-http")).unwrap();
+    let (ok, v, _, _) = run(
+        tmp,
+        &[
+            "transcript",
+            "translate",
+            &id,
+            "--to=es",
+            "--queue",
+            "--provider",
+            "openai-http",
+            "--expect-providers",
+            &updated,
+        ],
+    );
+    assert!(ok, "{v}");
+    assert_eq!(v["queued"], true);
+    assert_eq!(v["provider"], "openai-http");
+    assert_eq!(v["model"], "model-v2");
+}

@@ -6,7 +6,7 @@
 //! `Meeting::translations` under the normalized BCP-47 tag and is cleared by
 //! reprocessing.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::schema::{Meeting, Segment, TranscriptTranslation, TranslatedSegment, sha256_hex};
 use crate::{Error, Result};
@@ -57,13 +57,18 @@ pub fn normalize_lang(tag: &str) -> Result<String> {
         out.push('-');
         out.push_str(&region.to_ascii_uppercase());
     }
+    let mut seen_variants = HashSet::new();
     for variant in rest {
         let digit_led = variant.len() == 4 && variant.as_bytes()[0].is_ascii_digit();
         if !alnum(variant) || !((5..=8).contains(&variant.len()) || digit_led) {
             return Err(invalid());
         }
+        let lower = variant.to_ascii_lowercase();
+        if !seen_variants.insert(lower.clone()) {
+            return Err(invalid());
+        }
         out.push('-');
-        out.push_str(&variant.to_ascii_lowercase());
+        out.push_str(&lower);
     }
     Ok(out)
 }
@@ -245,6 +250,8 @@ mod tests {
             "en-x-private",
             "en-a-ext",
             "pt-BR-1",
+            "de-1996-1996",
+            "sl-rozaj-ROZAJ",
             "日本語",
             "a-b-c-d-e-f-g-h-i-j",
         ] {

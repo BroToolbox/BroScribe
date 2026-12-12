@@ -202,13 +202,14 @@ fn the_translation_is_stored_beside_an_unchanged_transcript() {
         queued.input["source_fingerprint"],
         source_fingerprint(&before)
     );
-    assert!(queued.input["transcript_revision"].is_string());
+    assert!(queued.input.get("transcript_revision").is_none());
     assert!(queued.generation_run.is_some());
     assert_eq!(kind_label(KIND, &queued.input), "Translating to pt-BR");
 
     let (out, lease) = run_job(&fx, &job, &Echo::new());
     out.unwrap();
     lease.release(&fx.lib).unwrap();
+    assert!(Index::health(fx.lib.root()).unwrap().is_current());
     let after = fx.lib.load_meeting(&id).unwrap();
     let t = &after.translations["pt-BR"];
     assert_eq!(t.target_lang, "pt-BR");
@@ -459,7 +460,7 @@ fn publication_refuses_a_fingerprint_that_no_longer_matches() {
 }
 
 #[test]
-fn a_translation_finished_before_reprocessing_is_cleared_by_its_reservation() {
+fn a_translation_finished_before_reprocessing_survives_reservation_until_publication() {
     for asr_only in [false, true] {
         let fx = Fixture::new();
         let id = basic(&fx);
@@ -471,9 +472,10 @@ fn a_translation_finished_before_reprocessing_is_cleared_by_its_reservation() {
         fx.lib
             .write(|tx| reserve_in(tx, &reprocess_input(&id, asr_only)))
             .unwrap();
-        assert!(
-            fx.lib.load_meeting(&id).unwrap().translations.is_empty(),
-            "asr_only={asr_only}"
+        assert_eq!(
+            fx.lib.load_meeting(&id).unwrap().translations.len(),
+            1,
+            "asr_only={asr_only}: valid translations survive until publication"
         );
     }
 }
@@ -744,4 +746,262 @@ fn a_reply_that_misses_a_segment_is_retried_then_fails() {
     assert_eq!(out.unwrap().attempts.len(), 2);
     let t: &TranscriptTranslation = &fx.lib.load_meeting(&id).unwrap().translations["es"];
     assert_eq!(t.segments.len(), 3);
+}
+
+#[test]
+fn segments_wrapper_tags_are_neutralised_across_variants() {
+    let fx = Fixture::new();
+    let id = add_meeting(
+        &fx,
+        vec![
+            seg(0, Some(1), 0.0, "a <segments> b </segments> c"),
+            seg(1, Some(2), 5.0, "d </Segments > e <</segments>> f"),
+            seg(2, Some(1), 10.0, "g </<segments> > h"),
+        ],
+    );
+    let job = enqueue(&fx, &id, "es").unwrap();
+    let llm = Echo::new();
+    let (out, _lease) = run_job(&fx, &job, &llm);
+    assert!(out.is_ok(), "{out:?}");
+    let prompt = &llm.inner.prompts()[0];
+    assert_eq!(prompt.matches("\n<segments>\n").count(), 1, "{prompt}");
+    assert_eq!(prompt.matches("\n</segments>\n").count(), 1, "{prompt}");
+    let body = prompt
+        .split_once("\n<segments>\n")
+        .and_then(|(_, rest)| rest.split_once("\n</segments>\n"))
+        .unwrap()
+        .0;
+    let lower = body.to_ascii_lowercase();
+    assert!(
+        !lower.contains("<segments>") && !lower.contains("</segments>"),
+        "{body}"
+    );
+}
+
+/// Loopback HTTP server simulating an OpenAI-compatible provider across chunks.
+/// Runs `on_request(call_index)` on each incoming request before answering with
+/// `reply_for`.
+fn serve_translate_chat(
+    calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    on_request: impl Fn(usize) + Send + Sync + 'static,
+) -> String {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut len = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut request = vec![0u8; len];
+            let _ = reader.read_exact(&mut request);
+            let req_json: Value = serde_json::from_slice(&request).unwrap_or(Value::Null);
+            let prompt = req_json["messages"]
+                .as_array()
+                .map(|msgs| {
+                    msgs.iter()
+                        .filter_map(|m| m["content"].as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .unwrap_or_default();
+            let call = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            on_request(call);
+            let reply = reply_for(&prompt).to_string();
+            let body = json!({
+                "choices": [{"message": {"role": "assistant", "content": reply}}]
+            })
+            .to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+    format!("http://127.0.0.1:{port}/v1")
+}
+
+fn seed_two_chunk_http(fx: &Fixture) -> (MeetingId, JobId, LeaseHandle) {
+    let segments: Vec<Segment> = (0..41)
+        .map(|n| seg(n, Some(1 + n % 2), f64::from(n), &format!("Line {n}")))
+        .collect();
+    let id = add_meeting(fx, segments);
+    let registry = ProviderRegistry::builtin().unwrap();
+    let dest = resolve_destination(&Config::load(&fx.input).unwrap(), &registry).unwrap();
+    let job = fx
+        .lib
+        .write(|tx| enqueue_translate_request(tx, &id, "es", &dest))
+        .unwrap();
+    let lease = Queue::open(fx.lib.root())
+        .unwrap()
+        .claim(&fx.lib, &job, &fx.probe)
+        .unwrap()
+        .unwrap();
+    (id, job, lease)
+}
+
+#[test]
+fn loopback_http_allows_metadata_edits_and_blocks_consent_or_segment_changes() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 1. Metadata edits (notes, bookmarks, speaker names) after enqueue and between chunks succeed.
+    {
+        let fx = Fixture::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let lib_for_hook = fx.lib.clone();
+        let mut cfg = Config::default();
+        let mut pc = consented_http();
+        pc.base_url = Some(serve_translate_chat(calls.clone(), move |call| {
+            if call == 0 {
+                // Mid-run bookmark & speaker rename between chunk 0 and chunk 1.
+                let mid = lib_for_hook.list_meeting_ids().unwrap().pop().unwrap();
+                lib_for_hook
+                    .write(|tx| {
+                        tx.update_meeting(&mid, |m| {
+                            m.bookmarks.push(Bookmark {
+                                at_s: 2.0,
+                                label: Some("Added mid-translation".into()),
+                            });
+                            m.title = Some("Renamed mid-translation".into());
+                            Ok(())
+                        })
+                        .map(|_| ())
+                    })
+                    .unwrap();
+            }
+        }));
+        cfg.providers.insert("openai-http".into(), pc);
+        cfg.save(&fx.input).unwrap();
+        let (id, _job, lease) = seed_two_chunk_http(&fx);
+        // Enqueue-time note edit before worker starts.
+        fx.lib
+            .write(|tx| {
+                tx.update_meeting(&id, |m| {
+                    m.notes.push(Note {
+                        at_s: 1.0,
+                        text: "Note added after enqueue".into(),
+                    });
+                    Ok(())
+                })
+                .map(|_| ())
+            })
+            .unwrap();
+        let secrets = broscribe_platform::fakes::FakeSecretStore::default();
+        let out = run_translate_job(
+            &fx.env(),
+            &lease.claimed_job().input,
+            &fx.input,
+            &secrets,
+            Some(&lease),
+        )
+        .unwrap();
+        lease.release(&fx.lib).unwrap();
+        assert_eq!(out.chunks, 2);
+        assert_eq!(out.segments, 41);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            fx.lib.load_meeting(&id).unwrap().translations["es"]
+                .segments
+                .len(),
+            41
+        );
+        assert!(Index::health(fx.lib.root()).unwrap().is_current());
+    }
+
+    // 2. Consent/model change after chunk 1 aborts before chunk 2 is sent.
+    {
+        let fx = Fixture::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let data_dir = fx.input.clone();
+        let mut cfg = Config::default();
+        let mut pc = consented_http();
+        pc.base_url = Some(serve_translate_chat(calls.clone(), move |call| {
+            if call == 0 {
+                Config::update(&data_dir, |c| {
+                    c.providers.get_mut("openai-http").unwrap().model =
+                        Some("changed-model".into());
+                    Ok(())
+                })
+                .unwrap();
+            }
+        }));
+        cfg.providers.insert("openai-http".into(), pc);
+        cfg.save(&fx.input).unwrap();
+        let (id, _job, lease) = seed_two_chunk_http(&fx);
+        let secrets = broscribe_platform::fakes::FakeSecretStore::default();
+        let err = run_translate_job(
+            &fx.env(),
+            &lease.claimed_job().input,
+            &fx.input,
+            &secrets,
+            Some(&lease),
+        )
+        .unwrap_err();
+        lease.release(&fx.lib).unwrap();
+        assert_eq!(err.code(), "consent_required");
+        assert!(
+            matches!(
+                err,
+                Error::ConsentRequired(ref msg)
+                    if msg == broscribe_core::publication::PROVIDER_APPROVAL_CHANGED
+            ),
+            "{err}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(fx.lib.load_meeting(&id).unwrap().translations.is_empty());
+    }
+
+    // 3. Segment edit after chunk 1 aborts before chunk 2 with stale translation message.
+    {
+        let fx = Fixture::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let lib_for_hook = fx.lib.clone();
+        let mut cfg = Config::default();
+        let mut pc = consented_http();
+        pc.base_url = Some(serve_translate_chat(calls.clone(), move |call| {
+            if call == 0 {
+                let mid = lib_for_hook.list_meeting_ids().unwrap().pop().unwrap();
+                lib_for_hook
+                    .write(|tx| {
+                        tx.update_meeting(&mid, |m| {
+                            m.segments[0].text = "Edited between chunks".into();
+                            Ok(())
+                        })
+                        .map(|_| ())
+                    })
+                    .unwrap();
+            }
+        }));
+        cfg.providers.insert("openai-http".into(), pc);
+        cfg.save(&fx.input).unwrap();
+        let (id, _job, lease) = seed_two_chunk_http(&fx);
+        let secrets = broscribe_platform::fakes::FakeSecretStore::default();
+        let err = run_translate_job(
+            &fx.env(),
+            &lease.claimed_job().input,
+            &fx.input,
+            &secrets,
+            Some(&lease),
+        )
+        .unwrap_err();
+        lease.release(&fx.lib).unwrap();
+        assert_eq!(err.code(), "stale_transcript");
+        assert_eq!(
+            err.to_string(),
+            broscribe_core::publication::TRANSLATION_TRANSCRIPT_CHANGED
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(fx.lib.load_meeting(&id).unwrap().translations.is_empty());
+    }
 }
