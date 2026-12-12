@@ -39,6 +39,31 @@ pub struct ActiveLocale(pub Locale);
 
 impl gpui::Global for ActiveLocale {}
 
+/// Ordered OS preferred UI language tags captured early on launch.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SystemLocales(pub Vec<String>);
+
+impl gpui::Global for SystemLocales {}
+
+/// Stores cached OS preferred locales in this GPUI `App`.
+pub fn set_system_locales(locales: Vec<String>, cx: &mut gpui::App) {
+    cx.set_global(SystemLocales(locales));
+}
+
+/// Returns cached OS preferred locales for this GPUI `App` (empty if unset).
+pub fn system_locales(cx: &gpui::App) -> &[String] {
+    cx.try_global::<SystemLocales>()
+        .map_or(&[], |locales| locales.0.as_slice())
+}
+
+/// Resolves an `[app] language` setting against cached OS preferred locales.
+pub fn resolve_app_language(
+    language: &broscribe_core::config::AppLanguage,
+    cx: &gpui::App,
+) -> Locale {
+    language.resolve(system_locales(cx))
+}
+
 /// Reads the active locale for this GPUI `App` (defaults to `en-US` if unset).
 pub fn locale(cx: &gpui::App) -> Locale {
     cx.try_global::<ActiveLocale>()
@@ -60,7 +85,8 @@ pub fn sync_component_locale(locale: Locale) {
 }
 
 /// Updates the per-`App` `ActiveLocale` global (returning `true` when it changed
-/// or was initialized) and syncs `gpui-component` outside unit tests.
+/// or was initialized), syncs `gpui-component` outside unit tests, and refreshes
+/// open windows.
 pub fn apply_locale(locale: Locale, cx: &mut gpui::App) -> bool {
     let unchanged = cx
         .try_global::<ActiveLocale>()
@@ -71,6 +97,7 @@ pub fn apply_locale(locale: Locale, cx: &mut gpui::App) -> bool {
     cx.set_global(ActiveLocale(locale));
     #[cfg(not(test))]
     sync_component_locale(locale);
+    cx.refresh_windows();
     true
 }
 
@@ -125,6 +152,21 @@ pub fn system_language_label_in(locale: Locale, resolved: Locale) -> String {
         Key::SettingsAppLanguageSystem,
         &[("language", resolved.autonym())],
     )
+}
+
+/// Localized reveal-in-file-manager action label for `host` in `locale`.
+pub fn reveal_label_in(locale: Locale, host: broscribe_platform::HostPlatform) -> &'static str {
+    use broscribe_platform::HostPlatform;
+    match host {
+        HostPlatform::MacOs => t_in(locale, Key::PlatformRevealMacos),
+        HostPlatform::Windows => t_in(locale, Key::PlatformRevealWindows),
+        HostPlatform::Linux => t_in(locale, Key::PlatformRevealLinux),
+    }
+}
+
+/// Localized reveal-in-file-manager action label for `host` in the active `App` locale.
+pub fn reveal_label(host: broscribe_platform::HostPlatform, cx: &gpui::App) -> &'static str {
+    reveal_label_in(locale(cx), host)
 }
 
 fn fmt_template(

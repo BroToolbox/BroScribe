@@ -62,6 +62,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use crate::i18n::{self, Key};
 use crate::ui::kit::Button;
 use crate::ui::kit::DialogBody as _;
 use crate::ui::kit::Input;
@@ -2153,6 +2154,10 @@ pub fn follow_reading_size(state: &Entity<AppState>, cx: &mut App) {
     let shown_now = saved_reading_size(state, cx);
     apply_reading_size(shown_now, cx);
     theme::apply_theme_choice(state.read(cx).config().appearance.theme, cx);
+    crate::i18n::apply_locale(
+        crate::i18n::resolve_app_language(&state.read(cx).config().app.language, cx),
+        cx,
+    );
     let mut shown = shown_now;
     let on_config = cx.observe(state, move |state, cx| {
         let now = saved_reading_size(&state, cx);
@@ -2162,6 +2167,10 @@ pub fn follow_reading_size(state: &Entity<AppState>, cx: &mut App) {
         }
         // Light, dark or the system's appearance (a repeat costs nothing).
         theme::apply_theme_choice(state.read(cx).config().appearance.theme, cx);
+        crate::i18n::apply_locale(
+            crate::i18n::resolve_app_language(&state.read(cx).config().app.language, cx),
+            cx,
+        );
     });
     // A theme loaded over the scaled sizes is scaled again.
     let weak = state.downgrade();
@@ -2857,7 +2866,9 @@ impl StartupErrorView {
     }
 
     pub fn copy_details(&self, cx: &mut App) {
-        cx.write_to_clipboard(ClipboardItem::new_string(self.failure.support_report()));
+        cx.write_to_clipboard(ClipboardItem::new_string(
+            self.failure.support_report_in(i18n::locale(cx)),
+        ));
     }
 
     pub fn quit(&self, cx: &mut App) {
@@ -2868,12 +2879,16 @@ impl StartupErrorView {
 impl Render for StartupErrorView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
+        let locale = i18n::locale(cx);
+        let failure_title = self.failure.title_in(locale);
+        let failure_detail = self.failure.detail_in(locale);
+        let failure_guidance = self.failure.guidance_in(locale);
         let path = self.failure.path.clone();
         let view = kit::scroll_y("startup-error")
             .key_context(keymap::STARTUP_ERROR)
             .text_role(TextRole::Body)
             .role(Role::Main)
-            .aria_label("BroScribe startup problem")
+            .aria_label(i18n::t(Key::StartupErrorAria, cx))
             .size_full()
             .p_4()
             .flex()
@@ -2892,32 +2907,34 @@ impl Render for StartupErrorView {
                             .size(gpui::rems(1.25))
                             .text_color(theme.foreground),
                     )
-                    .child(title("startup-error-title", self.failure.title())),
+                    .child(title("startup-error-title", failure_title)),
             )
             .child(
                 // The note is a card on the window's desk.
                 kit::card("startup-error-alert", cx)
-                    .spoken(
-                        Role::Alert,
-                        format!("{} {}", self.failure.detail(), self.failure.guidance()),
-                    )
+                    .spoken(Role::Alert, format!("{failure_detail} {failure_guidance}"))
                     .child(text_line(
                         "startup-error-details",
                         Role::Label,
-                        format!("Details: {}", self.failure.detail()),
+                        i18n::fmt(
+                            Key::StartupErrorDetailsLine,
+                            &[("detail", failure_detail)],
+                            cx,
+                        ),
                     ))
                     .child(text_line(
                         "startup-error-guidance",
                         Role::Label,
-                        self.failure.guidance(),
+                        failure_guidance,
                     )),
             )
             .when_some(path.clone(), |el, path| {
+                let display = path.display().to_string();
                 el.child(
                     text_line(
                         "startup-error-location",
                         Role::Label,
-                        format!("Location: {}", path.display()),
+                        i18n::fmt(Key::StartupErrorLocationLine, &[("path", &display)], cx),
                     )
                     .text_role(TextRole::Mono)
                     .font_family(theme.mono_font_family.clone()),
@@ -2934,7 +2951,7 @@ impl Render for StartupErrorView {
                     .gap_3()
                     .child(
                         Button::new("startup-error-copy")
-                            .label("Copy details")
+                            .label(i18n::t(Key::CommonCopyDetails, cx))
                             .outline()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.copy_details(cx);
@@ -2943,8 +2960,10 @@ impl Render for StartupErrorView {
                             })),
                     )
                     .when_some(path, |el, path| {
-                        let label = broscribe_platform_native::NativePlatform::host_platform()
-                            .reveal_label();
+                        let label = i18n::reveal_label(
+                            broscribe_platform_native::NativePlatform::host_platform(),
+                            cx,
+                        );
                         el.child(
                             Button::new("startup-error-reveal")
                                 .label(label)
@@ -2958,11 +2977,11 @@ impl Render for StartupErrorView {
                     })
                     .child(kit::confirm_actions(
                         Button::new("startup-error-quit")
-                            .label("Quit BroScribe")
+                            .label(i18n::t(Key::CommonQuitBroscribe, cx))
                             .outline()
                             .on_click(cx.listener(|this, _, _, cx| this.quit(cx))),
                         Button::new("startup-error-retry")
-                            .label("Try again")
+                            .label(i18n::t(Key::CommonTryAgain, cx))
                             .track_focus(&self.retry_focus)
                             .map(|button| kit::primary(button, false, cx))
                             .on_click(|_, _, cx| cx.restart()),
@@ -2973,11 +2992,11 @@ impl Render for StartupErrorView {
                 view.child(kit::status_line(
                     "startup-error-copied",
                     kit::StatusKind::Done,
-                    "Details copied.",
+                    i18n::t(Key::StartupErrorDetailsCopied, cx),
                     cx,
                 ))
             });
-        chrome::framed(windows::STARTUP_TITLE, view, window)
+        chrome::framed(i18n::t(Key::WindowStartupTitle, cx), view, window)
     }
 }
 
@@ -2990,14 +3009,16 @@ struct MaintenanceView {
 
 impl Render for MaintenanceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        const SUMMARY: &str = "BroScribe is in maintenance mode for this data folder, so the library and recording are unavailable. BroScribe hasn't checked the library, recordings or queue.";
-        const RESUME: &str = "To leave maintenance mode, quit BroScribe and BroScribe Agent, then run this command for this data folder:";
-        const COMMAND: &str = "broscribe maintenance disable";
-        let folder: SharedString = format!("Data folder: {}", self.data_dir.display()).into();
+        let locale = i18n::locale(cx);
+        let host = broscribe_platform_native::NativePlatform::host_platform();
+        let command = crate::launch::MAINTENANCE_DISABLE_COMMAND;
+        let folder_path = self.data_dir.display().to_string();
+        let folder: SharedString =
+            i18n::fmt(Key::MaintenanceDataFolder, &[("path", &folder_path)], cx).into();
         let view = kit::scroll_y("maintenance")
             .text_role(TextRole::Body)
             .role(Role::Main)
-            .aria_label("BroScribe maintenance")
+            .aria_label(i18n::t(Key::MaintenanceAria, cx))
             .size_full()
             .p_4()
             .flex()
@@ -3005,17 +3026,28 @@ impl Render for MaintenanceView {
             .gap_3()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            .child(title("maintenance-heading", "Maintenance mode"))
+            .child(title(
+                "maintenance-heading",
+                i18n::t(Key::MaintenanceHeading, cx),
+            ))
             .child(
                 // The note is a card on the window's desk.
                 kit::card("maintenance-note", cx)
                     .gap_3()
-                    .child(text_line("maintenance-summary", Role::Label, SUMMARY))
+                    .child(text_line(
+                        "maintenance-summary",
+                        Role::Label,
+                        i18n::t(Key::MaintenanceSummary, cx),
+                    ))
                     .child(
                         text_line("maintenance-folder", Role::Label, folder)
                             .text_role(TextRole::Mono),
                     )
-                    .child(text_line("maintenance-resume", Role::Label, RESUME)),
+                    .child(text_line(
+                        "maintenance-resume",
+                        Role::Label,
+                        i18n::t(Key::MaintenanceResume, cx),
+                    )),
             )
             .child(
                 div()
@@ -3024,7 +3056,7 @@ impl Render for MaintenanceView {
                     .items_center()
                     .gap_2()
                     .child(
-                        text_line("maintenance-command", Role::Label, COMMAND)
+                        text_line("maintenance-command", Role::Label, command)
                             .text_role(TextRole::Mono)
                             .bg(cx.theme().muted)
                             .px_2()
@@ -3032,11 +3064,11 @@ impl Render for MaintenanceView {
                     )
                     .child(
                         Button::new("maintenance-copy")
-                            .label("Copy command")
+                            .label(i18n::t(Key::MaintenanceCopyCommand, cx))
                             .outline()
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(
-                                    COMMAND.to_owned(),
+                                    command.to_owned(),
                                 ));
                                 this.copied = true;
                                 cx.notify();
@@ -3047,25 +3079,23 @@ impl Render for MaintenanceView {
                 view.child(kit::status_line(
                     "maintenance-copied",
                     kit::StatusKind::Done,
-                    "Command copied.",
+                    i18n::t(Key::MaintenanceCommandCopied, cx),
                     cx,
                 ))
             })
             .child(text_line(
                 "maintenance-after",
                 Role::Label,
-                "Leaving maintenance mode starts nothing. Open BroScribe again afterwards.",
+                i18n::t(Key::MaintenanceAfter, cx),
             ))
             .child(
                 Button::new("maintenance-quit")
-                    .label("Quit BroScribe")
+                    .label(i18n::t(Key::CommonQuitBroscribe, cx))
                     .map(|button| kit::primary(button, false, cx))
                     .on_click(|_, _, cx| cx.quit()),
             );
         chrome::framed(
-            windows::title(windows::maintenance_title(
-                broscribe_platform_native::NativePlatform::host_platform(),
-            )),
+            windows::title_in(locale, windows::maintenance_title_in(locale, host)),
             view,
             window,
         )
@@ -3073,33 +3103,28 @@ impl Render for MaintenanceView {
 }
 
 /// The title of the window a second launch shows when the running app
-/// didn't come forward (SHL-14).
+/// didn't come forward in tests (SHL-14).
+#[cfg(test)]
 pub const ALREADY_RUNNING_TITLE: &str = "BroScribe is already running";
+
+/// What that window says in `locale`: where the running app's icon is, in the
+/// platform's own words, or, on a Linux desktop without a tray, what to do
+/// instead.
+pub fn already_running_text_in(locale: i18n::Locale, place: StatusIconPlace) -> &'static str {
+    let key = match place {
+        StatusIconPlace::MenuBar => Key::AlreadyRunningMenuBar,
+        StatusIconPlace::NotificationArea => Key::AlreadyRunningNotificationArea,
+        StatusIconPlace::SystemTray => Key::AlreadyRunningSystemTray,
+        StatusIconPlace::NoTrayHost => Key::AlreadyRunningNoTrayHost,
+    };
+    i18n::t_in(locale, key)
+}
 
 /// What that window says: where the running app's icon is, in the
 /// platform's own words, or, on a Linux desktop without a tray, what to do
 /// instead.
 pub fn already_running_text(place: StatusIconPlace) -> &'static str {
-    match place {
-        StatusIconPlace::MenuBar => {
-            "BroScribe couldn't bring its window forward. Open it from the BroScribe icon in the \
-             menu bar, or quit BroScribe there and open it again."
-        }
-        StatusIconPlace::NotificationArea => {
-            "BroScribe couldn't bring its window forward. Open it from the BroScribe icon in the \
-             notification area (under ^ on the taskbar), or quit BroScribe there and open it \
-             again."
-        }
-        StatusIconPlace::SystemTray => {
-            "BroScribe couldn't bring its window forward. Open it from the BroScribe icon in the \
-             system tray, or quit BroScribe there and open it again."
-        }
-        StatusIconPlace::NoTrayHost => {
-            "BroScribe is running but didn't respond. Wait a moment, then open BroScribe again. \
-             If it still doesn't appear, end broscribe-app in your system monitor, then open \
-             BroScribe."
-        }
-    }
+    already_running_text_in(i18n::Locale::EnUs, place)
 }
 
 /// The notice a second launch shows when the single-instance handoff
@@ -3121,9 +3146,11 @@ impl AlreadyRunningView {
 
 impl Render for AlreadyRunningView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let locale = i18n::locale(cx);
+        let heading = i18n::t(Key::AlreadyRunningTitle, cx);
         let view = kit::scroll_y("already-running")
             .role(Role::Main)
-            .aria_label(ALREADY_RUNNING_TITLE)
+            .aria_label(heading)
             .size_full()
             .p_4()
             .flex()
@@ -3131,20 +3158,20 @@ impl Render for AlreadyRunningView {
             .gap_3()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            .child(title("already-running-heading", ALREADY_RUNNING_TITLE))
+            .child(title("already-running-heading", heading))
             .child(kit::card("already-running-note", cx).child(text_line(
                 "already-running-text",
                 Role::Label,
-                self.text(),
+                already_running_text_in(locale, self.place),
             )))
             .child(
                 div().flex().justify_end().child(
                     Button::new("already-running-close")
-                        .label("Close")
+                        .label(i18n::t(Key::CommonClose, cx))
                         .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
                 ),
             );
-        chrome::framed(ALREADY_RUNNING_TITLE, view, window)
+        chrome::framed(heading, view, window)
     }
 }
 
@@ -3156,13 +3183,9 @@ pub fn open_already_running_window(
     cx: &mut App,
 ) -> gpui::Result<WindowHandle<Root>> {
     let on_close: Rc<dyn Fn(&mut App)> = Rc::new(on_close);
+    let title = i18n::t(Key::AlreadyRunningTitle, cx);
     let handle = cx.open_window(
-        fixed_window_options(
-            ALREADY_RUNNING_TITLE,
-            windows::NOTICE_SIZE,
-            windows::NOTICE_SIZE,
-            cx,
-        ),
+        fixed_window_options(title, windows::NOTICE_SIZE, windows::NOTICE_SIZE, cx),
         move |window, cx| {
             theme::follow_appearance(window, cx);
             let view = cx.new(|_| AlreadyRunningView { place, on_close });
@@ -3182,7 +3205,7 @@ pub fn open_already_running_window(
 /// A launch window that remembers nothing: centred at `default`, at least
 /// `min`.
 fn fixed_window_options(
-    title: &'static str,
+    title: &str,
     default: (f32, f32),
     min: (f32, f32),
     cx: &App,
@@ -3195,7 +3218,7 @@ fn fixed_window_options(
         ))),
         window_min_size: Some(windows::px_size(min)),
         titlebar: Some(TitlebarOptions {
-            title: Some(windows::title(title).into()),
+            title: Some(windows::title_in(i18n::locale(cx), title).into()),
             ..Default::default()
         }),
         ..crate::ui::assets::window_options()
@@ -3207,8 +3230,12 @@ pub fn open_maintenance_window(
     data_dir: PathBuf,
     cx: &mut App,
 ) -> gpui::Result<WindowHandle<Root>> {
+    let title = windows::maintenance_title_in(
+        i18n::locale(cx),
+        broscribe_platform_native::NativePlatform::host_platform(),
+    );
     open_startup_window(
-        windows::maintenance_title(broscribe_platform_native::NativePlatform::host_platform()),
+        title,
         move |_, cx| {
             cx.new(|_| MaintenanceView {
                 data_dir,
@@ -3228,7 +3255,7 @@ pub fn open_startup_error_window(
     keymap::bind_startup_error(cx);
     let on_quit: Rc<dyn Fn(&mut App)> = Rc::new(on_quit);
     open_startup_window(
-        windows::STARTUP_TITLE,
+        i18n::t(Key::WindowStartupTitle, cx),
         move |window, cx| {
             cx.new(|cx| {
                 let view = StartupErrorView::new(failure, on_quit, cx);
@@ -3241,15 +3268,16 @@ pub fn open_startup_error_window(
 }
 
 fn open_startup_window<V: Render + 'static>(
-    title: &'static str,
+    title: &str,
     view: impl FnOnce(&mut Window, &mut App) -> Entity<V> + 'static,
     cx: &mut App,
 ) -> gpui::Result<WindowHandle<Root>> {
+    let window_title = windows::title_in(i18n::locale(cx), title);
     let handle = cx.open_window(
         fixed_window_options(title, windows::STARTUP_SIZE, windows::STARTUP_MIN, cx),
         |window, cx| {
             theme::follow_appearance(window, cx);
-            window.set_window_title(&windows::title(title));
+            window.set_window_title(&window_title);
             let view = view(window, cx);
             cx.new(|cx| {
                 cx.observe_window_activation(window, |_, _, cx| {

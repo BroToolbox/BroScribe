@@ -3367,6 +3367,7 @@ impl Render for RecordingPanel {
                         "menu-start-recovery",
                         refusal,
                         &self.state,
+                        cx,
                     ))
                     .into_any_element(),
             );
@@ -3904,7 +3905,7 @@ impl Render for RecordingPanel {
                             }))))
                     .children(self.status_line(&ControlKey::new(Control::Start, None), cx))
                     .children(self.start_refusal.as_ref().and_then(|refusal| {
-                        kit::start_recovery_button("panel-start-recovery", refusal, &self.state)
+                        kit::start_recovery_button("panel-start-recovery", refusal, &self.state, cx)
                     }));
             } else {
                 let connecting = matches!(agent_status, Some(AgentStartStatus::Connecting));

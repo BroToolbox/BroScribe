@@ -97,7 +97,7 @@ fn prose_has_no_commands_variables_or_filenames() {
             let lower = words.to_ascii_lowercase();
             let verbatim = matches!(
                 (path, words),
-                ("ui.rs", "broscribe maintenance disable")
+                ("launch.rs", "broscribe maintenance disable")
                 | ("views/settings/update.rs", "broscribe update settings set --spec-stdin")
                 // A Rust compiler note and an export format's file extension.
                 | ("jobs.rs", "await `finished` when cleanup must wait for the reaping")

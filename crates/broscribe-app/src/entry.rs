@@ -390,17 +390,25 @@ pub fn main() -> ExitCode {
     launch::init_logging();
     let args = Args::parse();
     let platform_paths = NativePlatform::paths();
+    let system_info: Arc<dyn broscribe_platform::SystemInfo> =
+        Arc::from(NativePlatform::system_info());
+    let preferred_locales = system_info.preferred_locales();
     let (init, mut instance) = match launch::prepare(&args, platform_paths.as_ref()) {
         Ok(Prepared::Normal(normal)) => match normal.initialize(&args) {
             Ok(initialized) => initialized,
-            Err(failure) => return startup_failed(failure, args.accessory),
+            Err(failure) => return startup_failed(failure, args.accessory, preferred_locales),
         },
         Ok(Prepared::Maintenance { paths, admission }) => {
-            return maintenance_started(paths.data_dir, admission, args.accessory);
+            return maintenance_started(
+                paths.data_dir,
+                admission,
+                args.accessory,
+                preferred_locales,
+            );
         }
         Ok(Prepared::Exit(code)) => return code,
-        Ok(Prepared::AlreadyRunning(place)) => return already_running(place),
-        Err(failure) => return startup_failed(failure, args.accessory),
+        Ok(Prepared::AlreadyRunning(place)) => return already_running(place, preferred_locales),
+        Err(failure) => return startup_failed(failure, args.accessory, preferred_locales),
     };
     let handoffs = instance.take_handoffs();
     // AppKit may exit from `terminate:` without returning from `run`.
@@ -417,7 +425,17 @@ pub fn main() -> ExitCode {
             }
         }
     });
-    app.run(move |cx| launched(init, args, handoffs, &shell, cx));
+    app.run(move |cx| {
+        launched(
+            init,
+            args,
+            handoffs,
+            system_info,
+            preferred_locales,
+            &shell,
+            cx,
+        )
+    });
     drop(instance);
     ExitCode::SUCCESS
 }
@@ -425,7 +443,7 @@ pub fn main() -> ExitCode {
 /// A second launch whose handoff failed: says the app is already running
 /// and where its icon is (SHL-14), then exits with a failure status when
 /// closed. Nothing else starts.
-fn already_running(place: StatusIconPlace) -> ExitCode {
+fn already_running(place: StatusIconPlace, preferred_locales: Vec<String>) -> ExitCode {
     let app = gpui::application().with_assets(ui::assets::Assets);
     let window: Rc<RefCell<Option<WindowHandle<Root>>>> = Rc::new(RefCell::new(None));
     app.on_reopen({
@@ -439,6 +457,10 @@ fn already_running(place: StatusIconPlace) -> ExitCode {
         }
     });
     app.run(move |cx| {
+        crate::i18n::set_system_locales(preferred_locales, cx);
+        let locale =
+            broscribe_core::config::AppLanguage::System.resolve(crate::i18n::system_locales(cx));
+        crate::i18n::apply_locale(locale, cx);
         ui::theme::init(cx);
         ui::install_announcer(NativePlatform::announcer(), cx);
         let about = Rc::new(RefCell::new(None));
@@ -480,6 +502,7 @@ fn maintenance_started(
     data_dir: std::path::PathBuf,
     admission: Arc<broscribe_core::maintenance::ModeLease>,
     accessory: bool,
+    preferred_locales: Vec<String>,
 ) -> ExitCode {
     let _admission = admission;
     let app = gpui::application().with_assets(ui::assets::Assets);
@@ -495,6 +518,10 @@ fn maintenance_started(
         }
     });
     app.run(move |cx| {
+        crate::i18n::set_system_locales(preferred_locales, cx);
+        let locale =
+            broscribe_core::config::AppLanguage::System.resolve(crate::i18n::system_locales(cx));
+        crate::i18n::apply_locale(locale, cx);
         ui::theme::init(cx);
         ui::install_announcer(NativePlatform::announcer(), cx);
         if accessory {
@@ -535,7 +562,11 @@ fn maintenance_started(
 /// Shows why the launch failed until the user quits or closes the window,
 /// then exits with a failure status. Nothing else starts: no agent link,
 /// library or status item.
-fn startup_failed(failure: StartupFailure, accessory: bool) -> ExitCode {
+fn startup_failed(
+    failure: StartupFailure,
+    accessory: bool,
+    preferred_locales: Vec<String>,
+) -> ExitCode {
     tracing::error!("cannot start: {failure}");
     let _admission = failure.admission();
     let window: Rc<RefCell<Option<WindowHandle<Root>>>> = Rc::new(RefCell::new(None));
@@ -553,6 +584,10 @@ fn startup_failed(failure: StartupFailure, accessory: bool) -> ExitCode {
         }
     });
     app.run(move |cx| {
+        crate::i18n::set_system_locales(preferred_locales, cx);
+        let locale =
+            broscribe_core::config::AppLanguage::System.resolve(crate::i18n::system_locales(cx));
+        crate::i18n::apply_locale(locale, cx);
         ui::theme::init(cx);
         ui::install_announcer(NativePlatform::announcer(), cx);
         if accessory {
@@ -600,16 +635,22 @@ fn launched(
     init: AppStateInit,
     args: Args,
     handoffs: Option<HandoffReceiver>,
+    system_info: Arc<dyn broscribe_platform::SystemInfo>,
+    preferred_locales: Vec<String>,
     shell: &Rc<RefCell<Option<Shell>>>,
     cx: &mut App,
 ) {
     let accessory = args.accessory || args.dock_action.is_some();
+    crate::i18n::set_system_locales(preferred_locales, cx);
     ui::theme::init(cx);
     // Increase Contrast, Reduce Transparency and contrast themes (ACC-32).
     ui::theme::follow_display_accessibility(NativePlatform::display_accessibility(), cx);
     ui::install_announcer(NativePlatform::announcer(), cx);
     let mac = NativePlatform::host_platform() == broscribe_platform::HostPlatform::MacOs;
     let state = cx.new(|cx| AppState::new(init, cx));
+    let initial_locale =
+        crate::i18n::resolve_app_language(&state.read(cx).config().app.language, cx);
+    crate::i18n::apply_locale(initial_locale, cx);
     state.update(cx, |state, cx| state.check_index_upgrade(cx));
     windows::install_presence(
         accessory,
@@ -707,7 +748,7 @@ fn launched(
     });
     let deps = SetupDeps {
         mic: Arc::from(NativePlatform::mic_capture()),
-        system: Arc::from(NativePlatform::system_info()),
+        system: system_info,
     };
 
     let watcher = NativePlatform::library_watcher();

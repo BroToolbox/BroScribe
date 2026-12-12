@@ -19,6 +19,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::Duration;
 
+use crate::i18n::{self, Key, Locale, MenuKey};
 use broscribe_ipc::{Call, IpcError};
 use broscribe_platform::{ActivationPolicy, AppActivation, HostPlatform};
 use futures::future::{Either, select};
@@ -102,28 +103,44 @@ pub fn px_size((width, height): (f32, f32)) -> Size<Pixels> {
     size(px(width), px(height))
 }
 
+#[cfg(test)]
 pub(crate) const STARTUP_TITLE: &str = "BroScribe can't start";
 
-pub(crate) fn title_for(host: HostPlatform, location: &str) -> String {
+pub(crate) fn title_for_in(locale: Locale, host: HostPlatform, location: &str) -> String {
     match host {
         HostPlatform::MacOs => location.into(),
-        _ if location == STARTUP_TITLE => location.into(),
+        _ if location == i18n::t_in(locale, Key::WindowStartupTitle) => location.into(),
         _ => format!("{location} - BroScribe"),
     }
 }
 
-pub(crate) fn title(location: &str) -> String {
-    title_for(
+pub(crate) fn title_for(host: HostPlatform, location: &str) -> String {
+    title_for_in(Locale::EnUs, host, location)
+}
+
+pub(crate) fn title_in(locale: Locale, location: &str) -> String {
+    title_for_in(
+        locale,
         broscribe_platform_native::NativePlatform::host_platform(),
         location,
     )
 }
 
+pub(crate) fn title(location: &str) -> String {
+    title_in(Locale::EnUs, location)
+}
+
+pub(crate) fn maintenance_title_in(locale: Locale, host: HostPlatform) -> &'static str {
+    i18n::t_menu_in(
+        locale,
+        MenuKey::WindowMaintenanceTitle,
+        host == HostPlatform::MacOs,
+    )
+}
+
+#[cfg(test)]
 pub(crate) fn maintenance_title(host: HostPlatform) -> &'static str {
-    match host {
-        HostPlatform::MacOs => "Maintenance Mode",
-        _ => "Maintenance mode",
-    }
+    maintenance_title_in(Locale::EnUs, host)
 }
 
 pub fn confirm_quit(
@@ -147,52 +164,121 @@ pub fn confirm_quit(
 
 const QUIT_STOP_TIMEOUT: Duration = Duration::from_secs(3);
 
+#[derive(Clone)]
+enum QuitPromptKind {
+    LibrarySwitchOnly,
+    Recording {
+        title: Option<String>,
+        paused: bool,
+        library_switch: bool,
+    },
+}
+
+impl QuitPromptKind {
+    fn build_spec(&self, answer: &Rc<dyn Fn(usize) -> bool>, cx: &App) -> super::kit::ConfirmSpec {
+        use super::kit::{ConfirmSpec, confirm_line};
+
+        let switch_detail = i18n::t(Key::QuitLibrarySwitchDetail, cx);
+        let switch_heading = i18n::t(Key::QuitLibrarySwitchTitle, cx);
+        let cancel_switch = i18n::t(Key::QuitCancelSwitch, cx);
+        let stop = i18n::t(Key::QuitStopAndSave, cx);
+
+        let (heading, detail, primary, extra): (
+            &'static str,
+            String,
+            &'static str,
+            Vec<&'static str>,
+        ) = match self {
+            Self::LibrarySwitchOnly => (
+                switch_heading,
+                switch_detail.into(),
+                i18n::t(Key::QuitNow, cx),
+                vec![cancel_switch],
+            ),
+            Self::Recording {
+                title,
+                paused,
+                library_switch,
+            } => {
+                let fallback_title = i18n::t(Key::CommonUntitledMeeting, cx);
+                let title = title
+                    .as_deref()
+                    .filter(|title| !title.trim().is_empty())
+                    .unwrap_or(fallback_title);
+                let (heading, keep, detail) = if *paused {
+                    (
+                        i18n::t(Key::QuitLeavePausedTitle, cx),
+                        i18n::t(Key::QuitLeavePaused, cx),
+                        i18n::fmt(Key::QuitLeavePausedDetail, &[("title", title)], cx),
+                    )
+                } else {
+                    (
+                        i18n::t(Key::QuitKeepRecordingTitle, cx),
+                        i18n::t(Key::QuitKeepRecording, cx),
+                        i18n::fmt(Key::QuitKeepRecordingDetail, &[("title", title)], cx),
+                    )
+                };
+                if *library_switch {
+                    (
+                        switch_heading,
+                        format!("{switch_detail}\n\n{detail}"),
+                        stop,
+                        vec![keep, cancel_switch],
+                    )
+                } else {
+                    (heading, detail, stop, vec![keep])
+                }
+            }
+        };
+
+        let mut spec = ConfirmSpec::new(
+            confirm_line("quit-title", heading),
+            "quit-body",
+            "quit-actions",
+            "quit-dismiss",
+            confirm_line("quit-confirm", primary),
+        );
+        spec.irreversible = false;
+        spec.primary_action = true;
+        spec.caveat = Some(confirm_line("quit-detail", detail));
+        for (index, label) in extra.into_iter().enumerate() {
+            let answer = answer.clone();
+            spec.recovery.push((
+                confirm_line(("quit-option", index), label),
+                Rc::new(move |window, cx| {
+                    window.close_dialog(cx);
+                    answer(index + 1);
+                }),
+            ));
+        }
+        spec
+    }
+}
+
 fn quit_dialog(
-    heading: &'static str,
-    detail: String,
-    primary: &'static str,
-    extra: &[&'static str],
+    kind: QuitPromptKind,
     window: &mut Window,
     cx: &mut App,
 ) -> futures::channel::oneshot::Receiver<usize> {
-    use super::kit::{ConfirmSpec, confirm_dialog, confirm_line};
+    use super::kit::confirm_dialog;
 
     let (send, reply) = futures::channel::oneshot::channel();
     let send = std::cell::Cell::new(Some(send));
-    let answer = Rc::new(move |index| {
+    let answer: Rc<dyn Fn(usize) -> bool> = Rc::new(move |index| {
         if let Some(send) = send.take() {
             let _ = send.send(index);
         }
         true
     });
-    let mut spec = ConfirmSpec::new(
-        confirm_line("quit-title", heading),
-        "quit-body",
-        "quit-actions",
-        "quit-dismiss",
-        confirm_line("quit-confirm", primary),
-    );
-    spec.irreversible = false;
-    spec.primary_action = true;
-    spec.caveat = Some(confirm_line("quit-detail", detail));
-    for (index, label) in extra.iter().enumerate() {
-        let answer = answer.clone();
-        spec.recovery.push((
-            confirm_line(("quit-option", index), *label),
-            Rc::new(move |window, cx| {
-                window.close_dialog(cx);
-                answer(index + 1);
-            }),
-        ));
-    }
     let dismiss = answer.clone();
+    let confirm = answer.clone();
     confirm_dialog(
         window.focused(cx).unwrap_or_else(|| cx.focus_handle()),
         window,
         cx,
-        move |_| Some(spec.clone()),
+        move |cx| Some(kind.build_spec(&answer, cx)),
         move |_, _| dismiss(usize::MAX),
-        move |_, _| answer(0),
+        move |_, _| confirm(0),
     );
     reply
 }
@@ -265,10 +351,7 @@ fn confirm_quit_with(
                                 code = "timeout",
                                 "quit stop wait expired"
                             );
-                            Err(
-                                "BroScribe Agent didn't confirm whether the recording stopped."
-                                    .into(),
-                            )
+                            Err(cx.update(|cx| i18n::t(Key::QuitStopTimeout, cx).to_owned()))
                         }
                     }
                 }
@@ -289,16 +372,17 @@ fn confirm_quit_with(
             match outcome {
                 Ok(_) => {}
                 Err(cause) => {
-                    let detail = crate::jobs::failure_text(
-                        "",
-                        &cause,
-                        "Check Recording controls before trying again.",
-                    );
                     cx.update(|cx| {
+                        let detail = crate::jobs::failure_text(
+                            "",
+                            &cause,
+                            i18n::t(Key::QuitStopFailedHint, cx),
+                        );
+                        let title = i18n::t(Key::QuitStopFailedTitle, cx);
                         let _ = main.update(cx, |root, _, cx| {
                             super::MainWindow::show_command_notice(
                                 root.view().clone(),
-                                "Couldn't stop and save the recording.",
+                                title,
                                 detail,
                                 cx,
                             );
@@ -320,54 +404,15 @@ fn show_quit_prompt(
     window: &mut Window,
     cx: &mut App,
 ) -> futures::channel::oneshot::Receiver<usize> {
-    const STOP: &str = "Stop and save, then quit";
-    const KEEP: &str = "Quit and keep recording";
-    const CANCEL_SWITCH: &str = "Cancel switch and keep working";
-    const SWITCH_HEADING: &str = "A library switch is pending";
-    const SWITCH_DETAIL: &str =
-        "If you quit, the selected library will be used the next time BroScribe opens.";
-    let Some(recording) = recording else {
-        return quit_dialog(
-            SWITCH_HEADING,
-            SWITCH_DETAIL.into(),
-            "Quit now",
-            &[CANCEL_SWITCH],
-            window,
-            cx,
-        );
+    let kind = match recording {
+        None => QuitPromptKind::LibrarySwitchOnly,
+        Some(recording) => QuitPromptKind::Recording {
+            title: recording.title.clone(),
+            paused: recording.status == broscribe_ipc::RecordingStatus::Paused,
+            library_switch,
+        },
     };
-    let title = recording
-        .title
-        .as_deref()
-        .filter(|title| !title.trim().is_empty())
-        .unwrap_or("Untitled meeting");
-    let (heading, keep, detail) = if recording.status == broscribe_ipc::RecordingStatus::Paused {
-        (
-            "Leave recording paused after BroScribe quits?",
-            "Quit and leave paused",
-            format!("“{title}” will stay paused. No audio will be captured until you resume."),
-        )
-    } else {
-        (
-            "Keep recording after BroScribe quits?",
-            KEEP,
-            format!(
-                "“{title}” is still recording. If you quit, recording continues, but BroScribe won't show it until you open BroScribe again."
-            ),
-        )
-    };
-    if library_switch {
-        quit_dialog(
-            SWITCH_HEADING,
-            format!("{SWITCH_DETAIL}\n\n{detail}"),
-            STOP,
-            &[keep, CANCEL_SWITCH],
-            window,
-            cx,
-        )
-    } else {
-        quit_dialog(heading, detail, STOP, &[keep], window, cx)
-    }
+    quit_dialog(kind, window, cx)
 }
 
 /// `MAIN_DEFAULT`, capped at 90 % of `visible` (the primary display's
@@ -926,5 +971,44 @@ mod tests {
                 "{default:?} {min:?}"
             );
         }
+    }
+
+    #[test]
+    fn localized_window_titles_match_locale_and_host() {
+        for locale in [Locale::EnUs, Locale::PtBr, Locale::FrFr] {
+            let startup = i18n::t_in(locale, Key::WindowStartupTitle);
+            assert_eq!(title_for_in(locale, HostPlatform::Linux, startup), startup);
+            assert_eq!(
+                title_for_in(locale, HostPlatform::Windows, startup),
+                startup
+            );
+            assert_eq!(title_for_in(locale, HostPlatform::MacOs, startup), startup);
+
+            let maintenance = maintenance_title_in(locale, HostPlatform::Linux);
+            assert_eq!(
+                title_for_in(locale, HostPlatform::Linux, maintenance),
+                format!("{maintenance} - BroScribe")
+            );
+            assert_eq!(
+                title_for_in(locale, HostPlatform::MacOs, maintenance),
+                maintenance
+            );
+        }
+        assert_eq!(
+            maintenance_title_in(Locale::EnUs, HostPlatform::MacOs),
+            "Maintenance Mode"
+        );
+        assert_eq!(
+            maintenance_title_in(Locale::EnUs, HostPlatform::Windows),
+            "Maintenance mode"
+        );
+        assert_eq!(
+            maintenance_title_in(Locale::PtBr, HostPlatform::Linux),
+            "Modo de manutenção"
+        );
+        assert_eq!(
+            maintenance_title_in(Locale::FrFr, HostPlatform::MacOs),
+            "Mode maintenance"
+        );
     }
 }

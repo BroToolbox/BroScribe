@@ -594,7 +594,7 @@ impl Render for RecordControl {
             ));
         }
         layout = layout.children(self.start_refusal.as_ref().and_then(|refusal| {
-            kit::start_recovery_button("toolbar-start-recovery", refusal, &self.state)
+            kit::start_recovery_button("toolbar-start-recovery", refusal, &self.state, cx)
         }));
         layout
     }

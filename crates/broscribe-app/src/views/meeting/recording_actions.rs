@@ -838,7 +838,7 @@ impl MeetingView {
         }
         if let Some(words) = blocked {
             spec.title.1 = "Recording can’t be deleted now".into();
-            spec.cancel_label = "Close";
+            spec.cancel_key = crate::i18n::Key::CommonClose;
             spec.action_visible = false;
             spec.status = Some((
                 kit::confirm_line("delete-recording-blocked", words.to_owned()),

@@ -260,7 +260,16 @@ fn name_list(builder: &mut gpui::A11ySubtreeBuilder, name: &str, count: usize) {
 /// What an open dropdown shows when its search matches nothing, naming
 /// its list for that ("Date, no matches") and giving it no rows.
 pub(crate) fn no_matches(list: SharedString, cx: &App) -> gpui::AnyElement {
-    empty_list(format!("{list}, no matches").into(), "No matches", cx)
+    empty_list(
+        crate::i18n::fmt(
+            crate::i18n::Key::SelectListNoMatches,
+            &[("list", list.as_ref())],
+            cx,
+        )
+        .into(),
+        crate::i18n::t(crate::i18n::Key::SelectNoMatches, cx),
+        cx,
+    )
 }
 
 /// An open dropdown with no rows: it shows `says`, and its list is named
@@ -284,6 +293,7 @@ struct PickerState {
     select: Entity<SelectState<Options>>,
     options: Vec<OptionItem>,
     selected: String,
+    label: SharedString,
     choose: Rc<RefCell<Choose>>,
     _subscription: Subscription,
 }
@@ -297,6 +307,7 @@ pub(crate) struct Picker {
     options: Vec<OptionItem>,
     selected: String,
     disabled: bool,
+    searchable: bool,
     language_codes: bool,
     clearable: bool,
     compact: bool,
@@ -340,6 +351,7 @@ impl Picker {
             options,
             selected: selected.into(),
             disabled: false,
+            searchable: true,
             language_codes: false,
             clearable: false,
             compact: false,
@@ -352,6 +364,12 @@ impl Picker {
 
     pub(crate) fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn searchable(mut self, searchable: bool) -> Self {
+        self.searchable = searchable;
         self
     }
 
@@ -429,7 +447,7 @@ impl RenderOnce for Picker {
                     window,
                     cx,
                 )
-                .searchable(true)
+                .searchable(self.searchable)
             });
             let choose = Rc::new(RefCell::new(self.choose.clone()));
             let on_confirm = choose.clone();
@@ -445,6 +463,7 @@ impl RenderOnce for Picker {
                 select,
                 options: self.options.clone(),
                 selected: self.selected.clone(),
+                label: self.label.clone(),
                 choose,
                 _subscription: subscription,
             }
@@ -452,12 +471,13 @@ impl RenderOnce for Picker {
         let current = state.read(cx);
         *current.choose.borrow_mut() = self.choose;
         if current.options != self.options
+            || current.label != self.label
             || current.selected != self.selected
             || current.select.read(cx).selected_value() != initial.map(|_| &self.selected)
         {
             state.update(cx, |state, cx| {
                 state.select.update(cx, |select, cx| {
-                    if state.options != self.options {
+                    if state.options != self.options || state.label != self.label {
                         select.set_items(
                             Options::new(
                                 self.options.clone(),
@@ -471,6 +491,7 @@ impl RenderOnce for Picker {
                     select.set_selected_value(&self.selected, window, cx);
                 });
                 state.options = self.options;
+                state.label = self.label.clone();
                 state.selected = self.selected;
             });
         }
@@ -495,7 +516,7 @@ impl RenderOnce for Picker {
         }
         let select = match self.placeholder {
             Some(placeholder) => select.placeholder(placeholder),
-            None => select,
+            None => select.placeholder(crate::i18n::t(crate::i18n::Key::SelectPlaceholder, cx)),
         };
         let select = if self.language_codes {
             select.search_placeholder("Type a language name or code, such as nl or ja")
@@ -696,5 +717,62 @@ mod tests {
         options.search("wrong code");
         assert!(options.shown.is_empty());
         assert_eq!(language_name("und"), "Other language");
+    }
+
+    #[gpui::test]
+    fn picker_updates_accessible_list_label_when_locale_changes(cx: &mut gpui::TestAppContext) {
+        use crate::i18n::{Locale, apply_locale, locale};
+        use gpui::Render;
+        struct Probe;
+        impl Render for Probe {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let field_label = match locale(cx) {
+                    Locale::FrFr => "Langue de l’application",
+                    _ => "App language",
+                };
+                div().w(gpui::px(320.)).child(
+                    Picker::new(
+                        "test-app-lang",
+                        field_label,
+                        vec![OptionItem::new("en-US", "English (United States)")],
+                        "en-US",
+                        cx,
+                        |_, _, _, _| {},
+                    )
+                    .searchable(false),
+                )
+            }
+        }
+        let (_, visual) = crate::ui::kit::root_window(cx, 800., 600., |_, cx| cx.new(|_| Probe));
+        let trigger = visual.update(|window, cx| {
+            crate::ui::a11y_tree::draw_and_read(window, cx);
+            gpui::base::test_support::snapshots(window)
+                .into_iter()
+                .find(|node| node.role() == Some(gpui::Role::ComboBox))
+                .unwrap()
+                .bounds()
+        });
+        visual.simulate_click(
+            gpui::point(trigger.center().x, trigger.top() + gpui::px(12.)),
+            Default::default(),
+        );
+        visual.run_until_parked();
+        let read_list_name = |visual: &mut gpui::VisualTestContext| {
+            visual.update(|window, cx| {
+                let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                tree.nodes
+                    .iter()
+                    .find(|node| node.role == "List")
+                    .map(|node| node.name.clone())
+                    .expect("open dropdown list")
+            })
+        };
+        assert_eq!(read_list_name(visual), "App language");
+
+        visual.update(|_, cx| {
+            assert!(apply_locale(Locale::FrFr, cx));
+        });
+        visual.run_until_parked();
+        assert_eq!(read_list_name(visual), "Langue de l’application");
     }
 }
