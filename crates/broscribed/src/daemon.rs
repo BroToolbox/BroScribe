@@ -1235,7 +1235,7 @@ impl Daemon {
                 )),
             };
         }
-        if call.is_dictation() {
+        if call.is_connection_dictation() {
             let s = Arc::clone(&self.shared);
             let owner = connection.map(|client| (client.lifetime.clone(), client.events.clone()));
             let outcome = blocking(move || dictation_call(&s, owner, call)).await;
@@ -1297,12 +1297,16 @@ impl Daemon {
             | Call::DictationCancel { .. }
             | Call::DictationStatus
             | Call::DictationRecentsList { .. }
-            | Call::DictationRecentsDelete { .. }
-            | Call::DictationRecentsClear
-            | Call::DictationWarmup
-            | Call::DictationUnload => {
-                unreachable!("dictation calls are handled on the connection")
+            | Call::DictationWarmup => {
+                unreachable!("connection-scoped dictation calls are handled on the connection")
             }
+            Call::DictationRecentsDelete { id } => {
+                blocking(move || Ok(json!({"deleted": s.dictation.store().remove(&id)?}))).await
+            }
+            Call::DictationRecentsClear => {
+                blocking(move || Ok(json!({"deleted": s.dictation.store().clear()?}))).await
+            }
+            Call::DictationUnload => blocking(move || to_value(&s.dictation.invalidate())).await,
             Call::Ping => to_value(&AgentPing::normal(
                 s.cfg.build.as_ref(),
                 s.startup_pending.load(Ordering::Acquire),
@@ -4752,15 +4756,7 @@ fn dictation_call(
         }
         Call::DictationStatus => to_value(&s.dictation.status()),
         Call::DictationRecentsList { before } => to_value(&s.dictation.recents(before.as_ref())?),
-        Call::DictationRecentsDelete { id } => {
-            Ok(json!({"deleted": s.dictation.store().remove(&id)?}))
-        }
-        Call::DictationRecentsClear => Ok(json!({"deleted": s.dictation.store().clear()?})),
-        Call::DictationUnload => {
-            s.dictation.unload();
-            to_value(&s.dictation.status())
-        }
-        _ => unreachable!("only dictation calls are routed here"),
+        _ => unreachable!("only connection-scoped dictation calls are routed here"),
     }
 }
 
@@ -4952,8 +4948,11 @@ fn install_locked(
                 ));
             }
             // A setup capture, audio check, permission prompt, a start
-            // opening its devices or a capture still stopping.
-            if s.checking_audio.load(Ordering::Acquire) || lock(&s.starting).is_some() {
+            // opening its devices, a capture still stopping, or a dictation.
+            if s.checking_audio.load(Ordering::Acquire)
+                || lock(&s.starting).is_some()
+                || s.dictation.is_active()
+            {
                 return Err(IpcError::new(
                     IpcError::BUSY,
                     "another audio capture is in progress",

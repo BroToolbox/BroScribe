@@ -9,9 +9,11 @@ use broscribe_core::dictation::{DictationEntry, DictationId};
 use broscribe_core::{Error, Result};
 use broscribe_ipc::Call;
 use broscribe_ipc::dictation::{
-    DictationEvent, DictationRecentsPage, DictationStart, DictationStarted, MAX_CAPTURE_SECONDS,
+    DictationEvent, DictationRecentsPage, DictationStart, DictationStarted, DictationState,
+    DictationStatus, DictationWorkerState, MAX_CAPTURE_SECONDS, RECOGNITION_TIMEOUT,
+    TRANSFORMS_TIMEOUT, WORKER_TIMEOUT,
 };
-use broscribe_platform_native::ipc::{CallError, Client};
+use broscribe_platform_native::ipc::{CallError, CancelToken, Client, Endpoint};
 use serde_json::Value;
 
 use crate::Ctx;
@@ -21,7 +23,7 @@ use super::daemon::{call_error, connect};
 
 pub(super) fn run(ctx: &mut Ctx<'_>, action: DictateCmd) -> Result<()> {
     let mut client = connect(ctx.data_dir(), Duration::from_secs(5))?.ok_or_else(unavailable)?;
-    let (call, message) = match action {
+    let call = match action {
         DictateCmd::Start {
             ai,
             translate,
@@ -30,9 +32,9 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: DictateCmd) -> Result<()> {
             let entry = start(ctx, &mut client, ai, translate, duration)?;
             return ctx.emit(value(&entry)?, |out| writeln!(out, "{}", entry.text));
         }
-        DictateCmd::Status => (Call::DictationStatus, None),
-        DictateCmd::Warmup => (Call::DictationWarmup, None),
-        DictateCmd::Unload => (Call::DictationUnload, Some("Dictation worker unloaded.")),
+        DictateCmd::Status => Call::DictationStatus,
+        DictateCmd::Warmup => Call::DictationWarmup,
+        DictateCmd::Unload => Call::DictationUnload,
         DictateCmd::Recents {
             action: DictateRecentsCmd::List,
         } => {
@@ -61,31 +63,64 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: DictateCmd) -> Result<()> {
         }
         DictateCmd::Recents {
             action: DictateRecentsCmd::Delete { id },
-        } => (
-            Call::DictationRecentsDelete {
-                id: DictationId::parse(&id)?,
-            },
-            None,
-        ),
+        } => Call::DictationRecentsDelete {
+            id: DictationId::parse(&id)?,
+        },
         DictateCmd::Recents {
             action: DictateRecentsCmd::Clear,
-        } => (Call::DictationRecentsClear, None),
+        } => Call::DictationRecentsClear,
     };
-    let response = client.call(call).map_err(call_error)?;
+    let unload = matches!(call, Call::DictationUnload);
+    let response = if call.is_connection_dictation() {
+        client.call(call)
+    } else {
+        client.call_connected_mutating(&Endpoint::new(ctx.data_dir()), call, &CancelToken::new())
+    }
+    .map_err(call_error)?;
+    let message = if unload {
+        let status: DictationStatus = from_value(response.clone())?;
+        Some(if status.worker == DictationWorkerState::Unloaded {
+            "Dictation worker unloaded."
+        } else {
+            "Dictation worker will unload after dictation finishes."
+        })
+    } else {
+        None
+    };
     ctx.emit(response.clone(), |out| match message {
         Some(message) => writeln!(out, "{message}"),
         None => super::write_value(out, &response, 0),
     })
 }
 
-/// Reap the current worker, tolerating agents that predate dictation.
 pub(super) fn unload_for_model_change(data_dir: &std::path::Path) -> Result<()> {
-    let Some(mut client) = connect(data_dir, Duration::from_secs(5))? else {
-        return Ok(());
+    request_unload(data_dir).map(|_| ())
+}
+
+pub(super) fn unload_before_model_removal(data_dir: &std::path::Path) -> Result<()> {
+    if request_unload(data_dir)?.is_some_and(|status| {
+        status.state != DictationState::Idle || status.worker != DictationWorkerState::Unloaded
+    }) {
+        return Err(service(
+            "dictation_busy",
+            "Finish or cancel the active dictation before removing an ASR model.",
+        ));
+    }
+    Ok(())
+}
+
+/// Request a reap, tolerating agents that predate dictation.
+fn request_unload(data_dir: &std::path::Path) -> Result<Option<DictationStatus>> {
+    let Some(client) = connect(data_dir, Duration::from_secs(5))? else {
+        return Ok(None);
     };
-    match client.call(Call::DictationUnload) {
-        Ok(_) => Ok(()),
-        Err(CallError::Remote(error)) if unload_unsupported(&error) => Ok(()),
+    match client.call_connected_mutating(
+        &Endpoint::new(data_dir),
+        Call::DictationUnload,
+        &CancelToken::new(),
+    ) {
+        Ok(reply) => from_value(reply).map(Some),
+        Err(CallError::Remote(error)) if unload_unsupported(&error) => Ok(None),
         Err(error) => Err(call_error(error)),
     }
 }
@@ -129,7 +164,8 @@ fn start(
         .map(|seconds| began + Duration::from_secs(seconds));
     // Finishing can wait for an outstanding warmup or partial, recognition,
     // and then translation or rewrite. Leave room for the IPC transitions.
-    let processing_budget = Duration::from_secs(120 + 180 + 180 + 20);
+    let processing_budget =
+        WORKER_TIMEOUT + RECOGNITION_TIMEOUT + TRANSFORMS_TIMEOUT + Duration::from_secs(20);
     let deadline =
         began + Duration::from_secs(duration.unwrap_or(MAX_CAPTURE_SECONDS)) + processing_budget;
     let mut processing = false;

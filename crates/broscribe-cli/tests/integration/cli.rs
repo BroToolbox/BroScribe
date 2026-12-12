@@ -877,11 +877,11 @@ fn settings_replace_words_saves_the_complete_list_only_over_its_baseline() {
 
     // A separate Settings write leaves this editor's list baseline valid.
     assert!(call(&["settings", "default-language", "pt-BR"], "").0);
-    let next = json!(["Acorn Release", "Sabiá release", "#Orchard"]);
+    let next = json!(["Acorn Release", "Sabiá release", "#Orchard", "US", "us"]);
     assert_eq!(
         edit(json!({
             "baseline": baseline,
-            "words": ["  Acorn Release ", "", "Sabiá release", "Acorn Release", "#Orchard"]
+            "words": ["  Acorn Release ", "", "Sabiá release", "Acorn Release", "#Orchard", " US ", "us", "US"]
         })),
         (true, json!({ "words": next, "changed": true }))
     );
@@ -6859,6 +6859,122 @@ fn setup_pull_models_downloads_before_loading_the_new_embedder() {
         "{v}"
     );
     assert_eq!(v["models"][2]["roles"], serde_json::json!(["live"]), "{v}");
+}
+
+#[test]
+fn unrelated_provider_and_model_commands_leave_active_dictation_alone() {
+    use broscribe_ipc::{
+        Call, Request, Response,
+        dictation::{DictationState, DictationStatus, DictationWorkerState},
+    };
+    use broscribe_models::{ModelStore, Registry, VerifiedMarker, store::InstalledFile};
+    use broscribe_platform_native::ipc::Listener;
+
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("data");
+    let run = |args: &[&str]| in_process_stdin(temp.path(), args, "");
+    Config::update(&data, |config| {
+        for id in ["codex-cli", "openai-embeddings"] {
+            let provider = config.providers.entry(id.into()).or_default();
+            provider.enabled = true;
+            provider.consented_at = Some(broscribe_core::schema::now());
+        }
+        Ok(())
+    })
+    .unwrap();
+    let registry = Registry::builtin().unwrap();
+    let store = ModelStore::new(&data);
+    let asr_id = "whisper-base";
+    let embedding_id = "potion-base-8m";
+    let cache = |id: &str| {
+        let entry = registry.require(id).unwrap();
+        let dir = store.model_dir(id).unwrap();
+        let name = entry.files[0].file_name();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(name), b"cached").unwrap();
+        store
+            .mark_verified(&VerifiedMarker {
+                id: id.into(),
+                sources: Vec::new(),
+                files: vec![InstalledFile {
+                    path: name.into(),
+                    bytes: 6,
+                    sha256: String::new(),
+                }],
+            })
+            .unwrap();
+    };
+    cache(embedding_id);
+
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let agent = std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async move {
+                let mut listener = Listener::bind(&data).unwrap();
+                ready_tx.send(()).unwrap();
+                let status = DictationStatus {
+                    state: DictationState::Recording,
+                    worker: DictationWorkerState::Ready,
+                    dictation_id: Some(broscribe_core::dictation::DictationId::generate()),
+                    last_issue: None,
+                    metrics: Default::default(),
+                };
+                // Only the downloaded ASR removal should contact the worker.
+                // The status RPC at the end keeps this test deterministic.
+                for expected in [Call::DictationUnload, Call::DictationStatus] {
+                    let connection =
+                        tokio::time::timeout(Duration::from_secs(10), listener.accept())
+                            .await
+                            .unwrap()
+                            .unwrap();
+                    let (mut reader, mut writer) = connection.into_split();
+                    let line = reader.read_line().await.unwrap().unwrap();
+                    let request = Request::parse(&line).unwrap();
+                    assert_eq!(request.call, expected);
+                    writer
+                        .write_line(
+                            Response {
+                                id: request.id,
+                                outcome: Ok(serde_json::to_value(&status).unwrap()),
+                            }
+                            .to_line()
+                            .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                }
+            });
+    });
+    ready_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+
+    for args in [
+        &["providers", "disable", "openai-http"][..],
+        &["providers", "delete-key", "openai-http"],
+        &["providers", "enable", "codex-cli", "--accept"],
+        &["providers", "disable", "openai-embeddings"],
+    ] {
+        let (ok, reply) = run(args);
+        assert!(ok, "{args:?}: {reply}");
+    }
+    for (id, removed) in [(embedding_id, true), (asr_id, false)] {
+        let (ok, reply) = run(&["models", "remove", id, "--yes"]);
+        assert!(ok, "{reply}");
+        assert_eq!(reply["removed"], removed);
+    }
+
+    cache(asr_id);
+    let (ok, reply) = run(&["models", "remove", asr_id, "--yes"]);
+    assert!(!ok, "{reply}");
+    assert_eq!(reply["error"]["code"], "dictation_busy");
+    assert!(store.has_model_files(registry.require(asr_id).unwrap()));
+    let (ok, status) = run(&["dictate", "status"]);
+    assert!(ok, "{status}");
+    assert_eq!(status["state"], "recording");
+    assert_eq!(status["worker"], "ready");
+    agent.join().unwrap();
 }
 
 #[test]

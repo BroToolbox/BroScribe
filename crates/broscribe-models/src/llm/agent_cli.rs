@@ -10,7 +10,10 @@ use broscribe_core::{Error, Result};
 use serde_json::Value;
 
 use super::detect::{Detection, SearchPaths, agent_child_path, detect};
-use super::json::{check_schema, parse_dictation_text, parse_json_text, unwrap_envelope};
+use super::json::{
+    check_schema, parse_dictation_envelope, parse_dictation_text, parse_json_text,
+    unwrap_dictation_envelope, unwrap_envelope,
+};
 use super::process::{MAX_STDOUT, PromptApproval, RunSpec, Sandbox, child_env, run_authorized};
 use super::registry::{
     OutputSource, PromptTransport, ProviderEntry, ProviderRuntime, ReportedModel, StderrHeader,
@@ -249,7 +252,7 @@ impl AgentCliProvider {
             parse_json_text
         };
         let envelope = if dictation && !self.entry.output_keys.is_empty() {
-            serde_json::from_str(&text).ok()
+            parse_dictation_envelope(&text)
         } else {
             parse(&text)
         }
@@ -269,8 +272,12 @@ impl AgentCliProvider {
                 reported_from_stderr(&out.stderr_head, stderr_header)
             }
         };
-        let reply = unwrap_envelope(envelope, &self.entry.output_keys, parse)
-            .map_err(|e| Error::Schema(format!("{id}: {e}")))?;
+        let reply = if dictation {
+            unwrap_dictation_envelope(envelope, &self.entry.output_keys)
+        } else {
+            unwrap_envelope(envelope, &self.entry.output_keys, parse_json_text)
+        }
+        .map_err(|e| Error::Schema(format!("{id}: {e}")))?;
         check_schema(&reply, schema).map_err(|e| Error::Schema(format!("{id}: {e}")))?;
         Ok(Completion {
             value: reply,
@@ -771,6 +778,66 @@ args = [
 ]
 "#;
         const STDIN_HELP: &str = "  -p, --print\n  --json-schema <s>\n  --tools <t>\n  --model <m>";
+
+        #[test]
+        fn dictation_rejects_duplicate_text_in_object_and_string_envelopes() {
+            let schema = json!({
+                "type": "object",
+                "properties": {"text": {"type": "string"}},
+                "required": ["text"],
+                "additionalProperties": false,
+            });
+            for (reply, valid) in [
+                (
+                    r#"{"structured_output":{"text":"first","text":"second"}}"#,
+                    false,
+                ),
+                (
+                    r#"{"structured_output":"{\"text\":\"first\",\"text\":\"second\"}","result":{"text":"fallback"}}"#,
+                    false,
+                ),
+                (r#"{"structured_output":{"text":"synthetic"}}"#, true),
+                (r#"{"structured_output":"{\"text\":\"synthetic\"}"}"#, true),
+            ] {
+                let tmp = tempfile::tempdir().unwrap();
+                let body = format!("printf '%s\\n' '{reply}'");
+                let search = fake_cli(tmp.path(), "fakecli", STDIN_HELP, &body);
+                std::fs::write(
+                    tmp.path().join(crate::registry::USER_REGISTRY_FILE),
+                    STDIN_ENTRY,
+                )
+                .unwrap();
+                let registry = ProviderRegistry::load(tmp.path()).unwrap();
+                let entry = registry.require("fake-cli").unwrap();
+                let (config, ()) = broscribe_core::config::Config::update(tmp.path(), |config| {
+                    config.providers.insert(entry.id.clone(), consented());
+                    Ok(())
+                })
+                .unwrap();
+                let provider = crate::llm::open_provider(
+                    entry,
+                    &config,
+                    &search,
+                    None,
+                    None,
+                    &ctx(),
+                    tmp.path(),
+                    crate::outbound::Selection::LlmProfile,
+                )
+                .unwrap();
+                let result = provider.complete_scoped(
+                    "Synthetic prompt.",
+                    &schema,
+                    Duration::from_secs(5),
+                    &RequestScope::Dictation { cancelled: None },
+                );
+                if valid {
+                    assert_eq!(result.unwrap().value, json!({"text": "synthetic"}));
+                } else {
+                    assert!(matches!(result, Err(Error::Schema(_))), "{result:?}");
+                }
+            }
+        }
 
         #[test]
         fn transcript_never_in_argv_stdin_transport() {

@@ -11,9 +11,7 @@ use broscribe_core::config::Config;
 use broscribe_core::dictation::{MAX_TEXT_BYTES, clean_dictation_text};
 use broscribe_core::{Error, Result};
 use broscribe_ipc::dictation::{DictationText, MAX_CAPTURE_SECONDS, WorkerReply, WorkerRequest};
-use broscribe_models::llm::{
-    LlmProvider, ProviderRegistry, SearchPaths, Verdict, complete_with_fallback,
-};
+use broscribe_models::llm::{LlmProvider, ProviderRegistry, SearchPaths, Verdict};
 use broscribe_models::outbound::RequestScope;
 use broscribe_models::{Asr, ExecutionContext, SherpaProvider};
 use broscribe_pipeline::audio::{TARGET_RATE, decode_16k};
@@ -299,11 +297,12 @@ fn transform(
     let scope = RequestScope::Dictation {
         cancelled: Some(cancelled),
     };
-    let output = complete_with_fallback(
+    let output = broscribe_models::llm::chain::complete_with_fallback_until(
         providers,
         &prompt,
         &schema,
         Duration::from_secs(20),
+        std::time::Instant::now() + broscribe_ipc::dictation::TRANSFORM_STAGE_TIMEOUT,
         &scope,
         strict_text,
     )?;

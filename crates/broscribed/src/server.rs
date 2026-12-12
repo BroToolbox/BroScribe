@@ -173,7 +173,7 @@ pub(crate) async fn serve_connection(daemon: Daemon, connection: Connection) -> 
     let (read, write) = connection.into_split();
     let mut client = daemon.connect();
     let events = client.take_dictation_events();
-    let (send, recv) = tokio::sync::mpsc::channel(4);
+    let (send, recv) = tokio::sync::mpsc::channel(16);
     let requests = serve_requests(&daemon, &client, write, recv, events);
     tokio::pin!(requests);
     tokio::select! {
@@ -197,9 +197,9 @@ async fn read_requests(
     send: tokio::sync::mpsc::Sender<String>,
 ) -> io::Result<()> {
     while let Some(line) = read.read_line().await? {
-        send.try_send(line).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidData, "too many pipelined requests")
-        })?;
+        if send.send(line).await.is_err() {
+            break;
+        }
     }
     Ok(())
 }
@@ -274,6 +274,53 @@ async fn serve_requests(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pipelined_requests_drain_in_order_past_queue_capacity() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixStream;
+
+        let temp = tempfile::tempdir().unwrap();
+        let daemon = crate::daemon::tests::fake_recording_daemon(temp.path());
+        let mut listener = Listener::bind(temp.path()).unwrap();
+        let socket = listener.endpoint().socket_location().unwrap().path.clone();
+        let server = tokio::spawn(async move {
+            serve_connection(daemon, listener.accept().await.unwrap())
+                .await
+                .unwrap();
+        });
+        let mut peer = UnixStream::connect(socket).await.unwrap();
+        let requests: Vec<_> = (0..32).map(|_| Request::new(Call::Ping)).collect();
+        let mut batch = String::new();
+        for request in &requests {
+            batch.push_str(&request.to_line().unwrap());
+            batch.push('\n');
+        }
+        peer.write_all(batch.as_bytes()).await.unwrap();
+
+        let mut replies = BufReader::new(peer).lines();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            for request in requests {
+                let line = replies
+                    .next_line()
+                    .await
+                    .unwrap()
+                    .expect("pipelined response");
+                let broscribe_ipc::ServerMessage::Response(response) =
+                    broscribe_ipc::ServerMessage::parse(&line).unwrap()
+                else {
+                    panic!("expected a pipelined response");
+                };
+                assert_eq!(response.id, request.id);
+                assert!(response.outcome.is_ok());
+            }
+        })
+        .await
+        .unwrap();
+        drop(replies);
+        server.await.unwrap();
+    }
 
     #[tokio::test]
     async fn idle_subscriber_disconnect_releases_connection() {

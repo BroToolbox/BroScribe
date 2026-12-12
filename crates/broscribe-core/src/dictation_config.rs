@@ -221,12 +221,8 @@ impl DictationConfig {
 
     pub fn validate(&self) -> Result<()> {
         validate_history_max(self.history_max)?;
-        if self.asr_model.as_ref().is_some_and(|model| {
-            model.trim().is_empty() || model != model.trim() || model.chars().any(char::is_control)
-        }) {
-            return Err(Error::InvalidInput(
-                "Dictation asr_model must be a non-empty, trimmed model ID without control characters".into(),
-            ));
+        if let Some(model) = &self.asr_model {
+            crate::config::validate_model_id(model)?;
         }
         const MAX_PROMPT_BYTES: usize = 8 * 1024;
         if self.ai_prompt.as_ref().is_some_and(|prompt| {
@@ -267,13 +263,11 @@ impl DictationConfig {
             })
         };
         let validate_translate_tag = |name, tag: &str| {
-            let normalized = validate_tag(name, tag)?;
-            if matches!(normalized.as_str(), "off" | "last") {
-                return Err(Error::InvalidInput(
-                    "Dictation translation language is reserved".into(),
-                ));
-            }
-            Ok(normalized)
+            normalize_translate_language(tag).ok_or_else(|| {
+                Error::InvalidInput(format!(
+                    "Dictation {name} must contain a non-reserved BCP 47 language tag"
+                ))
+            })
         };
         if let Some(tag) = &self.language {
             validate_tag("language", tag)?;
@@ -397,7 +391,8 @@ fn normalize_chord(chord: &str) -> Option<String> {
     Some(parts.join("+"))
 }
 
-fn normalize_translate_language(tag: &str) -> Option<String> {
+/// Normalize a BCP 47 translation target, excluding reserved dictation modes.
+pub fn normalize_translate_language(tag: &str) -> Option<String> {
     normalize_language_tag(tag).filter(|tag| !matches!(tag.as_str(), "off" | "last"))
 }
 
@@ -483,7 +478,7 @@ mod tests {
     #[test]
     fn validates_dictation_model_ids_and_custom_instructions() {
         let mut config = DictationConfig::default();
-        for invalid in ["", "  ", " asr", "asr\n"] {
+        for invalid in ["", "  ", " asr", "asr\n", "../x", "a/b", "Upper", "a b"] {
             config.asr_model = Some(invalid.into());
             assert!(config.validate().is_err());
         }

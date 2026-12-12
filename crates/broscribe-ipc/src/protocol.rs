@@ -674,9 +674,18 @@ impl Call {
         }
     }
 
-    /// The separate, connection-scoped dictation protocol.
-    pub fn is_dictation(&self) -> bool {
-        self.method().starts_with("dictation.")
+    /// Dictation calls handled outside request reconciliation. Recents
+    /// listing can carry transcript text and capture uses a private connection.
+    pub fn is_connection_dictation(&self) -> bool {
+        matches!(
+            self,
+            Call::DictationStart(_)
+                | Call::DictationFinish { .. }
+                | Call::DictationCancel { .. }
+                | Call::DictationWarmup
+                | Call::DictationStatus
+                | Call::DictationRecentsList { .. }
+        )
     }
 
     /// Whether a call changes state. Connection-scoped calls reconcile

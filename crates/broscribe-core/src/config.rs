@@ -864,6 +864,26 @@ impl ProviderConsent {
     }
 }
 
+/// Checks that `id` is usable as a model folder name: a single path
+/// component of ASCII `[a-z0-9._-]`, not `.` or `..`. Model IDs name folders
+/// under `<data_dir>/models/` that `models pull` deletes and recreates, so an
+/// ID must never resolve outside that folder.
+pub fn validate_model_id(id: &str) -> Result<()> {
+    let ok = !id.is_empty()
+        && id != "."
+        && id != ".."
+        && id.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+        });
+    if ok {
+        Ok(())
+    } else {
+        Err(Error::InvalidInput(format!(
+            "invalid model id {id:?}: use lowercase letters, digits, `.`, `_` and `-`"
+        )))
+    }
+}
+
 /// Loose BCP 47 check: `en`, `pt-BR`, `zh-Hant-TW`.
 pub fn valid_language_tag(tag: &str) -> bool {
     let mut parts = tag.split('-');
@@ -1249,13 +1269,13 @@ impl Config {
         Ok(Self::insert_hotword(&mut self.hotwords, trimmed))
     }
 
-    /// Normalize editor rows using the same rules as adding one hint.
+    /// Trim editor rows and keep the first occurrence of each exact hint.
     pub fn normalize_hotwords(words: &[String]) -> Result<Vec<String>> {
         let mut normalized = Vec::new();
         let mut seen = HashSet::new();
         for word in words {
             if let Some(trimmed) = Self::hotword_text(word)?
-                && seen.insert(trimmed.to_lowercase())
+                && seen.insert(trimmed)
             {
                 normalized.push(trimmed.to_owned());
             }

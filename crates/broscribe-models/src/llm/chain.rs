@@ -2,7 +2,7 @@
 //! provider gets one retry; a reply that is usable but flawed is retried once
 //! and then kept.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use broscribe_core::{Error, Result};
 use serde::Serialize;
@@ -55,6 +55,39 @@ pub fn complete_with_fallback<T>(
     scope: &RequestScope<'_>,
     check: impl Fn(&Value) -> Verdict<T>,
 ) -> Result<ChainOutput<T>> {
+    complete_chain(providers, prompt, schema, timeout, None, scope, check)
+}
+
+/// Applies one absolute deadline to all provider calls and retries in the stage.
+pub fn complete_with_fallback_until<T>(
+    providers: &[&dyn LlmProvider],
+    prompt: &str,
+    schema: &Value,
+    timeout: Duration,
+    deadline: Instant,
+    scope: &RequestScope<'_>,
+    check: impl Fn(&Value) -> Verdict<T>,
+) -> Result<ChainOutput<T>> {
+    complete_chain(
+        providers,
+        prompt,
+        schema,
+        timeout,
+        Some(deadline),
+        scope,
+        check,
+    )
+}
+
+fn complete_chain<T>(
+    providers: &[&dyn LlmProvider],
+    prompt: &str,
+    schema: &Value,
+    timeout: Duration,
+    deadline: Option<Instant>,
+    scope: &RequestScope<'_>,
+    check: impl Fn(&Value) -> Verdict<T>,
+) -> Result<ChainOutput<T>> {
     if providers.is_empty() {
         return Err(Error::InvalidInput(
             "no LLM provider is enabled for this profile".into(),
@@ -65,8 +98,10 @@ pub fn complete_with_fallback<T>(
         let mut flawed: Option<(T, Vec<String>, Option<String>)> = None;
         for _ in 0..2 {
             scope.check_cancelled()?;
-            let reply = provider.complete_scoped(prompt, schema, timeout, scope);
+            let budget = remaining_budget(timeout, deadline)?;
+            let reply = provider.complete_scoped(prompt, schema, budget, scope);
             scope.check_cancelled()?;
+            remaining_budget(timeout, deadline)?;
             let (outcome, permanent) = match reply {
                 Err(e)
                     if matches!(
@@ -135,6 +170,17 @@ pub fn complete_with_fallback<T>(
     )))
 }
 
+fn remaining_budget(timeout: Duration, deadline: Option<Instant>) -> Result<Duration> {
+    match deadline {
+        Some(deadline) => deadline
+            .checked_duration_since(Instant::now())
+            .filter(|remaining| !remaining.is_zero())
+            .map(|remaining| remaining.min(timeout))
+            .ok_or_else(|| Error::Inference("the provider chain exceeded its deadline".into())),
+        None => Ok(timeout),
+    }
+}
+
 /// Errors that will not succeed on an immediate identical retry against the
 /// same provider (permanent 4xx client/auth errors, oversize replies, invalid
 /// requests), so the chain falls back to the next provider without re-uploading
@@ -199,6 +245,62 @@ mod tests {
             },
             _ => Verdict::Reject("negative".into()),
         }
+    }
+
+    #[test]
+    fn retries_and_fallback_providers_share_one_stage_deadline() {
+        // Provider A exhausts its two attempts. Provider B consumes the
+        // remaining stage budget, so it cannot retry and C and D never run.
+        struct SlowProvider(std::sync::Mutex<Vec<Duration>>);
+
+        impl LlmProvider for SlowProvider {
+            fn id(&self) -> &str {
+                "slow"
+            }
+
+            fn model(&self) -> Option<&str> {
+                None
+            }
+
+            fn complete_json(
+                &self,
+                _: &str,
+                _: &Value,
+                timeout: Duration,
+            ) -> Result<super::super::Completion> {
+                self.0.lock().unwrap().push(timeout);
+                std::thread::sleep(timeout);
+                Ok(super::super::Completion {
+                    value: json!({"n": 20}),
+                    reported_model: None,
+                })
+            }
+        }
+
+        let a = FakeLlm::new("a");
+        a.push_reply(json!({"n": -1}));
+        a.push_reply(json!({"n": -1}));
+        let b = SlowProvider(std::sync::Mutex::new(Vec::new()));
+        let c = FakeLlm::new("c");
+        let d = FakeLlm::new("d");
+        let total = Duration::from_millis(100);
+        let error = complete_with_fallback_until(
+            &[&a, &b, &c, &d],
+            "p",
+            &schema(),
+            Duration::from_secs(20),
+            Instant::now() + total,
+            &RequestScope::Direct,
+            check,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("exceeded its deadline"));
+        assert_eq!(a.calls(), 2);
+        let budgets = b.0.lock().unwrap();
+        assert_eq!(budgets.len(), 1);
+        assert!(budgets[0] <= total);
+        assert_eq!(c.calls(), 0);
+        assert_eq!(d.calls(), 0);
     }
 
     #[test]

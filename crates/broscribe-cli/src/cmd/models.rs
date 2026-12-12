@@ -836,8 +836,10 @@ pub(super) fn models(ctx: &mut Ctx<'_>, action: ModelsCmd) -> Result<()> {
             }
             let entry = registry.require(&id)?;
             check_model_removable(&config, &registry, &id)?;
-            super::dictate::unload_for_model_change(&data_dir)?;
             let lock = store.lock_for_removal(entry)?;
+            if lock.is_some() && entry.has_role(Role::Asr) {
+                super::dictate::unload_before_model_removal(&data_dir)?;
+            }
             let (_, removed) = Config::update(&data_dir, |current| {
                 check_model_removable(current, &registry, &id)?;
                 match &lock {

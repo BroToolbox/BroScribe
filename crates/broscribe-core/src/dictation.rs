@@ -220,27 +220,32 @@ impl DictationStore {
         entries.insert(0, entry.clone());
         self.apply_retention(&mut entries, now, history_max, keep_audio)?;
 
-        let mut audio_to_write = None;
         if let Some(saved) = entries.iter_mut().find(|saved| saved.id == entry.id)
             && let Some(wav) = wav_bytes
             && let Some(expiry) = retention_expiry(entry.created_at, keep_audio)?
             && expiry > now
         {
             let name = entry.id.audio_name();
-            audio_to_write = Some((self.root.join(AUDIO).join(&name), wav));
-            entry.audio_file = Some(name);
-            entry.audio_expires_at = Some(expiry);
-            saved.audio_file.clone_from(&entry.audio_file);
-            saved.audio_expires_at = entry.audio_expires_at;
+            let dir = self.root.join(AUDIO);
+            match create_private_dir(&dir).and_then(|()| write_private(&dir.join(&name), wav)) {
+                Ok(()) => {
+                    entry.audio_file = Some(name);
+                    entry.audio_expires_at = Some(expiry);
+                    saved.audio_file.clone_from(&entry.audio_file);
+                    saved.audio_expires_at = entry.audio_expires_at;
+                }
+                Err(error) => {
+                    tracing::warn!(code = error.code(), "dictation audio could not be saved")
+                }
+            }
         }
 
-        let cleanup = self.sweep_files(&entries)?;
-        if let Some((path, wav)) = audio_to_write {
-            create_private_dir(&self.root.join(AUDIO))?;
-            write_private(&path, wav)?;
-        }
+        // Publish the finished text once, even if the optional WAV failed.
         self.save(&entries)?;
-        if let Err(error) = self.delete_files(cleanup) {
+        if let Err(error) = self
+            .sweep_files(&entries)
+            .and_then(|files| self.delete_files(files))
+        {
             tracing::warn!(%error, "dictation audio cleanup left an orphan after commit");
         }
         Ok(entry)
