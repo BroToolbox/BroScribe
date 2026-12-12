@@ -222,7 +222,7 @@ impl SherpaProvider {
     }
 
     /// The profile's ASR model on whichever runtime the registry names.
-    fn load_any_asr(&self, id: &str) -> Result<Box<dyn Asr + Send>> {
+    pub fn load_any_asr(&self, id: &str) -> Result<Box<dyn Asr + Send>> {
         if self.registry.require(id)?.runtime == whisper::RUNTIME {
             Ok(Box::new(self.load_whisper(id)?))
         } else {

@@ -155,16 +155,18 @@ pub(super) fn list(ctx: &mut Ctx<'_>) -> Result<()> {
 pub(super) fn configure(ctx: &mut Ctx<'_>, id: &str, address: &str, model: &str) -> Result<()> {
     use broscribe_core::provider_address::validate_provider_address;
     use broscribe_models::llm::normalized_origin;
-    http_provider(&registry(ctx)?, id)?;
+    let registry = registry(ctx)?;
+    let entry = http_provider(&registry, id)?;
     let address = address.trim().trim_end_matches('/');
     let model = model.trim();
     validate_provider_address(address)?;
     broscribe_core::config::validate_model_name(model)?;
     let origin = normalized_origin(address)?;
     let secrets = &ctx.deps.secrets;
-    Config::update(ctx.data_dir(), |config| {
+    let (config, invalidate) = Config::update(ctx.data_dir(), |config| {
         ctx.check_request_cancelled()?;
         let provider = config.providers.entry(id.to_owned()).or_default();
+        let previous = provider.clone();
         if provider
             .base_url
             .as_deref()
@@ -183,8 +185,11 @@ pub(super) fn configure(ctx: &mut Ctx<'_>, id: &str, address: &str, model: &str)
         }
         provider.base_url = Some(address.to_owned());
         provider.model = Some(model.to_owned());
-        Ok(())
+        Ok(previous.is_consented() && previous != *provider)
     })?;
+    if invalidate && can_use_for_dictation(&config, entry) {
+        super::dictate::unload_for_model_change(ctx.data_dir())?;
+    }
     ctx.emit(
         json!({"id": id, "base_url": address, "model": model}),
         |out| writeln!(out, "Saved the server address and model for {id}."),
@@ -194,9 +199,10 @@ pub(super) fn configure(ctx: &mut Ctx<'_>, id: &str, address: &str, model: &str)
 pub(super) fn prefer(ctx: &mut Ctx<'_>, id: &str) -> Result<()> {
     let registry = registry(ctx)?;
     registry.require(id)?.require_llm()?;
-    let (config, ()) = Config::update(ctx.data_dir(), |config| {
+    let (config, changed) = Config::update(ctx.data_dir(), |config| {
         ctx.check_request_cancelled()?;
         broscribe_pipeline::enrich::llm_provider_ids(config, &registry, Some(id))?;
+        let previous = config.profile.llm.clone();
         if config.profile.llm.is_empty()
             && let Ok(ids) = broscribe_pipeline::enrich::llm_provider_ids(config, &registry, None)
         {
@@ -204,11 +210,19 @@ pub(super) fn prefer(ctx: &mut Ctx<'_>, id: &str) -> Result<()> {
         }
         config.profile.llm.retain(|other| other != id);
         config.profile.llm.insert(0, id.to_owned());
-        Ok(())
+        Ok(config.profile.llm != previous)
     })?;
+    if changed {
+        super::dictate::unload_for_model_change(ctx.data_dir())?;
+    }
     ctx.emit(json!({"preferred": id, "llm": config.profile.llm}), |out| {
         writeln!(out, "{id} is first for automatic summaries.")
     })
+}
+
+fn can_use_for_dictation(config: &Config, entry: &ProviderEntry) -> bool {
+    entry.purpose == ProviderPurpose::Llm
+        && (config.profile.llm.is_empty() || config.profile.llm.contains(&entry.id))
 }
 
 /// Enables `id` with recorded consent, keeping an earlier consent time;
@@ -276,13 +290,16 @@ pub(super) fn enable(
             return Err(Error::InvalidInput(format!("{id} was not enabled")));
         }
     }
-    let (config, _) = Config::update(ctx.data_dir(), |c| {
+    let (config, changed) = Config::update(ctx.data_dir(), |c| {
         ctx.check_request_cancelled()?;
         if let Some(origin) = &consent_origin {
             check_http_origin(c, id, origin)?;
         }
         Ok(grant_consent(c, id))
     })?;
+    if changed && can_use_for_dictation(&config, entry) {
+        super::dictate::unload_for_model_change(ctx.data_dir())?;
+    }
     let consented_at = config.provider(id).and_then(|p| p.consented_at);
     let in_profile = config.profile.llm.contains(&entry.id);
     ctx.emit(
@@ -310,11 +327,15 @@ pub(super) fn enable(
 }
 
 pub(super) fn disable(ctx: &mut Ctx<'_>, id: &str) -> Result<()> {
-    registry(ctx)?.require(id)?;
-    Config::update(ctx.data_dir(), |c| {
+    let registry = registry(ctx)?;
+    let entry = registry.require(id)?;
+    let (config, changed) = Config::update(ctx.data_dir(), |c| {
         ctx.check_request_cancelled()?;
         Ok(withdraw_consent(c, id))
     })?;
+    if changed && can_use_for_dictation(&config, entry) {
+        super::dictate::unload_for_model_change(ctx.data_dir())?;
+    }
     ctx.emit(json!({ "id": id, "enabled": false }), |out| {
         writeln!(out, "{id} is disabled.")
     })
@@ -395,7 +416,8 @@ pub(super) fn set_key(ctx: &mut Ctx<'_>, id: &str) -> Result<()> {
 /// [`set_key`] with the input given; the provider is checked before
 /// anything is read.
 fn set_key_from(ctx: &mut Ctx<'_>, id: &str, input: &mut dyn Read, terminal: bool) -> Result<()> {
-    http_provider(&registry(ctx)?, id)?;
+    let registry = registry(ctx)?;
+    let entry = http_provider(&registry, id)?;
     let origin = http_origin(&ctx.config()?, id)?;
     let key = read_secret(
         input,
@@ -405,10 +427,15 @@ fn set_key_from(ctx: &mut Ctx<'_>, id: &str, input: &mut dyn Read, terminal: boo
     )?;
     // Serialize key storage with configure. A concurrent change while
     // reading stdin must not bind the key to a different server.
-    Config::update(ctx.data_dir(), |current| {
+    let (config, ()) = Config::update(ctx.data_dir(), |current| {
         check_http_origin(current, id, &origin)?;
         ctx.deps.secrets.set(&api_key_secret(id), &key)
     })?;
+    if can_use_for_dictation(&config, entry)
+        && config.provider(id).is_some_and(|p| p.is_consented())
+    {
+        super::dictate::unload_for_model_change(ctx.data_dir())?;
+    }
     ctx.emit(json!({ "provider": id, "stored": true }), |out| {
         writeln!(out, "Stored the API key for {id}.")
     })
@@ -416,11 +443,18 @@ fn set_key_from(ctx: &mut Ctx<'_>, id: &str, input: &mut dyn Read, terminal: boo
 
 /// Removes the stored API key of `id`; idempotent.
 pub(super) fn delete_key(ctx: &mut Ctx<'_>, id: &str) -> Result<()> {
-    http_provider(&registry(ctx)?, id)?;
+    let registry = registry(ctx)?;
+    let entry = http_provider(&registry, id)?;
     let account = api_key_secret(id);
     let deleted = ctx.deps.secrets.get(&account)?.is_some();
     if deleted {
         ctx.deps.secrets.delete(&account)?;
+        let config = ctx.config()?;
+        if can_use_for_dictation(&config, entry)
+            && config.provider(id).is_some_and(|p| p.is_consented())
+        {
+            super::dictate::unload_for_model_change(ctx.data_dir())?;
+        }
     }
     ctx.emit(json!({ "provider": id, "deleted": deleted }), |out| {
         if deleted {

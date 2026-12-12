@@ -40,7 +40,7 @@ const MAX_TEXT: usize = 16384;
 const WINDOW_TOKEN: &str = "uia-window-";
 
 pub struct WinAppUiReader;
-fn automation(timeout: Duration) -> Result<IUIAutomation> {
+pub(crate) fn automation(timeout: Duration) -> Result<IUIAutomation> {
     let ms = u32::try_from(timeout.as_millis())
         .unwrap_or(u32::MAX)
         .max(1);

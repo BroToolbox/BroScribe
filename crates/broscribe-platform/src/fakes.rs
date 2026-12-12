@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::dictation::*;
 use crate::player::{
     PREPARE_TIMEOUT, PlaybackPreparation, PlaybackRequests, PreparedPlayback, ProbedPlayback,
     check_range, needs_playable_cache,
@@ -1299,11 +1300,293 @@ impl StatusItem for FakeStatusItem {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HotkeyCall {
+    Started(HotkeyBindings),
+    BindingsChanged(HotkeyBindings),
+    CancelActive(bool),
+    Released,
+}
+
+type FakeHotkeyState = Mutex<(HotkeyBindings, bool, HotkeyCallback)>;
+
+#[derive(Default)]
+pub struct FakeGlobalHotkeyMonitor {
+    pub permissions: HotkeyPermissions,
+    pub registration_issues: Mutex<Vec<HotkeyRegistrationIssue>>,
+    calls: Arc<Mutex<Vec<HotkeyCall>>>,
+    active: Mutex<std::sync::Weak<FakeHotkeyState>>,
+}
+
+impl FakeGlobalHotkeyMonitor {
+    pub fn calls(&self) -> Vec<HotkeyCall> {
+        lock(&self.calls).clone()
+    }
+
+    /// Reports whether this action reached a live, configured subscription.
+    pub fn emit(&self, action: HotkeyAction) -> bool {
+        let Some(active) = lock(&self.active).upgrade() else {
+            return false;
+        };
+        let callback = {
+            let (bindings, cancel, callback) = &*lock(&active);
+            let enabled = match action {
+                HotkeyAction::HoldDown | HotkeyAction::HoldUp => bindings.hold.is_some(),
+                HotkeyAction::Toggle => bindings.toggle.is_some(),
+                HotkeyAction::AiToggle => bindings.ai.is_some(),
+                HotkeyAction::Cancel => *cancel,
+            };
+            enabled.then(|| callback.clone())
+        };
+        if let Some(callback) = callback {
+            callback(action);
+            return true;
+        }
+        false
+    }
+}
+
+fn effective_bindings(
+    mut bindings: HotkeyBindings,
+    issues: &[HotkeyRegistrationIssue],
+) -> HotkeyBindings {
+    for issue in issues {
+        match issue.kind {
+            HotkeyKind::Hold => bindings.hold = None,
+            HotkeyKind::Toggle => bindings.toggle = None,
+            HotkeyKind::AiToggle => bindings.ai = None,
+        }
+    }
+    bindings
+}
+
+struct FakeHotkeySubscription {
+    state: Arc<FakeHotkeyState>,
+    calls: Arc<Mutex<Vec<HotkeyCall>>>,
+    issues: Vec<HotkeyRegistrationIssue>,
+}
+
+impl HotkeySubscription for FakeHotkeySubscription {
+    fn set_bindings(&self, bindings: HotkeyBindings) -> Result<HotkeyRegistrationReport> {
+        lock(&self.state).0 = effective_bindings(bindings, &self.issues);
+        lock(&self.calls).push(HotkeyCall::BindingsChanged(bindings));
+        Ok(HotkeyRegistrationReport {
+            failed: self.issues.clone(),
+        })
+    }
+
+    fn set_cancel_active(&self, active: bool) -> Result<()> {
+        lock(&self.state).1 = active;
+        lock(&self.calls).push(HotkeyCall::CancelActive(active));
+        Ok(())
+    }
+}
+
+impl Drop for FakeHotkeySubscription {
+    fn drop(&mut self) {
+        lock(&self.calls).push(HotkeyCall::Released);
+    }
+}
+
+impl GlobalHotkeyMonitor for FakeGlobalHotkeyMonitor {
+    fn capabilities(&self) -> HotkeyCapabilities {
+        HotkeyCapabilities {
+            hold_supported: true,
+            cancel_supported: true,
+            ..HotkeyCapabilities::default()
+        }
+    }
+
+    fn permissions(&self) -> HotkeyPermissions {
+        self.permissions
+    }
+
+    fn start(
+        &self,
+        bindings: HotkeyBindings,
+        on_event: HotkeyCallback,
+    ) -> Result<(Box<dyn HotkeySubscription>, HotkeyRegistrationReport)> {
+        let mut active = lock(&self.active);
+        if active.strong_count() != 0 {
+            return Err(Error::InvalidInput(
+                "a fake hotkey subscription already exists".into(),
+            ));
+        }
+        let issues = lock(&self.registration_issues).clone();
+        let state = Arc::new(Mutex::new((
+            effective_bindings(bindings, &issues),
+            false,
+            on_event,
+        )));
+        *active = Arc::downgrade(&state);
+        lock(&self.calls).push(HotkeyCall::Started(bindings));
+        Ok((
+            Box::new(FakeHotkeySubscription {
+                state,
+                calls: self.calls.clone(),
+                issues: issues.clone(),
+            }),
+            HotkeyRegistrationReport { failed: issues },
+        ))
+    }
+}
+
+pub struct FakeDelivery {
+    pub text: String,
+    pub options: DeliveryOptions,
+    pub outcome: DeliveryOutcome,
+}
+
+pub struct FakeDictationOutput {
+    pub target: Mutex<TargetApp>,
+    /// Choose a platform-specific reason for falling back to the clipboard.
+    pub paste_failure: Mutex<Option<CopyReason>>,
+    deliveries: Mutex<Vec<FakeDelivery>>,
+}
+
+impl FakeDictationOutput {
+    pub fn new(target: TargetApp) -> Self {
+        Self {
+            target: Mutex::new(target),
+            paste_failure: Mutex::default(),
+            deliveries: Mutex::default(),
+        }
+    }
+
+    pub fn take_deliveries(&self) -> Vec<FakeDelivery> {
+        std::mem::take(&mut *lock(&self.deliveries))
+    }
+}
+
+impl DictationOutput for FakeDictationOutput {
+    fn capture_target(&self) -> Result<TargetApp> {
+        Ok(lock(&self.target).clone())
+    }
+
+    fn is_secure_input(&self) -> Result<bool> {
+        Ok(lock(&self.target).secure_input)
+    }
+
+    fn deliver(&self, text: &str, opts: &DeliveryOptions) -> Result<DeliveryOutcome> {
+        let target = lock(&self.target);
+        let outcome = if target.secure_input
+            || opts
+                .expected_target
+                .as_ref()
+                .is_some_and(|t| t.secure_input)
+        {
+            DeliveryOutcome::SavedOnlySecureField
+        } else if !opts.paste {
+            DeliveryOutcome::Copied(CopyReason::CopyOnlyMode)
+        } else if opts.expected_target.as_ref().is_some_and(|t| {
+            t.pid != target.pid || (t.window_id.is_some() && t.window_id != target.window_id)
+        }) {
+            DeliveryOutcome::Copied(CopyReason::TargetChanged)
+        } else {
+            lock(&self.paste_failure).map_or(DeliveryOutcome::Pasted, DeliveryOutcome::Copied)
+        };
+        lock(&self.deliveries).push(FakeDelivery {
+            text: text.into(),
+            options: opts.clone(),
+            outcome,
+        });
+        Ok(outcome)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AudioMuteCall {
+    Mute(PathBuf),
+    Restore(PathBuf),
+    Recover(PathBuf),
+}
+
+/// Models device state and crash markers in memory, with one entry per path.
+#[derive(Default)]
+pub struct FakeSystemAudioMuter {
+    pub unsupported: std::sync::atomic::AtomicBool,
+    pub output_disconnected: std::sync::atomic::AtomicBool,
+    state: Mutex<FakeMuteState>,
+}
+
+#[derive(Default)]
+struct FakeMuteState {
+    muted: bool,
+    markers: HashSet<PathBuf>,
+    calls: Vec<AudioMuteCall>,
+}
+
+impl FakeSystemAudioMuter {
+    pub fn set_muted(&self, muted: bool) {
+        lock(&self.state).muted = muted;
+    }
+
+    pub fn muted(&self) -> bool {
+        lock(&self.state).muted
+    }
+
+    pub fn calls(&self) -> Vec<AudioMuteCall> {
+        lock(&self.state).calls.clone()
+    }
+}
+
+impl SystemAudioMuter for FakeSystemAudioMuter {
+    fn mute_for_dictation(&self, path: &Path) -> Result<MuteOutcome> {
+        let mut state = lock(&self.state);
+        state.calls.push(AudioMuteCall::Mute(path.into()));
+        if self.unsupported.load(Ordering::SeqCst) {
+            return Ok(MuteOutcome::Unsupported);
+        }
+        if state.markers.contains(path) {
+            return Err(Error::AlreadyExists(
+                "a dictation mute crash marker is awaiting recovery".into(),
+            ));
+        }
+        if state.muted {
+            return Ok(MuteOutcome::AlreadyMuted);
+        }
+        state.markers.insert(path.into());
+        state.muted = true;
+        Ok(MuteOutcome::Muted)
+    }
+
+    fn restore(&self, path: &Path) -> Result<()> {
+        let mut state = lock(&self.state);
+        state.calls.push(AudioMuteCall::Restore(path.into()));
+        if self.output_disconnected.load(Ordering::SeqCst) && state.markers.contains(path) {
+            return Err(Error::Service {
+                code: "dictation_mute_recovery_pending",
+                message: "System audio unmute is still pending until the muted output reconnects."
+                    .into(),
+            });
+        }
+        if state.markers.remove(path) {
+            state.muted = false;
+        }
+        Ok(())
+    }
+
+    fn recover_from_crash_marker(&self, path: &Path) -> Result<bool> {
+        let mut state = lock(&self.state);
+        state.calls.push(AudioMuteCall::Recover(path.into()));
+        if self.output_disconnected.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
+        let had_marker = state.markers.remove(path);
+        if had_marker {
+            state.muted = false;
+        }
+        Ok(had_marker)
+    }
+}
+
 /// What [`FakeRecordingOverlay`] was asked to do, in order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OverlayCall {
     PresentNew,
     PresentExisting,
+    PresentDictation(crate::DictationOverlayPlacement),
+    RepositionDictation(crate::DictationOverlayPlacement),
     SetCaptureExcluded(bool),
     FocusForUserRequest,
     ReturnUserFocus,
@@ -1326,6 +1609,7 @@ pub struct FakeRecordingOverlay {
     pub fail_standard: std::sync::atomic::AtomicBool,
     pub capture_exclusion: std::sync::atomic::AtomicBool,
     pub fail_capture_exclusion: std::sync::atomic::AtomicBool,
+    pub notch: Mutex<Option<crate::NotchGeometry>>,
     pub beside_main_window: std::sync::atomic::AtomicBool,
 }
 
@@ -1341,6 +1625,7 @@ impl FakeRecordingOverlay {
             fail_standard: false.into(),
             capture_exclusion: false.into(),
             fail_capture_exclusion: false.into(),
+            notch: Mutex::default(),
             beside_main_window: false.into(),
         }
     }
@@ -1414,6 +1699,35 @@ impl crate::overlay::RecordingOverlay for FakeRecordingOverlay {
         } else {
             default
         }
+    }
+
+    fn notch_geometry_at_pointer(&self) -> Option<crate::NotchGeometry> {
+        *lock(&self.notch)
+    }
+
+    fn present_dictation_popup(
+        &self,
+        window: &dyn raw_window_handle::HasWindowHandle,
+        placement: crate::DictationOverlayPlacement,
+    ) -> Result<Box<dyn crate::overlay::OverlayPresence>> {
+        if self.capability != crate::overlay::OverlayCapability::NonactivatingPanel {
+            return crate::overlay::StandardOverlay.present_dictation_popup(window, placement);
+        }
+        lock(&self.calls).push(OverlayCall::PresentDictation(placement));
+        injected(&self.fail_new)?;
+        Ok(Box::new(FakePresence(self.calls.clone())))
+    }
+
+    fn reposition_dictation_popup(
+        &self,
+        window: &dyn raw_window_handle::HasWindowHandle,
+        placement: crate::DictationOverlayPlacement,
+    ) -> Result<()> {
+        if self.capability != crate::overlay::OverlayCapability::NonactivatingPanel {
+            return crate::overlay::StandardOverlay.reposition_dictation_popup(window, placement);
+        }
+        lock(&self.calls).push(OverlayCall::RepositionDictation(placement));
+        injected(&self.fail_existing)
     }
 
     fn capture_exclusion_supported(&self) -> bool {
@@ -1730,6 +2044,200 @@ impl<Cx: ?Sized> crate::AppActivation<Cx> for FakeActivation {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn fake_hotkeys_follow_bindings_and_only_cancel_while_active() {
+        use super::*;
+
+        let monitor = FakeGlobalHotkeyMonitor {
+            permissions: HotkeyPermissions {
+                accessibility: PermissionState::Denied,
+                input_monitoring: PermissionState::Allowed,
+            },
+            ..Default::default()
+        };
+        let issue = HotkeyRegistrationIssue {
+            kind: HotkeyKind::Toggle,
+            already_in_use: true,
+            permission_missing: false,
+            message: "taken".into(),
+        };
+        *lock(&monitor.registration_issues) = vec![issue.clone()];
+        let actions = Arc::new(Mutex::new(Vec::new()));
+        let received = actions.clone();
+        let initial = HotkeyBindings {
+            hold: Some(parse_hotkey("Fn").unwrap()),
+            ..Default::default()
+        };
+        let (subscription, report) = monitor
+            .start(
+                initial,
+                Arc::new(move |action| lock(&received).push(action)),
+            )
+            .unwrap();
+        assert_eq!(report.failed, std::slice::from_ref(&issue));
+        assert_eq!(monitor.permissions(), monitor.permissions);
+        assert!(!monitor.emit(HotkeyAction::Cancel));
+        assert!(!monitor.emit(HotkeyAction::Toggle));
+        assert!(monitor.emit(HotkeyAction::HoldDown));
+        subscription.set_cancel_active(true).unwrap();
+        assert!(monitor.emit(HotkeyAction::Cancel));
+        subscription.set_cancel_active(false).unwrap();
+        assert!(!monitor.emit(HotkeyAction::Cancel));
+        let changed = HotkeyBindings {
+            toggle: Some(parse_hotkey("Option+Space").unwrap()),
+            ai: Some(parse_hotkey("Ctrl+Option+Space").unwrap()),
+            ..Default::default()
+        };
+        let update_report = subscription.set_bindings(changed).unwrap();
+        assert_eq!(update_report.failed, [issue]);
+        assert!(!monitor.emit(HotkeyAction::HoldUp));
+        assert!(!monitor.emit(HotkeyAction::Toggle));
+        assert!(monitor.emit(HotkeyAction::AiToggle));
+        drop(subscription);
+        assert!(!monitor.emit(HotkeyAction::AiToggle));
+        assert_eq!(
+            *lock(&actions),
+            [
+                HotkeyAction::HoldDown,
+                HotkeyAction::Cancel,
+                HotkeyAction::AiToggle
+            ]
+        );
+        assert_eq!(
+            monitor.calls(),
+            [
+                HotkeyCall::Started(initial),
+                HotkeyCall::CancelActive(true),
+                HotkeyCall::CancelActive(false),
+                HotkeyCall::BindingsChanged(changed),
+                HotkeyCall::Released,
+            ]
+        );
+    }
+
+    #[test]
+    fn fake_dictation_delivery_models_focus_permission_and_secure_field_changes() {
+        use super::*;
+
+        let output = FakeDictationOutput::new(TargetApp {
+            pid: 3,
+            bundle_id: None,
+            window_id: Some(101),
+            app_name: "Test Editor".into(),
+            secure_input: false,
+        });
+        let mut opts = DeliveryOptions {
+            paste: true,
+            press_enter: true,
+            expected_target: Some(output.capture_target().unwrap()),
+            ..Default::default()
+        };
+        assert_eq!(
+            output.deliver("sample", &opts).unwrap(),
+            DeliveryOutcome::Pasted
+        );
+        *lock(&output.paste_failure) = Some(CopyReason::PermissionMissing);
+        assert_eq!(
+            output.deliver("sample", &opts).unwrap(),
+            DeliveryOutcome::Copied(CopyReason::PermissionMissing)
+        );
+        lock(&output.target).window_id = Some(202);
+        assert_eq!(
+            output.deliver("sample", &opts).unwrap(),
+            DeliveryOutcome::Copied(CopyReason::TargetChanged)
+        );
+        let copy_only = DeliveryOptions {
+            paste: false,
+            expected_target: opts.expected_target.clone(),
+            ..Default::default()
+        };
+        assert_eq!(
+            output.deliver("sample", &copy_only).unwrap(),
+            DeliveryOutcome::Copied(CopyReason::CopyOnlyMode)
+        );
+        lock(&output.target).secure_input = true;
+        assert!(output.is_secure_input().unwrap());
+        assert_eq!(
+            output.deliver("sample", &opts).unwrap(),
+            DeliveryOutcome::SavedOnlySecureField
+        );
+        lock(&output.target).secure_input = false;
+        opts.expected_target.as_mut().unwrap().secure_input = true;
+        assert_eq!(
+            output.deliver("sample", &opts).unwrap(),
+            DeliveryOutcome::SavedOnlySecureField
+        );
+        assert_eq!(output.take_deliveries().len(), 6);
+    }
+
+    #[test]
+    fn fake_mute_restores_only_when_it_owned_the_mute_and_recovers_once() {
+        use super::*;
+
+        let muter = FakeSystemAudioMuter::default();
+        let path = Path::new("dictation-mute.json");
+        muter.set_muted(true);
+        assert_eq!(
+            muter.mute_for_dictation(path).unwrap(),
+            MuteOutcome::AlreadyMuted
+        );
+        assert!(!muter.recover_from_crash_marker(path).unwrap());
+        assert!(muter.muted());
+        muter.set_muted(false);
+        assert_eq!(muter.mute_for_dictation(path).unwrap(), MuteOutcome::Muted);
+        assert!(muter.muted());
+        muter.set_muted(false);
+        assert!(matches!(
+            muter.mute_for_dictation(path),
+            Err(Error::AlreadyExists(_))
+        ));
+        muter.set_muted(true);
+        assert!(muter.recover_from_crash_marker(path).unwrap());
+        assert!(!muter.muted());
+        assert!(!muter.recover_from_crash_marker(path).unwrap());
+        assert_eq!(muter.calls().len(), 6);
+    }
+
+    #[test]
+    fn fake_dictation_overlay_records_placement_and_presence() {
+        use super::*;
+        use crate::overlay::{
+            DictationOverlayPlacement, OverlayCapability, OverlayRect, RecordingOverlay as _,
+        };
+        use raw_window_handle::{HandleError, HasWindowHandle, WindowHandle};
+
+        struct NoHandle;
+        impl HasWindowHandle for NoHandle {
+            fn window_handle(&self) -> std::result::Result<WindowHandle<'_>, HandleError> {
+                Err(HandleError::Unavailable)
+            }
+        }
+
+        let overlay = FakeRecordingOverlay::new(OverlayCapability::NonactivatingPanel);
+        let notch = crate::NotchGeometry {
+            screen_frame: OverlayRect::new(0.0, 0.0, 1000.0, 600.0),
+            notch_rect: OverlayRect::new(450.0, 580.0, 100.0, 20.0),
+            top_inset: 20.0,
+        };
+        *lock(&overlay.notch) = Some(notch);
+        assert_eq!(overlay.notch_geometry_at_pointer(), Some(notch));
+        let guard = overlay
+            .present_dictation_popup(&NoHandle, DictationOverlayPlacement::Notch)
+            .unwrap();
+        overlay
+            .reposition_dictation_popup(&NoHandle, DictationOverlayPlacement::Bottom)
+            .unwrap();
+        drop(guard);
+        assert_eq!(
+            overlay.calls(),
+            [
+                OverlayCall::PresentDictation(DictationOverlayPlacement::Notch),
+                OverlayCall::RepositionDictation(DictationOverlayPlacement::Bottom),
+                OverlayCall::Released,
+            ]
+        );
+    }
+
     #[test]
     fn playback_rate_changes_full_audio_and_leaves_sample_ranges_at_normal_speed() {
         use crate::AudioPlayer as _;

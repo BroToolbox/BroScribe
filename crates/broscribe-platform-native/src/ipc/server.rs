@@ -76,19 +76,25 @@ impl Connection {
     pub fn into_split(self) -> (ConnectionReader, ConnectionWriter) {
         let (read, write) = platform::split(self.0);
         (
-            ConnectionReader(BufReader::new(read)),
+            ConnectionReader {
+                reader: BufReader::new(read),
+                partial: Vec::new(),
+            },
             ConnectionWriter(write),
         )
     }
 }
 
-pub struct ConnectionReader(BufReader<platform::ReadHalf>);
+pub struct ConnectionReader {
+    reader: BufReader<platform::ReadHalf>,
+    partial: Vec<u8>,
+}
 
 impl ConnectionReader {
     /// The next request line, bounded by [`MAX_LINE_BYTES`]; `None` at end
     /// of stream. A longer line is `InvalidData`: close the connection.
     pub async fn read_line(&mut self) -> io::Result<Option<String>> {
-        framing::read_line(&mut self.0, MAX_LINE_BYTES).await
+        framing::read_line_into(&mut self.reader, &mut self.partial, MAX_LINE_BYTES).await
     }
 }
 

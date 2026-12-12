@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use crate::execution::ExecutionContext;
 
 use super::agent_cli::check_consent;
-use super::json::{check_schema, parse_json_text};
+use super::json::{check_schema, parse_dictation_text, parse_json_text};
 use super::registry::{ProviderEntry, ProviderRuntime};
 use super::{Completion, LlmProvider};
 use crate::outbound::{OutboundProvider, RequestScope, provider_dispatch};
@@ -147,7 +147,14 @@ impl OpenAiHttpProvider {
         let sent = provider_dispatch(self.outbound.as_ref(), Some(&self.model), scope, || {
             Ok(req.send(body))
         })?;
-        read_reply_with_limit(&self.id, sent, self.reply_limit)
+        if let Some(scope) = scope {
+            scope.check_cancelled()?;
+        }
+        let reply = read_reply_with_limit(&self.id, sent, self.reply_limit);
+        if let Some(scope) = scope {
+            scope.check_cancelled()?;
+        }
+        reply
     }
 }
 
@@ -369,15 +376,19 @@ pub fn request_body(model: &str, prompt: &str, schema: &Value, structured: bool)
 
 /// The JSON reply in `choices[0].message.content`, with the response's
 /// top-level `model` when it is a valid model name.
-pub fn reply_content(id: &str, text: &str) -> Result<Completion> {
+fn reply_content(id: &str, text: &str, scope: Option<&RequestScope<'_>>) -> Result<Completion> {
     let body: Value = serde_json::from_str(text)
         .map_err(|_| Error::Schema(format!("{id}: the server reply is not JSON")))?;
     let content = body
         .pointer("/choices/0/message/content")
         .and_then(Value::as_str)
         .ok_or_else(|| Error::Schema(format!("{id}: the server reply has no message content")))?;
-    let value = parse_json_text(content)
-        .ok_or_else(|| Error::Schema(format!("{id}: the reply is not JSON")))?;
+    let value = if matches!(scope, Some(RequestScope::Dictation { .. })) {
+        parse_dictation_text(content)
+    } else {
+        parse_json_text(content)
+    }
+    .ok_or_else(|| Error::Schema(format!("{id}: the reply is not JSON")))?;
     let reported_model = body
         .get("model")
         .and_then(Value::as_str)
@@ -450,7 +461,7 @@ impl OpenAiHttpProvider {
             }
             Err(status) => return Err(Error::Inference(format!("{}: HTTP {status}", self.id))),
         };
-        let reply = reply_content(&self.id, &text)?;
+        let reply = reply_content(&self.id, &text, scope)?;
         check_schema(&reply.value, schema)
             .map_err(|e| Error::Schema(format!("{}: {e}", self.id)))?;
         if used_fallback {
@@ -462,6 +473,21 @@ impl OpenAiHttpProvider {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[test]
+    fn dictation_reply_requires_one_complete_json_object() {
+        let scope = RequestScope::Dictation { cancelled: None };
+        let body = |content| json!({"choices": [{"message": {"content": content}}]}).to_string();
+        for content in [
+            r#"Here is the transcription: {"text":"one"}"#,
+            "{\"text\":\"one\"}\n{\"text\":\"two\"}",
+            r#"{"text":"one","text":"two"}"#,
+        ] {
+            assert!(reply_content("test", &body(content), Some(&scope)).is_err());
+        }
+        let reply = reply_content("test", &body(r#"{"text":"one"}"#), Some(&scope)).unwrap();
+        assert_eq!(reply.value, json!({"text": "one"}));
+    }
+
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
 
@@ -829,7 +855,7 @@ pub(crate) mod tests {
             json!({"model": model, "choices": [{"message": {"content": content}}]}).to_string()
         };
         for bad in [json!("two words"), json!(""), json!(7), json!("-x")] {
-            let out = reply_content("t", &body(bad.clone())).unwrap();
+            let out = reply_content("t", &body(bad.clone()), None).unwrap();
             assert_eq!(out.reported_model, None, "{bad}");
         }
     }

@@ -74,7 +74,9 @@ pub trait LlmProvider: Send + Sync {
         scope: &RequestScope<'_>,
     ) -> Result<Completion> {
         scope.check_cancelled()?;
-        self.complete_json(prompt, schema, timeout)
+        let reply = self.complete_json(prompt, schema, timeout);
+        scope.check_cancelled()?;
+        reply
     }
 }
 

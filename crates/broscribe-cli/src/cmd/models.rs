@@ -238,6 +238,7 @@ fn check_model_removable(config: &Config, registry: &Registry, id: &str) -> Resu
         .any(|(_, candidate)| matches(candidate))
         || live.is_some_and(matches)
         || matches(&config.profile.text_embedding)
+        || config.dictation.asr_model.as_deref().is_some_and(matches)
     {
         return Err(Error::Service {
             code: "model_in_use",
@@ -753,6 +754,9 @@ pub(super) fn models(ctx: &mut Ctx<'_>, action: ModelsCmd) -> Result<()> {
                 })?
                 .0;
             }
+            if changed && role == Role::Asr && config.dictation.asr_model.is_none() {
+                super::dictate::unload_for_model_change(&data_dir)?;
+            }
             let reembed = embedder
                 .zip(library)
                 .map(|(e, lib)| reembed_in(ctx, &lib, &config, e.as_ref()))
@@ -833,6 +837,9 @@ pub(super) fn models(ctx: &mut Ctx<'_>, action: ModelsCmd) -> Result<()> {
             let entry = registry.require(&id)?;
             check_model_removable(&config, &registry, &id)?;
             let lock = store.lock_for_removal(entry)?;
+            if lock.is_some() && entry.has_role(Role::Asr) {
+                super::dictate::unload_before_model_removal(&data_dir)?;
+            }
             let (_, removed) = Config::update(&data_dir, |current| {
                 check_model_removable(current, &registry, &id)?;
                 match &lock {

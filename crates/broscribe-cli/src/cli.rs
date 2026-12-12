@@ -359,6 +359,11 @@ pub(crate) enum Command {
         #[command(flatten)]
         args: SetupArgs,
     },
+    /// Record a private dictation, manage its warm worker or view Recents.
+    Dictate {
+        #[command(subcommand)]
+        action: DictateCmd,
+    },
     /// Read or change application preferences.
     Settings {
         #[command(subcommand)]
@@ -4666,4 +4671,39 @@ mod recording_args_tests {
         assert!(serde_json::from_str::<CalendarSelectionSpec>(r#"{"target":[]}"#).is_err());
         assert!(serde_json::from_str::<CalendarRemovalSpec>(r#"{"targets":[]}"#).is_err());
     }
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum DictateCmd {
+    /// Show capture state, warm worker state and dictation diagnostics.
+    Status,
+    /// Capture one dictation and print its saved text.
+    Start {
+        #[arg(long)]
+        ai: bool,
+        #[arg(long)]
+        translate: Option<String>,
+        /// Finish after this many seconds (maximum 300).
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..=300))]
+        duration: Option<u64>,
+    },
+    /// Load the dictation speech model in the background.
+    Warmup,
+    /// Release the warm dictation worker after any active dictation finishes.
+    Unload,
+    /// View or remove saved dictations.
+    Recents {
+        #[command(subcommand)]
+        action: DictateRecentsCmd,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum DictateRecentsCmd {
+    /// List saved dictations, newest first.
+    List,
+    /// Delete one saved dictation and its retained audio.
+    Delete { id: String },
+    /// Delete all saved dictations and their retained audio.
+    Clear,
 }

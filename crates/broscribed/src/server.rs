@@ -6,7 +6,7 @@ use crate::Daemon;
 use broscribe_ipc::{AgentBuild, AgentPing, Call, IpcError, Request, Response};
 use broscribe_platform_native::{
     NativePlatform,
-    ipc::{self, Connection, Listener},
+    ipc::{self, Connection, ConnectionReader, ConnectionWriter, Listener},
 };
 use std::io;
 
@@ -166,13 +166,113 @@ async fn accept_retry<S, T>(
     }
 }
 
+const REQUEST_CHANNEL_CAPACITY: usize = 16;
+const MAX_BUFFERED_REQUESTS: usize = 64;
+
 /// One connection: its requests are answered on its own [`ClientConnection`],
 /// so an install admission it acquired and did not confirm ends when it
 /// closes (read end, error or abort drop the connection handle).
-async fn serve_connection(daemon: Daemon, connection: Connection) -> io::Result<()> {
-    let (mut read, mut write) = connection.into_split();
-    let client = daemon.connect();
-    while let Some(line) = read.read_line().await? {
+pub(crate) async fn serve_connection(daemon: Daemon, connection: Connection) -> io::Result<()> {
+    let (read, write) = connection.into_split();
+    let mut client = daemon.connect();
+    let events = client.take_dictation_events();
+    let (send, recv) = tokio::sync::mpsc::channel(REQUEST_CHANNEL_CAPACITY);
+    let requests = serve_requests(&daemon, &client, write, recv, events);
+    tokio::pin!(requests);
+    tokio::select! {
+        biased;
+        result = read_requests(read, send) => {
+            client.disconnect().await;
+            // Finish an admitted RPC so its outcome remains available for
+            // reconciliation, even when the peer no longer needs the answer.
+            let _ = requests.await;
+            result
+        }
+        result = &mut requests => {
+            client.disconnect().await;
+            result
+        }
+    }
+}
+
+trait LineReader: Send {
+    fn read_line(&mut self)
+    -> impl std::future::Future<Output = io::Result<Option<String>>> + Send;
+}
+
+impl LineReader for ConnectionReader {
+    fn read_line(
+        &mut self,
+    ) -> impl std::future::Future<Output = io::Result<Option<String>>> + Send {
+        ConnectionReader::read_line(self)
+    }
+}
+
+async fn read_requests(
+    read: ConnectionReader,
+    send: tokio::sync::mpsc::Sender<String>,
+) -> io::Result<()> {
+    read_requests_from(read, send).await
+}
+
+async fn read_requests_from<R: LineReader>(
+    mut read: R,
+    send: tokio::sync::mpsc::Sender<String>,
+) -> io::Result<()> {
+    let mut pending = std::collections::VecDeque::new();
+    loop {
+        if pending.is_empty() {
+            let Some(line) = read.read_line().await? else {
+                return Ok(());
+            };
+            match send.try_send(line) {
+                Ok(()) => {}
+                Err(tokio::sync::mpsc::error::TrySendError::Full(line)) => pending.push_back(line),
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return Ok(()),
+            }
+            continue;
+        }
+        tokio::select! {
+            biased;
+            permit = send.reserve() => {
+                let Ok(permit) = permit else { return Ok(()) };
+                permit.send(pending.pop_front().expect("pending request"));
+            }
+            next = read.read_line() => match next? {
+                Some(line) => {
+                    if pending.len() >= MAX_BUFFERED_REQUESTS {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "too many pipelined requests",
+                        ));
+                    }
+                    pending.push_back(line);
+                }
+                None => return Ok(()),
+            }
+        }
+    }
+}
+
+async fn serve_requests(
+    daemon: &Daemon,
+    client: &crate::daemon::ClientConnection,
+    mut write: ConnectionWriter,
+    mut read: tokio::sync::mpsc::Receiver<String>,
+    mut events: tokio::sync::mpsc::Receiver<broscribe_ipc::dictation::DictationEvent>,
+) -> io::Result<()> {
+    while !client.is_closed() {
+        let line = tokio::select! {
+            biased;
+            line = read.recv() => line,
+            Some(event) = events.recv() => {
+                let line = event.to_line().map_err(io::Error::other)?;
+                tokio::time::timeout(std::time::Duration::from_secs(2), write.write_line(line))
+                    .await.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "dictation event writer stalled"))??;
+                continue;
+            }
+        };
+        let Some(line) = line else { return Ok(()) };
         let request = match parse_request(&line) {
             Ok(request) => request,
             Err(response) => {
@@ -185,12 +285,15 @@ async fn serve_connection(daemon: Daemon, connection: Connection) -> io::Result<
             }
         };
         let subscribe = matches!(request.call, Call::Subscribe);
-        let mut subscriber = subscribe.then(|| daemon.subscribe());
         let response = client.handle(request).await;
+        if client.is_closed() {
+            return Ok(());
+        }
+        let subscriber = (subscribe && response.outcome.is_ok()).then(|| daemon.subscribe());
         write
             .write_line(response.to_line().map_err(io::Error::other)?)
             .await?;
-        if let Some(sub) = subscriber.as_mut() {
+        if let Some(mut sub) = subscriber {
             for event in daemon.subscription_snapshot() {
                 write
                     .write_line(event.to_line().map_err(io::Error::other)?)
@@ -199,7 +302,7 @@ async fn serve_connection(daemon: Daemon, connection: Connection) -> io::Result<
             while let Some(published) = tokio::select! {
                 published = sub.next_published() => published,
                 // A subscription is output-only. EOF wakes it even while idle.
-                result = read.read_line() => return result.map(|_| ()),
+                _ = read.recv() => return Ok(()),
             } {
                 let framed = published.framed_line().map_err(io::Error::other)?;
                 write.write_framed_line(framed.as_bytes()).await?;
@@ -221,6 +324,53 @@ async fn serve_connection(daemon: Daemon, connection: Connection) -> io::Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pipelined_requests_drain_in_order_past_queue_capacity() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixStream;
+
+        let temp = tempfile::tempdir().unwrap();
+        let daemon = crate::daemon::tests::fake_recording_daemon(temp.path());
+        let mut listener = Listener::bind(temp.path()).unwrap();
+        let socket = listener.endpoint().socket_location().unwrap().path.clone();
+        let server = tokio::spawn(async move {
+            serve_connection(daemon, listener.accept().await.unwrap())
+                .await
+                .unwrap();
+        });
+        let mut peer = UnixStream::connect(socket).await.unwrap();
+        let requests: Vec<_> = (0..32).map(|_| Request::new(Call::Ping)).collect();
+        let mut batch = String::new();
+        for request in &requests {
+            batch.push_str(&request.to_line().unwrap());
+            batch.push('\n');
+        }
+        peer.write_all(batch.as_bytes()).await.unwrap();
+
+        let mut replies = BufReader::new(peer).lines();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            for request in requests {
+                let line = replies
+                    .next_line()
+                    .await
+                    .unwrap()
+                    .expect("pipelined response");
+                let broscribe_ipc::ServerMessage::Response(response) =
+                    broscribe_ipc::ServerMessage::parse(&line).unwrap()
+                else {
+                    panic!("expected a pipelined response");
+                };
+                assert_eq!(response.id, request.id);
+                assert!(response.outcome.is_ok());
+            }
+        })
+        .await
+        .unwrap();
+        drop(replies);
+        server.await.unwrap();
+    }
 
     #[tokio::test]
     async fn idle_subscriber_disconnect_releases_connection() {
@@ -290,6 +440,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn maintenance_refuses_all_dictation_methods() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut listener = Listener::bind(temp.path()).unwrap();
+        let endpoint = ipc::Endpoint::new(temp.path());
+        let server = tokio::spawn(async move {
+            serve_control_connection(
+                listener.accept().await.unwrap(),
+                std::sync::Arc::new(None),
+                std::sync::Arc::new(crate::shutdown::Shutdown::new()),
+            )
+            .await
+            .unwrap();
+        });
+        tokio::task::spawn_blocking(move || {
+            let mut client =
+                ipc::Client::connect_daemon(&endpoint, std::time::Duration::from_secs(5))
+                    .unwrap()
+                    .unwrap();
+            let id = broscribe_core::dictation::DictationId::generate();
+            let calls = [
+                Call::DictationStart(Default::default()),
+                Call::DictationFinish {
+                    dictation_id: id.clone(),
+                },
+                Call::DictationCancel {
+                    dictation_id: id.clone(),
+                },
+                Call::DictationStatus,
+                Call::DictationRecentsList { before: None },
+                Call::DictationRecentsDelete { id },
+                Call::DictationRecentsClear,
+                Call::DictationWarmup,
+                Call::DictationUnload,
+            ];
+            for call in calls {
+                let method = call.method();
+                assert!(
+                    matches!(client.call(call), Err(ipc::CallError::Remote(error))
+                    if error.code == broscribe_core::maintenance::ERROR_CODE),
+                    "{method}"
+                );
+            }
+        })
+        .await
+        .unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn record_accept_retries_listener_errors_until_a_connection() {
         let mut calls = 0;
         let result = accept_retry(&mut calls, async |calls: &mut i32| {
@@ -304,5 +503,164 @@ mod tests {
         .await;
         assert_eq!(result, 7);
         assert_eq!(calls, 4);
+    }
+
+    #[tokio::test]
+    async fn saturated_pipeline_preserves_fragmented_request_bytes() {
+        use broscribe_platform_native::ipc::read_line_into;
+        use std::pin::Pin;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::task::{Context, Poll};
+        use tokio::io::{AsyncBufRead, AsyncRead, AsyncWriteExt, BufReader, ReadBuf};
+        use tokio::sync::Notify;
+
+        struct TrackedStream {
+            inner: BufReader<tokio::io::DuplexStream>,
+            bytes_read: Arc<AtomicUsize>,
+            expected_bytes: usize,
+            notified_pending: Arc<AtomicBool>,
+            prefix_pending: Arc<Notify>,
+        }
+
+        impl AsyncRead for TrackedStream {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_read(cx, buf)
+            }
+        }
+
+        impl AsyncBufRead for TrackedStream {
+            fn poll_fill_buf(
+                self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<io::Result<&[u8]>> {
+                let bytes_read = self.bytes_read.clone();
+                let expected_bytes = self.expected_bytes;
+                let notified_pending = self.notified_pending.clone();
+                let prefix_pending = self.prefix_pending.clone();
+                let res = Pin::new(&mut self.get_mut().inner).poll_fill_buf(cx);
+                if res.is_pending()
+                    && bytes_read.load(Ordering::SeqCst) >= expected_bytes
+                    && !notified_pending.swap(true, Ordering::SeqCst)
+                {
+                    prefix_pending.notify_one();
+                }
+                res
+            }
+
+            fn consume(mut self: Pin<&mut Self>, amt: usize) {
+                self.bytes_read.fetch_add(amt, Ordering::SeqCst);
+                Pin::new(&mut self.inner).consume(amt);
+            }
+        }
+
+        struct GateReader {
+            stream: TrackedStream,
+            partial: Vec<u8>,
+            prefix_cancelled: Arc<Notify>,
+        }
+
+        impl LineReader for GateReader {
+            async fn read_line(&mut self) -> io::Result<Option<String>> {
+                struct CancelGuard {
+                    bytes_read: Arc<AtomicUsize>,
+                    expected_bytes: usize,
+                    prefix_cancelled: Arc<Notify>,
+                    completed: bool,
+                }
+                impl Drop for CancelGuard {
+                    fn drop(&mut self) {
+                        if !self.completed
+                            && self.bytes_read.load(Ordering::SeqCst) >= self.expected_bytes
+                        {
+                            self.prefix_cancelled.notify_one();
+                        }
+                    }
+                }
+                let mut guard = CancelGuard {
+                    bytes_read: self.stream.bytes_read.clone(),
+                    expected_bytes: self.stream.expected_bytes,
+                    prefix_cancelled: self.prefix_cancelled.clone(),
+                    completed: false,
+                };
+                let line = read_line_into(
+                    &mut self.stream,
+                    &mut self.partial,
+                    broscribe_ipc::MAX_LINE_BYTES,
+                )
+                .await;
+                guard.completed = true;
+                line
+            }
+        }
+
+        let count = REQUEST_CHANNEL_CAPACITY + 2;
+        let mut requests: Vec<_> = (0..count).map(|_| Request::new(Call::Ping)).collect();
+        let fragmented = Request::new(Call::Ping);
+        let fragmented_line = fragmented.to_line().unwrap();
+        let (head, tail) = fragmented_line.split_at(fragmented_line.len() / 2);
+
+        let mut batch = String::new();
+        for req in &requests {
+            batch.push_str(&req.to_line().unwrap());
+            batch.push('\n');
+        }
+        batch.push_str(head);
+        let expected_bytes = batch.len();
+
+        let (mut writer, reader) = tokio::io::duplex(8192);
+        let prefix_pending = Arc::new(Notify::new());
+        let prefix_cancelled = Arc::new(Notify::new());
+        let gate = GateReader {
+            stream: TrackedStream {
+                inner: BufReader::new(reader),
+                bytes_read: Arc::new(AtomicUsize::new(0)),
+                expected_bytes,
+                notified_pending: Arc::new(AtomicBool::new(false)),
+                prefix_pending: prefix_pending.clone(),
+            },
+            partial: Vec::new(),
+            prefix_cancelled: prefix_cancelled.clone(),
+        };
+
+        let (send, mut recv) = tokio::sync::mpsc::channel(REQUEST_CHANNEL_CAPACITY);
+        let task = tokio::spawn(read_requests_from(gate, send));
+
+        writer.write_all(batch.as_bytes()).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), prefix_pending.notified())
+            .await
+            .expect("server must consume fragmented prefix while queue is saturated");
+
+        // Free one channel slot so send.reserve() wins select! and cancels the pending read_line.
+        let mut received = Vec::with_capacity(count + 1);
+        received.push(recv.recv().await.unwrap());
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            prefix_cancelled.notified(),
+        )
+        .await
+        .expect("send.reserve() must cancel the in-flight prefix read");
+
+        writer
+            .write_all(format!("{tail}\n").as_bytes())
+            .await
+            .unwrap();
+        drop(writer);
+
+        while let Some(line) = recv.recv().await {
+            received.push(line);
+        }
+        task.await.unwrap().unwrap();
+
+        requests.push(fragmented);
+        assert_eq!(received.len(), requests.len());
+        for (line, expected) in received.into_iter().zip(requests) {
+            let parsed = parse_request(&line).unwrap();
+            assert_eq!(parsed.id, expected.id);
+        }
     }
 }

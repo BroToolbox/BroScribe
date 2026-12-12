@@ -462,6 +462,7 @@ pub const NOT_A_MEETING_RECORDING: &[(&str, &str)] = &[
     ("broscribe-cli/src/cmd/audio_check.rs", "fn measure("),
     ("broscribe-cli/src/cmd/timeline.rs", "fn write_clip("),
     ("broscribed/src/audio_check.rs", "pub(crate) fn write_wav("),
+    ("broscribed/src/dictation.rs", "fn send_audio("),
     (
         "broscribed/src/audio_check.rs",
         "impl AudioCheck for DeviceAudioCheck {",
@@ -2073,6 +2074,8 @@ mod tests {
             "\"meeting-id\"",
         ];
         const ALLOWED: &[(&str, &str)] = &[
+            // Recents writes profile-local files under its own lock.
+            ("broscribe-core/src/dictation.rs", "fn write_private("),
             (
                 "broscribe-core/src/cleanup.rs",
                 "pub fn write_journal_metadata_checked(",

@@ -17,6 +17,7 @@
 
 pub mod agent;
 pub mod capture;
+pub mod dictation;
 pub mod install_admission;
 pub mod jobs;
 pub mod live;

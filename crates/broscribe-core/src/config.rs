@@ -13,7 +13,7 @@
 //! the library. Internal writes through an already-held library writer can
 //! use [`Config::with_current`] to keep the policy stable during the save.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -22,6 +22,7 @@ use chrono::{DateTime, FixedOffset};
 use serde::{Deserialize, Serialize};
 
 use crate::confirmation::Preview;
+use crate::dictation_config::DictationConfig;
 use crate::schema::Handling;
 use crate::{Error, Result, fsutil};
 
@@ -70,6 +71,8 @@ pub struct Config {
     pub import_handling: Handling,
     /// Terms passed to models that accept hotwords.
     pub hotwords: Vec<String>,
+    #[serde(skip_serializing_if = "DictationConfig::is_default")]
+    pub dictation: DictationConfig,
     pub profile: Profile,
     /// Naming thresholds per speaker-embedding model ID (design §8.3).
     pub identity: BTreeMap<String, Thresholds>,
@@ -861,6 +864,26 @@ impl ProviderConsent {
     }
 }
 
+/// Checks that `id` is usable as a model folder name: a single path
+/// component of ASCII `[a-z0-9._-]`, not `.` or `..`. Model IDs name folders
+/// under `<data_dir>/models/` that `models pull` deletes and recreates, so an
+/// ID must never resolve outside that folder.
+pub fn validate_model_id(id: &str) -> Result<()> {
+    let ok = !id.is_empty()
+        && id != "."
+        && id != ".."
+        && id.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+        });
+    if ok {
+        Ok(())
+    } else {
+        Err(Error::InvalidInput(format!(
+            "invalid model id {id:?}: use lowercase letters, digits, `.`, `_` and `-`"
+        )))
+    }
+}
+
 /// Loose BCP 47 check: `en`, `pt-BR`, `zh-Hant-TW`.
 pub fn valid_language_tag(tag: &str) -> bool {
     let mut parts = tag.split('-');
@@ -1240,6 +1263,55 @@ impl Config {
         edit(&Self::load(data_dir)?)
     }
 
+    /// Adds one recognition hint and reports whether the word list changed.
+    pub fn add_hotword(&mut self, word: &str) -> Result<bool> {
+        let trimmed = Self::hotword_text(word)?.ok_or_else(Self::invalid_hotword)?;
+        Ok(Self::insert_hotword(&mut self.hotwords, trimmed))
+    }
+
+    /// Trim editor rows and keep the first occurrence of each exact hint.
+    pub fn normalize_hotwords(words: &[String]) -> Result<Vec<String>> {
+        let mut normalized = Vec::new();
+        let mut seen = HashSet::new();
+        for word in words {
+            if let Some(trimmed) = Self::hotword_text(word)?
+                && seen.insert(trimmed)
+            {
+                normalized.push(trimmed.to_owned());
+            }
+        }
+        Ok(normalized)
+    }
+
+    fn hotword_text(word: &str) -> Result<Option<&str>> {
+        if word
+            .chars()
+            .any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}'))
+        {
+            return Err(Self::invalid_hotword());
+        }
+        let trimmed = word.trim();
+        Ok((!trimmed.is_empty()).then_some(trimmed))
+    }
+
+    fn invalid_hotword() -> Error {
+        Error::InvalidInput(
+            "Supply a word or phrase on one line, without control characters.".into(),
+        )
+    }
+
+    fn insert_hotword(words: &mut Vec<String>, trimmed: &str) -> bool {
+        let folded = trimmed.to_lowercase();
+        if words
+            .iter()
+            .any(|saved| saved.trim().to_lowercase() == folded)
+        {
+            return false;
+        }
+        words.push(trimmed.to_owned());
+        true
+    }
+
     /// Removes a saved recognition hint by its exact text.
     pub fn remove_hotword(&mut self, word: &str) -> bool {
         let count = self.hotwords.len();
@@ -1250,6 +1322,9 @@ impl Config {
     /// Checks what [`Config::load`] would refuse, so no write leaves an
     /// unreadable file.
     fn validate(&self, path: &Path) -> Result<()> {
+        self.dictation
+            .validate()
+            .map_err(|e| Error::InvalidInput(format!("{}: [dictation] {e}", path.display())))?;
         validate_review_min_speech_s(self.review_min_speech_s())
             .map_err(|e| Error::InvalidInput(format!("{}: {e}", path.display())))?;
         if !(-1.0..=1.0).contains(&self.identity_checks.similarity_floor) {

@@ -244,6 +244,9 @@ pub enum SearchRevision<'a> {
 /// (a search query or a synthetic provider test).
 pub enum RequestScope<'a> {
     Direct,
+    Dictation {
+        cancelled: Option<&'a AtomicBool>,
+    },
     Windows {
         library: &'a Library,
         revisions: &'a HashMap<MeetingId, Option<String>>,
@@ -280,12 +283,17 @@ fn check_job(tx: &broscribe_core::WriteTx<'_>, job: &Option<JobApproval<'_>>) ->
 }
 
 impl RequestScope<'_> {
+    pub(crate) fn cancellation(&self) -> Option<&AtomicBool> {
+        match self {
+            Self::Transcript { cancelled, .. } | Self::Dictation { cancelled } => *cancelled,
+            _ => None,
+        }
+    }
+
     pub(crate) fn check_cancelled(&self) -> Result<()> {
-        if let Self::Transcript {
-            cancelled: Some(flag),
-            ..
-        } = self
-            && flag.load(Ordering::SeqCst)
+        if self
+            .cancellation()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
         {
             return Err(Error::Service {
                 code: "interrupted",
@@ -326,7 +334,9 @@ pub(crate) fn dispatch<T>(
         error => error,
     };
     match scope {
-        RequestScope::Direct => check_destination(AutoApproval::Manual, None)?,
+        RequestScope::Direct | RequestScope::Dictation { .. } => {
+            check_destination(AutoApproval::Manual, None)?
+        }
         RequestScope::Windows {
             library,
             revisions,
@@ -445,6 +455,7 @@ pub(crate) fn dispatch<T>(
             })?;
         }
     }
+    scope.check_cancelled()?;
     send()
 }
 
