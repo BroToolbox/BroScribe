@@ -159,7 +159,7 @@ pub(super) fn activate(
                 })
                 .detach();
             }
-            // If other rows survive, return to a stable point in the page.
+            // Return focus to a stable point on the Activity page when still here.
             let visit = view.state.read(cx).route_visit();
             focus_after_action(view, visit, window, cx);
         }
@@ -235,10 +235,13 @@ fn activate_item(
                             })
                         };
                         if !still_available {
-                            view.feedback = Some((
-                                kit::StatusKind::Failed,
-                                "This recording changed while the confirmation was open.".into(),
-                            ));
+                            if same_activity_visit(view, visit, cx) {
+                                view.feedback = Some((
+                                    kit::StatusKind::Failed,
+                                    "This recording changed while the confirmation was open."
+                                        .into(),
+                                ));
+                            }
                             view.state
                                 .update(cx, |state, cx| state.refresh_activity(cx));
                             focus_after_action(view, visit, window, cx);

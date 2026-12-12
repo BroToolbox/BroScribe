@@ -142,6 +142,26 @@
   "nav.actions": "Action items",
   "nav.activity": "Activity",
   "nav.activity_with_status": "Activity, {status}",
+  "nav.activity.running": {
+    "one": "{n} running",
+    "other": "{n} running"
+  },
+  "nav.activity.waiting": {
+    "one": "{n} waiting",
+    "other": "{n} waiting"
+  },
+  "nav.activity.confirmation": {
+    "one": "{n} needs your confirmation",
+    "other": "{n} need your confirmation"
+  },
+  "nav.activity.failed": {
+    "one": "{n} failed",
+    "other": "{n} failed"
+  },
+  "nav.activity.attention": {
+    "one": "{n} needs attention",
+    "other": "{n} need attention"
+  },
   "nav.live": "Live",
   "nav.import": "Transcribe a file",
   "nav.dictation": "Dictation",
@@ -175,7 +195,6 @@
   "shell.drop.title": "Drop to import",
   "shell.drop.rejected": "BroScribe can't import these files.",
   "shell.drop.body": "Recordings, folders or an import manifest",
-  "shell.setup.unfinished": "Setup unfinished · {completed} of {total} essentials completed",
   "shell.setup.finish": "Finish setup",
   "shell.setup.progress_short": "{completed}/{total}",
   "shell.setup.finish_with_progress": "Finish setup, {completed} of {total} essentials completed",
@@ -241,7 +260,6 @@
   "record.saving.retrying": "Waiting to finish saving",
   "record.saving.failed": "Couldn't save recording",
   "record.saving.in_duration": "Saving in {duration}",
-  "record.sidebar.label": "Recording · {elapsed}",
   "record.sidebar.start": "Record",
   "record.sidebar.elapsed": "{status} · {elapsed}",
   "record.show_controls_suffix": "{status} · show recording controls",
@@ -319,6 +337,10 @@
     "mac": "Import Folder…",
     "other": "Import folder…"
   },
+  "library.import_button": "Import…",
+  "library.import_tooltip": "Import recordings",
+  "library.import_more_aria": "More import options",
+  "search.all_action_items": "All action items",
   "menu.file.export_meeting": {
     "mac": "Export Meeting…",
     "other": "Export meeting…"

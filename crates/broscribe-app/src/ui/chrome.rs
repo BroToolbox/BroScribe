@@ -191,6 +191,9 @@ impl RenderOnce for WindowDragStrip {
                     }
                 }),
             )
+            .on_mouse_down_out(window.listener_for(&drag, |state, _, _, _| {
+                state.armed = false;
+            }))
             .on_click(|event: &ClickEvent, window, _| {
                 if event.click_count() == 2 {
                     window.titlebar_double_click();

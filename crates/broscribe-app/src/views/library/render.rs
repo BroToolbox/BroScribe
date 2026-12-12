@@ -149,6 +149,11 @@ impl LibraryView {
     // ---- rendering ----
 
     fn import_split_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        use crate::i18n::{self, Key, MenuKey};
+        let locale = i18n::locale(cx);
+        let more_aria = i18n::t_in(locale, Key::LibraryImportMoreAria);
+        let import_item = i18n::t_menu_in(locale, MenuKey::MenuFileImportRecordings, false);
+        let folder_item = i18n::t_menu_in(locale, MenuKey::MenuFileImportFolder, false);
         // The split button's two halves share one reveal target.
         kit::focus_target(
             div()
@@ -159,9 +164,13 @@ impl LibraryView {
                 .child(
                     Button::new("library-import-button")
                         .debug_selector(|| "library-import-button".into())
-                        .label("Import…")
+                        .label(i18n::t_in(locale, Key::LibraryImportButton))
                         .ghost()
-                        .tooltip_with_action("Import recordings", &ImportRecordings, None)
+                        .tooltip_with_action(
+                            i18n::t_in(locale, Key::LibraryImportTooltip),
+                            &ImportRecordings,
+                            None,
+                        )
                         .on_click(cx.listener(|this, _, _, cx| this.choose_import(cx)))
                         .into_native(),
                 )
@@ -169,18 +178,18 @@ impl LibraryView {
                     gpui::component::button::Button::new("library-import-more")
                         .dropdown_caret(true)
                         .ghost()
-                        .accessibility_label("More import options")
+                        .accessibility_label(more_aria)
                         // The commands' actions bubble from the
                         // button through the library root, which
                         // handles them.
-                        .opens_menu("More import options", |menu, _, _| {
+                        .opens_menu(more_aria, move |menu, _, _| {
                             menu.item(
-                                kit::MenuItem::new("Import recordings…")
+                                kit::MenuItem::new(import_item)
                                     .icon(gpui::assets::IconName::FileText)
                                     .action(Box::new(ImportRecordings)),
                             )
                             .item(
-                                kit::MenuItem::new("Import folder…")
+                                kit::MenuItem::new(folder_item)
                                     .icon(gpui::assets::IconName::Folder)
                                     .action(Box::new(ImportFolder)),
                             )
@@ -191,7 +200,6 @@ impl LibraryView {
 
     fn toolbar_controls(
         &self,
-        hide_import: bool,
         show_search: bool,
         search_disabled: bool,
         cx: &mut Context<Self>,
@@ -204,7 +212,7 @@ impl LibraryView {
             .when(show_search, |el| {
                 el.child(self.search_control(search_disabled, cx))
             })
-            .when(!hide_import, |el| el.child(self.import_split_button(cx)))
+            .child(self.import_split_button(cx))
     }
 
     fn search_control(&self, disabled: bool, cx: &Context<Self>) -> Stateful<Div> {
@@ -1542,8 +1550,7 @@ impl Render for LibraryView {
         let filtering =
             self.state.read(cx).search().query().text.is_some() || self.filters.is_filtering();
         let empty_library = self.empty_library(cx);
-        let toolbar =
-            (!self.embedded).then(|| self.toolbar_controls(false, true, empty_library, cx));
+        let toolbar = (!self.embedded).then(|| self.toolbar_controls(true, empty_library, cx));
         let imports = self.import_rows(cx);
         let needs_repair = error
             .as_ref()

@@ -62,32 +62,20 @@ pub(super) fn is_confirmation(item: &ActivityItem) -> bool {
     item.confirmation.is_some()
 }
 
-pub(crate) fn summary_text(counts: ActivityCounts) -> (String, &'static str) {
-    let attention = if counts.partial == 1 {
-        "needs attention"
-    } else {
-        "need attention"
-    };
-    let text = [
-        (counts.running, "running"),
-        (counts.waiting, "waiting"),
-        (
-            counts.confirmations,
-            if counts.confirmations == 1 {
-                "needs your confirmation"
-            } else {
-                "need your confirmation"
-            },
-        ),
-        (counts.failed, "failed"),
-        (counts.partial, attention),
+pub(crate) fn summary_text_in(counts: ActivityCounts, locale: crate::i18n::Locale) -> String {
+    use crate::i18n::{self, PluralKey};
+    [
+        (counts.running, PluralKey::NavActivityRunning),
+        (counts.waiting, PluralKey::NavActivityWaiting),
+        (counts.confirmations, PluralKey::NavActivityConfirmation),
+        (counts.failed, PluralKey::NavActivityFailed),
+        (counts.partial, PluralKey::NavActivityAttention),
     ]
     .into_iter()
     .filter(|(count, _)| *count != 0)
-    .map(|(count, word)| format!("{count} {word}"))
+    .map(|(count, key)| i18n::plural_in(locale, key, count as u64))
     .collect::<Vec<_>>()
-    .join(" · ");
-    (text, attention)
+    .join(" · ")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -189,7 +177,7 @@ pub(super) fn render_page(
     cx: &Context<ActivityToolbar>,
 ) -> AnyElement {
     let summary = ActivityCounts::from_rows(rows);
-    let (counts, _) = summary_text(summary);
+    let counts = summary_text_in(summary, crate::i18n::locale(cx));
     let header = div()
         .flex()
         .flex_wrap()
@@ -228,19 +216,7 @@ pub(super) fn render_page(
         .flex_col()
         .track_focus(&view.page_focus)
         .on_key_down(move |event, window, cx| {
-            if !event.keystroke.modifiers.modified() {
-                let offset = scroll.offset();
-                let page = scroll.bounds().size.height;
-                let step = match event.keystroke.key.as_str() {
-                    "pageup" => page,
-                    "pagedown" => -page,
-                    _ => return,
-                };
-                scroll.set_offset(gpui::point(
-                    offset.x,
-                    (offset.y + step).clamp(-scroll.max_offset().y, gpui::Pixels::ZERO),
-                ));
-                window.refresh();
+            if kit::scroll_page_on_key(&scroll, event, window) {
                 cx.stop_propagation();
             }
         })

@@ -67,7 +67,7 @@ fn job(state: &Entity<AppState>, vcx: &mut VisualTestContext, id: &str) {
 /// between sidebar and Activity page, and narrow sidebar overlays close on
 /// Escape back to the sidebar toggle.
 #[gpui::test]
-fn jobs_popover_closes_on_escape_back_to_its_button(cx: &mut TestAppContext) {
+fn activity_sidebar_navigation_and_overlay_escape(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let state = shell_state(cx, dir.path());
     let (main, vcx) = root_shell(&state, cx);

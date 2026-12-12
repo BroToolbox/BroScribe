@@ -13,6 +13,7 @@ use gpui::{
 };
 
 use super::{Load, MatchMode, Moment, ResultKey, Row, SearchEvent, SearchView, Section};
+use crate::i18n::{self, Key};
 use crate::ui::Spoken as _;
 use crate::ui::format::{format_clock, length, local_date, local_date_time, spoken_position};
 use crate::ui::kit::{self, AvatarIdentity, AvatarSize, MeetingRow, StatusKind};
@@ -68,7 +69,7 @@ impl gpui::Render for SearchView {
                         kit::Button::new("search-all-action-items")
                             .debug_selector(|| "search-all-action-items".into())
                             .ghost()
-                            .label("All action items")
+                            .label(i18n::t(Key::SearchAllActionItems, cx))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.state.update(cx, |state, cx| {
                                     state.navigate(crate::state::Route::Actions, cx);

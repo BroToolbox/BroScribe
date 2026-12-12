@@ -11,14 +11,38 @@ use gpui::component::dialog::DialogContent;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     Anchor, AnyElement, App, AppContext as _, Bounds, Div, ElementId, Entity, FocusHandle,
-    Focusable as _, InteractiveElement as _, IntoElement, ParentElement, Pixels, Rems, Role,
-    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled, Window, deferred, div,
-    point, px, rems,
+    Focusable as _, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement, Pixels,
+    Rems, Role, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled, Window,
+    deferred, div, point, px, rems,
 };
 
 use super::{LIST_SCROLLBAR_GUTTER, RADIUS_INSET, SPACE_2, SPACE_3, brand};
 
 const WINDOW_MARGIN: Pixels = px(8.);
+
+/// Scroll a vertical scroll container by one viewport height on plain PageUp / PageDown.
+pub fn scroll_page_on_key(
+    scroll: &ScrollHandle,
+    event: &KeyDownEvent,
+    window: &mut Window,
+) -> bool {
+    if event.keystroke.modifiers != gpui::Modifiers::default() {
+        return false;
+    }
+    let page = scroll.bounds().size.height;
+    let step = match event.keystroke.key.as_str() {
+        "pageup" => page,
+        "pagedown" => -page,
+        _ => return false,
+    };
+    let offset = scroll.offset();
+    scroll.set_offset(point(
+        offset.x,
+        (offset.y + step).clamp(-scroll.max_offset().y, Pixels::ZERO),
+    ));
+    window.refresh();
+    true
+}
 
 /// A dialog's body scrolls in a kit scroll area between its fixed title and
 /// footer, never in the toolkit's own body, so Tab reveals what it focuses.
@@ -377,20 +401,8 @@ impl KitPopover {
                     window.refresh();
                     cx.stop_propagation();
                 } else if let Some(scroll) = &keyboard_scroll
-                    && event.keystroke.modifiers == gpui::Modifiers::default()
+                    && scroll_page_on_key(scroll, event, window)
                 {
-                    let offset = scroll.offset();
-                    let page = scroll.bounds().size.height;
-                    let step = match event.keystroke.key.as_str() {
-                        "pageup" => page,
-                        "pagedown" => -page,
-                        _ => return,
-                    };
-                    scroll.set_offset(point(
-                        offset.x,
-                        (offset.y + step).clamp(-scroll.max_offset().y, Pixels::ZERO),
-                    ));
-                    window.refresh();
                     cx.stop_propagation();
                 }
             })

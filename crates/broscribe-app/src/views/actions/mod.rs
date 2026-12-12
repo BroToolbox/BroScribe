@@ -77,6 +77,7 @@ impl Surface {
     pub(crate) fn sync(
         &mut self,
         route: &Route,
+        keep_focus: bool,
         window: &mut Window,
         cx: &mut Context<MainWindow>,
     ) {
@@ -92,7 +93,7 @@ impl Surface {
                     .update(cx, |input, cx| input.set_value(words, window, cx));
                 view.words_changed(false, cx);
             }
-            view.show(active, window, cx);
+            view.show(active, keep_focus, window, cx);
         });
     }
 
@@ -284,18 +285,26 @@ impl ActionsView {
         (state.meetings_revision(), state.people_revision())
     }
 
-    fn show(&mut self, active: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn show(
+        &mut self,
+        active: bool,
+        keep_focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.active == active {
             return;
         }
         self.active = active;
         if active {
             self.read(true, false, cx);
-            if let Some(pane) = self.resume_focus.take() {
-                let pane = pane.in_layout(window);
-                self.panes[pane.slot()].focus.focus(window, cx);
-            } else {
-                self.focus_words(window, cx);
+            if !keep_focus {
+                if let Some(pane) = self.resume_focus.take() {
+                    let pane = pane.in_layout(window);
+                    self.panes[pane.slot()].focus.focus(window, cx);
+                } else {
+                    self.focus_words(window, cx);
+                }
             }
         } else {
             self.read = None;

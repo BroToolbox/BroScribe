@@ -917,6 +917,7 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
             "MainWindow::search_field",
             "MainWindow::main_menu_control",
             "MainWindow::toolbar",
+            "MainWindow::app_banners",
             "MainWindow::history_button",
             "MainWindow::processing_notice",
             "MainWindow::render",
@@ -945,6 +946,11 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
         &["UpdateView::available_banner", "UpdateBanner::render"],
     ),
     LocalizedScope::Items("views/panel/mod.rs", &["disk_alert_text_in"]),
+    LocalizedScope::Items(
+        "views/library/render.rs",
+        &["LibraryView::import_split_button"],
+    ),
+    LocalizedScope::Items("views/activity/render.rs", &["summary_text_in"]),
 ];
 
 #[test]
@@ -1924,6 +1930,14 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
         if test_only(&method.attrs) {
             return;
         }
+        if self.path == "ui/sidebar.rs"
+            && matches!(
+                method.sig.ident.to_string().as_str(),
+                "id" | "icon_selector"
+            )
+        {
+            return;
+        }
         let prev = self.in_shortcuts_fn;
         if method.sig.ident == "shortcuts" {
             self.in_shortcuts_fn = true;
@@ -2031,6 +2045,7 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
         let allow_arg0 = matches!(
             method.as_str(),
             "id" | "aria_id"
+                | "focus_trap"
                 | "key_context"
                 | "scroll_body"
                 | "scroll_text_body"
@@ -2179,6 +2194,7 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                         "button"
                             | "heading"
                             | "section"
+                            | "section_divider"
                             | "disclosure"
                             | "text_line"
                             | "timer_line"

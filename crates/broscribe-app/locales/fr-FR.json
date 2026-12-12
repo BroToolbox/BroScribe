@@ -136,6 +136,30 @@
   "nav.actions": "Actions à suivre",
   "nav.activity": "Activité",
   "nav.activity_with_status": "Activité, {status}",
+  "nav.activity.running": {
+    "one": "{n} en cours",
+    "other": "{n} en cours"
+  },
+  "nav.activity.waiting": {
+    "one": "{n} en attente",
+    "other": "{n} en attente"
+  },
+  "nav.activity.confirmation": {
+    "one": "{n} attend votre confirmation",
+    "other": "{n} attendent votre confirmation"
+  },
+  "nav.activity.failed": {
+    "one": "{n} en échec",
+    "other": "{n} en échec"
+  },
+  "nav.activity.attention": {
+    "one": "{n} demande votre attention",
+    "other": "{n} demandent votre attention"
+  },
+  "library.import_button": "Importer…",
+  "library.import_tooltip": "Importer des enregistrements",
+  "library.import_more_aria": "Plus d’options d’importation",
+  "search.all_action_items": "Toutes les actions",
   "nav.live": "En direct",
   "nav.import": "Transcrire un fichier",
   "nav.dictation": "Dictée",
@@ -169,7 +193,6 @@
   "shell.drop.title": "Déposez pour importer",
   "shell.drop.rejected": "BroScribe ne peut pas importer ces fichiers.",
   "shell.drop.body": "Enregistrements, dossiers ou manifeste d’importation",
-  "shell.setup.unfinished": "Configuration incomplète · {completed} sur {total} éléments essentiels terminés",
   "shell.setup.finish": "Terminer la configuration",
   "shell.setup.progress_short": "{completed}/{total}",
   "shell.setup.finish_with_progress": "Terminer la configuration, {completed} sur {total} éléments essentiels terminés",
@@ -226,7 +249,6 @@
   "record.saving.retrying": "En attente de fin d’enregistrement",
   "record.saving.failed": "Impossible d’enregistrer la capture",
   "record.saving.in_duration": "Enregistrement dans {duration}",
-  "record.sidebar.label": "Enregistrement · {elapsed}",
   "record.sidebar.start": "Enregistrer",
   "record.sidebar.elapsed": "{status} · {elapsed}",
   "record.show_controls_suffix": "{status} · afficher les contrôles d’enregistrement",

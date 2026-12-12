@@ -24,7 +24,7 @@ pub(crate) use model::counts_for;
 pub(crate) use model::{failed_job_text, job_label};
 pub(crate) use render::{
     ActivityCounts, cleanup_dismiss_kind, pending_removal_title, pending_removal_words,
-    summary_text,
+    summary_text_in,
 };
 
 pub struct Surface {
@@ -34,7 +34,6 @@ pub struct Surface {
 }
 
 struct ActivityAnnouncements {
-    toolbar: Entity<ActivityToolbar>,
     last: Vec<(String, render::AnnouncementKind, String)>,
     _watch: Subscription,
 }
@@ -49,30 +48,22 @@ impl ActivityAnnouncements {
                 cx.notify();
             }
         });
-        Self {
-            toolbar: toolbar.clone(),
-            last,
-            _watch,
-        }
+        Self { last, _watch }
     }
 }
 
 impl Render for ActivityAnnouncements {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let rows = model::rows(self.toolbar.read(cx), cx);
-        let items = rows.iter().filter_map(|row| {
-            let (id, kind, words) = render::announcement_row(row)?;
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let items = self.last.iter().map(|(id, kind, words)| {
             let role = match kind {
                 render::AnnouncementKind::Alert => Role::Alert,
                 render::AnnouncementKind::Status => Role::Status,
             };
-            Some(
-                div()
-                    .id(format!("activity-announcement-{id}"))
-                    .absolute()
-                    .size_0()
-                    .spoken(role, words),
-            )
+            div()
+                .id(format!("activity-announcement-{id}"))
+                .absolute()
+                .size_0()
+                .spoken(role, words.clone())
         });
         div()
             .id("activity-announcements")

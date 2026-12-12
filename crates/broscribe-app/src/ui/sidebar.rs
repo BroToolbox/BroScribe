@@ -20,7 +20,7 @@ use crate::ui::icons;
 use crate::ui::kit::{self, Button, InSet as _, SetSize as _};
 use crate::ui::type_scale::{TextRole, TextRoleExt as _, tabular};
 use crate::ui::{MainWindow, heading, text_line};
-use crate::views::activity::{ActivityCounts, counts_for, summary_text};
+use crate::views::activity::{ActivityCounts, counts_for, summary_text_in};
 use crate::views::import_sheet::ImportRuns;
 use crate::views::setup;
 
@@ -126,6 +126,34 @@ impl SidebarPlace {
             Self::Import => icons::IMPORT,
             Self::Dictation => icons::DICTATION,
             Self::Activity => icons::ACTIVITY,
+        }
+    }
+
+    pub(super) const fn id(self) -> &'static str {
+        match self {
+            Self::Today => "nav-today",
+            Self::Meetings => "nav-meetings",
+            Self::Review => "nav-review",
+            Self::Actions => "nav-actions",
+            Self::People => "nav-people",
+            Self::Live => "nav-live",
+            Self::Import => "nav-import",
+            Self::Dictation => "nav-dictation",
+            Self::Activity => "nav-activity",
+        }
+    }
+
+    pub(super) const fn icon_selector(self) -> &'static str {
+        match self {
+            Self::Today => "nav-today-icon",
+            Self::Meetings => "nav-meetings-icon",
+            Self::Review => "nav-review-icon",
+            Self::Actions => "nav-actions-icon",
+            Self::People => "nav-people-icon",
+            Self::Live => "nav-live-icon",
+            Self::Import => "nav-import-icon",
+            Self::Dictation => "nav-dictation-icon",
+            Self::Activity => "nav-activity-icon",
         }
     }
 
@@ -237,7 +265,7 @@ impl Render for SidebarActivity {
         let theme = cx.theme();
         let locale = i18n::locale(cx);
         let counts = self.counts;
-        let (summary, _) = summary_text(counts);
+        let summary = summary_text_in(counts, locale);
         let label = i18n::t_in(locale, Key::NavActivity);
         let spoken: SharedString = if summary.is_empty() {
             label.into()
@@ -371,32 +399,31 @@ fn status_dot(colour: gpui::Hsla) -> Div {
         .bg(colour)
 }
 
-fn section_divider(title: Option<&'static str>, cx: &App) -> Div {
+fn section_divider(id: &'static str, title: Option<&'static str>, cx: &App) -> AnyElement {
     let theme = cx.theme();
     match title {
         Some(title) => div()
             .pt(kit::SPACE_2)
             .pb(kit::SPACE_HALF)
             .px(kit::SPACE_2)
-            .text_role(TextRole::Caption)
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(theme.muted_foreground)
-            .child(title),
+            .child(
+                text_line(id, Role::Heading, title)
+                    .aria_level(3)
+                    .text_role(TextRole::Caption)
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.muted_foreground),
+            )
+            .into_any_element(),
         None => div()
             .mx(kit::SPACE_2)
             .my(kit::SPACE_1)
             .h(rems(0.0625))
-            .bg(theme.sidebar_border),
+            .bg(theme.sidebar_border)
+            .into_any_element(),
     }
 }
 
-fn nav_row(
-    index: usize,
-    props: &SidebarProps<'_>,
-    rail: bool,
-    _window: &Window,
-    cx: &App,
-) -> AnyElement {
+fn nav_row(index: usize, props: &SidebarProps<'_>, rail: bool, cx: &App) -> AnyElement {
     let theme = cx.theme();
     let locale = i18n::locale(cx);
     let place = SidebarPlace::ALL[index];
@@ -454,31 +481,8 @@ fn nav_row(
     let on_select = props.on_select_place.clone();
     let row = sidebar_row_frame(
         div()
-            .id(match place {
-                SidebarPlace::Today => "nav-today",
-                SidebarPlace::Meetings => "nav-meetings",
-                SidebarPlace::Review => "nav-review",
-                SidebarPlace::Actions => "nav-actions",
-                SidebarPlace::People => "nav-people",
-                SidebarPlace::Live => "nav-live",
-                SidebarPlace::Import => "nav-import",
-                SidebarPlace::Dictation => "nav-dictation",
-                SidebarPlace::Activity => "nav-activity",
-            })
-            .debug_selector(move || {
-                match place {
-                    SidebarPlace::Today => "nav-today",
-                    SidebarPlace::Meetings => "nav-meetings",
-                    SidebarPlace::Review => "nav-review",
-                    SidebarPlace::Actions => "nav-actions",
-                    SidebarPlace::People => "nav-people",
-                    SidebarPlace::Live => "nav-live",
-                    SidebarPlace::Import => "nav-import",
-                    SidebarPlace::Dictation => "nav-dictation",
-                    SidebarPlace::Activity => "nav-activity",
-                }
-                .into()
-            }),
+            .id(place.id())
+            .debug_selector(move || place.id().into()),
         index,
         selected,
         tab_stop,
@@ -491,20 +495,7 @@ fn nav_row(
     .child(
         div()
             .flex_none()
-            .debug_selector(move || {
-                match place {
-                    SidebarPlace::Today => "nav-today-icon",
-                    SidebarPlace::Meetings => "nav-meetings-icon",
-                    SidebarPlace::Review => "nav-review-icon",
-                    SidebarPlace::Actions => "nav-actions-icon",
-                    SidebarPlace::People => "nav-people-icon",
-                    SidebarPlace::Live => "nav-live-icon",
-                    SidebarPlace::Import => "nav-import-icon",
-                    SidebarPlace::Dictation => "nav-dictation-icon",
-                    SidebarPlace::Activity => "nav-activity-icon",
-                }
-                .into()
-            })
+            .debug_selector(move || place.icon_selector().into())
             .child(icons::icon(place.icon()).text_color(kit::sidebar_icon_colour(selected, cx))),
     );
 
@@ -636,9 +627,9 @@ pub(super) fn render_sidebar(
     };
 
     let main_rows =
-        (0..=SidebarPlace::People as usize).map(|index| nav_row(index, &props, rail, window, cx));
+        (0..=SidebarPlace::People as usize).map(|index| nav_row(index, &props, rail, cx));
     let capture_rows = (SidebarPlace::Live as usize..=SidebarPlace::Dictation as usize)
-        .map(|index| nav_row(index, &props, rail, window, cx));
+        .map(|index| nav_row(index, &props, rail, cx));
 
     let settings_label = i18n::t_in(locale, Key::NavSettings);
     let on_settings = props.on_open_settings.clone();
@@ -765,11 +756,13 @@ pub(super) fn render_sidebar(
                 .gap(kit::SPACE_HALF)
                 .children(main_rows)
                 .child(section_divider(
+                    "sidebar-section-capture",
                     (!rail).then(|| i18n::t_in(locale, Key::ShellSidebarSectionCapture)),
                     cx,
                 ))
                 .children(capture_rows)
                 .child(section_divider(
+                    "sidebar-section-system",
                     (!rail).then(|| i18n::t_in(locale, Key::ShellSidebarSectionSystem)),
                     cx,
                 ))

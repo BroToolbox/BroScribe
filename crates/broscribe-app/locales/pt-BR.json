@@ -136,6 +136,30 @@
   "nav.actions": "Itens de ação",
   "nav.activity": "Atividade",
   "nav.activity_with_status": "Atividade, {status}",
+  "nav.activity.running": {
+    "one": "{n} em andamento",
+    "other": "{n} em andamento"
+  },
+  "nav.activity.waiting": {
+    "one": "{n} aguardando",
+    "other": "{n} aguardando"
+  },
+  "nav.activity.confirmation": {
+    "one": "{n} precisa da sua confirmação",
+    "other": "{n} precisam da sua confirmação"
+  },
+  "nav.activity.failed": {
+    "one": "{n} falhou",
+    "other": "{n} falharam"
+  },
+  "nav.activity.attention": {
+    "one": "{n} precisa de atenção",
+    "other": "{n} precisam de atenção"
+  },
+  "library.import_button": "Importar…",
+  "library.import_tooltip": "Importar gravações",
+  "library.import_more_aria": "Mais opções de importação",
+  "search.all_action_items": "Todas as ações",
   "nav.live": "Ao vivo",
   "nav.import": "Transcrever arquivo",
   "nav.dictation": "Ditado",
@@ -169,7 +193,6 @@
   "shell.drop.title": "Solte para importar",
   "shell.drop.rejected": "O BroScribe não pode importar estes arquivos.",
   "shell.drop.body": "Gravações, pastas ou um manifesto de importação",
-  "shell.setup.unfinished": "Configuração incompleta · {completed} de {total} itens essenciais concluídos",
   "shell.setup.finish": "Concluir configuração",
   "shell.setup.progress_short": "{completed}/{total}",
   "shell.setup.finish_with_progress": "Concluir configuração, {completed} de {total} itens essenciais concluídos",
@@ -226,7 +249,6 @@
   "record.saving.retrying": "Aguardando concluir o salvamento",
   "record.saving.failed": "Não foi possível salvar a gravação",
   "record.saving.in_duration": "Salvando em {duration}",
-  "record.sidebar.label": "Gravando · {elapsed}",
   "record.sidebar.start": "Gravar",
   "record.sidebar.elapsed": "{status} · {elapsed}",
   "record.show_controls_suffix": "{status} · mostrar controles de gravação",
