@@ -1633,6 +1633,30 @@ mod tests {
         }
     }
 
+    fn read_line_until_shutdown(
+        reader: &mut io::BufReader<TcpStream>,
+        buf: &mut String,
+        shutdown: &AtomicBool,
+    ) -> io::Result<usize> {
+        loop {
+            if shutdown.load(Ordering::SeqCst) {
+                return Ok(0);
+            }
+            match reader.read_line(buf) {
+                Ok(n) => return Ok(n),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
     fn serve_connection(
         stream: TcpStream,
         stats: &MockStats,
@@ -1648,24 +1672,7 @@ mod tests {
         let mut reader = io::BufReader::new(stream);
         loop {
             let mut request_line = String::new();
-            let read_res = loop {
-                if shutdown.load(Ordering::SeqCst) {
-                    return;
-                }
-                match reader.read_line(&mut request_line) {
-                    Ok(n) => break Ok(n),
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                        ) =>
-                    {
-                        continue;
-                    }
-                    Err(e) => break Err(e),
-                }
-            };
-            let Ok(n) = read_res else {
+            let Ok(n) = read_line_until_shutdown(&mut reader, &mut request_line, shutdown) else {
                 return;
             };
             if n == 0 {
@@ -1677,7 +1684,7 @@ mod tests {
             let mut headers = HashMap::new();
             loop {
                 let mut line = String::new();
-                let Ok(len) = reader.read_line(&mut line) else {
+                let Ok(len) = read_line_until_shutdown(&mut reader, &mut line, shutdown) else {
                     return;
                 };
                 if len == 0 || line == "\r\n" || line == "\n" {
@@ -1714,21 +1721,24 @@ mod tests {
                 }
             }
             head.push_str("\r\n");
-            if writer.write_all(head.as_bytes()).is_err() {
-                return;
-            }
 
             let body_to_send = match resp.truncate_after {
                 Some(cut) => &resp.body[..cut.min(resp.body.len())],
                 None => &resp.body[..],
             };
+            // Record body bytes before writing to the socket so the client
+            // cannot finish reading and assert or reset counts before the
+            // server thread increments the counter.
             if !body_to_send.is_empty() {
-                if writer.write_all(body_to_send).is_err() {
-                    return;
-                }
                 stats
                     .response_body_bytes
                     .fetch_add(body_to_send.len() as u64, Ordering::SeqCst);
+            }
+            if writer.write_all(head.as_bytes()).is_err() {
+                return;
+            }
+            if !body_to_send.is_empty() && writer.write_all(body_to_send).is_err() {
+                return;
             }
             let _ = writer.flush();
             if resp.close
