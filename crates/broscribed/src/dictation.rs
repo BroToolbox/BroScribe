@@ -126,26 +126,19 @@ impl Manager {
         let marker = data_dir.join("dictation/mute-recovery.json");
         let recovered = muter.recover_from_crash_marker(&marker);
         let mute_recovery_pending = recovered.is_err() || marker.exists();
-        let (mut last_issue, mute_issue) = match recovered {
-            Ok(_) if marker.exists() => {
-                let message =
-                    "System audio unmute is still pending until the muted output reconnects."
-                        .to_string();
-                (Some(message.clone()), Some(message))
-            }
-            Ok(_) => (None, None),
-            Err(error) => {
-                let message = error.to_string();
-                (Some(message.clone()), Some(message))
-            }
+        let mute_issue = match recovered {
+            Ok(_) if marker.exists() => Some(
+                "System audio unmute is still pending until the muted output reconnects."
+                    .to_string(),
+            ),
+            Ok(_) => None,
+            Err(error) => Some(error.to_string()),
         };
         let store = DictationStore::new(data_dir);
-        if let Err(error) = store.sweep_scratch() {
-            last_issue = Some(format!(
-                "Could not clean dictation scratch audio ({})",
-                error.code()
-            ));
-        }
+        let last_issue = store
+            .sweep_scratch()
+            .err()
+            .map(|error| format!("Could not clean dictation scratch audio ({})", error.code()));
         Self {
             operation: Mutex::new(()),
             capture: Mutex::new(None),
@@ -398,9 +391,7 @@ impl Manager {
     }
 
     fn record_mute_issue(&self, issue: String) {
-        let mut state = lock(&self.state);
-        state.mute_issue = Some(issue.clone());
-        state.last_issue = Some(issue);
+        lock(&self.state).mute_issue = Some(issue);
     }
 
     fn retry_mute_recovery(&self, time: Instant) -> bool {
@@ -411,24 +402,18 @@ impl Manager {
         state.mute_recovery_pending = pending;
         match result {
             Ok(()) if !pending => {
-                if state.mute_issue.is_some() && state.last_issue == state.mute_issue {
-                    state.last_issue = None;
-                }
                 state.mute_issue = None;
                 true
             }
             Ok(()) => {
-                let message =
+                state.mute_issue = Some(
                     "System audio unmute is still pending until the muted output reconnects."
-                        .to_string();
-                state.mute_issue = Some(message.clone());
-                state.last_issue = Some(message);
+                        .to_string(),
+                );
                 false
             }
             Err(error) => {
-                let message = error.to_string();
-                state.mute_issue = Some(message.clone());
-                state.last_issue = Some(message);
+                state.mute_issue = Some(error.to_string());
                 false
             }
         }
@@ -731,7 +716,7 @@ impl Manager {
     }
 
     fn end(&self, end: End<'_>) {
-        let (end, mut active, mut worker, fallback_language) = {
+        let (end, mut active, mut worker) = {
             let mut state = lock(&self.state);
             let active = state.active.take();
             state.pending_unload = false;
@@ -750,15 +735,7 @@ impl Manager {
                 }
                 _ => {}
             }
-            (
-                end,
-                active,
-                state.worker.take(),
-                state
-                    .config
-                    .as_ref()
-                    .and_then(|c| c.dictation.language.clone()),
-            )
+            (end, active, state.worker.take())
         };
         let mut finished = None;
         if matches!(end, End::Meeting | End::Failed(_))
@@ -803,7 +780,7 @@ impl Manager {
             }),
             End::Meeting => {
                 let reason = "A meeting recording started.";
-                self.save_copy_only(&mut active, fallback_language.as_deref(), finished, reason);
+                self.save_copy_only(&mut active, finished, reason);
                 active.send(DictationEvent::Preempted {
                     dictation_id: active.id.clone(),
                     reason: reason.into(),
@@ -811,12 +788,7 @@ impl Manager {
             }
             End::Failed(code) => {
                 let message = failure_message(code);
-                if let Some(entry) = self.save_copy_only(
-                    &mut active,
-                    fallback_language.as_deref(),
-                    finished,
-                    message,
-                ) {
+                if let Some(entry) = self.save_copy_only(&mut active, finished, message) {
                     active.send(DictationEvent::Completed {
                         dictation_id: active.id.clone(),
                         entry: Box::new(entry),
@@ -835,7 +807,6 @@ impl Manager {
     fn save_copy_only(
         &self,
         active: &mut Active,
-        fallback_language: Option<&str>,
         finished: Option<DictationText>,
         reason: &str,
     ) -> Option<DictationEntry> {
@@ -846,12 +817,7 @@ impl Manager {
                     .recognized
                     .take()
                     .filter(|(text, _)| !text.trim().is_empty())
-                    .unwrap_or_else(|| {
-                        (
-                            std::mem::take(&mut active.partial),
-                            fallback_language.map(str::to_owned),
-                        )
-                    });
+                    .unwrap_or_else(|| (std::mem::take(&mut active.partial), None));
                 DictationText {
                     text,
                     source_language,
@@ -1379,7 +1345,7 @@ impl State {
                 .map(Worker::status)
                 .or(self.sending_worker)
                 .unwrap_or(DictationWorkerState::Unloaded),
-            last_issue: self.last_issue.clone(),
+            last_issue: self.last_issue.clone().or_else(|| self.mute_issue.clone()),
             metrics: self.metrics.clone(),
         }
     }
@@ -2720,6 +2686,61 @@ mod tests {
         fixture.manager.tick();
         assert_eq!(fixture.manager.status().state, DictationState::Idle);
 
+        // Processing retry with an unreadable config: a failed mute retry must not replace
+        // the config warning, and a subsequent successful retry must keep it.
+        let (id_unreadable, _rec) = fixture.start();
+        fixture
+            .muter
+            .output_disconnected
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let fence = fixture.finish(&id_unreadable);
+        assert!(lock(&fixture.manager.state).mute_recovery_pending);
+        std::fs::write(Config::path(&fixture.manager.data_dir), "[").unwrap();
+        lock(&fixture.manager.state).checked_config = None;
+        lock(&fixture.manager.state).last_mute_recovery = None;
+        fixture.manager.tick();
+        let config_issue = fixture.manager.status().last_issue.clone().unwrap();
+        assert!(
+            config_issue.contains("Dictation settings could not be read"),
+            "{config_issue}"
+        );
+        fixture
+            .muter
+            .output_disconnected
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        lock(&fixture.manager.state).last_mute_recovery = None;
+        fixture.manager.tick();
+        assert!(!fixture.muter.muted());
+        assert!(lock(&fixture.manager.state).mute_issue.is_none());
+        assert_eq!(
+            fixture.manager.status().last_issue.as_deref(),
+            Some(config_issue.as_str())
+        );
+        fixture
+            .replies
+            .send(WorkerReply::Finished {
+                fence,
+                result: DictationText {
+                    text: "Done after config warning.".into(),
+                    original_text: None,
+                    source_language: None,
+                    target_language: None,
+                    ai_rewritten: false,
+                },
+            })
+            .unwrap();
+        fixture.manager.tick();
+        std::fs::remove_file(Config::path(&fixture.manager.data_dir)).unwrap();
+        Config::update(&fixture.manager.data_dir, |config| {
+            config.dictation.mute_system = true;
+            config.dictation.keep_audio = DictationAudioRetention::Days3;
+            Ok(())
+        })
+        .unwrap();
+        lock(&fixture.manager.state).last_issue = None;
+        lock(&fixture.manager.state).checked_config = None;
+        let _replies = fixture.attach_worker();
+
         // Path B: reconnects still muted -> next start recovers prior mute first, then mutes/restores cleanly.
         let (id, _rec) = fixture.start();
         fixture
@@ -2845,9 +2866,15 @@ mod tests {
 
     #[test]
     fn finish_reports_stop_failure_without_emitting_processing() {
-        // Queued partial reply matching the active fence becomes Copy-only Completed;
+        // Queued partial reply matching the active fence becomes Copy-only Completed
+        // with source_language = None even when config specifies a language;
         // stale partial with mismatched sequence is ignored.
         let fixture = Fixture::new(true, CAPTURE_LIMIT);
+        Config::update(&fixture.manager.data_dir, |config| {
+            config.dictation.language = Some("fr".into());
+            Ok(())
+        })
+        .unwrap();
         let (id, mut rec) = fixture.start();
         assert!(fixture.muter.muted());
         let fence = WorkerFence {
@@ -2881,11 +2908,14 @@ mod tests {
 
         assert!(!fixture.manager.finish(OWNER, &id).unwrap());
         assert!(!fixture.muter.muted());
+        let DictationEvent::Completed { entry, .. } = rec.try_recv().unwrap() else {
+            panic!("expected Copy-only completed event from queued partial");
+        };
+        assert_eq!(entry.text, "queued partial transcript");
+        assert!(entry.source_language.is_none());
         assert!(matches!(
-            rec.try_recv().unwrap(),
-            DictationEvent::Completed { entry, .. }
-                if entry.text == "queued partial transcript"
-                    && matches!(entry.outcome, DictationDeliveryRecord::SavedOnly { reason: Some(_) })
+            entry.outcome,
+            DictationDeliveryRecord::SavedOnly { reason: Some(_) }
         ));
         assert!(rec.try_recv().is_err());
 
