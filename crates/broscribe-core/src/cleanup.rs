@@ -1055,7 +1055,9 @@ impl<'a> Named<'a> {
             queue::ENRICH_KIND | queue::REPROCESS_KIND | queue::VECTORS_KIND => {
                 n.meetings.push(key);
             }
-            queue::TEMPLATE_KIND | queue::CONFIRM_KIND => n.meetings.push(before('/')),
+            queue::TEMPLATE_KIND | queue::TRANSLATE_KIND | queue::CONFIRM_KIND => {
+                n.meetings.push(before('/'));
+            }
             queue::PLAYBACK_KIND => {
                 let mut parts = key.split('/');
                 n.meetings.extend(parts.next());
@@ -1084,6 +1086,7 @@ impl<'a> Named<'a> {
                 | queue::REPROCESS_KIND
                 | queue::VECTORS_KIND
                 | queue::TEMPLATE_KIND
+                | queue::TRANSLATE_KIND
                 | queue::CONFIRM_KIND
                 | queue::PLAYBACK_KIND
                 | crate::learning::REIDENTIFY_KIND

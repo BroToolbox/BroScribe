@@ -17,6 +17,9 @@
 //!   rewritten through the same mapping; when the transcript's window
 //!   revision changed each is marked stale (generated again only on request
 //!   or by `auto_enrich`).
+//! - Transcript translations (`Meeting::translations`) describe the old
+//!   segments: reserving the job cancels the meeting's unfinished
+//!   translation jobs and clears them, and both publications clear them again.
 //! - `asr_only` keeps the stored speakers and replaces the text only: words
 //!   go to the stored speaker turns; references stay.
 //! - Line corrections (`utterance_people`) move to the new segment on the
@@ -209,9 +212,28 @@ fn reserve(env: &Env<'_>, input: &ReprocessJobInput) -> Result<JobId> {
 /// holder crashed) restarts with `input` and zero attempts, a `queued` or
 /// live `running` one is `library_busy`, so two requests never run or
 /// publish over each other.
-fn reserve_in(tx: &mut WriteTx<'_>, input: &ReprocessJobInput) -> Result<JobId> {
+///
+/// The same write takes the translations out of the way (design §8.4a),
+/// for a full and an ASR-only reprocessing alike: every unfinished
+/// translation job of the meeting is cancelled (a running holder loses its
+/// lease and publishes nothing) and `Meeting::translations` is cleared. A
+/// translation requested after this point is bound to the transcript it
+/// read and fails as stale if reprocessing replaced it (its publication compares
+/// fingerprints); the reprocess publication clears whatever it left.
+pub(crate) fn reserve_in(tx: &mut WriteTx<'_>, input: &ReprocessJobInput) -> Result<JobId> {
     let value = input.to_value()?;
-    Queue::open(tx.root())?.restart_finished(tx, REPROCESS_KIND, input.meeting_id.as_str(), value)
+    let queue = Queue::open(tx.root())?;
+    let job = queue.restart_finished(tx, REPROCESS_KIND, input.meeting_id.as_str(), value)?;
+    queue.cancel_meeting_translations(tx, &input.meeting_id)?;
+    match tx.load_meeting(&input.meeting_id) {
+        Ok(mut meeting) if !meeting.translations.is_empty() => {
+            meeting.translations.clear();
+            tx.save_meeting(&meeting)?;
+        }
+        Ok(_) | Err(Error::NotFound(_)) => {}
+        Err(error) => return Err(error),
+    }
+    Ok(job)
 }
 
 /// Queues a reprocessing of `meeting_id` on the user's explicit request
@@ -658,6 +680,7 @@ fn reprocess_published(
                 ),
             )?;
             ops::sync_live_promotions(tx, Some(&published), &cur, &model)?;
+            cur.translations.clear();
             let after = meeting_window_revision(&cur);
             let (changed, stale) = mark_stale(&mut cur, &before, &after);
             cur.updated_at = broscribe_core::schema::now();
@@ -843,6 +866,7 @@ fn reprocess_published(
             let sample_speaker = |s: SpeakerId| successor(&plan.raw_links, &plan.eff_map, &old, s);
             let published: Vec<_> = old.speakers.iter().map(|s| s.id).collect();
             ops::migrate_sample_speakers(tx, &mut cur, &published, sample_speaker)?;
+            cur.translations.clear();
             let after = meeting_window_revision(&cur);
             let (changed, stale) = mark_stale(&mut cur, &before, &after);
             // Identity resolution below; groups come last.

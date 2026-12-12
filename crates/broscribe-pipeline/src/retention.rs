@@ -4028,12 +4028,12 @@ mod tests {
     /// state. A job that may still read the recording (queued, running,
     /// or finished under a lease a live process holds) keeps it in preview,
     /// explanation and deletion. Enrichment only counts while it has a
-    /// live holder, and template jobs never count.
+    /// live holder, and template and translation jobs never count.
     #[test]
     fn every_job_kind_and_holder_state_decides_retention_one_way() {
         use broscribe_core::queue::{
             CONFIRM_KIND, ENRICH_KIND, IMPORT_KIND, MANIFEST_KIND, PLAYBACK_KIND, REPROCESS_KIND,
-            TEMPLATE_KIND,
+            TEMPLATE_KIND, TRANSLATE_KIND,
         };
 
         let mut fx = Fixture::new();
@@ -4072,9 +4072,14 @@ mod tests {
                 broscribe_core::queue::template_job_key(&id, "synthetic"),
                 meeting.clone(),
             ),
+            (
+                TRANSLATE_KIND,
+                broscribe_core::queue::translate_job_key(&id, "pt-BR"),
+                meeting.clone(),
+            ),
         ];
         for (kind, key, input) in kinds {
-            let reads_audio = kind != ENRICH_KIND && kind != TEMPLATE_KIND;
+            let reads_audio = !matches!(kind, ENRICH_KIND | TEMPLATE_KIND | TRANSLATE_KIND);
             for holder in ["queued", "running", "done_held", "done", "failed"] {
                 let job = fx
                     .lib

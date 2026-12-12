@@ -14,7 +14,7 @@ use crate::process::ProcessProbe;
 use crate::queue::{
     CONFIRM_KIND, ENRICH_KIND, GENERATION_CANCELLED, IMPORT_KIND, Job, JobState, MANIFEST_KIND,
     MAX_ATTEMPTS, PLAYBACK_KIND, Queue, QueueSnapshot, RECORD_FINAL_KIND, RECORD_PROVISIONAL_KIND,
-    REPROCESS_KIND, REVOKED, TEMPLATE_KIND, VECTORS_KIND, kind_label,
+    REPROCESS_KIND, REVOKED, TEMPLATE_KIND, TRANSLATE_KIND, VECTORS_KIND, kind_label,
 };
 use crate::schema::{Meeting, ProcessingStatus};
 use crate::{Library, MeetingId, Result};
@@ -30,6 +30,7 @@ pub enum ActivityKind {
     Import,
     Summary,
     Template,
+    Translation,
     SpeakerRecheck,
     ModelDownload,
     PlaybackPreparation,
@@ -45,6 +46,7 @@ impl ActivityKind {
             IMPORT_KIND | MANIFEST_KIND => Self::Import,
             ENRICH_KIND => Self::Summary,
             TEMPLATE_KIND => Self::Template,
+            TRANSLATE_KIND => Self::Translation,
             REIDENTIFY_KIND => Self::SpeakerRecheck,
             PLAYBACK_KIND => Self::PlaybackPreparation,
             CONFIRM_KIND => Self::VoiceLearning,
@@ -72,6 +74,7 @@ impl ActivityKind {
                     || "Template failed".into(),
                     |name| format!("Template failed · {name}"),
                 ),
+            Self::Translation => "Translation failed".into(),
             Self::SpeakerRecheck => "Speaker recheck failed".into(),
             Self::ModelDownload => format!("Download failed · {label}"),
             Self::PlaybackPreparation => "Playback preparation failed".into(),
@@ -112,6 +115,7 @@ impl ActivityKind {
                     || "Template complete".into(),
                     |name| format!("Template complete · {name}"),
                 ),
+            Self::Translation => "Translation complete".into(),
             Self::SpeakerRecheck => "Speaker recheck complete".into(),
             Self::ModelDownload => format!("Downloaded · {label}"),
             Self::PlaybackPreparation => "Playback ready".into(),
@@ -455,6 +459,8 @@ fn retry(
     }
     let input = |key| job.input.get(key).and_then(serde_json::Value::as_str);
     let id = meeting.map(|m| m.id.as_str());
+    // One argument (`--to=<lang>`), so a tag never reads as an option.
+    let to_arg;
     let mut args = match job.kind.as_str() {
         RECORD_FINAL_KIND if state == ActivityState::Failed => {
             let session = input("session_id")
@@ -477,6 +483,13 @@ fn retry(
         }
         ENRICH_KIND => vec!["enrich", id?, "--queue"],
         TEMPLATE_KIND => vec!["templates", "run", id?, input("template_id")?, "--queue"],
+        TRANSLATE_KIND => {
+            to_arg = format!(
+                "--to={}",
+                crate::translation::normalize_lang(input("lang")?).ok()?
+            );
+            vec!["transcript", "translate", id?, &to_arg, "--queue"]
+        }
         _ => return None,
     };
     if matches!(job.kind.as_str(), ENRICH_KIND | TEMPLATE_KIND) {
@@ -1303,7 +1316,10 @@ fn queue_activity(
         let local = lib.can_run_job(&job);
         if local
             && matches!(state, ActivityState::Queued | ActivityState::Running)
-            && matches!(job.kind.as_str(), ENRICH_KIND | TEMPLATE_KIND)
+            && matches!(
+                job.kind.as_str(),
+                ENRICH_KIND | TEMPLATE_KIND | TRANSLATE_KIND
+            )
             && let Some(run) = job.generation_run.as_deref()
             && !meeting.is_some_and(|m| {
                 m.published_generation_runs
@@ -1438,7 +1454,10 @@ fn queue_activity(
             format!("{prefix} This job belongs to another or unconfirmed BroScribe profile.")
         };
         if state == ActivityState::Failed
-            && matches!(job.kind.as_str(), ENRICH_KIND | TEMPLATE_KIND)
+            && matches!(
+                job.kind.as_str(),
+                ENRICH_KIND | TEMPLATE_KIND | TRANSLATE_KIND
+            )
             && let Some(error) = &job.error
         {
             generation_failures.insert(job.id.to_string(), error.clone());
@@ -2481,6 +2500,59 @@ mod tests {
                 assert_title(&id, state, title);
             }
         }
+    }
+
+    #[test]
+    fn a_failed_translation_retries_with_its_language_as_one_argument() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(temp.path().join(crate::paths::PEOPLE_DIR)).unwrap();
+        let lib = Library::open_existing(temp.path()).unwrap();
+        let queue = Queue::open(lib.root()).unwrap();
+        let meeting = Meeting::new(MeetingId::parse("m-123abc").unwrap(), Source::Import, now());
+        let probe = Probe(true);
+        let job = lib
+            .write(|tx| {
+                tx.create_meeting_dir(&meeting)?;
+                tx.save_meeting(&meeting)?;
+                queue.enqueue(
+                    tx,
+                    TRANSLATE_KIND,
+                    &crate::queue::translate_job_key(&meeting.id, "pt-BR"),
+                    json!({"meeting_id": meeting.id, "lang": "pt-BR", "provider": "synthetic"}),
+                )
+            })
+            .unwrap();
+        // Queued: it can be cancelled with its run token.
+        let items = snapshot(&lib, &probe, now()).unwrap().items;
+        let row = items.iter().find(|i| i.id == job.as_str()).unwrap();
+        assert_eq!(row.kind, ActivityKind::Translation);
+        assert_eq!(row.label, "Translating to pt-BR");
+        assert_eq!(row.actions[0].verb, ActivityVerb::Cancel);
+        let lease = queue.claim(&lib, &job, &probe).unwrap().unwrap();
+        lease
+            .fail_terminal(&lib, crate::publication::TRANSCRIPT_CHANGED)
+            .unwrap();
+        lease.release(&lib).unwrap();
+        let snap = snapshot(&lib, &probe, now()).unwrap();
+        let row = snap.items.iter().find(|i| i.id == job.as_str()).unwrap();
+        assert_eq!(row.state, ActivityState::Failed);
+        assert_eq!(row.label, "Translation failed");
+        let retry = row
+            .actions
+            .iter()
+            .find(|a| a.verb == ActivityVerb::Retry)
+            .unwrap();
+        assert_eq!(
+            retry.command.as_deref().unwrap(),
+            [
+                "transcript",
+                "translate",
+                "m-123abc",
+                "--to=pt-BR",
+                "--queue"
+            ]
+        );
+        assert!(snap.generation_failures.contains_key(job.as_str()));
     }
 
     #[test]

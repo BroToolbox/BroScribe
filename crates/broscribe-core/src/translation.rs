@@ -1,0 +1,350 @@
+//! Read-only transcript translations (design §8.4a): the target-language
+//! tag, the fingerprint that ties a translation to the transcript it read,
+//! and the per-segment lookup that reports which lines are still current.
+//!
+//! A translation never changes `Meeting::segments`. It is stored in
+//! `Meeting::translations` under the normalized BCP-47 tag and is cleared by
+//! reprocessing.
+
+use std::collections::HashMap;
+
+use crate::schema::{Meeting, Segment, TranscriptTranslation, TranslatedSegment, sha256_hex};
+use crate::{Error, Result};
+
+/// Longest accepted tag, in characters (RFC 5646 recommends supporting 35).
+const MAX_TAG_LEN: usize = 35;
+/// Most subtags of a tag.
+const MAX_SUBTAGS: usize = 8;
+
+/// The normalized form of a BCP-47 language tag: `language[-Script][-REGION]`
+/// followed by lowercase variants. Case is canonicalized (`PT-br` is
+/// `pt-BR`). Private-use (`x-…`) and extension subtags are not accepted: a
+/// target language must name a language a provider can write. A tag that
+/// does not parse is `invalid_input`; a leading hyphen never gets this far,
+/// so the tag is safe as a command-line value.
+pub fn normalize_lang(tag: &str) -> Result<String> {
+    let invalid = || {
+        Error::InvalidInput(
+            "the target language must be a BCP-47 tag such as `pt-BR`, `es` or `zh-Hant`".into(),
+        )
+    };
+    let tag = tag.trim();
+    if tag.is_empty() || tag.chars().count() > MAX_TAG_LEN || !tag.is_ascii() {
+        return Err(invalid());
+    }
+    let subtags: Vec<&str> = tag.split('-').collect();
+    if subtags.len() > MAX_SUBTAGS {
+        return Err(invalid());
+    }
+    let alpha = |s: &str| s.bytes().all(|b| b.is_ascii_alphabetic());
+    let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    let alnum = |s: &str| s.bytes().all(|b| b.is_ascii_alphanumeric());
+    let mut out = String::with_capacity(tag.len());
+    let mut rest = subtags.iter().copied().peekable();
+    let language = rest.next().ok_or_else(invalid)?;
+    if !(2..=3).contains(&language.len()) || !alpha(language) {
+        return Err(invalid());
+    }
+    out.push_str(&language.to_ascii_lowercase());
+    if let Some(script) = rest.next_if(|s| s.len() == 4 && alpha(s)) {
+        out.push('-');
+        out.push_str(&script[..1].to_ascii_uppercase());
+        out.push_str(&script[1..].to_ascii_lowercase());
+    }
+    if let Some(region) =
+        rest.next_if(|s| (s.len() == 2 && alpha(s)) || (s.len() == 3 && digits(s)))
+    {
+        out.push('-');
+        out.push_str(&region.to_ascii_uppercase());
+    }
+    for variant in rest {
+        let digit_led = variant.len() == 4 && variant.as_bytes()[0].is_ascii_digit();
+        if !alnum(variant) || !((5..=8).contains(&variant.len()) || digit_led) {
+            return Err(invalid());
+        }
+        out.push('-');
+        out.push_str(&variant.to_ascii_lowercase());
+    }
+    Ok(out)
+}
+
+/// What a translation read: every segment's ID, track, exact times and text,
+/// in ID order. Anything that changes the text sent to a provider (a line
+/// edit, a split, reprocessing) changes it; notes, bookmarks and speaker
+/// naming do not, since none of them is translated.
+pub fn source_fingerprint(meeting: &Meeting) -> String {
+    let mut order: Vec<&Segment> = meeting.segments.iter().collect();
+    order.sort_by_key(|s| s.id);
+    let mut bytes = Vec::new();
+    for s in order {
+        for field in [
+            s.id.to_string().as_bytes(),
+            s.track.as_bytes(),
+            &s.start.to_bits().to_be_bytes(),
+            &s.end.to_bits().to_be_bytes(),
+            s.text.as_bytes(),
+        ] {
+            bytes.extend_from_slice(&(field.len() as u64).to_be_bytes());
+            bytes.extend_from_slice(field);
+        }
+    }
+    sha256_hex(&bytes)
+}
+
+/// Finds the translated text of live segments, only where the segment is
+/// exactly the one that was translated.
+#[derive(Debug)]
+pub struct Lookup<'a> {
+    by_id: HashMap<u32, &'a TranslatedSegment>,
+}
+
+impl<'a> Lookup<'a> {
+    pub fn new(translation: &'a TranscriptTranslation) -> Self {
+        Self {
+            by_id: translation
+                .segments
+                .iter()
+                .map(|t| (t.segment_id, t))
+                .collect(),
+        }
+    }
+
+    /// The translation of `segment`, or `None` when it has none or the
+    /// segment changed since (ID, track, times or text differ).
+    pub fn text(&self, segment: &Segment) -> Option<&'a str> {
+        let t = self.by_id.get(&segment.id)?;
+        (t.track == segment.track
+            && t.start.to_bits() == segment.start.to_bits()
+            && t.end.to_bits() == segment.end.to_bits()
+            && t.source_text_sha256 == sha256_hex(segment.text.as_bytes()))
+        .then_some(t.text.as_str())
+    }
+}
+
+/// How a stored translation reads for one live segment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Line<'a> {
+    /// Translated, and the segment is exactly the one that was.
+    Current(&'a str),
+    /// The segment was edited, split, retimed or added since.
+    Stale,
+    /// Nothing to translate (blank text).
+    Blank,
+}
+
+/// One meeting's stored translation into one language, read for display
+/// (`transcript --translation`, MCP `get_transcript`).
+#[derive(Debug)]
+pub struct View<'a> {
+    pub translation: &'a TranscriptTranslation,
+    lookup: Lookup<'a>,
+    segments: HashMap<u32, &'a Segment>,
+}
+
+impl<'a> View<'a> {
+    /// The translation of `meeting` into `lang` (any casing of the tag);
+    /// `invalid_input` for a bad tag, `not_found` when it has none.
+    pub fn new(meeting: &'a Meeting, lang: &str) -> Result<Self> {
+        let lang = normalize_lang(lang)?;
+        let translation = meeting.translations.get(&lang).ok_or_else(|| {
+            Error::NotFound(format!(
+                "translation of {} into {lang} (run `broscribe transcript translate {} --to {lang}`)",
+                meeting.id, meeting.id
+            ))
+        })?;
+        Ok(Self {
+            translation,
+            lookup: Lookup::new(translation),
+            segments: meeting.segments.iter().map(|s| (s.id, s)).collect(),
+        })
+    }
+
+    pub fn line(&self, segment_id: u32) -> Line<'a> {
+        let Some(segment) = self.segments.get(&segment_id) else {
+            return Line::Stale;
+        };
+        match self.lookup.text(segment) {
+            Some(text) => Line::Current(text),
+            None if segment.text.trim().is_empty() => Line::Blank,
+            None => Line::Stale,
+        }
+    }
+
+    /// The reading's header: the language, who translated and when, and how
+    /// many of `shown` segment IDs are no longer current.
+    pub fn header(&self, shown: impl IntoIterator<Item = u32>) -> serde_json::Value {
+        let t = self.translation;
+        serde_json::json!({
+            "lang": t.target_lang,
+            "provider": t.provider,
+            "model": t.model,
+            "translated_at": t.translated_at,
+            "stale_segments": shown
+                .into_iter()
+                .filter(|&id| self.line(id) == Line::Stale)
+                .count(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::schema::{Meeting, Source};
+
+    fn segment(id: u32, text: &str) -> Segment {
+        Segment {
+            id,
+            track: "mic".into(),
+            speaker: None,
+            start: f64::from(id),
+            end: f64::from(id) + 1.0,
+            text: text.into(),
+            original_text: None,
+            words: Vec::new(),
+            speech_overlap: Vec::new(),
+        }
+    }
+
+    fn meeting(segments: Vec<Segment>) -> Meeting {
+        let mut m = Meeting::new(
+            crate::MeetingId::parse("m-0000a1").unwrap(),
+            Source::Import,
+            crate::schema::now(),
+        );
+        m.segments = segments;
+        m
+    }
+
+    #[test]
+    fn tags_are_normalized_and_bad_ones_refused() {
+        for (given, want) in [
+            ("pt-br", "pt-BR"),
+            ("PT-BR", "pt-BR"),
+            ("es", "es"),
+            (" ZH-hant ", "zh-Hant"),
+            ("zh-hANT-tw", "zh-Hant-TW"),
+            ("es-419", "es-419"),
+            ("de-DE-1996", "de-DE-1996"),
+            ("sl-rozaj-biske", "sl-rozaj-biske"),
+        ] {
+            assert_eq!(normalize_lang(given).unwrap(), want, "{given}");
+        }
+        for bad in [
+            "",
+            "  ",
+            "-pt",
+            "--to",
+            "-h",
+            "p",
+            "portuguese",
+            "pt_BR",
+            "pt-",
+            "pt--BR",
+            "pt-B",
+            "en-x-private",
+            "en-a-ext",
+            "pt-BR-1",
+            "日本語",
+            "a-b-c-d-e-f-g-h-i-j",
+        ] {
+            let e = normalize_lang(bad);
+            assert!(matches!(e, Err(Error::InvalidInput(_))), "{bad:?} -> {e:?}");
+        }
+    }
+
+    #[test]
+    fn fingerprint_tracks_segment_text_and_times_only() {
+        let a = meeting(vec![segment(1, "hello"), segment(2, "world")]);
+        let mut reordered = a.clone();
+        reordered.segments.reverse();
+        assert_eq!(source_fingerprint(&a), source_fingerprint(&reordered));
+        let mut edited = a.clone();
+        edited.segments[1].text = "worlds".into();
+        assert_ne!(source_fingerprint(&a), source_fingerprint(&edited));
+        let mut moved = a.clone();
+        moved.segments[0].end += 0.5;
+        assert_ne!(source_fingerprint(&a), source_fingerprint(&moved));
+        let mut noted = a.clone();
+        noted.title = Some("renamed".into());
+        assert_eq!(source_fingerprint(&a), source_fingerprint(&noted));
+        // Length-prefixed fields: moving text between fields changes it.
+        let b = meeting(vec![segment(1, "hello world")]);
+        assert_ne!(source_fingerprint(&a), source_fingerprint(&b));
+    }
+
+    #[test]
+    fn lookup_reports_only_unchanged_segments() {
+        let m = meeting(vec![segment(1, "hello"), segment(2, "world")]);
+        let translation = TranscriptTranslation {
+            target_lang: "es".into(),
+            provider: "fake".into(),
+            model: None,
+            translated_at: crate::schema::now(),
+            source_fingerprint: source_fingerprint(&m),
+            segments: m
+                .segments
+                .iter()
+                .map(|s| TranslatedSegment {
+                    segment_id: s.id,
+                    track: s.track.clone(),
+                    start: s.start,
+                    end: s.end,
+                    source_text_sha256: sha256_hex(s.text.as_bytes()),
+                    text: format!("es:{}", s.text),
+                })
+                .collect(),
+        };
+        let lookup = Lookup::new(&translation);
+        assert_eq!(lookup.text(&m.segments[0]), Some("es:hello"));
+        let mut edited = m.segments[1].clone();
+        edited.text = "planet".into();
+        assert_eq!(lookup.text(&edited), None);
+        assert_eq!(lookup.text(&segment(3, "new")), None);
+        let mut retimed = m.segments[0].clone();
+        retimed.start += 0.1;
+        assert_eq!(lookup.text(&retimed), None);
+    }
+
+    #[test]
+    fn view_reports_current_stale_and_blank_lines() {
+        let mut m = meeting(vec![
+            segment(1, "hello"),
+            segment(2, "world"),
+            segment(3, " "),
+        ]);
+        let source = m.clone();
+        m.translations.insert(
+            "es".into(),
+            TranscriptTranslation {
+                target_lang: "es".into(),
+                provider: "fake".into(),
+                model: None,
+                translated_at: crate::schema::now(),
+                source_fingerprint: source_fingerprint(&source),
+                segments: source
+                    .segments
+                    .iter()
+                    .filter(|s| !s.text.trim().is_empty())
+                    .map(|s| TranslatedSegment {
+                        segment_id: s.id,
+                        track: s.track.clone(),
+                        start: s.start,
+                        end: s.end,
+                        source_text_sha256: sha256_hex(s.text.as_bytes()),
+                        text: format!("es:{}", s.text),
+                    })
+                    .collect(),
+            },
+        );
+        m.segments[1].text = "planet".into();
+        assert_eq!(View::new(&m, "pt").unwrap_err().code(), "not_found");
+        assert_eq!(View::new(&m, "-x").unwrap_err().code(), "invalid_input");
+        let view = View::new(&m, "ES").unwrap();
+        assert_eq!(view.line(1), Line::Current("es:hello"));
+        assert_eq!(view.line(2), Line::Stale);
+        assert_eq!(view.line(3), Line::Blank);
+        assert_eq!(view.line(9), Line::Stale);
+        assert_eq!(view.header([1, 2, 3])["stale_segments"], 1);
+    }
+}

@@ -128,6 +128,11 @@ fn a_new_jobs_owner_comes_from_its_kind_and_key() {
             Some(meeting("m-000001")),
         ),
         (
+            TRANSLATE_KIND,
+            "m-000001/pt-BR".into(),
+            Some(meeting("m-000001")),
+        ),
+        (
             PLAYBACK_KIND,
             format!("m-000001/{}", "a".repeat(64)),
             Some(meeting("m-000001")),

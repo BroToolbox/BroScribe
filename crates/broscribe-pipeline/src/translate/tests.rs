@@ -1,0 +1,747 @@
+use std::sync::Mutex;
+
+use broscribe_core::config::{AutoEnrich, ProviderConfig};
+use broscribe_core::index::Index;
+use broscribe_core::queue::{JobState, kind_label};
+use broscribe_core::schema::{
+    Bookmark, Meeting, Note, Segment, Source, Speaker, TranscriptTranslation,
+};
+use broscribe_core::{SpeakerId, schema};
+use broscribe_models::llm::{Completion, FakeLlm};
+use serde_json::json;
+
+use super::*;
+use crate::reprocess::{ReprocessJobInput, reserve_in};
+use crate::testutil::Fixture;
+
+fn sid(n: u32) -> SpeakerId {
+    SpeakerId::new(n).unwrap()
+}
+
+fn seg(id: u32, speaker: Option<u32>, start: f64, text: &str) -> Segment {
+    Segment {
+        original_text: None,
+        speech_overlap: Vec::new(),
+        id,
+        track: "t0".into(),
+        speaker: speaker.map(sid),
+        start,
+        end: start + 4.0,
+        text: text.into(),
+        words: Vec::new(),
+    }
+}
+
+/// A meeting with a title, a note, a bookmark and three invented lines (two
+/// consecutive ones by the same speaker).
+fn add_meeting(fx: &Fixture, segments: Vec<Segment>) -> MeetingId {
+    let id = fx.lib.new_meeting_id().unwrap();
+    let mut m = Meeting::new(id.clone(), Source::Import, schema::now());
+    m.title = Some("Quarterly zebra review".into());
+    m.duration_s = 600.0;
+    m.speakers = vec![Speaker::new(sid(1), "t0"), Speaker::new(sid(2), "t0")];
+    m.notes.push(Note {
+        at_s: 3.0,
+        text: "secret-note-text".into(),
+    });
+    m.bookmarks.push(Bookmark {
+        at_s: 4.0,
+        label: Some("secret-bookmark".into()),
+    });
+    m.segments = segments;
+    fx.lib
+        .write(|tx| {
+            tx.create_meeting_dir(&m)?;
+            tx.save_meeting(&m)?;
+            Index::open(tx.root())?.upsert_meeting(tx, &m)
+        })
+        .unwrap();
+    id
+}
+
+fn basic(fx: &Fixture) -> MeetingId {
+    add_meeting(
+        fx,
+        vec![
+            seg(0, Some(1), 0.0, "Let's ship the beta on Friday."),
+            seg(1, Some(1), 5.0, "After the review."),
+            seg(2, Some(2), 10.0, "I will write the notes.\nSecond line."),
+            seg(3, None, 20.0, "   "),
+        ],
+    )
+}
+
+fn dest() -> Destination {
+    Destination {
+        provider: "fake".into(),
+        label: "Fake".into(),
+        model: None,
+        confirmation: "approved".into(),
+    }
+}
+
+/// A fake provider that answers every request with "<lang>:<text>" per
+/// requested id, read from the prompt's `[id] S#: text` lines.
+struct Echo {
+    inner: FakeLlm,
+}
+
+impl Echo {
+    fn new() -> Self {
+        Self {
+            inner: FakeLlm::new("fake"),
+        }
+    }
+}
+
+fn reply_for(prompt: &str) -> Value {
+    let body = prompt
+        .split("<segments>\n")
+        .nth(1)
+        .and_then(|b| b.split("</segments>").next())
+        .unwrap_or_default();
+    let segments: Vec<Value> = body
+        .lines()
+        .filter_map(|line| {
+            let rest = line.strip_prefix('[')?;
+            let (id, rest) = rest.split_once("] ")?;
+            let (_, text) = rest.split_once(": ")?;
+            Some(json!({"id": id.parse::<u32>().ok()?, "text": format!("es:{text}")}))
+        })
+        .collect();
+    json!({ "segments": segments })
+}
+
+impl LlmProvider for Echo {
+    fn id(&self) -> &str {
+        "fake"
+    }
+    fn model(&self) -> Option<&str> {
+        None
+    }
+    fn complete_json(&self, prompt: &str, schema: &Value, timeout: Duration) -> Result<Completion> {
+        self.inner.push_reply(reply_for(prompt));
+        self.inner.complete_json(prompt, schema, timeout)
+    }
+}
+
+fn enqueue(fx: &Fixture, id: &MeetingId, lang: &str) -> Result<JobId> {
+    fx.lib
+        .write(|tx| enqueue_translate_request(tx, id, lang, &dest()))
+}
+
+/// Claims `job` and runs a translation as the worker would.
+fn run_job(
+    fx: &Fixture,
+    job: &JobId,
+    provider: &dyn LlmProvider,
+) -> (Result<TranslateOutcome>, LeaseHandle) {
+    let queue = Queue::open(fx.lib.root()).unwrap();
+    let lease = queue.claim(&fx.lib, job, &fx.probe).unwrap().unwrap();
+    let input = parse_job_input(&lease.claimed_job().input).unwrap();
+    let out = translate_published(
+        &fx.env(),
+        &[provider],
+        &input,
+        DEFAULT_TIMEOUT,
+        Some(&lease),
+        None,
+    );
+    (out, lease)
+}
+
+fn reprocess_input(id: &MeetingId, asr_only: bool) -> ReprocessJobInput {
+    ReprocessJobInput {
+        meeting_id: id.clone(),
+        profile: None,
+        speech_profile: None,
+        search_confirmation: None,
+        asr_only,
+        interactive: false,
+    }
+}
+
+#[test]
+fn a_translation_sends_only_segment_ids_speaker_labels_and_text() {
+    let fx = Fixture::new();
+    let id = basic(&fx);
+    let job = enqueue(&fx, &id, "es").unwrap();
+    let llm = Echo::new();
+    let (out, _lease) = run_job(&fx, &job, &llm);
+    let out = out.unwrap();
+    assert_eq!((out.chunks, out.segments, out.lang.as_str()), (1, 3, "es"));
+    let prompts = llm.inner.prompts();
+    assert_eq!(prompts.len(), 1);
+    let prompt = &prompts[0];
+    // Segment lines, not merged speech turns, with S# labels only.
+    assert!(prompt.contains("[0] S1: Let's ship the beta on Friday.\n"));
+    assert!(prompt.contains("[1] S1: After the review.\n"));
+    assert!(prompt.contains("[2] S2: I will write the notes. Second line.\n"));
+    assert!(!prompt.contains("[3]"), "blank segments are not sent");
+    for private in ["zebra", "secret-note-text", "secret-bookmark", "00:00:"] {
+        assert!(
+            !prompt.contains(private),
+            "{private} leaked into the prompt"
+        );
+    }
+    assert!(prompt.contains("BCP-47 tag es"));
+}
+
+#[test]
+fn the_translation_is_stored_beside_an_unchanged_transcript() {
+    let fx = Fixture::new();
+    let id = basic(&fx);
+    let before = fx.lib.load_meeting(&id).unwrap();
+    let job = enqueue(&fx, &id, "PT-br").unwrap();
+    let queue = Queue::open(fx.lib.root()).unwrap();
+    let queued = queue.get(&job).unwrap();
+    assert_eq!(queued.key, format!("{id}/pt-BR"));
+    assert_eq!(queued.input["lang"], "pt-BR");
+    assert_eq!(queued.input["provider"], "fake");
+    assert_eq!(
+        queued.input["source_fingerprint"],
+        source_fingerprint(&before)
+    );
+    assert!(queued.input["transcript_revision"].is_string());
+    assert!(queued.generation_run.is_some());
+    assert_eq!(kind_label(KIND, &queued.input), "Translating to pt-BR");
+
+    let (out, lease) = run_job(&fx, &job, &Echo::new());
+    out.unwrap();
+    lease.release(&fx.lib).unwrap();
+    let after = fx.lib.load_meeting(&id).unwrap();
+    let t = &after.translations["pt-BR"];
+    assert_eq!(t.target_lang, "pt-BR");
+    assert_eq!(t.provider, "fake");
+    assert_eq!(t.source_fingerprint, source_fingerprint(&before));
+    assert_eq!(
+        t.segments
+            .iter()
+            .map(|s| (s.segment_id, s.text.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            (0, "es:Let's ship the beta on Friday."),
+            (1, "es:After the review."),
+            (2, "es:I will write the notes. Second line."),
+        ]
+    );
+    assert_eq!(
+        t.segments[2].source_text_sha256,
+        sha256_hex(before.segments[2].text.as_bytes())
+    );
+    let lookup = broscribe_core::translation::Lookup::new(t);
+    assert_eq!(
+        lookup.text(&after.segments[0]),
+        Some("es:Let's ship the beta on Friday.")
+    );
+    // Only the translation and its publication receipt changed.
+    let mut expected = after.clone();
+    expected.translations.clear();
+    expected.published_generation_runs = before.published_generation_runs.clone();
+    expected.updated_at = before.updated_at;
+    assert_eq!(expected, before);
+    assert_eq!(
+        after.published_generation_runs.get(job.as_str()),
+        queued.generation_run.as_ref()
+    );
+    assert_eq!(queue.get(&job).unwrap().state, JobState::Done);
+}
+
+#[test]
+fn requests_are_bounded_and_oversized_segments_are_reassembled() {
+    let fx = Fixture::new();
+    // 130 short lines: more than one request by count and by characters.
+    let mut segments: Vec<Segment> = (0..130)
+        .map(|n| {
+            seg(
+                n,
+                Some(1 + n % 2),
+                f64::from(n),
+                &format!("line {n} {}", "w".repeat(60)),
+            )
+        })
+        .collect();
+    // One segment of ~9,000 characters made of words, one with no spaces.
+    let words: Vec<String> = (0..1_800).map(|n| format!("w{n:04}")).collect();
+    segments.push(seg(130, Some(1), 200.0, &words.join(" ")));
+    segments.push(seg(131, Some(2), 210.0, &"字".repeat(8_000)));
+    let id = add_meeting(&fx, segments);
+    let meeting = fx.lib.load_meeting(&id).unwrap();
+    let job = enqueue(&fx, &id, "en").unwrap();
+    let llm = Echo::new();
+    let (out, _lease) = run_job(&fx, &job, &llm);
+    let out = out.unwrap();
+    let prompts = llm.inner.prompts();
+    assert_eq!(prompts.len(), out.chunks);
+    assert!(out.chunks > 4, "{}", out.chunks);
+    for p in &prompts {
+        let body = p.split("<segments>\n").nth(1).unwrap();
+        let lines = body.lines().filter(|l| l.starts_with('[')).count();
+        assert!(lines <= CHUNK_MAX_SEGMENTS, "{lines} lines in one request");
+        assert!(
+            body.chars().count() <= CHUNK_SOURCE_CHARS + CHUNK_MAX_SEGMENTS * 12,
+            "request too large"
+        );
+    }
+    // The oversized segments came back whole and in order.
+    let stored = &fx.lib.load_meeting(&id).unwrap().translations["en"];
+    let find = |id| stored.segments.iter().find(|s| s.segment_id == id).unwrap();
+    // The echo prefixes every piece; pieces were joined at their spaces.
+    assert_eq!(
+        find(130).text.replace(" es:", " "),
+        format!("es:{}", words.join(" "))
+    );
+    assert_eq!(find(131).text.matches('字').count(), 8_000);
+    assert_eq!(stored.segments.len(), meeting.segments.len());
+}
+
+#[test]
+fn splitting_is_deterministic_and_lossless() {
+    let text = "alpha beta gamma delta epsilon zeta eta theta";
+    let pieces = split_text(text, 12);
+    assert!(pieces.iter().all(|(p, _)| p.chars().count() <= 12));
+    let joined = pieces
+        .iter()
+        .enumerate()
+        .fold(String::new(), |mut acc, (i, (p, sp))| {
+            if i > 0 && *sp {
+                acc.push(' ');
+            }
+            acc.push_str(p);
+            acc
+        });
+    assert_eq!(joined, text);
+    assert_eq!(pieces, split_text(text, 12));
+    let long = "x".repeat(25);
+    let pieces = split_text(&long, 10);
+    assert_eq!(
+        pieces.iter().map(|(p, _)| p.len()).collect::<Vec<_>>(),
+        [10, 10, 5]
+    );
+    assert!(pieces.iter().all(|(_, spaced)| !spaced));
+    assert_eq!(split_text("short", 10), [("short".to_owned(), false)]);
+    // A space exactly at the limit.
+    assert_eq!(
+        split_text("0123456789 abc", 10),
+        [("0123456789".to_owned(), false), ("abc".to_owned(), true)]
+    );
+}
+
+#[test]
+fn a_transcript_edited_after_the_request_is_stale_before_anything_is_sent() {
+    let fx = Fixture::new();
+    let id = basic(&fx);
+    let job = enqueue(&fx, &id, "es").unwrap();
+    fx.lib
+        .write(|tx| {
+            tx.update_meeting(&id, |m| {
+                m.segments[0].text = "Edited after the request.".into();
+                Ok(())
+            })
+            .map(|_| ())
+        })
+        .unwrap();
+    let llm = Echo::new();
+    let (out, _lease) = run_job(&fx, &job, &llm);
+    assert_eq!(out.unwrap_err().code(), "stale_transcript");
+    assert_eq!(llm.inner.calls(), 0);
+    assert!(fx.lib.load_meeting(&id).unwrap().translations.is_empty());
+}
+
+type Edit = Box<dyn FnOnce(&mut Meeting) + Send>;
+
+/// Edits a segment while the provider works.
+struct Editing<'a> {
+    fx: &'a Fixture,
+    id: MeetingId,
+    inner: Echo,
+    edit: Mutex<Option<Edit>>,
+}
+
+impl LlmProvider for Editing<'_> {
+    fn id(&self) -> &str {
+        "fake"
+    }
+    fn model(&self) -> Option<&str> {
+        None
+    }
+    fn complete_json(&self, prompt: &str, schema: &Value, timeout: Duration) -> Result<Completion> {
+        if let Some(edit) = self.edit.lock().unwrap().take() {
+            self.fx
+                .lib
+                .write(|tx| {
+                    tx.update_meeting(&self.id, |m| {
+                        edit(m);
+                        Ok(())
+                    })
+                    .map(|_| ())
+                })
+                .unwrap();
+        }
+        self.inner.complete_json(prompt, schema, timeout)
+    }
+}
+
+#[test]
+fn a_transcript_replaced_during_inference_publishes_nothing_and_ends_the_job() {
+    let fx = Fixture::new();
+    let id = basic(&fx);
+    let job = enqueue(&fx, &id, "es").unwrap();
+    let provider = Editing {
+        fx: &fx,
+        id: id.clone(),
+        inner: Echo::new(),
+        edit: Mutex::new(Some(Box::new(|m| {
+            m.segments[1].text = "Reprocessed.".into()
+        }))),
+    };
+    let (out, lease) = run_job(&fx, &job, &provider);
+    // Caught by the dispatch gate's snapshot or by the publication's own
+    // fingerprint: either way it is `stale_transcript`, and nothing is stored.
+    let error = out.unwrap_err();
+    assert_eq!(error.code(), "stale_transcript");
+    assert!(fx.lib.load_meeting(&id).unwrap().translations.is_empty());
+    lease.fail_terminal(&fx.lib, error.to_string()).unwrap();
+    lease.release(&fx.lib).unwrap();
+    let queue = Queue::open(fx.lib.root()).unwrap();
+    let failed = queue.get(&job).unwrap();
+    assert_eq!(failed.state, JobState::Failed);
+    assert!(!failed.claimable_state(), "stale jobs are never retried");
+}
+
+#[test]
+fn publication_refuses_a_fingerprint_that_no_longer_matches() {
+    // The window the dispatch gate cannot see: the transcript changes after
+    // the last provider reply and before the commit.
+    struct EditAfterReply<'a>(Editing<'a>);
+    impl LlmProvider for EditAfterReply<'_> {
+        fn id(&self) -> &str {
+            "fake"
+        }
+        fn model(&self) -> Option<&str> {
+            None
+        }
+        fn complete_json(
+            &self,
+            prompt: &str,
+            schema: &Value,
+            timeout: Duration,
+        ) -> Result<Completion> {
+            let reply = self.0.inner.complete_json(prompt, schema, timeout);
+            if let Some(edit) = self.0.edit.lock().unwrap().take() {
+                self.0
+                    .fx
+                    .lib
+                    .write(|tx| {
+                        tx.update_meeting(&self.0.id, |m| {
+                            edit(m);
+                            Ok(())
+                        })
+                        .map(|_| ())
+                    })
+                    .unwrap();
+            }
+            reply
+        }
+    }
+    let fx = Fixture::new();
+    let id = basic(&fx);
+    let job = enqueue(&fx, &id, "es").unwrap();
+    let provider = EditAfterReply(Editing {
+        fx: &fx,
+        id: id.clone(),
+        inner: Echo::new(),
+        edit: Mutex::new(Some(Box::new(|m| m.segments[0].end += 1.0))),
+    });
+    let (out, _lease) = run_job(&fx, &job, &provider);
+    assert_eq!(out.unwrap_err().code(), "stale_transcript");
+    assert!(fx.lib.load_meeting(&id).unwrap().translations.is_empty());
+}
+
+#[test]
+fn a_translation_finished_before_reprocessing_is_cleared_by_its_reservation() {
+    for asr_only in [false, true] {
+        let fx = Fixture::new();
+        let id = basic(&fx);
+        let job = enqueue(&fx, &id, "es").unwrap();
+        let (out, lease) = run_job(&fx, &job, &Echo::new());
+        out.unwrap();
+        lease.release(&fx.lib).unwrap();
+        assert_eq!(fx.lib.load_meeting(&id).unwrap().translations.len(), 1);
+        fx.lib
+            .write(|tx| reserve_in(tx, &reprocess_input(&id, asr_only)))
+            .unwrap();
+        assert!(
+            fx.lib.load_meeting(&id).unwrap().translations.is_empty(),
+            "asr_only={asr_only}"
+        );
+    }
+}
+
+#[test]
+fn a_translation_still_running_when_reprocessing_reserves_publishes_nothing() {
+    for asr_only in [false, true] {
+        let fx = Fixture::new();
+        let id = basic(&fx);
+        let queued = enqueue(&fx, &id, "es").unwrap();
+        let running = enqueue(&fx, &id, "fr").unwrap();
+        let queue = Queue::open(fx.lib.root()).unwrap();
+        let lease = queue.claim(&fx.lib, &running, &fx.probe).unwrap().unwrap();
+        let input = parse_job_input(&lease.claimed_job().input).unwrap();
+        // The reprocess reservation fences both jobs and clears the field.
+        fx.lib
+            .write(|tx| reserve_in(tx, &reprocess_input(&id, asr_only)))
+            .unwrap();
+        for job in [&queued, &running] {
+            let j = queue.get(job).unwrap();
+            assert_eq!(j.state, JobState::Failed, "asr_only={asr_only}");
+            assert_eq!(
+                j.error.as_deref(),
+                Some(broscribe_core::queue::GENERATION_CANCELLED)
+            );
+            assert!(!j.claimable_state());
+        }
+        // The running one finishes its provider work, but its lease is gone.
+        let out = translate_published(
+            &fx.env(),
+            &[&Echo::new()],
+            &input,
+            DEFAULT_TIMEOUT,
+            Some(&lease),
+            None,
+        );
+        assert_eq!(out.unwrap_err().code(), "lease_lost");
+        assert!(fx.lib.load_meeting(&id).unwrap().translations.is_empty());
+    }
+}
+
+#[test]
+fn no_translation_is_requested_while_reprocessing_is_pending() {
+    let fx = Fixture::new();
+    let id = basic(&fx);
+    fx.lib
+        .write(|tx| reserve_in(tx, &reprocess_input(&id, false)))
+        .unwrap();
+    assert_eq!(
+        enqueue(&fx, &id, "es").unwrap_err().code(),
+        "library_busy",
+        "the transcript is about to be replaced"
+    );
+}
+
+#[test]
+fn cancelling_before_and_after_publication() {
+    let fx = Fixture::new();
+    let id = basic(&fx);
+    let queue = Queue::open(fx.lib.root()).unwrap();
+
+    // Before: the cancelled job's lease is fenced; nothing is published.
+    let job = enqueue(&fx, &id, "es").unwrap();
+    let lease = queue.claim(&fx.lib, &job, &fx.probe).unwrap().unwrap();
+    let run = lease.claimed_job().generation_run.clone().unwrap();
+    let input = parse_job_input(&lease.claimed_job().input).unwrap();
+    fx.lib
+        .write(|tx| queue.cancel_generation(tx, &job, &run))
+        .unwrap();
+    let out = translate_published(
+        &fx.env(),
+        &[&Echo::new()],
+        &input,
+        DEFAULT_TIMEOUT,
+        Some(&lease),
+        None,
+    );
+    assert_eq!(out.unwrap_err().code(), "lease_lost");
+    assert!(fx.lib.load_meeting(&id).unwrap().translations.is_empty());
+
+    // After: the receipt in the meeting makes the cancel a no-op error.
+    let job = enqueue(&fx, &id, "fr").unwrap();
+    let lease = queue.claim(&fx.lib, &job, &fx.probe).unwrap().unwrap();
+    let run = lease.claimed_job().generation_run.clone().unwrap();
+    let input = parse_job_input(&lease.claimed_job().input).unwrap();
+    translate_published(
+        &fx.env(),
+        &[&Echo::new()],
+        &input,
+        DEFAULT_TIMEOUT,
+        Some(&lease),
+        None,
+    )
+    .unwrap();
+    let err = fx
+        .lib
+        .write(|tx| queue.cancel_generation(tx, &job, &run))
+        .unwrap_err();
+    assert_eq!(err.code(), "generation_finished");
+    assert!(
+        fx.lib
+            .load_meeting(&id)
+            .unwrap()
+            .translations
+            .contains_key("fr")
+    );
+}
+
+#[test]
+fn the_user_can_cancel_a_queued_translation_and_edits_are_never_blocked_by_one() {
+    let fx = Fixture::new();
+    let id = basic(&fx);
+    let job = enqueue(&fx, &id, "es").unwrap();
+    // One reservation per (meeting, language); another language is separate.
+    assert_eq!(enqueue(&fx, &id, "es").unwrap_err().code(), "library_busy");
+    enqueue(&fx, &id, "de").unwrap();
+    let queue = Queue::open(fx.lib.root()).unwrap();
+    let meeting = fx.lib.load_meeting(&id).unwrap();
+    queue.check_meeting_idle(&meeting).unwrap();
+    let run = queue.get(&job).unwrap().generation_run.unwrap();
+    fx.lib
+        .write(|tx| queue.cancel_generation(tx, &job, &run))
+        .unwrap();
+    assert_eq!(
+        queue.get(&job).unwrap().error.as_deref(),
+        Some(broscribe_core::queue::GENERATION_CANCELLED)
+    );
+    assert!(crate::worker::WORKER_KINDS.contains(&KIND));
+}
+
+#[test]
+fn invalid_languages_and_empty_transcripts_are_refused_at_the_request() {
+    let fx = Fixture::new();
+    let id = basic(&fx);
+    for bad in ["", "-h", "--to", "pt_BR", "klingon-"] {
+        assert_eq!(
+            enqueue(&fx, &id, bad).unwrap_err().code(),
+            "invalid_input",
+            "{bad:?}"
+        );
+    }
+    let empty = add_meeting(&fx, vec![seg(0, Some(1), 0.0, "  ")]);
+    assert_eq!(
+        enqueue(&fx, &empty, "es").unwrap_err().code(),
+        "invalid_input"
+    );
+    assert!(
+        Queue::open(fx.lib.root())
+            .unwrap()
+            .list(KIND)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+fn consented_http() -> ProviderConfig {
+    ProviderConfig {
+        enabled: true,
+        consented_at: Some(schema::now()),
+        model: Some("synthetic-model".into()),
+        base_url: Some("http://127.0.0.1:9/v1".into()),
+    }
+}
+
+#[test]
+fn the_default_provider_is_resolved_once_and_pinned() {
+    let registry = ProviderRegistry::builtin().unwrap();
+    let mut config = Config::default();
+    assert!(resolve_destination(&config, &registry).is_err());
+    config
+        .providers
+        .insert("openai-http".into(), consented_http());
+    config.auto_enrich = AutoEnrich::Off;
+    let dest = resolve_destination(&config, &registry).unwrap();
+    assert_eq!(dest.provider, "openai-http");
+    assert_eq!(dest.model.as_deref(), Some("synthetic-model"));
+    assert!(dest.label.contains("127.0.0.1"), "{}", dest.label);
+    assert!(!dest.confirmation.is_empty());
+    // The confirmation binds this provider alone.
+    let (_, only) = llm_confirmation(&config, &registry, Some("openai-http")).unwrap();
+    assert_eq!(dest.confirmation, only);
+}
+
+#[test]
+fn a_queued_job_checks_consent_when_it_starts() {
+    let fx = Fixture::new();
+    let id = basic(&fx);
+    let secrets = broscribe_platform::fakes::FakeSecretStore::default();
+    let meeting = fx.lib.load_meeting(&id).unwrap();
+    let input = |confirmation: Option<&str>| {
+        json!({
+            "meeting_id": id, "lang": "es", "provider": "openai-http",
+            "source_fingerprint": source_fingerprint(&meeting),
+            "provider_confirmation": confirmation,
+        })
+    };
+    // No provider is enabled: nothing is sent or stored.
+    let err =
+        run_translate_job(&fx.env(), &input(Some("x")), &fx.input, &secrets, None).unwrap_err();
+    assert_eq!(err.code(), "consent_required");
+    let mut config = Config::default();
+    config
+        .providers
+        .insert("openai-http".into(), consented_http());
+    config.save(&fx.input).unwrap();
+    // A job without a confirmed destination, or with a changed one, is a
+    // terminal `consent_required`.
+    for confirmation in [None, Some("stale-destination")] {
+        let err = run_translate_job(&fx.env(), &input(confirmation), &fx.input, &secrets, None)
+            .unwrap_err();
+        assert_eq!(err.code(), "consent_required", "{confirmation:?}");
+    }
+    assert!(fx.lib.load_meeting(&id).unwrap().translations.is_empty());
+    for bad in [
+        json!({"meeting_id": id, "lang": "pt_BR", "provider": "p", "source_fingerprint": "x"}),
+        json!({"meeting_id": id, "lang": "pt-br", "provider": "p", "source_fingerprint": "x"}),
+        json!({"meeting_id": id, "lang": "es", "provider": "p", "source_fingerprint": ""}),
+        json!({"meeting_id": id, "lang": "es", "source_fingerprint": "x"}),
+    ] {
+        assert_eq!(parse_job_input(&bad).unwrap_err().code(), "invalid_input");
+    }
+}
+
+#[test]
+fn a_run_needs_exactly_one_provider() {
+    let fx = Fixture::new();
+    let id = basic(&fx);
+    let job = enqueue(&fx, &id, "es").unwrap();
+    let queue = Queue::open(fx.lib.root()).unwrap();
+    let lease = queue.claim(&fx.lib, &job, &fx.probe).unwrap().unwrap();
+    let input = parse_job_input(&lease.claimed_job().input).unwrap();
+    let (a, b) = (Echo::new(), Echo::new());
+    for providers in [&[][..], &[&a as &dyn LlmProvider, &b][..]] {
+        let err = translate_published(
+            &fx.env(),
+            providers,
+            &input,
+            DEFAULT_TIMEOUT,
+            Some(&lease),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "invalid_input");
+    }
+}
+
+#[test]
+fn a_reply_that_misses_a_segment_is_retried_then_fails() {
+    let fx = Fixture::new();
+    let id = basic(&fx);
+    let job = enqueue(&fx, &id, "es").unwrap();
+    let llm = FakeLlm::new("fake");
+    for _ in 0..2 {
+        llm.push_reply(json!({"segments": [{"id": 0, "text": "solo"}]}));
+    }
+    let (out, _lease) = run_job(&fx, &job, &llm);
+    assert!(out.is_err());
+    assert_eq!(llm.calls(), 2, "one retry on the same provider");
+    assert!(fx.lib.load_meeting(&id).unwrap().translations.is_empty());
+    // A good second reply recovers the chunk.
+    let id = basic(&fx);
+    let job = enqueue(&fx, &id, "es").unwrap();
+    let llm = FakeLlm::new("fake");
+    llm.push_reply(json!({"segments": []}));
+    llm.push_reply(json!({"segments": [
+        {"id": 0, "text": "a"}, {"id": 1, "text": "b"}, {"id": 2, "text": "c"}]}));
+    let (out, _lease) = run_job(&fx, &job, &llm);
+    assert_eq!(out.unwrap().attempts.len(), 2);
+    let t: &TranscriptTranslation = &fx.lib.load_meeting(&id).unwrap().translations["es"];
+    assert_eq!(t.segments.len(), 3);
+}

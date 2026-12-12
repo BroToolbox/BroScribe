@@ -36,6 +36,7 @@ pub mod schema;
 pub mod secret;
 pub mod templates;
 pub mod transcript;
+pub mod translation;
 
 pub use error::{Error, Result};
 pub use ids::{MeetingId, PersonId, SpeakerId};

@@ -93,6 +93,9 @@ pub const ENRICH_KIND: &str = "enrich";
 /// Queue kind of meeting-template jobs; the key is
 /// [`template_job_key`]`(meeting, template)`.
 pub const TEMPLATE_KIND: &str = "template";
+/// Queue kind of read-only transcript translation jobs; the key is
+/// [`translate_job_key`]`(meeting, lang)` with `lang` a normalized BCP-47 tag.
+pub const TRANSLATE_KIND: &str = "translate";
 /// Queue kind of the confirmation-samples job (the pipeline's worker runs
 /// it): it publishes a person's voiceprints and index row, never
 /// `meeting.json`.
@@ -130,7 +133,8 @@ pub const REVOKED: &str = "cancelled: its meeting or recording was deleted or di
 pub const GENERATION_CANCELLED: &str = "generation cancelled by the user";
 
 fn generation_run(kind: &str) -> Option<String> {
-    matches!(kind, ENRICH_KIND | TEMPLATE_KIND).then(|| format!("{:032x}", rand::random::<u128>()))
+    matches!(kind, ENRICH_KIND | TEMPLATE_KIND | TRANSLATE_KIND)
+        .then(|| format!("{:032x}", rand::random::<u128>()))
 }
 
 /// Lease token a revoked job keeps: matches no holder.
@@ -140,6 +144,13 @@ pub(crate) const REVOKED_TOKEN: &str = "revoked";
 /// reservation per meeting and template.
 pub fn template_job_key(meeting: &MeetingId, template_id: &str) -> String {
     format!("{meeting}/{template_id}")
+}
+
+/// The key of the translation job of `(meeting, lang)`: one reservation per
+/// meeting and normalized BCP-47 target language
+/// ([`crate::translation::normalize_lang`]).
+pub fn translate_job_key(meeting: &MeetingId, lang: &str) -> String {
+    format!("{meeting}/{lang}")
 }
 
 /// What a job does, for people: "Generating summary", "Running <template
@@ -159,6 +170,10 @@ pub fn kind_label(kind: &str, input: &serde_json::Value) -> String {
             text("template_name")
                 .or_else(|| text("template_id"))
                 .unwrap_or("template")
+        ),
+        TRANSLATE_KIND => format!(
+            "Translating to {}",
+            text("lang").unwrap_or("another language")
         ),
         IMPORT_KIND => "Importing and transcribing a recording".to_owned(),
         MANIFEST_KIND => "Importing meetings".to_owned(),
@@ -956,8 +971,9 @@ impl Queue {
     /// lease not renewed within [`Self::stale_after`]) restarts with this
     /// input and zero attempts; a `queued` or live `running` one is
     /// `library_busy`; without one a job is created. Enrichment
-    /// ([`ENRICH_KIND`], keyed by meeting) and templates ([`TEMPLATE_KIND`],
-    /// [`template_job_key`]) reserve their work this way, interactive and
+    /// ([`ENRICH_KIND`], keyed by meeting), templates ([`TEMPLATE_KIND`],
+    /// [`template_job_key`]) and translations ([`TRANSLATE_KIND`],
+    /// [`translate_job_key`]) reserve their work this way, interactive and
     /// queued runs alike.
     pub fn restart_finished(
         &self,
@@ -1187,6 +1203,10 @@ impl Queue {
         let at = now();
         match self.all_jobs()?.into_iter().find(|job| {
             !ignored.contains(&job.kind.as_str())
+                // A translation only reads the transcript and publishes
+                // against its enqueue-time fingerprint: an edit makes it
+                // fail as stale, so it never blocks one.
+                && job.kind != TRANSLATE_KIND
                 && job.is_active(at, stale_after)
                 && job_refers_to(job, meeting)
         }) {
@@ -1410,7 +1430,11 @@ impl Queue {
                 path.display(),
             )));
         }
-        if job.generation_run.is_none() && matches!(job.kind.as_str(), ENRICH_KIND | TEMPLATE_KIND)
+        if job.generation_run.is_none()
+            && matches!(
+                job.kind.as_str(),
+                ENRICH_KIND | TEMPLATE_KIND | TRANSLATE_KIND
+            )
         {
             // Jobs queued by previous versions have a stable creation time.
             // Every new request from this version replaces it with a token.
@@ -2205,8 +2229,10 @@ impl Queue {
     ) -> Result<()> {
         let _q = self.lock(QueueLock::DEFAULT_WAIT)?;
         let mut job = self.get(id)?;
-        if !matches!(job.kind.as_str(), ENRICH_KIND | TEMPLATE_KIND)
-            || job.generation_run.as_deref() != Some(expected_run)
+        if !matches!(
+            job.kind.as_str(),
+            ENRICH_KIND | TEMPLATE_KIND | TRANSLATE_KIND
+        ) || job.generation_run.as_deref() != Some(expected_run)
         {
             return Err(Error::Service {
                 code: "generation_changed",
@@ -2239,6 +2265,37 @@ impl Queue {
         }
         self.revoke_job(&mut job, GENERATION_CANCELLED)?;
         Ok(())
+    }
+
+    /// Cancels every translation job of `meeting` that has not finished
+    /// (queued, running or still retryable), as [`Self::cancel_generation`]
+    /// does for one: a holder's lease is fenced, so its publication finds the
+    /// lease lost. Used when reprocessing takes over the transcript. Jobs
+    /// that already published or finished are left as they are. Returns how
+    /// many were cancelled.
+    pub fn cancel_meeting_translations(
+        &self,
+        tx: &mut WriteTx<'_>,
+        meeting: &MeetingId,
+    ) -> Result<usize> {
+        let mut cancelled = 0;
+        for job in self.list(TRANSLATE_KIND)? {
+            if job.meeting_id().as_ref() != Some(meeting) {
+                continue;
+            }
+            let Some(run) = job.generation_run.as_deref() else {
+                continue;
+            };
+            match self.cancel_generation(tx, &job.id, run) {
+                Ok(()) => cancelled += 1,
+                Err(Error::Service {
+                    code: "generation_finished" | "generation_changed",
+                    ..
+                }) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(cancelled)
     }
 
     /// Revokes job `id` for good, under the queue lock: `failed` with
@@ -3409,6 +3466,7 @@ fn busy_error(kind: &str, key: &str) -> Error {
     let what = match kind {
         ENRICH_KIND => "an enrichment of this meeting".to_owned(),
         TEMPLATE_KIND => "this template for this meeting".to_owned(),
+        TRANSLATE_KIND => "a translation of this meeting into this language".to_owned(),
         other => format!("a {other} job for it"),
     };
     Error::LibraryBusy(format!(

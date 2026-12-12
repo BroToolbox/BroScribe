@@ -39,6 +39,7 @@ mod setup_final;
 pub mod template;
 #[cfg(test)]
 mod testutil;
+pub mod translate;
 pub mod vectors;
 pub mod worker;
 

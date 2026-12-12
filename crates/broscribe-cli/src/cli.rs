@@ -1835,6 +1835,10 @@ pub(crate) struct TranscriptArgs {
     /// Include word timings, track, text_sha256 and original_text in JSON output.
     #[arg(long)]
     pub words: bool,
+    /// Show the stored translation into this BCP-47 language (see `transcript
+    /// translate`); lines edited since are shown in the original language.
+    #[arg(long, value_name = "BCP47", conflicts_with = "find_stdin")]
+    pub translation: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -1889,6 +1893,20 @@ pub(crate) enum TranscriptCmd {
         /// or `{"restore":[{…}], "fence"?: {…}}`.
         #[arg(long)]
         spec_stdin: bool,
+    },
+    /// Translate the saved transcript into another language with the default
+    /// AI provider. Segment text goes to that provider (never names, notes or
+    /// audio); the transcript itself is not changed. Read the result with
+    /// `transcript <meeting> --translation <lang>`.
+    Translate {
+        /// Meeting ID (m-…).
+        meeting: String,
+        /// Target language: a BCP-47 tag such as pt-BR, es or zh-Hant.
+        #[arg(long, value_name = "BCP47")]
+        to: String,
+        /// Queue the translation for the background worker and return its job ID.
+        #[arg(long)]
+        queue: bool,
     },
     /// Split a merged speech turn at a word boundary into a new or existing speaker.
     #[command(group(ArgGroup::new("source").required(true).args(["segment", "spec_stdin"])))]
