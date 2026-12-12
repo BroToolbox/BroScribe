@@ -9,7 +9,7 @@ use broscribe_core::config::{Config, Profile, ProviderConfig};
 use broscribe_core::{Error, Library, Result};
 use broscribe_models::llm::{ProviderPurpose, ProviderRegistry};
 use broscribe_models::preflight::synthetic_fixture;
-use broscribe_models::text_embedding::MODEL2VEC_RUNTIME;
+use broscribe_models::text_embedding::RTEN_RUNTIME;
 use broscribe_models::{
     Health, ModelEntry, ModelMigration, ModelStore, PullOptions, PullOutcome, Registry, Role,
     SherpaProvider, SpeakerEmbedder, pull,
@@ -389,8 +389,8 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-/// `models use text_embedding <id>`: a registry text-embedding model of the
-/// model2vec runtime, or a text-embedding provider, checked as
+/// `models use text_embedding <id>`: `off`, a registry text-embedding model of
+/// the `rten` runtime, or a text-embedding provider, checked as
 /// `broscribe_pipeline::vectors::text_model` checks them. Nothing is loaded
 /// or sent; a provider is used only once enabled with consent.
 fn use_text_embedding(
@@ -402,6 +402,43 @@ fn use_text_embedding(
     id: &str,
     options: UseOptions<'_>,
 ) -> Result<()> {
+    use broscribe_pipeline::vectors::{
+        TEXT_EMBEDDING_OFF, admit_search, is_text_embedding_off, search_confirmation,
+    };
+
+    if id == TEXT_EMBEDDING_OFF {
+        let mut selected = config.clone();
+        selected.profile.text_embedding.clear();
+        let direct = search_confirmation(&selected, data_dir)?;
+        let expected = options.expect_search.unwrap_or(&direct);
+        let (_, previous) = Config::update(data_dir, |c| {
+            let previous = std::mem::take(&mut c.profile.text_embedding);
+            admit_search(c, data_dir, Some(expected))?;
+            Ok(previous)
+        })?;
+        let was_off = is_text_embedding_off(&previous);
+        let changed = !was_off;
+        let previous_label = if was_off {
+            TEXT_EMBEDDING_OFF
+        } else {
+            previous.as_str()
+        };
+        let value = json!({
+            "role": role_name(Role::TextEmbedding),
+            "id": TEXT_EMBEDDING_OFF,
+            "previous": previous_label,
+            "changed": changed,
+            "kind": "off",
+            "refresh_queued": 0,
+        });
+        return ctx.emit(value, |out| {
+            if changed {
+                writeln!(out, "text_embedding is now off (was {previous_label}).")
+            } else {
+                writeln!(out, "text_embedding is already off.")
+            }
+        });
+    }
     let local = registry.get(id);
     let installed = if let Some(entry) = local {
         if !entry.has_role(Role::TextEmbedding) {
@@ -409,7 +446,7 @@ fn use_text_embedding(
                 "model {id} is not a text-embedding model"
             )));
         }
-        if entry.runtime != MODEL2VEC_RUNTIME {
+        if entry.runtime != RTEN_RUNTIME {
             return Err(Error::Unsupported(format!(
                 "text-embedding runtime {} (model {id})",
                 entry.runtime
@@ -431,7 +468,6 @@ fn use_text_embedding(
         }
         None
     };
-    use broscribe_pipeline::vectors::{admit_search, search_confirmation};
 
     // A caller that displayed a choice supplies the grant it showed. A
     // direct CLI selection pins the grant from this command's initial read.
@@ -452,6 +488,11 @@ fn use_text_embedding(
         after_save();
     }
     let changed = previous != id;
+    let previous_label = if is_text_embedding_off(&previous) {
+        TEXT_EMBEDDING_OFF
+    } else {
+        previous.as_str()
+    };
     let enabled = installed.is_none().then(|| {
         selected
             .provider(id)
@@ -486,7 +527,7 @@ fn use_text_embedding(
     let mut value = json!({
         "role": role_name(Role::TextEmbedding),
         "id": id,
-        "previous": previous,
+        "previous": previous_label,
         "changed": changed,
         "kind": if installed.is_some() { "model" } else { "provider" },
         "refresh_queued": refresh_queued,
@@ -499,7 +540,7 @@ fn use_text_embedding(
     }
     ctx.emit(value, |out| {
         if changed {
-            writeln!(out, "text_embedding is now {id} (was {previous}).")?;
+            writeln!(out, "text_embedding is now {id} (was {previous_label}).")?;
         } else {
             writeln!(out, "text_embedding is already {id}.")?;
         }

@@ -6520,8 +6520,8 @@ mod tests {
         settings
             .update(cx, |this, _, cx| {
                 this.models.outcomes.insert(
-                    ("text_embedding".into(), "potion-base-8m".into()),
-                    outcome(Ok("Potion Base 8M is now used for search.".into())),
+                    ("text_embedding".into(), "bge-m3".into()),
+                    outcome(Ok("BGE-M3 is now used for search.".into())),
                 );
                 this.use_model(
                     "text_embedding".into(),

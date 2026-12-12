@@ -1,8 +1,9 @@
 //! Text embeddings (`text_embedding` role, plan M2 §3, §9.1–§9.2).
 //!
-//! - [`Model2VecEmbedder`]: local static embeddings with `model2vec-rs`, loaded
-//!   only from the pinned files of an installed registry model (no hub or
-//!   network access) and only on first use.
+//! - [`RtenTextEmbedder`]: local transformer text embeddings via pure-Rust
+//!   `rten` (memory-mapped weights and external `.onnx_data` files) and
+//!   `tokenizers`, loaded only from the pinned files of an installed registry
+//!   model (never from any hub) and only on first use.
 //! - [`HttpEmbedder`]: an `openai-compatible-http` provider's `/v1/embeddings`;
 //!   refused unless the provider is enabled with recorded consent.
 //! - [`FakeTextEmbedder`]: deterministic, counting fake for tests.
@@ -18,9 +19,13 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use broscribe_core::config::{ProviderConfig, validate_model_name};
 use broscribe_core::{Error, Result};
-use model2vec_rs::model::StaticModel;
+use rten::{Model as RtenModel, NodeId as RtenNodeId, ValueView as RtenValueView};
 use serde::Deserialize;
 use serde_json::json;
+use tokenizers::{
+    PaddingDirection, PaddingParams, PaddingStrategy, Tokenizer, TruncationParams,
+    TruncationStrategy,
+};
 
 use crate::adapters::l2_normalize;
 use crate::execution::ExecutionContext;
@@ -30,13 +35,15 @@ use crate::outbound::{OutboundProvider, RequestScope, dispatch, provider_dispatc
 use crate::registry::{ModelEntry, Role};
 use crate::store::{Health, ModelStore};
 
-/// Registry runtime of local static-embedding models.
-pub const MODEL2VEC_RUNTIME: &str = "model2vec";
-/// The files a model2vec model needs, by their URL's last segment.
-pub const MODEL2VEC_FILES: [&str; 3] = ["model.safetensors", "tokenizer.json", "config.json"];
+/// Registry runtime of local `rten` ONNX text-embedding models.
+pub const RTEN_RUNTIME: &str = "rten";
 /// Token limit per text when the registry entry sets no `max_length`.
 const DEFAULT_MAX_LENGTH: usize = 512;
-/// Texts per model2vec batch and per HTTP request.
+const MAX_TOKEN_LIMIT: usize = 8192;
+/// Micro-batch size when the registry entry sets no `batch_size`.
+const DEFAULT_LOCAL_BATCH: usize = 16;
+const MAX_LOCAL_BATCH: usize = 256;
+/// Texts per HTTP request batch.
 const BATCH: usize = 64;
 /// Endpoint appended to an HTTP provider's base URL (which includes `/v1`).
 pub const EMBEDDINGS_ENDPOINT: &str = "embeddings";
@@ -50,12 +57,30 @@ pub trait TextEmbedder: Send + Sync {
     /// remote provider. Vectors are only compared within one key.
     fn model_key(&self) -> &str;
 
-    /// One L2-normalised vector per text, in order.
+    /// One L2-normalised vector per text, in order (for documents/passages).
     fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>>;
 
     /// Embeds texts from the given request and source revision.
     fn embed_scoped(&self, texts: &[String], scope: &RequestScope<'_>) -> Result<Vec<Vec<f32>>> {
         dispatch(None, None, scope, || self.embed(texts))
+    }
+
+    /// One L2-normalised vector for a search query (asymmetric models such as
+    /// E5 apply their query prefix here).
+    fn embed_query(&self, query: &str) -> Result<Vec<f32>> {
+        self.embed(&[query.to_owned()])?
+            .into_iter()
+            .next()
+            .ok_or_else(|| Error::Inference("the text model returned no vector".into()))
+    }
+
+    /// Embeds a search query under `scope`. Defaults to `embed_scoped` so
+    /// remote HTTP embedders keep full outbound consent enforcement.
+    fn embed_query_scoped(&self, query: &str, scope: &RequestScope<'_>) -> Result<Vec<f32>> {
+        self.embed_scoped(&[query.to_owned()], scope)?
+            .into_iter()
+            .next()
+            .ok_or_else(|| Error::Inference("the text model returned no vector".into()))
     }
 }
 
@@ -112,36 +137,113 @@ fn load_once<'a, T>(
     Ok(cell.get_or_init(|| v))
 }
 
-/// Local model2vec static embeddings.
-pub struct Model2VecEmbedder {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pooling {
+    Mean,
+    Cls,
+}
+
+struct LoadedRten {
+    model: RtenModel,
+    tokenizer: Tokenizer,
+    input_ids: RtenNodeId,
+    attention_mask: RtenNodeId,
+    token_type_ids: Option<RtenNodeId>,
+    output: RtenNodeId,
+}
+
+/// Local transformer text embeddings via `rten` and Hugging Face `tokenizers`.
+pub struct RtenTextEmbedder {
     id: String,
     dir: PathBuf,
+    model_file: String,
+    pooling: Pooling,
     max_length: usize,
-    model: OnceLock<StaticModel>,
+    batch_size: usize,
+    query_prefix: String,
+    passage_prefix: String,
+    loaded: OnceLock<LoadedRten>,
     /// Serializes the first load (see [`load_once`]).
     loading: Mutex<()>,
 }
 
-impl Model2VecEmbedder {
-    /// Checks that `entry` is an installed model2vec text-embedding model with
-    /// the three pinned files; the files are read on the first [`embed`].
-    ///
-    /// [`embed`]: TextEmbedder::embed
+fn positive_usize_param(
+    entry: &ModelEntry,
+    key: &str,
+    default: usize,
+    max: usize,
+) -> Result<usize> {
+    match entry.param_i64(key)? {
+        None => Ok(default),
+        Some(n) => usize::try_from(n)
+            .ok()
+            .filter(|v| (1..=max).contains(v))
+            .ok_or_else(|| {
+                Error::InvalidInput(format!(
+                    "model {}: parameter `{key}` must be in 1..={max}",
+                    entry.id
+                ))
+            }),
+    }
+}
+
+impl RtenTextEmbedder {
+    /// Checks that `entry` is an installed `rten` text-embedding model with
+    /// valid pooling parameters and pinned model/tokenizer files; files are
+    /// mapped lazily on the first embed call.
     pub fn new(entry: &ModelEntry, store: &ModelStore) -> Result<Self> {
-        if entry.runtime != MODEL2VEC_RUNTIME || !entry.has_role(Role::TextEmbedding) {
+        if entry.runtime != RTEN_RUNTIME || !entry.has_role(Role::TextEmbedding) {
             return Err(Error::InvalidInput(format!(
-                "model {} is not a {MODEL2VEC_RUNTIME} text-embedding model",
+                "model {} is not a {RTEN_RUNTIME} text-embedding model",
                 entry.id
             )));
         }
-        for name in MODEL2VEC_FILES {
-            if !entry.files.iter().any(|f| f.file_name() == name) {
+        let model_file = entry.param_str("model")?.unwrap_or("model.onnx");
+        if model_file.is_empty() || !entry.files.iter().any(|f| f.file_name() == model_file) {
+            return Err(Error::InvalidInput(format!(
+                "model {} does not list {model_file}",
+                entry.id
+            )));
+        }
+        if !entry
+            .files
+            .iter()
+            .any(|f| f.file_name() == "tokenizer.json")
+        {
+            return Err(Error::InvalidInput(format!(
+                "model {} does not list tokenizer.json",
+                entry.id
+            )));
+        }
+        let pooling = match entry.param_str("pooling")? {
+            Some("mean") => Pooling::Mean,
+            Some("cls") => Pooling::Cls,
+            Some(other) => {
                 return Err(Error::InvalidInput(format!(
-                    "model {} does not list {name}",
+                    "model {}: unsupported pooling mode `{other}` (expected \"mean\" or \"cls\")",
                     entry.id
                 )));
             }
-        }
+            None => {
+                return Err(Error::InvalidInput(format!(
+                    "model {}: parameter `pooling` must be \"mean\" or \"cls\"",
+                    entry.id
+                )));
+            }
+        };
+        let max_length =
+            positive_usize_param(entry, "max_length", DEFAULT_MAX_LENGTH, MAX_TOKEN_LIMIT)?;
+        let batch_size =
+            positive_usize_param(entry, "batch_size", DEFAULT_LOCAL_BATCH, MAX_LOCAL_BATCH)?;
+        let query_prefix = entry
+            .param_str("query_prefix")?
+            .unwrap_or_default()
+            .to_owned();
+        let passage_prefix = entry
+            .param_str("passage_prefix")?
+            .unwrap_or_default()
+            .to_owned();
+
         match store.doctor(entry, false)? {
             Health::Installed => {}
             Health::Missing => {
@@ -157,53 +259,255 @@ impl Model2VecEmbedder {
                 )));
             }
         }
-        let max_length = match entry.param_i64("max_length")? {
-            None => DEFAULT_MAX_LENGTH,
-            Some(n) => usize::try_from(n).ok().filter(|n| *n > 0).ok_or_else(|| {
-                Error::InvalidInput(format!(
-                    "model {}: parameter `max_length` must be positive",
-                    entry.id
-                ))
-            })?,
-        };
         Ok(Self {
             id: entry.id.clone(),
             dir: store.content_dir(entry)?,
+            model_file: model_file.to_owned(),
+            pooling,
             max_length,
-            model: OnceLock::new(),
+            batch_size,
+            query_prefix,
+            passage_prefix,
+            loaded: OnceLock::new(),
             loading: Mutex::new(()),
         })
     }
 
-    /// Loads the model from its pinned local files (once, even when several
-    /// threads embed at the same time).
-    fn model(&self) -> Result<&StaticModel> {
-        load_once(&self.model, &self.loading, || {
-            let read = |name: &str| {
-                let path = self.dir.join(name);
-                std::fs::read(&path).map_err(|e| Error::io_at(&path, e))
+    /// Loads the ONNX model and tokenizer once from verified local files.
+    fn loaded(&self) -> Result<&LoadedRten> {
+        load_once(&self.loaded, &self.loading, || {
+            let model_path = self.dir.join(&self.model_file);
+            // SAFETY: `model_path` and any external `.onnx_data` weights live
+            // inside `store.content_dir(entry)` and were verified by
+            // `store.doctor` when creating this embedder; completed model
+            // folders are never mutated in place (upgrades swap atomically via
+            // staging).
+            let model = unsafe { RtenModel::load_mmap(&model_path) }
+                .map_err(|e| Error::Inference(format!("loading {}: {e}", self.id)))?;
+            let input_ids = model
+                .node_id("input_ids")
+                .map_err(|e| Error::Inference(format!("model {}: {e}", self.id)))?;
+            let attention_mask = model
+                .node_id("attention_mask")
+                .map_err(|e| Error::Inference(format!("model {}: {e}", self.id)))?;
+            let token_type_ids = model.find_node("token_type_ids");
+            let output = *model
+                .output_ids()
+                .first()
+                .ok_or_else(|| Error::Inference(format!("model {} has no output node", self.id)))?;
+
+            let tokenizer_path = self.dir.join("tokenizer.json");
+            let mut tokenizer = Tokenizer::from_file(&tokenizer_path).map_err(|e| {
+                Error::Inference(format!(
+                    "loading {} tokenizer ({}): {e}",
+                    self.id,
+                    tokenizer_path.display()
+                ))
+            })?;
+            let (pad_id, pad_token) = if let Some(pad) = tokenizer.get_padding() {
+                (pad.pad_id, pad.pad_token.clone())
+            } else if let Some(id) = tokenizer.token_to_id("<pad>") {
+                (id, "<pad>".to_owned())
+            } else if let Some(id) = tokenizer.token_to_id("[PAD]") {
+                (id, "[PAD]".to_owned())
+            } else {
+                (0, "[PAD]".to_owned())
             };
-            let tokenizer = read("tokenizer.json")?;
-            let weights = read("model.safetensors")?;
-            let config = read("config.json")?;
-            StaticModel::from_bytes(tokenizer, weights, config, None)
-                .map_err(|e| Error::Inference(format!("loading {}: {e:#}", self.id)))
+            tokenizer
+                .with_truncation(Some(TruncationParams {
+                    max_length: self.max_length,
+                    strategy: TruncationStrategy::LongestFirst,
+                    ..Default::default()
+                }))
+                .map_err(|e| {
+                    Error::Inference(format!("configuring {} truncation: {e}", self.id))
+                })?;
+            tokenizer.with_padding(Some(PaddingParams {
+                strategy: PaddingStrategy::BatchLongest,
+                direction: PaddingDirection::Right,
+                pad_to_multiple_of: None,
+                pad_id,
+                pad_type_id: 0,
+                pad_token,
+            }));
+
+            Ok(LoadedRten {
+                model,
+                tokenizer,
+                input_ids,
+                attention_mask,
+                token_type_ids,
+                output,
+            })
         })
+    }
+
+    fn embed_with_prefix(
+        &self,
+        texts: &[String],
+        prefix: &str,
+        scope: Option<&RequestScope<'_>>,
+    ) -> Result<Vec<Vec<f32>>> {
+        if texts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let loaded = self.loaded()?;
+        let mut vectors = Vec::with_capacity(texts.len());
+        let mut prefixed: Vec<String> = Vec::new();
+
+        for chunk in texts.chunks(self.batch_size) {
+            if let Some(scope) = scope {
+                scope.check_cancelled()?;
+            }
+            let batch_refs: Vec<&str> = if prefix.is_empty() {
+                chunk.iter().map(String::as_str).collect()
+            } else {
+                prefixed.clear();
+                prefixed.extend(chunk.iter().map(|s| format!("{prefix}{s}")));
+                prefixed.iter().map(String::as_str).collect()
+            };
+            let encodings = loaded
+                .tokenizer
+                .encode_batch(batch_refs, true)
+                .map_err(|e| Error::Inference(format!("tokenizing for {}: {e}", self.id)))?;
+            let batch_len = encodings.len();
+            let seq_len = encodings.first().map_or(0, |enc| enc.get_ids().len());
+            if batch_len != chunk.len() || seq_len == 0 {
+                return Err(Error::Inference(format!(
+                    "tokenizer for {} produced unexpected batch {batch_len} x {seq_len}",
+                    self.id
+                )));
+            }
+
+            let mut input_ids = Vec::with_capacity(batch_len * seq_len);
+            let mut attention_mask = Vec::with_capacity(batch_len * seq_len);
+            for enc in &encodings {
+                if enc.get_ids().len() != seq_len || enc.get_attention_mask().len() != seq_len {
+                    return Err(Error::Inference(format!(
+                        "tokenizer for {} produced uneven sequence lengths",
+                        self.id
+                    )));
+                }
+                for &id in enc.get_ids() {
+                    input_ids.push(i32::try_from(id).map_err(|_| {
+                        Error::Inference(format!("token ID {id} overflows i32 for {}", self.id))
+                    })?);
+                }
+                for &mask in enc.get_attention_mask() {
+                    attention_mask.push(i32::try_from(mask).map_err(|_| {
+                        Error::Inference(format!(
+                            "attention mask {mask} overflows i32 for {}",
+                            self.id
+                        ))
+                    })?);
+                }
+            }
+
+            let view_err =
+                |e| Error::Inference(format!("building input tensor for {}: {e}", self.id));
+            let token_type_ids = loaded
+                .token_type_ids
+                .map(|_| vec![0_i32; batch_len * seq_len]);
+            let mut inputs = vec![
+                (
+                    loaded.input_ids,
+                    RtenValueView::from_shape([batch_len, seq_len], &input_ids)
+                        .map_err(view_err)?
+                        .into(),
+                ),
+                (
+                    loaded.attention_mask,
+                    RtenValueView::from_shape([batch_len, seq_len], &attention_mask)
+                        .map_err(view_err)?
+                        .into(),
+                ),
+            ];
+            if let (Some(tt_node), Some(tt_buf)) = (loaded.token_type_ids, token_type_ids.as_ref())
+            {
+                inputs.push((
+                    tt_node,
+                    RtenValueView::from_shape([batch_len, seq_len], tt_buf)
+                        .map_err(view_err)?
+                        .into(),
+                ));
+            }
+
+            let [output] = loaded
+                .model
+                .run_n(inputs, [loaded.output], None)
+                .map_err(|e| Error::Inference(format!("running {}: {e}", self.id)))?;
+            let ([out_b, out_l, hidden], data) = output
+                .into_shape_vec::<f32, 3>()
+                .map_err(|e| Error::Inference(format!("reading {} output: {e}", self.id)))?;
+            if out_b != batch_len || out_l != seq_len || hidden == 0 {
+                return Err(Error::Inference(format!(
+                    "model {} returned shape [{out_b}, {out_l}, {hidden}] for [{batch_len}, {seq_len}]",
+                    self.id
+                )));
+            }
+
+            for row in 0..batch_len {
+                let mut pooled = vec![0.0_f32; hidden];
+                match self.pooling {
+                    Pooling::Cls => {
+                        let base = row * seq_len * hidden;
+                        pooled.copy_from_slice(&data[base..base + hidden]);
+                    }
+                    Pooling::Mean => {
+                        let mut mask_sum = 0.0_f32;
+                        for tok in 0..seq_len {
+                            let m = attention_mask[row * seq_len + tok] as f32;
+                            if m != 0.0 {
+                                mask_sum += m;
+                                let base = (row * seq_len + tok) * hidden;
+                                for (dst, &src) in pooled.iter_mut().zip(&data[base..base + hidden])
+                                {
+                                    *dst += src * m;
+                                }
+                            }
+                        }
+                        let denom = mask_sum.max(1e-9);
+                        for v in &mut pooled {
+                            *v /= denom;
+                        }
+                    }
+                }
+                vectors.push(pooled);
+            }
+        }
+        finish(&self.id, texts.len(), vectors)
     }
 }
 
-impl TextEmbedder for Model2VecEmbedder {
+impl TextEmbedder for RtenTextEmbedder {
     fn model_key(&self) -> &str {
         &self.id
     }
 
     fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
-        if texts.is_empty() {
-            return Ok(Vec::new());
-        }
-        let model = self.model()?;
-        let vectors = model.encode_with_args(texts, Some(self.max_length), BATCH);
-        finish(&self.id, texts.len(), vectors)
+        self.embed_with_prefix(texts, &self.passage_prefix, None)
+    }
+
+    fn embed_scoped(&self, texts: &[String], scope: &RequestScope<'_>) -> Result<Vec<Vec<f32>>> {
+        dispatch(None, None, scope, || {
+            self.embed_with_prefix(texts, &self.passage_prefix, Some(scope))
+        })
+    }
+
+    fn embed_query(&self, query: &str) -> Result<Vec<f32>> {
+        self.embed_with_prefix(&[query.to_owned()], &self.query_prefix, None)?
+            .into_iter()
+            .next()
+            .ok_or_else(|| Error::Inference("the text model returned no vector".into()))
+    }
+
+    fn embed_query_scoped(&self, query: &str, scope: &RequestScope<'_>) -> Result<Vec<f32>> {
+        dispatch(None, None, scope, || {
+            self.embed_with_prefix(&[query.to_owned()], &self.query_prefix, Some(scope))
+        })?
+        .into_iter()
+        .next()
+        .ok_or_else(|| Error::Inference("the text model returned no vector".into()))
     }
 }
 
@@ -611,35 +915,100 @@ mod tests {
     }
 
     #[test]
-    fn registry_lists_the_pinned_model2vec_files() {
+    fn registry_lists_the_pinned_rten_text_embeddings() {
         let r = Registry::builtin().unwrap();
-        let m = r.get("potion-multilingual-128m").unwrap();
-        assert_eq!(m.runtime, MODEL2VEC_RUNTIME);
-        assert_eq!(m.roles, [Role::TextEmbedding]);
-        let names: Vec<&str> = m.files.iter().map(|f| f.file_name()).collect();
-        assert_eq!(names, MODEL2VEC_FILES);
-        for f in &m.files {
-            assert!(f.url.starts_with(
-                "https://huggingface.co/minishlab/potion-multilingual-128M/resolve/73908c3438cf03b6a01bcb9611d62b23d0726f08/"
-            ));
-            assert!(!f.archive);
-        }
+
+        let e5 = r.get("multilingual-e5-small").unwrap();
+        assert_eq!(e5.runtime, RTEN_RUNTIME);
+        assert_eq!(e5.roles, [Role::TextEmbedding]);
+        assert_eq!(e5.license, "MIT");
+        assert!(e5.license_verified);
+        assert_eq!(e5.param_str("pooling").unwrap(), Some("mean"));
+        assert_eq!(e5.param_str("query_prefix").unwrap(), Some("query: "));
+        assert_eq!(e5.param_str("passage_prefix").unwrap(), Some("passage: "));
+        let names: Vec<&str> = e5.files.iter().map(|f| f.file_name()).collect();
+        assert_eq!(names, ["model_quantized.onnx", "tokenizer.json"]);
+        assert!(e5.files.iter().all(|f| !f.archive));
+
+        let bge = r.get("bge-m3").unwrap();
+        assert_eq!(bge.runtime, RTEN_RUNTIME);
+        assert_eq!(bge.roles, [Role::TextEmbedding]);
+        assert_eq!(bge.license, "MIT");
+        assert!(bge.license_verified);
+        assert_eq!(bge.param_str("pooling").unwrap(), Some("cls"));
+        let bge_names: Vec<&str> = bge.files.iter().map(|f| f.file_name()).collect();
+        assert_eq!(
+            bge_names,
+            ["model.onnx", "model.onnx_data", "tokenizer.json"]
+        );
+        assert!(bge.files.iter().all(|f| !f.archive));
     }
 
     #[test]
-    fn model2vec_refuses_a_missing_install() {
+    fn rten_validates_entry_params_and_refuses_missing_install() {
         let dir = tempfile::tempdir().unwrap();
+        let store = ModelStore::new(dir.path());
         let r = Registry::builtin().unwrap();
-        let m = r.get("potion-multilingual-128m").unwrap();
-        let err = Model2VecEmbedder::new(m, &ModelStore::new(dir.path()))
-            .err()
-            .unwrap();
+        let e5 = r.get("multilingual-e5-small").unwrap();
+        let err = RtenTextEmbedder::new(e5, &store).err().unwrap();
         assert_eq!(err.code(), "model_missing");
+
         let vad = r.get("silero-vad").unwrap();
-        let err = Model2VecEmbedder::new(vad, &ModelStore::new(dir.path()))
-            .err()
-            .unwrap();
-        assert_eq!(err.code(), "invalid_input");
+        assert_eq!(
+            RtenTextEmbedder::new(vad, &store).err().unwrap().code(),
+            "invalid_input"
+        );
+
+        let mut bad_model_file = e5.clone();
+        bad_model_file
+            .params
+            .insert("model".into(), toml::Value::String("missing.onnx".into()));
+        assert_eq!(
+            RtenTextEmbedder::new(&bad_model_file, &store)
+                .err()
+                .unwrap()
+                .code(),
+            "invalid_input"
+        );
+
+        let mut no_tok = e5.clone();
+        no_tok.files.pop();
+        assert_eq!(
+            RtenTextEmbedder::new(&no_tok, &store).err().unwrap().code(),
+            "invalid_input"
+        );
+
+        let mut bad_pooling = e5.clone();
+        bad_pooling
+            .params
+            .insert("pooling".into(), toml::Value::String("max".into()));
+        assert_eq!(
+            RtenTextEmbedder::new(&bad_pooling, &store)
+                .err()
+                .unwrap()
+                .code(),
+            "invalid_input"
+        );
+
+        let mut missing_pooling = e5.clone();
+        missing_pooling.params.remove("pooling");
+        assert_eq!(
+            RtenTextEmbedder::new(&missing_pooling, &store)
+                .err()
+                .unwrap()
+                .code(),
+            "invalid_input"
+        );
+
+        for (key, bad_val) in [("max_length", 0), ("batch_size", 0), ("batch_size", 1024)] {
+            let mut bad = e5.clone();
+            bad.params.insert(key.into(), toml::Value::Integer(bad_val));
+            assert_eq!(
+                RtenTextEmbedder::new(&bad, &store).err().unwrap().code(),
+                "invalid_input",
+                "key={key} val={bad_val}"
+            );
+        }
     }
 
     fn http_entry() -> ProviderEntry {
@@ -714,28 +1083,73 @@ mod tests {
         assert!(HttpEmbedder::new(&entry, &config, None, &x).is_err());
     }
 
-    /// Real model: `BROSCRIBE_TEXT_MODEL_DIR` holds `model.safetensors`,
-    /// `tokenizer.json` and `config.json` of potion-multilingual-128M.
-    #[test]
-    #[ignore = "needs the downloaded potion-multilingual-128M files"]
-    fn real_model2vec_embeds_multilingual_text() {
-        let dir = PathBuf::from(std::env::var("BROSCRIBE_TEXT_MODEL_DIR").unwrap());
-        let e = Model2VecEmbedder {
-            id: "potion-multilingual-128m".into(),
-            dir,
-            max_length: DEFAULT_MAX_LENGTH,
-            model: OnceLock::new(),
-            loading: Mutex::new(()),
+    fn install_real_rten_model<'a>(
+        registry: &'a Registry,
+        id: &str,
+        data: &std::path::Path,
+        mirror_subdir: &str,
+    ) -> (&'a ModelEntry, ModelStore) {
+        let entry = registry.require(id).unwrap();
+        let mirror = std::env::var_os("BROSCRIBE_RTEN_MIRROR")
+            .map(|root| PathBuf::from(root).join(mirror_subdir))
+            .filter(|dir| dir.is_dir());
+        let opts = crate::PullOptions {
+            mirror,
+            ..Default::default()
         };
-        let texts = vec![
-            "The budget was approved.".to_owned(),
-            "O orçamento foi aprovado.".to_owned(),
-            "My cat sleeps on the sofa.".to_owned(),
+        let execution = ExecutionContext::new(
+            broscribe_platform_native::NativePlatform::process_tree_control(),
+            broscribe_platform_native::NativePlatform::trust_store(),
+        );
+        crate::pull(entry, data, &opts, &mut |_, _| {}, &execution).unwrap();
+        let store = ModelStore::new(data);
+        assert_eq!(store.doctor(entry, true).unwrap(), Health::Installed);
+        (entry, store)
+    }
+
+    fn assert_real_rten_multilingual_retrieval(id: &str, mirror_subdir: &str, expected_dim: usize) {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Registry::builtin().unwrap();
+        let (entry, store) = install_real_rten_model(&registry, id, dir.path(), mirror_subdir);
+        let embedder = RtenTextEmbedder::new(entry, &store).unwrap();
+
+        let passages = vec![
+            "We captured CoreAudio loopback audio at 48 kHz mono without mixing tracks.".to_owned(),
+            "O orçamento do escritório em Belo Horizonte foi aprovado hoje.".to_owned(),
+            "Pour le client à Paris, la mise en production aura lieu en novembre.".to_owned(),
         ];
-        let v = e.embed(&texts).unwrap();
-        assert_eq!(v.len(), 3);
-        assert_eq!(v[0].len(), 256);
-        assert!(dot(&v[0], &v[1]) > dot(&v[0], &v[2]));
+        let p_vecs = embedder.embed(&passages).unwrap();
+        assert_eq!(p_vecs.len(), 3);
+        assert!(p_vecs.iter().all(|v| v.len() == expected_dim));
+        for v in &p_vecs {
+            assert!((dot(v, v) - 1.0).abs() < 1e-4);
+        }
+
+        let q_pt = embedder
+            .embed_query("Qual foi o orçamento aprovado em Belo Horizonte?")
+            .unwrap();
+        assert_eq!(q_pt.len(), expected_dim);
+        assert!(dot(&q_pt, &p_vecs[1]) > dot(&q_pt, &p_vecs[0]));
+        assert!(dot(&q_pt, &p_vecs[1]) > dot(&q_pt, &p_vecs[2]));
+
+        let q_fr = embedder
+            .embed_query("When is the production launch for Paris?")
+            .unwrap();
+        assert_eq!(q_fr.len(), expected_dim);
+        assert!(dot(&q_fr, &p_vecs[2]) > dot(&q_fr, &p_vecs[0]));
+        assert!(dot(&q_fr, &p_vecs[2]) > dot(&q_fr, &p_vecs[1]));
+    }
+
+    #[test]
+    #[ignore = "needs downloaded or mirrored multilingual-e5-small files (BROSCRIBE_RTEN_MIRROR)"]
+    fn real_multilingual_e5_small_embeds_and_retrieves() {
+        assert_real_rten_multilingual_retrieval("multilingual-e5-small", "e5", 384);
+    }
+
+    #[test]
+    #[ignore = "needs downloaded or mirrored bge-m3 files (BROSCRIBE_RTEN_MIRROR)"]
+    fn real_bge_m3_mmap_embeds_and_retrieves() {
+        assert_real_rten_multilingual_retrieval("bge-m3", "bge-m3-baai", 1024);
     }
 
     fn embeddings_config(base: &str, model: &str) -> ProviderConfig {
@@ -1053,6 +1467,7 @@ mod tests {
                 job: None,
                 publication: None,
                 approval: crate::outbound::SearchApproval::Bound(&confirmation),
+                cancelled: None,
             };
             started_tx.send(()).unwrap();
             let error = model
@@ -1420,6 +1835,72 @@ mod tests {
         assert_eq!(error.code(), "consent_required");
         let req = first.join().unwrap();
         assert!(req.contains("\"base64\""), "{req}");
+    }
+
+    #[test]
+    fn http_embedder_query_scoped_enforces_revoked_consent() {
+        use crate::outbound::Selection;
+        use broscribe_core::config::Config;
+
+        let profile = tempfile::tempdir().unwrap();
+        let entry = http_entry();
+        let base = serve_replies(vec![]);
+        let mut config = Config::default();
+        config.profile.text_embedding = entry.id.clone();
+        config
+            .providers
+            .insert(entry.id.clone(), embeddings_config(&base, "sample"));
+        config.save(profile.path()).unwrap();
+        let model = HttpEmbedder::new(
+            &entry,
+            config.provider(&entry.id).unwrap(),
+            None,
+            &system_ctx(),
+        )
+        .unwrap()
+        .with_outbound(
+            OutboundProvider::capture(
+                profile.path(),
+                &config,
+                &entry,
+                Selection::Search,
+                Some("sample"),
+            )
+            .unwrap(),
+        );
+        Config::update(profile.path(), |current| {
+            current.providers.get_mut(&entry.id).unwrap().enabled = false;
+            Ok(())
+        })
+        .unwrap();
+        let err = model
+            .embed_query_scoped("synthetic query", &RequestScope::Direct)
+            .unwrap_err();
+        assert_eq!(err.code(), "consent_required");
+    }
+
+    #[test]
+    fn request_scope_windows_cancellation_aborts_with_interrupted() {
+        use broscribe_core::Library;
+        use std::collections::HashMap;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let library = Library::open(tmp.path().join("library")).unwrap();
+        let revisions = HashMap::new();
+        let cancelled = AtomicBool::new(true);
+        let scope = RequestScope::Windows {
+            library: &library,
+            revisions: &revisions,
+            job: None,
+            publication: None,
+            approval: crate::outbound::SearchApproval::LocalOnly,
+            cancelled: Some(&cancelled),
+        };
+        let err = dispatch(None, None, &scope, || -> Result<()> {
+            panic!("cancelled window batch should not dispatch")
+        })
+        .unwrap_err();
+        assert_eq!(err.code(), "interrupted");
     }
 
     #[test]

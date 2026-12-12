@@ -922,7 +922,7 @@ impl Default for Profile {
             asr: "parakeet-tdt-0.6b-v3".into(),
             diarization: "pyannote-segmentation-3.0".into(),
             speaker_embedding: "nemo-titanet-large".into(),
-            text_embedding: "potion-multilingual-128m".into(),
+            text_embedding: "multilingual-e5-small".into(),
             llm: Vec::new(),
         }
     }
