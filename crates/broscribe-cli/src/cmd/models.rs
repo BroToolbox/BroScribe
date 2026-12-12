@@ -406,7 +406,7 @@ fn use_text_embedding(
         TEXT_EMBEDDING_OFF, admit_search, is_text_embedding_off, search_confirmation,
     };
 
-    if id == TEXT_EMBEDDING_OFF {
+    if id.trim().eq_ignore_ascii_case(TEXT_EMBEDDING_OFF) {
         let mut selected = config.clone();
         selected.profile.text_embedding.clear();
         let direct = search_confirmation(&selected, data_dir)?;

@@ -2767,16 +2767,24 @@ mod tests {
         // Even when a consented custom HTTP provider shares the retired ID
         // and a job explicitly requests the migrated ID, effective config wins.
         std::fs::write(
-            data_dir.join("providers.toml"),
+            data_dir.join("models.toml"),
             r#"
 [[provider]]
 id = "potion-multilingual-128m"
 name = "Shadowing Provider"
+vendor = "Synthetic"
 purpose = "text_embedding"
 runtime = "openai-compatible-http"
+endpoint = "embeddings"
 "#,
         )
         .unwrap();
+        assert!(
+            broscribe_models::llm::registry::ProviderRegistry::load(data_dir)
+                .unwrap()
+                .get("potion-multilingual-128m")
+                .is_some()
+        );
         Config::update(data_dir, |c| {
             c.providers.insert(
                 "potion-multilingual-128m".into(),
