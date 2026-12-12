@@ -511,7 +511,7 @@ fn deliver(text: &str, opts: &DeliveryOptions) -> Result<DeliveryOutcome> {
             CopyReason::TargetChanged,
             opts.keep_clipboard.then_some(before),
             check_pid,
-            Some(&rollback),
+            opts.keep_clipboard.then_some(&rollback),
         );
     }
     let written = write_clipboard(&pasteboard, &items, Some(before), Some(&rollback))?;

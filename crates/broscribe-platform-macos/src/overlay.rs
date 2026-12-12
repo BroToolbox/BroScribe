@@ -143,6 +143,7 @@ struct DictationPopup {
     content_size: Cell<NSSize>,
     applied_size: Cell<NSSize>,
     applied_top_inset: Cell<f64>,
+    superseded: Cell<bool>,
 }
 
 fn resolve_content_size(
@@ -179,7 +180,7 @@ fn restored_content_frame(
 
 impl Drop for DictationPopup {
     fn drop(&mut self) {
-        if MainThreadMarker::new().is_none() {
+        if self.superseded.get() || MainThreadMarker::new().is_none() {
             return;
         }
         let Some(panel) = self.panel.load() else {
@@ -376,9 +377,10 @@ impl RecordingOverlay for MacRecordingOverlay {
                 .rev()
                 .filter_map(RcWeak::upgrade)
                 .find(|existing| {
-                    existing.panel.load().is_some_and(|candidate| {
-                        Retained::as_ptr(&candidate) == Retained::as_ptr(&panel)
-                    })
+                    !existing.superseded.get()
+                        && existing.panel.load().is_some_and(|candidate| {
+                            Retained::as_ptr(&candidate) == Retained::as_ptr(&panel)
+                        })
                 })
                 .map(|existing| {
                     let content = resolve_content_size(
@@ -393,7 +395,8 @@ impl RecordingOverlay for MacRecordingOverlay {
                             existing.content_size.get().height,
                         ),
                     );
-                    // Ownership of this panel's notch clearance transfers to the new presentation.
+                    // Ownership of this panel's notch clearance transfers permanently.
+                    existing.superseded.set(true);
                     existing.applied_top_inset.set(0.0);
                     NSSize::new(content.0, content.1)
                 })
@@ -404,6 +407,7 @@ impl RecordingOverlay for MacRecordingOverlay {
             content_size: Cell::new(seeded_content.unwrap_or(frame_size)),
             applied_size: Cell::new(frame_size),
             applied_top_inset: Cell::new(0.0),
+            superseded: Cell::new(false),
         });
         {
             self.dictation_popups
@@ -413,7 +417,8 @@ impl RecordingOverlay for MacRecordingOverlay {
         popup.place(&panel, &screen, false);
         panel.orderFrontRegardless();
         Ok(observe_screens(move |mtm| {
-            if let Some(panel) = popup.panel.load()
+            if !popup.superseded.get()
+                && let Some(panel) = popup.panel.load()
                 && let Some(screen) = panel.screen().or_else(|| first_screen(mtm))
             {
                 popup.place(&panel, &screen, true);
@@ -436,9 +441,10 @@ impl RecordingOverlay for MacRecordingOverlay {
             .rev()
             .filter_map(RcWeak::upgrade)
             .find(|popup| {
-                popup.panel.load().is_some_and(|candidate| {
-                    Retained::as_ptr(&candidate) == Retained::as_ptr(&panel)
-                })
+                !popup.superseded.get()
+                    && popup.panel.load().is_some_and(|candidate| {
+                        Retained::as_ptr(&candidate) == Retained::as_ptr(&panel)
+                    })
             })
             .ok_or_else(|| unsupported("the dictation popup has not been presented"))?;
         let screen =
