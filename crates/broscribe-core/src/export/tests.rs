@@ -98,6 +98,8 @@ fn meeting() -> Meeting {
             },
         ],
         instructions: None,
+        template_id: None,
+        template_name: None,
     });
     m.template_results = vec![
         result(

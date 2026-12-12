@@ -204,6 +204,7 @@ fn valid_config_strategy() -> impl Strategy<Value = Config> {
             cfg.auto_enrich = auto_enrich;
             cfg.enrichment = EnrichmentConfig {
                 instructions: Some("Keep summary concise.".into()),
+                default_template: Some("one-on-one".into()),
             };
             cfg.templates = TemplatesConfig {
                 auto: vec!["one-on-one".into()],

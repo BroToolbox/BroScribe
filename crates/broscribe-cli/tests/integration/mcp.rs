@@ -121,6 +121,8 @@ fn seed(lib_dir: &Path) -> MeetingId {
         line_people: Default::default(),
         summary: "{{S1}} discussed pricing with {{S2}}.".into(),
         instructions: None,
+        template_id: None,
+        template_name: None,
         topics: vec!["pricing".into()],
         keywords: vec!["memo".into()],
         tags: vec!["decision".into()],
@@ -2408,6 +2410,11 @@ fn mcp_writes_share_cli_validation_and_persist_expected_changes() {
                 vec!["enrich", "instructions", "clear"],
             ),
             (
+                "set_default_summary_template",
+                json!({"template":null}),
+                vec!["enrich", "template", "clear"],
+            ),
+            (
                 "pull_model",
                 json!({"id":"missing-synthetic-model"}),
                 vec!["models", "pull", "missing-synthetic-model"],
@@ -2541,6 +2548,26 @@ fn mcp_writes_share_cli_validation_and_persist_expected_changes() {
         )
         .await;
         assert!(saved.to_string().contains(instructions));
+
+        ok(
+            &client,
+            "set_default_summary_template",
+            json!({"template":"meeting-notes"}),
+        )
+        .await;
+        let saved = same_cli(
+            &client,
+            &root,
+            "get_summary_instructions",
+            empty(),
+            &["enrich", "instructions", "show"],
+        )
+        .await;
+        assert!(
+            saved
+                .to_string()
+                .contains("\"default_template\":\"meeting-notes\"")
+        );
 
         ok(&client, "create_template", json!({"template_id":"synthetic","name":"Synthetic review","body":"Summarise the synthetic agenda."})).await;
         let original = same_cli(

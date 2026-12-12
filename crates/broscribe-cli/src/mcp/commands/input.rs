@@ -930,6 +930,13 @@ pub(super) struct TemplateAutoInput {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub(super) struct DefaultTemplateInput {
+    /// Template ID from list_templates; null for the standard summary.
+    pub(super) template: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub(super) struct InstructionsInput {
     /// Up to 4,000 chars (`""` clears).
     pub(super) instructions: String,

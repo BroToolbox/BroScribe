@@ -541,6 +541,7 @@ pub(crate) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<()> {
         Command::Enrich { action, args } => match action {
             None => enrich::run(ctx, args),
             Some(EnrichCmd::Instructions { action }) => enrich::instructions(ctx, action),
+            Some(EnrichCmd::Template { action }) => enrich::default_template(ctx, action),
             Some(EnrichCmd::Restore { meeting, expect }) => {
                 meeting_edits::restore(ctx, &meeting, None, expect)
             }

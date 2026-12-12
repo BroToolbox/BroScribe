@@ -787,6 +787,26 @@ pub(crate) struct EnrichArgs {
     /// argv); empty text means none. Without it the saved default applies.
     #[arg(long)]
     pub instructions_stdin: bool,
+    /// Template whose structure this run's summary follows (`templates
+    /// list`). Without it the saved default (`enrich template`) applies.
+    #[arg(long, value_name = "ID", conflicts_with = "no_template")]
+    pub template: Option<String>,
+    /// Write the standard summary for this run, ignoring the saved default
+    /// template.
+    #[arg(long)]
+    pub no_template: bool,
+}
+
+impl EnrichArgs {
+    /// The run's template choice: `""` for `--no-template` (the standard
+    /// summary), the ID for `--template`, `None` for the saved default.
+    pub fn template_choice(&self) -> Option<&str> {
+        if self.no_template {
+            Some("")
+        } else {
+            self.template.as_deref()
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -803,6 +823,24 @@ pub(crate) enum EnrichCmd {
         #[command(subcommand)]
         action: InstructionsCmd,
     },
+    /// The saved default template for summaries.
+    Template {
+        #[command(subcommand)]
+        action: DefaultTemplateCmd,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum DefaultTemplateCmd {
+    /// Print the saved default template.
+    Show,
+    /// Follow this template by default (`templates list`).
+    Set {
+        /// Template ID.
+        id: String,
+    },
+    /// Go back to the standard summary.
+    Clear,
 }
 
 #[derive(Debug, Subcommand)]
@@ -3896,6 +3934,11 @@ mod recording_args_tests {
             vec!["enrich", "instructions", "show"],
             vec!["enrich", "instructions", "set", "--stdin"],
             vec!["enrich", "instructions", "clear"],
+            vec!["enrich", "template", "show"],
+            vec!["enrich", "template", "set", "bant"],
+            vec!["enrich", "template", "clear"],
+            vec!["enrich", "m-0000a1", "--template", "bant", "--queue"],
+            vec!["enrich", "m-0000a1", "--no-template"],
             vec!["templates", "list"],
             vec!["templates", "list", "--meeting", "m-0000a1"],
             vec!["templates", "show", "bant"],
@@ -3940,6 +3983,8 @@ mod recording_args_tests {
         for bad in [
             vec!["enrich", "instructions", "set"],
             vec!["enrich", "instructions", "set", "Focus on risks"],
+            vec!["enrich", "template", "set"],
+            vec!["enrich", "m-0000a1", "--template", "bant", "--no-template"],
             vec!["templates", "new", "my-recap"],
             vec!["templates", "run", "m-0000a1", "bant", "--model", "m"],
             vec!["search", "x", "--in", "summary"],

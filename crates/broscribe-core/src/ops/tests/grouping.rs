@@ -359,6 +359,8 @@ fn shown_meeting() -> Meeting {
             stale: false,
         }],
         instructions: None,
+        template_id: None,
+        template_name: None,
     });
     m.template_results.push(schema::TemplateResult {
         template_id: "meeting-notes".into(),

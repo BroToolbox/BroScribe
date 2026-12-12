@@ -321,6 +321,8 @@ fn build_meeting(
                 stale: false,
             }],
             instructions: None,
+            template_id: None,
+            template_name: None,
         });
     }
     meeting

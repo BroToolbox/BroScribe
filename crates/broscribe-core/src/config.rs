@@ -185,11 +185,16 @@ pub struct EnrichmentConfig {
     /// the reply's schema. At most [`INSTRUCTIONS_MAX_CHARS`] characters.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
+    /// ID of the template whose structure the summary follows by default.
+    /// Independent of `[templates] auto`; `None` is the Standard summary. A
+    /// run falls back to Standard (with a note) when it no longer exists.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_template: Option<String>,
 }
 
 impl EnrichmentConfig {
     fn is_unset(&self) -> bool {
-        self.instructions.is_none()
+        self.instructions.is_none() && self.default_template.is_none()
     }
 }
 
@@ -1184,6 +1189,15 @@ impl Config {
         self.revision
     }
 
+    /// Drops every reference to template `id`: `[templates] auto` and the
+    /// default summary template.
+    pub fn forget_template(&mut self, id: &str) {
+        self.templates.auto.retain(|a| a != id);
+        if self.enrichment.default_template.as_deref() == Some(id) {
+            self.enrichment.default_template = None;
+        }
+    }
+
     /// Saves this snapshot as the next revision, under the data
     /// directory's config lock, only if `config.toml` is still at
     /// [`Config::revision()`]; `self` takes the new revision on success.
@@ -1720,6 +1734,34 @@ mod tests {
         assert_eq!(
             Config::load(dir.path()).unwrap_err().code(),
             "invalid_input"
+        );
+    }
+
+    #[test]
+    fn default_template_alone_survives_save_reload_and_is_forgotten_with_its_template() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.enrichment.default_template = Some("bant".into());
+        config.templates.auto = vec!["bant".into(), "other".into()];
+        config.save(dir.path()).unwrap();
+        let text = std::fs::read_to_string(dir.path().join("config.toml")).unwrap();
+        assert!(text.contains("default_template = \"bant\""), "{text}");
+
+        let mut config = Config::load(dir.path()).unwrap();
+        assert_eq!(config.enrichment.default_template.as_deref(), Some("bant"));
+        assert_eq!(config.enrichment.instructions, None);
+
+        config.forget_template("other");
+        assert_eq!(config.enrichment.default_template.as_deref(), Some("bant"));
+        config.forget_template("bant");
+        assert_eq!(config.enrichment.default_template, None);
+        assert!(config.templates.auto.is_empty());
+        config.save(dir.path()).unwrap();
+        let text = std::fs::read_to_string(dir.path().join("config.toml")).unwrap();
+        assert!(!text.contains("[enrichment]"), "{text}");
+        assert_eq!(
+            Config::load(dir.path()).unwrap().enrichment,
+            EnrichmentConfig::default()
         );
     }
 

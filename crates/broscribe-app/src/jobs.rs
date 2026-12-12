@@ -2305,7 +2305,7 @@ const OPERATIONS: &[(&str, &[&str])] = &[
     ("detect", &["status", "policy"]),
     ("diagnostics", &[]),
     ("doctor", &[]),
-    ("enrich", &["instructions"]),
+    ("enrich", &["instructions", "template"]),
     ("export", &[]),
     ("identity", &["calibrate", "re-resolve", "status"]),
     ("import", &[]),

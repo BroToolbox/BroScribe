@@ -1351,6 +1351,8 @@ mod tests {
                 },
             ],
             instructions: None,
+            template_id: None,
+            template_name: None,
         });
         m
     }
@@ -1580,6 +1582,8 @@ mod name_safety_tests {
                 stale: false,
             }],
             instructions: None,
+            template_id: None,
+            template_name: None,
         });
         m
     }

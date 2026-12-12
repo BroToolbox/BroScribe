@@ -3420,6 +3420,8 @@ mod tests {
                 decisions: vec![],
                 actions: vec![],
                 instructions: None,
+                template_id: None,
+                template_name: None,
             });
             tx.save_meeting(&m)?;
             index.upsert_meeting(tx, &m)

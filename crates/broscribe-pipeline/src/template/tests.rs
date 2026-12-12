@@ -469,7 +469,7 @@ fn one_reservation_per_meeting_and_template() {
     request("meddic").unwrap();
     // The enrichment of the meeting is a separate reservation.
     fx.lib
-        .write(|tx| crate::enrich::enqueue_enrich_request(tx, &id, None, None, None, None))
+        .write(|tx| crate::enrich::enqueue_enrich_request(tx, &id, None, None, None, None, None))
         .unwrap();
     assert_eq!(request("unknown").unwrap_err().code(), "not_found");
     assert_eq!(request("Bad Id").unwrap_err().code(), "invalid_input");

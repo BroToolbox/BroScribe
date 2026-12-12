@@ -102,13 +102,16 @@ fn saved_instructions_round_trip() {
     let tmp = tmp.path();
     seed(&tmp.join("lib"));
     let show = ["enrich", "instructions", "show"];
-    assert_eq!(ok(tmp, &show, ""), json!({ "instructions": null }));
+    assert_eq!(
+        ok(tmp, &show, ""),
+        json!({ "instructions": null, "default_template": null })
+    );
 
     let set = ["enrich", "instructions", "set", "--stdin"];
     let saved = ok(tmp, &set, "Focus on budget risks.\nKeep it short.\n\n");
     assert_eq!(
         saved,
-        json!({ "instructions": "Focus on budget risks.\nKeep it short." })
+        json!({ "instructions": "Focus on budget risks.\nKeep it short.", "default_template": null })
     );
     assert_eq!(ok(tmp, &show, ""), saved);
     let config = std::fs::read_to_string(tmp.join("data").join("config.toml")).unwrap();
@@ -124,13 +127,65 @@ fn saved_instructions_round_trip() {
     );
 
     // Empty text clears, like `clear`.
-    assert_eq!(ok(tmp, &set, "\n"), json!({ "instructions": null }));
+    assert_eq!(
+        ok(tmp, &set, "\n"),
+        json!({ "instructions": null, "default_template": null })
+    );
     ok(tmp, &set, "Again");
     assert_eq!(
         ok(tmp, &["enrich", "instructions", "clear"], ""),
-        json!({ "instructions": null })
+        json!({ "instructions": null, "default_template": null })
     );
-    assert_eq!(ok(tmp, &show, ""), json!({ "instructions": null }));
+    assert_eq!(
+        ok(tmp, &show, ""),
+        json!({ "instructions": null, "default_template": null })
+    );
+}
+
+#[test]
+fn default_template_round_trips_and_leaves_with_its_template() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tmp.path();
+    seed(&tmp.join("lib"));
+    let show = ["enrich", "template", "show"];
+    assert_eq!(ok(tmp, &show, ""), json!({ "default_template": null }));
+
+    // Only a defined template can become the default.
+    assert_eq!(
+        fails(tmp, &["enrich", "template", "set", "nowhere"], ""),
+        "not_found"
+    );
+    let saved = ok(tmp, &["enrich", "template", "set", "bant"], "");
+    assert_eq!(saved["default_template"]["id"], "bant");
+    assert_eq!(ok(tmp, &show, ""), saved);
+    // Independent of instructions and of `[templates] auto`.
+    assert_eq!(
+        ok(tmp, &["enrich", "instructions", "show"], ""),
+        json!({ "instructions": null, "default_template": "bant" })
+    );
+    assert_eq!(
+        ok(tmp, &["templates", "auto", "add", "bant"], ""),
+        json!({ "auto": ["bant"] })
+    );
+    let config = std::fs::read_to_string(tmp.join("data").join("config.toml")).unwrap();
+    assert!(config.contains("default_template = \"bant\""), "{config}");
+
+    // Deleting the template clears the default along with its auto entry.
+    ok(
+        tmp,
+        &["templates", "new", "weekly-recap", "--stdin"],
+        r#"{"name": "Weekly recap", "body": "Recap the week."}"#,
+    );
+    ok(tmp, &["enrich", "template", "set", "weekly-recap"], "");
+    ok(tmp, &["templates", "delete", "weekly-recap"], "");
+    assert_eq!(ok(tmp, &show, ""), json!({ "default_template": null }));
+
+    ok(tmp, &["enrich", "template", "set", "bant"], "");
+    assert_eq!(
+        ok(tmp, &["enrich", "template", "clear"], ""),
+        json!({ "default_template": null })
+    );
+    assert_eq!(ok(tmp, &show, ""), json!({ "default_template": null }));
 }
 
 #[test]
@@ -352,7 +407,7 @@ fn template_definitions_never_create_the_library() {
             &["enrich", "instructions", "set", "--stdin"],
             "Focus on decisions."
         ),
-        json!({ "instructions": "Focus on decisions." })
+        json!({ "instructions": "Focus on decisions.", "default_template": null })
     );
     assert_eq!(
         ok(tmp, &["templates", "delete", "weekly-recap"], ""),

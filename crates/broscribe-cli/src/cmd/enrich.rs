@@ -29,6 +29,7 @@ use broscribe_core::confirmation::{self, Preview};
 use broscribe_core::index::Index;
 use broscribe_core::publication::TranscriptRevision;
 use broscribe_core::schema::Meeting;
+use broscribe_core::templates;
 use broscribe_core::{Error, Library, MeetingId, Result, ops};
 use broscribe_models::llm::ProviderRegistry;
 use broscribe_pipeline::Env;
@@ -40,7 +41,7 @@ use broscribe_pipeline::retention::PublicationConfirmation;
 use serde_json::{Value, json};
 
 use super::{confirm_on_terminal, meeting_id};
-use crate::cli::{EnrichArgs, InstructionsCmd};
+use crate::cli::{DefaultTemplateCmd, EnrichArgs, InstructionsCmd};
 use crate::{Ctx, to_value};
 
 /// Exit code of an `enrich --all` the user interrupted, after it reported
@@ -360,7 +361,7 @@ fn bulk_preview(
         lib,
         "bulk-summary",
         report,
-        &(revisions, &a.provider, &a.model),
+        &(revisions, &a.provider, &a.model, a.template_choice()),
     )
 }
 
@@ -514,6 +515,7 @@ pub(super) fn run(ctx: &mut Ctx<'_>, a: EnrichArgs) -> Result<()> {
             a.provider.as_deref(),
             a.model.as_deref(),
             instructions.as_deref(),
+            a.template_choice(),
             &cancelled,
             a.missing_only,
             provider_token,
@@ -668,6 +670,7 @@ fn queue(
                 a.provider.as_deref(),
                 a.model.as_deref(),
                 instructions,
+                a.template_choice(),
                 Some(&confirmation),
             )?;
             let run = broscribe_core::queue::Queue::open(tx.root())?
@@ -717,12 +720,69 @@ pub(super) fn instructions(ctx: &mut Ctx<'_>, action: InstructionsCmd) -> Result
             .instructions
         }
     };
-    ctx.emit(json!({ "instructions": saved }), |out| match &saved {
-        Some(text) => writeln!(out, "{text}"),
-        None => writeln!(
-            out,
-            "No saved instructions: summaries use the built-in focus."
-        ),
+    let template = ctx.config()?.enrichment.default_template;
+    ctx.emit(
+        json!({ "instructions": saved, "default_template": template }),
+        |out| {
+            match &saved {
+                Some(text) => writeln!(out, "{text}")?,
+                None => writeln!(
+                    out,
+                    "No saved instructions: summaries use the built-in focus."
+                )?,
+            }
+            match &template {
+                Some(id) => writeln!(out, "Default template: {id}"),
+                None => Ok(()),
+            }
+        },
+    )
+}
+
+/// `enrich template show|set <id>|clear`: the saved default summary
+/// template, `{"default_template": {"id", "name"}|null}` (`name` is `null`
+/// when the template no longer exists: runs then write the standard
+/// summary). `set` takes only a template defined under the config lock, so a
+/// concurrent delete cannot leave a dangling default.
+pub(super) fn default_template(ctx: &mut Ctx<'_>, action: DefaultTemplateCmd) -> Result<()> {
+    let data_dir = ctx.data_dir();
+    let saved = match action {
+        DefaultTemplateCmd::Show => ctx.config()?.enrichment.default_template,
+        DefaultTemplateCmd::Set { id } => {
+            Config::update(data_dir, |c| {
+                ctx.check_request_cancelled()?;
+                c.enrichment.default_template = Some(templates::get(data_dir, &id)?.id);
+                Ok(())
+            })?
+            .0
+            .enrichment
+            .default_template
+        }
+        DefaultTemplateCmd::Clear => {
+            Config::update(data_dir, |c| {
+                ctx.check_request_cancelled()?;
+                c.enrichment.default_template = None;
+                Ok(())
+            })?
+            .0
+            .enrichment
+            .default_template
+        }
+    };
+    let name = saved
+        .as_deref()
+        .and_then(|id| templates::get(data_dir, id).ok())
+        .map(|t| t.name);
+    let shown = saved.as_ref().map(|id| json!({ "id": id, "name": name }));
+    ctx.emit(json!({ "default_template": shown }), |out| match &saved {
+        Some(id) => match &name {
+            Some(name) => writeln!(out, "Summaries follow the template {name} ({id})."),
+            None => writeln!(
+                out,
+                "The default template {id} no longer exists: summaries are standard."
+            ),
+        },
+        None => writeln!(out, "No default template: summaries are standard."),
     })
 }
 

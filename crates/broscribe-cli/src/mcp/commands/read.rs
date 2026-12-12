@@ -630,7 +630,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Read the saved instructions used for future summaries.",
+        description = "Read the saved summary instructions and default template.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn get_summary_instructions(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {

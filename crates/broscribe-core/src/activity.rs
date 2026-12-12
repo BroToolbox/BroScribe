@@ -485,6 +485,15 @@ fn retry(
             // stay out of this snapshot and the command's arguments.
             args.push("--instructions-stdin");
         }
+        if job.kind == ENRICH_KIND
+            && let Some(template) = input("template")
+        {
+            // A summary's own template choice: `""` is the standard summary.
+            match template {
+                "" => args.push("--no-template"),
+                id => args.extend(["--template", id]),
+            }
+        }
         if let Some(provider) = input("provider") {
             args.extend(["--provider", provider]);
             if let Some(model) = input("model") {
@@ -2481,6 +2490,44 @@ mod tests {
                 assert_title(&id, state, title);
             }
         }
+    }
+
+    #[test]
+    fn failed_summary_retry_keeps_its_template_choice() {
+        let temp = tempfile::tempdir().unwrap();
+        let lib = Library::open(temp.path()).unwrap();
+        let queue = Queue::open(lib.root()).unwrap();
+        let meeting = Meeting::new(
+            MeetingId::parse("m-123abc").unwrap(),
+            Source::Recording,
+            now(),
+        );
+        let retry_args = |template: Option<&str>| {
+            let mut input = json!({"meeting_id": meeting.id});
+            if let Some(template) = template {
+                input["template"] = template.into();
+            }
+            let id = lib
+                .write(|tx| {
+                    let id = queue.enqueue(tx, ENRICH_KIND, meeting.id.as_str(), input.clone())?;
+                    queue.set_state(tx, &id, JobState::Failed, Some("provider failed".into()))?;
+                    Ok(id)
+                })
+                .unwrap();
+            let job = queue.get(&id).unwrap();
+            let action = retry(&lib, &job, Some(&meeting), ActivityState::Failed, None).unwrap();
+            action.command.unwrap()
+        };
+        let base = ["enrich", "m-123abc", "--queue"];
+        assert_eq!(retry_args(None), base);
+        assert_eq!(
+            retry_args(Some("")),
+            [base.as_slice(), &["--no-template"]].concat()
+        );
+        assert_eq!(
+            retry_args(Some("bant")),
+            [base.as_slice(), &["--template", "bant"]].concat()
+        );
     }
 
     #[test]

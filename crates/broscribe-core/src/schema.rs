@@ -678,6 +678,13 @@ pub struct Enrichment {
     /// instructions` or the run's own); `None` without any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
+    /// The template whose structure the summary followed; `None` for the
+    /// Standard summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template_id: Option<String>,
+    /// That template's name when it ran (kept when it is renamed or deleted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template_name: Option<String>,
 }
 
 /// The stored output of one meeting template (design §8.4). `markdown`
@@ -1937,7 +1944,25 @@ pub(crate) mod tests {
                 stale: false,
             }],
             instructions: None,
+            template_id: None,
+            template_name: None,
         }
+    }
+
+    #[test]
+    fn enrichment_template_fields_are_additive() {
+        let standard = serde_json::to_value(enrichment()).unwrap();
+        assert!(standard.get("template_id").is_none());
+        assert!(standard.get("template_name").is_none());
+        let old: Enrichment = serde_json::from_value(standard.clone()).unwrap();
+        assert_eq!((old.template_id, old.template_name), (None, None));
+
+        let mut templated = enrichment();
+        templated.template_id = Some("bant".into());
+        templated.template_name = Some("BANT".into());
+        let back: Enrichment =
+            serde_json::from_value(serde_json::to_value(&templated).unwrap()).unwrap();
+        assert_eq!(back, templated);
     }
 
     #[test]

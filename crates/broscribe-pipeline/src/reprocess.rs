@@ -1488,6 +1488,8 @@ mod tests {
                     stale: false,
                 }],
                 instructions: None,
+                template_id: None,
+                template_name: None,
             });
             // A template result with the same references, no enrichment
             // involved in its mapping.
@@ -1898,6 +1900,8 @@ mod tests {
                     decisions: vec![],
                     actions: vec![],
                     instructions: None,
+                    template_id: None,
+                    template_name: None,
                 });
                 tx.save_meeting(&m)?;
                 Index::open(tx.root())?.upsert_meeting(tx, &m)

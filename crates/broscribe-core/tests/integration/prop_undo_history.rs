@@ -165,6 +165,8 @@ fn seed_meeting(id: MeetingId, people: &[PersonId], speaker_talk_s: f64) -> Meet
             stale: false,
         }],
         instructions: None,
+        template_id: None,
+        template_name: None,
     });
     meeting
 }
