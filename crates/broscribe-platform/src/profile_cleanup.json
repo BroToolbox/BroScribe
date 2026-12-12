@@ -10,6 +10,9 @@
       "config.toml",
       "libraries.json",
       "config.lock",
+      "dictation/.lock",
+      "dictation/recents.json",
+      "dictation/audio/d-[.wav",
       "daemon-start.lock",
       "ui-state.json",
       "detect.toml",
@@ -68,6 +71,8 @@
     ],
     "dirs": [
       "activity",
+      "dictation",
+      "dictation/audio",
       "state",
       "logs",
       "journal",
@@ -110,6 +115,8 @@
     ],
     "atomic": [
       "activity/cleanup-receipt-).json",
+      "dictation/recents.json",
+      "dictation/audio/d-[.wav",
       ".broscribe-profile",
       ".broscribe-profile-location",
       "config.toml",

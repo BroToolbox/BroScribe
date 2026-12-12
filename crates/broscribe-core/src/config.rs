@@ -22,6 +22,7 @@ use chrono::{DateTime, FixedOffset};
 use serde::{Deserialize, Serialize};
 
 use crate::confirmation::Preview;
+use crate::dictation_config::DictationConfig;
 use crate::schema::Handling;
 use crate::{Error, Result, fsutil};
 
@@ -70,6 +71,8 @@ pub struct Config {
     pub import_handling: Handling,
     /// Terms passed to models that accept hotwords.
     pub hotwords: Vec<String>,
+    #[serde(skip_serializing_if = "DictationConfig::is_default")]
+    pub dictation: DictationConfig,
     pub profile: Profile,
     /// Naming thresholds per speaker-embedding model ID (design §8.3).
     pub identity: BTreeMap<String, Thresholds>,
@@ -1240,6 +1243,30 @@ impl Config {
         edit(&Self::load(data_dir)?)
     }
 
+    /// Adds one recognition hint and reports whether the word list changed.
+    pub fn add_hotword(&mut self, word: &str) -> Result<bool> {
+        let trimmed = word.trim();
+        if trimmed.is_empty()
+            || word
+                .chars()
+                .any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}'))
+        {
+            return Err(Error::InvalidInput(
+                "Supply a word or phrase on one line, without control characters.".into(),
+            ));
+        }
+        let folded = trimmed.to_lowercase();
+        if self
+            .hotwords
+            .iter()
+            .any(|saved| saved.trim().to_lowercase() == folded)
+        {
+            return Ok(false);
+        }
+        self.hotwords.push(trimmed.to_owned());
+        Ok(true)
+    }
+
     /// Removes a saved recognition hint by its exact text.
     pub fn remove_hotword(&mut self, word: &str) -> bool {
         let count = self.hotwords.len();
@@ -1250,6 +1277,9 @@ impl Config {
     /// Checks what [`Config::load`] would refuse, so no write leaves an
     /// unreadable file.
     fn validate(&self, path: &Path) -> Result<()> {
+        self.dictation
+            .validate()
+            .map_err(|e| Error::InvalidInput(format!("{}: [dictation] {e}", path.display())))?;
         validate_review_min_speech_s(self.review_min_speech_s())
             .map_err(|e| Error::InvalidInput(format!("{}: {e}", path.display())))?;
         if !(-1.0..=1.0).contains(&self.identity_checks.similarity_floor) {
