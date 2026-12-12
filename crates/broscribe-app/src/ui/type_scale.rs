@@ -81,6 +81,15 @@ pub(super) fn visor_art_text<T: Styled>(element: T) -> T {
         .line_height(rems(0.625))
 }
 
+/// The `"Bro_"` artwork text scaled cleanly inside `bro_face`.
+pub(super) fn bro_art_text<T: Styled>(element: T, size: gpui::Pixels) -> T {
+    element
+        .font_family(fonts::SANS)
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_size(size)
+        .line_height(size)
+}
+
 /// Align changing numbers without switching them to a different family.
 pub(crate) fn tabular<T: Styled>(element: T) -> T {
     static FEATURES: LazyLock<FontFeatures> =

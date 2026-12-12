@@ -6,7 +6,7 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, AppContext as _, Context, Div, ElementId, FocusHandle, FontWeight,
     HighlightStyle, Hsla, InteractiveElement as _, IntoElement, ParentElement, Role, SharedString,
-    Stateful, StatefulInteractiveElement as _, Styled, StyledText, Window, div, rems, svg,
+    Stateful, StatefulInteractiveElement as _, Styled, StyledText, Window, div, px, rems, svg,
 };
 
 use super::layout::*;
@@ -50,25 +50,53 @@ impl FlagKind {
 
 /// The design-system flag: a status glyph and its words. Flags describe
 /// stored row state, so they are static text instead of live announcements.
+/// A named design-system flag.
 pub fn flag(
     id: impl Into<ElementId>,
     kind: FlagKind,
     words: impl Into<SharedString>,
     cx: &App,
 ) -> Stateful<Div> {
+    selected_flag(id, kind, words, false, cx)
+}
+
+/// A named design-system flag that preserves AA contrast when placed on a
+/// selected row (`selected == true`).
+pub fn selected_flag(
+    id: impl Into<ElementId>,
+    kind: FlagKind,
+    words: impl Into<SharedString>,
+    selected: bool,
+    cx: &App,
+) -> Stateful<Div> {
     let words = words.into();
-    flag_content(kind, words.clone(), cx)
+    flag_content(kind, words.clone(), selected, cx)
         .id(id)
         .spoken(Role::Label, words)
 }
 
-fn flag_content(kind: FlagKind, words: SharedString, cx: &App) -> Div {
+fn flag_content(kind: FlagKind, words: SharedString, selected: bool, cx: &App) -> Div {
     let status = kind.status();
-    let brand = brand(cx);
-    let ink = match kind {
-        FlagKind::Attention => brand.warning,
-        FlagKind::Failed => brand.danger,
-        FlagKind::Pending | FlagKind::Done => cx.theme().muted_foreground,
+    let colours = brand(cx);
+    let (ink, pill) = if selected {
+        match kind {
+            FlagKind::Attention => (
+                colours.warning,
+                Some((colours.warning_soft, colours.warning_border)),
+            ),
+            FlagKind::Failed => (
+                colours.danger,
+                Some((colours.danger_soft, colours.danger_border)),
+            ),
+            FlagKind::Pending | FlagKind::Done => (colours.selected_foreground, None),
+        }
+    } else {
+        let ink = match kind {
+            FlagKind::Attention => colours.warning,
+            FlagKind::Failed => colours.danger,
+            FlagKind::Pending | FlagKind::Done => cx.theme().muted_foreground,
+        };
+        (ink, None)
     };
     div()
         .flex()
@@ -76,6 +104,14 @@ fn flag_content(kind: FlagKind, words: SharedString, cx: &App) -> Div {
         .gap(SPACE_1)
         .min_w_0()
         .max_w_full()
+        .when_some(pill, |el, (bg, border)| {
+            el.px(SPACE_2)
+                .py(px(1.))
+                .rounded_full()
+                .border_1()
+                .border_color(border)
+                .bg(bg)
+        })
         .text_role(TextRole::Caption)
         .font_weight(FontWeight::MEDIUM)
         .text_color(ink)
@@ -236,7 +272,12 @@ pub fn meeting_row_content(row: &MeetingRow<'_>, layout: MeetingRowLayout, cx: &
                     .max_w_full()
                     .gap(SPACE_1)
                     .when_some(row.flag, |side, (kind, words)| {
-                        side.child(flag_content(kind, words.to_owned().into(), cx))
+                        side.child(flag_content(
+                            kind,
+                            words.to_owned().into(),
+                            row.selected,
+                            cx,
+                        ))
                     })
                     .when(!row.people.is_empty(), |side| {
                         side.child(super::people::stack_marks(
@@ -369,7 +410,7 @@ pub fn meeting_card<V: 'static>(
                         ))
                     })
                     .when_some(card.flag, |foot, (kind, words)| {
-                        foot.child(flag_content(kind, words.to_owned().into(), cx))
+                        foot.child(flag_content(kind, words.to_owned().into(), false, cx))
                     }),
             )
         });

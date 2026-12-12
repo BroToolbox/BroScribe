@@ -136,7 +136,7 @@ fn window_options(cx: &App) -> WindowOptions {
             title: Some(windows::title(TITLE).into()),
             ..Default::default()
         }),
-        ..assets::window_options()
+        ..assets::window_options(cx)
     }
 }
 
