@@ -16,9 +16,28 @@ where
     R: AsyncBufRead + Unpin,
 {
     let mut buf = Vec::new();
-    let mut limited = AsyncReadExt::take(&mut *r, max as u64);
-    let n = AsyncBufReadExt::read_until(&mut limited, b'\n', &mut buf).await?;
-    finish_line(buf, n, max)
+    read_line_into(r, &mut buf, max).await
+}
+
+/// Cancel-safe line reader that appends into `buf`. If the future is dropped
+/// before a newline arrives, already-read bytes stay in `buf` for the next call.
+pub async fn read_line_into<R>(
+    r: &mut R,
+    buf: &mut Vec<u8>,
+    max: usize,
+) -> io::Result<Option<String>>
+where
+    R: AsyncBufRead + Unpin,
+{
+    let remaining = max.saturating_sub(buf.len()) as u64;
+    let mut limited = AsyncReadExt::take(&mut *r, remaining);
+    let n = AsyncBufReadExt::read_until(&mut limited, b'\n', buf).await?;
+    if n == 0 && buf.is_empty() {
+        return Ok(None);
+    }
+    let line = std::mem::take(buf);
+    let len = line.len();
+    finish_line(line, len, max)
 }
 
 pub(crate) fn finish_line(mut buf: Vec<u8>, n: usize, max: usize) -> io::Result<Option<String>> {
@@ -342,6 +361,56 @@ mod tests {
         let mut long = tokio::io::BufReader::new(&b"0123456789abcdef\n"[..]);
         assert_eq!(
             read_line(&mut long, 8).await.unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+    }
+
+    #[tokio::test]
+    async fn read_line_into_preserves_prefix_when_cancelled() {
+        use tokio::io::AsyncWriteExt;
+
+        let (mut writer, reader) = tokio::io::duplex(64);
+        let mut reader = tokio::io::BufReader::new(reader);
+        let mut partial = Vec::new();
+
+        writer.write_all(b"{\"id\":1").await.unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::select! {
+            biased;
+            _ = rx => unreachable!("sender still open"),
+            res = read_line_into(&mut reader, &mut partial, 64) => {
+                panic!("unexpected completion before newline: {res:?}");
+            }
+            _ = tokio::task::yield_now() => {}
+        }
+        drop(tx);
+        assert_eq!(partial, b"{\"id\":1");
+
+        writer.write_all(b",\"ok\":true}\n").await.unwrap();
+        assert_eq!(
+            read_line_into(&mut reader, &mut partial, 64)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("{\"id\":1,\"ok\":true}")
+        );
+        assert!(partial.is_empty());
+
+        writer.write_all(b"0123").await.unwrap();
+        tokio::select! {
+            biased;
+            res = read_line_into(&mut reader, &mut partial, 8) => {
+                panic!("unexpected completion: {res:?}");
+            }
+            _ = tokio::task::yield_now() => {}
+        }
+        assert_eq!(partial, b"0123");
+        writer.write_all(b"456789\n").await.unwrap();
+        assert_eq!(
+            read_line_into(&mut reader, &mut partial, 8)
+                .await
+                .unwrap_err()
+                .kind(),
             ErrorKind::InvalidData
         );
     }

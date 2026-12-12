@@ -1086,11 +1086,11 @@ impl Daemon {
         self.shared.shutdown.trigger();
         let shared = Arc::clone(&self.shared);
         let _ = blocking(move || {
-            {
+            let unload = {
                 let _session = lock(&shared.session);
-                shared.dictation.invalidate_start();
-            }
-            shared.dictation.unload();
+                shared.dictation.begin_unload()
+            };
+            shared.dictation.finish_unload(unload);
             Ok(())
         })
         .await;
@@ -1324,12 +1324,12 @@ impl Daemon {
                 } else {
                     let shared = Arc::clone(&s);
                     blocking(move || {
-                        {
+                        let unload = {
                             let _session = lock(&shared.session);
                             shared.stopping.store(true, Ordering::Release);
-                            shared.dictation.invalidate_start();
-                        }
-                        shared.dictation.unload();
+                            shared.dictation.begin_unload()
+                        };
+                        shared.dictation.finish_unload(unload);
                         Ok(())
                     })
                     .await?;
@@ -4747,8 +4747,8 @@ fn dictation_call(
             to_value(&s.dictation.warmup(id)?)
         }
         Call::DictationFinish { dictation_id } => {
-            s.dictation.finish(owner()?.0.id, &dictation_id)?;
-            Ok(json!({"processing": true}))
+            let processing = s.dictation.finish(owner()?.0.id, &dictation_id)?;
+            Ok(json!({"processing": processing}))
         }
         Call::DictationCancel { dictation_id } => {
             s.dictation.cancel(owner()?.0.id, &dictation_id)?;
@@ -4796,14 +4796,14 @@ fn admit_dictation(
 /// Reserves shutdown under the same locks as capture and job admission.
 /// Queued work stays durable for the next launch.
 fn admit_idle_shutdown(s: &Shared) -> Result<(), IpcError> {
-    {
+    let unload = {
         let session = lock(&s.session);
         let jobs = lock(&s.jobs);
         check_idle_shutdown(s, &session, &jobs)?;
         s.stopping.store(true, Ordering::Release);
-        s.dictation.invalidate_start();
-    }
-    s.dictation.unload();
+        s.dictation.begin_unload()
+    };
+    s.dictation.finish_unload(unload);
     Ok(())
 }
 
@@ -4862,7 +4862,7 @@ fn install(
     connection: Option<&ConnectionLifetime>,
     call: &Call,
 ) -> Result<Value, IpcError> {
-    let outcome = if matches!(call, Call::LibrarySwitchAcquire | Call::ShutdownAcquire) {
+    let (outcome, unload) = if matches!(call, Call::LibrarySwitchAcquire | Call::ShutdownAcquire) {
         // Keep the IPC result intact: the outer transaction can fail while
         // taking the library lock, independently of the admission refusal.
         s.lib
@@ -4874,10 +4874,10 @@ fn install(
     } else {
         install_locked(s, connection, call)
     }?;
-    if is_acquire(call) {
+    if let Some(guard) = unload {
         // The installed fence now blocks new starts. Wait for any earlier
         // open, teardown and reap with neither session nor library locked.
-        s.dictation.unload();
+        s.dictation.finish_unload(guard);
     }
     if matches!(call, Call::InstallRelease { .. }) {
         s.kick.notify_one();
@@ -4893,11 +4893,11 @@ fn is_acquire(call: &Call) -> bool {
     )
 }
 
-fn install_locked(
-    s: &Shared,
+fn install_locked<'a>(
+    s: &'a Shared,
     connection: Option<&ConnectionLifetime>,
     call: &Call,
-) -> Result<Value, IpcError> {
+) -> Result<(Value, Option<crate::dictation::UnloadGuard<'a>>), IpcError> {
     let session = lock(&s.session);
     if connection.is_some_and(ConnectionLifetime::is_closed) {
         return Err(IpcError::new(
@@ -5004,10 +5004,8 @@ fn install_locked(
             format!("{} is not an install admission call", other.method()),
         )),
     };
-    if outcome.is_ok() && is_acquire(call) {
-        s.dictation.invalidate_start();
-    }
-    outcome
+    let unload = (outcome.is_ok() && is_acquire(call)).then(|| s.dictation.begin_unload());
+    outcome.map(|value| (value, unload))
 }
 
 // ---- retention ----

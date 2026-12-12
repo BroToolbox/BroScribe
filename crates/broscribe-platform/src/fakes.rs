@@ -1505,6 +1505,7 @@ pub enum AudioMuteCall {
 #[derive(Default)]
 pub struct FakeSystemAudioMuter {
     pub unsupported: std::sync::atomic::AtomicBool,
+    pub output_disconnected: std::sync::atomic::AtomicBool,
     state: Mutex<FakeMuteState>,
 }
 
@@ -1536,13 +1537,13 @@ impl SystemAudioMuter for FakeSystemAudioMuter {
         if self.unsupported.load(Ordering::SeqCst) {
             return Ok(MuteOutcome::Unsupported);
         }
-        if state.muted {
-            return Ok(MuteOutcome::AlreadyMuted);
-        }
         if state.markers.contains(path) {
             return Err(Error::AlreadyExists(
                 "a dictation mute crash marker is awaiting recovery".into(),
             ));
+        }
+        if state.muted {
+            return Ok(MuteOutcome::AlreadyMuted);
         }
         state.markers.insert(path.into());
         state.muted = true;
@@ -1552,6 +1553,13 @@ impl SystemAudioMuter for FakeSystemAudioMuter {
     fn restore(&self, path: &Path) -> Result<()> {
         let mut state = lock(&self.state);
         state.calls.push(AudioMuteCall::Restore(path.into()));
+        if self.output_disconnected.load(Ordering::SeqCst) && state.markers.contains(path) {
+            return Err(Error::Service {
+                code: "dictation_mute_recovery_pending",
+                message: "System audio unmute is still pending until the muted output reconnects."
+                    .into(),
+            });
+        }
         if state.markers.remove(path) {
             state.muted = false;
         }
@@ -1561,6 +1569,9 @@ impl SystemAudioMuter for FakeSystemAudioMuter {
     fn recover_from_crash_marker(&self, path: &Path) -> Result<bool> {
         let mut state = lock(&self.state);
         state.calls.push(AudioMuteCall::Recover(path.into()));
+        if self.output_disconnected.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
         let had_marker = state.markers.remove(path);
         if had_marker {
             state.muted = false;
