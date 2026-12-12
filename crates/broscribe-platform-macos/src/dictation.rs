@@ -583,6 +583,7 @@ impl GlobalHotkeyMonitor for MacGlobalHotkeyMonitor {
             cancel_supported: true,
             requires_input_monitoring: true,
             requires_accessibility_for_paste: true,
+            elevated_targets_copy_only: false,
             notes: Some(
                 "Fn needs Input Monitoring. Toggle shortcuts and Escape use system hotkeys.".into(),
             ),
