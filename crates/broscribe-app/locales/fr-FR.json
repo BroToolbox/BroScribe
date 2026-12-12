@@ -586,5 +586,15 @@
   "record.refusal.admission_damaged": "BroScribe ne peut pas lire son registre de mise à jour\u00a0; l’enregistrement reste donc désactivé jusqu’à sa réparation.",
   "record.refusal.shutting_down": "BroScribe Agent redémarre. Réessayez dans un instant.",
   "record.refusal.microphone_privacy": "Autorisez l’accès au microphone dans Réglages › Confidentialité et sécurité › Microphone, puis réessayez.",
-  "record.refusal.device_failed": "Le microphone ou la sortie audio n’a pas démarré. Vérifiez les appareils dans les réglages d’Enregistrement, puis réessayez."
+  "record.refusal.device_failed": "Le microphone ou la sortie audio n’a pas démarré. Vérifiez les appareils dans les réglages d’Enregistrement, puis réessayez.",
+  "interim.live.heading": "Enregistrement en direct",
+  "interim.live.idle_body": "Démarrez un enregistrement ici ou ouvrez les contrôles d’enregistrement pour voir l’état en direct.",
+  "interim.live.active_body": "Un enregistrement est actif. Ouvrez les contrôles d’enregistrement pour suivre la transcription en direct et les niveaux.",
+  "interim.live.open_controls": "Afficher les contrôles d’enregistrement",
+  "interim.import.heading": "Importer de l’audio ou des dossiers",
+  "interim.import.body": "Déposez des enregistrements, des dossiers ou un manifeste d’importation dans cette fenêtre, ou choisissez quoi importer ci-dessous.",
+  "interim.import.choose_files": "Choisir des fichiers…",
+  "interim.import.choose_folder": "Importer un dossier…",
+  "interim.dictation.heading": "Dictée",
+  "interim.dictation.body": "La dictée vocale arrive dans une prochaine version."
 }

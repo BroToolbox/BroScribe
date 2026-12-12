@@ -586,5 +586,15 @@
   "record.refusal.admission_damaged": "O BroScribe não consegue ler o registro de atualização, então a gravação fica desativada até que ele seja reparado.",
   "record.refusal.shutting_down": "O BroScribe Agent está reiniciando. Tente novamente em instantes.",
   "record.refusal.microphone_privacy": "Permita o acesso ao microfone em Configurações › Privacidade e segurança › Microfone e tente novamente.",
-  "record.refusal.device_failed": "O microfone ou a saída de áudio não iniciou. Verifique os dispositivos nas configurações de Gravação e tente novamente."
+  "record.refusal.device_failed": "O microfone ou a saída de áudio não iniciou. Verifique os dispositivos nas configurações de Gravação e tente novamente.",
+  "interim.live.heading": "Gravação ao vivo",
+  "interim.live.idle_body": "Inicie uma gravação aqui ou abra os controles de gravação para ver o status ao vivo.",
+  "interim.live.active_body": "Uma gravação está ativa. Abra os controles de gravação para acompanhar a transcrição ao vivo e os níveis.",
+  "interim.live.open_controls": "Mostrar controles de gravação",
+  "interim.import.heading": "Importar áudio ou pastas",
+  "interim.import.body": "Solte gravações, pastas ou um manifesto de importação nesta janela, ou escolha o que importar abaixo.",
+  "interim.import.choose_files": "Escolher arquivos…",
+  "interim.import.choose_folder": "Importar pasta…",
+  "interim.dictation.heading": "Ditado",
+  "interim.dictation.body": "O ditado por voz chega em uma próxima versão."
 }

@@ -38,7 +38,7 @@ use crate::{Error, MeetingId, Result};
 mod removal;
 pub(crate) use removal::copy_exclusive;
 pub const OPEN_CHUNK_PROOF: &str = ".open-checkpoint";
-pub use removal::CAPTURE_METADATA;
+pub use removal::{CAPTURE_METADATA, RECORDING_DELETION_NEEDS_CONFIRMATION};
 
 pub fn journal_proof_path(path: &Path) -> PathBuf {
     path.with_file_name(format!(

@@ -6,7 +6,7 @@ use gpui::ClipboardItem;
 use crate::jobs::activity::ActivityFeed;
 use crate::ui::kit::Checkbox;
 use crate::views::activity::{
-    DiscardReview, cleanup_dismiss_label, cleanup_feedback, cleanup_result_details,
+    DiscardReview, cleanup_dismiss_kind, cleanup_feedback, cleanup_result_details,
     confirm_cleanup_dismissal, pending_removal_title, pending_removal_words,
 };
 
@@ -119,10 +119,12 @@ impl SettingsView {
                 });
                 let (button_id, verb, confirmation) = if dismiss {
                     let target = feed.cleanup_target(&id)?;
+                    let kind = cleanup_dismiss_kind(item);
                     (
                         "settings-cleanup-dismiss-foreign",
-                        cleanup_dismiss_label(item),
+                        kind.label(),
                         Some((
+                            kind,
                             target.clone(),
                             target_name.map(str::to_owned),
                             feed.cleanup_interruption_warning(&id),
@@ -148,12 +150,12 @@ impl SettingsView {
                         enabled,
                         cx,
                         move |view, window, cx| {
-                            if let Some((target, name, warning, details)) = &confirmation {
+                            if let Some((kind, target, name, warning, details)) = &confirmation {
                                 let (entity, id, action) =
                                     (cx.weak_entity(), id.clone(), action.clone());
                                 confirm_cleanup_dismissal(
                                     (target, name.as_deref()),
-                                    verb,
+                                    *kind,
                                     *warning,
                                     details.clone(),
                                     window,

@@ -1715,7 +1715,7 @@ impl MeetingView {
                                 let args = foreign_args.clone();
                                 crate::views::activity::confirm_cleanup_dismissal(
                                     (&target, name.as_deref()),
-                                    crate::views::activity::DISMISS_FOREIGN,
+                                    crate::views::activity::CleanupDismissKind::Foreign,
                                     warning,
                                     dismissal.clone(),
                                     window,

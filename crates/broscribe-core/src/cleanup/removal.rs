@@ -27,6 +27,7 @@ use crate::{Error, MeetingId, PersonId, Result, WriteTx};
 
 /// The code of a removal left pending ([`Removed::Pending`]).
 pub const PENDING: &str = "cleanup_pending";
+pub const RECORDING_DELETION_NEEDS_CONFIRMATION: &str = "Recording deletion needs confirmation";
 
 /// The one instruction for a removal that needs attention.
 pub const ADVICE: &str =
@@ -483,7 +484,7 @@ impl PendingEntry {
     }
     pub fn heading(&self) -> &'static str {
         if self.needs_confirmation() {
-            "Recording deletion needs confirmation"
+            RECORDING_DELETION_NEEDS_CONFIRMATION
         } else if matches!(self.target, Target::Recording(_)) && !self.untouched {
             "Recording deletion interrupted"
         } else {

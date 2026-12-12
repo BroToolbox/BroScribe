@@ -22,6 +22,54 @@ use crate::views::setup::ModelDownloads;
 
 use super::{ActivityToolbar, model};
 
+fn on_activity_page(view: &ActivityToolbar) -> bool {
+    matches!(view.route, Route::Activity)
+}
+
+fn dismiss_popover_if_open(
+    view: &ActivityToolbar,
+    opened_from_page: bool,
+    window: &mut Window,
+    cx: &mut Context<ActivityToolbar>,
+) {
+    if !opened_from_page && view.popover.is_open(cx) {
+        view.popover.dismiss(window, cx);
+    }
+}
+
+fn focus_after_action(
+    view: &ActivityToolbar,
+    opened_from_page: bool,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if opened_from_page {
+        if on_activity_page(view) {
+            view.page_focus.focus(window, cx);
+        }
+    } else if !on_activity_page(view) && view.popover.is_open(cx) {
+        view.close_focus.focus(window, cx);
+    }
+}
+
+fn reopen_or_focus_after_confirm(
+    view: &ActivityToolbar,
+    opened_from_page: bool,
+    window: &mut Window,
+    cx: &mut Context<ActivityToolbar>,
+) {
+    if opened_from_page {
+        if on_activity_page(view) {
+            view.page_focus.focus(window, cx);
+        }
+    } else {
+        if !view.popover.is_open(cx) {
+            view.popover.toggle(window, cx);
+        }
+        view.close_focus.focus(window, cx);
+    }
+}
+
 #[derive(Clone)]
 pub(super) enum Operation {
     Item(ActivityAction),
@@ -68,7 +116,7 @@ pub(super) fn activate(
             activate_item(view, item, action, window, cx);
         }
         Operation::ShowImport if row.show_import => {
-            view.popover.dismiss(window, cx);
+            dismiss_popover_if_open(view, on_activity_page(view), window, cx);
             let target = window.window_handle().window_id();
             view.state.update(cx, |state, cx| {
                 state.navigate(Route::Meetings, cx);
@@ -141,9 +189,9 @@ pub(super) fn activate(
                 })
                 .detach();
             }
-            // If other rows survive, return to a stable point in the dialog.
-            // If this was the last one, the toolbar restores shell focus.
-            view.close_focus.focus(window, cx);
+            // If other rows survive, return to a stable point in the dialog or page.
+            // If this was the last one in the popover, hide() restores shell focus.
+            focus_after_action(view, on_activity_page(view), window, cx);
         }
         _ => {}
     }
@@ -177,7 +225,7 @@ fn activate_item(
             view.state.update(cx, |state, cx| {
                 state.dismiss_job_failure(item.id.clone(), attempt, cx)
             });
-            view.close_focus.focus(window, cx);
+            focus_after_action(view, on_activity_page(view), window, cx);
         }
     } else if action.verb == ActivityVerb::Discard {
         let (name, frozen) = {
@@ -190,17 +238,23 @@ fn activate_item(
             let frozen = details.and_then(|d| d.frozen_journal_folder.clone());
             (name, frozen)
         };
+        let opened_from_page = on_activity_page(view);
         let entity = cx.weak_entity();
         let cancel_entity = entity.clone();
         let cancel_request = (item.id.clone(), action.clone());
         let (item, action) = (item.clone(), action.clone());
-        view.popover.dismiss(window, cx);
+        dismiss_popover_if_open(view, opened_from_page, window, cx);
         confirm_recording_discard(
             name.as_deref(),
             frozen.as_deref(),
             window,
             cx,
-            restore_cleanup_action(cancel_entity, cancel_request.0, cancel_request.1),
+            restore_cleanup_action(
+                cancel_entity,
+                cancel_request.0,
+                cancel_request.1,
+                opened_from_page,
+            ),
             move |window: &mut Window, cx: &mut App| {
                 let (entity, item, action) = (entity.clone(), item.clone(), action.clone());
                 window.defer(cx, move |window, cx| {
@@ -223,10 +277,7 @@ fn activate_item(
                             view.keep_open_for_removal = true;
                             view.state
                                 .update(cx, |state, cx| state.refresh_activity(cx));
-                            if !view.popover.is_open(cx) {
-                                view.popover.toggle(window, cx);
-                            }
-                            view.close_focus.focus(window, cx);
+                            reopen_or_focus_after_confirm(view, opened_from_page, window, cx);
                             cx.notify();
                             return;
                         }
@@ -236,10 +287,7 @@ fn activate_item(
                                 confirmed_command.push("--yes".into());
                             }
                             if run_cli(view, &item, &action, &confirmed_command, window, cx) {
-                                if !view.popover.is_open(cx) {
-                                    view.popover.toggle(window, cx);
-                                }
-                                view.close_focus.focus(window, cx);
+                                reopen_or_focus_after_confirm(view, opened_from_page, window, cx);
                             }
                         }
                     });
@@ -261,33 +309,36 @@ fn activate_item(
             .cleanup_target_name(&item.id)
             .or_else(|| item.meeting.as_ref().map(|meeting| meeting.title.as_str()))
             .map(str::to_owned);
-        let label = super::cleanup_dismiss_label(item);
+        let kind = super::cleanup_dismiss_kind(item);
+        let opened_from_page = on_activity_page(view);
         let entity = cx.weak_entity();
         let cancel_entity = entity.clone();
         let cancel_request = (item.id.clone(), action.clone());
         let (item, action) = (item.clone(), action.clone());
-        view.popover.dismiss(window, cx);
+        dismiss_popover_if_open(view, opened_from_page, window, cx);
         confirm_cleanup_dismissal_with_actions(
             (&target, name.as_deref()),
-            label,
+            kind,
             warning,
             details,
             window,
             cx,
             (
-                restore_cleanup_action(cancel_entity, cancel_request.0, cancel_request.1),
+                restore_cleanup_action(
+                    cancel_entity,
+                    cancel_request.0,
+                    cancel_request.1,
+                    opened_from_page,
+                ),
                 move |window: &mut Window, cx: &mut App| {
                     let (entity, item, action) = (entity.clone(), item.clone(), action.clone());
-                    // Reopen Activity after the dialog closes so the result remains visible.
+                    // Reopen Activity (or focus page) after the dialog closes so feedback remains visible.
                     window.defer(cx, move |window, cx| {
                         let _ = entity.update(cx, |view, cx| {
                             if let Some(command) = &action.command
                                 && run_cli(view, &item, &action, command, window, cx)
                             {
-                                if !view.popover.is_open(cx) {
-                                    view.popover.toggle(window, cx);
-                                }
-                                view.close_focus.focus(window, cx);
+                                reopen_or_focus_after_confirm(view, opened_from_page, window, cx);
                             }
                         });
                     });
@@ -295,17 +346,19 @@ fn activate_item(
             ),
         );
     } else if let Some(command) = &action.command {
+        let opened_from_page = on_activity_page(view);
         if run_cli(view, item, action, command, window, cx) {
-            view.close_focus.focus(window, cx);
+            focus_after_action(view, opened_from_page, window, cx);
         }
     } else if matches!(
         item.id.as_str(),
         UNREADABLE_CLEANUP_LIST_ROW | UNREADABLE_QUEUE_ROW
     ) && action.verb == ActivityVerb::Retry
     {
+        let opened_from_page = on_activity_page(view);
         view.state
             .update(cx, |state, cx| state.refresh_activity(cx));
-        view.close_focus.focus(window, cx);
+        focus_after_action(view, opened_from_page, window, cx);
     } else if item.kind == ActivityKind::Import {
         let import_run_id = item
             .id
@@ -321,23 +374,25 @@ fn activate_item(
                     .max()
             });
         if let Some(id) = import_run_id {
+            let opened_from_page = on_activity_page(view);
             if action.verb == ActivityVerb::Cancel {
                 view.imports
                     .update(cx, |imports, cx| imports.cancel_waiting(Some(id), cx));
-                view.close_focus.focus(window, cx);
+                focus_after_action(view, opened_from_page, window, cx);
             } else if action.verb == ActivityVerb::Retry
                 && view
                     .state
                     .update(cx, |state, cx| state.retry_import(id, &view.imports, cx))
             {
-                view.close_focus.focus(window, cx);
+                focus_after_action(view, opened_from_page, window, cx);
             }
         }
     } else if item.kind == ActivityKind::ModelDownload {
+        let opened_from_page = on_activity_page(view);
         if item.id.starts_with("setup-model-download:") && action.verb == ActivityVerb::Cancel {
             let downloads = view.state.read(cx).model_downloads().clone();
             downloads.update(cx, ModelDownloads::cancel);
-            view.close_focus.focus(window, cx);
+            focus_after_action(view, opened_from_page, window, cx);
         } else {
             let command = view
                 .state
@@ -346,7 +401,7 @@ fn activate_item(
                 .read(cx)
                 .download_action(&item.id, action.verb);
             if command.is_some_and(|run| run(cx)) {
-                view.close_focus.focus(window, cx);
+                focus_after_action(view, opened_from_page, window, cx);
             } else if action.verb == ActivityVerb::Retry {
                 open_models(view, window, cx);
             }
@@ -358,13 +413,17 @@ fn restore_cleanup_action(
     entity: gpui::WeakEntity<ActivityToolbar>,
     id: String,
     action: ActivityAction,
+    opened_from_page: bool,
 ) -> impl Fn(&mut Window, &mut App) + Clone {
     move |window, cx| {
         let (entity, id, action) = (entity.clone(), id.clone(), action.clone());
         window.defer(cx, move |window, cx| {
             let _ = entity.update(cx, |view, cx| {
+                if opened_from_page && !on_activity_page(view) {
+                    return;
+                }
                 let rows = model::rows(view, cx);
-                if rows.is_empty() {
+                if !opened_from_page && (rows.is_empty() || on_activity_page(view)) {
                     return;
                 }
                 let feed = view.state.read(cx).activity().read(cx);
@@ -378,12 +437,17 @@ fn restore_cleanup_action(
                 } else {
                     &view.dismissal_focus
                 };
+                let fallback = if opened_from_page {
+                    &view.page_focus
+                } else {
+                    &view.close_focus
+                };
                 let focus = handles
                     .get(&id)
                     .filter(|_| still_available)
-                    .unwrap_or(&view.close_focus)
+                    .unwrap_or(fallback)
                     .clone();
-                if !view.popover.is_open(cx) {
+                if !opened_from_page && !view.popover.is_open(cx) {
                     view.popover.toggle(window, cx);
                 }
                 focus.focus(window, cx);
@@ -398,13 +462,15 @@ fn open_meeting(
     window: &mut Window,
     cx: &mut Context<ActivityToolbar>,
 ) {
-    view.popover.dismiss(window, cx);
+    dismiss_popover_if_open(view, on_activity_page(view), window, cx);
     view.state
         .update(cx, |state, cx| state.open_meeting(id.clone(), cx));
 }
 
 fn open_models(view: &ActivityToolbar, window: &mut Window, cx: &mut App) {
-    view.popover.dismiss(window, cx);
+    if !on_activity_page(view) && view.popover.is_open(cx) {
+        view.popover.dismiss(window, cx);
+    }
     view.state.update(cx, |_, cx| {
         cx.emit(AppEvent::OpenSettings(Some(SettingsPage::Transcription)));
     });
@@ -418,6 +484,7 @@ fn run_cli(
     window: &Window,
     cx: &mut Context<ActivityToolbar>,
 ) -> bool {
+    let opened_from_page = on_activity_page(view);
     let state = view.state.clone();
     let app = state.read(cx);
     let cli = app.cli().clone();
@@ -481,20 +548,27 @@ fn run_cli(
         }
         let _ = view.update_in(cx, |view, window, cx| {
             if confirm {
-                view.popover.dismiss(window, cx);
+                dismiss_popover_if_open(view, opened_from_page, window, cx);
                 if let Some(review) = discard {
                     let entity = cx.weak_entity();
                     review.open_with_cancel(
                         window,
                         cx,
-                        restore_cleanup_action(entity.clone(), job_id, action.clone()),
+                        restore_cleanup_action(
+                            entity.clone(),
+                            job_id,
+                            action.clone(),
+                            opened_from_page,
+                        ),
                         move |command, window, cx| {
                             let _ = entity.update(cx, |view, cx| {
-                                if run_cli(view, &item, &action, &command, window, cx)
-                                    && !view.popover.is_open(cx)
-                                {
-                                    view.popover.toggle(window, cx);
-                                    view.close_focus.focus(window, cx);
+                                if run_cli(view, &item, &action, &command, window, cx) {
+                                    reopen_or_focus_after_confirm(
+                                        view,
+                                        opened_from_page,
+                                        window,
+                                        cx,
+                                    );
                                 }
                             });
                         },
@@ -567,6 +641,7 @@ fn dismiss_queue_job(
     if keeps_unsaved_recording {
         view.keep_open_for_removal = true;
     }
+    let opened_from_page = on_activity_page(view);
     let write = cx.background_executor().spawn(async move {
         let Some(queue) = Queue::open_existing(library.root())? else {
             return Err(broscribe_core::Error::NotFound("job".into()));
@@ -595,11 +670,11 @@ fn dismiss_queue_job(
                             "Dismissed from Activity. The recording is still kept.".into(),
                         ));
                     }
-                    view.close_focus.focus(window, cx);
+                    focus_after_action(view, opened_from_page, window, cx);
                 }
                 Err(broscribe_core::Error::NotFound(_)) => {
                     view.keep_open_for_removal = false;
-                    view.close_focus.focus(window, cx);
+                    focus_after_action(view, opened_from_page, window, cx);
                 }
                 Err(error) => {
                     view.keep_open_for_removal = true;
@@ -762,7 +837,7 @@ impl DiscardReview {
         let command = self.command;
         confirm_cleanup_dismissal_with_actions(
             (&self.target, self.title.as_deref()),
-            DISCARD_RECORDING,
+            CleanupDismissKind::DiscardRecording,
             None,
             self.details,
             window,
@@ -778,6 +853,25 @@ impl DiscardReview {
 pub(crate) const DISMISS_FOREIGN: &str = "Dismiss request from another profile";
 pub(crate) const DISMISS_LEGACY: &str = "Dismiss older request";
 pub(crate) const KEEP_RECORDING: &str = "Keep recording";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CleanupDismissKind {
+    DiscardRecording,
+    KeepRecording,
+    Foreign,
+    Legacy,
+}
+
+impl CleanupDismissKind {
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::DiscardRecording => DISCARD_RECORDING,
+            Self::KeepRecording => KEEP_RECORDING,
+            Self::Foreign => DISMISS_FOREIGN,
+            Self::Legacy => DISMISS_LEGACY,
+        }
+    }
+}
 
 pub(crate) fn dismissal_title(target: &Target, name: Option<&str>) -> String {
     let operation = match target {
@@ -797,7 +891,7 @@ pub(crate) fn dismissal_title(target: &Target, name: Option<&str>) -> String {
 
 pub(crate) fn confirm_cleanup_dismissal(
     request: (&Target, Option<&str>),
-    label: &'static str,
+    kind: CleanupDismissKind,
     warning: Option<&'static str>,
     details: String,
     window: &mut Window,
@@ -806,7 +900,7 @@ pub(crate) fn confirm_cleanup_dismissal(
 ) {
     confirm_cleanup_dismissal_with_actions(
         request,
-        label,
+        kind,
         warning,
         details,
         window,
@@ -817,7 +911,7 @@ pub(crate) fn confirm_cleanup_dismissal(
 
 fn confirm_cleanup_dismissal_with_actions(
     request: (&Target, Option<&str>),
-    label: &'static str,
+    kind: CleanupDismissKind,
     warning: Option<&'static str>,
     details: String,
     window: &mut Window,
@@ -831,13 +925,15 @@ fn confirm_cleanup_dismissal_with_actions(
         return;
     }
     let (target, name) = request;
-    let discarding = label == DISCARD_RECORDING;
+    let label = kind.label();
+    let discarding = matches!(kind, CleanupDismissKind::DiscardRecording);
+    let keeping = matches!(kind, CleanupDismissKind::KeepRecording);
     let title = if discarding {
         name.map_or_else(
             || "Discard this recording?".into(),
             |name| format!("Discard “{name}”?"),
         )
-    } else if label == KEEP_RECORDING {
+    } else if keeping {
         name.map_or_else(
             || "Keep this recording?".into(),
             |name| format!("Keep “{name}”?"),
@@ -872,7 +968,7 @@ fn confirm_cleanup_dismissal_with_actions(
         ));
         spec.irreversible = false;
         spec.primary_action = true;
-        let consequence = if label == KEEP_RECORDING {
+        let consequence = if keeping {
             Some("BroScribe can transcribe and save this recording as a meeting.")
         } else if warning.is_none() && matches!(target, Target::Session(_)) {
             Some(

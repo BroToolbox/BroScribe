@@ -377,7 +377,7 @@ impl RecordControl {
         }
     }
 
-    pub(super) fn in_capture(&self) -> bool {
+    pub fn in_capture(&self) -> bool {
         self.snapshot.active.is_some()
     }
 
@@ -1400,8 +1400,8 @@ impl Render for LiveRecordControls {
                 },
             );
             let entity = self.control.clone();
-            let start = kit::primary(
-                kit::disable_action(
+            let start = kit::disable_action(
+                kit::primary(
                     Button::new("live-record-start")
                         .accessibility_label(words)
                         .child(kit::record_dot(true, held, cx))

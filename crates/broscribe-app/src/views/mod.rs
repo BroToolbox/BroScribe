@@ -8,6 +8,7 @@ pub mod delete_meeting;
 pub mod export;
 pub mod generate;
 pub mod import_sheet;
+pub mod interim;
 pub mod library;
 pub mod meeting;
 pub mod panel;

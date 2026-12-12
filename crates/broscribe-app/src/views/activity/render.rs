@@ -15,9 +15,80 @@ use crate::jobs::activity::CommandStatus;
 use crate::ui::type_scale::{TextRole, TextRoleExt as _, tabular};
 use crate::ui::{Spoken, heading, icons, kit, text_line};
 
-use super::ActivityToolbar;
 use super::actions::Operation;
 use super::model::{self, Row};
+use super::{ActivityToolbar, CleanupDismissKind};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ActivityCounts {
+    pub failed: usize,
+    pub partial: usize,
+    pub confirmations: usize,
+    pub running: usize,
+    pub waiting: usize,
+}
+
+impl ActivityCounts {
+    pub(super) fn from_rows(rows: &[Row]) -> Self {
+        let mut counts = Self::default();
+        for row in rows {
+            let item = &row.item;
+            match item.state {
+                ActivityState::Failed if foreign_removal_needs_attention(item) => {
+                    counts.partial += 1;
+                }
+                ActivityState::Failed => counts.failed += 1,
+                ActivityState::DoneWithProblems => counts.partial += 1,
+                ActivityState::Queued if is_confirmation(item) => counts.confirmations += 1,
+                ActivityState::Queued => counts.waiting += 1,
+                ActivityState::Running => counts.running += 1,
+                ActivityState::Stopped | ActivityState::DoneRecently => {}
+            }
+        }
+        counts
+    }
+
+    pub fn needs_attention(self) -> usize {
+        self.partial + self.confirmations
+    }
+
+    pub fn total(self) -> usize {
+        self.failed + self.partial + self.confirmations + self.running + self.waiting
+    }
+}
+
+pub(super) fn is_confirmation(item: &ActivityItem) -> bool {
+    item.label == broscribe_core::activity::DISCARD_NEEDS_CONFIRMATION
+        || item.label == broscribe_core::activity::RECORDING_DELETION_NEEDS_CONFIRMATION
+}
+
+fn summary_text(counts: ActivityCounts) -> (String, &'static str) {
+    let attention = if counts.partial == 1 {
+        "needs attention"
+    } else {
+        "need attention"
+    };
+    let text = [
+        (counts.running, "running"),
+        (counts.waiting, "waiting"),
+        (
+            counts.confirmations,
+            if counts.confirmations == 1 {
+                "needs your confirmation"
+            } else {
+                "need your confirmation"
+            },
+        ),
+        (counts.failed, "failed"),
+        (counts.partial, attention),
+    ]
+    .into_iter()
+    .filter(|(count, _)| *count != 0)
+    .map(|(count, word)| format!("{count} {word}"))
+    .collect::<Vec<_>>()
+    .join(" · ");
+    (text, attention)
+}
 
 pub(super) fn toolbar(
     view: &ActivityToolbar,
@@ -25,45 +96,8 @@ pub(super) fn toolbar(
     window: &Window,
     cx: &Context<ActivityToolbar>,
 ) -> AnyElement {
-    let running = count(rows, ActivityState::Running);
-    let confirmations = rows
-        .iter()
-        .filter(|row| {
-            row.item.state == ActivityState::Queued
-                && row.item.label == broscribe_core::activity::DISCARD_NEEDS_CONFIRMATION
-        })
-        .count();
-    let waiting = count(rows, ActivityState::Queued) - confirmations;
-    let foreign = rows
-        .iter()
-        .filter(|row| foreign_removal_needs_attention(&row.item))
-        .count();
-    let failed = count(rows, ActivityState::Failed) - foreign;
-    let partial = count(rows, ActivityState::DoneWithProblems) + foreign;
-    let attention = if partial == 1 {
-        "needs attention"
-    } else {
-        "need attention"
-    };
-    let counts = [
-        (running, "running"),
-        (waiting, "waiting"),
-        (
-            confirmations,
-            if confirmations == 1 {
-                "needs your confirmation"
-            } else {
-                "need your confirmation"
-            },
-        ),
-        (failed, "failed"),
-        (partial, attention),
-    ]
-    .into_iter()
-    .filter(|(count, _)| *count != 0)
-    .map(|(count, word)| format!("{count} {word}"))
-    .collect::<Vec<_>>()
-    .join(" · ");
+    let summary = ActivityCounts::from_rows(rows);
+    let (counts, attention) = summary_text(summary);
     let open = view.popover.is_open(cx);
     let expanded = if open { "expanded" } else { "collapsed" };
     let accessible_name = if counts.is_empty() {
@@ -71,7 +105,7 @@ pub(super) fn toolbar(
     } else {
         format!("Activity, {counts}, {expanded}")
     };
-    let indicator = if failed > 0 {
+    let indicator = if summary.failed > 0 {
         let danger = cx.theme().danger;
         div()
             .debug_selector(|| "activity-failed-indicator".into())
@@ -85,19 +119,29 @@ pub(super) fn toolbar(
                     .text_color(danger),
             )
             .child(
-                kit::badge(kit::BadgeTone::Neutral, format!("{failed} failed"), cx)
-                    .bg(cx.theme().background)
-                    .border_color(danger)
-                    .text_color(danger)
-                    .debug_selector(|| "activity-count-indicator".into()),
+                kit::badge(
+                    kit::BadgeTone::Neutral,
+                    format!("{} failed", summary.failed),
+                    cx,
+                )
+                .bg(cx.theme().background)
+                .border_color(danger)
+                .text_color(danger)
+                .debug_selector(|| "activity-count-indicator".into()),
             )
     } else {
-        let (tone, label) = if partial > 0 {
-            (kit::BadgeTone::Attention, format!("{partial} {attention}"))
-        } else if confirmations > 0 {
-            (kit::BadgeTone::Attention, confirmations.to_string())
+        let (tone, label) = if summary.partial > 0 {
+            (
+                kit::BadgeTone::Attention,
+                format!("{} {attention}", summary.partial),
+            )
+        } else if summary.confirmations > 0 {
+            (kit::BadgeTone::Attention, summary.confirmations.to_string())
         } else {
-            (kit::BadgeTone::Neutral, (running + waiting).to_string())
+            (
+                kit::BadgeTone::Neutral,
+                (summary.running + summary.waiting).to_string(),
+            )
         };
         kit::badge(tone, label, cx).debug_selector(|| "activity-count-indicator".into())
     };
@@ -117,9 +161,7 @@ pub(super) fn toolbar(
             ActivityState::Failed => (Role::Alert, failure_words(item)),
             ActivityState::DoneWithProblems => (Role::Status, item.label.clone()),
             ActivityState::Running => (Role::Status, row.announcement.clone()),
-            ActivityState::Queued
-                if item.label == broscribe_core::activity::DISCARD_NEEDS_CONFIRMATION =>
-            {
+            ActivityState::Queued if is_confirmation(item) => {
                 (Role::Status, pending_removal_words(item))
             }
             _ => return None,
@@ -148,10 +190,6 @@ pub(super) fn toolbar(
             cx,
         ))
         .into_any_element()
-}
-
-fn count(rows: &[Row], state: ActivityState) -> usize {
-    rows.iter().filter(|row| row.item.state == state).count()
 }
 
 fn foreign_removal_needs_attention(item: &ActivityItem) -> bool {
@@ -209,17 +247,17 @@ pub(crate) fn pending_removal_title(item: &ActivityItem, target_name: Option<&st
     )
 }
 
-pub(crate) fn cleanup_dismiss_label(item: &ActivityItem) -> &'static str {
+pub(crate) fn cleanup_dismiss_kind(item: &ActivityItem) -> CleanupDismissKind {
     if item.actions.iter().any(|action| action.keeps_discard()) {
-        super::actions::KEEP_RECORDING
+        CleanupDismissKind::KeepRecording
     } else if item
         .actions
         .iter()
         .any(|action| action.verb == ActivityVerb::Retry)
     {
-        super::DISMISS_LEGACY
+        CleanupDismissKind::Legacy
     } else {
-        super::DISMISS_FOREIGN
+        CleanupDismissKind::Foreign
     }
 }
 
@@ -229,37 +267,98 @@ fn panel(
     counts: String,
     cx: &Context<ActivityToolbar>,
 ) -> Div {
+    let header = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(kit::SPACE_2)
+        .child(heading("activity-heading", "Activity").text_role(TextRole::Subheading))
+        .when(!counts.is_empty(), |header| {
+            header.child(
+                text_line("activity-counts", Role::Label, counts)
+                    .text_role(TextRole::Caption)
+                    .text_color(cx.theme().muted_foreground),
+            )
+        })
+        .child(div().flex_1())
+        .child(kit::focus_target(
+            Button::new("activity-close")
+                .accessibility_label("Close")
+                .icon(icons::DISMISS)
+                .ghost()
+                .small()
+                .track_focus(&view.close_focus)
+                .on_click(cx.listener(|view, _, window, cx| {
+                    view.popover.dismiss(window, cx);
+                })),
+        ));
+    add_feedback_and_jobs(
+        div().flex().flex_col().gap(kit::SPACE_3).child(header),
+        view,
+        rows,
+        false,
+        cx,
+    )
+}
+
+pub(super) fn render_page(
+    view: &ActivityToolbar,
+    rows: &[Row],
+    cx: &Context<ActivityToolbar>,
+) -> AnyElement {
+    let summary = ActivityCounts::from_rows(rows);
+    let (counts, _) = summary_text(summary);
+    let header = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(kit::SPACE_2)
+        .child(heading("activity-heading", "Activity").text_role(TextRole::Title))
+        .when(!counts.is_empty(), |header| {
+            header.child(
+                text_line("activity-counts", Role::Label, counts)
+                    .text_role(TextRole::Caption)
+                    .text_color(cx.theme().muted_foreground),
+            )
+        });
+    let body = add_feedback_and_jobs(
+        div()
+            .p(kit::SPACE_6)
+            .flex()
+            .flex_col()
+            .gap(kit::SPACE_4)
+            .child(header),
+        view,
+        rows,
+        true,
+        cx,
+    );
     div()
+        .size_full()
+        .min_h_0()
         .flex()
         .flex_col()
-        .gap(kit::SPACE_3)
+        .track_focus(&view.page_focus)
         .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(kit::SPACE_2)
-                .child(heading("activity-heading", "Activity").text_role(TextRole::Subheading))
-                .when(!counts.is_empty(), |header| {
-                    header.child(
-                        text_line("activity-counts", Role::Label, counts)
-                            .text_role(TextRole::Caption)
-                            .text_color(cx.theme().muted_foreground),
-                    )
-                })
-                .child(div().flex_1())
-                .child(kit::focus_target(
-                    Button::new("activity-close")
-                        .accessibility_label("Close")
-                        .icon(icons::DISMISS)
-                        .ghost()
-                        .small()
-                        .track_focus(&view.close_focus)
-                        .on_click(cx.listener(|view, _, window, cx| {
-                            view.popover.dismiss(window, cx);
-                        })),
-                )),
+            kit::scroll_y("activity-page")
+                .debug_selector(|| "activity-page".into())
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .w_full()
+                .child(body),
         )
+        .into_any_element()
+}
+
+fn add_feedback_and_jobs(
+    mut container: Div,
+    view: &ActivityToolbar,
+    rows: &[Row],
+    show_empty: bool,
+    cx: &Context<ActivityToolbar>,
+) -> Div {
+    container = container
         .when_some(view.feedback.as_ref(), |panel, (kind, words)| {
             panel.child(kit::status_without_wait_clock(
                 "activity-feedback",
@@ -277,8 +376,15 @@ fn panel(
                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(details.clone()));
                 },
             ))
-        })
-        .child(
+        });
+    if show_empty && rows.is_empty() {
+        container = container.child(meta(
+            "activity-empty",
+            "No background jobs or requests right now.".into(),
+            cx,
+        ));
+    } else {
+        container = container.child(
             div()
                 .id("activity-jobs")
                 .role(Role::List)
@@ -290,18 +396,19 @@ fn panel(
                         .enumerate()
                         .map(|(index, row)| kit::focus_target(job_row(view, row, index != 0, cx))),
                 ),
-        )
-        .child(
-            div()
-                .border_t_1()
-                .border_color(cx.theme().border)
-                .pt(kit::SPACE_2)
-                .child(meta(
-                    "activity-finished-note",
-                    "Finished jobs leave this list.".into(),
-                    cx,
-                )),
-        )
+        );
+    }
+    container.child(
+        div()
+            .border_t_1()
+            .border_color(cx.theme().border)
+            .pt(kit::SPACE_2)
+            .child(meta(
+                "activity-finished-note",
+                "Finished jobs leave this list.".into(),
+                cx,
+            )),
+    )
 }
 
 fn job_row(
@@ -433,8 +540,7 @@ fn buttons(
     let mut actions = Vec::new();
     if older_notice && has_folder {
         actions.push(row_button(
-            "job-show-folder".into(),
-            "Show folder",
+            RowButtonKind::ShowFolder,
             row,
             Operation::ShowFolder,
             true,
@@ -447,20 +553,20 @@ fn buttons(
             durable_dismiss = Some(action);
             continue;
         }
-        let label = match action.verb {
-            ActivityVerb::Cancel if older_notice => "OK",
+        let kind = match action.verb {
+            ActivityVerb::Cancel if older_notice => RowButtonKind::Ok,
             ActivityVerb::Cancel
                 if action.dismisses_foreign_cleanup() || action.keeps_discard() =>
             {
-                cleanup_dismiss_label(item)
+                RowButtonKind::CleanupDismiss(cleanup_dismiss_kind(item))
             }
             ActivityVerb::Cancel
                 if item.id.starts_with(model::CLEANUP_ROW)
                     || item.id == broscribe_core::activity::SCHEDULED_STORAGE_ROW =>
             {
-                "Dismiss"
+                RowButtonKind::Dismiss
             }
-            ActivityVerb::Cancel => "Cancel",
+            ActivityVerb::Cancel => RowButtonKind::Cancel,
             ActivityVerb::Retry
                 if item.kind == ActivityKind::ModelDownload
                     && !has_download_retry(view, item, cx) =>
@@ -470,16 +576,15 @@ fn buttons(
             ActivityVerb::Retry
                 if item.label == broscribe_core::activity::DISCARD_NEEDS_CONFIRMATION =>
             {
-                "Review discard"
+                RowButtonKind::ReviewDiscard
             }
-            ActivityVerb::Retry => "Try again",
-            ActivityVerb::Open => "Open meeting",
-            ActivityVerb::Discard => "Discard recording",
+            ActivityVerb::Retry => RowButtonKind::TryAgain,
+            ActivityVerb::Open => RowButtonKind::OpenMeeting,
+            ActivityVerb::Discard => RowButtonKind::DiscardRecording,
             ActivityVerb::Dismiss => unreachable!(),
         };
         let button = row_button(
-            format!("job-{}", label.to_lowercase().replace(' ', "-")).into(),
-            label,
+            kind,
             row,
             Operation::Item(action.clone()),
             command.is_none()
@@ -488,12 +593,9 @@ fn buttons(
             cx,
         )
         .when_some(
-            match label {
-                "Review discard" => view.discard_review_focus.get(&item.id),
-                _ if action.verb == ActivityVerb::Discard
-                    || action.dismisses_foreign_cleanup()
-                    || action.keeps_discard() =>
-                {
+            match kind {
+                RowButtonKind::ReviewDiscard => view.discard_review_focus.get(&item.id),
+                RowButtonKind::DiscardRecording | RowButtonKind::CleanupDismiss(_) => {
                     view.dismissal_focus.get(&item.id)
                 }
                 _ => None,
@@ -504,8 +606,7 @@ fn buttons(
     }
     if row.show_import {
         actions.push(row_button(
-            "job-show-import".into(),
-            "Show import",
+            RowButtonKind::ShowImport,
             row,
             Operation::ShowImport,
             true,
@@ -514,8 +615,7 @@ fn buttons(
     }
     if row.can_open_models() {
         actions.push(row_button(
-            "job-models".into(),
-            "Open model settings",
+            RowButtonKind::OpenModels,
             row,
             Operation::OpenModels,
             true,
@@ -524,8 +624,7 @@ fn buttons(
     }
     for (index, id) in item.related_meetings.iter().enumerate() {
         actions.push(row_button(
-            format!("job-open-related-{index}").into(),
-            &format!("Open related meeting {}", index + 1),
+            RowButtonKind::OpenRelated(index),
             row,
             Operation::OpenMeeting(id.clone()),
             true,
@@ -534,8 +633,7 @@ fn buttons(
     }
     if !older_notice && has_folder {
         actions.push(row_button(
-            "job-show-folder".into(),
-            "Show folder",
+            RowButtonKind::ShowFolder,
             row,
             Operation::ShowFolder,
             true,
@@ -548,8 +646,7 @@ fn buttons(
     };
     if has_details {
         actions.push(row_button(
-            "job-copy-details".into(),
-            "Copy details",
+            RowButtonKind::CopyDetails,
             row,
             Operation::CopyDetails,
             true,
@@ -558,8 +655,7 @@ fn buttons(
     }
     if let Some(action) = durable_dismiss {
         actions.push(row_button(
-            "job-dismiss".into(),
-            "Dismiss",
+            RowButtonKind::Dismiss,
             row,
             Operation::Item(action.clone()),
             command.is_none(),
@@ -567,8 +663,7 @@ fn buttons(
         ));
     } else if row.dismissible() {
         actions.push(row_button(
-            "job-dismiss".into(),
-            "Dismiss",
+            RowButtonKind::Dismiss,
             row,
             Operation::Dismiss(row.failure_attempt()),
             command != Some(CommandStatus::Sending),
@@ -587,9 +682,68 @@ fn has_download_retry(view: &ActivityToolbar, item: &ActivityItem, cx: &App) -> 
         .is_some()
 }
 
+#[derive(Clone, Copy)]
+enum RowButtonKind {
+    Ok,
+    CleanupDismiss(CleanupDismissKind),
+    Dismiss,
+    Cancel,
+    ReviewDiscard,
+    TryAgain,
+    OpenMeeting,
+    DiscardRecording,
+    ShowImport,
+    OpenModels,
+    OpenRelated(usize),
+    ShowFolder,
+    CopyDetails,
+}
+
+impl RowButtonKind {
+    fn id(self) -> ElementId {
+        match self {
+            Self::Ok => "job-ok".into(),
+            Self::CleanupDismiss(kind) => match kind {
+                CleanupDismissKind::KeepRecording => "job-keep-recording".into(),
+                CleanupDismissKind::Foreign => "job-dismiss-request-from-another-profile".into(),
+                CleanupDismissKind::Legacy => "job-dismiss-older-request".into(),
+                CleanupDismissKind::DiscardRecording => "job-discard-recording".into(),
+            },
+            Self::Dismiss => "job-dismiss".into(),
+            Self::Cancel => "job-cancel".into(),
+            Self::ReviewDiscard => "job-review-discard".into(),
+            Self::TryAgain => "job-try-again".into(),
+            Self::OpenMeeting => "job-open-meeting".into(),
+            Self::DiscardRecording => "job-discard-recording".into(),
+            Self::ShowImport => "job-show-import".into(),
+            Self::OpenModels => "job-models".into(),
+            Self::OpenRelated(index) => format!("job-open-related-{index}").into(),
+            Self::ShowFolder => "job-show-folder".into(),
+            Self::CopyDetails => "job-copy-details".into(),
+        }
+    }
+
+    fn label(self) -> String {
+        match self {
+            Self::Ok => "OK".into(),
+            Self::CleanupDismiss(kind) => kind.label().into(),
+            Self::Dismiss => "Dismiss".into(),
+            Self::Cancel => "Cancel".into(),
+            Self::ReviewDiscard => "Review discard".into(),
+            Self::TryAgain => "Try again".into(),
+            Self::OpenMeeting => "Open meeting".into(),
+            Self::DiscardRecording => "Discard recording".into(),
+            Self::ShowImport => "Show import".into(),
+            Self::OpenModels => "Open model settings".into(),
+            Self::OpenRelated(index) => format!("Open related meeting {}", index + 1),
+            Self::ShowFolder => "Show folder".into(),
+            Self::CopyDetails => "Copy details".into(),
+        }
+    }
+}
+
 fn row_button(
-    id: ElementId,
-    label: &str,
+    kind: RowButtonKind,
     row: &Row,
     operation: Operation,
     enabled: bool,
@@ -597,26 +751,39 @@ fn row_button(
 ) -> Button {
     let item = &row.item;
     let job_id = item.id.clone();
+    let label = kind.label();
+    let uses_meeting_target = matches!(
+        kind,
+        RowButtonKind::CleanupDismiss(CleanupDismissKind::Foreign | CleanupDismissKind::Legacy)
+    );
     let target_name = row.cleanup_target_name.as_deref().or_else(|| {
-        matches!(label, super::DISMISS_FOREIGN | super::DISMISS_LEGACY)
+        uses_meeting_target
             .then(|| item.meeting.as_ref().map(|meeting| meeting.title.as_str()))
             .flatten()
     });
     let target_label = target_name.map(|name| format!("{label} for {name}"));
-    let button_text = match (&target_label, label) {
-        (Some(text), "Try again") => text.as_str(),
-        _ => label,
+    let button_text = match (&target_label, kind) {
+        (Some(text), RowButtonKind::TryAgain) => text.as_str(),
+        _ => label.as_str(),
     };
     let named_action = target_label
         .as_deref()
         .map(|text| format!("{text}, {}", item.label));
-    kit::button(id, button_text, enabled, cx, move |view, window, cx| {
-        super::actions::activate(view, &job_id, &operation, window, cx);
-    })
+    kit::button(
+        kind.id(),
+        button_text,
+        enabled,
+        cx,
+        move |view, window, cx| {
+            super::actions::activate(view, &job_id, &operation, window, cx);
+        },
+    )
     .small()
     .ghost()
     .accessibility_label(named_action.unwrap_or_else(|| match &item.meeting {
-        Some(meeting) if label == "Open meeting" => format!("{label} {}", meeting.title),
+        Some(meeting) if matches!(kind, RowButtonKind::OpenMeeting) => {
+            format!("{label} {}", meeting.title)
+        }
         Some(meeting) => format!("{label}, {} · {}", item.label, meeting.title),
         None => item.target.as_deref().map_or_else(
             || {
@@ -676,5 +843,93 @@ mod tests {
             "{first}"
         );
         assert_ne!(first, second);
+    }
+
+    #[test]
+    fn mixed_activity_counts_are_mutually_exclusive() {
+        use broscribe_core::activity::{
+            ActivityAction, ActivityVerb, DISCARD_NEEDS_CONFIRMATION,
+            RECORDING_DELETION_NEEDS_CONFIRMATION,
+        };
+
+        use super::super::model::Row;
+
+        let make =
+            |id: &str, state: ActivityState, label: &str, actions: Vec<ActivityAction>| Row {
+                item: ActivityItem {
+                    id: id.into(),
+                    kind: ActivityKind::Other,
+                    label: label.into(),
+                    meeting: None,
+                    target: None,
+                    state,
+                    progress: ActivityProgress {
+                        fraction: None,
+                        words: "Synthetic".into(),
+                    },
+                    started_at: broscribe_core::schema::now(),
+                    failure_attempt: None,
+                    needs_model: false,
+                    holds_only_copy: false,
+                    actions,
+                    expires_at: None,
+                    related_meetings: Vec::new(),
+                    import_path: None,
+                },
+                show_import: false,
+                open_models: false,
+                detail: None,
+                announcement: String::new(),
+                cleanup_target_name: None,
+                from_queue: false,
+                has_durable_dismiss: false,
+            };
+        let foreign_action = ActivityAction {
+            verb: ActivityVerb::Cancel,
+            command: Some(vec![
+                "cleanup".into(),
+                "dismiss".into(),
+                "--from-other-profile".into(),
+            ]),
+        };
+        let rows = vec![
+            make("f-1", ActivityState::Failed, "Failed job", vec![]),
+            make(
+                "cleanup-recording:foreign",
+                ActivityState::Failed,
+                "Foreign",
+                vec![foreign_action],
+            ),
+            make(
+                "p-1",
+                ActivityState::DoneWithProblems,
+                "Partial import",
+                vec![],
+            ),
+            make(
+                "c-1",
+                ActivityState::Queued,
+                DISCARD_NEEDS_CONFIRMATION,
+                vec![],
+            ),
+            make(
+                "c-2",
+                ActivityState::Queued,
+                RECORDING_DELETION_NEEDS_CONFIRMATION,
+                vec![],
+            ),
+            make("q-1", ActivityState::Queued, "Queued job", vec![]),
+            make("r-1", ActivityState::Running, "Running job", vec![]),
+            make("s-1", ActivityState::Stopped, "Stopped job", vec![]),
+            make("d-1", ActivityState::DoneRecently, "Recent job", vec![]),
+        ];
+        let counts = super::ActivityCounts::from_rows(&rows);
+        assert_eq!(counts.failed, 1);
+        assert_eq!(counts.partial, 2);
+        assert_eq!(counts.confirmations, 2);
+        assert_eq!(counts.needs_attention(), 4);
+        assert_eq!(counts.running, 1);
+        assert_eq!(counts.waiting, 1);
+        assert_eq!(counts.total(), 7);
     }
 }

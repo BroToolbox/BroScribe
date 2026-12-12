@@ -22,6 +22,7 @@ use crate::{Library, MeetingId, Result};
 pub const SCHEDULED_STORAGE_ROW: &str = "scheduled-storage";
 pub const RECENT_FOR: TimeDelta = TimeDelta::minutes(10);
 pub const DISCARD_NEEDS_CONFIRMATION: &str = "Discard needs confirmation";
+pub use crate::cleanup::RECORDING_DELETION_NEEDS_CONFIRMATION;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

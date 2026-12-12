@@ -356,6 +356,9 @@ pub struct MainWindow {
     activity: crate::views::activity::Surface,
     search: crate::views::search::Surface,
     today: crate::views::today::Surface,
+    live_page: Entity<crate::views::interim::LiveView>,
+    import_page: Entity<crate::views::interim::ImportView>,
+    dictation_page: Entity<crate::views::interim::DictationView>,
     last_route: Option<Route>,
     back: VecDeque<HistoryEntry>,
     forward: VecDeque<HistoryEntry>,
@@ -693,7 +696,7 @@ impl MainWindow {
             state: state.clone(),
             deps,
             library_index_banner: library.read(cx).index_banner_state(cx),
-            library,
+            library: library.clone(),
             meeting: None,
             retry_confirmations: VecDeque::new(),
             recording_confirmation_results: VecDeque::new(),
@@ -712,6 +715,9 @@ impl MainWindow {
             ),
             search: crate::views::search::Surface::new(&state, window, cx),
             today: crate::views::today::Surface::new(&state, window, cx),
+            live_page: cx.new(|cx| crate::views::interim::LiveView::new(&recording_control, cx)),
+            import_page: cx.new(|cx| crate::views::interim::ImportView::new(library.clone(), cx)),
+            dictation_page: cx.new(crate::views::interim::DictationView::new),
             last_route: None,
             back: VecDeque::new(),
             forward: VecDeque::new(),
@@ -1517,12 +1523,35 @@ impl MainWindow {
                     areas.push((2, self.content_focus.clone(), Some(review.focus_handle(cx))));
                 }
             }
-            Route::Today
-            | Route::Actions
-            | Route::Activity
-            | Route::Live
-            | Route::Import
-            | Route::Dictation => {
+            Route::Activity => {
+                areas.push((
+                    2,
+                    self.content_focus.clone(),
+                    Some(self.activity.page_focus(cx)),
+                ));
+            }
+            Route::Live => {
+                areas.push((
+                    2,
+                    self.content_focus.clone(),
+                    Some(self.live_page.focus_handle(cx)),
+                ));
+            }
+            Route::Import => {
+                areas.push((
+                    2,
+                    self.content_focus.clone(),
+                    Some(self.import_page.focus_handle(cx)),
+                ));
+            }
+            Route::Dictation => {
+                areas.push((
+                    2,
+                    self.content_focus.clone(),
+                    Some(self.dictation_page.focus_handle(cx)),
+                ));
+            }
+            Route::Today | Route::Actions => {
                 areas.push((2, self.content_focus.clone(), None));
             }
         }
@@ -2146,14 +2175,10 @@ impl MainWindow {
             Route::People { .. } => people::render(self.people.as_ref()),
             Route::Review => review::render(self.review.as_ref()),
             Route::Identify { .. } => review::render_identify(self.review.as_ref()),
-            Route::Activity | Route::Live | Route::Import | Route::Dictation => div()
-                .flex_1()
-                .p(kit::SPACE_6)
-                .child(heading(
-                    "interim-route-heading",
-                    history_destination_in(&self.shown.route, i18n::locale(cx)),
-                ))
-                .into_any_element(),
+            Route::Activity => self.activity.render_page(),
+            Route::Live => self.live_page.clone().into_any_element(),
+            Route::Import => self.import_page.clone().into_any_element(),
+            Route::Dictation => self.dictation_page.clone().into_any_element(),
         }
     }
 
@@ -10115,6 +10140,277 @@ mod tests {
         let mut required = labels.iter().map(String::as_str).collect::<Vec<_>>();
         required.push("Try again synthetic-busy.json");
         kit::assert_tab_region(visual, "Activity", "activity-popover-panel", &required);
+    }
+
+    #[gpui::test]
+    fn activity_page_scrolls_confirms_preserves_feedback_and_fences_late_focus(
+        cx: &mut TestAppContext,
+    ) {
+        use broscribe_core::activity::{
+            ActivityAction, ActivityItem, ActivityKind, ActivityProgress, ActivityState,
+            ActivityVerb,
+        };
+        use broscribe_core::queue::{Queue, RECORD_FINAL_KIND};
+        use broscribe_ipc::{DaemonState, Event, StoppedRecording, StoppedRecordingState};
+        use broscribe_platform::fakes::FakeProcessProbe;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = shell_state(cx, dir.path());
+        let data_dir = state.read_with(cx, |state, _| state.paths().data_dir.clone());
+        let saved = save_reading_size(&data_dir, ReadingSize::Largest);
+        state.update(cx, |state, cx| state.set_config(saved, cx));
+        let (main, visual) = super::u56_tests::root_shell(&state, cx);
+        visual.simulate_resize(size(px(900.), px(560.)));
+        let feed = state.read_with(visual, |state, _| state.activity().clone());
+        feed.update(visual, |feed, cx| {
+            let start = broscribe_core::schema::now();
+            let mut items: Vec<_> = (0..12)
+                .map(|i| ActivityItem {
+                    id: format!("page-fixture-{i}"),
+                    kind: ActivityKind::Import,
+                    label: format!("Importing synthetic sample {i}"),
+                    meeting: None,
+                    target: None,
+                    state: ActivityState::Queued,
+                    progress: ActivityProgress {
+                        fraction: None,
+                        words: "Queued · 2 jobs ahead".into(),
+                    },
+                    failure_attempt: None,
+                    needs_model: false,
+                    holds_only_copy: false,
+                    started_at: start,
+                    actions: vec![ActivityAction::app(ActivityVerb::Cancel)],
+                    expires_at: None,
+                    related_meetings: Vec::new(),
+                    import_path: None,
+                })
+                .collect();
+            items.push(ActivityItem {
+                id: "page-manifest-busy".into(),
+                kind: ActivityKind::Import,
+                label: "Import unfinished".into(),
+                meeting: None,
+                target: None,
+                state: ActivityState::DoneWithProblems,
+                progress: ActivityProgress {
+                    fraction: None,
+                    words: "0 imported · 1 still being processed · Run it again later.".into(),
+                },
+                failure_attempt: None,
+                needs_model: false,
+                holds_only_copy: false,
+                started_at: start,
+                actions: vec![ActivityAction::app(ActivityVerb::Retry)],
+                expires_at: None,
+                related_meetings: Vec::new(),
+                import_path: Some("synthetic-page-busy.json".into()),
+            });
+            feed.set_local_items("activity-page-fixture", items, cx);
+        });
+        state.update(visual, |state, cx| state.navigate(Route::Activity, cx));
+        visual.run_until_parked();
+        visual.update(|_, cx| {
+            assert!(!main.read(cx).activity.is_open(cx));
+        });
+        let labels = (0..12)
+            .map(|i| format!("Cancel, Importing synthetic sample {i}"))
+            .collect::<Vec<_>>();
+        let mut required = labels.iter().map(String::as_str).collect::<Vec<_>>();
+        required.push("Try again synthetic-page-busy.json");
+        kit::assert_tab_region(visual, "Activity", "activity-page", &required);
+
+        // Switch to Standard size and test confirmation, last-row feedback, and late focus fence.
+        let std_cfg = save_reading_size(&data_dir, ReadingSize::Standard);
+        state.update(visual, |state, cx| state.set_config(std_cfg, cx));
+        kit::use_text_size(visual, ReadingSize::Standard);
+        visual.simulate_resize(size(px(1200.), px(800.)));
+        feed.update(visual, |feed, cx| {
+            feed.set_local_items("activity-page-fixture", Vec::new(), cx);
+        });
+
+        let lib = state.read_with(visual, |state, _| state.library().clone());
+        let queue = Queue::open(lib.root()).unwrap();
+        let probe = FakeProcessProbe::new(1);
+        let session = "s-20260104-141500-page";
+        let journal_dir = broscribe_core::lifecycle::journal_root(&data_dir).join(session);
+        let job = lib
+            .write(|tx| {
+                queue.enqueue(
+                    tx,
+                    RECORD_FINAL_KIND,
+                    session,
+                    serde_json::json!({
+                        "session_id": session,
+                        "journal_dir": journal_dir,
+                    }),
+                )
+            })
+            .unwrap();
+        let lease = queue.claim(&lib, &job, &probe).unwrap().unwrap();
+        lease
+            .fail_terminal(&lib, "model missing: /synthetic/private/parakeet-tdt")
+            .unwrap();
+        lease.release(&lib).unwrap();
+
+        let daemon = visual.update(|_, cx| {
+            crate::daemon::DaemonClient::detached(
+                Arc::new(crate::daemon::SocketTransport::new(data_dir.clone())),
+                cx,
+            )
+        });
+        state.update(visual, |state, cx| state.attach_daemon(daemon.clone(), cx));
+        let mut daemon_state: DaemonState = serde_json::from_value(serde_json::json!({
+            "pid": 123,
+            "version": "synthetic",
+            "protocol": broscribe_ipc::PROTOCOL_VERSION,
+            "library": lib.root().canonicalize().unwrap(),
+            "recording": null,
+            "jobs": { "running": null, "waiting": 0, "deferred": 0 },
+            "preview": { "state": "off" }
+        }))
+        .unwrap();
+        daemon_state.stopped.push(StoppedRecording {
+            session_id: session.into(),
+            title: Some("Synthetic page review".into()),
+            tags: Vec::new(),
+            stopped_at: chrono::Utc::now(),
+            stop_reason: None,
+            frozen_journal_folder: None,
+            state: StoppedRecordingState::Failed {
+                error: Some("model missing: /synthetic/private/parakeet-tdt".into()),
+            },
+        });
+        daemon.update(visual, |daemon, cx| {
+            daemon.received(Event::State(Box::new(daemon_state)), cx);
+        });
+        state.update(visual, |state, cx| state.refresh_activity(cx));
+        visual.run_until_parked();
+
+        // Opening Discard confirmation from Route::Activity keeps popover closed,
+        // and canceling restores focus to the page row button.
+        kit::dialog_gate::click(visual, "job-discard-recording", Role::Button);
+        visual.run_until_parked();
+        visual.update(|_, cx| {
+            assert!(!main.read(cx).activity.is_open(cx));
+        });
+        kit::dialog_gate::click(visual, "activity-discard-cancel", Role::Button);
+        visual.run_until_parked();
+        visual.update(|_, cx| {
+            assert!(!main.read(cx).activity.is_open(cx));
+        });
+        assert!(
+            super::transient_editors::check::focused_element(visual)
+                .as_deref()
+                .is_some_and(|id| id.contains("job-discard-recording"))
+        );
+
+        // Dismissing the last row on Route::Activity preserves feedback on empty page.
+        kit::dialog_gate::click(visual, "job-dismiss", Role::Button);
+        visual.run_until_parked();
+        assert!(queue.get(&job).unwrap().failure_dismissed());
+        visual.update(|window, cx| {
+            assert!(!main.read(cx).activity.is_open(cx));
+            let tree = a11y_tree::draw_and_read(window, cx);
+            assert_eq!(tree.all("activity-empty").len(), 1);
+            assert_eq!(
+                tree.read(tree.find("activity-feedback")),
+                (
+                    "Status",
+                    "Dismissed from Activity. The recording is still kept."
+                )
+            );
+        });
+
+        // Re-fail job, start Dismiss, navigate away BEFORE completion, and prove
+        // late completion never steals focus from Today.
+        lib.write(|tx| {
+            queue.restart_finished(
+                tx,
+                RECORD_FINAL_KIND,
+                session,
+                serde_json::json!({
+                    "session_id": session,
+                    "journal_dir": journal_dir,
+                }),
+            )
+        })
+        .unwrap();
+        let lease2 = queue.claim(&lib, &job, &probe).unwrap().unwrap();
+        lease2.fail_terminal(&lib, "worker crashed").unwrap();
+        lease2.release(&lib).unwrap();
+        state.update(visual, |state, cx| state.refresh_activity(cx));
+        visual.run_until_parked();
+
+        kit::dialog_gate::click(visual, "job-dismiss", Role::Button);
+        state.update(visual, |state, cx| state.navigate(Route::Today, cx));
+        visual.update(|window, cx| {
+            let today_focus = main.read(cx).content_focus.clone();
+            today_focus.focus(window, cx);
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            assert_eq!(state.read(cx).route(), &Route::Today);
+            assert!(!main.read(cx).activity.is_open(cx));
+            assert!(!main.read(cx).activity.page_focus(cx).is_focused(window));
+        });
+        assert!(queue.get(&job).unwrap().failure_dismissed());
+    }
+
+    #[gpui::test]
+    fn interim_pages_tab_reveal_controls_and_scroll_safely(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = shell_state(cx, dir.path());
+        let data_dir = state.read_with(cx, |state, _| state.paths().data_dir.clone());
+        let saved = save_reading_size(&data_dir, ReadingSize::Largest);
+        state.update(cx, |state, cx| state.set_config(saved, cx));
+        let (main, visual) = super::u56_tests::root_shell(&state, cx);
+        visual.simulate_resize(size(px(760.), px(560.)));
+
+        state.update(visual, |state, cx| state.navigate(Route::Live, cx));
+        visual.run_until_parked();
+        kit::assert_tab_region(
+            visual,
+            "Live recording",
+            "live-page",
+            &[
+                "Start recording, unavailable. Can't reach BroScribe Agent.",
+                "Show recording controls",
+            ],
+        );
+
+        state.update(visual, |state, cx| state.navigate(Route::Import, cx));
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            assert!(main.read(cx).import.is_none());
+            assert!(!window.has_active_dialog(cx));
+        });
+        kit::assert_tab_region(
+            visual,
+            "Import audio or folders",
+            "import-page",
+            &["Choose files…", "Import folder…"],
+        );
+
+        state.update(visual, |state, cx| state.navigate(Route::Dictation, cx));
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("dictation-page-heading")).1,
+                "Dictation"
+            );
+            assert_eq!(
+                tree.read(tree.find("dictation-page-body")).1,
+                "Voice dictation arrives in an upcoming release."
+            );
+        });
+        let _ = kit::assert_text_region(
+            visual,
+            "Dictation at 760 × 560 Largest",
+            "dictation-page",
+            "Dictation",
+        );
     }
 
     #[gpui::test]

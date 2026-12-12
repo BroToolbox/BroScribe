@@ -17,14 +17,44 @@ mod model;
 mod render;
 
 pub(crate) use actions::{
-    DISMISS_FOREIGN, DISMISS_LEGACY, DiscardReview, cleanup_feedback, cleanup_result_details,
-    confirm_cleanup_dismissal, dismissal_details, dismissal_title,
+    CleanupDismissKind, DISMISS_FOREIGN, DISMISS_LEGACY, DiscardReview, cleanup_feedback,
+    cleanup_result_details, confirm_cleanup_dismissal, dismissal_details, dismissal_title,
 };
 #[cfg(test)]
 pub(crate) use model::{failed_job_text, job_label};
-pub(crate) use render::{cleanup_dismiss_label, pending_removal_title, pending_removal_words};
+pub(crate) use render::{
+    ActivityCounts, cleanup_dismiss_kind, pending_removal_title, pending_removal_words,
+};
 
-pub struct Surface(Entity<ActivityToolbar>);
+pub struct Surface {
+    toolbar: Entity<ActivityToolbar>,
+    page: Entity<ActivityPage>,
+}
+
+struct ActivityPage {
+    toolbar: Entity<ActivityToolbar>,
+    _watch: Subscription,
+}
+
+impl ActivityPage {
+    fn new(toolbar: &Entity<ActivityToolbar>, cx: &mut Context<Self>) -> Self {
+        let _watch = cx.observe(toolbar, |_, _, cx| cx.notify());
+        Self {
+            toolbar: toolbar.clone(),
+            _watch,
+        }
+    }
+}
+
+impl Render for ActivityPage {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.toolbar.update(cx, |toolbar, cx| {
+            let rows = model::rows(toolbar, cx);
+            toolbar.sync_row_focus_handles(&rows, cx);
+            render::render_page(toolbar, &rows, cx)
+        })
+    }
+}
 
 impl Surface {
     pub fn new(
@@ -32,24 +62,41 @@ impl Surface {
         toolbar_fallback: FocusHandle,
         cx: &mut Context<MainWindow>,
     ) -> Self {
-        Self(cx.new(|cx| ActivityToolbar::new(state.clone(), toolbar_fallback, cx)))
+        let toolbar = cx.new(|cx| ActivityToolbar::new(state.clone(), toolbar_fallback, cx));
+        let page = cx.new(|cx| ActivityPage::new(&toolbar, cx));
+        Self { toolbar, page }
     }
 
     pub fn sync(&mut self, route: &Route, window: &mut Window, cx: &mut Context<MainWindow>) {
-        self.0.update(cx, |toolbar, cx| {
+        self.toolbar.update(cx, |toolbar, cx| {
             if &toolbar.route != route {
                 toolbar.route = route.clone();
                 toolbar.popover.dismiss(window, cx);
+                cx.notify();
             }
         });
     }
 
     pub fn render_toolbar(&self, _window: &Window, _cx: &Context<MainWindow>) -> AnyElement {
-        self.0.clone().into_any_element()
+        self.toolbar.clone().into_any_element()
+    }
+
+    pub fn render_page(&self) -> AnyElement {
+        self.page.clone().into_any_element()
+    }
+
+    pub(crate) fn page_focus(&self, cx: &App) -> FocusHandle {
+        self.toolbar.read(cx).page_focus.clone()
+    }
+
+    pub fn counts(&self, cx: &App) -> ActivityCounts {
+        let toolbar = self.toolbar.read(cx);
+        let rows = model::rows(toolbar, cx);
+        ActivityCounts::from_rows(&rows)
     }
 
     pub(crate) fn track_content(&self, content: Div, cx: &App) -> Div {
-        let toolbar = self.0.read(cx);
+        let toolbar = self.toolbar.read(cx);
         let bounds = toolbar.content_bounds.clone();
         let open = toolbar.popover.is_open(cx);
         content.on_prepaint(move |area, window, cx| {
@@ -61,27 +108,28 @@ impl Surface {
 
     #[cfg(test)]
     pub(crate) fn opener(&self, cx: &gpui::App) -> FocusHandle {
-        self.0.read(cx).opener.clone()
+        self.toolbar.read(cx).opener.clone()
     }
 
     #[cfg(test)]
     pub(crate) fn close_focus(&self, cx: &gpui::App) -> FocusHandle {
-        self.0.read(cx).close_focus.clone()
+        self.toolbar.read(cx).close_focus.clone()
     }
 
     #[cfg(test)]
     pub(crate) fn is_open(&self, cx: &gpui::App) -> bool {
-        self.0.read(cx).popover.is_open(cx)
+        self.toolbar.read(cx).popover.is_open(cx)
     }
 
     #[cfg(test)]
     pub(crate) fn toggle_for_test(&self, window: &mut Window, cx: &mut gpui::App) {
-        self.0.update(cx, |toolbar, cx| toolbar.toggle(window, cx));
+        self.toolbar
+            .update(cx, |toolbar, cx| toolbar.toggle(window, cx));
     }
 
     #[cfg(test)]
     pub(crate) fn render_for_test(&self, window: &mut Window, cx: &mut gpui::App) {
-        self.0.update(cx, |toolbar, cx| {
+        self.toolbar.update(cx, |toolbar, cx| {
             let _ = toolbar.render(window, cx);
         });
     }
@@ -93,6 +141,7 @@ struct ActivityToolbar {
     route: Route,
     events: model::JobEvents,
     opener: FocusHandle,
+    page_focus: FocusHandle,
     toolbar_fallback: FocusHandle,
     close_focus: FocusHandle,
     dismissal_focus: BTreeMap<String, FocusHandle>,
@@ -137,6 +186,7 @@ impl ActivityToolbar {
                 .within_content(content_bounds.clone()),
             content_bounds,
             opener,
+            page_focus: cx.focus_handle(),
             toolbar_fallback,
             close_focus: cx.focus_handle(),
             dismissal_focus: BTreeMap::new(),
@@ -148,6 +198,10 @@ impl ActivityToolbar {
     }
 
     fn toggle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.route, Route::Activity) {
+            self.page_focus.focus(window, cx);
+            return;
+        }
         self.feedback = None;
         self.feedback_details = None;
         self.keep_open_for_removal = false;
@@ -155,22 +209,13 @@ impl ActivityToolbar {
         cx.notify();
     }
 
-    fn hide(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.popover.is_open(cx) || self.opener.is_focused(window) {
-            self.popover.dismiss_to(&self.toolbar_fallback, window, cx);
-        }
-    }
-}
-
-impl Render for ActivityToolbar {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let rows = model::rows(self, cx);
+    fn sync_row_focus_handles(&mut self, rows: &[model::Row], cx: &mut Context<Self>) {
         self.dismissal_focus
             .retain(|id, _| rows.iter().any(|row| row.item.id == *id));
         self.discard_review_focus
             .retain(|id, _| rows.iter().any(|row| row.item.id == *id));
-        if self.popover.is_open(cx) {
-            for row in &rows {
+        if self.popover.is_open(cx) || matches!(self.route, Route::Activity) {
+            for row in rows {
                 if row.item.label == broscribe_core::activity::DISCARD_NEEDS_CONFIRMATION {
                     self.discard_review_focus
                         .entry(row.item.id.clone())
@@ -187,6 +232,19 @@ impl Render for ActivityToolbar {
                 }
             }
         }
+    }
+
+    fn hide(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.popover.is_open(cx) || self.opener.is_focused(window) {
+            self.popover.dismiss_to(&self.toolbar_fallback, window, cx);
+        }
+    }
+}
+
+impl Render for ActivityToolbar {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let rows = model::rows(self, cx);
+        self.sync_row_focus_handles(&rows, cx);
         if !rows.is_empty() || (self.keep_open_for_removal && self.popover.is_open(cx)) {
             render::toolbar(self, &rows, window, cx)
         } else {
