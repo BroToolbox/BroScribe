@@ -7333,6 +7333,10 @@ mod tests {
             1,
             "Start stays beside the saved recording"
         );
+        assert_eq!(
+            tree.read(tree.find("visor-library-unavailable")),
+            ("Label", "Meeting unavailable in this library")
+        );
     }
 
     #[gpui::test]
@@ -12468,11 +12472,9 @@ mod tests {
         let countdown = tree.read(tree.find("auto-stop-countdown"));
         assert_eq!(countdown.0, "Timer");
         assert!(countdown.1.contains("Saving in"), "{countdown:?}");
-        assert_eq!(
-            tree.all("panel-stop").len(),
-            1,
-            "Stop and save stays during grace"
-        );
+        for id in ["panel-stop", "panel-pause", "panel-bookmark"] {
+            assert_eq!(tree.all(id).len(), 1, "{id} stays during grace");
+        }
         let alert = tree.read(tree.find("auto-stop-pending"));
         assert_eq!(
             alert,

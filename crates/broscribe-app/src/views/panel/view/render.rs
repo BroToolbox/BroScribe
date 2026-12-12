@@ -2450,6 +2450,10 @@ impl RecordingPanel {
             })
             .child(kit::compact_visor_face(face, cx));
 
+        // Grace swaps the meters for the countdown and adds Keep recording before the
+        // usual controls, which stay available.
+        let mut grace_center = None;
+        let mut keep = None;
         if let Some(auto_stop) = pending_stop
             && let Some(pending) = &auto_stop.pending
         {
@@ -2462,7 +2466,7 @@ impl RecordingPanel {
                 recording.status == RecordingStatus::Paused,
                 auto_stop.generation
             ));
-            let keep = kit::design_button(
+            let keep_button = kit::design_button(
                 "auto-stop-keep",
                 "Keep recording",
                 kit::ActionStyle {
@@ -2479,59 +2483,54 @@ impl RecordingPanel {
                 button.tooltip("Turn off automatic stop for this recording")
             })
             .track_focus(&self.urgent_control);
-            return pill
-                .child(
-                    div()
-                        .flex_basis(gpui::rems(8.))
-                        .flex_grow(1.)
-                        .min_w_0()
-                        .max_w_full()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(SPACE_2)
-                        .text_color(colours.visor_recording)
-                        .child(
-                            // Keep a constant accessible alert for the grace reason without
-                            // duplicating the expanded attention box or repeating every second.
-                            div()
-                                .id("auto-stop-pending")
-                                .absolute()
-                                .size_0()
-                                .overflow_hidden()
-                                .spoken(
-                                    Role::Alert,
-                                    format!(
-                                        "{}. Saving automatically unless you keep recording.",
-                                        auto_stop_reason(pending.reason, auto_stop.app.as_ref())
-                                    ),
+            keep = Some(
+                div()
+                    .id(grace)
+                    .flex_none()
+                    .child(kit::focus_target(keep_button)),
+            );
+            grace_center = Some(
+                div()
+                    .flex_basis(gpui::rems(8.))
+                    .flex_grow(1.)
+                    .min_w_0()
+                    .max_w_full()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(SPACE_2)
+                    .text_color(colours.visor_recording)
+                    .child(
+                        // Keep a constant accessible alert for the grace reason without
+                        // duplicating the expanded attention box or repeating every second.
+                        div()
+                            .id("auto-stop-pending")
+                            .absolute()
+                            .size_0()
+                            .overflow_hidden()
+                            .spoken(
+                                Role::Alert,
+                                format!(
+                                    "{}. Saving automatically unless you keep recording.",
+                                    auto_stop_reason(pending.reason, auto_stop.app.as_ref())
                                 ),
+                            ),
+                    )
+                    .child(
+                        timer_line(
+                            "auto-stop-countdown",
+                            "Saving in",
+                            spoken_seconds(remaining),
+                            format!("Saving in {}", crate::ui::format::seconds(remaining)),
                         )
-                        .child(
-                            timer_line(
-                                "auto-stop-countdown",
-                                "Saving in",
-                                spoken_seconds(remaining),
-                                format!("Saving in {}", crate::ui::format::seconds(remaining)),
-                            )
-                            .text_role(TextRole::Visor),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .max_w_full()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(SPACE_1)
-                        .child(div().id(grace).flex_none().child(kit::focus_target(keep)))
-                        .child(self.compact_stop_button(&recording.session_id, connected, cx))
-                        .child(kit::focus_target(self.compact_expand_button(cx))),
-                );
+                        .text_role(TextRole::Visor),
+                    ),
+            );
         }
 
-        let center = if !connected {
+        let center = if let Some(center) = grace_center {
+            center
+        } else if !connected {
             div()
                 .flex_basis(gpui::rems(8.))
                 .flex_grow(1.)
@@ -2641,6 +2640,7 @@ impl RecordingPanel {
             .max_w_full()
             .items_center()
             .gap(SPACE_1)
+            .children(keep)
             .child(kit::focus_target(self.compact_icon_button(
                 CompactIconButton {
                     id: "panel-bookmark",
@@ -2739,6 +2739,20 @@ impl RecordingPanel {
                         .child(kit::focus_target(button))
                         .into_any_element()
                 });
+                if action.is_none() {
+                    // Open is hidden; say why, as the expanded visor does.
+                    value = Some(
+                        text_line(
+                            "visor-library-unavailable",
+                            Role::Label,
+                            "Meeting unavailable in this library",
+                        )
+                        .text_role(TextRole::Caption)
+                        .min_w_0()
+                        .truncate()
+                        .into_any_element(),
+                    );
+                }
                 (kit::Face::Saved, "Saved".into(), false, action)
             } else if let Some(stopped) = stopped {
                 use StoppedRecordingState::*;
