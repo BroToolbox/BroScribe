@@ -1,3 +1,4 @@
+use broscribe_platform::dictation::native::HoldGesture;
 use broscribe_platform::{HotkeyAction, HotkeyBinding, HotkeyKey, HotkeyKind, HotkeyModifiers};
 
 pub const CONTROL_R: u32 = 0xffe4;
@@ -119,6 +120,84 @@ pub fn latin1(text: &[u8]) -> Option<Vec<u8>> {
         .collect()
 }
 
+pub fn key_down(map: &[u8; 32], code: u8) -> bool {
+    map[usize::from(code / 8)] & (1 << (code % 8)) != 0
+}
+
+#[derive(Clone, Copy)]
+pub struct RecordKey {
+    pub code: u8,
+    pub down: bool,
+    pub time: u32,
+}
+
+pub struct RecordGesture {
+    right_ctrl: u8,
+    modifiers: Vec<u8>,
+    pressed: [u8; 32],
+    release: Option<u32>,
+    hold: HoldGesture,
+}
+
+impl RecordGesture {
+    pub fn new(right_ctrl: u8, modifiers: Vec<u8>, pressed: [u8; 32]) -> Self {
+        let mut hold = HoldGesture::default();
+        if key_down(&pressed, right_ctrl) {
+            hold.key(true, true, true);
+        }
+        Self {
+            right_ctrl,
+            modifiers,
+            pressed,
+            release: None,
+            hold,
+        }
+    }
+
+    fn edge(&mut self, code: u8, down: bool) -> Option<HotkeyAction> {
+        let mask = 1 << (code % 8);
+        let byte = &mut self.pressed[usize::from(code / 8)];
+        if down {
+            *byte |= mask;
+        } else {
+            *byte &= !mask;
+        }
+        let modifiers = self
+            .modifiers
+            .iter()
+            .any(|&code| code != self.right_ctrl && key_down(&self.pressed, code));
+        self.hold.key(code == self.right_ctrl, down, modifiers)
+    }
+
+    pub fn key(&mut self, event: RecordKey, mut emit: impl FnMut(HotkeyAction)) {
+        if event.code == self.right_ctrl && event.down && self.release == Some(event.time) {
+            self.release = None;
+            return;
+        }
+        if let Some(action) = self.flush_release() {
+            emit(action);
+        }
+        if event.code == self.right_ctrl && !event.down {
+            self.release = Some(event.time);
+        } else if let Some(action) = self.edge(event.code, event.down) {
+            emit(action);
+        }
+    }
+
+    pub fn release_pending(&self) -> bool {
+        self.release.is_some()
+    }
+
+    pub fn flush_release(&mut self) -> Option<HotkeyAction> {
+        self.release.take()?;
+        self.edge(self.right_ctrl, false)
+    }
+
+    pub fn cancel(&mut self) -> Option<HotkeyAction> {
+        self.hold.cancel()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -146,6 +225,48 @@ mod tests {
         assert!(portal_trigger(HotkeyKind::Toggle, parse_hotkey("Esc").unwrap()).is_none());
         assert_eq!(portal_action("hold", false), Some(HotkeyAction::HoldUp));
         assert_eq!(portal_action("toggle", false), None);
+    }
+
+    #[test]
+    fn record_hold_tracks_seeded_and_live_physical_modifiers() {
+        let mut keys = [0; 32];
+        keys[5] = 1;
+        let mut hold = RecordGesture::new(50, vec![40, 50], keys);
+        let mut actions = Vec::new();
+        for (code, down, time) in [
+            (50, true, 1),
+            (50, false, 2),
+            (40, false, 3),
+            (50, true, 4),
+            (40, true, 5),
+            (50, true, 6),
+            (50, false, 7),
+        ] {
+            hold.key(RecordKey { code, down, time }, |action| {
+                actions.push(action)
+            });
+        }
+        assert_eq!(hold.flush_release(), None);
+        assert_eq!(actions, [HotkeyAction::HoldDown, HotkeyAction::Cancel]);
+    }
+
+    #[test]
+    fn record_hold_suppresses_repeat_pairs_across_packets() {
+        let mut hold = RecordGesture::new(50, vec![50], [0; 32]);
+        let mut actions = Vec::new();
+        for (down, time) in [(true, 1), (false, 2), (true, 2), (false, 3)] {
+            hold.key(
+                RecordKey {
+                    code: 50,
+                    down,
+                    time,
+                },
+                |action| actions.push(action),
+            );
+        }
+        assert!(hold.release_pending());
+        assert_eq!(hold.flush_release(), Some(HotkeyAction::HoldUp));
+        assert_eq!(actions, [HotkeyAction::HoldDown]);
     }
 
     #[test]

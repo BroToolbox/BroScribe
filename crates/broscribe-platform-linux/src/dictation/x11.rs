@@ -3,6 +3,8 @@ use x11rb::connection::Connection as _;
 use x11rb::protocol::xproto::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
 
+use crate::dictation_policy::key_down;
+
 pub fn error(e: impl std::fmt::Display) -> broscribe_platform::Error {
     crate::platform_error("accessing X11 dictation services", e)
 }
@@ -43,6 +45,34 @@ impl Keyboard {
             .chunks_exact(self.per_key)
             .position(|symbols| symbols.first() == Some(&keysym) || symbols.get(1) == Some(&keysym))
             .map(|index| self.first + index as u8)
+    }
+
+    pub fn modifier_codes(&self, conn: &RustConnection) -> Result<Vec<u8>> {
+        let mapping = conn
+            .get_modifier_mapping()
+            .map_err(error)?
+            .reply()
+            .map_err(error)?;
+        Ok(mapping
+            .keycodes
+            .into_iter()
+            .filter(|&code| code != 0 && !self.contains(code, &[0xffe5, 0xffe6, 0xff7f, 0xff14]))
+            .collect())
+    }
+
+    pub fn pressed(&self, conn: &RustConnection) -> Result<[u8; 32]> {
+        Ok(conn
+            .query_keymap()
+            .map_err(error)?
+            .reply()
+            .map_err(error)?
+            .keys)
+    }
+
+    pub fn modifiers_held(&self, conn: &RustConnection) -> Result<bool> {
+        let codes = self.modifier_codes(conn)?;
+        let down = self.pressed(conn)?;
+        Ok(codes.into_iter().any(|code| key_down(&down, code)))
     }
 
     pub fn contains(&self, code: u8, keysyms: &[u32]) -> bool {

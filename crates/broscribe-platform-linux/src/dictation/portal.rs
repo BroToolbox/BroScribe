@@ -8,6 +8,7 @@ use broscribe_platform::{
     Result,
 };
 use futures::{FutureExt, StreamExt as _};
+use zbus::proxy::SignalStream;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Str, Value};
 use zbus::{Connection, Proxy};
 
@@ -122,11 +123,16 @@ async fn close(connection: &Connection, session: &OwnedObjectPath) {
     }
 }
 
+struct ShortcutSession {
+    path: OwnedObjectPath,
+    closed: SignalStream<'static>,
+}
+
 async fn bind(
     connection: &Connection,
     proxy: &Proxy<'_>,
     bindings: HotkeyBindings,
-) -> Result<(Option<OwnedObjectPath>, HotkeyRegistrationReport)> {
+) -> Result<(Option<ShortcutSession>, HotkeyRegistrationReport)> {
     let mut failed = Vec::new();
     let mut shortcuts = Vec::new();
     let mut kinds = Vec::new();
@@ -199,20 +205,39 @@ async fn bind(
                 })
         })
         .ok_or_else(|| unsupported("Wayland portal did not return a valid shortcut session"))?;
-    let result = request(connection, async |request_token| {
-        proxy
-            .call(
-                "BindShortcuts",
-                &(
-                    &session,
-                    &shortcuts,
-                    "",
-                    HashMap::from([("handle_token", string(request_token))]),
-                ),
-            )
-            .await
-    })
-    .await;
+    let subscription = async {
+        let proxy = Proxy::new_owned(connection.clone(), DEST, session.clone(), SESSION).await?;
+        proxy.receive_signal("Closed").await
+    };
+    let mut closed = match subscription.await {
+        Ok(closed) => closed,
+        Err(failure) => {
+            close(connection, &session).await;
+            return Err(error(failure));
+        }
+    };
+    let result = {
+        let bind_request = request(connection, async |request_token| {
+            proxy
+                .call(
+                    "BindShortcuts",
+                    &(
+                        &session,
+                        &shortcuts,
+                        "",
+                        HashMap::from([("handle_token", string(request_token))]),
+                    ),
+                )
+                .await
+        })
+        .fuse();
+        let closed = closed.next().fuse();
+        futures::pin_mut!(bind_request, closed);
+        futures::select_biased! {
+            _ = closed => Err(unsupported("Wayland shortcut session closed during binding")),
+            result = bind_request => result,
+        }
+    };
     let (status, mut values) = match result {
         Ok(values) => values,
         Err(error) => {
@@ -235,23 +260,81 @@ async fn bind(
         close(connection, &session).await;
         return Ok((None, HotkeyRegistrationReport { failed }));
     }
-    Ok((Some(session), HotkeyRegistrationReport { failed }))
+    Ok((
+        Some(ShortcutSession {
+            path: session,
+            closed,
+        }),
+        HotkeyRegistrationReport { failed },
+    ))
+}
+
+struct Held<'a> {
+    active: bool,
+    callback: &'a HotkeyCallback,
+}
+
+impl Held<'_> {
+    fn cancel(&mut self) {
+        if std::mem::take(&mut self.active) {
+            (self.callback)(HotkeyAction::Cancel);
+        }
+    }
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        self.cancel();
+    }
 }
 
 pub async fn run(
-    mut commands: futures::channel::mpsc::UnboundedReceiver<Command>,
+    commands: futures::channel::mpsc::UnboundedReceiver<Command>,
     ready: mpsc::SyncSender<Result<()>>,
     callback: HotkeyCallback,
+    shutdown: futures::channel::oneshot::Receiver<()>,
 ) {
-    let (connection, proxy) = match portal().await {
-        Ok(portal) => portal,
-        Err(error) => {
-            ready.send(Err(error)).ok();
-            return;
+    let shutdown = shutdown.fuse();
+    let setup = portal().fuse();
+    futures::pin_mut!(shutdown, setup);
+    let (connection, proxy) = futures::select_biased! {
+        _ = shutdown => return,
+        result = setup => match result {
+            Ok(portal) => portal,
+            Err(error) => {
+                ready.send(Err(error)).ok();
+                return;
+            }
         }
     };
-    let mut signals = match proxy.receive_all_signals().await {
-        Ok(signals) => signals.fuse(),
+    {
+        let drive = drive(&connection, &proxy, commands, ready, &callback).fuse();
+        futures::pin_mut!(drive);
+        futures::select_biased! {
+            _ = shutdown => {},
+            _ = drive => {},
+        }
+    }
+    // This connection is private to the shortcut worker. Disconnecting releases
+    // portal prompts and sessions even if shutdown interrupted CreateSession.
+    connection.close().await.ok();
+}
+
+async fn drive(
+    connection: &Connection,
+    proxy: &Proxy<'_>,
+    mut commands: futures::channel::mpsc::UnboundedReceiver<Command>,
+    ready: mpsc::SyncSender<Result<()>>,
+    callback: &HotkeyCallback,
+) {
+    let streams = async {
+        Ok::<_, zbus::Error>((
+            proxy.receive_all_signals().await?,
+            proxy.receive_owner_changed().await?,
+        ))
+    };
+    let (mut signals, mut owners) = match streams.await {
+        Ok((signals, owners)) => (signals.fuse(), owners.fuse()),
         Err(error) => {
             ready.send(Err(self::error(error))).ok();
             return;
@@ -260,19 +343,35 @@ pub async fn run(
     if ready.send(Ok(())).is_err() {
         return;
     }
-    let mut session = None;
-    let mut held = false;
+    let mut session: Option<ShortcutSession> = None;
+    let mut held = Held {
+        active: false,
+        callback,
+    };
     loop {
-        futures::select! {
+        let closed = async {
+            match session.as_mut() {
+                Some(session) => session.closed.next().await,
+                None => std::future::pending().await,
+            }
+        };
+        futures::select_biased! {
+            _ = closed.fuse() => {
+                session = None;
+                held.cancel();
+            },
+            owner = owners.next() => {
+                session = None;
+                held.cancel();
+                if owner.is_none() { break; }
+            },
             command = commands.next().fuse() => match command {
                 Some(Command::Bind(bindings, reply)) => {
+                    held.cancel();
                     if let Some(prior) = session.take() {
-                        close(&connection, &prior).await;
+                        close(connection, &prior.path).await;
                     }
-                    if std::mem::take(&mut held) {
-                        callback(HotkeyAction::Cancel);
-                    }
-                    let result = bind(&connection, &proxy, bindings).await.map(|(new_session, report)| {
+                    let result = bind(connection, proxy, bindings).await.map(|(new_session, report)| {
                         session = new_session;
                         report
                     });
@@ -294,13 +393,11 @@ pub async fn run(
                 };
                 let body = signal.body();
                 let Ok((owner, id, _, _)) = body.deserialize::<(OwnedObjectPath, &str, u64, Options)>() else { continue };
-                if session.as_ref() != Some(&owner) { continue; }
-                if id == "hold" && std::mem::replace(&mut held, down) == down { continue; }
+                if session.as_ref().is_none_or(|session| session.path != owner) { continue; }
+                if id == "hold" && std::mem::replace(&mut held.active, down) == down { continue; }
                 if let Some(action) = portal_action(id, down) { callback(action); }
             }
         }
     }
-    if let Some(session) = session {
-        close(&connection, &session).await;
-    }
+    held.cancel();
 }

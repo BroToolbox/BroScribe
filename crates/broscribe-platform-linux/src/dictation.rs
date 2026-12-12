@@ -1,5 +1,6 @@
 mod hotkey;
 mod output;
+mod poll;
 mod portal;
 mod wayland;
 mod x11;

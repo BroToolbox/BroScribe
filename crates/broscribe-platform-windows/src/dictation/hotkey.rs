@@ -9,7 +9,9 @@ use broscribe_platform::{
     HotkeySubscription, PermissionState, Result,
 };
 use windows::Win32::{
-    Foundation::{ERROR_HOTKEY_ALREADY_REGISTERED, HINSTANCE, LPARAM, LRESULT, WPARAM},
+    Foundation::{
+        ERROR_HOTKEY_ALREADY_REGISTERED, ERROR_NOT_ENOUGH_QUOTA, HINSTANCE, LPARAM, LRESULT, WPARAM,
+    },
     System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},
     UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
@@ -42,8 +44,21 @@ impl Subscription {
     fn request<T>(&self, command: impl FnOnce(mpsc::SyncSender<T>) -> Command) -> Result<T> {
         let (reply, result) = mpsc::sync_channel(1);
         self.commands.send(command(reply)).map_err(|_| closed())?;
-        unsafe { PostThreadMessageW(self.thread_id, COMMAND, WPARAM(0), LPARAM(0)) }
-            .map_err(|e| crate::error("posting dictation shortcut command", e))?;
+        loop {
+            match unsafe { PostThreadMessageW(self.thread_id, COMMAND, WPARAM(0), LPARAM(0)) } {
+                Ok(()) => break,
+                Err(e)
+                    if e.code() == ERROR_NOT_ENOUGH_QUOTA.to_hresult()
+                        && self
+                            .worker
+                            .as_ref()
+                            .is_some_and(|worker| !worker.is_finished()) =>
+                {
+                    thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Err(e) => return Err(crate::error("posting dictation shortcut command", e)),
+            }
+        }
         result.recv().map_err(|_| closed())
     }
 }
@@ -126,33 +141,39 @@ fn emit(callback: &HotkeyCallback, action: HotkeyAction) {
 }
 
 unsafe extern "system" fn keyboard(code: i32, event: WPARAM, data: LPARAM) -> LRESULT {
-    if code == HC_ACTION as i32 {
-        let key = unsafe { &*(data.0 as *const KBDLLHOOKSTRUCT) };
-        let down = matches!(event.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
-        if !key.flags.contains(LLKHF_INJECTED) {
-            HOLD.with_borrow_mut(|state| {
-                if let Some((callback, hold)) = state {
-                    let right_ctrl = key.vkCode == RIGHT_CTRL;
-                    let modifiers = right_ctrl
-                        && down
-                        && [
-                            VK_LCONTROL,
-                            VK_LMENU,
-                            VK_RMENU,
-                            VK_LSHIFT,
-                            VK_RSHIFT,
-                            VK_LWIN,
-                            VK_RWIN,
-                        ]
-                        .into_iter()
-                        .any(|vk| unsafe { GetAsyncKeyState(i32::from(vk.0)) < 0 });
-                    if let Some(action) = hold.key(right_ctrl, down, modifiers) {
-                        emit(callback, action);
-                    }
-                }
-            });
+    std::panic::catch_unwind(|| {
+        if code != HC_ACTION as i32 {
+            return;
         }
-    }
+        let key = unsafe { &*(data.0 as *const KBDLLHOOKSTRUCT) };
+        if key.flags.contains(LLKHF_INJECTED) {
+            return;
+        }
+        let down = matches!(event.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+        let right_ctrl = key.vkCode == RIGHT_CTRL;
+        let modifiers = right_ctrl
+            && down
+            && [
+                VK_LCONTROL,
+                VK_LMENU,
+                VK_RMENU,
+                VK_LSHIFT,
+                VK_RSHIFT,
+                VK_LWIN,
+                VK_RWIN,
+            ]
+            .into_iter()
+            .any(|vk| unsafe { GetAsyncKeyState(i32::from(vk.0)) < 0 });
+        let action = HOLD.with_borrow_mut(|state| {
+            let (callback, hold) = state.as_mut()?;
+            hold.key(right_ctrl, down, modifiers)
+                .map(|action| (callback.clone(), action))
+        });
+        if let Some((callback, action)) = action {
+            emit(&callback, action);
+        }
+    })
+    .ok();
     unsafe { CallNextHookEx(None, code, event, data) }
 }
 
@@ -195,10 +216,20 @@ impl Registrations {
         bindings: HotkeyBindings,
         callback: &HotkeyCallback,
     ) -> HotkeyRegistrationReport {
-        self.clear_bindings();
+        unregister(TOGGLE, &mut self.toggle);
+        unregister(AI_TOGGLE, &mut self.ai);
         let mut failed = Vec::new();
+        if !bindings.hold.is_some_and(is_hold) {
+            self.clear_hold();
+        }
         if let Some(hold) = bindings.hold {
-            if is_hold(hold) {
+            if !is_hold(hold) {
+                failed.push(issue(
+                    HotkeyKind::Hold,
+                    "Windows hold requires RightCtrl",
+                    None,
+                ));
+            } else if self.hook.is_none() {
                 let hook = unsafe { GetModuleHandleW(None) }.and_then(|module| unsafe {
                     SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard), Some(HINSTANCE(module.0)), 0)
                 });
@@ -213,12 +244,6 @@ impl Registrations {
                         Some(e),
                     )),
                 }
-            } else {
-                failed.push(issue(
-                    HotkeyKind::Hold,
-                    "Windows hold requires RightCtrl",
-                    None,
-                ));
             }
         }
         let mut seen = None;
@@ -252,13 +277,15 @@ impl Registrations {
         HotkeyRegistrationReport { failed }
     }
 
-    fn clear_bindings(&mut self) {
+    fn clear_hold(&mut self) {
         if let Some(hook) = self.hook.take() {
             unsafe { UnhookWindowsHookEx(hook) }.ok();
-            HOLD.set(None);
         }
-        unregister(TOGGLE, &mut self.toggle);
-        unregister(AI_TOGGLE, &mut self.ai);
+        if let Some((callback, mut hold)) = HOLD.take()
+            && let Some(action) = hold.cancel()
+        {
+            emit(&callback, action);
+        }
     }
 
     fn set_cancel(&mut self, active: bool) -> Result<()> {
@@ -275,7 +302,9 @@ impl Registrations {
 
 impl Drop for Registrations {
     fn drop(&mut self) {
-        self.clear_bindings();
+        self.clear_hold();
+        unregister(TOGGLE, &mut self.toggle);
+        unregister(AI_TOGGLE, &mut self.ai);
         unregister(CANCEL, &mut self.cancel);
     }
 }
@@ -289,16 +318,18 @@ fn run(commands: mpsc::Receiver<Command>, ready: mpsc::SyncSender<u32>, callback
     let mut bindings = Registrations::default();
     while unsafe { GetMessageW(&mut message, None, 0, 0) }.0 > 0 {
         match message.message {
-            COMMAND => match commands.try_recv() {
-                Ok(Command::Bind(value, reply)) => {
-                    reply.send(bindings.bind(value, &callback)).ok();
+            COMMAND => {
+                while let Ok(command) = commands.try_recv() {
+                    match command {
+                        Command::Bind(value, reply) => {
+                            reply.send(bindings.bind(value, &callback)).ok();
+                        }
+                        Command::Cancel(active, reply) => {
+                            reply.send(bindings.set_cancel(active)).ok();
+                        }
+                    }
                 }
-                Ok(Command::Cancel(active, reply)) => {
-                    reply.send(bindings.set_cancel(active)).ok();
-                }
-                Err(mpsc::TryRecvError::Empty) => {}
-                Err(mpsc::TryRecvError::Disconnected) => break,
-            },
+            }
             WM_HOTKEY => match message.wParam.0 as i32 {
                 TOGGLE if bindings.toggle => emit(&callback, HotkeyAction::Toggle),
                 AI_TOGGLE if bindings.ai => emit(&callback, HotkeyAction::AiToggle),
