@@ -2342,8 +2342,12 @@ pub(crate) enum ModelsCmd {
     },
     /// Make a model active for a role (vad, asr, diarization,
     /// speaker_embedding, text_embedding).
+    ///
+    /// Pass `off` for `text_embedding` to turn off semantic search while keeping
+    /// keyword search enabled.
     Use {
         role: String,
+        /// Model ID (or `off` for `text_embedding`, or a provider ID).
         id: String,
         #[arg(long)]
         allow_unverified_license: bool,

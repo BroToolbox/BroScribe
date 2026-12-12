@@ -823,8 +823,10 @@ pub(super) struct PullModelInput {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct UseModelInput {
+    /// Registry model ID, text-embedding provider ID, or `"off"` for `text_embedding`
+    /// to disable semantic search (keyword search stays on).
     pub(super) id: String,
-    /// Role (e.g. `asr`, `speaker_embedding`).
+    /// Role (e.g. `asr`, `speaker_embedding`, `text_embedding`).
     pub(super) role: String,
 }
 

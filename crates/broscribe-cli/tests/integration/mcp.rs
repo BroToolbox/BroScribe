@@ -4671,3 +4671,36 @@ fn mcp_unconfirm_exact_fenced_retry_resumes_grouped_separation() {
         client.cancel().await.unwrap();
     });
 }
+
+#[test]
+fn mcp_use_model_turns_text_embedding_off() {
+    with_parity_client(|client, root, _| async move {
+        let data = root.join("data");
+        let off = ok(
+            &client,
+            "use_model",
+            json!({"role":"text_embedding","id":"off"}),
+        )
+        .await;
+        assert_eq!(off["role"], "text_embedding");
+        assert_eq!(off["id"], "off");
+        assert_eq!(off["previous"], "multilingual-e5-small");
+        assert_eq!(off["changed"], true);
+        assert_eq!(off["kind"], "off");
+        assert_eq!(Config::load(&data).unwrap().profile.text_embedding, "");
+
+        let back = ok(
+            &client,
+            "use_model",
+            json!({"role":"text_embedding","id":"multilingual-e5-small"}),
+        )
+        .await;
+        assert_eq!(back["previous"], "off");
+        assert_eq!(back["changed"], true);
+        assert_eq!(
+            Config::load(&data).unwrap().profile.text_embedding,
+            "multilingual-e5-small"
+        );
+        client.cancel().await.unwrap();
+    });
+}

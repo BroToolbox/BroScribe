@@ -163,7 +163,7 @@ impl SherpaProvider {
             },
             clustering: so::FastClusteringConfig {
                 num_clusters: -1,
-                threshold: f32_param(entry, "threshold", 1.0)?,
+                threshold: diarization_clustering_threshold(entry, emb_entry)?,
                 compute_confidence: false,
             },
             min_duration_on: f32_param(entry, "min_duration_on", 0.3)?,
@@ -336,6 +336,25 @@ impl ModelProvider for SherpaProvider {
 
 fn load_failed(id: &str) -> Error {
     Error::Inference(format!("sherpa-onnx could not load model {id}"))
+}
+
+/// Clustering threshold for `diar_entry` + `emb_entry`, preferring an explicit
+/// `clustering_threshold` parameter on the speaker embedder (`(0, 2]`) before
+/// falling back to the diarizer's `threshold`.
+pub(crate) fn diarization_clustering_threshold(
+    diar_entry: &ModelEntry,
+    emb_entry: &ModelEntry,
+) -> Result<f32> {
+    if let Some(threshold) = emb_entry.param_f64("clustering_threshold")? {
+        if !threshold.is_finite() || threshold <= 0.0 || threshold > 2.0 {
+            return Err(Error::InvalidInput(format!(
+                "model {}: parameter `clustering_threshold` must be in (0, 2]",
+                emb_entry.id
+            )));
+        }
+        return Ok(threshold as f32);
+    }
+    f32_param(diar_entry, "threshold", 1.0)
 }
 
 fn f32_param(entry: &ModelEntry, key: &str, default: f32) -> Result<f32> {
@@ -776,6 +795,33 @@ mod tests {
     }
 
     #[test]
+    fn diarization_threshold_uses_embedder_override_and_validates_bounds() {
+        let reg = Registry::builtin().unwrap();
+        let diar = reg.require("pyannote-segmentation-3.0").unwrap();
+        let titanet = reg.require("nemo-titanet-large").unwrap();
+        let campplus = reg.require("3dspeaker-campplus-en").unwrap();
+
+        assert_eq!(
+            diarization_clustering_threshold(diar, titanet).unwrap(),
+            1.0
+        );
+        assert!((diarization_clustering_threshold(diar, campplus).unwrap() - 0.7).abs() < 1e-6);
+
+        for bad in [0.0, -0.5, 2.01, f64::NAN] {
+            let mut emb = campplus.clone();
+            emb.params
+                .insert("clustering_threshold".into(), toml::Value::Float(bad));
+            assert_eq!(
+                diarization_clustering_threshold(diar, &emb)
+                    .unwrap_err()
+                    .code(),
+                "invalid_input",
+                "bad={bad}"
+            );
+        }
+    }
+
+    #[test]
     fn builtin_webrtc_vad_loads_without_downloaded_files() {
         let data = tempfile::tempdir().unwrap();
         let p = SherpaProvider::new(Registry::builtin().unwrap(), data.path());
@@ -856,7 +902,7 @@ mod tests {
         // https://commons.wikimedia.org/wiki/File:First_Inauguration_of_FDR_-_Fear_Itself_Excerpt.ogg
         #[ignore = "needs the pinned downloads and fdr.wav in BROSCRIBE_CATALOG_MIRROR"]
         fn expanded_catalog_runs_in_the_existing_adapters() {
-            use crate::text_embedding::{Model2VecEmbedder, TextEmbedder};
+            use crate::text_embedding::{RtenTextEmbedder, TextEmbedder};
 
             let mirror = PathBuf::from(std::env::var_os("BROSCRIBE_CATALOG_MIRROR").unwrap());
             let data = tempfile::tempdir().unwrap();
@@ -867,17 +913,14 @@ mod tests {
                 broscribe_platform_native::NativePlatform::trust_store(),
             );
             let whisper = ["whisper-small"];
-            let searches = [
-                ("potion-base-8m", 256),
-                ("potion-retrieval-32m", 512),
-                ("blink-multilingual-64m-int8", 256),
-            ];
+            let searches = [("multilingual-e5-small", 384)];
             let speaker = "wespeaker-resnet34-lm";
+            let campplus = "3dspeaker-campplus-en";
             let diarization = "pyannote-segmentation-3.0";
             for id in whisper
                 .into_iter()
                 .chain(searches.map(|(id, _)| id))
-                .chain([speaker, diarization])
+                .chain([speaker, campplus, diarization])
             {
                 let entry = registry.require(id).unwrap();
                 let files = mirror.join(id);
@@ -944,29 +987,73 @@ mod tests {
             );
             for (id, dim) in searches {
                 let model =
-                    Model2VecEmbedder::new(models.registry().require(id).unwrap(), &store).unwrap();
+                    RtenTextEmbedder::new(models.registry().require(id).unwrap(), &store).unwrap();
                 let inputs = [
-                    "The sales budget was approved.",
-                    "The budget for sales was approved.",
-                    "My cat is sleeping on the sofa.",
-                ]
-                .map(String::from);
-                let mut inputs = inputs;
-                if id == "blink-multilingual-64m-int8" {
-                    inputs[1] = "O orçamento de vendas foi aprovado.".into();
-                }
+                    "The sales budget was approved.".to_owned(),
+                    "O orçamento de vendas foi aprovado.".to_owned(),
+                    "My cat is sleeping on the sofa.".to_owned(),
+                ];
                 let vectors = model.embed(&inputs).unwrap();
                 assert_eq!(vectors.len(), 3, "{id}");
                 assert!(vectors.iter().all(|vector| vector.len() == dim), "{id}");
+                let q = model
+                    .embed_query("The budget for sales was approved.")
+                    .unwrap();
                 let similarity = |index: usize| {
-                    vectors[0]
-                        .iter()
+                    q.iter()
                         .zip(&vectors[index])
                         .map(|(a, b)| a * b)
                         .sum::<f32>()
                 };
                 assert!(similarity(1) > similarity(2), "{id}");
             }
+        }
+
+        #[test]
+        #[ignore = "needs downloaded models"]
+        fn campplus_embedder_and_diarizer_smoke_test() {
+            let p = provider(&["pyannote-segmentation-3.0", "3dspeaker-campplus-en"]);
+            let embedder = p.load_speaker_embedder("3dspeaker-campplus-en").unwrap();
+            assert_eq!(embedder.model_id(), "3dspeaker-campplus-en");
+            assert_eq!(embedder.dim(), 512);
+            let clip = crate::sample_clip_5s_pcm16k();
+            let a = embedder
+                .embed(&clip[9_600..32_000])
+                .unwrap()
+                .expect("first speech slice embedding");
+            assert_eq!(a.len(), 512);
+            let norm = a.iter().map(|x| x * x).sum::<f32>().sqrt();
+            assert!((norm - 1.0).abs() < 1e-4, "norm={norm}");
+            let b = embedder
+                .embed(&clip[51_200..73_600])
+                .unwrap()
+                .expect("second speech slice embedding");
+            let tone: Vec<f32> = (0..22_400)
+                .map(|i| 0.2 * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 16_000.0).sin())
+                .collect();
+            let neg = embedder.embed(&tone).unwrap().expect("tone embedding");
+            let cosine = |v: &[f32]| a.iter().zip(v).map(|(x, y)| x * y).sum::<f32>();
+            let same_sim = cosine(&b);
+            let tone_sim = cosine(&neg);
+            assert!(
+                same_sim > tone_sim,
+                "same_sim={same_sim} should beat tone_sim={tone_sim}"
+            );
+
+            let diarizer = p
+                .load_diarizer("pyannote-segmentation-3.0", "3dspeaker-campplus-en")
+                .unwrap();
+            let segs = diarizer.diarize(&clip).unwrap();
+            assert!(!segs.is_empty());
+            assert!(segs.iter().all(|s| s.end_s > s.start_s));
+            let mut speakers: Vec<u32> = segs.iter().map(|s| s.speaker).collect();
+            speakers.sort_unstable();
+            speakers.dedup();
+            eprintln!(
+                "campplus smoke: dim=512 same_sim={same_sim:.4} tone_sim={tone_sim:.4} segs={} speakers={}",
+                segs.len(),
+                speakers.len()
+            );
         }
 
         /// The archive's `en.wav` (24 kHz) at 16 kHz, resampled chunk by chunk

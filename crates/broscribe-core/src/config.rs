@@ -899,6 +899,15 @@ pub fn validate_model_name(model: &str) -> Result<()> {
     }
 }
 
+/// Sentinel accepted by `models use text_embedding off` (clears `profile.text_embedding`).
+pub const TEXT_EMBEDDING_OFF: &str = "off";
+
+/// Whether `profile.text_embedding` represents semantic search turned off.
+pub fn is_text_embedding_off(id: &str) -> bool {
+    let id = id.trim();
+    id.is_empty() || id.eq_ignore_ascii_case(TEXT_EMBEDDING_OFF)
+}
+
 /// Active model per role (design §8.3 `[profile.default]`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -922,7 +931,7 @@ impl Default for Profile {
             asr: "parakeet-tdt-0.6b-v3".into(),
             diarization: "pyannote-segmentation-3.0".into(),
             speaker_embedding: "nemo-titanet-large".into(),
-            text_embedding: "potion-multilingual-128m".into(),
+            text_embedding: "multilingual-e5-small".into(),
             llm: Vec::new(),
         }
     }

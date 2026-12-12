@@ -172,6 +172,32 @@ sha256 = "e9848563da86f263117134dfd7ad63c92355b37de492b55e325400c9d9c39012"
 bytes = 26530550
 archive = false
 
+# 3D-Speaker CAM++ (ModelScope iic/speech_campplus_sv_en_voxceleb_16k and
+# modelscope/3D-Speaker, Apache-2.0). Sherpa's ONNX export adds the metadata its
+# speaker extractor requires.
+[[model]]
+id = "3dspeaker-campplus-en"
+display_name = "3D-Speaker CAM++"
+roles = ["speaker_embedding"]
+runtime = "onnx"
+runtime_label = "sherpa-onnx · FP32"
+platforms = ["macos", "windows", "linux"]
+languages = ["en"]
+license = "Apache-2.0"
+license_verified = true
+accepts_hotwords = false
+
+[model.params]
+num_threads = 6
+# Cosine distance threshold for pyannote + CAM++ FastClustering (*verify*).
+clustering_threshold = 0.7
+
+[[model.files]]
+url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx"
+sha256 = "98daf9bcf1c8abf3db374fec4c27a5eda7c58705bb3f180d057b085a72a88bb5"
+bytes = 29596979
+archive = false
+
 [[model]]
 id = "whisper-large-v3"
 display_name = "Whisper large-v3"
@@ -590,113 +616,19 @@ runtime = "openai-compatible-http"
 purpose = "text_embedding"
 endpoint = "embeddings"
 
-# Static multilingual text embeddings for semantic search (model2vec, 256
-# dimensions, 101 languages incl. Portuguese). Loaded only from these pinned
-# files, never from the hub. Files at HF revision 73908c34…, hashed 2026-11-14.
+# Multilingual text embeddings for semantic search (rten pure-Rust ONNX runtime
+# + Hugging Face tokenizers). Loaded only from these pinned local files, never
+# from the hub.
+
+# intfloat/multilingual-e5-small (MIT @ 614241f6…; Xenova dynamic int8 ONNX
+# export @ 761b726d…, tokenizer.json byte-identical to upstream). 384-d mean
+# pooling with asymmetric E5 "query: " / "passage: " prefixes.
 [[model]]
-id = "potion-multilingual-128m"
-display_name = "Potion Multilingual 128M"
+id = "multilingual-e5-small"
+display_name = "Multilingual E5 Small"
 roles = ["text_embedding"]
-runtime = "model2vec"
-platforms = ["macos", "windows", "linux"]
-languages = ["*"]
-license = "MIT"
-license_verified = true
-accepts_hotwords = false
-
-# Tokens per embedded window (windows are at most 60 s of one speaker).
-[model.params]
-max_length = 512
-
-[[model.files]]
-url = "https://huggingface.co/minishlab/potion-multilingual-128M/resolve/73908c3438cf03b6a01bcb9611d62b23d0726f08/model.safetensors"
-sha256 = "14b5eb39cb4ce5666da8ad1f3dc6be4346e9b2d601c073302fa0a31bf7943397"
-bytes = 512361560
-archive = false
-
-[[model.files]]
-url = "https://huggingface.co/minishlab/potion-multilingual-128M/resolve/73908c3438cf03b6a01bcb9611d62b23d0726f08/tokenizer.json"
-sha256 = "19f1909063da3cfe3bd83a782381f040dccea475f4816de11116444a73e1b6a1"
-bytes = 18616131
-archive = false
-
-[[model.files]]
-url = "https://huggingface.co/minishlab/potion-multilingual-128M/resolve/73908c3438cf03b6a01bcb9611d62b23d0726f08/config.json"
-sha256 = "595e4cab2093732efd5dbe084fd5c1826b5eea693b73b4c1fd971672867d2e54"
-bytes = 271
-archive = false
-
-[[model]]
-id = "potion-base-8m"
-display_name = "Potion Base 8M"
-roles = ["text_embedding"]
-runtime = "model2vec"
-platforms = ["macos", "windows", "linux"]
-languages = ["en"]
-license = "MIT"
-license_verified = true
-accepts_hotwords = false
-
-[model.params]
-max_length = 512
-
-[[model.files]]
-url = "https://huggingface.co/minishlab/potion-base-8M/resolve/bf8b056651a2c21b8d2565580b8569da283cab23/model.safetensors"
-sha256 = "f65d0f325faadc1e121c319e2faa41170d3fa07d8c89abd48ca5358d9a223de2"
-bytes = 30236760
-archive = false
-
-[[model.files]]
-url = "https://huggingface.co/minishlab/potion-base-8M/resolve/bf8b056651a2c21b8d2565580b8569da283cab23/tokenizer.json"
-sha256 = "e67e803f624fb4d67dea1c730d06e1067e1b14d830e2c2202569e3ef0f70bb50"
-bytes = 683666
-archive = false
-
-[[model.files]]
-url = "https://huggingface.co/minishlab/potion-base-8M/resolve/bf8b056651a2c21b8d2565580b8569da283cab23/config.json"
-sha256 = "2a6ac0e9aaa356a68a5688070db78fc3a464fefe85d2f06a1905ce3718687553"
-bytes = 202
-archive = false
-
-[[model]]
-id = "potion-retrieval-32m"
-display_name = "Potion Retrieval 32M"
-roles = ["text_embedding"]
-runtime = "model2vec"
-platforms = ["macos", "windows", "linux"]
-languages = ["en"]
-license = "MIT"
-license_verified = true
-accepts_hotwords = false
-
-[model.params]
-max_length = 512
-
-[[model.files]]
-url = "https://huggingface.co/minishlab/potion-retrieval-32M/resolve/6fc8051fab2a1e0ee76689cf08c853792ac285e7/model.safetensors"
-sha256 = "07609e5bd33aad37900b3fd62f4ec96f6daec88ca4d46b9d8b928bfababf6ea0"
-bytes = 129210456
-archive = false
-
-[[model.files]]
-url = "https://huggingface.co/minishlab/potion-retrieval-32M/resolve/6fc8051fab2a1e0ee76689cf08c853792ac285e7/tokenizer.json"
-sha256 = "7d75cbc54318138807c401b0f0c9721117c628b39de8e8e0edb6cb17e0ee7d18"
-bytes = 1493150
-archive = false
-
-[[model.files]]
-url = "https://huggingface.co/minishlab/potion-retrieval-32M/resolve/6fc8051fab2a1e0ee76689cf08c853792ac285e7/config.json"
-sha256 = "63c00d90824c832c04ec1d02b6a983fb90489bf049f29fbff15ba481b8a432ee"
-bytes = 202
-archive = false
-
-# Minish's quantized multilingual model includes Portuguese and uses the
-# model2vec runtime's native int8 support.
-[[model]]
-id = "blink-multilingual-64m-int8"
-display_name = "Blink Multilingual 64M (INT8)"
-roles = ["text_embedding"]
-runtime = "model2vec"
+runtime = "rten"
+runtime_label = "rten · ONNX int8"
 platforms = ["macos", "windows", "linux"]
 languages = ["*"]
 license = "MIT"
@@ -704,24 +636,61 @@ license_verified = true
 accepts_hotwords = false
 
 [model.params]
+model = "model_quantized.onnx"
+pooling = "mean"
 max_length = 512
+batch_size = 16
+query_prefix = "query: "
+passage_prefix = "passage: "
 
 [[model.files]]
-url = "https://huggingface.co/minishlab/blink-multilingual-64M-int8/resolve/de97a396996d93b039aa48463ab34f5459657529/model.safetensors"
-sha256 = "728507cfe6788644c6186c18d883c3804468cd14fa317d938a596c12b34df88d"
-bytes = 64000088
+url = "https://huggingface.co/Xenova/multilingual-e5-small/resolve/761b726dd34fb83930e26aab4e9ac3899aa1fa78/onnx/model_quantized.onnx"
+sha256 = "f80102d3f2a1229f387d3c81909990d8945513e347b0eab049f7de3c6f98c193"
+bytes = 118308185
 archive = false
 
 [[model.files]]
-url = "https://huggingface.co/minishlab/blink-multilingual-64M-int8/resolve/de97a396996d93b039aa48463ab34f5459657529/tokenizer.json"
-sha256 = "5aaf584e194ef973233f483a720bfd9b2d8298690c6958bdded99bc2e3b4c4a2"
-bytes = 7417320
+url = "https://huggingface.co/Xenova/multilingual-e5-small/resolve/761b726dd34fb83930e26aab4e9ac3899aa1fa78/tokenizer.json"
+sha256 = "0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39"
+bytes = 17082730
+archive = false
+
+# BAAI/bge-m3 (MIT @ 5617a9f6…). 1024-d CLS pooling over memory-mapped external
+# weights (`model.onnx_data`).
+[[model]]
+id = "bge-m3"
+display_name = "BGE-M3"
+roles = ["text_embedding"]
+runtime = "rten"
+runtime_label = "rten · ONNX FP32"
+platforms = ["macos", "windows", "linux"]
+languages = ["*"]
+license = "MIT"
+license_verified = true
+accepts_hotwords = false
+
+[model.params]
+model = "model.onnx"
+pooling = "cls"
+max_length = 512
+batch_size = 8
+
+[[model.files]]
+url = "https://huggingface.co/BAAI/bge-m3/resolve/5617a9f61b028005a4858fdac845db406aefb181/onnx/model.onnx"
+sha256 = "f84251230831afb359ab26d9fd37d5936d4d9bb5d1d5410e66442f630f24435b"
+bytes = 724923
 archive = false
 
 [[model.files]]
-url = "https://huggingface.co/minishlab/blink-multilingual-64M-int8/resolve/de97a396996d93b039aa48463ab34f5459657529/config.json"
-sha256 = "07b3e49b8367ff035905f8aafeddbcdaad03199e56611158ba1fc68f619f5387"
-bytes = 84
+url = "https://huggingface.co/BAAI/bge-m3/resolve/5617a9f61b028005a4858fdac845db406aefb181/onnx/model.onnx_data"
+sha256 = "1eebfb28493f67bba03ce0ef64bfdc7fc5a3bd9d7493f818bb1d78cd798416b4"
+bytes = 2266820608
+archive = false
+
+[[model.files]]
+url = "https://huggingface.co/BAAI/bge-m3/resolve/5617a9f61b028005a4858fdac845db406aefb181/onnx/tokenizer.json"
+sha256 = "6710678b12670bc442b99edc952c4d996ae309a7020c1fa0096dd245c2faf790"
+bytes = 17082821
 archive = false
 
 # Pure-Rust local OCR models for Linux meeting-tile nameplates (design §9).

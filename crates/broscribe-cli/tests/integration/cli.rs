@@ -6226,16 +6226,11 @@ fn models_use_text_embedding_accepts_models_and_embedding_providers() {
     let config = Config::load(&f.data_dir()).unwrap();
     assert_eq!(config.profile.text_embedding, "openai-embeddings");
 
-    let v = f.json(&[
-        "models",
-        "use",
-        "text-embedding",
-        "potion-multilingual-128m",
-    ]);
+    let v = f.json(&["models", "use", "text-embedding", "multilingual-e5-small"]);
     assert_eq!(v["kind"], "model");
     assert_eq!(v["previous"], "openai-embeddings");
     let config = Config::load(&f.data_dir()).unwrap();
-    assert_eq!(config.profile.text_embedding, "potion-multilingual-128m");
+    assert_eq!(config.profile.text_embedding, "multilingual-e5-small");
 
     // An LLM provider, a model of another role and an unknown ID are refused.
     for id in ["openai-http", "nemo-titanet-large", "no-such-model"] {
@@ -6245,7 +6240,7 @@ fn models_use_text_embedding_accepts_models_and_embedding_providers() {
         assert_eq!(v["error"]["code"], "invalid_input", "{id}: {out}");
     }
     let config = Config::load(&f.data_dir()).unwrap();
-    assert_eq!(config.profile.text_embedding, "potion-multilingual-128m");
+    assert_eq!(config.profile.text_embedding, "multilingual-e5-small");
 }
 
 #[test]
@@ -6922,7 +6917,7 @@ fn model_removal_protects_configured_roles_and_in_progress_downloads() {
         whisper,
         "silero-vad",
         "nemo-titanet-large",
-        "potion-multilingual-128m",
+        "multilingual-e5-small",
         "pyannote-segmentation-3.0",
     ];
     for id in protect.into_iter().chain([unused]) {
@@ -7014,7 +7009,7 @@ fn model_removal_protects_configured_roles_and_in_progress_downloads() {
             "models",
             "use",
             "text_embedding",
-            "potion-base-8m",
+            "bge-m3",
             "--require-installed",
         ],
         "model_missing",
@@ -7022,7 +7017,7 @@ fn model_removal_protects_configured_roles_and_in_progress_downloads() {
     let config = Config::load(&data).unwrap();
     assert_eq!(config.revision(), revision);
     assert_eq!(config.profile.asr, whisper);
-    assert_eq!(config.profile.text_embedding, "potion-multilingual-128m");
+    assert_eq!(config.profile.text_embedding, "multilingual-e5-small");
 
     // A current registry marker authorises a switch through Settings' strict
     // path, but a damaged payload must leave the active model alone.
@@ -9417,7 +9412,7 @@ fn transcribe_again_local_preview_cannot_authorize_a_restored_search_provider() 
 [[model]]
 id = "openai-embeddings"
 roles = ["text_embedding"]
-runtime = "model2vec"
+runtime = "rten"
 license = "MIT"
 license_verified = true
 "#,
@@ -12432,4 +12427,88 @@ fn r39_library_reference_imports_copy_instead() {
         assert_eq!(recording.handling, Handling::Copy);
         assert!(dir.join(recording.path).is_file());
     }
+}
+
+#[test]
+fn models_use_text_embedding_off_and_retired_potion_migration_work() {
+    let f = Fixture::new();
+
+    // Turning text_embedding off clears the saved model, works with
+    // --require-installed, and rejects other roles with "off".
+    let off = f.json(&[
+        "models",
+        "use",
+        "text_embedding",
+        "off",
+        "--require-installed",
+    ]);
+    assert_eq!(off["role"], "text_embedding");
+    assert_eq!(off["id"], "off");
+    assert_eq!(off["previous"], "multilingual-e5-small");
+    assert_eq!(off["changed"], true);
+    assert_eq!(off["kind"], "off");
+    assert_eq!(off["refresh_queued"], 0);
+    assert_eq!(
+        Config::load(&f.data_dir()).unwrap().profile.text_embedding,
+        ""
+    );
+
+    let off_again = f.json(&["models", "use", "text_embedding", "off"]);
+    assert_eq!(off_again["previous"], "off");
+    assert_eq!(off_again["changed"], false);
+    assert_eq!(off_again["kind"], "off");
+
+    let back = f.json(&["models", "use", "text_embedding", "multilingual-e5-small"]);
+    assert_eq!(back["previous"], "off");
+    assert_eq!(back["changed"], true);
+
+    let (code, out, _) = f.run(&["--json", "models", "use", "asr", "off"]);
+    assert_eq!(code, 1, "{out}");
+    let err: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(err["error"]["code"], "model_missing", "{err}");
+
+    // Legacy config pointing at retired potion-multilingual-128m migrates in
+    // memory, surfaces pending migration in models list, and lets verified
+    // orphaned cache be removed cleanly.
+    Config::update(&f.data_dir(), |c| {
+        c.profile.text_embedding = "potion-multilingual-128m".into();
+        Ok(())
+    })
+    .unwrap();
+    let store = broscribe_models::ModelStore::new(&f.data_dir());
+    let old_dir = store.model_dir("potion-multilingual-128m").unwrap();
+    std::fs::create_dir_all(&old_dir).unwrap();
+    std::fs::write(old_dir.join("model.safetensors"), b"legacy weights").unwrap();
+    store
+        .mark_verified(&broscribe_models::VerifiedMarker {
+            id: "potion-multilingual-128m".into(),
+            sources: Vec::new(),
+            files: vec![broscribe_models::store::InstalledFile {
+                path: "model.safetensors".into(),
+                bytes: 14,
+                sha256: String::new(),
+            }],
+        })
+        .unwrap();
+
+    let listed = f.json(&["models", "list"]);
+    let migrations = listed["migrations"].as_array().unwrap();
+    assert!(
+        migrations.iter().any(|m| m["role"] == "text_embedding"
+            && m["from"] == "potion-multilingual-128m"
+            && m["to"] == "multilingual-e5-small"),
+        "{listed}"
+    );
+    let orphans = listed["orphaned_models"].as_array().unwrap();
+    assert!(
+        orphans
+            .iter()
+            .any(|o| o["id"] == "potion-multilingual-128m"),
+        "{listed}"
+    );
+
+    let removed = f.json(&["models", "remove", "potion-multilingual-128m", "--yes"]);
+    assert_eq!(removed["removed"], true);
+    assert_eq!(removed["orphan"], true);
+    assert!(!old_dir.exists());
 }
