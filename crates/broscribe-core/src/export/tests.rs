@@ -4,7 +4,7 @@ use chrono::NaiveDate;
 
 use super::*;
 use crate::schema::tests::sample_meeting;
-use crate::schema::{Decision, Enrichment, Person, StatusSource};
+use crate::schema::{Decision, Enrichment, Person, Segment, StatusSource, Word};
 use crate::{PersonId, SpeakerId};
 
 const ANA: &str = "p-a1a1a1";
@@ -378,4 +378,302 @@ fn json_export_is_compact_single_line() {
     assert_eq!(doc.content.lines().count(), 1, "JSON export is compact");
     let parsed: Value = serde_json::from_str(&doc.content).unwrap();
     assert_eq!(parsed["meeting"]["id"], m.id.as_str());
+}
+
+fn srt(m: &Meeting) -> String {
+    render_export(
+        m,
+        &people(),
+        &[ExportSection::Transcript],
+        ExportFormat::Srt,
+        true,
+    )
+    .unwrap()
+    .content
+}
+
+fn segment(id: u32, speaker: u32, start: f64, end: f64, text: &str, words: Vec<Word>) -> Segment {
+    Segment {
+        original_text: None,
+        speech_overlap: Vec::new(),
+        id,
+        track: "t0".into(),
+        speaker: Some(SpeakerId::new(speaker).unwrap()),
+        start,
+        end,
+        text: text.into(),
+        words,
+    }
+}
+
+/// `count` words, one per `step` seconds from `start`, named `w0 w1 …`.
+fn timed_words(start: f64, step: f64, count: usize) -> (String, Vec<Word>) {
+    let words: Vec<Word> = (0..count)
+        .map(|i| Word {
+            text: format!("w{i}"),
+            start: start + step * i as f64,
+            end: start + step * (i as f64 + 0.9),
+        })
+        .collect();
+    let text = words
+        .iter()
+        .map(|w| w.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    (text, words)
+}
+
+/// Every cue of `srt` as (start ms, end ms, lines), checking the framing.
+fn cues(srt: &str) -> Vec<(u64, u64, Vec<String>)> {
+    fn ms(t: &str) -> u64 {
+        let (hms, millis) = t.split_once(',').unwrap();
+        let mut parts = hms.split(':').map(|p| p.parse::<u64>().unwrap());
+        let (h, m, s) = (
+            parts.next().unwrap(),
+            parts.next().unwrap(),
+            parts.next().unwrap(),
+        );
+        assert_eq!(millis.len(), 3);
+        ((h * 60 + m) * 60 + s) * 1000 + millis.parse::<u64>().unwrap()
+    }
+    assert!(srt.is_empty() || srt.ends_with("\n\n"));
+    srt.split("\n\n")
+        .filter(|block| !block.is_empty())
+        .enumerate()
+        .map(|(i, block)| {
+            let mut lines = block.lines();
+            assert_eq!(lines.next().unwrap(), (i + 1).to_string());
+            let (from, to) = lines.next().unwrap().split_once(" --> ").unwrap();
+            let text: Vec<String> = lines.map(str::to_owned).collect();
+            assert!(!text.is_empty() && text.iter().all(|l| !l.trim().is_empty()));
+            (ms(from), ms(to), text)
+        })
+        .collect()
+}
+
+#[test]
+fn srt_is_the_transcript_as_timed_cues() {
+    let doc = render_export(&meeting(), &people(), &all(), ExportFormat::Srt, false).unwrap();
+    assert_eq!(ExportFormat::parse("SRT").unwrap(), ExportFormat::Srt);
+    assert_eq!(ExportFormat::Srt.extension(), "srt");
+    assert_eq!(doc.sections, ["transcript"]);
+    assert_eq!(
+        doc.omitted,
+        [
+            "summary",
+            "decisions",
+            "actions",
+            "template:notes",
+            "template:bant"
+        ]
+    );
+    assert!(!doc.content.starts_with('\u{feff}'));
+    assert_eq!(
+        doc.content,
+        "1\n00:00:01,000 --> 00:00:02,500\nAna Example: Hello there.\n\n\
+         2\n00:00:03,000 --> 00:00:04,000\nAna Example: Shall we start?\n\n\
+         3\n01:01:01,000 --> 01:01:03,000\nVoice 2: Yes.\n\n"
+    );
+}
+
+#[test]
+fn srt_without_a_transcript_is_empty_and_reports_it() {
+    let mut m = meeting();
+    for segment in &mut m.segments {
+        segment.text = "  ".into();
+    }
+    let doc = render_export(
+        &m,
+        &people(),
+        &[ExportSection::Transcript],
+        ExportFormat::Srt,
+        true,
+    )
+    .unwrap();
+    assert_eq!(doc.content, "");
+    assert!(doc.sections.is_empty());
+    assert_eq!(doc.omitted, ["transcript"]);
+}
+
+#[test]
+fn srt_skips_empty_segments_and_numbers_the_cues_in_order() {
+    let mut m = meeting();
+    m.segments = vec![
+        segment(0, 1, 9.0, 10.0, "later", vec![]),
+        segment(1, 1, 2.0, 3.0, "   ", vec![]),
+        segment(2, 1, 1.0, 2.0, "first", vec![]),
+    ];
+    let found = cues(&srt(&m));
+    assert_eq!(found.len(), 2);
+    assert_eq!(found[0].2, ["Ana Example: first"]);
+    assert_eq!(found[1].2, ["Ana Example: later"]);
+}
+
+#[test]
+fn srt_cues_never_overlap_when_segments_do() {
+    let mut m = meeting();
+    m.segments = vec![
+        segment(0, 1, 0.0, 6.0, "long one", vec![]),
+        segment(1, 2, 4.0, 9.0, "overlapping", vec![]),
+        segment(2, 1, 5.0, 5.0, "empty span", vec![]),
+        segment(3, 1, f64::NAN, 1.0, "bad time", vec![]),
+    ];
+    let found = cues(&srt(&m));
+    assert_eq!(found.len(), 4);
+    let mut previous_end = 0;
+    for (start, end, _) in &found {
+        assert!(*start >= previous_end && end > start, "{found:?}");
+        previous_end = *end;
+    }
+    // The first segment keeps its span; the one it overlaps starts as it ends.
+    let long = found.iter().find(|c| c.2[0].ends_with("long one")).unwrap();
+    assert_eq!((long.0, long.1), (0, 6_000));
+    let over = found
+        .iter()
+        .find(|c| c.2[0].ends_with("overlapping"))
+        .unwrap();
+    assert_eq!((over.0, over.1), (6_000, 9_000));
+}
+
+#[test]
+fn srt_splits_long_segments_at_words_by_duration() {
+    let mut m = meeting();
+    // 20 words, 1 s apart: seven seconds per cue at most.
+    let (text, words) = timed_words(100.0, 1.0, 20);
+    m.segments = vec![segment(0, 1, 100.0, 120.0, &text, words)];
+    let found = cues(&srt(&m));
+    assert!(found.len() >= 3, "{found:?}");
+    for (start, end, lines) in &found {
+        assert!(end - start <= 7_000, "{start}..{end}");
+        assert!(lines.len() <= 2);
+        assert!(lines.iter().all(|l| l.chars().count() <= 42));
+    }
+    assert_eq!(found[0].0, 100_000);
+    assert!(found[0].2[0].starts_with("Ana Example: w0 "));
+    // Later cues carry no label, and every word appears once, in order.
+    let all: Vec<&str> = found
+        .iter()
+        .flat_map(|c| c.2.iter())
+        .flat_map(|l| l.split(' '))
+        .filter(|w| w.starts_with('w') && w[1..].chars().all(|c| c.is_ascii_digit()))
+        .collect();
+    let expected: Vec<String> = (0..20).map(|i| format!("w{i}")).collect();
+    assert_eq!(all, expected.iter().map(String::as_str).collect::<Vec<_>>());
+    assert!(!found[1].2[0].contains("Ana"));
+    // A cue starts at its first word.
+    let second = found[1].2[0].split(' ').next().unwrap();
+    let index: u64 = second[1..].parse().unwrap();
+    assert_eq!(found[1].0, 100_000 + index * 1000);
+}
+
+#[test]
+fn srt_wraps_to_two_lines_of_42_characters_then_starts_a_cue() {
+    let mut m = meeting();
+    let text = vec!["abcdefghi"; 30].join(" ");
+    let words: Vec<Word> = (0..30)
+        .map(|i| Word {
+            text: "abcdefghi".into(),
+            start: 10.0 + 0.1 * i as f64,
+            end: 10.0 + 0.1 * i as f64 + 0.09,
+        })
+        .collect();
+    m.segments = vec![segment(0, 1, 10.0, 13.0, &text, words)];
+    let found = cues(&srt(&m));
+    assert!(found.len() >= 3, "{found:?}");
+    for (_, _, lines) in &found {
+        assert!(lines.len() <= 2);
+        assert!(lines.iter().all(|l| l.chars().count() <= 42), "{lines:?}");
+    }
+    // The first line holds the label and as many words as fit.
+    assert_eq!(found[0].2[0], "Ana Example: abcdefghi abcdefghi abcdefghi");
+}
+
+#[test]
+fn srt_without_word_timings_uses_the_segment_bounds() {
+    let mut m = meeting();
+    m.segments = vec![
+        segment(0, 1, 5.0, 8.25, "no timings here", vec![]),
+        // Timings that do not match the words are not trusted either.
+        segment(
+            1,
+            1,
+            20.0,
+            22.0,
+            "three words here",
+            vec![Word {
+                text: "three".into(),
+                start: 0.0,
+                end: 90.0,
+            }],
+        ),
+    ];
+    let found = cues(&srt(&m));
+    assert_eq!(found.len(), 2);
+    assert_eq!((found[0].0, found[0].1), (5_000, 8_250));
+    assert_eq!((found[1].0, found[1].1), (20_000, 22_000));
+
+    // A long segment without words still splits, inside its bounds.
+    let text = vec!["word"; 80].join(" ");
+    m.segments = vec![segment(0, 1, 0.0, 30.0, &text, vec![])];
+    let found = cues(&srt(&m));
+    assert!(found.len() > 4);
+    assert_eq!(found[0].0, 0);
+    assert_eq!(found.last().unwrap().1, 30_000);
+    assert!(found.iter().all(|c| c.1 - c.0 <= 7_000));
+}
+
+#[test]
+fn srt_uses_the_labels_of_the_clean_transcript() {
+    let mut m = meeting();
+    m.speaker_mut(SpeakerId::new(2).unwrap()).unwrap().track = "mic".into();
+    m.segments[2].speech_overlap = vec![[3661.0, 3662.0]];
+    let overlapped = srt(&m);
+    assert!(
+        overlapped.contains("Overlapping speech: Yes."),
+        "{overlapped}"
+    );
+    m.segments[2].speech_overlap.clear();
+    assert!(srt(&m).contains("Voice 2 (mic): Yes."));
+}
+
+#[test]
+fn saved_notes_join_the_notes_section_of_every_format() {
+    let mut m = meeting();
+    m.notes_body = Some("Follow up with *finance*.\nSecond line".into());
+    assert!(available_sections(&m).contains(&ExportSection::Notes));
+    let only = [ExportSection::Notes];
+
+    let md = render_export(&m, &people(), &only, ExportFormat::Markdown, true).unwrap();
+    assert!(
+        md.content
+            .contains("## Saved notes\n\nFollow up with *finance*.\nSecond line\n")
+    );
+    assert!(!md.content.contains("## Bookmarks and notes"));
+    let txt = render_export(&m, &people(), &only, ExportFormat::Text, true).unwrap();
+    assert!(
+        txt.content
+            .contains("SAVED NOTES\n===========\n\nFollow up with *finance*.\nSecond line\n")
+    );
+    let json = render_export(&m, &people(), &only, ExportFormat::Json, true).unwrap();
+    let value: serde_json::Value = serde_json::from_str(&json.content).unwrap();
+    assert_eq!(
+        value["notes_body"],
+        "Follow up with *finance*.\nSecond line"
+    );
+    assert!(value["notes"].as_array().unwrap().is_empty());
+
+    // Alongside the timed notes both appear; without them the key is absent.
+    m.notes.push(crate::schema::Note {
+        at_s: 5.0,
+        text: "timed".into(),
+    });
+    let md = render_export(&m, &people(), &only, ExportFormat::Markdown, true).unwrap();
+    assert!(
+        md.content
+            .contains("## Bookmarks and notes\n\n- 00:05 · Note · timed\n\n## Saved notes")
+    );
+    m.notes_body = None;
+    let json = render_export(&m, &people(), &only, ExportFormat::Json, true).unwrap();
+    assert!(!json.content.contains("notes_body"));
+    assert!(srt(&meeting()).contains("Ana Example"));
 }

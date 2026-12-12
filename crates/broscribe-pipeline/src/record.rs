@@ -1889,6 +1889,8 @@ pub(crate) fn preserve_review(old: &Meeting, new: &mut Meeting) -> Vec<(SpeakerI
         .collect();
     new.tags.extend(added);
     new.tags_removed = old.tags_removed.clone();
+    // Saved Notes are the user's own words and live only in the record.
+    new.notes_body.clone_from(&old.notes_body);
     new.live_attributions.clone_from(&old.live_attributions);
     ops::carry_live_speaker_overrides(old, new);
     carry_caption_participants(old, new);
@@ -3240,6 +3242,26 @@ mod tests {
         preserve_review(&old, &mut final_meeting);
         assert_eq!(final_meeting.title, old.title);
         assert_eq!(final_meeting.title_source, old.title_source);
+    }
+
+    #[test]
+    fn record_finalization_carries_saved_notes_from_the_provisional_meeting() {
+        let fixture = Fixture::new();
+        let mut old = Meeting::new(
+            fixture.lib.new_meeting_id().unwrap(),
+            Source::Recording,
+            schema::now(),
+        );
+        old.notes_body = Some("Written while the transcript was provisional".into());
+        let mut final_meeting = Meeting::new(old.id.clone(), Source::Recording, schema::now());
+        preserve_review(&old, &mut final_meeting);
+        assert_eq!(final_meeting.notes_body, old.notes_body);
+
+        // A later clear is carried as a clear.
+        old.notes_body = None;
+        final_meeting.notes_body = Some("stale copy".into());
+        preserve_review(&old, &mut final_meeting);
+        assert_eq!(final_meeting.notes_body, None);
     }
 
     #[test]

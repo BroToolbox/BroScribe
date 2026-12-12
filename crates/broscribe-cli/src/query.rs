@@ -294,8 +294,9 @@ pub(crate) fn template_hits(
 }
 
 /// The export of `export` and `export_meeting`: `include` names sections
-/// (`transcript`, `summary`, `decisions`, `actions`, `template:<id>`);
-/// empty means every section the meeting has.
+/// (`transcript`, `summary`, `decisions`, `actions`, `notes`, `template:<id>`);
+/// empty means every section the meeting has. `srt` is the transcript as
+/// timed cues: only `transcript` may be named, and `timestamps` is ignored.
 pub(crate) fn export_doc(
     lib: &Library,
     meeting: &MeetingId,
@@ -304,7 +305,9 @@ pub(crate) fn export_doc(
     timestamps: bool,
 ) -> Result<ExportDoc> {
     let m = lib.load_meeting(meeting)?;
-    let sections = if include.is_empty() {
+    let sections = if include.is_empty() && format == ExportFormat::Srt {
+        vec![ExportSection::Transcript]
+    } else if include.is_empty() {
         export::available_sections(&m)
     } else {
         include
@@ -312,6 +315,11 @@ pub(crate) fn export_doc(
             .map(|s| ExportSection::parse(s.trim()))
             .collect::<Result<Vec<_>>>()?
     };
+    if format == ExportFormat::Srt && sections.iter().any(|s| *s != ExportSection::Transcript) {
+        return Err(Error::InvalidInput(
+            "an .srt export holds the transcript only (include: transcript)".into(),
+        ));
+    }
     export::render_export(&m, &lib.people_lookup()?, &sections, format, timestamps)
 }
 

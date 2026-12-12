@@ -933,6 +933,7 @@ pub(crate) enum ExportFormatArg {
     Md,
     Txt,
     Json,
+    Srt,
 }
 
 #[derive(Debug, Args)]
@@ -943,10 +944,10 @@ pub(crate) struct ExportArgs {
     /// template:<id> (default: every one the meeting has).
     #[arg(long, value_delimiter = ',', value_name = "SECTIONS")]
     pub include: Vec<String>,
-    /// md, txt or json.
+    /// md, txt, json or srt (subtitles of the transcript only).
     #[arg(long, value_enum, default_value = "md")]
     pub format: ExportFormatArg,
-    /// Leave timestamps out of the transcript and items.
+    /// Leave timestamps out of the transcript and items (not for srt).
     #[arg(long)]
     pub no_timestamps: bool,
     /// Write to a file outside the library (mode 0600). Use `-` for stdout.
@@ -1722,6 +1723,21 @@ pub(crate) enum MeetingCmd {
     },
     /// List the bookmarks and notes taken while recording, in recording-time order.
     Timeline { meeting: String },
+    /// Replace or clear the meeting's Saved Notes (free text kept on this
+    /// device, never sent to a provider). Read them with `show`.
+    Notes {
+        meeting: String,
+        /// Read the new notes from stdin (at most 256 KB), so they never
+        /// appear in argv.
+        #[arg(long, conflicts_with = "clear", required_unless_present = "clear")]
+        stdin: bool,
+        /// Remove the notes.
+        #[arg(long)]
+        clear: bool,
+        /// Only change notes whose `notes_revision` (from `show`) is this.
+        #[arg(long, value_name = "REVISION")]
+        expect: Option<String>,
+    },
     /// List review notes, or mark a saved note as checked.
     ReviewNotes {
         meeting: String,

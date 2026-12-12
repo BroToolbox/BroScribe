@@ -152,3 +152,65 @@ pub fn edit_action(
     }
     Ok(action)
 }
+
+/// Largest Saved Notes body, in bytes.
+pub const NOTES_BODY_MAX_BYTES: usize = 256 * 1024;
+
+/// A fence for Saved Notes that can travel in argv without carrying the text:
+/// the SHA-256 of the current body (of the empty string when unset).
+pub fn notes_body_revision(meeting: &Meeting) -> String {
+    let mut hash = Sha256::new();
+    hash.update(meeting.notes_body.as_deref().unwrap_or("").as_bytes());
+    crate::schema::hex(&hash.finalize())
+}
+
+/// Validates and normalises a Saved Notes body: line endings become `\n`,
+/// surrounding whitespace is trimmed, and an empty result is `None`. Control
+/// characters other than newline and tab, and bodies over
+/// [`NOTES_BODY_MAX_BYTES`], are refused.
+pub fn normalize_notes_body(text: &str) -> Result<Option<String>> {
+    if text
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+    {
+        return Err(Error::InvalidInput(
+            "notes cannot contain control characters other than newlines and tabs".into(),
+        ));
+    }
+    let body = text.replace("\r\n", "\n").replace('\r', "\n");
+    let body = body.trim();
+    if body.len() > NOTES_BODY_MAX_BYTES {
+        return Err(Error::InvalidInput(format!(
+            "notes have at most {} KB",
+            NOTES_BODY_MAX_BYTES / 1024
+        )));
+    }
+    Ok((!body.is_empty()).then(|| body.to_owned()))
+}
+
+/// Sets or clears (`None`, or text that is only whitespace) the meeting's
+/// Saved Notes. These stay local: nothing here touches the transcript
+/// revision, enrichment staleness or any provider input. `expected` is the
+/// [`notes_body_revision`] the caller read; a different current body is
+/// `notes_changed`. Returns the meeting afterwards.
+pub fn set_meeting_notes(
+    tx: &mut WriteTx<'_>,
+    index: &mut Index,
+    id: &MeetingId,
+    body: Option<&str>,
+    expected: Option<&str>,
+) -> Result<Meeting> {
+    let body = body.map(normalize_notes_body).transpose()?.flatten();
+    let mut meeting = tx.load_meeting(id)?;
+    if expected.is_some_and(|expected| expected != notes_body_revision(&meeting)) {
+        return Err(Error::Service {
+            code: "notes_changed",
+            message: "The notes changed. Reload and try again.".into(),
+        });
+    }
+    if meeting.notes_body != body {
+        meeting.notes_body = body;
+        save_and_index(tx, index, &mut meeting)?;
+    }
+    Ok(meeting)
+}

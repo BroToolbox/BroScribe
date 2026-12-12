@@ -309,7 +309,7 @@ impl Fixture {
         v
     }
 
-    fn cli_stdin_ok(&self, args: &[&str], input: &str) -> Value {
+    fn cli_stdin(&self, args: &[&str], input: &str) -> (i32, Value) {
         let mut argv: Vec<OsString> = vec![
             "broscribe".into(),
             "--json".into(),
@@ -321,7 +321,11 @@ impl Fixture {
         let mut err = Vec::new();
         let code = run_with_input(argv, &self.deps, Some(input.to_owned()), &mut out, &mut err);
         let text = String::from_utf8(out).unwrap();
-        let v = serde_json::from_str(&text).unwrap_or(Value::Null);
+        (code, serde_json::from_str(&text).unwrap_or(Value::Null))
+    }
+
+    fn cli_stdin_ok(&self, args: &[&str], input: &str) -> Value {
+        let (code, v) = self.cli_stdin(args, input);
         assert_eq!(code, 0, "{args:?}: {v}");
         v
     }
@@ -2972,4 +2976,231 @@ fn transcript_edit_restore_split_and_session_undo_parity() {
     )]);
     assert_eq!(mcp_split[0]["speaker_created"], false);
     assert_eq!(mcp_split[0]["new_speaker"], "S2");
+}
+
+#[test]
+fn srt_export_reads_the_same_on_cli_and_mcp_and_in_files() {
+    let f = Fixture::new_small();
+    let id = f.ids[0].as_str();
+    let mcp = f.mcp(vec![
+        ("export_meeting", json!({ "meeting_id": id, "format": "srt" })),
+        (
+            "export_meeting",
+            json!({ "meeting_id": id, "format": "srt", "include": ["transcript"], "timestamps": false }),
+        ),
+    ]);
+    assert_eq!(mcp[0]["format"], "srt");
+    assert_eq!(mcp[0]["sections"], json!(["transcript"]));
+    let cli = f.cli_ok(&["export", id, "--format", "srt"]);
+    assert_eq!(cli["content"], mcp[0]["content"]);
+    assert_eq!(cli["sections"], json!(["transcript"]));
+    assert_eq!(cli["omitted"], json!([]));
+    // Subtitles are always timed: `--no-timestamps` changes nothing.
+    assert_eq!(
+        f.cli_ok(&["export", id, "--format", "srt", "--no-timestamps"])["content"],
+        cli["content"]
+    );
+    assert_eq!(mcp[1]["content"], cli["content"]);
+    let srt = cli["content"].as_str().unwrap();
+    assert!(srt.starts_with("1\n00:00:00,000 --> "), "{srt}");
+    assert!(srt.contains(" --> "), "{srt}");
+    assert!(
+        srt.replace('\n', " ")
+            .contains("We should ship the pricing memo number 0"),
+        "{srt}"
+    );
+    assert!(!srt.starts_with('\u{feff}') && srt.ends_with("\n\n"));
+    let human = f.cli_text(&["export", id, "--format", "srt"]);
+    assert_eq!(human.trim_end(), srt.trim_end());
+
+    // Only the transcript can be subtitled.
+    for include in [&["summary"][..], &["transcript", "notes"][..]] {
+        let args = [
+            "export",
+            id,
+            "--format",
+            "srt",
+            "--include",
+            &include.join(","),
+        ];
+        assert_eq!(f.cli_error(&args), "invalid_input");
+        assert_eq!(
+            f.mcp_error(
+                "export_meeting",
+                json!({ "meeting_id": id, "format": "srt", "include": include })
+            ),
+            "invalid_input"
+        );
+    }
+
+    // Files: `.srt` only for srt, byte for byte what the CLI writes.
+    let dir = f.root.join("exports");
+    std::fs::create_dir_all(&dir).unwrap();
+    let (cli_file, mcp_file, wrong) = (
+        dir.join("cli.srt"),
+        dir.join("mcp.srt"),
+        dir.join("mcp.txt"),
+    );
+    f.cli_ok(&[
+        "export",
+        id,
+        "--format",
+        "srt",
+        "--out",
+        cli_file.to_str().unwrap(),
+    ]);
+    let written = f.mcp(vec![(
+        "export_meeting_file",
+        json!({ "meeting_id": id, "format": "srt", "out": mcp_file }),
+    )]);
+    assert_eq!(written[0]["path"], mcp_file.to_str().unwrap());
+    assert_eq!(
+        std::fs::read(&cli_file).unwrap(),
+        std::fs::read(&mcp_file).unwrap()
+    );
+    assert_eq!(std::fs::read_to_string(&cli_file).unwrap(), srt);
+    assert_eq!(
+        f.mcp_error(
+            "export_meeting_file",
+            json!({ "meeting_id": id, "format": "srt", "out": wrong })
+        ),
+        "invalid_input"
+    );
+    assert!(!wrong.exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&mcp_file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+}
+
+#[test]
+fn saved_notes_are_local_parity_across_cli_and_mcp() {
+    let f = Fixture::new_small();
+    let id = f.ids[0].as_str();
+    let other = f.ids[1].as_str();
+
+    // Absent notes leave the records exactly as before.
+    let shown = f.cli_ok(&["show", id]);
+    assert!(shown.get("notes_body").is_none() && shown.get("notes_revision").is_none());
+    assert!(
+        !f.cli_ok(&["export", id, "--format", "json"])["content"]
+            .as_str()
+            .unwrap()
+            .contains("notes_body")
+    );
+
+    // Stdin only: the text never appears in argv; the answer never echoes it.
+    let saved = f.cli_stdin_ok(
+        &["meeting", "notes", id, "--stdin"],
+        "Invented agenda\r\n- first point\n",
+    );
+    assert_eq!(saved["notes_set"], true);
+    assert!(!saved.to_string().contains("agenda"));
+    let shown = f.cli_ok(&["show", id]);
+    assert_eq!(shown["notes_body"], "Invented agenda\n- first point");
+    assert_eq!(shown["notes_revision"], saved["notes_revision"]);
+    assert!(
+        f.cli_text(&["show", id])
+            .contains("notes:\n  Invented agenda\n  - first point\n")
+    );
+    let record = f.mcp(vec![("show_meeting_record", json!({ "meeting_id": id }))]);
+    assert_eq!(record[0]["notes_body"], shown["notes_body"]);
+    assert_eq!(record[0]["notes_revision"], shown["notes_revision"]);
+
+    // Local exports carry them in every format; the other meeting has none.
+    let mcp = f.mcp(vec![
+        (
+            "export_meeting",
+            json!({ "meeting_id": id, "include": ["notes"] }),
+        ),
+        (
+            "export_meeting",
+            json!({ "meeting_id": id, "include": ["notes"], "format": "json" }),
+        ),
+        (
+            "export_meeting",
+            json!({ "meeting_id": other, "include": ["notes"] }),
+        ),
+    ]);
+    let cli = f.cli_ok(&["export", id, "--include", "notes"]);
+    assert_eq!(cli["content"], mcp[0]["content"]);
+    assert!(
+        cli["content"]
+            .as_str()
+            .unwrap()
+            .contains("## Saved notes\n\nInvented agenda\n- first point\n")
+    );
+    let json: Value = serde_json::from_str(mcp[1]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(json["notes_body"], "Invented agenda\n- first point");
+    assert_eq!(mcp[2]["omitted"], json!(["notes"]));
+
+    // Fences, limits and refusals.
+    assert_eq!(
+        f.cli_error(&[
+            "meeting",
+            "notes",
+            id,
+            "--stdin",
+            "--expect",
+            &"0".repeat(64)
+        ]),
+        "notes_changed"
+    );
+    let (code, v) = f.cli_stdin(&["meeting", "notes", id, "--stdin"], "bell\u{7}");
+    assert_eq!((code, &v["error"]["code"]), (1, &json!("invalid_input")));
+    assert_eq!(
+        f.cli_ok(&["show", id])["notes_body"],
+        "Invented agenda\n- first point"
+    );
+    f.cli_stdin_ok(
+        &[
+            "meeting",
+            "notes",
+            id,
+            "--stdin",
+            "--expect",
+            saved["notes_revision"].as_str().unwrap(),
+        ],
+        "Revised",
+    );
+
+    // MCP: set, undo, redo and clear through the one session tool.
+    let revision = f.cli_ok(&["show", id])["notes_revision"].clone();
+    let session = f.mcp(vec![
+        (
+            "edit_meeting_session",
+            json!({ "edit": { "action": "set_notes", "meeting": id, "body": "Session notes", "revision": revision } }),
+        ),
+        ("edit_meeting_session", json!({ "edit": { "action": "undo" } })),
+        ("edit_meeting_session", json!({ "edit": { "action": "redo" } })),
+        ("edit_meeting_session", json!({ "edit": { "action": "set_notes", "meeting": id } })),
+        ("edit_meeting_session", json!({ "edit": { "action": "undo" } })),
+    ]);
+    assert_eq!(session[0]["result"]["notes_set"], true);
+    assert_eq!(session[0]["can_undo"], true);
+    assert_eq!(session[1]["result"], "undone");
+    assert_eq!(session[2]["result"], "redone");
+    assert_eq!(session[3]["result"]["notes_set"], false);
+    assert_eq!(session[4]["result"], "undone");
+    // The session ended on the undone clear: the notes are back.
+    assert_eq!(f.cli_ok(&["show", id])["notes_body"], "Session notes");
+    let stale = f.mcp_results(vec![(
+        "edit_meeting_session",
+        json!({ "edit": { "action": "set_notes", "meeting": id, "body": "x", "revision": "0".repeat(64) } }),
+    )]);
+    assert!(stale[0].0);
+    assert_eq!(stale[0].1["error"]["code"], "notes_changed");
+
+    // `--clear` removes them.
+    let cleared = f.cli_ok(&["meeting", "notes", id, "--clear"]);
+    assert_eq!(cleared["notes_set"], false);
+    assert!(f.cli_ok(&["show", id]).get("notes_body").is_none());
+    for bad in [
+        vec!["meeting", "notes", id],
+        vec!["meeting", "notes", id, "--stdin", "--clear"],
+    ] {
+        assert_ne!(f.cli(&bad).0, 0, "{bad:?}");
+    }
 }

@@ -95,7 +95,8 @@ pub use live_speaker::{
     sync_live_promotions, undo_live_promotion,
 };
 pub use meeting_edits::{
-    ActionEdit, ActionOwnerExpectation, dismiss_review_note, edit_action, review_note_revision,
+    ActionEdit, ActionOwnerExpectation, NOTES_BODY_MAX_BYTES, dismiss_review_note, edit_action,
+    normalize_notes_body, notes_body_revision, review_note_revision, set_meeting_notes,
 };
 pub use person_edit::{
     NewPersonSpec, PERSON_NOTES_MAX_BYTES, PERSON_UNDO_FILE, PERSON_UNDO_MAX, PERSON_UNDO_WINDOW_S,
@@ -3688,47 +3689,31 @@ pub struct MeetingVoiceReview {
     pub too_short: Vec<SpeakerId>,
 }
 
-/// Actionable unnamed voices and voices set aside as too short, read together.
-/// Indexed results include promotion of recurring voices across meetings.
-pub fn meeting_voice_review(
-    lib: &Library,
-    config: &Config,
-    meeting: &Meeting,
-) -> Result<MeetingVoiceReview> {
+/// The naming queue the index counts per meeting (`unnamed_voice_count`):
+/// recurring-voice promotion included. `None` when the library has no index.
+fn indexed_naming_queue(lib: &Library, config: &Config) -> Result<Option<ReviewQueue>> {
     let index = match Index::open_unmigrated(lib.root()) {
         Ok(index) => index,
-        Err(Error::NotFound(_)) => {
-            let dir = lib.meeting_dir(&meeting.id)?;
-            let mut review = MeetingVoiceReview::default();
-            for speaker in
-                effective_speakers(meeting).filter(|speaker| speaker.named_person().is_none())
-            {
-                match review_placement(
-                    Some((&dir, meeting)),
-                    speaker.id,
-                    config.review_min_speech_s(),
-                ) {
-                    ReviewPlacement::Primary => review.needs_names.push(speaker.id),
-                    ReviewPlacement::TooShort => review.too_short.push(speaker.id),
-                    ReviewPlacement::Hidden | ReviewPlacement::WithoutTranscript => {}
-                }
-            }
-            return Ok(review);
-        }
+        Err(Error::NotFound(_)) => return Ok(None),
         Err(error) => return Err(error),
     };
-    let queue = index.read_snapshot(|| {
-        if index.review_evidence_ready()? {
-            indexed_meeting_naming_queue(lib, &index, config)
-        } else {
-            configured_review_queue(lib, config)
-        }
-    })?;
+    index
+        .read_snapshot(|| {
+            if index.review_evidence_ready()? {
+                indexed_meeting_naming_queue(lib, &index, config)
+            } else {
+                configured_review_queue(lib, config)
+            }
+        })
+        .map(Some)
+}
+
+fn voice_review_of(queue: &ReviewQueue, meeting: &MeetingId) -> MeetingVoiceReview {
     let mut review = MeetingVoiceReview::default();
     for entry in queue
         .entries
         .iter()
-        .filter(|entry| entry.item.meeting_id == meeting.id)
+        .filter(|entry| &entry.item.meeting_id == meeting)
     {
         if entry.too_short {
             review.too_short.push(entry.item.speaker_id);
@@ -3736,7 +3721,98 @@ pub fn meeting_voice_review(
             review.needs_names.push(entry.item.speaker_id);
         }
     }
-    Ok(review)
+    review
+}
+
+/// Actionable unnamed voices and voices set aside as too short, read together.
+/// Indexed results include promotion of recurring voices across meetings.
+pub fn meeting_voice_review(
+    lib: &Library,
+    config: &Config,
+    meeting: &Meeting,
+) -> Result<MeetingVoiceReview> {
+    let Some(queue) = indexed_naming_queue(lib, config)? else {
+        let dir = lib.meeting_dir(&meeting.id)?;
+        let mut review = MeetingVoiceReview::default();
+        for speaker in
+            effective_speakers(meeting).filter(|speaker| speaker.named_person().is_none())
+        {
+            match review_placement(
+                Some((&dir, meeting)),
+                speaker.id,
+                config.review_min_speech_s(),
+            ) {
+                ReviewPlacement::Primary => review.needs_names.push(speaker.id),
+                ReviewPlacement::TooShort => review.too_short.push(speaker.id),
+                ReviewPlacement::Hidden | ReviewPlacement::WithoutTranscript => {}
+            }
+        }
+        return Ok(review);
+    };
+    Ok(voice_review_of(&queue, &meeting.id))
+}
+
+/// How many voices of `meeting` are still to be named in Review: the
+/// number the library list, the Today card and the meeting's notice show
+/// as "N speakers to check" ([`speakers_to_check`]).
+pub fn meeting_needs_names_count(
+    lib: &Library,
+    config: &Config,
+    meeting: &Meeting,
+) -> Result<usize> {
+    Ok(meeting_voice_review(lib, config, meeting)?
+        .needs_names
+        .len())
+}
+
+/// Voices to name across the library: the meetings that have some and how
+/// many each, read from one queue snapshot.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct LibrarySpeakerCounts {
+    /// Meetings with at least one voice to name.
+    pub per_meeting: BTreeMap<MeetingId, usize>,
+    /// The sum of `per_meeting`.
+    pub total: usize,
+}
+
+/// The per-meeting counts of [`meeting_needs_names_count`] for the whole
+/// library, from the same queue as the index's `unnamed_voice_count`, so
+/// the Today cards, the Meetings list and Review summaries agree.
+pub fn library_review_speaker_counts(
+    lib: &Library,
+    config: &Config,
+) -> Result<LibrarySpeakerCounts> {
+    let mut per_meeting = BTreeMap::new();
+    match indexed_naming_queue(lib, config)? {
+        Some(queue) => {
+            for entry in queue.entries.iter().filter(|entry| entry.needs_name()) {
+                *per_meeting
+                    .entry(entry.item.meeting_id.clone())
+                    .or_default() += 1;
+            }
+        }
+        None => {
+            for id in lib.list_meeting_ids()? {
+                let meeting = lib.load_meeting(&id)?;
+                let count = meeting_needs_names_count(lib, config, &meeting)?;
+                if count > 0 {
+                    per_meeting.insert(id, count);
+                }
+            }
+        }
+    }
+    let total = per_meeting.values().sum();
+    Ok(LibrarySpeakerCounts { per_meeting, total })
+}
+
+/// `1 speaker to check`, `3 speakers to check`: the one wording of the
+/// count that [`meeting_needs_names_count`] and
+/// [`library_review_speaker_counts`] produce.
+pub fn speakers_to_check(count: usize) -> String {
+    format!(
+        "{count} {} to check",
+        if count == 1 { "speaker" } else { "speakers" }
+    )
 }
 
 /// Actionable unnamed speakers for the meeting's voice notice.

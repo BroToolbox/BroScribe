@@ -1,4 +1,4 @@
-//! `export <meeting> [--include …] [--format md|txt|json] [--no-timestamps]
+//! `export <meeting> [--include …] [--format md|txt|json|srt] [--no-timestamps]
 //! [--out <file>|-]` (design §11): the transcript and generated content of
 //! one meeting as one document, names filled in and stale sections marked.
 //! Without `--out` (or with `-`) the document goes to stdout; a file is
@@ -21,6 +21,7 @@ fn export_format(f: ExportFormatArg) -> ExportFormat {
         ExportFormatArg::Md => ExportFormat::Markdown,
         ExportFormatArg::Txt => ExportFormat::Text,
         ExportFormatArg::Json => ExportFormat::Json,
+        ExportFormatArg::Srt => ExportFormat::Srt,
     }
 }
 

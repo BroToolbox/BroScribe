@@ -950,6 +950,7 @@ enum ExportFormatParam {
     Md,
     Txt,
     Json,
+    Srt,
 }
 
 impl From<ExportFormatParam> for ExportFormat {
@@ -958,6 +959,7 @@ impl From<ExportFormatParam> for ExportFormat {
             ExportFormatParam::Md => Self::Markdown,
             ExportFormatParam::Txt => Self::Text,
             ExportFormatParam::Json => Self::Json,
+            ExportFormatParam::Srt => Self::Srt,
         }
     }
 }
@@ -1519,7 +1521,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Export a meeting as md, txt or json with current names and stale markers.",
+        description = "Export a meeting as md, txt, json or srt (transcript cues) with current names and stale markers.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn export_meeting(

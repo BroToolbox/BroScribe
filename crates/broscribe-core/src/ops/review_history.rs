@@ -148,6 +148,7 @@ fn saved_tags(meeting: &Meeting) -> Tags {
 struct MeetingState {
     title: Title,
     tags: Tags,
+    notes_body: Option<String>,
     actions: Option<(DateTime<FixedOffset>, Vec<schema::Action>)>,
     namespace: String,
     speakers: Vec<Speaker>,
@@ -165,6 +166,7 @@ impl MeetingState {
         Self {
             title: saved_title(meeting),
             tags: saved_tags(meeting),
+            notes_body: meeting.notes_body.clone(),
             actions: meeting
                 .enrichment
                 .as_ref()
@@ -186,6 +188,7 @@ impl MeetingState {
 struct MeetingChange {
     title: Option<Change<Title>>,
     tags: Option<Change<Tags>>,
+    notes_body: Option<Change<Option<String>>>,
     actions: Vec<Change<schema::Action>>,
     actions_revision: Option<DateTime<FixedOffset>>,
     namespace: String,
@@ -283,6 +286,7 @@ impl MeetingChange {
         let change = Self {
             title: Change::between(before.title, after.title),
             tags: Change::between(before.tags, after.tags),
+            notes_body: Change::between(before.notes_body, after.notes_body),
             actions,
             actions_revision,
             namespace: before.namespace,
@@ -301,6 +305,7 @@ impl MeetingChange {
         };
         (change.title.is_some()
             || change.tags.is_some()
+            || change.notes_body.is_some()
             || !change.actions.is_empty()
             || !change.speakers.is_empty()
             || !change.speakers_added.is_empty()
@@ -343,6 +348,7 @@ impl MeetingChange {
             change.replace(&mut tags, redo, retry)?;
             (meeting.tags, meeting.tags_removed) = tags;
         }
+        replace(&self.notes_body, &mut meeting.notes_body, redo, retry)?;
         if let Some(revision) = self.actions_revision {
             let e = meeting
                 .enrichment

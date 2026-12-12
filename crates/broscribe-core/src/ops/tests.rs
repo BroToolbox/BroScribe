@@ -7582,3 +7582,241 @@ fn unconfirm_preserves_legacy_auto_sample_when_centroid_ranges_collide_across_di
         "legacy auto sample whose weak_sample ID collides via centroid ranges must be preserved: {remaining:?}"
     );
 }
+
+// ---- Saved Notes ----
+
+fn notes_library() -> (TempDir, Library) {
+    setup(Vec::new(), vec![meeting(MA, 10, vec![spk(1, None)])])
+}
+
+fn set_notes(lib: &Library, body: Option<&str>, expected: Option<&str>) -> Result<Meeting> {
+    with_index(lib, |tx, index| {
+        set_meeting_notes(tx, index, &mid(MA), body, expected)
+    })
+}
+
+#[test]
+fn saved_notes_are_normalised_fenced_and_rendered() {
+    let (_tmp, lib) = notes_library();
+    let before = lib.load_meeting(&mid(MA)).unwrap();
+    assert!(before.notes_body.is_none());
+    assert!(!md(&lib, MA).contains("## Saved notes"));
+    let revision = TranscriptRevision::capture(&before).unwrap();
+
+    let saved = set_notes(&lib, Some("  First line\r\n\tSecond\rThird \n\n"), None).unwrap();
+    assert_eq!(
+        saved.notes_body.as_deref(),
+        Some("First line\n\tSecond\nThird")
+    );
+    assert_eq!(lib.load_meeting(&mid(MA)).unwrap(), saved);
+    assert!(
+        md(&lib, MA).contains("## Saved notes\n\nFirst line\n\tSecond\nThird\n\n## Transcript")
+    );
+
+    // The transcript revision and every generated result's staleness ignore them.
+    assert!(revision.matches(&saved).unwrap());
+    assert_eq!(
+        TranscriptRevision::capture(&saved).unwrap().transcript(),
+        revision.transcript()
+    );
+    assert!(!enrichment_is_stale(&saved));
+
+    // A stale fence is refused and changes nothing; the current one works.
+    let current = notes_body_revision(&saved);
+    let error = set_notes(&lib, Some("other"), Some(&notes_body_revision(&before))).unwrap_err();
+    assert_eq!(error.code(), "notes_changed");
+    assert_eq!(
+        lib.load_meeting(&mid(MA)).unwrap().notes_body.as_deref(),
+        Some("First line\n\tSecond\nThird")
+    );
+    set_notes(&lib, Some("other"), Some(&current)).unwrap();
+
+    // Whitespace and `None` clear them; the field leaves the file.
+    assert!(
+        set_notes(&lib, Some(" \n\t "), None)
+            .unwrap()
+            .notes_body
+            .is_none()
+    );
+    set_notes(&lib, Some("again"), None).unwrap();
+    assert!(set_notes(&lib, None, None).unwrap().notes_body.is_none());
+    let dir = lib.meeting_dir(&mid(MA)).unwrap();
+    let json = fs::read_to_string(dir.join(paths::MEETING_JSON)).unwrap();
+    assert!(!json.contains("notes_body"));
+    assert!(!md(&lib, MA).contains("## Saved notes"));
+}
+
+#[test]
+fn saved_notes_refuse_control_characters_and_oversize_text() {
+    let (_tmp, lib) = notes_library();
+    for bad in ["bell\u{7}", "nul\0", "esc\u{1b}[0m", "\u{85}"] {
+        assert_eq!(
+            set_notes(&lib, Some(bad), None).unwrap_err().code(),
+            "invalid_input",
+            "{bad:?}"
+        );
+    }
+    let at_cap = "a".repeat(NOTES_BODY_MAX_BYTES);
+    assert!(set_notes(&lib, Some(&at_cap), None).is_ok());
+    let over = "a".repeat(NOTES_BODY_MAX_BYTES + 1);
+    assert_eq!(
+        set_notes(&lib, Some(&over), None).unwrap_err().code(),
+        "invalid_input"
+    );
+    // Nothing was lost by the refusals.
+    assert_eq!(
+        lib.load_meeting(&mid(MA)).unwrap().notes_body.as_deref(),
+        Some(at_cap.as_str())
+    );
+}
+
+#[test]
+fn saved_notes_can_be_undone_and_redone() {
+    let (_tmp, lib) = notes_library();
+    let ((), first) = with_index(&lib, |tx, index| {
+        record_review_edit(tx, index, MODEL, |tx, index| {
+            set_meeting_notes(tx, index, &mid(MA), Some("one"), None).map(|_| ())
+        })
+    })
+    .unwrap();
+    let ((), second) = with_index(&lib, |tx, index| {
+        record_review_edit(tx, index, MODEL, |tx, index| {
+            set_meeting_notes(tx, index, &mid(MA), Some("two"), None).map(|_| ())
+        })
+    })
+    .unwrap();
+    let (mut first, mut second) = (first.unwrap(), second.unwrap());
+    let body = || lib.load_meeting(&mid(MA)).unwrap().notes_body;
+
+    second.replay(&lib, false).unwrap();
+    assert_eq!(body().as_deref(), Some("one"));
+    assert!(md(&lib, MA).contains("## Saved notes\n\none\n"));
+    first.replay(&lib, false).unwrap();
+    assert_eq!(body(), None);
+    assert!(!md(&lib, MA).contains("## Saved notes"));
+    first.replay(&lib, true).unwrap();
+    second.replay(&lib, true).unwrap();
+    assert_eq!(body().as_deref(), Some("two"));
+
+    // An edit made since is never overwritten by a replay.
+    set_notes(&lib, Some("typed since"), None).unwrap();
+    assert_eq!(
+        second.replay(&lib, false).unwrap_err().code(),
+        "identity_edit_changed"
+    );
+    assert_eq!(body().as_deref(), Some("typed since"));
+
+    // Clearing is undoable too.
+    let ((), clear) = with_index(&lib, |tx, index| {
+        record_review_edit(tx, index, MODEL, |tx, index| {
+            set_meeting_notes(tx, index, &mid(MA), None, None).map(|_| ())
+        })
+    })
+    .unwrap();
+    assert_eq!(body(), None);
+    clear.unwrap().replay(&lib, false).unwrap();
+    assert_eq!(body().as_deref(), Some("typed since"));
+}
+
+// ---- "N speakers to check" ----
+
+/// Speakers that cover every placement: unnamed, suggested, confirmed,
+/// dismissed, grouped, and unnamed but short.
+fn review_counts_meeting(id: &str, day: u32) -> Meeting {
+    let mut m = meeting(id, day, (1..=7).map(|n| spk(n, None)).collect());
+    for speaker in &mut m.speakers {
+        speaker.talk_s = 10.0;
+    }
+    m.speakers[1].assignment = Assignment::Suggested;
+    m.speakers[1].suggestion = Some(schema::Suggestion {
+        person_id: pid(ANA),
+        score: 0.5,
+    });
+    m.speakers[2].assignment = Assignment::Confirmed;
+    m.speakers[2].person_id = Some(pid(ANA));
+    m.speakers[3].review_dismissed_at = Some(schema::now());
+    m.speaker_groups
+        .push(SpeakerGroup::new(sid(5), [sid(6)], GroupOrigin::User));
+    m.speakers[6].talk_s = 1.0;
+    m
+}
+
+fn queue_counts(lib: &Library, config: &Config) -> BTreeMap<MeetingId, usize> {
+    let mut counts = BTreeMap::new();
+    for entry in configured_review_queue(lib, config).unwrap().entries {
+        if entry.needs_name() {
+            *counts.entry(entry.item.meeting_id).or_default() += 1;
+        }
+    }
+    counts
+}
+
+fn assert_counts_agree(lib: &Library, config: &Config, expected: &[(&str, usize)]) {
+    let expected: BTreeMap<MeetingId, usize> = expected
+        .iter()
+        .map(|(id, count)| (mid(id), *count))
+        .collect();
+    let library = library_review_speaker_counts(lib, config).unwrap();
+    assert_eq!(library.per_meeting, expected);
+    assert_eq!(library.total, expected.values().sum::<usize>());
+    assert_eq!(queue_counts(lib, config), expected);
+    if Index::path(lib.root()).exists() {
+        assert_eq!(review_naming_counts(lib, config).unwrap(), expected);
+    }
+    for id in lib.list_meeting_ids().unwrap() {
+        let meeting = lib.load_meeting(&id).unwrap();
+        let count = expected.get(&id).copied().unwrap_or(0);
+        assert_eq!(
+            meeting_voice_review(lib, config, &meeting)
+                .unwrap()
+                .needs_names
+                .len(),
+            count,
+            "{id}"
+        );
+        assert_eq!(
+            meeting_needs_names_count(lib, config, &meeting).unwrap(),
+            count
+        );
+    }
+}
+
+#[test]
+fn every_speaker_count_surface_agrees() {
+    let mut quiet = review_counts_meeting(MC, 12);
+    quiet.speakers.truncate(3);
+    quiet.speakers[0].talk_s = 0.5;
+    quiet.speaker_groups.clear();
+    let (_tmp, lib) = setup(
+        vec![(Person::new(pid(ANA), "Ana Example"), Vec::new())],
+        vec![
+            review_counts_meeting(MA, 10),
+            review_counts_meeting(MB, 11),
+            quiet,
+        ],
+    );
+    let mut config = Config::default();
+    config.profile.speaker_embedding = MODEL.into();
+
+    // S1 and S2 (suggested) and the group of S5 + S6 need names; S3 is
+    // named, S4 dismissed, S6 grouped, S7 short. The third meeting has only
+    // a short voice, a suggestion and a named speaker.
+    assert_counts_agree(&lib, &config, &[(MA, 3), (MB, 3), (MC, 1)]);
+    assert_eq!(speakers_to_check(1), "1 speaker to check");
+    assert_eq!(speakers_to_check(0), "0 speakers to check");
+    assert_eq!(speakers_to_check(4), "4 speakers to check");
+
+    // A higher threshold sets the unnamed single voice aside; a suggested
+    // voice and the group's combined speech stay actionable.
+    config.set_review_min_speech_s(15.0).unwrap();
+    assert_counts_agree(&lib, &config, &[(MA, 2), (MB, 2), (MC, 1)]);
+    config.set_review_min_speech_s(0.0).unwrap();
+    assert_counts_agree(&lib, &config, &[(MA, 4), (MB, 4), (MC, 2)]);
+
+    // Without an index every surface falls back to the saved meetings.
+    config.set_review_min_speech_s(3.0).unwrap();
+    fs::remove_dir_all(Index::path(lib.root()).parent().unwrap()).unwrap();
+    let counts = library_review_speaker_counts(&lib, &config).unwrap();
+    assert_eq!(counts.total, 7);
+    assert_eq!(counts.per_meeting.len(), 3);
+}
