@@ -2283,7 +2283,7 @@ fn focus_from_command(window: &mut Window, reason: PanelReason, panel: WeakEntit
                             )
                             .is_some_and(|status| status.recovery().is_some())
                         {
-                            panel.command_focus(cx).focus(window, cx);
+                            panel.first_control.focus(window, cx);
                         } else {
                             window.focus_next(cx);
                         }
@@ -7305,7 +7305,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn show_controls_on_a_saved_compact_pill_focuses_expand(cx: &mut TestAppContext) {
+    fn show_controls_on_a_saved_compact_pill_focuses_start(cx: &mut TestAppContext) {
         use broscribe_platform::fakes::FakeRecordingOverlay;
         let fake = Rc::new(FakeRecordingOverlay::new(
             OverlayCapability::NonactivatingPanel,
@@ -7326,7 +7326,13 @@ mod tests {
             vcx.update(|window, cx| window.simulate_next_frame(cx));
             vcx.run_until_parked();
         }
-        assert!(vcx.update(|window, cx| panel.read(cx).compact_focus.is_focused(window)));
+        assert!(vcx.update(|window, cx| panel.read(cx).first_control.is_focused(window)));
+        let tree = vcx.update(crate::ui::a11y_tree::draw_and_read);
+        assert_eq!(
+            tree.all("panel-start").len(),
+            1,
+            "Start stays beside the saved recording"
+        );
     }
 
     #[gpui::test]
@@ -12462,6 +12468,11 @@ mod tests {
         let countdown = tree.read(tree.find("auto-stop-countdown"));
         assert_eq!(countdown.0, "Timer");
         assert!(countdown.1.contains("Saving in"), "{countdown:?}");
+        assert_eq!(
+            tree.all("panel-stop").len(),
+            1,
+            "Stop and save stays during grace"
+        );
         let alert = tree.read(tree.find("auto-stop-pending"));
         assert_eq!(
             alert,

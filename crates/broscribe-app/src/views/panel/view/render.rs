@@ -605,6 +605,44 @@ impl RecordingPanel {
             .debug_selector(move || id.into())
     }
 
+    /// Stop and save for `session`, the same control with or without automatic-stop grace.
+    fn compact_stop_button(
+        &self,
+        session: &str,
+        connected: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let control_disabled = if !connected {
+            Some(DISCONNECTED_CONTROL)
+        } else if self.pending(Control::Session, Some(session)) {
+            Some("Waiting for BroScribe Agent to answer the recording control.")
+        } else {
+            None
+        };
+        let stop_session = session.to_owned();
+        kit::focus_target(self.compact_icon_button(
+            CompactIconButton {
+                id: "panel-stop",
+                icon: crate::ui::icons::STOP,
+                label: "Stop and save",
+                tooltip: "Stop and save",
+                action: None,
+                tint: Some(crate::ui::brand::brand(cx).visor_recording),
+                ghost: false,
+                disabled_reason: control_disabled,
+                focus: None,
+            },
+            cx,
+            move |this, window, cx| {
+                if this.model(cx).active_session() == Some(&stop_session) {
+                    this.watching_stop = Some(stop_session.clone());
+                    this.session_action(&stop_session, SessionCommand::Stop, window, cx);
+                }
+            },
+        ))
+        .into_any_element()
+    }
+
     fn compact_expand_button(&self, cx: &Context<Self>) -> Button {
         self.compact_icon_button(
             CompactIconButton {
@@ -2342,23 +2380,6 @@ impl RecordingPanel {
         )
     }
 
-    /// Where Show Recording Controls puts keyboard focus. In the idle compact pill
-    /// `first_control` is mounted only by Start and the agent recovery button, so a
-    /// connected pill showing a saved or stopped recording focuses Expand.
-    pub(in crate::views::panel) fn command_focus(&self, cx: &App) -> gpui::FocusHandle {
-        let model = self.model(cx);
-        let (saved, stopped) = self.idle_selection(model);
-        if self.compact_layout()
-            && self.daemon.read(cx).connected
-            && model.active_session().is_none()
-            && (saved.is_some() || stopped.is_some())
-        {
-            self.compact_focus.clone()
-        } else {
-            self.first_control.clone()
-        }
-    }
-
     fn idle_selection<'a>(
         &self,
         model: &'a PanelModel,
@@ -2505,6 +2526,7 @@ impl RecordingPanel {
                         .items_center()
                         .gap(SPACE_1)
                         .child(div().id(grace).flex_none().child(kit::focus_target(keep)))
+                        .child(self.compact_stop_button(&recording.session_id, connected, cx))
                         .child(kit::focus_target(self.compact_expand_button(cx))),
                 );
         }
@@ -2603,7 +2625,6 @@ impl RecordingPanel {
         };
         let bookmark_session = session.clone();
         let pause_session = session.clone();
-        let stop_session = session.clone();
         let (pause_icon, pause_label, pause_action) = if paused {
             (crate::ui::icons::PLAY, "Resume", SessionCommand::Resume)
         } else {
@@ -2654,26 +2675,7 @@ impl RecordingPanel {
                     }
                 },
             )))
-            .child(kit::focus_target(self.compact_icon_button(
-                CompactIconButton {
-                    id: "panel-stop",
-                    icon: crate::ui::icons::STOP,
-                    label: "Stop and save",
-                    tooltip: "Stop and save",
-                    action: None,
-                    tint: Some(colours.visor_recording),
-                    ghost: false,
-                    disabled_reason: control_disabled,
-                    focus: None,
-                },
-                cx,
-                move |this, window, cx| {
-                    if this.model(cx).active_session() == Some(&stop_session) {
-                        this.watching_stop = Some(stop_session.clone());
-                        this.session_action(&stop_session, SessionCommand::Stop, window, cx);
-                    }
-                },
-            )))
+            .child(self.compact_stop_button(session, connected, cx))
             .child(kit::focus_target(self.compact_expand_button(cx)));
 
         pill.child(center).child(controls)
@@ -2824,43 +2826,47 @@ impl RecordingPanel {
                 });
                 (face, words, busy, action)
             } else {
-                let disabled_reason = if start_pending {
-                    Some("Starting recording…".into())
-                } else if update_waiting {
-                    Some(crate::views::update::RECORDING_HELD.into())
-                } else {
-                    None
-                };
-                let show_start_tooltip = disabled_reason.is_none();
-                let start = kit::focus_target(
-                    kit::design_button(
-                        "panel-start",
-                        if start_pending {
-                            "Starting…"
-                        } else {
-                            "Start recording"
-                        },
-                        kit::ActionStyle {
-                            variant: visor_button_variant(true),
-                            size: kit::ActionSize::Small,
-                            disabled_reason,
-                            ..Default::default()
-                        },
-                        cx,
-                        |this, window, cx| this.start_recording(window, cx),
-                    )
-                    .when(show_start_tooltip, |button| {
-                        button.tooltip_with_action(
-                            "Start recording",
-                            &crate::menu::BeginRecording,
-                            None,
-                        )
-                    })
-                    .track_focus(&self.first_control),
-                )
-                .into_any_element();
-                (kit::Face::Sleep, "Not recording".into(), false, Some(start))
+                (kit::Face::Sleep, "Not recording".into(), false, None)
             };
+        // Start stays in reach beside a saved or stopped recording, as a secondary action.
+        let start = connected.then(|| {
+            let primary = action.is_none();
+            let disabled_reason = if start_pending {
+                Some("Starting recording…".into())
+            } else if update_waiting {
+                Some(crate::views::update::RECORDING_HELD.into())
+            } else {
+                None
+            };
+            let show_start_tooltip = disabled_reason.is_none();
+            kit::focus_target(
+                kit::design_button(
+                    "panel-start",
+                    if start_pending {
+                        "Starting…"
+                    } else {
+                        "Start recording"
+                    },
+                    kit::ActionStyle {
+                        variant: visor_button_variant(primary),
+                        size: kit::ActionSize::Small,
+                        disabled_reason,
+                        ..Default::default()
+                    },
+                    cx,
+                    |this, window, cx| this.start_recording(window, cx),
+                )
+                .when(show_start_tooltip, |button| {
+                    button.tooltip_with_action(
+                        "Start recording",
+                        &crate::menu::BeginRecording,
+                        None,
+                    )
+                })
+                .track_focus(&self.first_control),
+            )
+            .into_any_element()
+        });
 
         pill_shell(cx)
             .id("recording-visor")
@@ -2903,6 +2909,7 @@ impl RecordingPanel {
                     .items_center()
                     .gap(SPACE_1)
                     .children(action)
+                    .children(start)
                     .child(kit::focus_target(self.compact_expand_button(cx))),
             )
     }
@@ -4726,7 +4733,7 @@ impl Render for RecordingPanel {
                                 .into_any_element(),
                         );
                     }
-                    if let (_, Some(stopped)) = self.idle_selection(model)
+                    if let (None, Some(stopped)) = self.idle_selection(model)
                         && let Some(retry_status) =
                             self.status_for(Control::Retry, &stopped.session_id, cx)
                     {
