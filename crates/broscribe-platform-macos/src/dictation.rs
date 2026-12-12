@@ -8,16 +8,19 @@ pub use mute::MacSystemAudioMuter;
 pub use output::MacDictationOutput;
 
 use std::cell::{Cell, RefCell};
-use std::ffi::c_void;
+use std::ffi::{c_short, c_void};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use broscribe_platform::{
     Error, GlobalHotkeyMonitor, HotkeyAction, HotkeyBinding, HotkeyBindings, HotkeyCallback,
-    HotkeyCapabilities, HotkeyKey, HotkeyModifiers, HotkeyPermissions, HotkeySubscription,
-    PermissionState, Result,
+    HotkeyCapabilities, HotkeyKey, HotkeyKind, HotkeyModifiers, HotkeyPermissions,
+    HotkeyRegistrationIssue, HotkeyRegistrationReport, HotkeySubscription, PermissionState, Result,
 };
-use objc2::MainThreadMarker;
+use objc2::rc::{Retained, autoreleasepool};
+use objc2::{Encoding, MainThreadMarker, RefEncode, class, msg_send};
+use objc2_app_kit::NSEvent;
 use objc2_application_services::AXIsProcessTrusted;
 use objc2_core_foundation::{
     CFMachPort, CFRetained, CFRunLoop, CFRunLoopSource, kCFRunLoopCommonModes,
@@ -31,17 +34,29 @@ use objc2_core_graphics::{
 const SIGNATURE: u32 = u32::from_be_bytes(*b"BrDt");
 const EVENT_CLASS_KEYBOARD: u32 = u32::from_be_bytes(*b"keyb");
 const HOTKEY_PRESSED: u32 = 5;
-const HOTKEY_RELEASED: u32 = 6;
 const EXCLUSIVE: u32 = 1;
 const NOT_HANDLED: i32 = -9874;
 const HOTKEY_EXISTS: i32 = -9878;
 const FN_KEYCODE: i64 = 63;
+const NX_SYSDEFINED: u32 = 14;
+const NX_SUBTYPE_AUX_CONTROL_BUTTONS: c_short = 8;
 // Indices are Apple's ANSI virtual key codes (HIToolbox/Events.h).
 // Zero bytes mark codes that have no corresponding character here.
 const ANSI_KEYS: &[u8; 51] = b"ASDFHGZXCV\0BQWERYT123465=97-80]OU[IP\0LJ'K;\\,/NM.\0\0`";
 static NEXT_HOTKEY_ID: AtomicU32 = AtomicU32::new(1);
 
 type CarbonRef = *mut c_void;
+
+#[repr(C)]
+struct RawCGEvent {
+    _priv: [u8; 0],
+}
+
+// SAFETY: matches Core Graphics' `__CGEvent` pointer encoding so we can pass
+// `CGEventRef` to `[NSEvent eventWithCGEvent:]` without adding a Cargo feature.
+unsafe impl RefEncode for RawCGEvent {
+    const ENCODING_REF: Encoding = Encoding::Pointer(&Encoding::Struct("__CGEvent", &[]));
+}
 
 #[repr(C)]
 struct EventTypeSpec {
@@ -61,7 +76,7 @@ unsafe extern "C" {
     fn InstallEventHandler(
         target: CarbonRef,
         handler: unsafe extern "C" fn(CarbonRef, CarbonRef, *mut c_void) -> i32,
-        type_count: u32,
+        type_count: libc::c_ulong,
         types: *const EventTypeSpec,
         context: *mut c_void,
         handler_ref: *mut CarbonRef,
@@ -76,7 +91,6 @@ unsafe extern "C" {
         hotkey_ref: *mut CarbonRef,
     ) -> i32;
     fn UnregisterEventHotKey(hotkey: CarbonRef) -> i32;
-    fn GetEventKind(event: CarbonRef) -> u32;
     fn GetEventParameter(
         event: CarbonRef,
         name: u32,
@@ -141,7 +155,6 @@ struct RegisteredHotkey {
     chord: CarbonChord,
     id: u32,
     action: Cell<HotkeyAction>,
-    pressed: Cell<bool>,
 }
 
 impl RegisteredHotkey {
@@ -177,7 +190,6 @@ impl RegisteredHotkey {
             chord,
             id,
             action: Cell::new(action),
-            pressed: Cell::default(),
         })
     }
 }
@@ -215,28 +227,23 @@ unsafe extern "C" fn carbon_event(_: CarbonRef, event: CarbonRef, context: *mut 
     if status != 0 || key.signature != SIGNATURE {
         return NOT_HANDLED;
     }
-    // SAFETY: the handler is installed on the main thread with an owned CarbonState
-    // that lives until the handler is removed. Release borrows before user code.
+    // SAFETY: the handler is installed on the main thread with a leaked CarbonState
+    // that stays live until RemoveEventHandler succeeds. Release borrows before user code.
     let state = unsafe { &*context.cast::<CarbonState>() };
     let action = {
         let chords = state.chords.borrow();
         let cancel = state.cancel.borrow();
-        let Some(hotkey) = chords
+        chords
             .iter()
             .chain(cancel.iter())
             .find(|entry| entry.id == key.id)
-        else {
-            return NOT_HANDLED;
-        };
-        // SAFETY: the event remains live during this callback.
-        let pressed = unsafe { GetEventKind(event) } == HOTKEY_PRESSED;
-        let previously_pressed = hotkey.pressed.replace(pressed);
-        (pressed && !previously_pressed).then(|| hotkey.action.get())
+            .map(|hotkey| hotkey.action.get())
     };
-    if let Some(action) = action {
-        let callback = state.on_event.clone();
-        callback(action);
-    }
+    let Some(action) = action else {
+        return NOT_HANDLED;
+    };
+    let callback = state.on_event.clone();
+    let _ = catch_unwind(AssertUnwindSafe(|| callback(action)));
     0
 }
 
@@ -244,6 +251,10 @@ unsafe extern "C" fn carbon_event(_: CarbonRef, event: CarbonRef, context: *mut 
 struct FnHold(Cell<bool>);
 
 impl FnHold {
+    fn is_down(&self) -> bool {
+        self.0.get()
+    }
+
     fn flags_changed(&self, down: bool) -> Option<HotkeyAction> {
         (self.0.replace(down) != down).then_some(if down {
             HotkeyAction::HoldDown
@@ -269,15 +280,15 @@ unsafe extern "C-unwind" fn fn_event(
     event: NonNull<CGEvent>,
     context: *mut c_void,
 ) -> *mut CGEvent {
-    // SAFETY: the main run loop only calls this while the tap owns this context.
+    // SAFETY: the main run loop only calls this while the tap owns this leaked context.
     let state = unsafe { &*context.cast::<FnContext>() };
     let action = match kind {
-        CGEventType::TapDisabledByTimeout => {
+        CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput => {
             // SAFETY: the tap owns its port for the lifetime of the context.
             CGEvent::tap_enable(unsafe { &*state.port.get() }, true);
             state.hold.cancel()
         }
-        CGEventType::TapDisabledByUserInput | CGEventType::KeyDown => state.hold.cancel(),
+        CGEventType::KeyDown => state.hold.cancel(),
         CGEventType::FlagsChanged => {
             // SAFETY: a flags event points to the live event for this callback.
             let received = Some(unsafe { event.as_ref() });
@@ -290,11 +301,25 @@ unsafe extern "C-unwind" fn fn_event(
                 .hold
                 .flags_changed(CGEvent::flags(received).contains(CGEventFlags::MaskSecondaryFn))
         }
+        other if other.0 == NX_SYSDEFINED && state.hold.is_down() => {
+            let is_media_key = autoreleasepool(|_| {
+                // SAFETY: `event` is a live `CGEventRef` valid for this callback and
+                // matches `[NSEvent eventWithCGEvent:]`.
+                let ns_event: Option<Retained<NSEvent>> = unsafe {
+                    msg_send![
+                        class!(NSEvent),
+                        eventWithCGEvent: event.as_ptr().cast::<RawCGEvent>()
+                    ]
+                };
+                ns_event.is_some_and(|e| e.subtype().0 == NX_SUBTYPE_AUX_CONTROL_BUTTONS)
+            });
+            is_media_key.then(|| state.hold.cancel()).flatten()
+        }
         _ => None,
     };
     if let Some(action) = action {
         let callback = state.on_event.clone();
-        callback(action);
+        let _ = catch_unwind(AssertUnwindSafe(|| callback(action)));
     }
     event.as_ptr()
 }
@@ -303,7 +328,7 @@ struct FnTap {
     port: CFRetained<CFMachPort>,
     source: CFRetained<CFRunLoopSource>,
     run_loop: CFRetained<CFRunLoop>,
-    context: Box<FnContext>,
+    context: NonNull<FnContext>,
 }
 
 impl FnTap {
@@ -315,32 +340,43 @@ impl FnTap {
         }
         let run_loop = CFRunLoop::main()
             .ok_or_else(|| Error::Unsupported("macOS main run loop is unavailable".into()))?;
-        let mut context = Box::new(FnContext {
+        let context = NonNull::new(Box::into_raw(Box::new(FnContext {
             hold: FnHold::default(),
             port: Cell::default(),
             on_event,
-        });
-        let mask = (1 << CGEventType::FlagsChanged.0) | (1 << CGEventType::KeyDown.0);
-        // SAFETY: the context is pinned by its allocation until the port is
-        // invalidated on this same thread. The tap forwards all events unchanged.
-        let port = unsafe {
+        })))
+        .expect("Box::into_raw is non-null");
+        let mask = (1u64 << CGEventType::FlagsChanged.0)
+            | (1u64 << CGEventType::KeyDown.0)
+            | (1u64 << NX_SYSDEFINED);
+        // SAFETY: the raw context allocation stays untouched by Box until Drop after
+        // the tap and run loop source are torn down on this same thread.
+        let Some(port) = (unsafe {
             CGEvent::tap_create(
                 CGEventTapLocation::SessionEventTap,
                 CGEventTapPlacement::HeadInsertEventTap,
                 CGEventTapOptions::ListenOnly,
                 mask,
                 Some(fn_event),
-                ptr::from_mut(context.as_mut()).cast(),
+                context.as_ptr().cast(),
             )
-        }
-        .ok_or_else(|| Error::Unsupported("macOS could not start the Fn event tap".into()))?;
+        }) else {
+            // SAFETY: tap creation failed before anything else held `context`.
+            drop(unsafe { Box::from_raw(context.as_ptr()) });
+            return Err(Error::Unsupported(
+                "macOS could not start the Fn event tap".into(),
+            ));
+        };
         let Some(source) = CFMachPort::new_run_loop_source(None, Some(&port), 0) else {
             port.invalidate();
+            // SAFETY: source creation failed before attaching to the run loop; port is invalidated.
+            drop(unsafe { Box::from_raw(context.as_ptr()) });
             return Err(Error::Unsupported(
                 "macOS could not create the Fn run loop source".into(),
             ));
         };
-        context.port.set(&*port);
+        // SAFETY: `context` was just allocated cleanly on this thread.
+        unsafe { context.as_ref() }.port.set(&*port);
         // SAFETY: the system's common modes are a permanent CFString.
         run_loop.add_source(Some(&source), unsafe { kCFRunLoopCommonModes });
         CGEvent::tap_enable(&port, true);
@@ -361,26 +397,46 @@ impl Drop for FnTap {
             .remove_source(Some(&self.source), unsafe { kCFRunLoopCommonModes });
         self.source.invalidate();
         self.port.invalidate();
+        // SAFETY: allocated via `Box::into_raw`; run loop source and mach port are invalidated.
+        drop(unsafe { Box::from_raw(self.context.as_ptr()) });
     }
 }
 
 struct MacHotkeySubscription {
     handler: CarbonRef,
-    state: Box<CarbonState>,
+    state: NonNull<CarbonState>,
     tap: RefCell<Option<FnTap>>,
     _main: MainThreadMarker,
 }
 
+impl MacHotkeySubscription {
+    fn state(&self) -> &CarbonState {
+        // SAFETY: `state` stays alive on this main thread until `Drop` frees it
+        // after `RemoveEventHandler` succeeds.
+        unsafe { self.state.as_ref() }
+    }
+}
+
 impl Drop for MacHotkeySubscription {
     fn drop(&mut self) {
-        // SAFETY: the subscription owns the installed handler and its callback
-        // state. Removing it on the main thread precedes dropping the state.
-        unsafe { RemoveEventHandler(self.handler) };
+        self.tap.borrow_mut().take();
+        {
+            let state = self.state();
+            state.chords.borrow_mut().clear();
+            *state.cancel.borrow_mut() = None;
+        }
+        // SAFETY: the subscription owns the installed handler and its callback state.
+        // Only free `self.state` when Carbon confirms handler removal.
+        let status = unsafe { RemoveEventHandler(self.handler) };
+        if status == 0 {
+            // SAFETY: created with `Box::into_raw` in `start()`, and handler is removed.
+            drop(unsafe { Box::from_raw(self.state.as_ptr()) });
+        }
     }
 }
 
 impl HotkeySubscription for MacHotkeySubscription {
-    fn set_bindings(&self, bindings: HotkeyBindings) -> Result<()> {
+    fn set_bindings(&self, bindings: HotkeyBindings) -> Result<HotkeyRegistrationReport> {
         let hold = match bindings.hold {
             None => false,
             Some(HotkeyBinding {
@@ -390,57 +446,76 @@ impl HotkeySubscription for MacHotkeySubscription {
             Some(_) => return Err(Error::InvalidInput("macOS hold-to-dictate uses Fn".into())),
         };
         let desired = [
-            (bindings.toggle, HotkeyAction::Toggle),
-            (bindings.ai, HotkeyAction::AiToggle),
+            (HotkeyKind::Toggle, bindings.toggle, HotkeyAction::Toggle),
+            (HotkeyKind::AiToggle, bindings.ai, HotkeyAction::AiToggle),
         ]
         .into_iter()
-        .filter_map(|(binding, action)| {
-            binding.map(|binding| carbon_chord(binding).map(|chord| (chord, action)))
+        .filter_map(|(kind, binding, action)| {
+            binding.map(|binding| carbon_chord(binding).map(|chord| (kind, chord, action)))
         })
         .collect::<Result<Vec<_>>>()?;
-        if desired.iter().any(|(chord, _)| *chord == ESC)
-            || matches!(desired.as_slice(), [(a, _), (b, _)] if a == b)
+        if desired.iter().any(|(_, chord, _)| *chord == ESC)
+            || matches!(desired.as_slice(), [(_, a, _), (_, b, _)] if a == b)
         {
             return Err(Error::InvalidInput(
                 "dictation shortcuts must be distinct; Escape is reserved for cancel".into(),
             ));
         }
 
-        let mut chords = self.state.chords.borrow_mut();
+        let state = self.state();
+        let mut report = HotkeyRegistrationReport::default();
+        let mut chords = state.chords.borrow_mut();
         let mut tap = self.tap.borrow_mut();
-        // Acquire every new resource first. Failed updates leave both the
-        // existing shortcuts and a held Fn session intact.
-        let new_chords = desired
-            .iter()
-            .filter(|(chord, _)| !chords.iter().any(|entry| entry.chord == *chord))
-            .map(|&(chord, action)| RegisteredHotkey::new(chord, action))
-            .collect::<Result<Vec<_>>>()?;
-        if hold && tap.is_none() {
-            *tap = Some(FnTap::new(self.state.on_event.clone())?);
-        }
         chords.retain(|entry| {
-            if let Some((_, action)) = desired.iter().find(|(chord, _)| *chord == entry.chord) {
-                entry.action.set(*action);
+            if let Some(&(_, _, action)) =
+                desired.iter().find(|(_, chord, _)| *chord == entry.chord)
+            {
+                entry.action.set(action);
                 true
             } else {
                 false
             }
         });
-        chords.extend(new_chords);
+        for &(kind, chord, action) in &desired {
+            if chords.iter().any(|entry| entry.chord == chord) {
+                continue;
+            }
+            match RegisteredHotkey::new(chord, action) {
+                Ok(hotkey) => chords.push(hotkey),
+                Err(err) => report.failed.push(HotkeyRegistrationIssue {
+                    kind,
+                    already_in_use: matches!(err, Error::AlreadyExists(_)),
+                    permission_missing: false,
+                    message: err.to_string(),
+                }),
+            }
+        }
+        if hold && tap.is_none() {
+            match FnTap::new(state.on_event.clone()) {
+                Ok(new_tap) => *tap = Some(new_tap),
+                Err(err) => report.failed.push(HotkeyRegistrationIssue {
+                    kind: HotkeyKind::Hold,
+                    already_in_use: false,
+                    permission_missing: !CGPreflightListenEventAccess(),
+                    message: err.to_string(),
+                }),
+            }
+        }
         let cancelled = !hold
             && tap
                 .take()
-                .is_some_and(|old| old.context.hold.cancel().is_some());
+                // SAFETY: `old.context` stays alive until `old` drops at the end of `is_some_and`.
+                .is_some_and(|old| unsafe { old.context.as_ref() }.hold.cancel().is_some());
         drop(tap);
         drop(chords);
         if cancelled {
-            (self.state.on_event)(HotkeyAction::Cancel);
+            (state.on_event)(HotkeyAction::Cancel);
         }
-        Ok(())
+        Ok(report)
     }
 
     fn set_cancel_active(&self, active: bool) -> Result<()> {
-        let mut cancel = self.state.cancel.borrow_mut();
+        let mut cancel = self.state().cancel.borrow_mut();
         if active && cancel.is_none() {
             *cancel = Some(RegisteredHotkey::new(ESC, HotkeyAction::Cancel)?);
         } else if !active {
@@ -488,34 +563,37 @@ impl GlobalHotkeyMonitor for MacGlobalHotkeyMonitor {
         &self,
         bindings: HotkeyBindings,
         on_event: HotkeyCallback,
-    ) -> Result<Box<dyn HotkeySubscription>> {
+    ) -> Result<(Box<dyn HotkeySubscription>, HotkeyRegistrationReport)> {
         let main = MainThreadMarker::new().ok_or_else(|| {
             Error::Unsupported("macOS dictation shortcuts require the main thread".into())
         })?;
-        let mut state = Box::new(CarbonState {
+        let state = NonNull::new(Box::into_raw(Box::new(CarbonState {
             on_event,
             chords: RefCell::default(),
             cancel: RefCell::default(),
-        });
-        let event_types = [HOTKEY_PRESSED, HOTKEY_RELEASED].map(|kind| EventTypeSpec {
+        })))
+        .expect("Box::into_raw is non-null");
+        let event_type = EventTypeSpec {
             class: EVENT_CLASS_KEYBOARD,
-            kind,
-        });
+            kind: HOTKEY_PRESSED,
+        };
         let mut handler = ptr::null_mut();
         // SAFETY: equivalent to the SDK's InstallApplicationEventHandler macro.
-        // The event type array is consumed synchronously; state stays allocated
-        // through removal of the handler on GPUI's main thread.
+        // The event type array is consumed synchronously; `state` stays allocated
+        // until RemoveEventHandler succeeds on GPUI's main thread.
         let status = unsafe {
             InstallEventHandler(
                 GetApplicationEventTarget(),
                 carbon_event,
-                event_types.len() as u32,
-                event_types.as_ptr(),
-                ptr::from_mut(state.as_mut()).cast(),
+                1 as libc::c_ulong,
+                ptr::from_ref(&event_type),
+                state.as_ptr().cast(),
                 &mut handler,
             )
         };
         if status != 0 {
+            // SAFETY: installation failed synchronously before Carbon held `state`.
+            drop(unsafe { Box::from_raw(state.as_ptr()) });
             return Err(Error::Unsupported(format!(
                 "macOS could not install dictation shortcuts (OSStatus {status})"
             )));
@@ -526,8 +604,8 @@ impl GlobalHotkeyMonitor for MacGlobalHotkeyMonitor {
             tap: RefCell::default(),
             _main: main,
         };
-        subscription.set_bindings(bindings)?;
-        Ok(Box::new(subscription))
+        let report = subscription.set_bindings(bindings)?;
+        Ok((Box::new(subscription), report))
     }
 }
 

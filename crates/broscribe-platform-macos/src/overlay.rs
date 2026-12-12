@@ -142,17 +142,39 @@ struct DictationPopup {
     placement: Cell<DictationOverlayPlacement>,
     content_size: Cell<NSSize>,
     applied_size: Cell<NSSize>,
+    applied_top_inset: Cell<f64>,
+}
+
+fn resolve_content_size(
+    frame_size: (f64, f64),
+    applied_size: (f64, f64),
+    applied_top_inset: f64,
+    previous_content: (f64, f64),
+) -> (f64, f64) {
+    if frame_size == applied_size {
+        previous_content
+    } else {
+        (frame_size.0, (frame_size.1 - applied_top_inset).max(1.0))
+    }
 }
 
 impl DictationPopup {
     fn place(&self, panel: &NSWindow, screen: &NSScreen, display: bool) {
         let size = panel.frame().size;
-        // Reuse the GPUI content size on moves. The native notch frame
-        // includes extra height, which must not accumulate on reposition.
-        if size != self.applied_size.get() {
-            self.content_size.set(size);
-        }
-        let size = self.content_size.get();
+        let content = resolve_content_size(
+            (size.width, size.height),
+            (
+                self.applied_size.get().width,
+                self.applied_size.get().height,
+            ),
+            self.applied_top_inset.get(),
+            (
+                self.content_size.get().width,
+                self.content_size.get().height,
+            ),
+        );
+        let size = NSSize::new(content.0, content.1);
+        self.content_size.set(size);
         let placement = self.placement.get();
         let notch = (placement == DictationOverlayPlacement::Notch)
             .then(|| notch_geometry(screen))
@@ -170,6 +192,8 @@ impl DictationPopup {
             )
         };
         let frame = ns_rect(frame);
+        self.applied_top_inset
+            .set((frame.size.height - size.height).max(0.0));
         self.applied_size.set(frame.size);
         panel.setFrame_display(frame, display);
         self.applied_size.set(panel.frame().size);
@@ -299,6 +323,7 @@ impl RecordingOverlay for MacRecordingOverlay {
             placement: Cell::new(placement),
             content_size: Cell::new(size),
             applied_size: Cell::new(size),
+            applied_top_inset: Cell::new(0.0),
         });
         {
             let mut popups = self.dictation_popups.borrow_mut();
@@ -409,5 +434,53 @@ impl RecordingOverlay for MacRecordingOverlay {
             return Ok(true);
         }
         Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notch_resize_and_pill_transition_preserve_content_height() {
+        let geometry = NotchGeometry {
+            screen_frame: OverlayRect::new(0.0, 0.0, 1512.0, 982.0),
+            notch_rect: OverlayRect::new(656.0, 950.0, 200.0, 32.0),
+            top_inset: 32.0,
+        };
+        let visible = OverlayRect::new(0.0, 0.0, 1512.0, 950.0);
+
+        let content0 = (240.0, 40.0);
+        let placed1 = dictation_notch_frame(geometry, content0.0, content0.1);
+        assert_eq!((placed1.width, placed1.height), (240.0, 72.0));
+        let top_inset1 = placed1.height - content0.1;
+        assert_eq!(top_inset1, 32.0);
+
+        // Width resize updates window width without re-accumulating top_inset into height.
+        let content2 = resolve_content_size(
+            (300.0, 72.0),
+            (placed1.width, placed1.height),
+            top_inset1,
+            content0,
+        );
+        assert_eq!(content2, (300.0, 40.0));
+        let placed2 = dictation_notch_frame(geometry, content2.0, content2.1);
+        assert_eq!((placed2.width, placed2.height), (300.0, 72.0));
+
+        // Transitioning back to a bottom pill restores original 40pt height cleanly.
+        let content3 = resolve_content_size(
+            (placed2.width, placed2.height),
+            (placed2.width, placed2.height),
+            32.0,
+            content2,
+        );
+        assert_eq!(content3, (300.0, 40.0));
+        let pill = dictation_pill_frame(
+            visible,
+            content3.0,
+            content3.1,
+            DictationOverlayPlacement::Bottom,
+        );
+        assert_eq!((pill.width, pill.height), (300.0, 40.0));
     }
 }
