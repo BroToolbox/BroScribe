@@ -1131,10 +1131,10 @@ fn launched(
                         if let Some(window) = shell.window {
                             let _ = window.update(cx, |root, _, cx| {
                                 let view = root.view().clone();
-                                ui::MainWindow::show_command_notice(
+                                ui::MainWindow::show_command_notice_keys(
                                     view,
-                                    "Couldn't open the transcript.",
-                                    *reason,
+                                    crate::i18n::Key::NoticeFinalMeetingTitle,
+                                    reason.key(),
                                     cx,
                                 );
                             });

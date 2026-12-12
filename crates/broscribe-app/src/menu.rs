@@ -1781,7 +1781,12 @@ pub fn show_menu_refusal(
             window.is_visible()
                 && root.downcast::<gpui::component::Root>().is_ok_and(|root| {
                     let view = root.read(cx).view().clone();
-                    crate::ui::MainWindow::show_command_notice(view, MENU_REFUSAL_TITLE, reason, cx)
+                    crate::ui::MainWindow::show_command_notice(
+                        view,
+                        crate::i18n::Key::NoticeMenuRefusalTitle,
+                        reason,
+                        cx,
+                    )
                 })
         })
         .unwrap_or(false)

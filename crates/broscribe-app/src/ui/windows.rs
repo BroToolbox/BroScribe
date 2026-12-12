@@ -114,6 +114,7 @@ pub(crate) fn title_for_in(locale: Locale, host: HostPlatform, location: &str) -
     }
 }
 
+#[cfg(test)]
 pub(crate) fn title_for(host: HostPlatform, location: &str) -> String {
     title_for_in(Locale::EnUs, host, location)
 }
@@ -343,7 +344,7 @@ fn confirm_quit_with(
                             Ok(true)
                         }
                         Either::Left((Err(error), _)) => {
-                            Err(crate::daemon::agent_error_text(&error))
+                            Err(Some(crate::daemon::agent_error_text(&error)))
                         }
                         Either::Right(_) => {
                             tracing::warn!(
@@ -351,7 +352,7 @@ fn confirm_quit_with(
                                 code = "timeout",
                                 "quit stop wait expired"
                             );
-                            Err(cx.update(|cx| i18n::t(Key::QuitStopTimeout, cx).to_owned()))
+                            Err(None)
                         }
                     }
                 }
@@ -373,17 +374,11 @@ fn confirm_quit_with(
                 Ok(_) => {}
                 Err(cause) => {
                     cx.update(|cx| {
-                        let detail = crate::jobs::failure_text(
-                            "",
-                            &cause,
-                            i18n::t(Key::QuitStopFailedHint, cx),
-                        );
-                        let title = i18n::t(Key::QuitStopFailedTitle, cx);
                         let _ = main.update(cx, |root, _, cx| {
-                            super::MainWindow::show_command_notice(
+                            super::MainWindow::show_quit_stop_failed_notice(
                                 root.view().clone(),
-                                title,
-                                detail,
+                                cause.is_none(),
+                                cause,
                                 cx,
                             );
                         });

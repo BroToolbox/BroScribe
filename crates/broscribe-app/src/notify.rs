@@ -44,12 +44,27 @@ fn is_update_notice(id: &str) -> bool {
 
 pub(crate) const FINAL_PREFIX: &str = "final-";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FinalMeetingUnavailableReason {
+    WrongLibrary,
+    Missing,
+}
+
+impl FinalMeetingUnavailableReason {
+    pub(crate) fn key(self) -> crate::i18n::Key {
+        match self {
+            Self::WrongLibrary => crate::i18n::Key::NoticeFinalMeetingWrongLibrary,
+            Self::Missing => crate::i18n::Key::NoticeFinalMeetingMissing,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum NotificationEvent {
     FallbackChanged,
     OpenMainWindow,
     OpenMeeting(String),
-    FinalMeetingUnavailable(&'static str),
+    FinalMeetingUnavailable(FinalMeetingUnavailableReason),
     OpenPanel,
     OpenRecording(String),
     OpenLibrary,
@@ -798,10 +813,10 @@ impl NotificationHost {
         self.dismiss(id, cx);
     }
     fn open_final_meeting(&mut self, id: &str, cx: &mut Context<Self>) {
-        const WRONG_LIBRARY: &str =
-            "Open the library and profile where the meeting was recorded, then find it there.";
         let Some(state) = self.app_state.as_ref().and_then(gpui::WeakEntity::upgrade) else {
-            cx.emit(NotificationEvent::FinalMeetingUnavailable(WRONG_LIBRARY));
+            cx.emit(NotificationEvent::FinalMeetingUnavailable(
+                FinalMeetingUnavailableReason::WrongLibrary,
+            ));
             return;
         };
         let library = state.read(cx).library().clone();
@@ -821,9 +836,9 @@ impl NotificationHost {
                             meeting,
                         )
                     })
-                    .ok_or(WRONG_LIBRARY)?;
+                    .ok_or(FinalMeetingUnavailableReason::WrongLibrary)?;
                 if !matches!(library.meeting_exists(&meeting), Ok(true)) {
-                    return Err("The meeting is missing or unavailable in this library.");
+                    return Err(FinalMeetingUnavailableReason::Missing);
                 }
                 Ok(meeting.to_string())
             }

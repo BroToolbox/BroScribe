@@ -308,12 +308,17 @@ pub(crate) enum IndexUpgrade {
 }
 
 impl IndexUpgrade {
-    pub(crate) fn progress(&self) -> Option<&'static str> {
+    pub(crate) fn progress_key(&self) -> Option<crate::i18n::Key> {
         match self {
-            Self::Checking => Some("Checking the library index…"),
-            Self::Updating => Some("Updating the library index…"),
+            Self::Checking => Some(crate::i18n::Key::ShellIndexChecking),
+            Self::Updating => Some(crate::i18n::Key::ShellIndexUpdating),
             _ => None,
         }
+    }
+
+    pub(crate) fn progress(&self) -> Option<&'static str> {
+        self.progress_key()
+            .map(|key| crate::i18n::t_in(crate::i18n::Locale::EnUs, key))
     }
 
     pub(crate) fn blocks_review(&self) -> bool {

@@ -60,6 +60,7 @@ use gpui::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::i18n::{self, Key};
 use crate::jobs::{ChildKind, CliError, CliRunner, failure_text};
 use crate::state::AppState;
 use crate::ui::kit::{self, ChoiceGroup, ConfirmSpec, StatusKind, confirm_line};
@@ -2955,7 +2956,11 @@ impl UpdateView {
             "main-update-available",
             StatusKind::Info,
             Role::Note,
-            format!("BroScribe {} is available.", release.version),
+            i18n::fmt(
+                Key::UpdateBannerAvailable,
+                &[("version", &release.version)],
+                cx,
+            ),
             cx,
         )
         .child(
@@ -2966,7 +2971,7 @@ impl UpdateView {
                 .child(
                     Button::new("main-update-open")
                         .debug_selector(|| "main-update-open".into())
-                        .label("Update")
+                        .label(i18n::t(Key::UpdateBannerAction, cx))
                         .tab_stop(true)
                         .outline()
                         .on_click(|_, window, cx| {
@@ -2976,7 +2981,7 @@ impl UpdateView {
                 .child(
                     Button::new("main-update-later")
                         .debug_selector(|| "main-update-later".into())
-                        .label("Later")
+                        .label(i18n::t(Key::UpdateBannerLater, cx))
                         .tab_stop(true)
                         .ghost()
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -3028,7 +3033,7 @@ impl gpui::RenderOnce for UpdateBanner {
                             el.child(
                                 Button::new("main-update-dismiss")
                                     .debug_selector(|| "main-update-dismiss".into())
-                                    .label("Dismiss")
+                                    .label(i18n::t(Key::CommonDismiss, cx))
                                     .tab_stop(true)
                                     .ghost()
                                     .on_click(cx.listener(|this, _, _, cx| this.dismiss_kept(cx))),

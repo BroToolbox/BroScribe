@@ -411,7 +411,6 @@ pub fn local_time_in(locale: Locale, at: &DateTime<FixedOffset>) -> String {
 }
 
 /// Full weekday + day + month used in the Today header banner.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn today_banner_date_in(locale: Locale, day: NaiveDate) -> String {
     let wd = full_weekday(locale, day.weekday());
     let m = full_month(locale, day.month0() as usize);
@@ -685,7 +684,6 @@ pub(crate) fn spoken_position_in(locale: Locale, seconds: f64) -> String {
     spoken_duration_in(locale, clock_seconds(seconds))
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn percent_in(locale: Locale, value: u8) -> String {
     match locale {
         Locale::EnUs | Locale::PtBr => format!("{value}%"),
@@ -698,7 +696,6 @@ pub(crate) fn progress_percent_in(locale: Locale, fraction: f64) -> Option<Strin
     progress_value(fraction).map(|value| percent_in(locale, value))
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn seconds_in(locale: Locale, value: u64) -> String {
     match locale {
         Locale::EnUs | Locale::PtBr => format!("{value} s"),

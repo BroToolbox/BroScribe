@@ -33,7 +33,7 @@ use gpui::{App, Context, Entity, Subscription, Task};
 use serde_json::Value;
 
 use crate::daemon::{DaemonClient, DaemonEvent};
-use crate::i18n::{self, Key, Locale};
+use crate::i18n::{self, Key, Locale, MenuKey};
 use crate::jobs::{self, ChildKind, CliError};
 use crate::state::{AppState, AppStateInit};
 
@@ -534,16 +534,18 @@ pub(crate) enum AgentRecovery {
 }
 
 impl AgentRecovery {
-    pub(crate) fn label(self, mac_menu: bool) -> &'static str {
+    pub(crate) fn label_in(self, locale: Locale, mac_menu: bool) -> &'static str {
         match self {
-            Self::Start => "Start BroScribe Agent",
-            Self::Setup if mac_menu => "Set Up BroScribe Agent",
-            Self::Setup => "Set up BroScribe Agent",
-            Self::LoginItems => "Open Login Items",
-            Self::Reinstall => "Reinstall",
-            Self::Retry if mac_menu => "Try Again",
-            Self::Retry => "Try again",
+            Self::Start => i18n::t_in(locale, Key::AgentRecoveryStart),
+            Self::Setup => i18n::t_menu_in(locale, MenuKey::AgentRecoverySetup, mac_menu),
+            Self::LoginItems => i18n::t_in(locale, Key::AgentRecoveryLoginItems),
+            Self::Reinstall => i18n::t_in(locale, Key::AgentRecoveryReinstall),
+            Self::Retry => i18n::t_menu_in(locale, MenuKey::AgentRecoveryRetry, mac_menu),
         }
+    }
+
+    pub(crate) fn label(self, mac_menu: bool) -> &'static str {
+        self.label_in(Locale::EnUs, mac_menu)
     }
 }
 
@@ -588,30 +590,32 @@ impl AgentStartStatus {
         Some(format!("BroScribe {app} (protocol {protocol})\n{detail}"))
     }
 
+    /// The line shown beside the control in `locale`, if any.
+    pub fn message_in(&self, locale: Locale) -> Option<String> {
+        let key = match self {
+            Self::Idle => Key::AgentStatusIdle,
+            Self::Connecting => Key::AgentStatusConnecting,
+            Self::Stopped => Key::AgentStatusStopped,
+            Self::Starting => Key::AgentStatusStarting,
+            Self::WaitingForAgent => Key::AgentStatusWaiting,
+            Self::NotInstalled => Key::AgentStatusNotInstalled,
+            Self::NeedsApproval => Key::AgentStatusNeedsApproval,
+            Self::Outdated { .. } => Key::AgentStatusOutdated,
+            Self::DidNotConnect => Key::AgentStatusDidNotConnect,
+            Self::Failed(cause) => {
+                return Some(crate::jobs::failure_text(
+                    i18n::t_in(locale, Key::AgentStatusFailedPrefix),
+                    cause,
+                    "",
+                ));
+            }
+        };
+        Some(i18n::t_in(locale, key).to_owned())
+    }
+
     /// The line shown beside the control, if any.
     pub fn message(&self) -> Option<String> {
-        match self {
-            Self::Idle => Some(format!("Can't reach {}.", crate::ui::terms::AGENT_NAME)),
-            Self::Connecting => Some("Connecting to BroScribe Agent…".into()),
-            Self::Stopped => Some("BroScribe Agent isn't running.".into()),
-            Self::Starting => Some("Starting BroScribe Agent…".into()),
-            Self::WaitingForAgent => {
-                Some("BroScribe Agent started. Waiting for it to connect…".into())
-            }
-            Self::NotInstalled => Some("BroScribe Agent isn't installed.".into()),
-            Self::NeedsApproval => Some("Waiting for your approval in Login Items".into()),
-            Self::Outdated { .. } => {
-                Some("BroScribe Agent is older than this app. Reinstall it to continue.".into())
-            }
-            Self::DidNotConnect => {
-                Some("Couldn't start BroScribe Agent. It didn't respond within 20 seconds.".into())
-            }
-            Self::Failed(cause) => Some(crate::jobs::failure_text(
-                "Couldn't start BroScribe Agent.",
-                cause,
-                "",
-            )),
-        }
+        self.message_in(Locale::EnUs)
     }
 
     /// A failure (`Alert`) rather than progress (`Status`).

@@ -1456,20 +1456,25 @@ fn track_capture_text(track: Track, state: TrackCaptureState) -> (String, bool) 
     }
 }
 
+/// Live alert text in `locale` when the journal disk changes to `Warning` or
+/// `Low`; `None` while `Ok`.
+pub(crate) fn disk_alert_text_in(
+    locale: crate::i18n::Locale,
+    level: DiskLevel,
+) -> Option<&'static str> {
+    let key = match level {
+        DiskLevel::Ok => return None,
+        DiskLevel::Warning => crate::i18n::Key::RecordDiskWarning,
+        DiskLevel::Low => crate::i18n::Key::RecordDiskLow,
+    };
+    Some(crate::i18n::t_in(locale, key))
+}
+
 /// Live alert text when the journal disk changes to `Warning` or `Low`; `None`
 /// while `Ok`. Free bytes and headroom stay in [`disk_space_text`] (`Role::Label`)
 /// so the alert announces only when the level changes (ACC-18).
 pub fn disk_alert_text(level: DiskLevel) -> Option<&'static str> {
-    match level {
-        DiskLevel::Ok => None,
-        DiskLevel::Warning => Some(
-            "Disk space is low. The recording stops and saves itself before the disk fills; \
-             free some space to keep going.",
-        ),
-        DiskLevel::Low => {
-            Some("Disk space is too low: the recording is stopping and saving what it has.")
-        }
-    }
+    disk_alert_text_in(crate::i18n::Locale::EnUs, level)
 }
 
 /// Non-live disk free-space and headroom label (`Role::Label`, ACC-18).
