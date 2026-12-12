@@ -596,6 +596,8 @@ pub(super) struct MergeTranscriptLinesInput {
     pub(super) from: Vec<Fingerprint>,
     pub(super) into_person: Option<String>,
     pub(super) from_person: Option<String>,
+    #[serde(default)]
+    pub(super) speaker_revisions: std::collections::BTreeMap<String, String>,
     pub(super) fence: Option<TranscriptFence>,
 }
 

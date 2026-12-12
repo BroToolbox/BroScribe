@@ -702,20 +702,21 @@ pub(super) struct IntoLine {
 }
 
 impl MergeStdin {
-    pub(super) fn into_spec(self) -> ops::MergeLinesSpec {
+    pub(super) fn into_spec(
+        self,
+        meeting: &broscribe_core::schema::Meeting,
+    ) -> ops::MergeLinesSpec {
         match self {
             Self::Spec(spec) => spec,
-            Self::Into(line) => {
-                let mut spec = ops::MergeLinesSpec::joining(
-                    line.into,
-                    line.from,
-                    line.into_person,
-                    line.from_person,
-                    line.fence,
-                );
-                spec.speaker_revisions = line.speaker_revisions;
-                spec
-            }
+            Self::Into(line) => ops::MergeLinesSpec::joining_in(
+                meeting,
+                line.into,
+                line.from,
+                line.into_person,
+                line.from_person,
+                line.speaker_revisions,
+                line.fence,
+            ),
         }
     }
 }
@@ -738,11 +739,8 @@ pub(super) fn merge_transcript(
         KeepLine::First => ops::MergeKeep::First,
         KeepLine::Second => ops::MergeKeep::Second,
     };
-    let given_spec: Option<ops::MergeLinesSpec> = if spec_stdin {
-        Some(
-            ctx.input_json::<MergeStdin>("transcript merge")?
-                .into_spec(),
-        )
+    let given_stdin: Option<MergeStdin> = if spec_stdin {
+        Some(ctx.input_json::<MergeStdin>("transcript merge")?)
     } else {
         None
     };
@@ -750,13 +748,14 @@ pub(super) fn merge_transcript(
         &lib,
         || ctx.check_request_cancelled(),
         |tx, index| {
-            let spec = match &given_spec {
-                Some(spec) => spec.clone(),
+            let meeting = tx.load_meeting(&id)?;
+            let spec = match &given_stdin {
+                Some(given) => given.clone().into_spec(&meeting),
                 None => {
                     let segment = segment.ok_or_else(|| {
                         Error::InvalidInput("give --segment, or --spec-stdin".into())
                     })?;
-                    ops::plan_line_merge(&tx.load_meeting(&id)?, &[segment], keep)?
+                    ops::plan_line_merge(&meeting, &[segment], keep)?
                 }
             };
             let outcome = ops::merge_transcript_lines(tx, index, &id, &spec, &model)?;

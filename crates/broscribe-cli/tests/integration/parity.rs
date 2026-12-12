@@ -2800,6 +2800,7 @@ fn transcript_merge_cli_mcp_and_session_parity() {
     );
 
     // CLI --spec-stdin: fingerprints travel on stdin, `keep` chooses the later speaker.
+    let t1 = fixture.cli_ok(&["transcript", id1, "--words"]);
     let t2 = fixture.cli_ok(&["transcript", id2, "--words"]);
     let spec = json!({
         "first": [segment_fingerprint_of(&t2, 0)],
@@ -2812,8 +2813,12 @@ fn transcript_merge_cli_mcp_and_session_parity() {
     );
     assert_eq!(by_spec["speaker"], "S2");
     assert_eq!(by_spec["moved_segment_ids"], json!([0]));
-    // A stale fingerprint is refused.
-    let mut stale = spec.clone();
+    // A stale hash on id1's own fingerprint is refused without changing id1.
+    let mut stale = json!({
+        "first": [segment_fingerprint_of(&t1, 0)],
+        "second": [segment_fingerprint_of(&t1, 1)],
+        "keep": "second",
+    });
     stale["first"][0]["text_sha256"] = json!("00".repeat(32));
     assert_eq!(
         fixture.cli_stdin_error(
@@ -2822,6 +2827,7 @@ fn transcript_merge_cli_mcp_and_session_parity() {
         ),
         "invalid_input"
     );
+    assert_eq!(fixture.cli_ok(&["transcript", id1, "--words"]), t1);
 
     // MCP session: merge, undo, redo; the reverse direction keeps the later speaker.
     let t1 = fixture.cli_ok(&["transcript", id1, "--words"]);
@@ -2889,9 +2895,58 @@ fn transcript_merge_cli_mcp_and_session_parity() {
     );
     let unchanged = fixture.cli_ok(&["transcript", id3, "--words"]);
     assert_eq!(unchanged["segments"][1]["speaker"], "S2");
+    // Stale `speaker_revisions` after naming a speaker is refused in both MCP paths.
+    let meeting_before = fixture.cli_ok(&["show", id3]);
+    let mut speaker_revisions = serde_json::Map::new();
+    for sp in meeting_before["speakers"].as_array().unwrap() {
+        speaker_revisions.insert(
+            sp["id"].as_str().unwrap().to_owned(),
+            sp["revision"].as_str().unwrap().into(),
+        );
+    }
+    let rename = fixture.cli_ok(&["speakers", "name", id3, "S1", "Taylor Parity"]);
+    assert_eq!(rename["person_name"], "Taylor Parity");
+    assert_eq!(
+        fixture.mcp_error(
+            "merge_transcript_lines",
+            json!({
+                "meeting_id": id3,
+                "into": [fp0],
+                "from": [fp1],
+                "speaker_revisions": speaker_revisions,
+            })
+        ),
+        "speaker_changed"
+    );
+    assert_eq!(
+        fixture.mcp_error(
+            "edit_meeting_session",
+            json!({ "edit": {
+                "action": "merge_transcript_lines",
+                "meeting": id3,
+                "into": [fp0],
+                "from": [fp1],
+                "speaker_revisions": speaker_revisions,
+            } })
+        ),
+        "speaker_changed"
+    );
+    let current_meeting = fixture.cli_ok(&["show", id3]);
+    let mut current_revisions = serde_json::Map::new();
+    for sp in current_meeting["speakers"].as_array().unwrap() {
+        current_revisions.insert(
+            sp["id"].as_str().unwrap().to_owned(),
+            sp["revision"].as_str().unwrap().into(),
+        );
+    }
     let mcp_merge = fixture.mcp(vec![(
         "merge_transcript_lines",
-        json!({ "meeting_id": id3, "into": [fp0], "from": [fp1] }),
+        json!({
+            "meeting_id": id3,
+            "into": [fp0],
+            "from": [fp1],
+            "speaker_revisions": current_revisions,
+        }),
     )]);
     assert_eq!(mcp_merge[0]["speaker"], "S1");
     assert_eq!(

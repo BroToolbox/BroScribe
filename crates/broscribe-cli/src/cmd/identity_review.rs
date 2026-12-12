@@ -498,9 +498,16 @@ fn session_command(
                     speaker_revisions,
                     fence,
                 } => {
-                    let mut spec =
-                        ops::MergeLinesSpec::joining(into, from, into_person, from_person, fence);
-                    spec.speaker_revisions = speaker_revisions;
+                    let loaded = tx.load_meeting(&meeting)?;
+                    let spec = ops::MergeLinesSpec::joining_in(
+                        &loaded,
+                        into,
+                        from,
+                        into_person,
+                        from_person,
+                        speaker_revisions,
+                        fence,
+                    );
                     let outcome = ops::merge_transcript_lines(tx, index, &meeting, &spec, model)?;
                     vectors(tx, &meeting)?;
                     json!(outcome)

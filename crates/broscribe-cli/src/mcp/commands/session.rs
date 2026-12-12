@@ -80,6 +80,8 @@ enum SessionEdit {
         from: Vec<Fingerprint>,
         into_person: Option<String>,
         from_person: Option<String>,
+        #[serde(default)]
+        speaker_revisions: std::collections::BTreeMap<String, String>,
         fence: Option<TranscriptFence>,
     },
     ActionStatus {
@@ -300,6 +302,7 @@ impl Server {
                 from,
                 into_person,
                 from_person,
+                speaker_revisions,
                 fence,
             } => json!({
                 "action": "merge_transcript_lines",
@@ -308,6 +311,7 @@ impl Server {
                 "from": from,
                 "into_person": into_person,
                 "from_person": from_person,
+                "speaker_revisions": speaker_revisions,
                 "fence": fence,
             }),
             other => json!(other),

@@ -372,7 +372,7 @@ pub fn set_utterance_people(
         return Ok(meeting);
     }
     let revision = TranscriptRevision::capture(&meeting)?;
-    withdraw_line_samples(tx, &before, &meeting, Some(&revision))?;
+    let _ = withdraw_line_samples(tx, &before, &meeting, Some(&revision))?;
     mark_generated_stale(&mut meeting);
     save_and_index(tx, index, &mut meeting)?;
     Ok(meeting)
@@ -537,19 +537,22 @@ pub fn line_sample_supported(meeting: &Meeting, print: &Voiceprint, person: &Per
 
 /// Withdraw line samples whose attribution or clean audio changed, across models.
 /// The pre-edit attributions identify the profiles that can carry those samples.
+/// Returns the number of withdrawn voiceprints.
 pub fn withdraw_line_samples(
     tx: &mut WriteTx<'_>,
     before: &[UtterancePerson],
     meeting: &Meeting,
     publication: Option<&TranscriptRevision>,
-) -> Result<()> {
+) -> Result<usize> {
     let people: BTreeSet<_> = before
         .iter()
         .filter(|line| line.live_decision.is_none())
         .map(|line| &line.person_id)
         .collect();
+    let mut withdrawn = 0usize;
     for person in people {
         let mut prints = tx.library().load_voiceprints(person)?;
+        let before_len = prints.embeddings.len();
         let mut affected_models = BTreeSet::new();
         prints.embeddings.retain(|print| {
             let withdraw = print.source.line.is_some()
@@ -560,6 +563,7 @@ pub fn withdraw_line_samples(
             }
             !withdraw
         });
+        withdrawn += before_len - prints.embeddings.len();
         if !affected_models.is_empty() {
             for model in affected_models {
                 if let Some(revision) = publication {
@@ -573,7 +577,7 @@ pub fn withdraw_line_samples(
             tx.save_voiceprints(&prints)?;
         }
     }
-    Ok(())
+    Ok(withdrawn)
 }
 
 /// Refused: the live review item changed since it was shown (its

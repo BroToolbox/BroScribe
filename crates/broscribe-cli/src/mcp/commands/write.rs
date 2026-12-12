@@ -570,6 +570,7 @@ impl Server {
             "from": p.from,
             "into_person": p.into_person,
             "from_person": p.from_person,
+            "speaker_revisions": p.speaker_revisions,
             "fence": p.fence,
         });
         self.command_write(

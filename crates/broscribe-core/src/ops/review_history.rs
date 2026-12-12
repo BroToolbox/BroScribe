@@ -224,6 +224,18 @@ impl MeetingChange {
         let mut speakers_removed = Vec::new();
         let mut speaker_clean_speech = BTreeMap::new();
         let mut speaker_centroids = BTreeMap::new();
+        let speaker_segments_changed = |id: SpeakerId| {
+            before
+                .segments
+                .iter()
+                .filter(|s| s.speaker == Some(id))
+                .map(|s| s.id)
+                .ne(after
+                    .segments
+                    .iter()
+                    .filter(|s| s.speaker == Some(id))
+                    .map(|s| s.id))
+        };
         for old in before.speakers {
             match after_speakers.remove(&old.id) {
                 Some(new) => {
@@ -231,21 +243,30 @@ impl MeetingChange {
                     {
                         speakers.push(c);
                     }
-                    if let Some(c) = Change::between(old.clean_speech, new.clean_speech) {
-                        speaker_clean_speech.insert(old.id, c);
-                        if old.centroid.is_none() && new.centroid.is_none() {
-                            // A background worker may populate this speaker's centroid from
-                            // the post-edit clean_speech before Undo/Redo runs; record the
-                            // `None` centroid so replay clears any worker-computed centroid
-                            // and queues re-embedding from the restored clean_speech.
-                            speaker_centroids.insert(
-                                old.id,
-                                Change {
-                                    before: None,
-                                    after: None,
-                                },
-                            );
-                        }
+                    let clean_changed =
+                        if let Some(c) = Change::between(old.clean_speech, new.clean_speech) {
+                            speaker_clean_speech.insert(old.id, c);
+                            true
+                        } else {
+                            false
+                        };
+                    if old.centroid.is_none()
+                        && new.centroid.is_none()
+                        && (clean_changed
+                            || old.talk_s.to_bits() != new.talk_s.to_bits()
+                            || speaker_segments_changed(old.id))
+                    {
+                        // A background worker may populate this speaker's centroid from
+                        // the post-edit clean_speech/segments before Undo/Redo runs;
+                        // record the `None` centroid so replay clears any worker-computed
+                        // centroid and queues re-embedding from the restored state.
+                        speaker_centroids.insert(
+                            old.id,
+                            Change {
+                                before: None,
+                                after: None,
+                            },
+                        );
                     }
                     if let Some(c) = Change::between(old.centroid, new.centroid) {
                         speaker_centroids.insert(old.id, c);
@@ -403,7 +424,10 @@ impl MeetingChange {
                 } else {
                     speaker_identity(current) == speaker_identity(&expected_removed)
                 };
-                if !identity_ok || current.clean_speech != removed.clean_speech {
+                if !identity_ok
+                    || current.clean_speech != removed.clean_speech
+                    || super::transcript_edits::speaker_referenced_in_generated(meeting, removed.id)
+                {
                     return Err(changed());
                 }
                 meeting.speakers.remove(pos);
@@ -1076,24 +1100,24 @@ impl ReviewEdit {
                 let meeting = &originals[id];
                 let after_replay = &meetings[id];
                 let is_split = !change.segments.is_empty();
-                if !redo {
-                    for sp_change in &change.speakers {
-                        let Some(person) = sp_change.after.named_person() else {
-                            continue;
-                        };
-                        let newly_confirmed = sp_change.after.assignment == Assignment::Confirmed
-                            && (sp_change.before.assignment != Assignment::Confirmed
-                                || sp_change.before.person_id != sp_change.after.person_id);
-                        let split_confirmed = is_split
-                            && sp_change.after.assignment == Assignment::Confirmed
-                            && change
-                                .speaker_clean_speech
-                                .contains_key(&sp_change.after.id);
-                        if !newly_confirmed && !split_confirmed {
-                            continue;
+                let mut segment_speakers = BTreeSet::new();
+                for seg_change in change.segments.values() {
+                    for seg in [&seg_change.before, &seg_change.after]
+                        .into_iter()
+                        .flatten()
+                    {
+                        if let Some(sp_id) = seg.speaker {
+                            segment_speakers.insert(sp_id);
+                            segment_speakers.insert(super::effective_speaker(meeting, sp_id));
+                            segment_speakers.insert(super::effective_speaker(after_replay, sp_id));
                         }
+                    }
+                }
+                let mut reconciled_speakers = BTreeSet::new();
+                let mut reconcile_confirmed_samples =
+                    |sp_id: SpeakerId, person: &PersonId, check_evicted: bool| -> Result<()> {
                         let Some(profile) = people.get_mut(person) else {
-                            continue;
+                            return Ok(());
                         };
                         let current_embeddings = lib.load_voiceprints(person)?.embeddings;
                         let current_ids: BTreeSet<String> =
@@ -1101,8 +1125,11 @@ impl ReviewEdit {
                         let mut added_replacement_sample = false;
                         for print in current_embeddings {
                             if print.strength == Strength::Confirmed
-                                && print.source.kind == VoiceprintKind::Confirmation
-                                && sample_of_speaker(&print, meeting, sp_change.after.id, None)
+                                && matches!(
+                                    print.source.kind,
+                                    VoiceprintKind::Confirmation | VoiceprintKind::LiveConfirmation
+                                )
+                                && sample_of_speaker(&print, meeting, sp_id, None)
                             {
                                 if let Some(sample) = profile.prints.get_mut(&print.id) {
                                     sample.after = Some(print);
@@ -1118,23 +1145,18 @@ impl ReviewEdit {
                                 }
                             }
                         }
-                        // If the split's background confirmation added new samples and
-                        // evicted an older pre-split confirmation sample (e.g. centroid-only),
-                        // restore that pre-split sample on Undo without resurrecting a
-                        // sample removed by an unrelated `forget-voice`.
-                        if split_confirmed && added_replacement_sample {
+                        if check_evicted && added_replacement_sample {
                             let evicted: Vec<(String, Voiceprint)> = profile
                                 .known_prints
                                 .iter()
                                 .filter(|(vp_id, orig)| {
                                     orig.strength == Strength::Confirmed
-                                        && orig.source.kind == VoiceprintKind::Confirmation
-                                        && sample_of_speaker(
-                                            orig,
-                                            meeting,
-                                            sp_change.after.id,
-                                            None,
+                                        && matches!(
+                                            orig.source.kind,
+                                            VoiceprintKind::Confirmation
+                                                | VoiceprintKind::LiveConfirmation
                                         )
+                                        && sample_of_speaker(orig, meeting, sp_id, None)
                                         && !current_ids.contains(vp_id.as_str())
                                         && !profile.prints.contains_key(vp_id.as_str())
                                 })
@@ -1149,6 +1171,41 @@ impl ReviewEdit {
                                     },
                                 );
                             }
+                        }
+                        Ok(())
+                    };
+                if !redo {
+                    for sp_change in &change.speakers {
+                        let Some(person) = sp_change.after.named_person() else {
+                            continue;
+                        };
+                        let newly_confirmed = sp_change.after.assignment == Assignment::Confirmed
+                            && (sp_change.before.assignment != Assignment::Confirmed
+                                || sp_change.before.person_id != sp_change.after.person_id);
+                        let segment_confirmed = is_split
+                            && sp_change.after.assignment == Assignment::Confirmed
+                            && (change
+                                .speaker_clean_speech
+                                .contains_key(&sp_change.after.id)
+                                || segment_speakers.contains(&sp_change.after.id));
+                        if !newly_confirmed && !segment_confirmed {
+                            continue;
+                        }
+                        reconciled_speakers.insert(sp_change.after.id);
+                        reconcile_confirmed_samples(sp_change.after.id, person, segment_confirmed)?;
+                    }
+                    // Also reconcile already-Confirmed speakers whose identity did not change
+                    // on edits that moved segments (e.g. merging into a legacy meeting without
+                    // stored `clean_speech`).
+                    for sp in &meeting.speakers {
+                        if is_split
+                            && sp.assignment == Assignment::Confirmed
+                            && segment_speakers.contains(&sp.id)
+                            && reconciled_speakers.insert(sp.id)
+                            && let Some(person) = sp.named_person()
+                        {
+                            let has_clean_change = change.speaker_clean_speech.contains_key(&sp.id);
+                            reconcile_confirmed_samples(sp.id, person, has_clean_change)?;
                         }
                     }
                 }
@@ -1311,17 +1368,17 @@ impl ReviewEdit {
                 person_merge::copy_enrollment(store, path, bytes, *present)?;
             }
         }
-        let names = self
-            .merge
-            .is_some()
-            .then(|| person_names(&lib))
-            .transpose()?;
+        let needs_live_notes =
+            self.merge.is_some() || self.meetings.values().any(|c| c.live.is_some());
+        let names = needs_live_notes.then(|| person_names(&lib)).transpose()?;
         let mut vector_err: Option<Error> = None;
         for mut meeting in meetings.into_values() {
-            if let Some(names) = &names {
+            let change = &self.meetings[&meeting.id];
+            if let Some(names) = &names
+                && (self.merge.is_some() || change.live.is_some())
+            {
                 live_identity::refresh_review_notes(&mut meeting, names);
             }
-            let change = &self.meetings[&meeting.id];
             if change.affects_identity() || !change.segments.is_empty() {
                 meeting.set_generated_stale();
             }
@@ -1337,7 +1394,7 @@ impl ReviewEdit {
                         .filter(|line| !before.contains(line)),
                 )?;
                 let revision = crate::publication::TranscriptRevision::capture(&meeting)?;
-                super::withdraw_line_samples(tx, before, &meeting, Some(&revision))?;
+                let _ = super::withdraw_line_samples(tx, before, &meeting, Some(&revision))?;
             }
             save_and_index(tx, index, &mut meeting)?;
             // Reindex search windows when the shown speaker, line attribution or text changed.
@@ -1359,20 +1416,32 @@ impl ReviewEdit {
                     .as_ref()
                     .is_some_and(|r| r.state == RecordingState::Available)
             {
-                let needs_centroid: Vec<SpeakerId> = change
+                let mut needs_centroid = Vec::new();
+                for id in change
                     .speakers_added
                     .iter()
                     .chain(&change.speakers_removed)
                     .map(|s| s.id)
                     .chain(change.speaker_centroids.keys().copied())
-                    .filter(|&id| meeting.speaker(id).is_some_and(|s| s.centroid.is_none()))
                     .collect::<BTreeSet<_>>()
-                    .into_iter()
-                    .collect();
+                {
+                    let Some(sp) = meeting.speaker(id) else {
+                        continue;
+                    };
+                    if sp.centroid.is_some()
+                        || super::transcript_edits::speaker_voice_is_forgotten(
+                            &lib, &meeting, sp, false,
+                        )?
+                    {
+                        continue;
+                    }
+                    needs_centroid.push(id);
+                }
                 if !needs_centroid.is_empty() {
                     let revision = crate::publication::TranscriptRevision::capture(&meeting)?;
                     let mut forget_fences = BTreeMap::new();
                     let mut reconfirm_speakers = BTreeMap::new();
+                    let mut reconfirm_live_promotions = BTreeMap::new();
                     for &sp_id in &needs_centroid {
                         if let Some(sp) = meeting.speaker(sp_id)
                             && let Some(pid) = sp.named_person()
@@ -1384,6 +1453,9 @@ impl ReviewEdit {
                                     || super::group_of(&meeting, sp_id).is_none())
                             {
                                 reconfirm_speakers.insert(sp_id, (pid.clone(), fence));
+                                if let Some(promo) = &sp.live_promotion {
+                                    reconfirm_live_promotions.insert(sp_id, promo.at);
+                                }
                             }
                         }
                     }
@@ -1395,6 +1467,7 @@ impl ReviewEdit {
                         forget_fences,
                         person_forget_fences: live_identity::forget_fences(&lib)?,
                         reconfirm_speakers,
+                        reconfirm_live_promotions,
                     };
                     if let Ok(value) = serde_json::to_value(&input) {
                         let key =
