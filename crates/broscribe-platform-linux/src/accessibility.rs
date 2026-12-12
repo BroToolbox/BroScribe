@@ -805,6 +805,49 @@ impl AppUiReader for LinuxAppUiReader {
     }
 }
 
+/// Dictation only needs the focused role. Never request field contents.
+pub(crate) fn focused_password(pid: u32) -> Result<bool> {
+    use std::collections::VecDeque;
+    const BUDGET: Duration = Duration::from_millis(220);
+    futures::executor::block_on(bounded_request(BUDGET, async {
+        let bus = connect(BUDGET).await?;
+        let root = app_for_pid(&bus, pid).await?;
+        let mut pending = VecDeque::from([root]);
+        for _ in 0..512 {
+            let Some(node) = pending.pop_front() else {
+                break;
+            };
+            let object = node
+                .as_accessible_proxy(&bus)
+                .await
+                .map_err(|e| crate::platform_error("opening AT-SPI object", e))?;
+            let state = object
+                .get_state()
+                .await
+                .map_err(|e| dbus_error("reading AT-SPI focus", e))?;
+            if state.contains(State::Focused) {
+                return object
+                    .get_role()
+                    .await
+                    .map(|role| role == Role::PasswordText)
+                    .map_err(|e| dbus_error("reading focused AT-SPI role", e));
+            }
+            let count = object
+                .child_count()
+                .await
+                .map_err(|e| dbus_error("reading AT-SPI child count", e))?;
+            for index in 0..count.clamp(0, 512 - pending.len() as i32) {
+                let child = object
+                    .get_child_at_index(index)
+                    .await
+                    .map_err(|e| dbus_error("reading AT-SPI child", e))?;
+                pending.push_back(child);
+            }
+        }
+        Err(Error::NotFound("focused AT-SPI object".into()))
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

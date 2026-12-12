@@ -1,46 +1,69 @@
 //! Linux implementations of the platform contracts. GPUI owns the UI loop.
-#![cfg(target_os = "linux")]
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
+mod dictation_policy;
+
+#[cfg(target_os = "linux")]
 mod about;
+#[cfg(target_os = "linux")]
 mod accessibility;
+#[cfg(target_os = "linux")]
 mod audio_ring;
+#[cfg(target_os = "linux")]
 mod capture;
+#[cfg(target_os = "linux")]
 mod desktop;
+#[cfg(target_os = "linux")]
+mod dictation;
+#[cfg(target_os = "linux")]
 mod display;
+#[cfg(target_os = "linux")]
 mod ipc;
+#[cfg(target_os = "linux")]
 mod machine;
+#[cfg(target_os = "linux")]
 mod process_tree;
+#[cfg(target_os = "linux")]
 mod services;
+#[cfg(target_os = "linux")]
 mod status;
+#[cfg(target_os = "linux")]
 pub mod uninstall;
+#[cfg(target_os = "linux")]
 mod update;
+#[cfg(target_os = "linux")]
 mod visual;
+#[cfg(target_os = "linux")]
 mod watcher;
 
-pub use about::LinuxAboutReader;
-pub use accessibility::LinuxAppUiReader;
-pub use capture::{
-    LinuxDeviceInfo, LinuxMicCapture, LinuxMicUsageMonitor, LinuxSystemAudioCapture,
+#[cfg(target_os = "linux")]
+pub use {
+    about::LinuxAboutReader,
+    accessibility::LinuxAppUiReader,
+    capture::{LinuxDeviceInfo, LinuxMicCapture, LinuxMicUsageMonitor, LinuxSystemAudioCapture},
+    desktop::LinuxWindowInspector,
+    dictation::{LinuxDictationOutput, LinuxGlobalHotkeyMonitor, LinuxSystemAudioMuter},
+    display::LinuxDisplayAccessibility,
+    ipc::{LinuxPeerCredentials, profile_identity, socket_location},
+    machine::{
+        LinuxPaths, LinuxProcessPriority, LinuxProcessProbe, LinuxResourceUsage, LinuxSystemInfo,
+    },
+    services::{
+        LinuxAutostart, LinuxBrowserLauncher, LinuxNotifier, LinuxSecretStore, LinuxSystemSettings,
+        SECRET_SERVICE_BASE,
+    },
+    status::LinuxStatusItem,
+    update::LinuxUpdatePlatform,
+    visual::LinuxVisualTileReader,
+    watcher::LinuxLibraryWatcher,
 };
-pub use desktop::LinuxWindowInspector;
-pub use display::LinuxDisplayAccessibility;
-pub use ipc::{LinuxPeerCredentials, profile_identity, socket_location};
-pub use machine::{
-    LinuxPaths, LinuxProcessPriority, LinuxProcessProbe, LinuxResourceUsage, LinuxSystemInfo,
-};
-pub use services::{
-    LinuxAutostart, LinuxBrowserLauncher, LinuxNotifier, LinuxSecretStore, LinuxSystemSettings,
-    SECRET_SERVICE_BASE,
-};
-pub use status::LinuxStatusItem;
-pub use update::LinuxUpdatePlatform;
-pub use visual::LinuxVisualTileReader;
-pub use watcher::LinuxLibraryWatcher;
 
 /// Linux keeps a decorated floating window and accounts for the main window
 /// when choosing its initial frame.
+#[cfg(target_os = "linux")]
 pub struct LinuxRecordingOverlay;
 
+#[cfg(target_os = "linux")]
 impl broscribe_platform::overlay::RecordingOverlay for LinuxRecordingOverlay {
     fn capability(&self) -> broscribe_platform::overlay::OverlayCapability {
         broscribe_platform::overlay::OverlayCapability::Standard
@@ -80,12 +103,14 @@ impl broscribe_platform::overlay::RecordingOverlay for LinuxRecordingOverlay {
 }
 
 /// Confirmation dialogs place Cancel before the action on Linux (SYS-151).
+#[cfg(target_os = "linux")]
 pub fn dialog_button_order() -> broscribe_platform::DialogButtonOrder {
     broscribe_platform::DialogButtonOrder::CancelFirst
 }
 
 /// Where the status icon lives (SHL-14): the system tray when a
 /// StatusNotifierWatcher runs on the session bus, nowhere otherwise.
+#[cfg(target_os = "linux")]
 pub fn status_icon_place() -> broscribe_platform::StatusIconPlace {
     if status::status_notifier_watcher_present() {
         broscribe_platform::StatusIconPlace::SystemTray
@@ -97,8 +122,10 @@ pub fn status_icon_place() -> broscribe_platform::StatusIconPlace {
 /// Freedesktop icon name of notifications. Adwaita 48 has only the
 /// `-symbolic` microphone, not `audio-input-microphone`. (The tray item
 /// sends BroScribe's own waveform pixmaps instead of a themed name.)
+#[cfg(target_os = "linux")]
 pub(crate) const ICON_NAME: &str = "audio-input-microphone-symbolic";
 
+#[cfg(target_os = "linux")]
 pub fn decoder_chain() -> broscribe_platform::DecoderChain {
     broscribe_platform::DecoderChain::new(vec![
         Box::new(broscribe_platform::symphonia_decoder::SymphoniaDecoder::new()),
@@ -106,11 +133,12 @@ pub fn decoder_chain() -> broscribe_platform::DecoderChain {
     ])
 }
 
+#[cfg(target_os = "linux")]
 fn platform_error(context: &str, error: impl std::fmt::Display) -> broscribe_platform::Error {
     broscribe_platform::Error::io(context, std::io::Error::other(error.to_string()))
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod contract_tests {
     use crate::{
         LinuxBrowserLauncher, LinuxLibraryWatcher, LinuxPaths, LinuxProcessProbe,

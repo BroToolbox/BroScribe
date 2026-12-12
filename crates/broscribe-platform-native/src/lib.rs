@@ -452,22 +452,28 @@ impl NativePlatform {
     pub fn global_hotkey_monitor() -> Box<dyn broscribe_platform::GlobalHotkeyMonitor> {
         #[cfg(target_os = "macos")]
         return Box::new(imp::MacGlobalHotkeyMonitor);
-        #[cfg(not(target_os = "macos"))]
-        Box::new(broscribe_platform::UnsupportedGlobalHotkeyMonitor)
+        #[cfg(target_os = "windows")]
+        return Box::new(imp::WinGlobalHotkeyMonitor);
+        #[cfg(target_os = "linux")]
+        Box::new(imp::LinuxGlobalHotkeyMonitor)
     }
 
     pub fn dictation_output() -> Box<dyn broscribe_platform::DictationOutput> {
         #[cfg(target_os = "macos")]
         return Box::new(imp::MacDictationOutput);
-        #[cfg(not(target_os = "macos"))]
-        Box::new(broscribe_platform::UnsupportedDictationOutput)
+        #[cfg(target_os = "windows")]
+        return Box::new(imp::WinDictationOutput);
+        #[cfg(target_os = "linux")]
+        Box::new(imp::LinuxDictationOutput::default())
     }
 
     pub fn system_audio_muter() -> Box<dyn broscribe_platform::SystemAudioMuter> {
         #[cfg(target_os = "macos")]
         return Box::new(imp::MacSystemAudioMuter);
-        #[cfg(not(target_os = "macos"))]
-        Box::new(broscribe_platform::UnsupportedSystemAudioMuter)
+        #[cfg(target_os = "windows")]
+        return Box::new(imp::WinSystemAudioMuter);
+        #[cfg(target_os = "linux")]
+        Box::new(imp::LinuxSystemAudioMuter)
     }
 
     /// AccessKit's AT-SPI adapter exposes only numeric Value interfaces.
@@ -635,15 +641,47 @@ mod tests {
         );
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
     #[test]
-    fn native_dictation_is_unsupported() {
-        use broscribe_platform::{
-            DeliveryOptions, Error, HotkeyBindings, HotkeyPermissions, MuteOutcome,
-        };
+    fn native_dictation_advertises_windows_shortcuts() {
+        let capabilities = NativePlatform::global_hotkey_monitor().capabilities();
+        assert!(capabilities.hold_supported && capabilities.cancel_supported);
+        assert!(capabilities.elevated_targets_copy_only);
+        assert!(
+            !capabilities.requires_input_monitoring
+                && !capabilities.requires_accessibility_for_paste
+        );
+        let dir = tempfile::tempdir().unwrap();
+        assert!(
+            !NativePlatform::system_audio_muter()
+                .recover_from_crash_marker(&dir.path().join("mute.json"))
+                .unwrap()
+        );
+    }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_dictation_is_unsupported_in_headless_linux() {
+        use broscribe_platform::{DeliveryOptions, Error, HotkeyBindings, MuteOutcome};
+
+        const TEST: &str = "tests::native_dictation_is_unsupported_in_headless_linux";
+        const FLAG: &str = "BROSCRIBE_TEST_DICTATION_HEADLESS";
+        if std::env::var_os(FLAG).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST])
+                .env(FLAG, "1")
+                .env("PIPEWIRE_REMOTE", "broscribe-test-missing-pipewire")
+                .env_remove("DISPLAY")
+                .env_remove("WAYLAND_DISPLAY")
+                .env_remove("XDG_SESSION_TYPE")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
         let monitor = NativePlatform::global_hotkey_monitor();
-        assert_eq!(monitor.permissions(), HotkeyPermissions::default());
+        let capabilities = monitor.capabilities();
+        assert!(!capabilities.hold_supported && !capabilities.cancel_supported);
         assert!(matches!(
             monitor.start(HotkeyBindings::default(), std::sync::Arc::new(|_| {})),
             Err(Error::Unsupported(_))
@@ -661,13 +699,14 @@ mod tests {
             output.deliver("sample", &DeliveryOptions::default()),
             Err(Error::Unsupported(_))
         ));
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("mute.json");
         let muter = NativePlatform::system_audio_muter();
-        let marker = std::path::Path::new("unused-mute-marker");
         assert_eq!(
-            muter.mute_for_dictation(marker).unwrap(),
+            muter.mute_for_dictation(&marker).unwrap(),
             MuteOutcome::Unsupported
         );
-        assert!(!muter.recover_from_crash_marker(marker).unwrap());
+        assert!(!muter.recover_from_crash_marker(&marker).unwrap());
     }
 
     #[test]
