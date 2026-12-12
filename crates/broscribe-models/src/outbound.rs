@@ -286,19 +286,22 @@ impl RequestScope<'_> {
             Self::Transcript {
                 cancelled: Some(flag),
                 ..
-            } => Some((*flag, "generation")),
+            } => Some((*flag, "generation was interrupted; nothing was saved")),
             Self::Windows {
                 cancelled: Some(flag),
                 ..
-            } => Some((*flag, "search indexing")),
+            } => Some((
+                *flag,
+                "search indexing was interrupted; completed batches were kept",
+            )),
             Self::Direct | Self::Transcript { .. } | Self::Windows { .. } => None,
         };
-        if let Some((flag, what)) = state
+        if let Some((flag, message)) = state
             && flag.load(Ordering::SeqCst)
         {
             return Err(Error::Service {
                 code: "interrupted",
-                message: format!("{what} was interrupted; nothing was saved"),
+                message: message.into(),
             });
         }
         Ok(())
