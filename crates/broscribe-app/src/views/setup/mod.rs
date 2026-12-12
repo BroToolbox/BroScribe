@@ -5828,7 +5828,7 @@ mod tests {
             assert!(tree.all("setup-steps").is_empty());
             assert!(setup.read(cx).heading_focus.is_focused(window));
         });
-        assert!(visual.debug_bounds(assets::MASCOT_HERO).is_some());
+        assert!(visual.debug_bounds("bro-logo").is_some());
         visual.simulate_keystrokes("enter");
         visual.run_until_parked();
         visual.update(|window, cx| {
@@ -5851,7 +5851,7 @@ mod tests {
             assert!(setup.read(cx).continue_focus.is_focused(window));
             setup.read(cx).nav_focus.clone().focus(window, cx);
         });
-        assert!(visual.debug_bounds(assets::MASCOT_IDLE).is_some());
+        assert!(visual.debug_bounds("setup-ready-face").is_some());
         visual.simulate_keystrokes("down enter");
         visual.run_until_parked();
         visual.update(|window, cx| {

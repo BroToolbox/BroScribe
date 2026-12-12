@@ -6,12 +6,14 @@
 //!   set in the bundled Inter, so GPUI's renderer never depends on an
 //!   installed font;
 //! - the app icon, after the brand guide's size rule (the waveform tile
-//!   below 64 pixels, the hero tile from 64 up):
+//!   below 24 pixels, the Bro face logo tile from 24 up):
 //!   - `AppIcon.iconset/`: macOS, on Apple's icon grid (824 of 1024);
 //!   - `windows/BroScribe.ico` and `windows/BroScribe.res`: Windows, the
 //!     same images as an icon file and as the executable's icon resource
 //!     (ID 1, which GPUI loads for its windows);
-//!   - `linux/window-icon.png`: the X11 window icon;
+//!   - `linux/window-icon.png`, `linux/window-icon-dark.png`, and
+//!     `linux/app-icon-{22,32,64}.png`: the light/dark X11 window icons
+//!     and hicolor launcher icons;
 //! - the status item, the waveform in three states (idle, recording with a
 //!   dot, paused with two bars), always one ink:
 //!   - `menubar/`: macOS template images (24×18 points, 1x and 2x);
@@ -42,22 +44,24 @@ const ICONSET_SIZES: [u32; 5] = [16, 32, 128, 256, 512];
 /// The share of the macOS icon canvas the tile covers (Apple's grid).
 const ICONSET_SHAPE: f32 = 824.0 / 1024.0;
 /// From this many pixels up an app icon shows the face; below it, the
-/// waveform tile.
-const FACE_FROM: u32 = 64;
+/// waveform tile (D29).
+const FACE_FROM: u32 = 24;
 /// Windows icon sizes: 100–300 % small icons, Explorer's views, and 256.
 const WINDOWS_ICON_SIZES: [u32; 8] = [16, 20, 24, 32, 40, 48, 64, 256];
 /// Notification-area icon sizes (16 at 100 % to 48 at 300 %).
 const WINDOWS_TRAY_SIZES: [u32; 6] = [16, 20, 24, 32, 40, 48];
 /// StatusNotifierItem pixmap sizes; the host scales the closest.
 const LINUX_TRAY_SIZES: [u32; 4] = [22, 32, 44, 64];
+/// Dedicated Linux hicolor desktop-entry app icon sizes (besides 128).
+const LINUX_APP_SIZES: [u32; 3] = [22, 32, 64];
 const LINUX_WINDOW_ICON: u32 = 128;
 /// The menu bar's glyph height in points.
 const MENUBAR_HEIGHT: u32 = 18;
 /// The status item's states, as the `menubar-<state>.svg` sources name them.
 const STATES: [&str; 3] = ["idle", "recording", "paused"];
 /// The theme's `foreground` in light and in dark (assets/themes).
-const DARK_INK: [u8; 3] = [0x1c, 0x1c, 0x1a];
-const LIGHT_INK: [u8; 3] = [0xed, 0xed, 0xea];
+const DARK_INK: [u8; 3] = [0x1d, 0x1a, 0x25];
+const LIGHT_INK: [u8; 3] = [0xec, 0xe8, 0xf2];
 
 fn main() -> Result<(), Error> {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets");
@@ -90,12 +94,24 @@ fn main() -> Result<(), Error> {
         glyph: tree("tile-glyph")?,
         hero: tree("tile-hero")?,
     };
+    let dark_tiles = Tiles {
+        glyph: tree("tile-glyph")?,
+        hero: tree("tile-hero-dark")?,
+    };
     render_iconset(&tiles, &brand.join("AppIcon.iconset"))?;
     render_windows_app(&tiles, &brand.join("windows"))?;
     std::fs::create_dir_all(brand.join("linux"))?;
     tiles
         .render(LINUX_WINDOW_ICON, false)
         .save_png(brand.join("linux/window-icon.png"))?;
+    dark_tiles
+        .render(LINUX_WINDOW_ICON, false)
+        .save_png(brand.join("linux/window-icon-dark.png"))?;
+    for size in LINUX_APP_SIZES {
+        tiles
+            .render(size, false)
+            .save_png(brand.join(format!("linux/app-icon-{size}.png")))?;
+    }
     let glyphs = STATES
         .into_iter()
         .map(|state| Ok((state, tree(&format!("menubar-{state}"))?)))
@@ -593,16 +609,23 @@ mod tests {
         };
         let glyph = load("src/tile-glyph.svg");
         let hero = load("src/tile-hero.svg");
+        let hero_dark = load("src/tile-hero-dark.svg");
         let tiles = Tiles {
             glyph: &glyph,
             hero: &hero,
         };
-        assert!(std::ptr::eq(tiles.drawing(32), &glyph));
-        assert!(std::ptr::eq(tiles.drawing(63), &glyph));
+        let dark_tiles = Tiles {
+            glyph: &glyph,
+            hero: &hero_dark,
+        };
+        assert!(std::ptr::eq(tiles.drawing(22), &glyph));
+        assert!(std::ptr::eq(tiles.drawing(23), &glyph));
+        assert!(std::ptr::eq(tiles.drawing(24), &hero));
         assert!(std::ptr::eq(tiles.drawing(64), &hero));
 
         let icon =
             |name| tiny_skia::Pixmap::load_png(brand.join("AppIcon.iconset").join(name)).unwrap();
+        assert_eq!(icon("icon_16x16.png"), tiles.render(16, true));
         assert_eq!(icon("icon_32x32.png"), tiles.render(32, true));
         assert_eq!(icon("icon_32x32@2x.png"), tiles.render(64, true));
         let large = icon("icon_512x512@2x.png");
@@ -614,5 +637,20 @@ mod tests {
             (drawn.first(), drawn.last(), drawn.len()),
             (Some(&100), Some(&923), 824)
         );
+
+        let linux = |name| tiny_skia::Pixmap::load_png(brand.join("linux").join(name)).unwrap();
+        assert_eq!(
+            linux("window-icon.png"),
+            tiles.render(LINUX_WINDOW_ICON, false)
+        );
+        assert_eq!(
+            linux("window-icon-dark.png"),
+            dark_tiles.render(LINUX_WINDOW_ICON, false)
+        );
+        for size in LINUX_APP_SIZES {
+            let png = tiny_skia::Pixmap::load_png(brand.join(format!("linux/app-icon-{size}.png")))
+                .unwrap();
+            assert_eq!(png, tiles.render(size, false));
+        }
     }
 }

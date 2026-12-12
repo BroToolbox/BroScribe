@@ -227,7 +227,7 @@ fn window_options(page: SettingsPage, cx: &App) -> WindowOptions {
             title: Some(windows::title(page.title()).into()),
             ..Default::default()
         }),
-        ..assets::window_options()
+        ..assets::window_options(cx)
     }
 }
 

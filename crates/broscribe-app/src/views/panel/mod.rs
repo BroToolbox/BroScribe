@@ -2586,7 +2586,7 @@ fn panel_window_options(
             title: Some(crate::ui::windows::title(WINDOW_TITLE).into()),
             ..Default::default()
         }),
-        ..crate::ui::assets::window_options()
+        ..crate::ui::assets::window_options(cx)
     };
     (options, placement)
 }

@@ -15,10 +15,10 @@ use gpui::component::progress::Progress;
 use gpui::component::{ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _, h_flex};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, Context, Div, ElementId, FocusHandle, FontWeight, Hsla,
-    InteractiveElement as _, IntoElement, ParentElement as _, Rems, RenderOnce, Role, SharedString,
-    Stateful, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, img,
-    px, rems, svg,
+    AnyElement, App, Context, Div, ElementId, FocusHandle, FontWeight, HighlightStyle, Hsla,
+    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Rems, RenderOnce, Role,
+    SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, StyledText, Subscription,
+    Task, Window, div, img, linear_color_stop, linear_gradient, px, rems, svg,
 };
 
 use super::Spoken as _;
@@ -524,11 +524,13 @@ fn segmented_choice(
         .px(SPACE_3)
         .rounded(RADIUS_SMALL)
         .text_role(TextRole::Label)
-        .hover(move |style| style.bg(hover))
+        .when(!option.checked, |radio| {
+            radio.hover(move |style| style.bg(hover))
+        })
         .when(option.checked, |radio| {
             radio
-                .bg(colours.selected)
-                .text_color(colours.selected_foreground)
+                .bg(colours.accent_soft)
+                .text_color(colours.accent_ink)
                 .font_weight(FontWeight::SEMIBOLD)
         })
         .child(option.label);
@@ -741,7 +743,10 @@ pub(crate) fn tabs_with_content<E: IntoElement>(
 ) -> gpui::base::Tabs {
     let on_select = std::rc::Rc::new(on_select);
     let theme = cx.theme();
-    let selected_fill = theme.list_active;
+    let colours = brand(cx);
+    let selected_fill = colours.accent_soft;
+    let selected_ink = colours.accent_ink;
+    let resting_ink = theme.muted_foreground;
     gpui::base::Tabs::new(id)
         .aria_label(name)
         .flex()
@@ -761,7 +766,15 @@ pub(crate) fn tabs_with_content<E: IntoElement>(
                         .rounded(theme.radius)
                         .border_1()
                         .border_color(gpui::transparent_black())
-                        .styles(|styles| styles.selected(|style| style.bg(selected_fill)))
+                        .text_color(resting_ink)
+                        .styles(|styles| {
+                            styles.selected(|style| {
+                                style
+                                    .bg(selected_fill)
+                                    .text_color(selected_ink)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                            })
+                        })
                         .focus_visible(focus_halo(cx.theme().ring))
                         .child(content)
                         .on_click(move |_, window, cx| on_select(&index, window, cx));
@@ -843,16 +856,18 @@ pub fn card(id: impl Into<ElementId>, cx: &App) -> Stateful<Div> {
     desk_card(id, cx).gap_2().p_4()
 }
 
-/// A sidebar item: the selected one is a card-coloured pill with the pill
-/// shadow; the others are quiet and take the muted hover. A focused item
-/// (the keyboard cursor) carries the focus ring. The caller marks the icon
-/// with [`sidebar_icon_colour`].
+/// A sidebar item: the selected one uses `sidebar_selected`, selected text
+/// and semibold weight (plus a 3px bar in light mode); the others are quiet
+/// and take the muted hover. A focused item (the keyboard cursor) carries the
+/// focus ring. The caller marks the icon with [`sidebar_icon_colour`].
 pub fn sidebar_item(row: Stateful<Div>, selected: bool, focused: bool, cx: &App) -> Stateful<Div> {
     let theme = cx.theme();
     let colours = brand(cx);
     let hover = theme.secondary_hover;
     let active = theme.secondary_active;
-    let ring = theme.list_active_border;
+    let ring = theme.ring;
+    let bar = theme.primary;
+    let dark = theme.mode.is_dark();
     let radius = RADIUS_CONTROL;
     row.relative()
         .rounded(radius)
@@ -864,7 +879,20 @@ pub fn sidebar_item(row: Stateful<Div>, selected: bool, focused: bool, cx: &App)
         })
         .when(selected, |row| {
             row.bg(colours.sidebar_selected)
-                .shadow(colours.pill_shadow())
+                .text_color(colours.selected_foreground)
+                .font_weight(FontWeight::SEMIBOLD)
+                .when(!dark, |row| {
+                    row.child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top_1()
+                            .bottom_1()
+                            .w(px(3.))
+                            .rounded_full()
+                            .bg(bar),
+                    )
+                })
         })
         .when(focused, |row| {
             row.child(
@@ -878,11 +906,15 @@ pub fn sidebar_item(row: Stateful<Div>, selected: bool, focused: bool, cx: &App)
         })
 }
 
-/// A sidebar icon's colour: violet for the current item, secondary ink for
-/// the rest.
+/// A sidebar icon's colour: violet for the current item (`primary` in light,
+/// `accent_ink` in dark), secondary ink for the rest.
 pub fn sidebar_icon_colour(selected: bool, cx: &App) -> Hsla {
     if selected {
-        cx.theme().primary
+        if cx.theme().mode.is_dark() {
+            brand(cx).accent_ink
+        } else {
+            cx.theme().primary
+        }
     } else {
         cx.theme().muted_foreground
     }
@@ -1137,7 +1169,7 @@ pub fn empty_state(
         .p_4()
         .border_0()
         .when(show_mascot, |el| {
-            el.child(mascot(assets::MASCOT_IDLE, EMPTY_MASCOT_SIZE))
+            el.child(bro_face(Face::Ready, px(ABOUT_TILE_SIZE), true, cx))
         })
         .child(super::heading(title_id, title))
         .child(
@@ -1316,24 +1348,41 @@ pub fn badge(tone: BadgeTone, text: impl Into<SharedString>, cx: &App) -> Div {
             border
         })
         .when(dashed, |badge| {
-            badge
-                .relative()
-                .child(layout::dashed_pill(border, SPACE_HALF / 2.))
+            badge.relative().child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .size_full()
+                    .debug_selector(|| "badge-dashed-edge".into())
+                    .child(layout::dashed_pill(border, SPACE_HALF / 2.)),
+            )
         })
         .bg(bg)
         .text_color(fg)
         .text_role(TextRole::Micro)
         .gap_1()
         .when(tone == BadgeTone::Strong, |badge| {
-            badge.child(super::icons::icon(super::icons::DONE).size(rems(0.75)))
+            badge.child(
+                div()
+                    .debug_selector(|| "badge-glyph-strong".into())
+                    .flex()
+                    .items_center()
+                    .child(super::icons::icon(super::icons::DONE).size(rems(0.75))),
+            )
         })
         .when(tone == BadgeTone::Attention, |badge| {
             badge.child(
-                svg()
-                    .path(StatusKind::Attention.glyph_path())
-                    .flex_none()
-                    .size(rems(0.75))
-                    .text_color(fg),
+                div()
+                    .debug_selector(|| "badge-glyph-attention".into())
+                    .flex()
+                    .items_center()
+                    .child(
+                        svg()
+                            .path(StatusKind::Attention.glyph_path())
+                            .flex_none()
+                            .size(rems(0.75))
+                            .text_color(fg),
+                    ),
             )
         })
         .child(div().min_w_0().whitespace_normal().child(text.into()))
@@ -2513,15 +2562,19 @@ fn track_meter(
         )
 }
 
-/// The visor's face, the way the mascot's face shows its state.
+/// The visor's and tile's face, showing BroScribe's state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Face {
+    /// The app logo: eyes and `Bro_`.
+    Logo,
     /// Eyes and a smile: ready to record.
     Ready,
     /// Eyes and an accent exclamation mark: recording is unavailable.
     CantRecord,
     /// Eyes and the recording dot: audio is being captured.
     Recording,
+    /// Eyes and the recording dot: dictation is listening.
+    Dictating,
     /// Eyes and a flat line.
     Paused,
     /// Eyes only: queued.
@@ -2534,23 +2587,238 @@ pub enum Face {
     /// Eyes and `!` in the visor's red: a recording that could not be
     /// transcribed or saved.
     Failed,
-    /// Eyes and a smile: saved.
+    /// Eyes and a wide smile: saved.
     Saved,
+    /// Closed eyes and a short flat line: disconnected / not recording.
+    Sleep,
+}
+
+fn bro_wordmark(colours: &super::brand::Brand) -> StyledText {
+    StyledText::new("Bro_").with_highlights([
+        (
+            0..3,
+            HighlightStyle {
+                color: Some(colours.bro_text),
+                ..Default::default()
+            },
+        ),
+        (
+            3..4,
+            HighlightStyle {
+                color: Some(colours.bro_cursor),
+                ..Default::default()
+            },
+        ),
+    ])
+}
+
+fn bro_tile_shell(size: Pixels, cx: &App) -> Div {
+    let colours = brand(cx);
+    let u = f32::from(size) / 44.0;
+    let shell = div()
+        .flex_none()
+        .size(size)
+        .rounded(px(11. * u))
+        .border(px((1.5 * u).max(1.)))
+        .border_color(colours.bro_shell_rim)
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center();
+    if cx.theme().mode.is_dark() {
+        shell.bg(colours.bro_shell)
+    } else {
+        shell.bg(linear_gradient(
+            180.,
+            linear_color_stop(colours.bro_shell, 0.),
+            linear_color_stop(colours.bro_shell_end, 1.),
+        ))
+    }
+}
+
+/// The Bro face drawing in Light (Lavender) or Dark (Plum) at `size`.
+///
+/// Only `Face::Logo` below 24 px falls back to the waveform tile (D29);
+/// status faces (e.g. 20 px badges/gallery samples) always draw the face.
+pub fn bro_face(face: Face, size: Pixels, tiled: bool, cx: &App) -> Div {
+    let u = f32::from(size) / 44.0;
+    if face == Face::Logo && size < px(24.) {
+        let waveform = div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .debug_selector(|| "bro-waveform".into())
+            .child(
+                svg()
+                    .path(assets::WAVEFORM)
+                    .flex_none()
+                    .size(if tiled { px(24. * u) } else { size })
+                    .text_color(sidebar_icon_colour(true, cx)),
+            );
+        return if tiled {
+            bro_tile_shell(size, cx).child(waveform)
+        } else {
+            div()
+                .flex_none()
+                .size(size)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(waveform)
+        };
+    }
+    let colours = brand(cx);
+    let eye_colour = if tiled {
+        colours.bro_face
+    } else {
+        colours.visor_foreground
+    };
+    let closed_eyes = face == Face::Sleep;
+    let sized = |el: Div, w: f32, h: f32| {
+        let width = px(w);
+        let height = px(h);
+        el.w(width).h(height)
+    };
+    let eye = || {
+        sized(
+            div()
+                .debug_selector(|| "bro-eye".into())
+                .rounded_full()
+                .bg(eye_colour),
+            5. * u,
+            if closed_eyes { 3. * u } else { 13. * u },
+        )
+    };
+    let (gap_u, mouth) = match face {
+        Face::Ready => {
+            let (w, h) = (px(14. * u), px(6. * u));
+            (
+                6.0,
+                svg()
+                    .path(assets::VISOR_SMILE)
+                    .flex_none()
+                    .w(w)
+                    .h(h)
+                    .text_color(colours.bro_mouth)
+                    .into_any_element(),
+            )
+        }
+        Face::Saved => {
+            let (w, h) = (px(17.6 * u), px(9.6 * u));
+            (
+                5.0,
+                svg()
+                    .path(assets::VISOR_SMILE_WIDE)
+                    .flex_none()
+                    .w(w)
+                    .h(h)
+                    .text_color(colours.bro_mouth)
+                    .into_any_element(),
+            )
+        }
+        Face::Recording | Face::Dictating => (
+            5.0,
+            div()
+                .size(px(8. * u))
+                .rounded_full()
+                .bg(colours.visor_recording)
+                .into_any_element(),
+        ),
+        Face::Paused => (
+            7.0,
+            sized(div().rounded_full().bg(colours.bro_mouth), 10. * u, 3. * u).into_any_element(),
+        ),
+        Face::Sleep => (
+            8.0,
+            sized(div().rounded_full().bg(colours.bro_mouth), 8. * u, 3. * u).into_any_element(),
+        ),
+        Face::Waiting => (5.0, sized(div(), 0., 8. * u).into_any_element()),
+        Face::Logo | Face::Working => {
+            let font_px = if face == Face::Logo {
+                12.5 * u
+            } else {
+                11. * u
+            };
+            (
+                3.5,
+                super::type_scale::bro_art_text(div(), px(font_px))
+                    .child(bro_wordmark(&colours))
+                    .into_any_element(),
+            )
+        }
+        Face::Attention | Face::CantRecord | Face::Failed => {
+            let ink = if face == Face::Failed {
+                colours.visor_recording
+            } else {
+                colours.bro_mouth
+            };
+            (
+                3.0,
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px((1.5 * u).max(1.)))
+                    .child(sized(div().rounded_full().bg(ink), 2.5 * u, 6.5 * u))
+                    .child(div().size(px(3. * u)).rounded_full().bg(ink))
+                    .into_any_element(),
+            )
+        }
+    };
+    let art = div()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(px(gap_u * u))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6. * u))
+                .child(eye())
+                .child(eye()),
+        )
+        .child(div().flex().items_center().justify_center().child(mouth));
+    if tiled {
+        bro_tile_shell(size, cx).child(art)
+    } else {
+        let height = px(36. * u);
+        div()
+            .flex_none()
+            .w(size)
+            .h(height)
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .child(art)
+    }
+}
+
+/// The tiled BroScribe app logo (`Bro_`, falling back to the waveform below 24 px).
+pub fn bro_logo(size: Pixels, cx: &App) -> Div {
+    bro_face(Face::Logo, size, true, cx).debug_selector(|| "bro-logo".into())
 }
 
 /// The visor's face, 44 by 36 points at Standard: two eyes and the state's mouth.
 pub fn visor_face(face: Face, cx: &App) -> Div {
     let colours = brand(cx);
+    let closed_eyes = face == Face::Sleep;
     let eye = || {
         div()
             .debug_selector(|| "visor-eye".into())
             .w(rems(0.3125))
-            .h(rems(0.8125))
-            .rounded(rems(0.15625))
+            .h(if closed_eyes {
+                rems(0.1875)
+            } else {
+                rems(0.8125)
+            })
+            .rounded_full()
             .bg(colours.visor_foreground)
     };
     let mouth = match face {
-        Face::Recording => div()
+        Face::Recording | Face::Dictating => div()
             .size(rems(0.5))
             .rounded_full()
             .bg(colours.visor_recording)
@@ -2559,13 +2827,18 @@ pub fn visor_face(face: Face, cx: &App) -> Div {
             .w(rems(0.625))
             .h(rems(0.1875))
             .rounded_full()
-            .bg(colours.visor_accent)
+            .bg(colours.bro_mouth)
+            .into_any_element(),
+        Face::Sleep => div()
+            .w(rems(0.5))
+            .h(rems(0.1875))
+            .rounded_full()
+            .bg(colours.bro_mouth)
             .into_any_element(),
         Face::Waiting => div().h(rems(0.5)).into_any_element(),
-        Face::Working => super::type_scale::visor_art_text(div())
+        Face::Logo | Face::Working => super::type_scale::visor_art_text(div())
             .debug_selector(|| "visor-mouth-glyph".into())
-            .text_color(colours.visor_accent)
-            .child("Bro_")
+            .child(bro_wordmark(&colours))
             .into_any_element(),
         Face::Attention | Face::CantRecord | Face::Failed => {
             super::type_scale::visor_art_text(div())
@@ -2573,16 +2846,22 @@ pub fn visor_face(face: Face, cx: &App) -> Div {
                 .text_color(if face == Face::Failed {
                     colours.visor_recording
                 } else {
-                    colours.visor_accent
+                    colours.bro_mouth
                 })
                 .child("!")
                 .into_any_element()
         }
-        Face::Saved | Face::Ready => svg()
+        Face::Saved => svg()
+            .path(assets::VISOR_SMILE_WIDE)
+            .w(rems(1.1))
+            .h(rems(0.6))
+            .text_color(colours.bro_mouth)
+            .into_any_element(),
+        Face::Ready => svg()
             .path(assets::VISOR_SMILE)
             .w(rems(0.875))
             .h(rems(0.375))
-            .text_color(colours.visor_accent)
+            .text_color(colours.bro_mouth)
             .into_any_element(),
     };
     div()
@@ -2605,9 +2884,9 @@ pub fn visor_face(face: Face, cx: &App) -> Div {
         )
 }
 
-/// The visor: the one dark panel, in both appearances, where a recording
-/// shows its state. The caller adds the words (its own named nodes) as
-/// children beside the face; they read in `visor-foreground`.
+/// The visor: the recording state panel, following the theme, where a
+/// recording shows its state. The caller adds the words (its own named
+/// nodes) as children beside the face; they read in `visor-foreground`.
 pub fn visor(face: Face, cx: &App) -> Div {
     visor_shell(cx).child(visor_face(face, cx))
 }
@@ -2642,15 +2921,18 @@ pub fn visor_status(
 ) -> Div {
     let title = title.unwrap_or_else(|| {
         match face {
+            Face::Logo => "BroScribe",
             Face::Ready => "Ready to record",
             Face::CantRecord => "Can’t record",
             Face::Recording => "Recording",
+            Face::Dictating => "Dictating",
             Face::Paused => "Paused",
             Face::Waiting => "Waiting",
             Face::Working => "Transcribing",
             Face::Attention => "Needs attention",
             Face::Failed => "Recording failed",
             Face::Saved => "Recording saved",
+            Face::Sleep => "Not recording",
         }
         .into()
     });
@@ -2689,7 +2971,7 @@ pub fn visor_status(
                             text.child(
                                 div()
                                     .text_role(TextRole::Caption)
-                                    .text_color(brand(cx).visor_foreground.opacity(0.8))
+                                    .text_color(brand(cx).visor_accent)
                                     .whitespace_normal()
                                     .child(description),
                             )
@@ -3564,6 +3846,259 @@ mod tests {
                     "{face:?} at {rem}: {glyph:?} in {mouth:?}"
                 );
             }
+        }
+    }
+
+    #[gpui::test]
+    fn bro_logo_falls_back_below_24px_while_status_faces_render_at_20px(cx: &mut TestAppContext) {
+        const STATUS_SELECTORS: [&str; 8] = [
+            "status-20-0",
+            "status-20-1",
+            "status-20-2",
+            "status-20-3",
+            "status-20-4",
+            "status-20-5",
+            "status-20-6",
+            "status-20-7",
+        ];
+        struct SmallLogoProbe;
+        impl Render for SmallLogoProbe {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                stack().w(px(120.)).child(
+                    div()
+                        .debug_selector(|| "logo-23".into())
+                        .child(bro_logo(px(23.), cx)),
+                )
+            }
+        }
+        struct FacesProbe;
+        impl Render for FacesProbe {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let faces = [
+                    Face::Ready,
+                    Face::Recording,
+                    Face::Dictating,
+                    Face::Paused,
+                    Face::Working,
+                    Face::Saved,
+                    Face::Failed,
+                    Face::Sleep,
+                ];
+                let mut root = stack()
+                    .w(px(640.))
+                    .child(
+                        div()
+                            .debug_selector(|| "logo-24".into())
+                            .child(bro_logo(px(24.), cx)),
+                    )
+                    .child(
+                        bro_face(Face::Recording, px(40.), false, cx)
+                            .debug_selector(|| "untiled-40".into()),
+                    )
+                    .child(
+                        bro_face(Face::Saved, px(30.), false, cx)
+                            .debug_selector(|| "untiled-30".into()),
+                    );
+                for (i, face) in faces.into_iter().enumerate() {
+                    let selector = STATUS_SELECTORS[i];
+                    root = root.child(
+                        bro_face(face, px(20.), true, cx).debug_selector(move || selector.into()),
+                    );
+                }
+                root
+            }
+        }
+        cx.update(|cx| {
+            crate::ui::theme::init(cx);
+            gpui::component::Theme::change(gpui::component::ThemeMode::Light, None, cx);
+        });
+        for dark in [false, true] {
+            cx.update(|cx| {
+                let mode = if dark {
+                    gpui::component::ThemeMode::Dark
+                } else {
+                    gpui::component::ThemeMode::Light
+                };
+                gpui::component::Theme::change(mode, None, cx);
+            });
+            let (_, small_visual) = cx.add_window_view(|_, _| SmallLogoProbe);
+            dialog_gate::draw(small_visual);
+            assert_eq!(
+                small_visual.debug_bounds("logo-23").unwrap().size,
+                gpui::size(px(23.), px(23.))
+            );
+            assert!(
+                small_visual.debug_bounds("bro-waveform").is_some(),
+                "23 px logo must fall back to the waveform"
+            );
+            assert!(
+                small_visual.debug_bounds("bro-eye").is_none(),
+                "23 px logo must not draw eyes"
+            );
+
+            let (_, faces_visual) = cx.add_window_view(|_, _| FacesProbe);
+            dialog_gate::draw(faces_visual);
+            assert_eq!(
+                faces_visual.debug_bounds("logo-24").unwrap().size,
+                gpui::size(px(24.), px(24.))
+            );
+            assert!(
+                faces_visual.debug_bounds("bro-waveform").is_none(),
+                "24 px logo and 20 px status faces must never fall back to the waveform"
+            );
+            assert!(
+                faces_visual.debug_bounds("bro-eye").is_some(),
+                "24 px logo and 20 px status faces must draw the face eyes"
+            );
+            let untiled_40 = faces_visual.debug_bounds("untiled-40").unwrap().size;
+            assert_eq!(untiled_40.width, px(40.));
+            assert!((f32::from(untiled_40.height) - (40. * 36. / 44.)).abs() < 0.25);
+            let untiled_30 = faces_visual.debug_bounds("untiled-30").unwrap().size;
+            assert_eq!(untiled_30.width, px(30.));
+            assert!((f32::from(untiled_30.height) - (30. * 36. / 44.)).abs() < 0.25);
+            for selector in STATUS_SELECTORS {
+                let b = faces_visual.debug_bounds(selector).unwrap();
+                assert_eq!(b.size, gpui::size(px(20.), px(20.)));
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn k03_every_state_badge_and_status_line_has_distinct_non_colour_cue(cx: &mut TestAppContext) {
+        use gpui::AssetSource as _;
+        use std::collections::BTreeSet;
+
+        let kinds = [
+            StatusKind::Info,
+            StatusKind::Pending,
+            StatusKind::Done,
+            StatusKind::Attention,
+            StatusKind::Failed,
+            StatusKind::Paused,
+        ];
+        let paths: BTreeSet<&'static str> = kinds.iter().map(|k| k.glyph_path()).collect();
+        assert_eq!(
+            paths.len(),
+            kinds.len(),
+            "each StatusKind must have a distinct glyph"
+        );
+        for path in paths {
+            assert!(
+                assets::Assets.load(path).unwrap().is_some(),
+                "missing glyph asset {path}"
+            );
+        }
+
+        struct Probe;
+        impl Render for Probe {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                stack()
+                    .w(rems(24.))
+                    .child(status_line("k03-done", StatusKind::Done, "Saved", cx))
+                    .child(status_line(
+                        "k03-attn",
+                        StatusKind::Attention,
+                        "Needs review",
+                        cx,
+                    ))
+                    .child(status_line("k03-fail", StatusKind::Failed, "Failed", cx))
+                    .child(visor_status(
+                        "k03-visor-rec",
+                        Face::Recording,
+                        None,
+                        None,
+                        [],
+                        cx,
+                    ))
+                    .child(visor_status(
+                        "k03-visor-fail",
+                        Face::Failed,
+                        None,
+                        None,
+                        [],
+                        cx,
+                    ))
+                    .child(visor_status(
+                        "k03-visor-sleep",
+                        Face::Sleep,
+                        None,
+                        None,
+                        [],
+                        cx,
+                    ))
+                    .child(
+                        state_badge("k03-badge-strong", BadgeTone::Strong, "Named by you", cx)
+                            .debug_selector(|| "k03-badge-strong".into()),
+                    )
+                    .child(
+                        state_badge(
+                            "k03-badge-attention",
+                            BadgeTone::Attention,
+                            "Needs review badge",
+                            cx,
+                        )
+                        .debug_selector(|| "k03-badge-attention".into()),
+                    )
+                    .child(
+                        state_badge(
+                            "k03-badge-unresolved",
+                            BadgeTone::Unresolved,
+                            "Unresolved speaker",
+                            cx,
+                        )
+                        .debug_selector(|| "k03-badge-unresolved".into()),
+                    )
+            }
+        }
+        cx.update(crate::ui::theme::init);
+        let (_, visual) = cx.add_window_view(|_, _| Probe);
+        let tree: serde_json::Value = visual.update(|window, cx| {
+            window.activate_a11y_for_tests();
+            window.draw(cx).clear(cx);
+            serde_json::from_str(
+                &window
+                    .debug_a11y_tree_json()
+                    .expect("a11y tree built in tests"),
+            )
+            .unwrap()
+        });
+        let nodes = tree["nodes"].as_object().expect("a11y nodes map");
+        for (name, role) in [
+            ("Saved", "Status"),
+            ("Needs review", "Status"),
+            ("Failed", "Alert"),
+            ("Recording", "Status"),
+            ("Recording failed", "Alert"),
+            ("Not recording", "Status"),
+            ("Named by you", "Label"),
+            ("Needs review badge", "Label"),
+            ("Unresolved speaker", "Label"),
+        ] {
+            let field = if role == "Label" { "value" } else { "label" };
+            assert!(
+                nodes.values().any(|node| {
+                    node["aria"][field].as_str() == Some(name)
+                        && node["aria"]["role"].as_str() == Some(role)
+                }),
+                "missing non-colour K03 accessible node {name:?} ({role:?})"
+            );
+        }
+        for (outer, inner) in [
+            ("k03-badge-strong", "badge-glyph-strong"),
+            ("k03-badge-attention", "badge-glyph-attention"),
+            ("k03-badge-unresolved", "badge-dashed-edge"),
+        ] {
+            let outer_b = visual.debug_bounds(outer).expect(outer);
+            let inner_b = visual.debug_bounds(inner).expect(inner);
+            assert!(
+                inner_b.left() >= outer_b.left()
+                    && inner_b.right() <= outer_b.right()
+                    && inner_b.top() >= outer_b.top()
+                    && inner_b.bottom() <= outer_b.bottom()
+                    && inner_b.size.width > px(0.)
+                    && inner_b.size.height > px(0.),
+                "expected {inner} {inner_b:?} rendered inside {outer} {outer_b:?}"
+            );
         }
     }
 

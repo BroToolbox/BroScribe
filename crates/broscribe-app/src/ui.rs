@@ -1521,10 +1521,7 @@ impl MainWindow {
                     .gap(kit::SPACE_2)
                     .px(kit::SPACE_2)
                     .py(kit::SPACE_3)
-                    .child(kit::glyph(
-                        assets::WAVEFORM,
-                        kit::sidebar_icon_colour(true, cx),
-                    ))
+                    .child(kit::bro_logo(px(32.), cx))
                     .child(heading("sidebar-brand", "BroScribe")),
             )
             .child(
@@ -3198,7 +3195,7 @@ fn fixed_window_options(
             title: Some(windows::title(title).into()),
             ..Default::default()
         }),
-        ..crate::ui::assets::window_options()
+        ..crate::ui::assets::window_options(cx)
     }
 }
 
@@ -3369,7 +3366,7 @@ fn main_window_options(cx: &App) -> WindowOptions {
             appears_transparent: unified,
             traffic_light_position: unified.then(|| gpui::point(px(20.), px(18.))),
         }),
-        ..crate::ui::assets::window_options()
+        ..crate::ui::assets::window_options(cx)
     }
 }
 

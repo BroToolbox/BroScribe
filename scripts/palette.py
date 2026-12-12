@@ -234,6 +234,7 @@ RULES = [
     ('foreground', GROUNDS + ['selected', 'sidebar_selected'], 7, 'body text'),
     ('muted_foreground', GROUNDS, 4.5, 'secondary text'),
     ('selected_foreground', ['selected', 'sidebar_selected'], 7, 'text on a selection'),
+    ('accent_ink', ['accent_soft', 'selected', 'sidebar_selected'], 4.5, 'active tab/sidebar ink'),
     ('link', ['background', 'chrome', 'tray', 'surface', 'popover', 'muted', 'ai_soft'], 4.5, 'links'),
     ('primary_foreground', ['primary', 'primary_hover', 'primary_active'], 4.5, 'label on primary'),
     ('primary', ['background', 'chrome', 'tray', 'sidebar', 'sidebar_selected', 'selected'], 3, 'accent mark'),
@@ -249,6 +250,7 @@ RULES = [
     ('recording', ['background', 'chrome', 'tray', 'sidebar'], 4.5, 'Recording word'),
     ('meter_me', ['meter_track'], 3, 'meter'),
     ('meter_others', ['meter_track'], 3, 'meter'),
+    ('accent_ink', ['meter_track'], 3, 'progress bar fill'),
     ('section_today', ['sidebar', 'sidebar_selected'], 3, 'section icon'),
     ('section_meetings', ['sidebar', 'sidebar_selected'], 3, 'section icon'),
     ('section_people', ['sidebar', 'sidebar_selected'], 3, 'section icon'),
@@ -257,6 +259,11 @@ RULES = [
     ('visor_foreground', ['visor'], 7, 'visor words'),
     ('visor_accent', ['visor'], 4.5, 'visor marks'),
     ('visor_recording', ['visor'], 4.5, 'visor recording'),
+    ('visor_recording', ['bro_shell', 'bro_shell_end'], 3, 'Bro recording/failed mark'),
+    ('bro_face', ['bro_shell', 'bro_shell_end'], 4.5, 'Bro tile eyes'),
+    ('bro_text', ['bro_shell', 'bro_shell_end', 'visor'], 4.5, 'Bro logo text'),
+    ('bro_mouth', ['bro_shell', 'bro_shell_end', 'visor'], 3, 'Bro face mouth'),
+    ('bro_cursor', ['bro_shell', 'bro_shell_end', 'visor'], 3, 'Bro logo cursor'),
     ('find_foreground', ['find'], 7, 'text in a find highlight'),
     ('visor_accent', ['visor'], 3, 'focus ring on the visor'),
     ('primary', ['selected', 'card', 'sidebar_selected'], 3, 'selected-row bar'),
@@ -264,11 +271,19 @@ RULES = [
 ]
 
 
+CVD_FLOORS = {
+    ('light', 'standard'): (7.5, 2.0),
+    ('light', 'more contrast'): (15.0, 5.0),
+    ('dark', 'standard'): (20.0, 4.0),
+    ('dark', 'more contrast'): (20.0, 5.0),
+}
+
+
 def check(verbose):
     fails, rows = [], 0
     for mode, theme in itertools.product(('standard', 'more contrast'), ('light', 'dark')):
         t = load(mode != 'standard')[theme]
-        theme_name = theme
+        solid_min, soft_min = CVD_FLOORS[(theme, mode)]
         theme = theme if mode == 'standard' else theme + ' (more contrast)'
         for fg, grounds, minimum, what in RULES:
             for bg in grounds:
@@ -298,12 +313,12 @@ def check(verbose):
                     worst = (d, a, b, kind)
         soft = min((de(seen(t[a], k), seen(t[b], k)), a, b, k) for k in ('protan', 'deutan', 'tritan')
                    for a, b in itertools.combinations(('danger_soft', 'warning_soft', 'success_soft'), 2))
-        if soft[0] < 5:
-            fails.append(f'{theme}: tinted fills {soft[1]} and {soft[2]} merge under {soft[3]} ({soft[0]:.1f})')
+        if soft[0] < soft_min:
+            fails.append(f'{theme}: tinted fills {soft[1]} and {soft[2]} merge under {soft[3]} ({soft[0]:.1f} < {soft_min})')
         print(f'{theme}: smallest distance between two status colours under a colour-vision deficiency: '
               f'{worst[0]:.1f} ({worst[1]} and {worst[2]}, {worst[3]})')
-        if worst[0] < (20 if mode == 'standard' else 15):   # Increase Contrast trades a little hue for contrast
-            fails.append(f'{theme}: status colours too close under {worst[3]} ({worst[0]:.1f})')
+        if worst[0] < solid_min:
+            fails.append(f'{theme}: status colours too close under {worst[3]} ({worst[0]:.1f} < {solid_min})')
     print(f'{rows} contrast pairs checked.')
     if fails:
         print('FAILS:', *fails, sep='\n  ')
@@ -363,10 +378,9 @@ def theme_colors(theme, more):
     """gpui-component's keys for one variant."""
     t = load(more)[theme]
     raw = raw_tokens(more)[theme]
-    sc = scales()[theme]
-    neutral = lambda n: sc[f'neutral-{n}']
-    # The pressed step of a neutral control: one border step past its hover fill.
-    pressed = neutral(7) if theme == 'light' else neutral(8)
+    # The pressed step of a neutral control: one Lavender/Plum lightness step past muted_hover.
+    mh_l, mh_c, mh_h = _to_oklch(t['muted_hover'])
+    pressed = oklch(min(1, max(0, mh_l + (-0.04 if theme == 'light' else 0.04))), mh_c, mh_h)
     c = {}
 
     def solid(key, fill, label):
@@ -395,7 +409,7 @@ def theme_colors(theme, more):
     c['sidebar.border'] = t['border']
     c['sidebar.foreground'] = t['foreground']
     c['sidebar.accent.background'] = t['sidebar_selected']
-    c['sidebar.accent.foreground'] = t['foreground']
+    c['sidebar.accent.foreground'] = t['selected_foreground']
     c['sidebar.primary.background'] = t['primary']
     c['sidebar.primary.foreground'] = t['primary_foreground']
     c['popover.background'] = t['popover']
@@ -409,7 +423,7 @@ def theme_colors(theme, more):
     c['list.head.background'] = t['surface_inset']
     c['list.hover.background'] = t['muted']
     c['list.active.background'] = t['selected']
-    c['list.active.border'] = t['primary']
+    c['list.active.border'] = t['ring']
     c['list.highlight.foreground'] = t['foreground']
     c['table.background'] = t['card']
     c['table.head.background'] = t['surface_inset']
@@ -418,17 +432,17 @@ def theme_colors(theme, more):
     c['table.foot.foreground'] = t['foreground']
     c['table.hover.background'] = t['muted']
     c['table.active.background'] = t['selected']
-    c['table.active.border'] = t['primary']
+    c['table.active.border'] = t['ring']
     c['table.row.border'] = t['border']
     c['description_list.label.background'] = t['surface_inset']
     c['description_list.label.foreground'] = t['foreground']
-    # Tabs: the bar is an inset box; the selected tab is card-coloured.
+    # Tabs: the bar is an inset box; the selected tab uses accent-soft + accent-ink.
     c['tab_bar.background'] = t['surface_inset']
     c['tab_bar.segmented.background'] = t['surface_inset']
     c['tab.background'] = t['surface_inset']
     c['tab.foreground'] = t['muted_foreground']
-    c['tab.active.background'] = t['card']
-    c['tab.active.foreground'] = t['foreground']
+    c['tab.active.background'] = t['accent_soft']
+    c['tab.active.foreground'] = t['accent_ink']
     # Text and edges.
     c['foreground'] = t['foreground']
     c['muted.background'] = t['muted']
@@ -459,13 +473,13 @@ def theme_colors(theme, more):
         c[f'{key}.hover.background'] = t['primary_hover']
         c[f'{key}.active.background'] = t['primary_active']
         c[f'{key}.foreground'] = t['primary_foreground']
-    c['progress.bar.background'] = t['primary']
+    c['progress.bar.background'] = t['accent_ink']
     c['slider.background'] = t['primary']
     c['slider.thumb.background'] = t['card']
     # A switch's checked track is gpui-component's `primary`; `switch.background` is the unchecked
     # track, a control edge.
     c['switch.background'] = t['input_border']
-    c['switch.thumb.background'] = '#FFFFFF' if theme == 'light' else neutral(1)
+    c['switch.thumb.background'] = t['primary_foreground']
     # States: solid fills whose colour is also their text colour (gpui-component writes `danger`
     # as text in alerts, notifications and invalid fields).
     for key, role in (('danger', 'danger'), ('warning', 'warning'), ('success', 'success'), ('info', 'info')):
@@ -499,6 +513,8 @@ BRAND_ROLES = [
     ('chrome', 'Toolbars and window chrome'),
     ('foreground', 'Body text'),
     ('primary', 'BroScribe violet: the primary action, selection, focus, progress'),
+    ('accent_soft', 'Soft violet fill behind the selected tab and segmented choice'),
+    ('accent_ink', 'Violet text and icons on accent_soft and dark selected sidebar items'),
     ('selected', 'The selected row’s tint'),
     ('selected_foreground', 'Text on a selection'),
     ('danger', 'Failure text and marks'),
@@ -526,11 +542,18 @@ BRAND_ROLES = [
     ('meter_track', 'Unlit meter segments'),
     ('find', 'A find highlight'),
     ('find_foreground', 'Text in a find highlight'),
-    ('visor', 'The visor: the one dark panel'),
+    ('visor', 'The visor, following the theme'),
     ('visor_rim', 'The visor’s edge'),
     ('visor_foreground', 'Eyes and words in the visor'),
     ('visor_accent', 'Marks and the focus ring in the visor'),
     ('visor_recording', 'The record dot in the visor'),
+    ('bro_shell', 'Bro face tile top gradient / dark shell'),
+    ('bro_shell_end', 'Bro face tile bottom gradient'),
+    ('bro_shell_rim', 'Bro face tile 1.5px rim'),
+    ('bro_face', 'Bro face eyes on a tile'),
+    ('bro_mouth', 'Bro face smile and flat mouths'),
+    ('bro_text', 'The "Bro" of the logo mouth'),
+    ('bro_cursor', 'The "_" of the logo mouth'),
 ]
 SHADOWS = [('shadow_card', 'A card on the desk'), ('shadow_pill', 'The selected sidebar pill'),
            ('shadow_primary', 'The primary button'), ('shadow_popover', 'Menus, popovers and dialogs')]

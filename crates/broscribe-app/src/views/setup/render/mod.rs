@@ -122,12 +122,12 @@ impl SetupAssistant {
             .when(matches!(step, Step::Welcome | Step::Ready), |heading| {
                 heading.text_role(TextRole::Display)
             });
-        let mascot = |art, size| {
+        let mascot = |art: gpui::Div| {
             div()
                 .id("setup-mascot")
                 .flex_none()
                 .debug_selector(|| "setup-mascot".into())
-                .child(kit::mascot(art, size))
+                .child(art)
         };
         let inner = kit::stack()
             .flex_none()
@@ -141,7 +141,10 @@ impl SetupAssistant {
                     .items_start()
                     .when(narrow, |landing| landing.flex_col())
                     .gap(if narrow { kit::SPACE_3 } else { kit::SPACE_6 })
-                    .child(mascot(assets::MASCOT_HERO, if narrow { 96. } else { 160. }))
+                    .child(mascot(kit::bro_logo(
+                        gpui::px(if narrow { 96. } else { 160. }),
+                        cx,
+                    )))
                     .child(
                         kit::stack()
                             .gap(kit::SPACE_3)
@@ -170,7 +173,10 @@ impl SetupAssistant {
                                 .child(heading),
                         )
                         .when(!narrow, |header| {
-                            header.child(mascot(assets::MASCOT_IDLE, 96.))
+                            header.child(mascot(
+                                kit::bro_face(kit::Face::Ready, gpui::px(96.), true, cx)
+                                    .debug_selector(|| "setup-ready-face".into()),
+                            ))
                         }),
                 )
                 .child(if matches!(step, Step::Languages | Step::Models) {

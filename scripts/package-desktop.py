@@ -211,7 +211,7 @@ def payload(release_dir: Path, notices_dir: Path, build: dict, linux: bool):
         for script in ("install.sh", "uninstall.sh"):
             files[script] = (SOURCE / script, 0o755)
         for name, size in ICONS.items():
-            image = "window-icon.png" if size == 128 else f"tray-idle-{size}.png"
+            image = "window-icon.png" if size == 128 else f"app-icon-{size}.png"
             files[name] = (BRAND / image, 0o644)
     return files
 

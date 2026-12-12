@@ -4,14 +4,16 @@ BroScribe's artwork, from the BroScribe design system (built on the Bros
 brand kit). Edit only `src/` and `color.css`; everything else here is
 generated.
 
-- `src/mascot-*.svg`, `src/tile-hero.svg`: the kit's mascot and app-icon
-  tile, with the shared ids made unique (`shell-fill`, `visor-fill`, so
-  resvg fills the shell and visor) and the ear-cup waveform on both cups.
-- `src/tile-glyph.svg`: the app-icon tile for 16–24 pixels, where the face
-  no longer reads: the waveform in the ear cups' violet (brand guide: the
-  glyph below 32 px, the face from 32 up).
-- `src/waveform.svg`, `src/status-*.svg`, `src/visor-smile.svg`: single-ink
-  glyphs the app paints in the text colour (`svg()` uses them as masks).
+- `src/mascot-*.svg`: the kit's mascot drawings.
+- `src/tile-hero.svg`, `src/tile-hero-dark.svg`: the Bro face `logo` tile
+  (light fading `#ffffff` → `#ede8fb` with `#dcd4f2` rim and dark eyes/text;
+  dark `#24212e` with `#3a3548` rim and `#be8fff` mouth), converted to paths
+  by `render_brand`.
+- `src/tile-glyph.svg`: the app-icon tile below 24 pixels, where the face
+  no longer reads: the waveform in brand violet on the Lavender tile (D29).
+- `src/waveform.svg`, `src/status-*.svg`, `src/visor-smile.svg`,
+  `src/visor-smile-wide.svg`: single-ink glyphs the app paints in the text
+  colour (`svg()` uses them as masks).
 - `src/menubar-*.svg`: the status item's glyphs (idle, recording, paused),
   black on transparent; every system's status icon comes from them.
 
@@ -30,10 +32,11 @@ It writes, from the same sources, each system's own format:
 | `windows/tray-<state>-<light\|dark>.ico` | Windows notification area, 16–48 px, dark ink for a light taskbar and light ink for a dark one |
 | `linux/broscribe-<state>-symbolic.svg` | Linux status item: symbolic icons (filled shapes in `currentColor`) that GTK and KDE panels paint in their own text colour |
 | `linux/tray-<state>-<size>.png` | Linux status item pixmaps for hosts that cannot load the symbolic name (22, 32, 44, 64 px): light ink in a dark ring |
-| `linux/window-icon.png` | the X11 window icon, 128 px |
+| `linux/app-icon-{22,32,64}.png` | Linux desktop-entry hicolor app icons (`22` px waveform tile; `32`/`64` px Bro face `logo` tile) |
+| `linux/window-icon.png`, `linux/window-icon-dark.png` | the X11 window icons (light and dark), 128 px |
 
-App icons use the waveform tile below 32 pixels and the hero tile from 32
-up. The square status icons centre each state's drawing at one scale for
+App icons use the waveform tile below 24 pixels and the Bro face `logo` tile from 24
+up (D29). The square status icons centre each state's drawing at one scale for
 all three states; the macOS menu-bar images share a 24×18-point canvas across
 all three states (with `menubar-idle.svg` centred and recording/paused
 leaving room for the dot or bars), so neighbouring icons never shift.
@@ -51,7 +54,8 @@ holds the roles gpui-component has no key for, read through `ui::brand`.
 `ui::brand`'s tests port `palette.py`'s checks over all four variants: body
 text 7:1, secondary text and state words 4.5:1, marks, edges and the focus
 ring 3:1, labels on every solid fill 4.5:1 at rest, under the pointer and
-pressed, and the danger, warning and success colours at least 20 apart (15
-under Increase Contrast) under protanopia, deuteranopia and tritanopia, with
-their soft fills at least 5 apart. `ui::theme`'s tests refuse unknown keys and
-check the same pairs through the theme keys the components read.
+pressed, and the danger, warning and success colours checked under
+protanopia, deuteranopia and tritanopia per variant (`light` ≥ 7.5 solid /
+≥ 2.0 soft; `light-more` ≥ 15 / ≥ 5; `dark` ≥ 20 / ≥ 4.0; `dark-more` ≥ 20 / ≥ 5).
+`ui::theme`'s tests refuse unknown keys and check the same pairs through
+the theme keys the components read.
