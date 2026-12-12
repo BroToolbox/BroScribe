@@ -786,9 +786,78 @@ pub enum AudioSource {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MeetingEditKind {
+    Rename,
+    AddTag,
+    RemoveTag,
+    MarkDone,
+    DropAction,
+    ReopenAction,
+    LineName,
+    Identification,
+    RemovedIdentification,
+    CantTell,
+    Restore,
+    SpeakerMerge,
+    SpeakerSeparation,
+    DifferentSpeakers,
+    EditTranscript,
+    RestoreOriginalText,
+    SplitLine,
+    KeepRecording,
+    StopKeeping,
+}
+
+impl MeetingEditKind {
+    pub(crate) const fn key(self) -> crate::i18n::Key {
+        use crate::i18n::Key;
+        match self {
+            Self::Rename => Key::MeetingEditRename,
+            Self::AddTag => Key::MeetingEditAddTag,
+            Self::RemoveTag => Key::MeetingEditRemoveTag,
+            Self::MarkDone => Key::MeetingEditMarkDone,
+            Self::DropAction => Key::MeetingEditDropAction,
+            Self::ReopenAction => Key::MeetingEditReopenAction,
+            Self::LineName => Key::MeetingEditLineName,
+            Self::Identification => Key::MeetingEditIdentification,
+            Self::RemovedIdentification => Key::MeetingEditRemovedIdentification,
+            Self::CantTell => Key::MeetingEditCantTell,
+            Self::Restore => Key::MeetingEditRestore,
+            Self::SpeakerMerge => Key::MeetingEditSpeakerMerge,
+            Self::SpeakerSeparation => Key::MeetingEditSpeakerSeparation,
+            Self::DifferentSpeakers => Key::MeetingEditDifferentSpeakers,
+            Self::EditTranscript => Key::MeetingEditEditTranscript,
+            Self::RestoreOriginalText => Key::MeetingEditRestoreOriginalText,
+            Self::SplitLine => Key::MeetingEditSplitLine,
+            Self::KeepRecording => Key::MeetingEditKeepRecording,
+            Self::StopKeeping => Key::MeetingEditStopKeeping,
+        }
+    }
+
+    pub(crate) fn label_in(self, locale: crate::i18n::Locale) -> &'static str {
+        crate::i18n::t_in(locale, self.key())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MenuReason {
+    Key(crate::i18n::Key),
+    Busy(&'static str),
+}
+
+impl MenuReason {
+    pub(crate) fn text_in(self, locale: crate::i18n::Locale) -> &'static str {
+        match self {
+            Self::Key(key) => crate::i18n::t_in(locale, key),
+            Self::Busy(wait) => wait,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct MeetingEditMenuStep {
     pub(crate) id: u64,
-    pub(crate) name: &'static str,
+    pub(crate) kind: MeetingEditKind,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -799,10 +868,10 @@ pub(crate) struct MeetingMenuState {
     pub(crate) playing: bool,
     has_lines: bool,
     summary: bool,
-    pub(crate) transcribe_block: Option<&'static str>,
-    pub(crate) name_voices_block: Option<&'static str>,
+    pub(crate) transcribe_block: Option<crate::i18n::Key>,
+    pub(crate) name_voices_block: Option<crate::i18n::Key>,
     pub(crate) recording_kept: bool,
-    pub(crate) recording_keep_reason: Option<&'static str>,
+    pub(crate) recording_keep_reason: Option<MenuReason>,
     has_neighbour: [bool; 2],
     pub(crate) undo: Option<MeetingEditMenuStep>,
     pub(crate) redo: Option<MeetingEditMenuStep>,
@@ -819,8 +888,8 @@ impl MeetingMenuState {
             playing: false,
             has_lines: true,
             summary: false,
-            transcribe_block: Some("This meeting is being processed"),
-            name_voices_block: Some("There are no voices waiting for names"),
+            transcribe_block: Some(crate::i18n::Key::MenuReasonMeetingProcessing),
+            name_voices_block: Some(crate::i18n::Key::MenuReasonNoVoicesWaiting),
             recording_kept: false,
             recording_keep_reason: None,
             has_neighbour: [false; 2],
@@ -834,43 +903,52 @@ impl MeetingMenuState {
 pub(crate) fn command_menu(
     state: Option<MeetingMenuState>,
     host: broscribe_platform::HostPlatform,
+    locale: crate::i18n::Locale,
 ) -> Vec<gpui::MenuItem> {
     // AppKit menu equivalents do not check GPUI's focused key context.
     // The menu actions have no bindings; the view owns the playback keys.
+    use crate::i18n::{Key, MenuKey, reveal_label_in, t_in, t_menu_in};
     use crate::menu::*;
     use gpui::MenuItem;
     let mac = has_global_menu_bar(host);
-    let words = |title, sentence| if mac { title } else { sentence };
     let audio = state.is_some_and(|state| state.audio);
     let summary = state.is_some_and(|state| state.summary);
     let mut items = vec![
-        MenuItem::action(crate::menu::RENAME_LABEL, RenameMeeting).disabled(state.is_none()),
-        MenuItem::action(words("Copy Transcript", "Copy transcript"), CopyTranscript)
-            .disabled(!state.is_some_and(|state| state.has_lines)),
+        MenuItem::action(t_in(locale, Key::MenuMeetingRename), RenameMeeting)
+            .disabled(state.is_none()),
         MenuItem::action(
-            words("Show Recording in Finder", host.reveal_label()),
+            t_menu_in(locale, MenuKey::MenuMeetingCopyTranscript, mac),
+            CopyTranscript,
+        )
+        .disabled(!state.is_some_and(|state| state.has_lines)),
+        MenuItem::action(
+            if mac {
+                t_in(locale, Key::MenuMeetingRevealMac)
+            } else {
+                reveal_label_in(locale, host)
+            },
             RevealRecording,
         )
         .disabled(!audio),
         MenuItem::separator(),
         MenuItem::action(
             if !mac {
-                "Play or pause"
+                t_in(locale, Key::MenuMeetingPlayOrPause)
             } else if state.is_some_and(|state| state.playing) {
-                "Pause"
+                t_in(locale, Key::RecordActionPause)
             } else {
-                "Play"
+                t_in(locale, Key::MenuMeetingPlay)
             },
             ToggleMeetingPlayback,
         )
         .disabled(!audio),
         MenuItem::action(
-            words("Back 15 Seconds", "Back 15 seconds"),
+            t_menu_in(locale, MenuKey::MenuMeetingBack15s, mac),
             BackFifteenSeconds,
         )
         .disabled(!audio),
         MenuItem::action(
-            words("Forward 15 Seconds", "Forward 15 seconds"),
+            t_menu_in(locale, MenuKey::MenuMeetingForward15s, mac),
             ForwardFifteenSeconds,
         )
         .disabled(!audio),
@@ -878,57 +956,62 @@ pub(crate) fn command_menu(
     ];
     items.extend([
         MenuItem::action(
-            words("Name Voices", crate::menu::NAME_VOICES_LABEL),
+            t_menu_in(locale, MenuKey::MenuMeetingNameVoices, mac),
             IdentifyMeetingVoices,
         )
         .disabled(state.is_none_or(|state| state.name_voices_block.is_some())),
         MenuItem::action(
-            if summary {
-                words("Regenerate Summary…", "Regenerate summary…")
-            } else {
-                words("Generate Summary…", "Generate summary…")
-            },
+            t_menu_in(
+                locale,
+                if summary {
+                    MenuKey::MenuMeetingRegenerateSummary
+                } else {
+                    MenuKey::MenuMeetingGenerateSummary
+                },
+                mac,
+            ),
             GenerateMeetingSummary,
         )
         .disabled(state.is_none()),
-        MenuItem::action(words("Copy Summary", "Copy summary"), CopyMeetingSummary)
-            .disabled(!summary),
         MenuItem::action(
-            words("Transcribe Again…", crate::menu::TRANSCRIBE_AGAIN_LABEL),
+            t_menu_in(locale, MenuKey::MenuMeetingCopySummary, mac),
+            CopyMeetingSummary,
+        )
+        .disabled(!summary),
+        MenuItem::action(
+            t_menu_in(locale, MenuKey::MenuMeetingTranscribeAgain, mac),
             RetranscribeMeeting,
         )
         .disabled(state.is_none_or(|state| state.transcribe_block.is_some())),
     ]);
-    let keep = if state.is_some_and(|state| state.recording_kept) {
-        MenuItem::action(
-            words(
-                "Stop Keeping This Recording",
-                recording_actions::keep_recording_label(true),
-            ),
-            KeepMeetingRecording,
-        )
-    } else {
-        MenuItem::action(
-            words(
-                "Keep This Recording",
-                recording_actions::keep_recording_label(false),
-            ),
-            KeepMeetingRecording,
-        )
-    };
+    let keep = MenuItem::action(
+        t_menu_in(
+            locale,
+            if state.is_some_and(|state| state.recording_kept) {
+                MenuKey::MenuMeetingStopKeepingRecording
+            } else {
+                MenuKey::MenuMeetingKeepRecording
+            },
+            mac,
+        ),
+        KeepMeetingRecording,
+    );
     items.push(keep.disabled(!state.is_some_and(|state| state.recording_keep_reason.is_none())));
     items.extend([
         MenuItem::separator(),
         MenuItem::action(
-            words("Previous Meeting", "Previous meeting"),
+            t_menu_in(locale, MenuKey::MenuMeetingPrevious, mac),
             PreviousMeeting,
         )
         .disabled(!state.is_some_and(|state| state.has_neighbour[0])),
-        MenuItem::action(words("Next Meeting", "Next meeting"), NextMeeting)
-            .disabled(!state.is_some_and(|state| state.has_neighbour[1])),
+        MenuItem::action(
+            t_menu_in(locale, MenuKey::MenuMeetingNext, mac),
+            NextMeeting,
+        )
+        .disabled(!state.is_some_and(|state| state.has_neighbour[1])),
         MenuItem::separator(),
         MenuItem::action(
-            words("Delete Meeting", crate::menu::DELETE_MEETING_LABEL),
+            t_menu_in(locale, MenuKey::MenuMeetingDelete, mac),
             DeleteMeeting,
         )
         .disabled(state.is_none()),
@@ -2559,23 +2642,25 @@ impl MeetingView {
         true
     }
 
-    fn transcribe_again_unavailable(&self, data: &MeetingData) -> Option<&'static str> {
+    fn transcribe_again_unavailable(&self, data: &MeetingData) -> Option<crate::i18n::Key> {
+        use crate::i18n::Key;
         if !matches!(data.audio, AudioSource::Available { .. }) {
-            return Some("An available recording is required");
+            return Some(Key::MenuReasonRecordingRequired);
         }
         match data.processing_job {
-            Some(header::HeaderJob::Running) => Some("This meeting is being processed"),
-            Some(header::HeaderJob::Waiting(_)) => Some("This meeting is waiting to be processed"),
-            None if self.busy.is_some() => Some("Another meeting action is in progress"),
+            Some(header::HeaderJob::Running) => Some(Key::MenuReasonMeetingProcessing),
+            Some(header::HeaderJob::Waiting(_)) => Some(Key::MenuReasonMeetingWaiting),
+            None if self.busy.is_some() => Some(Key::MenuReasonMeetingBusy),
             None => None,
         }
     }
 
-    fn name_voices_unavailable(data: &MeetingData) -> Option<&'static str> {
+    fn name_voices_unavailable(data: &MeetingData) -> Option<crate::i18n::Key> {
+        use crate::i18n::Key;
         match &data.voice_review {
             Ok(review) if !review.needs_names.is_empty() => None,
-            Ok(_) => Some("There are no voices waiting for names"),
-            Err(_) => Some("Couldn’t check which voices need names"),
+            Ok(_) => Some(Key::MenuReasonNoVoicesWaiting),
+            Err(_) => Some(Key::MenuReasonVoicesCheckFailed),
         }
     }
 
@@ -4313,15 +4398,19 @@ impl MeetingView {
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
         let replay = self.undo_edits.last().filter(|step| {
-            step.target == target && matches!(step.name, "Identification" | "Line Name")
+            step.target == target
+                && matches!(
+                    step.kind,
+                    MeetingEditKind::Identification | MeetingEditKind::LineName
+                )
         });
         if self.busy.is_none()
             && self.last_edit.as_ref() == Some(&target)
             && let Some(step) = replay
             && let Some(Notice::Info(text)) = self.edit_status.get(&target)
-            && (step.name == "Identification" || text.starts_with("Named "))
+            && (step.kind == MeetingEditKind::Identification || text.starts_with("Named "))
         {
-            let name = step.name;
+            let kind = step.kind;
             let undo = button(
                 "naming-undo",
                 "Undo",
@@ -4331,7 +4420,7 @@ impl MeetingView {
                     if this
                         .undo_edits
                         .last()
-                        .is_some_and(|step| step.target == target && step.name == name)
+                        .is_some_and(|step| step.target == target && step.kind == kind)
                     {
                         this.replay_edit(false, window, cx);
                     }
@@ -4339,7 +4428,7 @@ impl MeetingView {
             )
             .small()
             .outline()
-            .accessibility_label(format!("Undo {name}"));
+            .accessibility_label(format!("Undo {}", kind.label_in(crate::i18n::Locale::EnUs)));
             return Some(crate::ui::naming_popover::named_status(
                 id,
                 text.clone(),
@@ -4685,7 +4774,7 @@ impl MeetingView {
                     if let Some(generation) = picker_generation {
                         view.finish_speaker_naming(speaker_id, generation, window, cx);
                     }
-                    view.remember_identity(history_target, "Identification", edit);
+                    view.remember_identity(history_target, MeetingEditKind::Identification, edit);
                     let message = view.named_speaker_message(&naming);
                     view.state
                         .update(cx, |s, cx| s.recheck_requested(naming.learning, cx));
@@ -4880,7 +4969,7 @@ impl MeetingView {
                 Ok((outcome, after_name, edit)) => {
                     view.remember_identity(
                         EditTarget::Speaker(speaker_id),
-                        "Removed identification",
+                        MeetingEditKind::RemovedIdentification,
                         edit,
                     );
                     view.state.update(cx, |s, cx| {
@@ -5017,7 +5106,11 @@ impl MeetingView {
                 speaker,
                 fence: fence.clone(),
             },
-            if dismissed { "Can’t Tell" } else { "Restore" },
+            if dismissed {
+                MeetingEditKind::CantTell
+            } else {
+                MeetingEditKind::Restore
+            },
             action,
             window,
             cx,
@@ -5100,10 +5193,10 @@ impl MeetingView {
         self.end_naming(cx);
         let id = self.meeting_id.clone();
         let (model, thresholds) = self.model_and_thresholds(cx);
-        let name = match change {
-            GroupingChange::Merge { .. } => "Speaker Merge",
-            GroupingChange::Unmerge { .. } => "Speaker Separation",
-            GroupingChange::NotSame { .. } => "Different Speakers",
+        let kind = match change {
+            GroupingChange::Merge { .. } => MeetingEditKind::SpeakerMerge,
+            GroupingChange::Unmerge { .. } => MeetingEditKind::SpeakerSeparation,
+            GroupingChange::NotSame { .. } => MeetingEditKind::DifferentSpeakers,
         };
         let history_target = target.clone();
         self.run_write_then(
@@ -5147,7 +5240,7 @@ impl MeetingView {
             },
             move |view, result, _, cx| match result {
                 Ok(((text, refresh), edit)) => {
-                    view.remember_identity(history_target, name, edit);
+                    view.remember_identity(history_target, kind, edit);
                     if refresh {
                         view.state.update(cx, |state, cx| state.kick_jobs(cx));
                     }
@@ -5200,7 +5293,11 @@ impl MeetingView {
         self.run_reversible_write(
             EditTarget::Tags,
             history::Scope::Tags,
-            if adding { "Add Tag" } else { "Remove Tag" },
+            if adding {
+                MeetingEditKind::AddTag
+            } else {
+                MeetingEditKind::RemoveTag
+            },
             wait,
             window,
             cx,
@@ -5250,9 +5347,9 @@ impl MeetingView {
             EditTarget::Action(action.clone()),
             history::Scope::Action(action.clone()),
             match status {
-                ActionStatus::Done => "Mark Done",
-                ActionStatus::Dropped => "Drop Action",
-                ActionStatus::Open => "Reopen Action",
+                ActionStatus::Done => MeetingEditKind::MarkDone,
+                ActionStatus::Dropped => MeetingEditKind::DropAction,
+                ActionStatus::Open => MeetingEditKind::ReopenAction,
             },
             "Wait until the action item is saved.",
             window,
@@ -5470,7 +5567,7 @@ impl MeetingView {
         self.run_reversible_write(
             EditTarget::Title,
             history::Scope::Title,
-            "Rename",
+            MeetingEditKind::Rename,
             "Wait until the title is saved.",
             window,
             cx,
@@ -6044,7 +6141,7 @@ impl MeetingView {
                 fingerprints: fingerprints.clone(),
                 fence: fence.clone(),
             },
-            "Line Name",
+            MeetingEditKind::LineName,
             "Wait until the line is named.",
             window,
             cx,
@@ -13305,7 +13402,7 @@ mod lane_tests {
                 view.run_reversible_write(
                     EditTarget::Tags,
                     history::Scope::Tags,
-                    "Add Tag",
+                    MeetingEditKind::AddTag,
                     "Saving…",
                     window,
                     cx,
@@ -13350,7 +13447,10 @@ mod lane_tests {
         assert!(tags().iter().any(|tag| tag == "Outline"));
         window
             .update(cx, |view, window, cx| {
-                assert_eq!(view.menu_state(cx).unwrap().undo.unwrap().name, "Add Tag");
+                assert_eq!(
+                    view.menu_state(cx).unwrap().undo.unwrap().kind,
+                    MeetingEditKind::AddTag
+                );
                 view.replay_edit(false, window, cx);
             })
             .unwrap();
@@ -13358,7 +13458,10 @@ mod lane_tests {
         assert!(!tags().iter().any(|tag| tag == "Outline"));
         window
             .update(cx, |view, window, cx| {
-                assert_eq!(view.menu_state(cx).unwrap().redo.unwrap().name, "Add Tag");
+                assert_eq!(
+                    view.menu_state(cx).unwrap().redo.unwrap().kind,
+                    MeetingEditKind::AddTag
+                );
                 view.replay_edit(true, window, cx);
             })
             .unwrap();
@@ -14022,15 +14125,17 @@ mod lane_tests {
     #[test]
     fn meeting_menu_tracks_availability_and_playback() {
         let entries = |state| {
-            command_menu(state, broscribe_platform::HostPlatform::MacOs)
-                .into_iter()
-                .filter_map(|item| match item {
-                    gpui::MenuItem::Action { name, disabled, .. } => {
-                        Some((name.to_string(), disabled))
-                    }
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
+            command_menu(
+                state,
+                broscribe_platform::HostPlatform::MacOs,
+                crate::i18n::Locale::EnUs,
+            )
+            .into_iter()
+            .filter_map(|item| match item {
+                gpui::MenuItem::Action { name, disabled, .. } => Some((name.to_string(), disabled)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
         };
         assert!(entries(None).iter().all(|(_, disabled)| *disabled));
         let named = MeetingMenuState {
@@ -14041,7 +14146,7 @@ mod lane_tests {
             has_lines: true,
             summary: true,
             transcribe_block: None,
-            name_voices_block: Some("There are no voices waiting for names"),
+            name_voices_block: Some(crate::i18n::Key::MenuReasonNoVoicesWaiting),
             recording_kept: false,
             recording_keep_reason: None,
             has_neighbour: [false, false],

@@ -67,6 +67,7 @@ pub(super) type Feedback = Vec<(StatusKind, String)>;
 pub(super) struct Maintenance {
     pub(super) busy: BTreeSet<Operation>,
     pub(super) feedback: BTreeMap<Operation, Feedback>,
+    pub(super) agent_feedback: BTreeMap<Operation, Vec<AgentFeedback>>,
     pub(super) agent: Option<AgentStatusSnapshot>,
     focus: BTreeMap<Operation, FocusHandle>,
     pub(super) repair_scopes: BTreeSet<RepairScope>,
@@ -248,7 +249,7 @@ fn activity_outcome(operation: Operation, report: &Value) -> Option<MaintenanceO
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum AgentStatusSnapshot {
     Ready(String),
     Starting,
@@ -279,24 +280,117 @@ impl AgentStatusSnapshot {
         }
     }
 
-    pub(super) fn feedback(&self) -> (StatusKind, String) {
+    pub(super) fn feedback_in(&self, locale: crate::i18n::Locale) -> (StatusKind, String) {
+        use crate::i18n::{Key, fmt_in, t_in};
         match self {
-            Self::Ready(version) => (StatusKind::Done, format!("Running · version {version}")),
-            Self::Starting => (StatusKind::Pending, "BroScribe Agent is starting.".into()),
-            Self::Maintenance => (StatusKind::Attention, "Running in maintenance mode.".into()),
+            Self::Ready(version) => (
+                StatusKind::Done,
+                fmt_in(
+                    locale,
+                    Key::SettingsAgentStatusRunning,
+                    &[("version", version)],
+                ),
+            ),
+            Self::Starting => (
+                StatusKind::Pending,
+                t_in(locale, Key::SettingsAgentStatusStarting).to_owned(),
+            ),
+            Self::Maintenance => (
+                StatusKind::Attention,
+                t_in(locale, Key::SettingsAgentStatusMaintenance).to_owned(),
+            ),
             Self::Unreachable => (
                 StatusKind::Attention,
-                "BroScribe Agent could not be reached.".into(),
+                t_in(locale, Key::SettingsAgentStatusUnreachable).to_owned(),
             ),
             Self::Stopped => (
                 StatusKind::Attention,
-                "Stopped. Recording and transcription wait until BroScribe Agent runs.".into(),
+                t_in(locale, Key::SettingsAgentStatusStopped).to_owned(),
+            ),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum AgentFailureCause {
+    UnexpectedAnswer,
+    Detail(String),
+}
+
+impl AgentFailureCause {
+    pub(super) fn text_in(&self, locale: crate::i18n::Locale) -> &str {
+        match self {
+            Self::UnexpectedAnswer => {
+                crate::i18n::t_in(locale, crate::i18n::Key::CommonCommandUnexpectedAnswer)
+            }
+            Self::Detail(detail) => detail.as_str(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum AgentFeedback {
+    Working(Operation),
+    Snapshot(AgentStatusSnapshot),
+    Stopped,
+    Failed {
+        operation: Operation,
+        cause: AgentFailureCause,
+    },
+}
+
+impl AgentFeedback {
+    pub(super) fn render_in(&self, locale: crate::i18n::Locale) -> (StatusKind, String) {
+        use crate::i18n::t_in;
+        match self {
+            Self::Working(op) => (
+                StatusKind::Pending,
+                t_in(locale, op.agent_working_key()).to_owned(),
+            ),
+            Self::Snapshot(state) => state.feedback_in(locale),
+            Self::Stopped => (
+                StatusKind::Done,
+                t_in(locale, crate::i18n::Key::SettingsAgentStoppedFeedback).to_owned(),
+            ),
+            Self::Failed { operation, cause } => (
+                StatusKind::Failed,
+                failure_text(
+                    t_in(locale, operation.agent_failed_key()),
+                    cause.text_in(locale),
+                    "",
+                ),
             ),
         }
     }
 }
 
 impl Operation {
+    pub(super) fn is_agent(self) -> bool {
+        matches!(self, AgentStatus | AgentStart | AgentRestart | AgentStop)
+    }
+
+    pub(super) fn agent_working_key(self) -> crate::i18n::Key {
+        use crate::i18n::Key;
+        match self {
+            AgentStatus => Key::SettingsAgentWorkingStatus,
+            AgentStart => Key::SettingsAgentWorkingStart,
+            AgentRestart => Key::SettingsAgentWorkingRestart,
+            AgentStop => Key::SettingsAgentWorkingStop,
+            _ => unreachable!("non-agent operation in agent_working_key"),
+        }
+    }
+
+    pub(super) fn agent_failed_key(self) -> crate::i18n::Key {
+        use crate::i18n::Key;
+        match self {
+            AgentStatus => Key::SettingsAgentFailedStatus,
+            AgentStart => Key::SettingsAgentFailedStart,
+            AgentRestart => Key::SettingsAgentFailedRestart,
+            AgentStop => Key::SettingsAgentFailedStop,
+            _ => unreachable!("non-agent operation in agent_failed_key"),
+        }
+    }
+
     pub(super) fn id(self) -> &'static str {
         match self {
             AgentStatus => "settings-agent-status",
@@ -501,6 +595,48 @@ fn confirmation(title: &str, action: &str, irreversible: bool) -> kit::ConfirmSp
     );
     spec.irreversible = irreversible;
     spec.primary_action = !irreversible;
+    spec
+}
+
+pub(super) fn agent_confirm_spec(
+    restarting: bool,
+    locale: crate::i18n::Locale,
+) -> kit::ConfirmSpec {
+    use crate::i18n::{Key, t_in};
+    let (title_key, action_key, changes_key) = if restarting {
+        (
+            Key::SettingsAgentConfirmRestartTitle,
+            Key::SettingsAgentRestart,
+            Key::SettingsAgentConfirmRestartChanges,
+        )
+    } else {
+        (
+            Key::SettingsAgentConfirmStopTitle,
+            Key::SettingsAgentStop,
+            Key::SettingsAgentConfirmStopChanges,
+        )
+    };
+    let mut spec = kit::ConfirmSpec::new(
+        kit::confirm_line("settings-operation-title", t_in(locale, title_key)),
+        "settings-operation-confirm",
+        "settings-operation-footer",
+        "settings-operation-cancel",
+        kit::confirm_line("settings-operation-accept", t_in(locale, action_key)),
+    );
+    spec.irreversible = false;
+    spec.primary_action = true;
+    spec.changes.push(kit::confirm_line(
+        "settings-agent-changes",
+        t_in(locale, changes_key),
+    ));
+    spec.stays.push(kit::confirm_line(
+        "settings-agent-stays",
+        t_in(locale, Key::SettingsAgentConfirmStays),
+    ));
+    spec.caveat = Some(kit::confirm_line(
+        "settings-agent-fence",
+        t_in(locale, Key::SettingsAgentConfirmCaveat),
+    ));
     spec
 }
 
@@ -898,28 +1034,10 @@ fn preview_spec(request: &Request, answer: &Value) -> Result<kit::ConfirmSpec, S
             }
             spec
         }
-        Request::AgentRestart | Request::AgentStop => {
-            let restarting = matches!(request, Request::AgentRestart);
-            let mut spec = if restarting {
-                confirmation("Restart BroScribe Agent?", "Restart agent", false)
-            } else {
-                confirmation("Stop BroScribe Agent?", "Stop agent", false)
-            };
-            spec.changes.push(line("settings-agent-changes", if restarting {
-                "BroScribe Agent stops and starts again. Recording and transcription wait for it to return."
-            } else {
-                "Recording and transcription wait until BroScribe Agent runs again."
-            }));
-            spec.stays.push(line(
-                "settings-agent-stays",
-                "Saved meetings, recordings, and queued jobs.",
-            ));
-            spec.caveat = Some(line(
-                "settings-agent-fence",
-                "BroScribe Agent checks for active recording and processing before it stops.",
-            ));
-            spec
-        }
+        Request::AgentRestart | Request::AgentStop => agent_confirm_spec(
+            matches!(request, Request::AgentRestart),
+            crate::i18n::Locale::EnUs,
+        ),
         Request::Summarise => {
             let mut spec = confirmation("Summarise meetings in bulk?", "Summarise meetings", true);
             require_dry_run(answer)?;
@@ -1158,11 +1276,22 @@ impl SettingsView {
                 StatusKind::Attention,
             ));
         }
+        let agent_restart = match &request {
+            Request::AgentRestart => Some(true),
+            Request::AgentStop => Some(false),
+            _ => None,
+        };
         kit::confirm_dialog(
             opener,
             window,
             cx,
-            move |_| Some(spec.clone()),
+            move |cx| {
+                if let Some(restarting) = agent_restart {
+                    Some(agent_confirm_spec(restarting, crate::i18n::locale(cx)))
+                } else {
+                    Some(spec.clone())
+                }
+            },
             |_, _| true,
             move |window, cx| {
                 let _ = view.update(cx, |this, cx| {
@@ -1205,7 +1334,7 @@ impl SettingsView {
         }
         if matches!(operation, AgentStart | AgentRestart | AgentStop) {
             self.maintenance
-                .feedback
+                .agent_feedback
                 .retain(|op, _| !matches!(op, AgentStart | AgentRestart | AgentStop));
         }
         cx.update_default_global::<RunningMaintenance, _>(|running, _| running.0.insert(operation));
@@ -1216,10 +1345,16 @@ impl SettingsView {
                 feed.set_local_items(operation.id(), vec![item.clone()], cx)
             });
         }
-        self.maintenance.feedback.insert(
-            operation,
-            vec![(StatusKind::Pending, operation.working().into())],
-        );
+        if operation.is_agent() {
+            self.maintenance
+                .agent_feedback
+                .insert(operation, vec![AgentFeedback::Working(operation)]);
+        } else {
+            self.maintenance.feedback.insert(
+                operation,
+                vec![(StatusKind::Pending, operation.working().into())],
+            );
+        }
         self.maintenance.retention_details.remove(&operation);
         cx.notify();
         let runner = self.state.read(cx).cli().clone();
@@ -1319,25 +1454,32 @@ impl SettingsView {
                 }
             });
             let _ = this.update(cx, |this, cx| {
-                let result = answer
-                    .map_err(maintenance_error)
-                    .and_then(|value| this.maintenance_result(&request, &value, cx));
-                match result {
-                    Ok(feedback) => {
-                        this.maintenance.feedback.insert(operation, feedback);
-                        if let Some(details) = details {
-                            this.maintenance
-                                .retention_details
-                                .insert(operation, details);
+                if operation.is_agent() {
+                    this.apply_agent_maintenance_outcome(&request, answer);
+                } else {
+                    let result = answer
+                        .map_err(maintenance_error)
+                        .and_then(|value| this.maintenance_result(&request, &value, cx));
+                    match result {
+                        Ok(feedback) => {
+                            this.maintenance.feedback.insert(operation, feedback);
+                            if let Some(details) = details {
+                                this.maintenance
+                                    .retention_details
+                                    .insert(operation, details);
+                            }
+                            if operation == Retention
+                                && this.window_page == Some(SettingsPage::Storage)
+                            {
+                                this.retention_result_scroll.set_offset(gpui::point(
+                                    gpui::Pixels::ZERO,
+                                    gpui::Pixels::ZERO,
+                                ));
+                                this.maintenance.reveal_retention_receipt = true;
+                            }
                         }
-                        if operation == Retention && this.window_page == Some(SettingsPage::Storage)
-                        {
-                            this.retention_result_scroll
-                                .set_offset(gpui::point(gpui::Pixels::ZERO, gpui::Pixels::ZERO));
-                            this.maintenance.reveal_retention_receipt = true;
-                        }
+                        Err(reason) => this.maintenance_failed(operation, reason, cx),
                     }
-                    Err(reason) => this.maintenance_failed(operation, reason, cx),
                 }
                 if matches!(operation, AgentRestart | AgentStart | AgentStop) {
                     // A failed lifecycle command may have changed the process.
@@ -1356,6 +1498,67 @@ impl SettingsView {
             });
         })
         .detach();
+    }
+
+    fn apply_agent_maintenance_outcome(
+        &mut self,
+        request: &Request,
+        answer: std::result::Result<Value, CliError>,
+    ) {
+        let operation = request.operation();
+        let value = match answer {
+            Ok(value) => value,
+            Err(error) => {
+                self.agent_maintenance_failed(
+                    operation,
+                    AgentFailureCause::Detail(maintenance_error(error)),
+                );
+                return;
+            }
+        };
+        match request {
+            Request::AgentStatus => match AgentStatusSnapshot::from_cli(&value) {
+                Some(state) => {
+                    self.maintenance.agent = Some(state);
+                    self.maintenance.agent_feedback.remove(&AgentStatus);
+                }
+                None => {
+                    self.agent_maintenance_failed(AgentStatus, AgentFailureCause::UnexpectedAnswer)
+                }
+            },
+            Request::AgentStart | Request::AgentRestart => {
+                match AgentStatusSnapshot::from_cli(&value) {
+                    Some(state) => {
+                        self.maintenance.agent = Some(state.clone());
+                        self.maintenance
+                            .agent_feedback
+                            .insert(operation, vec![AgentFeedback::Snapshot(state)]);
+                    }
+                    None => self
+                        .agent_maintenance_failed(operation, AgentFailureCause::UnexpectedAnswer),
+                }
+            }
+            Request::AgentStop => {
+                if value["running"].as_bool() == Some(false) {
+                    self.maintenance.agent = Some(AgentStatusSnapshot::Stopped);
+                    self.maintenance
+                        .agent_feedback
+                        .insert(AgentStop, vec![AgentFeedback::Stopped]);
+                } else {
+                    self.agent_maintenance_failed(AgentStop, AgentFailureCause::UnexpectedAnswer);
+                }
+            }
+            _ => unreachable!("non-agent request in apply_agent_maintenance_outcome"),
+        }
+    }
+
+    fn agent_maintenance_failed(&mut self, operation: Operation, cause: AgentFailureCause) {
+        if operation == AgentStatus {
+            self.maintenance.agent = None;
+        }
+        self.maintenance
+            .agent_feedback
+            .insert(operation, vec![AgentFeedback::Failed { operation, cause }]);
     }
 
     fn maintenance_failed(&mut self, operation: Operation, reason: String, cx: &mut Context<Self>) {
@@ -1379,22 +1582,6 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> Result<Feedback, String> {
         let (kind, words) = match request {
-            Request::AgentStatus => {
-                self.maintenance.agent =
-                    Some(AgentStatusSnapshot::from_cli(value).ok_or_else(missing_answer)?);
-                return Ok(Vec::new());
-            }
-            Request::AgentStart | Request::AgentRestart => {
-                let state = AgentStatusSnapshot::from_cli(value).ok_or_else(missing_answer)?;
-                let result = state.feedback();
-                self.maintenance.agent = Some(state);
-                result
-            }
-            Request::AgentStop if value["running"].as_bool() == Some(false) => {
-                self.maintenance.agent = Some(AgentStatusSnapshot::Stopped);
-                (StatusKind::Done, "BroScribe Agent stopped.".into())
-            }
-            Request::AgentStop => return Err(missing_answer()),
             Request::Doctor => return doctor_feedback(value).ok_or_else(missing_answer),
             Request::LibraryCheck => return library_feedback(value).ok_or_else(missing_answer),
             Request::Recheck => recheck_feedback(value).ok_or_else(missing_answer)?,
@@ -1418,6 +1605,12 @@ impl SettingsView {
                 let report = serde_json::to_string_pretty(value).map_err(|_| missing_answer())?;
                 cx.write_to_clipboard(ClipboardItem::new_string(report));
                 (StatusKind::Done, "Diagnostics copied.".into())
+            }
+            Request::AgentStatus
+            | Request::AgentStart
+            | Request::AgentRestart
+            | Request::AgentStop => {
+                unreachable!("agent requests use apply_agent_maintenance_outcome")
             }
         };
         let mut feedback = vec![(kind, words)];

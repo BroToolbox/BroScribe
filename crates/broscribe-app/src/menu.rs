@@ -22,6 +22,7 @@ use gpui::{
 };
 
 use crate::daemon::DaemonClient;
+use crate::i18n::{self, Key, Locale, MenuKey, PluralKey};
 use crate::launch::{AgentStartStatus, AgentStarter};
 use crate::notify::{NotificationEvent, NotificationHost};
 use crate::state::{AppEvent, AppState};
@@ -48,41 +49,41 @@ impl DockRecording {
         }
     }
 
-    fn items(self) -> impl Iterator<Item = DockItem> {
+    fn items(self, locale: Locale) -> impl Iterator<Item = DockItem> {
         let recording = match self {
             Self::Unavailable => None,
             Self::Idle(generation) => Some(DockItem {
                 command: DockCommand::StartRecording(generation),
-                label: "Start recording",
+                label: i18n::t_in(locale, Key::RecordButtonStart),
             }),
             Self::Active(generation) => Some(DockItem {
                 command: DockCommand::StopRecording(generation),
-                label: "Stop and save recording",
+                label: i18n::t_menu_in(locale, MenuKey::MenuRecordingStopAndSave, false),
             }),
         };
         recording.into_iter().chain([
             DockItem {
                 command: DockCommand::ShowRecordingControls,
-                label: "Show recording controls",
+                label: i18n::t_menu_in(locale, MenuKey::MenuRecordingShowControls, false),
             },
             DockItem {
                 command: DockCommand::ReviewQueue,
-                label: "Review",
+                label: i18n::t_in(locale, Key::NavReview),
             },
         ])
     }
 }
 
 #[derive(Default)]
-struct DockMenu(Option<DockRecording>);
+struct DockMenu(Option<(Locale, DockRecording)>);
 
 impl DockMenu {
-    fn update(&mut self, state: DockRecording) -> Option<Vec<DockItem>> {
-        if self.0 == Some(state) {
+    fn update(&mut self, locale: Locale, state: DockRecording) -> Option<Vec<DockItem>> {
+        if self.0 == Some((locale, state)) {
             return None;
         }
-        self.0 = Some(state);
-        Some(state.items().collect())
+        self.0 = Some((locale, state));
+        Some(state.items(locale).collect())
     }
 }
 
@@ -110,19 +111,30 @@ pub fn install_dock_menu(
             .detach();
         tx
     });
-    let mut menu = DockMenu::default();
-    let mut update = move |daemon: &DaemonClient, cx: &App| {
-        let Some(items) = menu.update(DockRecording::from_agent(daemon)) else {
-            return;
-        };
-        if let Some(tx) = &jump_updates {
-            let _ = tx.unbounded_send(items);
-        } else {
-            cx.set_dock_menu(dock_actions(items));
+    let menu = Rc::new(RefCell::new(DockMenu::default()));
+    let update = {
+        let menu = menu.clone();
+        let jump_updates = jump_updates.clone();
+        move |daemon: &DaemonClient, cx: &App| {
+            let Some(items) = menu
+                .borrow_mut()
+                .update(i18n::locale(cx), DockRecording::from_agent(daemon))
+            else {
+                return;
+            };
+            if let Some(tx) = &jump_updates {
+                let _ = tx.unbounded_send(items);
+            } else {
+                cx.set_dock_menu(dock_actions(items));
+            }
         }
     };
     update(daemon.read(cx), cx);
-    cx.observe(daemon, move |daemon, cx| update(daemon.read(cx), cx))
+    let update_daemon = update.clone();
+    cx.observe(daemon, move |daemon, cx| update_daemon(daemon.read(cx), cx))
+        .detach();
+    let daemon = daemon.clone();
+    cx.observe_global::<i18n::ActiveLocale>(move |cx| update(daemon.read(cx), cx))
         .detach();
 }
 
@@ -144,13 +156,6 @@ fn dock_actions(items: Vec<DockItem>) -> Vec<MenuItem> {
 struct DockRecordingSelection(DockCommand);
 
 pub const TITLE: &str = "BroScribe";
-pub(crate) const SETTINGS_LABEL: &str = "Settings";
-pub(crate) const SETUP_ASSISTANT_LABEL: &str = "Setup assistant";
-pub(crate) const DIAGNOSTICS_LABEL: &str = "Diagnostics";
-pub(crate) const RENAME_LABEL: &str = "Rename";
-pub(crate) const NAME_VOICES_LABEL: &str = "Name voices";
-pub(crate) const DELETE_MEETING_LABEL: &str = "Delete meeting";
-pub(crate) const TRANSCRIBE_AGAIN_LABEL: &str = "Transcribe again…";
 
 pub(crate) fn has_copyable_selection(window: &mut Window, cx: &mut App) -> bool {
     use gpui::component::{Root, input::AnyInputState};
@@ -202,6 +207,37 @@ const TRAY_GROUPS: &[&[TrayItem]] = &[
     ],
     &[TrayItem::Quit],
 ];
+
+#[derive(Clone, Copy)]
+enum PromptAction {
+    Record,
+    Ignore,
+}
+
+impl PromptAction {
+    const ALL: [Self; 2] = [Self::Record, Self::Ignore];
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Record => "record",
+            Self::Ignore => "ignore",
+        }
+    }
+
+    const fn tray_key(self) -> Key {
+        match self {
+            Self::Record => Key::TrayPromptRecord,
+            Self::Ignore => Key::TrayPromptIgnore,
+        }
+    }
+
+    const fn menu_key(self) -> Key {
+        match self {
+            Self::Record => Key::MenuPromptRecord,
+            Self::Ignore => Key::MenuPromptIgnore,
+        }
+    }
+}
 
 impl TrayItem {
     fn id(&self) -> String {
@@ -278,54 +314,62 @@ impl UpdateMenu {
         matches!(self, Self::Finish(_) | Self::Recover)
     }
 
-    pub(crate) fn label(&self, mac: bool, tray: bool) -> Option<String> {
+    pub(crate) fn label_in(&self, locale: Locale, mac: bool, tray: bool) -> Option<String> {
         Some(match self {
             Self::Check if tray => return None,
-            Self::Check => menu_copy(mac, "Check for Updates", "Check for updates").into(),
+            Self::Check => i18n::t_menu_in(locale, MenuKey::MenuUpdateCheck, mac).into(),
             Self::Available(version) => {
-                let label = menu_copy(mac, "Update Available", "Update available");
+                let label = i18n::t_menu_in(locale, MenuKey::MenuUpdateAvailable, mac);
                 if mac && !tray {
                     label.to_string()
                 } else {
                     format!("{label} · {version}")
                 }
             }
-            Self::Finish(version) if tray => format!("Keep BroScribe {version}"),
+            Self::Finish(version) if tray => {
+                i18n::fmt_in(locale, Key::TrayUpdateKeepVersion, &[("version", version)])
+            }
             Self::Finish(_) | Self::Recover => {
-                menu_copy(mac, "Finish Updating", "Finish updating").into()
+                i18n::t_menu_in(locale, MenuKey::MenuUpdateFinish, mac).into()
             }
         })
     }
-}
 
-fn menu_copy(mac: bool, title_case: &'static str, sentence_case: &'static str) -> &'static str {
-    if mac { title_case } else { sentence_case }
-}
-
-fn controls_label(mac: bool) -> &'static str {
-    menu_copy(mac, "Show Recording Controls", "Show recording controls")
-}
-
-fn pause_label(recording: Option<RecordingStatus>, mac: bool) -> &'static str {
-    if recording == Some(RecordingStatus::Paused) {
-        menu_copy(mac, "Resume Recording", "Resume recording")
-    } else {
-        menu_copy(mac, "Pause Recording", "Pause recording")
+    #[cfg(test)]
+    pub(crate) fn label(&self, mac: bool, tray: bool) -> Option<String> {
+        self.label_in(Locale::EnUs, mac, tray)
     }
 }
 
-fn agent_label(status: Option<&AgentStartStatus>, mac: bool) -> String {
+fn controls_label(locale: Locale, mac: bool) -> &'static str {
+    i18n::t_menu_in(locale, MenuKey::MenuRecordingShowControls, mac)
+}
+
+fn pause_label(locale: Locale, recording: Option<RecordingStatus>, mac: bool) -> &'static str {
+    i18n::t_menu_in(
+        locale,
+        if recording == Some(RecordingStatus::Paused) {
+            MenuKey::MenuRecordingResume
+        } else {
+            MenuKey::MenuRecordingPause
+        },
+        mac,
+    )
+}
+
+fn agent_label(locale: Locale, status: Option<&AgentStartStatus>, mac: bool) -> String {
     let status = status.unwrap_or(&AgentStartStatus::Idle);
     status
         .recovery()
-        .map(|action| action.label(mac).to_owned())
-        .or_else(|| status.message())
+        .map(|action| action.label_in(locale, mac).to_owned())
+        .or_else(|| status.message_in(locale))
         .unwrap_or_default()
 }
 
 #[derive(Default)]
 struct TrayMenu<'a> {
     mac: bool,
+    locale: Locale,
     reviews: Option<usize>,
     recording: Option<RecordingStatus>,
     recording_name: Option<&'a str>,
@@ -341,6 +385,7 @@ struct TrayMenu<'a> {
 fn recording_menu(state: TrayMenu<'_>) -> Vec<MenuItemSpec> {
     let TrayMenu {
         mac,
+        locale,
         reviews,
         recording,
         recording_name,
@@ -353,13 +398,25 @@ fn recording_menu(state: TrayMenu<'_>) -> Vec<MenuItemSpec> {
         update,
     } = state;
     let mut caption = match (agent, recording, &update) {
-        (_, None, UpdateMenu::Finish(_)) => "Recording off until the update is kept".into(),
-        (_, None, UpdateMenu::Recover) => "Recording off until update recovery finishes".into(),
-        (Some(status @ AgentStartStatus::Connecting), _, _) => status.message().unwrap_or_default(),
-        (Some(_), _, _) => AgentStartStatus::Idle.message().unwrap_or_default(),
-        (None, Some(RecordingStatus::Recording), _) => "Recording".into(),
-        (None, Some(RecordingStatus::Paused), _) => "Paused".into(),
-        (None, None, _) => "Not recording".into(),
+        (_, None, UpdateMenu::Finish(_)) => {
+            i18n::t_in(locale, Key::TrayStatusUpdateHeld).to_owned()
+        }
+        (_, None, UpdateMenu::Recover) => {
+            i18n::t_in(locale, Key::TrayStatusUpdateRecover).to_owned()
+        }
+        (Some(status @ AgentStartStatus::Connecting), _, _) => {
+            status.message_in(locale).unwrap_or_default()
+        }
+        (Some(_), _, _) => AgentStartStatus::Idle
+            .message_in(locale)
+            .unwrap_or_default(),
+        (None, Some(RecordingStatus::Recording), _) => {
+            i18n::t_in(locale, Key::RecordStatusRecording).to_owned()
+        }
+        (None, Some(RecordingStatus::Paused), _) => {
+            i18n::t_in(locale, Key::RecordStatusPaused).to_owned()
+        }
+        (None, None, _) => i18n::t_in(locale, Key::TrayStatusNotRecording).to_owned(),
     };
     if agent.is_none()
         && recording.is_some()
@@ -371,7 +428,7 @@ fn recording_menu(state: TrayMenu<'_>) -> Vec<MenuItemSpec> {
     let mut status = MenuItemSpec::new("recording-status", caption);
     status.enabled = false;
     let mut items = vec![status];
-    if let Some(message) = agent.and_then(AgentStartStatus::message)
+    if let Some(message) = agent.and_then(|status| status.message_in(locale))
         && !matches!(
             agent,
             Some(
@@ -386,11 +443,11 @@ fn recording_menu(state: TrayMenu<'_>) -> Vec<MenuItemSpec> {
     for (code, label) in [
         (
             JOURNAL_LIBRARY_MISMATCH,
-            "Open the original library to recover recordings",
+            i18n::t_in(locale, Key::TrayJournalLibraryMismatch),
         ),
         (
             JOURNAL_LIBRARY_UNKNOWN,
-            "Older recordings need a choice in recording controls",
+            i18n::t_in(locale, Key::TrayJournalLibraryUnknown),
         ),
     ] {
         if journal_issues.iter().any(|issue| issue.code == code) {
@@ -407,32 +464,37 @@ fn recording_menu(state: TrayMenu<'_>) -> Vec<MenuItemSpec> {
                     MenuItemSpec::new(format!("prompt-caption:{}", prompt.id), &prompt.body);
                 caption.enabled = false;
                 items.push(caption);
-                for (action, title) in [("record", "Record"), ("ignore", "Ignore")] {
+                for action in PromptAction::ALL {
                     let command = TrayItem::Prompt {
                         id: prompt.id.clone(),
-                        action,
+                        action: action.as_str(),
                     };
-                    items.push(MenuItemSpec::new(command.id(), title));
+                    items.push(MenuItemSpec::new(
+                        command.id(),
+                        i18n::t_in(locale, action.tray_key()),
+                    ));
                 }
             }
         }
         items.push(MenuItemSpec::separator());
         for command in *group {
             let title = match command {
-                TrayItem::OpenApp => "Open BroScribe".into(),
-                TrayItem::Settings => "Settings".into(),
+                TrayItem::OpenApp => i18n::t_in(locale, Key::TrayOpenBroscribe).into(),
+                TrayItem::Settings => i18n::t_in(locale, Key::NavSettings).into(),
                 TrayItem::FinishSetup if !unfinished_setup => continue,
-                TrayItem::FinishSetup => menu_copy(mac, "Finish Setup", "Finish setup").into(),
-                TrayItem::About => "About BroScribe".into(),
-                TrayItem::OpenPanel => controls_label(mac).into(),
+                TrayItem::FinishSetup => {
+                    i18n::t_menu_in(locale, MenuKey::TrayFinishSetup, mac).into()
+                }
+                TrayItem::About => i18n::t_in(locale, Key::MenuAppAbout).into(),
+                TrayItem::OpenPanel => controls_label(locale, mac).into(),
                 TrayItem::Recording(RecordingOperation::Start) => {
-                    menu_copy(mac, "Start Recording", "Start recording").into()
+                    i18n::t_menu_in(locale, MenuKey::MenuRecordingStart, mac).into()
                 }
                 TrayItem::Recording(RecordingOperation::PauseOrResume) => {
-                    pause_label(recording, mac).into()
+                    pause_label(locale, recording, mac).into()
                 }
                 TrayItem::Recording(RecordingOperation::Stop) => {
-                    menu_copy(mac, "Stop and Save Recording", "Stop and save recording").into()
+                    i18n::t_menu_in(locale, MenuKey::MenuRecordingStopAndSave, mac).into()
                 }
                 TrayItem::Recording(_) => unreachable!("the tray has three recording commands"),
                 TrayItem::StartAgent
@@ -440,23 +502,25 @@ fn recording_menu(state: TrayMenu<'_>) -> Vec<MenuItemSpec> {
                 {
                     continue;
                 }
-                TrayItem::StartAgent => agent_label(agent, mac),
+                TrayItem::StartAgent => agent_label(locale, agent, mac),
                 TrayItem::CopyAgentDetails
                     if agent.and_then(AgentStartStatus::copy_details).is_none() =>
                 {
                     continue;
                 }
-                TrayItem::CopyAgentDetails => menu_copy(mac, "Copy Details", "Copy details").into(),
-                TrayItem::Updates => match update.label(mac, true) {
+                TrayItem::CopyAgentDetails => {
+                    i18n::t_menu_in(locale, MenuKey::TrayCopyDetails, mac).into()
+                }
+                TrayItem::Updates => match update.label_in(locale, mac, true) {
                     Some(label) => label,
                     None => continue,
                 },
                 TrayItem::Prompt { .. } => {
                     unreachable!("prompt actions are added with their caption")
                 }
-                TrayItem::Quit => "Quit BroScribe".into(),
+                TrayItem::Quit => i18n::t_in(locale, Key::CommonQuitBroscribe).into(),
                 TrayItem::ReviewQueue => {
-                    let label = "Review";
+                    let label = i18n::t_in(locale, Key::NavReview);
                     reviews
                         .filter(|count| *count > 0)
                         .map_or_else(|| label.into(), |count| format!("{label} ({count})"))
@@ -486,39 +550,63 @@ fn recording_menu(state: TrayMenu<'_>) -> Vec<MenuItemSpec> {
 /// The status item's words and glyph for the recording state: the waveform
 /// with a dot while audio is captured, two bars while paused; the words say
 /// the same, so the state never rests on the glyph alone.
-fn status_look(recording: Option<RecordingStatus>) -> (&'static str, StatusIcon) {
+fn status_look_in(
+    locale: Locale,
+    recording: Option<RecordingStatus>,
+) -> (&'static str, StatusIcon) {
     match recording {
-        Some(RecordingStatus::Recording) => ("BroScribe · Recording", StatusIcon::Recording),
-        Some(RecordingStatus::Paused) => ("BroScribe · Paused", StatusIcon::Paused),
+        Some(RecordingStatus::Recording) => (
+            i18n::t_in(locale, Key::TrayLookRecording),
+            StatusIcon::Recording,
+        ),
+        Some(RecordingStatus::Paused) => {
+            (i18n::t_in(locale, Key::TrayLookPaused), StatusIcon::Paused)
+        }
         None => (TITLE, StatusIcon::Idle),
     }
+}
+
+#[cfg(test)]
+fn status_look(recording: Option<RecordingStatus>) -> (&'static str, StatusIcon) {
+    status_look_in(Locale::EnUs, recording)
 }
 
 /// The spoken tooltip and accessibility label built from the recording
 /// state, the meeting prompts waiting for an answer and the decisions to
 /// review.
+#[cfg(test)]
+fn status_title_in(
+    locale: Locale,
+    recording: Option<RecordingStatus>,
+    review_count: usize,
+    meeting_prompts: usize,
+) -> String {
+    let (base, _) = status_look_in(locale, recording);
+    let mut parts = vec![base.to_owned()];
+    if meeting_prompts > 0 {
+        parts.push(i18n::plural_in(
+            locale,
+            PluralKey::TrayTooltipMeetingsToAnswer,
+            meeting_prompts as u64,
+        ));
+    }
+    if review_count > 0 {
+        parts.push(i18n::plural_in(
+            locale,
+            PluralKey::NavReviewDecisions,
+            review_count as u64,
+        ));
+    }
+    parts.join(" · ")
+}
+
+#[cfg(test)]
 fn status_title(
     recording: Option<RecordingStatus>,
     review_count: usize,
     meeting_prompts: usize,
 ) -> String {
-    let (base, _) = status_look(recording);
-    let mut parts = vec![base.to_owned()];
-    if meeting_prompts > 0 {
-        parts.push(crate::ui::format::count(
-            meeting_prompts as u64,
-            "meeting to answer",
-            "meetings to answer",
-        ));
-    }
-    if review_count > 0 {
-        parts.push(crate::ui::format::count(
-            review_count as u64,
-            "decision to review",
-            "decisions to review",
-        ));
-    }
-    parts.join(" · ")
+    status_title_in(Locale::EnUs, recording, review_count, meeting_prompts)
 }
 
 #[derive(PartialEq, Eq)]
@@ -531,17 +619,41 @@ struct StatusPresentation {
 
 impl StatusPresentation {
     fn new(state: TrayMenu<'_>) -> Self {
+        let locale = state.locale;
         let recording = state.recording;
-        let (_, icon) = status_look(recording);
+        let (_, icon) = status_look_in(locale, recording);
         let badge = state.prompts.len();
-        let title = status_title(recording, state.reviews.unwrap_or(0), badge);
-        let title = match (&state.update, state.agent) {
-            (update, _) if update.holding() => {
-                title.replacen(TITLE, "BroScribe · update waiting", 1)
+        let reviews = state.reviews.unwrap_or(0);
+        let mut parts = vec![TITLE.to_owned()];
+        if state.update.holding() {
+            parts.push(i18n::t_in(locale, Key::TrayTooltipUpdateWaiting).to_owned());
+        } else if state.agent.is_some() {
+            parts.push(i18n::t_in(locale, Key::TrayTooltipAgentUnreachable).to_owned());
+        }
+        match recording {
+            Some(RecordingStatus::Recording) => {
+                parts.push(i18n::t_in(locale, Key::RecordStatusRecording).to_owned());
             }
-            (_, Some(_)) => title.replacen(TITLE, "BroScribe · can't reach BroScribe Agent", 1),
-            _ => title,
-        };
+            Some(RecordingStatus::Paused) => {
+                parts.push(i18n::t_in(locale, Key::RecordStatusPaused).to_owned());
+            }
+            None => {}
+        }
+        if badge > 0 {
+            parts.push(i18n::plural_in(
+                locale,
+                PluralKey::TrayTooltipMeetingsToAnswer,
+                badge as u64,
+            ));
+        }
+        if reviews > 0 {
+            parts.push(i18n::plural_in(
+                locale,
+                PluralKey::NavReviewDecisions,
+                reviews as u64,
+            ));
+        }
+        let title = parts.join(" · ");
         Self {
             title,
             icon,
@@ -649,6 +761,7 @@ impl StatusSources {
             });
         StatusPresentation::new(TrayMenu {
             mac: has_global_menu_bar(broscribe_platform_native::NativePlatform::host_platform()),
+            locale: i18n::locale(cx),
             reviews: state.review_count(),
             recording: status,
             recording_name,
@@ -786,8 +899,15 @@ pub fn install(
     })
     .detach();
     cx.observe(&sources.agent, {
+        let item = item.clone();
         let sources = sources.clone();
         move |_, cx| sources.refresh(&item, cx)
+    })
+    .detach();
+    cx.observe_global::<i18n::ActiveLocale>({
+        let item = item.clone();
+        let sources = sources.clone();
+        move |cx| sources.refresh(&item, cx)
     })
     .detach();
     cx.spawn(async move |cx| {
@@ -1070,9 +1190,6 @@ pub fn dock_recording_command(
     recording_from_link(operation, generation, daemon)
 }
 
-pub const RECORDING_MENU_CHANGED: &str =
-    "The recording changed. Open the menu again to see the current controls.";
-
 #[derive(Clone, PartialEq, gpui::Action)]
 #[action(namespace = broscribe, no_json)]
 struct AnswerRecordingPrompt {
@@ -1102,7 +1219,7 @@ pub enum AppCommand {
     Updates,
     UpdatesFromStatus,
     Record(RecordingCommand),
-    MenuRefused(&'static str),
+    MenuRefused(Key),
     StartAgent,
     CopyAgentRecovery,
     Quit,
@@ -1153,53 +1270,60 @@ enum SharedCommand {
 impl SharedCommand {
     fn item(self, mac: bool, state: &NativeMenuState) -> MenuItem {
         use crate::views::library::{ImportFolder, ImportRecordings};
+        let locale = state.locale;
         let variant = state.reading.is_none();
         let size = state.reading.unwrap_or_default();
         match self {
             Self::ImportRecordings => MenuItem::action(
-                menu_copy(mac, "Import Recordings…", "Import recordings…"),
+                i18n::t_menu_in(locale, MenuKey::MenuFileImportRecordings, mac),
                 ImportRecordings,
             )
             .disabled(variant || state.main.dialog),
             Self::ImportFolder => MenuItem::action(
-                menu_copy(mac, "Import Folder…", "Import folder…"),
+                i18n::t_menu_in(locale, MenuKey::MenuFileImportFolder, mac),
                 ImportFolder,
             )
             .disabled(variant || state.main.dialog),
             Self::ShowControls => {
-                MenuItem::action(controls_label(mac), ShowRecordingControls).disabled(variant)
-            }
-            Self::Settings => {
-                MenuItem::action(menu_copy(mac, "Settings…", SETTINGS_LABEL), OpenSettings)
+                MenuItem::action(controls_label(locale, mac), ShowRecordingControls)
                     .disabled(variant)
             }
+            Self::Settings => MenuItem::action(
+                i18n::t_menu_in(locale, MenuKey::MenuSettings, mac),
+                OpenSettings,
+            )
+            .disabled(variant),
             Self::Setup => MenuItem::action(
-                menu_copy(mac, "Setup Assistant", SETUP_ASSISTANT_LABEL),
+                i18n::t_menu_in(locale, MenuKey::MenuSetupAssistant, mac),
                 ShowSetupAssistant,
             )
             .disabled(variant),
-            Self::Updates => MenuItem::action(update_label(&state.update, mac), CheckForUpdates)
-                .disabled(variant),
-            Self::Larger => {
-                MenuItem::action(menu_copy(mac, "Larger Text", "Larger text"), LargerText)
-                    .disabled(variant || size.larger().is_none())
+            Self::Updates => {
+                MenuItem::action(update_label(&state.update, locale, mac), CheckForUpdates)
+                    .disabled(variant)
             }
-            Self::Smaller => {
-                MenuItem::action(menu_copy(mac, "Smaller Text", "Smaller text"), SmallerText)
-                    .disabled(variant || size.smaller().is_none())
-            }
+            Self::Larger => MenuItem::action(
+                i18n::t_menu_in(locale, MenuKey::MenuViewLargerText, mac),
+                LargerText,
+            )
+            .disabled(variant || size.larger().is_none()),
+            Self::Smaller => MenuItem::action(
+                i18n::t_menu_in(locale, MenuKey::MenuViewSmallerText, mac),
+                SmallerText,
+            )
+            .disabled(variant || size.smaller().is_none()),
             Self::Standard => MenuItem::action(
-                menu_copy(mac, "Standard Text Size", "Standard text size"),
+                i18n::t_menu_in(locale, MenuKey::MenuViewStandardTextSize, mac),
                 StandardTextSize,
             )
             .disabled(variant || size == ReadingSize::Standard),
             Self::Shortcuts => MenuItem::action(
-                menu_copy(mac, "Keyboard Shortcuts", "Keyboard shortcuts"),
+                i18n::t_menu_in(locale, MenuKey::MenuHelpShortcuts, mac),
                 KeyboardShortcuts,
             )
             .disabled(variant),
-            Self::About => MenuItem::action("About BroScribe", ShowAbout),
-            Self::Quit => MenuItem::action("Quit BroScribe", QuitApp),
+            Self::About => MenuItem::action(i18n::t_in(locale, Key::MenuAppAbout), ShowAbout),
+            Self::Quit => MenuItem::action(i18n::t_in(locale, Key::CommonQuitBroscribe), QuitApp),
         }
     }
 }
@@ -1306,18 +1430,22 @@ fn command_shortcuts<'a>(
 }
 
 fn unavailable_command(action: &dyn gpui::Action, state: &NativeMenuState) -> String {
-    let reason = unavailable_reason(action, state);
-    if let Some(reason) = reason {
+    let locale = state.locale;
+    if let Some(reason) = unavailable_reason(action, state, locale) {
         return reason.into();
     }
     state
         .agent
         .as_ref()
-        .and_then(AgentStartStatus::message)
-        .unwrap_or_else(|| "Unavailable in this view".into())
+        .and_then(|status| status.message_in(locale))
+        .unwrap_or_else(|| i18n::t_in(locale, Key::MenuReasonUnavailableInView).into())
 }
 
-fn unavailable_reason(action: &dyn gpui::Action, state: &NativeMenuState) -> Option<&'static str> {
+fn unavailable_reason(
+    action: &dyn gpui::Action,
+    state: &NativeMenuState,
+    locale: Locale,
+) -> Option<&'static str> {
     let is = |other: &dyn gpui::Action| catalog_action(action).partial_eq(other);
     let capture_action = is(&BeginRecording)
         || is(&PauseOrResumeRecording)
@@ -1325,88 +1453,89 @@ fn unavailable_reason(action: &dyn gpui::Action, state: &NativeMenuState) -> Opt
         || is(&AddBookmark)
         || is(&AddRecordingNote)
         || action.as_any().is::<KeepRecording>();
-    Some(if is(&LargerText) {
-        "Already at the largest size"
+    let key = if is(&LargerText) {
+        Key::MenuReasonLargestText
     } else if is(&SmallerText) {
-        "Already at the smallest size"
+        Key::MenuReasonSmallestText
     } else if is(&StandardTextSize) {
-        "Already at Standard"
+        Key::MenuReasonStandardText
     } else if is(&NavigateBack) {
-        "No previous page"
+        Key::MenuReasonNoPreviousPage
     } else if is(&NavigateForward) {
-        "No next page"
+        Key::MenuReasonNoNextPage
     } else if is(&BeginRecording) {
         if state.recording.is_some() {
-            "Already recording"
+            Key::MenuReasonAlreadyRecording
         } else if state.start_pending {
-            "A recording is starting"
+            Key::MenuReasonRecordingStarting
         } else if state.update.holding() {
-            crate::views::update::RECORDING_HELD
+            Key::RecordUpdateHeld
         } else {
             return None;
         }
     } else if capture_action {
         if state.recording.is_none() {
-            "Nothing is recording"
+            Key::MenuReasonNothingRecording
         } else {
             return None;
         }
     } else if is(&gpui::component::input::Undo) {
-        "Nothing to undo"
+        Key::MenuReasonNothingToUndo
     } else if is(&gpui::component::input::Redo) {
-        "Nothing to redo"
+        Key::MenuReasonNothingToRedo
     } else if is(&FindInView) {
-        "There is nothing to find in this view"
+        Key::MenuReasonNothingToFind
     } else if is(&FindNext) || is(&FindPrevious) {
-        "No active search matches"
+        Key::MenuReasonNoSearchMatches
     } else if is(&IdentifyMeetingVoices) {
-        return state
-            .main
-            .meeting
-            .map_or(Some("Requires an open meeting"), |meeting| {
-                meeting.name_voices_block
-            });
+        return state.main.meeting.map_or(
+            Some(i18n::t_in(locale, Key::MenuReasonRequiresMeeting)),
+            |meeting| meeting.name_voices_block.map(|key| i18n::t_in(locale, key)),
+        );
     } else if is(&ExportMeeting)
         || is(&RenameMeeting)
         || is(&DeleteMeeting)
         || is(&GenerateMeetingSummary)
     {
-        "Requires an open meeting"
+        Key::MenuReasonRequiresMeeting
     } else if is(&PreviousMeeting) || is(&NextMeeting) {
-        "No meeting in that direction"
+        Key::MenuReasonNoNeighbourMeeting
     } else if is(&CopyTranscript) {
-        "There is no transcript to copy"
+        Key::MenuReasonNoTranscript
     } else if is(&CopyMeetingSummary) {
-        "There is no summary to copy"
+        Key::MenuReasonNoSummary
     } else if is(&RetranscribeMeeting) {
         state
             .main
             .meeting
             .and_then(|meeting| meeting.transcribe_block)
-            .unwrap_or("An available recording is required")
+            .unwrap_or(Key::MenuReasonRecordingRequired)
     } else if is(&KeepMeetingRecording) {
-        return state
-            .main
-            .meeting
-            .map_or(Some("Requires an open meeting"), |meeting| {
-                meeting.recording_keep_reason
-            });
+        return state.main.meeting.map_or(
+            Some(i18n::t_in(locale, Key::MenuReasonRequiresMeeting)),
+            |meeting| {
+                meeting
+                    .recording_keep_reason
+                    .map(|reason| reason.text_in(locale))
+            },
+        );
     } else if is(&RevealRecording)
         || is(&ToggleMeetingPlayback)
         || is(&BackFifteenSeconds)
         || is(&ForwardFifteenSeconds)
     {
-        "An available recording is required"
+        Key::MenuReasonRecordingRequired
     } else if is(&gpui::component::input::Copy) {
-        "Nothing is selected"
+        Key::MenuReasonNothingSelected
     } else if is(&gpui::component::input::Cut)
         || is(&gpui::component::input::Paste)
         || is(&gpui::component::input::SelectAll)
     {
-        "No active editor"
+        Key::MenuReasonNoActiveEditor
     } else {
-        "Unavailable in this view"
-    })
+        Key::MenuReasonUnavailableInView
+    };
+    Some(i18n::t_in(locale, key))
 }
 
 pub fn show_shortcuts(active: gpui::AnyWindowHandle, cx: &mut App) {
@@ -1424,12 +1553,14 @@ fn show_shortcut_dialog(active: gpui::AnyWindowHandle, meeting: bool, cx: &mut A
                 return;
             }
             window.open_dialog(cx, move |dialog, window, cx| {
+                let locale = i18n::locale(cx);
                 // BroScribe's dialogs stand on the popover ground, not the
                 // desk; 28 rem wide, as the design's, so the list keeps its
                 // room at every text size (the toolkit's 448 px did not).
                 let dialog = dialog
                     .bg(gpui::component::ActiveTheme::theme(cx).popover)
-                    .width(window.rem_size() * 28.);
+                    .width(window.rem_size() * 28.)
+                    .close_button(false);
                 use gpui::component::kbd::Kbd;
                 let mut last_group = gpui::SharedString::default();
                 // The list holds only text: the dialog's body is one text
@@ -1482,36 +1613,38 @@ fn show_shortcut_dialog(active: gpui::AnyWindowHandle, meeting: bool, cx: &mut A
                             ),
                     );
                 }
-                use crate::ui::kit::DialogBody as _;
-                let dialog = dialog
+                use crate::ui::kit::{self, DialogBody as _};
+                dialog
                     .title(crate::ui::kit::dialog_heading(
                         "shortcuts-title",
-                        if meeting {
-                            "Keyboard shortcuts on a meeting"
-                        } else {
-                            "Keyboard shortcuts"
-                        },
+                        i18n::t_in(
+                            locale,
+                            if meeting {
+                                Key::ShortcutsDialogMeetingTitle
+                            } else {
+                                Key::ShortcutsDialogTitle
+                            },
+                        ),
                     ))
                     .scroll_text_body(
                         "shortcuts-dialog-body",
-                        "Keyboard shortcut list",
+                        i18n::t_in(locale, Key::ShellRegionKeyboardShortcutList),
                         Some(rems(24.)),
                         list,
-                    );
-                if meeting {
-                    use crate::ui::kit;
-                    dialog.footer(
+                    )
+                    .footer(
                         div().flex().justify_end().child(kit::primary(
-                            kit::Button::new("meeting-shortcuts-close")
-                                .label("Close")
-                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                            kit::Button::new(if meeting {
+                                "meeting-shortcuts-close"
+                            } else {
+                                "shortcuts-close"
+                            })
+                            .label(i18n::t_in(locale, Key::CommonClose))
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
                             false,
                             cx,
                         )),
                     )
-                } else {
-                    dialog
-                }
             });
         });
     });
@@ -1523,6 +1656,7 @@ fn meeting_shortcut_rows(host: broscribe_platform::HostPlatform, cx: &App) -> Ve
     use crate::views::meeting::{NameTranscriptLine, PlayTranscriptLine};
     use gpui::component::input::{Copy, Redo, Undo};
 
+    let locale = i18n::locale(cx);
     let shortcuts = crate::ui::keymap::shortcuts(host);
     let bound = |action: &dyn gpui::Action| {
         shortcuts
@@ -1547,24 +1681,66 @@ fn meeting_shortcut_rows(host: broscribe_platform::HostPlatform, cx: &App) -> Ve
         bound(&crate::ui::kit::OpenRowMenu)
     };
     vec![
-        ("Play or pause", bound(&ToggleMeetingPlaybackShortcut)),
         (
-            "Back or forward 15 seconds",
+            i18n::t_in(locale, Key::MenuMeetingPlayOrPause),
+            bound(&ToggleMeetingPlaybackShortcut),
+        ),
+        (
+            i18n::t_in(locale, Key::ShortcutsMeetingBackOrForward15s),
             combine(&BackFifteenSecondsShortcut, &ForwardFifteenSecondsShortcut),
         ),
-        ("Find in the transcript", bound(&FindInView)),
-        ("Next match", bound(&FindNext)),
-        ("Previous match", bound(&FindPrevious)),
-        ("Move between lines", keys(&["up", "down", "home", "end"])),
-        ("Play the line", bound(&PlayTranscriptLine)),
-        ("Name the line", bound(&NameTranscriptLine)),
-        ("Copy the line", bound(&Copy)),
-        ("Open the line’s menu", line_menu),
-        ("Undo this meeting’s edits", bound(&Undo)),
-        ("Redo this meeting’s edits", bound(&Redo)),
-        ("Rename", bound(&RenameMeeting)),
-        ("Delete meeting", bound(&DeleteMeeting)),
-        ("Close find, a field or a popover", keys(&["escape"])),
+        (
+            i18n::t_in(locale, Key::ShortcutsMeetingFindTranscript),
+            bound(&FindInView),
+        ),
+        (
+            i18n::t_in(locale, Key::ShortcutsMeetingNextMatch),
+            bound(&FindNext),
+        ),
+        (
+            i18n::t_in(locale, Key::ShortcutsMeetingPreviousMatch),
+            bound(&FindPrevious),
+        ),
+        (
+            i18n::t_in(locale, Key::ShortcutsMeetingMoveLines),
+            keys(&["up", "down", "home", "end"]),
+        ),
+        (
+            i18n::t_in(locale, Key::ShortcutsMeetingPlayLine),
+            bound(&PlayTranscriptLine),
+        ),
+        (
+            i18n::t_in(locale, Key::ShortcutsMeetingNameLine),
+            bound(&NameTranscriptLine),
+        ),
+        (
+            i18n::t_in(locale, Key::ShortcutsMeetingCopyLine),
+            bound(&Copy),
+        ),
+        (
+            i18n::t_in(locale, Key::ShortcutsMeetingOpenLineMenu),
+            line_menu,
+        ),
+        (
+            i18n::t_in(locale, Key::ShortcutsMeetingUndoEdits),
+            bound(&Undo),
+        ),
+        (
+            i18n::t_in(locale, Key::ShortcutsMeetingRedoEdits),
+            bound(&Redo),
+        ),
+        (
+            i18n::t_in(locale, Key::MenuMeetingRename),
+            bound(&RenameMeeting),
+        ),
+        (
+            i18n::t_menu_in(locale, MenuKey::MenuMeetingDelete, false),
+            bound(&DeleteMeeting),
+        ),
+        (
+            i18n::t_in(locale, Key::ShortcutsMeetingCloseTransient),
+            keys(&["escape"]),
+        ),
     ]
     .into_iter()
     .filter(|(_, keys)| !keys.is_empty())
@@ -1585,11 +1761,31 @@ fn shortcut_rows(host: broscribe_platform::HostPlatform, cx: &App) -> Vec<Shortc
         }
     }
 
+    let locale = i18n::locale(cx);
+    let mac = has_global_menu_bar(host);
     let shortcuts = crate::ui::keymap::shortcuts(host);
-    let menus = command_menus(&NativeMenuState::default(), host);
+    let menus = command_menus(
+        &NativeMenuState {
+            locale,
+            ..NativeMenuState::default()
+        },
+        host,
+    );
     let mut listed = std::collections::HashSet::new();
     let mut rows = Vec::new();
     for menu in &menus {
+        let group: gpui::SharedString = if mac
+            && menu.items.iter().any(|item| {
+                matches!(
+                    item,
+                    MenuItem::Action { action, .. }
+                        if catalog_action(action.as_ref()).partial_eq(&BringAllToFront)
+                )
+            }) {
+            i18n::t_in(locale, Key::MenuTopWindow).into()
+        } else {
+            menu.name.clone()
+        };
         let mut actions = Vec::new();
         collect_commands(&menu.items, &mut actions);
         for action in actions {
@@ -1602,7 +1798,7 @@ fn shortcut_rows(host: broscribe_platform::HostPlatform, cx: &App) -> Vec<Shortc
                 .filter_map(|row| row.keystroke(cx))
                 .collect::<Vec<_>>();
             if !keys.is_empty() && listed.insert((first.group, first.label)) {
-                rows.push((menu.name.clone(), first.label, keys));
+                rows.push((group.clone(), i18n::t_in(locale, first.label), keys));
             }
         }
     }
@@ -1615,7 +1811,11 @@ fn shortcut_rows(host: broscribe_platform::HostPlatform, cx: &App) -> Vec<Shortc
                 .filter_map(|row| row.keystroke(cx))
                 .collect::<Vec<_>>();
             if !keys.is_empty() {
-                rows.push((shortcut.group.into(), shortcut.label, keys));
+                rows.push((
+                    i18n::t_in(locale, shortcut.group).into(),
+                    i18n::t_in(locale, shortcut.label),
+                    keys,
+                ));
             }
         }
     }
@@ -1671,26 +1871,30 @@ enum SelectionTarget {
         view: ViewMenuTarget,
         scope: Box<ContextScope>,
     },
-    Installed(u64, Option<&'static str>),
+    Installed(u64, Option<Key>),
 }
 
 impl SelectionTarget {
-    fn retired_reason(&self) -> Option<&'static str> {
+    fn retired_reason(&self) -> Option<Key> {
         Some(match self {
-            Self::Recording(_) => RECORDING_MENU_CHANGED,
-            Self::Window(_) => WINDOW_MENU_CHANGED,
+            Self::Recording(_) => Key::NoticeMenuRefusalRecordingChanged,
+            Self::Window(_) => Key::NoticeMenuRefusalWindowChanged,
             Self::Context { scope, .. } => match **scope {
-                ContextScope::Line(..) | ContextScope::FocusedLine => LINE_MENU_CHANGED,
-                ContextScope::History { .. } | ContextScope::ActionUndo(_) => HISTORY_MENU_CHANGED,
+                ContextScope::Line(..) | ContextScope::FocusedLine => {
+                    Key::NoticeMenuRefusalLineChanged
+                }
+                ContextScope::History { .. } | ContextScope::ActionUndo(_) => {
+                    Key::NoticeMenuRefusalHistoryChanged
+                }
                 ContextScope::Playback { .. } => return None,
-                ContextScope::Retention { .. } => RETENTION_MENU_CHANGED,
-                _ => VIEW_MENU_CHANGED,
+                ContextScope::Retention { .. } => Key::NoticeMenuRefusalRetentionChanged,
+                _ => Key::NoticeMenuRefusalViewChanged,
             },
             Self::Unavailable | Self::Installed(..) => return None,
         })
     }
 
-    fn resolve<'a>(&'a self, cx: &'a App) -> Result<&'a Self, Option<&'static str>> {
+    fn resolve<'a>(&'a self, cx: &'a App) -> Result<&'a Self, Option<Key>> {
         let Self::Installed(id, reason) = *self else {
             return Ok(self);
         };
@@ -1769,34 +1973,22 @@ pub(crate) fn catalog_key_binding(action: &dyn gpui::Action) -> Option<Box<dyn g
     None
 }
 
-pub const MENU_REFUSAL_TITLE: &str = "Menu command unavailable.";
-
-pub fn show_menu_refusal(
-    handle: gpui::AnyWindowHandle,
-    reason: &'static str,
-    cx: &mut App,
-) -> bool {
+pub fn show_menu_refusal(handle: gpui::AnyWindowHandle, reason: Key, cx: &mut App) -> bool {
     handle
         .update(cx, |root, window, cx| {
             window.is_visible()
                 && root.downcast::<gpui::component::Root>().is_ok_and(|root| {
                     let view = root.read(cx).view().clone();
-                    crate::ui::MainWindow::show_command_notice(view, MENU_REFUSAL_TITLE, reason, cx)
+                    crate::ui::MainWindow::show_command_notice_keys(
+                        view,
+                        Key::NoticeMenuRefusalTitle,
+                        reason,
+                        cx,
+                    )
                 })
         })
         .unwrap_or(false)
 }
-
-const VIEW_MENU_CHANGED: &str =
-    "The view changed. Open the menu again to see the current commands.";
-const LINE_MENU_CHANGED: &str = "The transcript line changed. Open the menu again to copy it.";
-const HISTORY_MENU_CHANGED: &str =
-    "The meeting edit changed. Open the menu again to see what can be undone or redone.";
-const WINDOW_MENU_CHANGED: &str =
-    "The window changed. Open the menu again to see the current commands.";
-const RETENTION_MENU_CHANGED: &str =
-    "The meeting recording changed. Open the menu again to review its retention choice.";
-const PROMPT_MENU_CHANGED: &str = "That recording prompt is no longer pending.";
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct MainMenuState {
@@ -1819,6 +2011,7 @@ pub(crate) struct MainMenuState {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 struct NativeMenuState {
+    locale: Locale,
     reading: Option<ReadingSize>,
     main: MainMenuState,
     main_active: bool,
@@ -1847,6 +2040,7 @@ impl NativeMenuState {
             .as_ref()
             .map_or(&AgentStartStatus::Idle, |agent| agent.read(cx).status());
         let mut state = Self {
+            locale: i18n::locale(cx),
             reading: Some(app.config().appearance.reading_size),
             recording,
             recording_target: daemon.and_then(ActiveRecordingTarget::from_agent),
@@ -2001,7 +2195,7 @@ fn command_menus(state: &NativeMenuState, host: broscribe_platform::HostPlatform
     use gpui::component::input::{Copy, Cut, Paste, Redo, SelectAll, Undo};
 
     let mac = has_global_menu_bar(host);
-    let words = |title, sentence| menu_copy(mac, title, sentence);
+    let locale = state.locale;
     let variant = state.reading.is_none();
     let main = &state.main;
     let main_active = !variant && state.main_active;
@@ -2016,9 +2210,9 @@ fn command_menus(state: &NativeMenuState, host: broscribe_platform::HostPlatform
     let edit_step = |redo| active_meeting.and_then(|m| if redo { m.redo } else { m.undo });
     let meeting_edit_label = |redo| {
         if meeting_typing {
-            Some("Typing")
+            Some(i18n::t_in(locale, Key::MenuEditTyping))
         } else if view_edit {
-            edit_step(redo).map(|step| step.name)
+            edit_step(redo).map(|step| step.kind.label_in(locale))
         } else {
             None
         }
@@ -2058,11 +2252,14 @@ fn command_menus(state: &NativeMenuState, host: broscribe_platform::HostPlatform
     if mac {
         app.extend([
             separator(),
-            MenuItem::os_submenu("Services", SystemMenuType::Services),
+            MenuItem::os_submenu(
+                i18n::t_in(locale, Key::MenuAppServices),
+                SystemMenuType::Services,
+            ),
             separator(),
-            MenuItem::action("Hide BroScribe", HideApp),
-            MenuItem::action("Hide Others", HideOtherApps),
-            MenuItem::action("Show All", ShowAllApps),
+            MenuItem::action(i18n::t_in(locale, Key::MenuAppHide), HideApp),
+            MenuItem::action(i18n::t_in(locale, Key::MenuAppHideOthers), HideOtherApps),
+            MenuItem::action(i18n::t_in(locale, Key::MenuAppShowAll), ShowAllApps),
         ]);
     }
     app.extend([separator(), shared(Quit)]);
@@ -2072,37 +2269,61 @@ fn command_menus(state: &NativeMenuState, host: broscribe_platform::HostPlatform
         shared(ImportFolder),
         separator(),
         bind_view(
-            MenuItem::action(words("Export Meeting…", "Export meeting…"), ExportMeeting)
-                .disabled(!main_active || main.meeting.is_none() || main.dialog),
+            MenuItem::action(
+                i18n::t_menu_in(locale, MenuKey::MenuFileExportMeeting, mac),
+                ExportMeeting,
+            )
+            .disabled(!main_active || main.meeting.is_none() || main.dialog),
         ),
         separator(),
         bind_window(
-            MenuItem::action(words("Close", "Close window"), CloseWindow).disabled(!state.window),
+            MenuItem::action(
+                i18n::t_menu_in(locale, MenuKey::MenuFileClose, mac),
+                CloseWindow,
+            )
+            .disabled(!state.window),
         ),
     ];
     let find = [
-        MenuItem::action("Search BroScribe", SearchMeetings).disabled(variant),
+        MenuItem::action(
+            i18n::t_in(locale, Key::MenuFindSearchBroscribe),
+            SearchMeetings,
+        )
+        .disabled(variant),
         bind_view(
-            MenuItem::action(words("Find…", "Find in this view"), FindInView)
-                .disabled(!main_active || !main.find || main.dialog),
+            MenuItem::action(
+                i18n::t_menu_in(locale, MenuKey::MenuFindInView, mac),
+                FindInView,
+            )
+            .disabled(!main_active || !main.find || main.dialog),
         ),
         bind_view(
-            MenuItem::action(words("Find Next", "Find next"), FindNext)
-                .disabled(!main_active || !main.matches || main.dialog),
+            MenuItem::action(
+                i18n::t_menu_in(locale, MenuKey::MenuFindNext, mac),
+                FindNext,
+            )
+            .disabled(!main_active || !main.matches || main.dialog),
         ),
         bind_view(
-            MenuItem::action(words("Find Previous", "Find previous"), FindPrevious)
-                .disabled(!main_active || !main.matches || main.dialog),
+            MenuItem::action(
+                i18n::t_menu_in(locale, MenuKey::MenuFindPrevious, mac),
+                FindPrevious,
+            )
+            .disabled(!main_active || !main.matches || main.dialog),
         ),
     ];
     let mut view = vec![
         bind_view(
             MenuItem::action(
-                if main.sidebar {
-                    words("Hide Sidebar", "Hide sidebar")
-                } else {
-                    words("Show Sidebar", "Show sidebar")
-                },
+                i18n::t_menu_in(
+                    locale,
+                    if main.sidebar {
+                        MenuKey::MenuViewHideSidebar
+                    } else {
+                        MenuKey::MenuViewShowSidebar
+                    },
+                    mac,
+                ),
                 ToggleSidebar,
             )
             .disabled(!main_active),
@@ -2117,11 +2338,14 @@ fn command_menus(state: &NativeMenuState, host: broscribe_platform::HostPlatform
             separator(),
             bind_view(
                 MenuItem::action(
-                    if main.fullscreen {
-                        "Exit Full Screen"
-                    } else {
-                        "Enter Full Screen"
-                    },
+                    i18n::t_in(
+                        locale,
+                        if main.fullscreen {
+                            Key::MenuViewExitFullScreen
+                        } else {
+                            Key::MenuViewEnterFullScreen
+                        },
+                    ),
                     ToggleFullScreen,
                 )
                 .disabled(!main_active),
@@ -2131,66 +2355,81 @@ fn command_menus(state: &NativeMenuState, host: broscribe_platform::HostPlatform
 
     let go = vec![
         bind_view(
-            MenuItem::action("Back", NavigateBack)
+            MenuItem::action(i18n::t_in(locale, Key::NavBack), NavigateBack)
                 .disabled(!main_active || !main.back || main.dialog),
         ),
         bind_view(
-            MenuItem::action("Forward", NavigateForward)
+            MenuItem::action(i18n::t_in(locale, Key::NavForward), NavigateForward)
                 .disabled(!main_active || !main.forward || main.dialog),
         ),
         separator(),
-        MenuItem::action("Today", ShowToday).disabled(variant),
-        MenuItem::action("Meetings", ShowLibrary).disabled(variant),
-        MenuItem::action("People", ShowPeople).disabled(variant),
-        MenuItem::action("Review", ShowReviewQueue).disabled(variant),
-        MenuItem::action(words("Action Items", "Action items"), ShowActionItems).disabled(variant),
+        MenuItem::action(i18n::t_in(locale, Key::NavToday), ShowToday).disabled(variant),
+        MenuItem::action(i18n::t_in(locale, Key::NavMeetings), ShowLibrary).disabled(variant),
+        MenuItem::action(i18n::t_in(locale, Key::NavPeople), ShowPeople).disabled(variant),
+        MenuItem::action(i18n::t_in(locale, Key::NavReview), ShowReviewQueue).disabled(variant),
+        MenuItem::action(
+            i18n::t_menu_in(locale, MenuKey::MenuGoActionItems, mac),
+            ShowActionItems,
+        )
+        .disabled(variant),
     ];
 
     use RecordingOperation::*;
     let pause = match &state.keep_recording {
-        Some(keep) => MenuItem::action(words("Keep Recording", "Keep recording"), keep.clone())
-            .disabled(!active_capture),
+        Some(keep) => MenuItem::action(
+            i18n::t_menu_in(locale, MenuKey::MenuRecordingKeep, mac),
+            keep.clone(),
+        )
+        .disabled(!active_capture),
         None => state.recording_item(
-            pause_label(state.recording, mac),
+            pause_label(locale, state.recording, mac),
             PauseOrResume,
             active_capture,
         ),
     };
     let mut recording = vec![
         state.recording_item(
-            words("Start Recording", "Start recording"),
+            i18n::t_menu_in(locale, MenuKey::MenuRecordingStart, mac),
             Start,
             can_capture && !active_capture && !state.start_pending && !state.update.holding(),
         ),
         pause,
         state.recording_item(
-            words("Stop and Save Recording", "Stop and save recording"),
+            i18n::t_menu_in(locale, MenuKey::MenuRecordingStopAndSave, mac),
             Stop,
             active_capture,
         ),
         separator(),
         state.recording_item(
-            words("Add Bookmark", "Add bookmark"),
+            i18n::t_menu_in(locale, MenuKey::MenuRecordingAddBookmark, mac),
             Bookmark,
             active_capture,
         ),
-        state.recording_item(words("Add Note", "Add note"), Note, active_capture),
+        state.recording_item(
+            i18n::t_menu_in(locale, MenuKey::MenuRecordingAddNote, mac),
+            Note,
+            active_capture,
+        ),
     ];
     if !mac {
         recording.extend([
             separator(),
-            MenuItem::action("Show recording window", ShowRecordingControls).disabled(variant),
+            MenuItem::action(
+                i18n::t_in(locale, Key::MenuRecordingShowWindow),
+                ShowRecordingControls,
+            )
+            .disabled(variant),
         ]);
     }
     if !state.prompts.is_empty() {
         recording.push(separator());
         for (id, meeting) in &state.prompts {
-            for (action, label) in [("record", "Record"), ("ignore", "Ignore")] {
+            for prompt_action in PromptAction::ALL {
                 recording.push(MenuItem::action(
-                    format!("{label} {meeting}"),
+                    i18n::fmt_in(locale, prompt_action.menu_key(), &[("target", meeting)]),
                     AnswerRecordingPrompt {
                         id: id.clone(),
-                        action,
+                        action: prompt_action.as_str(),
                     },
                 ));
             }
@@ -2203,7 +2442,10 @@ fn command_menus(state: &NativeMenuState, host: broscribe_platform::HostPlatform
                 .as_ref()
                 .and_then(AgentStartStatus::recovery)
                 .is_some(),
-            MenuItem::action(agent_label(state.agent.as_ref(), mac), StartRecordingAgent),
+            MenuItem::action(
+                agent_label(locale, state.agent.as_ref(), mac),
+                StartRecordingAgent,
+            ),
         ),
         (
             state
@@ -2212,7 +2454,7 @@ fn command_menus(state: &NativeMenuState, host: broscribe_platform::HostPlatform
                 .and_then(AgentStartStatus::copy_details)
                 .is_some(),
             MenuItem::action(
-                words("Copy Details", "Copy agent details"),
+                i18n::t_menu_in(locale, MenuKey::MenuRecordingCopyAgentDetails, mac),
                 CopyAgentDetails,
             ),
         ),
@@ -2227,25 +2469,35 @@ fn command_menus(state: &NativeMenuState, host: broscribe_platform::HostPlatform
         }
     }
 
+    let undo_label = meeting_edit_label(false)
+        .or_else(|| {
+            people_undo.then_some(i18n::t_menu_in(
+                locale,
+                MenuKey::MenuEditUndoEditPerson,
+                mac,
+            ))
+        })
+        .or_else(|| {
+            review_undo.then_some(i18n::t_menu_in(locale, MenuKey::MenuEditUndoCantTell, mac))
+        })
+        .or_else(|| {
+            actions_undo.map(|_| i18n::t_menu_in(locale, MenuKey::MenuEditUndoActionStatus, mac))
+        })
+        .map_or_else(
+            || i18n::t_in(locale, Key::MenuEditUndo).to_owned(),
+            |step| i18n::fmt_in(locale, Key::MenuEditUndoNamed, &[("step", step)]),
+        );
+    let redo_label = meeting_edit_label(true).map_or_else(
+        || i18n::t_in(locale, Key::MenuEditRedo).to_owned(),
+        |step| i18n::fmt_in(locale, Key::MenuEditRedoNamed, &[("step", step)]),
+    );
+
     let mut menus = vec![
-        Menu::new("BroScribe").items(app),
-        Menu::new("File").items(file),
-        Menu::new("Edit").items([
+        Menu::new(TITLE).items(app),
+        Menu::new(i18n::t_in(locale, Key::MenuTopFile)).items(file),
+        Menu::new(i18n::t_in(locale, Key::MenuTopEdit)).items([
             bind_edit(
-                MenuItem::os_action(
-                    meeting_edit_label(false)
-                        .or_else(|| people_undo.then_some(words("Edit Person", "edit person")))
-                        .or_else(|| review_undo.then_some(words("Can’t Tell", "can’t tell")))
-                        .or_else(|| {
-                            actions_undo.map(|_| {
-                                words("Action Item Status Change", "action item status change")
-                            })
-                        })
-                        .map_or_else(|| "Undo".to_owned(), |step| format!("Undo {step}")),
-                    Undo,
-                    OsAction::Undo,
-                )
-                .disabled(
+                MenuItem::os_action(undo_label, Undo, OsAction::Undo).disabled(
                     variant
                         || (!mac
                             && !editing_text
@@ -2257,20 +2509,16 @@ fn command_menus(state: &NativeMenuState, host: broscribe_platform::HostPlatform
                 false,
             ),
             bind_edit(
-                MenuItem::os_action(
-                    meeting_edit_label(true)
-                        .map_or_else(|| "Redo".to_owned(), |step| format!("Redo {step}")),
-                    Redo,
-                    OsAction::Redo,
-                )
-                .disabled(variant || (!mac && !editing_text && edit_step(true).is_none())),
+                MenuItem::os_action(redo_label, Redo, OsAction::Redo)
+                    .disabled(variant || (!mac && !editing_text && edit_step(true).is_none())),
                 true,
             ),
             separator(),
-            MenuItem::os_action("Cut", Cut, OsAction::Cut).disabled(!mac && !main.edit_text),
+            MenuItem::os_action(i18n::t_in(locale, Key::MenuEditCut), Cut, OsAction::Cut)
+                .disabled(!mac && !main.edit_text),
             if !main.copy_selection && copy_line {
                 context_item(
-                    MenuItem::action("Copy", Copy),
+                    MenuItem::action(i18n::t_in(locale, Key::MenuEditCopy), Copy),
                     view_target,
                     if mac {
                         Some(ContextScope::FocusedLine)
@@ -2281,23 +2529,28 @@ fn command_menus(state: &NativeMenuState, host: broscribe_platform::HostPlatform
                     },
                 )
             } else {
-                MenuItem::os_action("Copy", Copy, OsAction::Copy)
+                MenuItem::os_action(i18n::t_in(locale, Key::MenuEditCopy), Copy, OsAction::Copy)
                     .disabled((!mac || main_active) && !can_copy)
             },
-            MenuItem::os_action("Paste", Paste, OsAction::Paste).disabled(!mac && !main.edit_text),
             MenuItem::os_action(
-                words("Select All", "Select all"),
+                i18n::t_in(locale, Key::MenuEditPaste),
+                Paste,
+                OsAction::Paste,
+            )
+            .disabled(!mac && !main.edit_text),
+            MenuItem::os_action(
+                i18n::t_menu_in(locale, MenuKey::MenuEditSelectAll, mac),
                 SelectAll,
                 OsAction::SelectAll,
             )
             .disabled(!mac && !main.edit_text),
             separator(),
-            MenuItem::submenu(Menu::new("Find").items(find)),
+            MenuItem::submenu(Menu::new(i18n::t_in(locale, Key::MenuTopFind)).items(find)),
         ]),
-        Menu::new("View").items(view),
-        Menu::new("Go").items(go),
-        Menu::new("Meeting").items(
-            crate::views::meeting::command_menu(active_meeting, host)
+        Menu::new(i18n::t_in(locale, Key::MenuTopView)).items(view),
+        Menu::new(i18n::t_in(locale, Key::MenuTopGo)).items(go),
+        Menu::new(i18n::t_in(locale, Key::NavMeeting)).items(
+            crate::views::meeting::command_menu(active_meeting, host, locale)
                 .into_iter()
                 .map(|item| {
                     let scope = match &item {
@@ -2327,35 +2580,50 @@ fn command_menus(state: &NativeMenuState, host: broscribe_platform::HostPlatform
                     context_item(item, view_target, scope)
                 }),
         ),
-        Menu::new("Recording").items(recording),
+        Menu::new(i18n::t_in(locale, Key::MenuTopRecording)).items(recording),
     ];
     if mac {
-        menus.push(Menu::new("Window").items([
-            bind_window(MenuItem::action("Minimize", MinimizeWindow).disabled(!state.minimize)),
-            bind_window(MenuItem::action("Zoom", ZoomWindow).disabled(!state.zoom)),
-            separator(),
-            shared(ShowControls),
-            separator(),
-            MenuItem::action("Bring All to Front", BringAllToFront),
-            separator(),
-            MenuItem::action("BroScribe", OpenBroScribe).disabled(variant),
-        ]));
+        // Keep GPUI's special AppKit Window-menu identifier literal; items inside are localized.
+        menus.push(
+            Menu::new("Window").items([
+                bind_window(
+                    MenuItem::action(
+                        i18n::t_in(locale, Key::WindowControlMinimize),
+                        MinimizeWindow,
+                    )
+                    .disabled(!state.minimize),
+                ),
+                bind_window(
+                    MenuItem::action(i18n::t_in(locale, Key::MenuWindowZoom), ZoomWindow)
+                        .disabled(!state.zoom),
+                ),
+                separator(),
+                shared(ShowControls),
+                separator(),
+                MenuItem::action(
+                    i18n::t_in(locale, Key::MenuWindowBringAllToFront),
+                    BringAllToFront,
+                ),
+                separator(),
+                MenuItem::action(TITLE, OpenBroScribe).disabled(variant),
+            ]),
+        );
     }
-    menus.push(Menu::new("Help").items([
+    menus.push(Menu::new(i18n::t_in(locale, Key::MenuTopHelp)).items([
         shared(Shortcuts),
         separator(),
-        MenuItem::action(DIAGNOSTICS_LABEL, ShowDiagnostics),
+        MenuItem::action(i18n::t_in(locale, Key::CommonDiagnostics), ShowDiagnostics),
         MenuItem::action(
-            words("Third-Party Licences", "Third-party licences"),
+            i18n::t_menu_in(locale, MenuKey::MenuThirdPartyLicenses, mac),
             ShowLicences,
         ),
     ]));
     menus
 }
 
-fn update_label(update: &UpdateMenu, mac: bool) -> String {
+fn update_label(update: &UpdateMenu, locale: Locale, mac: bool) -> String {
     update
-        .label(mac, false)
+        .label_in(locale, mac, false)
         .expect("app menus always show updates")
 }
 
@@ -2434,6 +2702,7 @@ fn refresh_native_menus(cx: &mut App) {
     let mut state = app.as_ref().map_or_else(NativeMenuState::default, |app| {
         NativeMenuState::from_app(app.read(cx), cx)
     });
+    state.locale = i18n::locale(cx);
     if let Some(active) = crate::ui::windows::key_window(cx) {
         state.window = true;
         state.window_target = Some(active.window_id());
@@ -2527,7 +2796,7 @@ fn apply_context_selection(
         return;
     };
     if cx.active_window() != Some(active) {
-        refuse(VIEW_MENU_CHANGED, cx);
+        refuse(Key::NoticeMenuRefusalViewChanged, cx);
         return;
     }
     let outcome = active
@@ -2541,42 +2810,50 @@ fn apply_context_selection(
                 .ok()?;
             let current = view.read(cx).menu_target(window, cx);
             if current.view != shown || window.has_active_dialog(cx) {
-                return Some(Err(VIEW_MENU_CHANGED));
+                return Some(Err(Key::NoticeMenuRefusalViewChanged));
             }
             match *scope {
                 ContextScope::Line(index, ref line)
                     if view.read(cx).menu_transcript_line(window, cx) != Some((index, line)) =>
                 {
-                    return Some(Err(LINE_MENU_CHANGED));
+                    return Some(Err(Key::NoticeMenuRefusalLineChanged));
                 }
                 ContextScope::FocusedLine
                     if view.read(cx).menu_transcript_line(window, cx).is_none() =>
                 {
-                    return Some(Err(LINE_MENU_CHANGED));
+                    return Some(Err(Key::NoticeMenuRefusalLineChanged));
                 }
                 ContextScope::History { redo, id } => {
                     if window.has_focused_input(cx) {
-                        return Some(Err(HISTORY_MENU_CHANGED));
+                        return Some(Err(Key::NoticeMenuRefusalHistoryChanged));
                     }
                     let applied =
                         crate::ui::MainWindow::apply_menu_history(&view, redo, id, window, cx);
-                    return Some(applied.then_some(()).ok_or(HISTORY_MENU_CHANGED));
+                    return Some(
+                        applied
+                            .then_some(())
+                            .ok_or(Key::NoticeMenuRefusalHistoryChanged),
+                    );
                 }
                 ContextScope::ActionUndo(generation) => {
                     if window.has_focused_input(cx) {
-                        return Some(Err(HISTORY_MENU_CHANGED));
+                        return Some(Err(Key::NoticeMenuRefusalHistoryChanged));
                     }
                     let applied = view.update(cx, |main, cx| {
                         main.actions_surface().undo_shown(generation, window, cx)
                     });
-                    return Some(applied.then_some(()).ok_or(HISTORY_MENU_CHANGED));
+                    return Some(
+                        applied
+                            .then_some(())
+                            .ok_or(Key::NoticeMenuRefusalHistoryChanged),
+                    );
                 }
                 ContextScope::Playback { pause } => {
                     crate::ui::MainWindow::apply_menu_playback(&view, pause, window, cx);
                     return Some(Ok(()));
                 }
                 ContextScope::Person(ref person) if current.person.as_ref() != Some(person) => {
-                    return Some(Err(VIEW_MENU_CHANGED));
+                    return Some(Err(Key::NoticeMenuRefusalViewChanged));
                 }
                 ContextScope::Retention {
                     meeting,
@@ -2586,7 +2863,7 @@ fn apply_context_selection(
                     if current.view.route.selected_meeting() != Some(&meeting)
                         || current.recording.as_ref() != Some(&recording)
                     {
-                        return Some(Err(RETENTION_MENU_CHANGED));
+                        return Some(Err(Key::NoticeMenuRefusalRetentionChanged));
                     }
                     crate::ui::MainWindow::apply_menu_retention(&view, keep, window, cx);
                     return Some(Ok(()));
@@ -2599,7 +2876,7 @@ fn apply_context_selection(
         })
         .ok()
         .flatten();
-    if let Err(reason) = outcome.unwrap_or(Err(VIEW_MENU_CHANGED)) {
+    if let Err(reason) = outcome.unwrap_or(Err(Key::NoticeMenuRefusalViewChanged)) {
         refuse(reason, cx);
     }
 }
@@ -2613,7 +2890,10 @@ fn apply_window_selection(
     let Some(active) =
         crate::ui::windows::key_window(cx).filter(|active| active.window_id() == window_id)
     else {
-        on_command(AppCommand::MenuRefused(WINDOW_MENU_CHANGED), cx);
+        on_command(
+            AppCommand::MenuRefused(Key::NoticeMenuRefusalWindowChanged),
+            cx,
+        );
         return;
     };
     let _ = active.update(cx, |_, window, cx| {
@@ -2756,7 +3036,7 @@ pub fn install_app_menu(
                     });
                     on_command(
                         command.map_or(
-                            AppCommand::MenuRefused(RECORDING_MENU_CHANGED),
+                            AppCommand::MenuRefused(Key::NoticeMenuRefusalRecordingChanged),
                             AppCommand::Record,
                         ),
                         cx,
@@ -2783,7 +3063,10 @@ pub fn install_app_menu(
                 Ok(SelectionTarget::Recording(command)) => recording(Some(command.clone()), cx),
                 Ok(target @ SelectionTarget::Context { .. }) => {
                     let Some(active) = cx.active_window() else {
-                        report_refusal(AppCommand::MenuRefused(VIEW_MENU_CHANGED), cx);
+                        report_refusal(
+                            AppCommand::MenuRefused(Key::NoticeMenuRefusalViewChanged),
+                            cx,
+                        );
                         return;
                     };
                     let selection = CatalogSelection {
@@ -2809,7 +3092,9 @@ pub fn install_app_menu(
             },
         );
 
-        let recording_changed = send(AppCommand::MenuRefused(RECORDING_MENU_CHANGED));
+        let recording_changed = send(AppCommand::MenuRefused(
+            Key::NoticeMenuRefusalRecordingChanged,
+        ));
         let keep_app = app.clone();
         cx.on_action(move |action: &KeepRecording, cx| {
             let Some(daemon) = keep_app
@@ -2842,7 +3127,7 @@ pub fn install_app_menu(
                 recording_changed(cx);
             }
         });
-        let prompt_changed = send(AppCommand::MenuRefused(PROMPT_MENU_CHANGED));
+        let prompt_changed = send(AppCommand::MenuRefused(Key::NoticeMenuRefusalPromptChanged));
         cx.on_action(move |action: &AnswerRecordingPrompt, cx| {
             if let Some(host) = app.upgrade().and_then(|app| app.read(cx).notifications()) {
                 let current = host.update(cx, |host, cx| {
@@ -2865,9 +3150,7 @@ pub fn install_app_menu(
             cx.propagate();
         }
     });
-    let stale_status = send(AppCommand::MenuRefused(
-        "The status menu changed. Open it again to see the current commands.",
-    ));
+    let stale_status = send(AppCommand::MenuRefused(Key::NoticeMenuRefusalStatusChanged));
     cx.on_action(move |_: &StaleStatusMenu, cx| stale_status(cx));
     let start_agent = send(AppCommand::StartAgent);
     cx.on_action(move |_: &StartRecordingAgent, cx| start_agent(cx));
@@ -2936,6 +3219,8 @@ pub fn install_app_menu(
         cx.observe(&updates, |_, cx| window_activation_changed(cx))
             .detach();
     }
+    cx.observe_global::<i18n::ActiveLocale>(window_activation_changed)
+        .detach();
     cx.on_window_closed(|cx, id| {
         if let Some(installed) = cx.try_global::<InstalledMenus>()
             && installed
@@ -3063,11 +3348,11 @@ mod tests {
         let mut meeting = MeetingMenuState::transcribing_for_test();
         meeting.copy_line = true;
         meeting.undo = Some(MeetingEditMenuStep {
-            name: "Rename",
+            kind: crate::views::meeting::MeetingEditKind::Rename,
             id: 1,
         });
         meeting.redo = Some(MeetingEditMenuStep {
-            name: "Add Tag",
+            kind: crate::views::meeting::MeetingEditKind::AddTag,
             id: 2,
         });
         main.update(cx, |_, window, cx| {
@@ -3262,7 +3547,7 @@ mod tests {
             // The label stays the same, but the menu must name the exact edit.
             menu.meeting.as_mut().unwrap().undo =
                 Some(crate::views::meeting::MeetingEditMenuStep {
-                    name: "Edit Tags",
+                    kind: crate::views::meeting::MeetingEditKind::AddTag,
                     id,
                 });
             publish(menu.clone(), cx);
@@ -3430,7 +3715,7 @@ mod tests {
                         }
                     }
                     AppCommand::MenuRefused(reason) => {
-                        assert_eq!(reason, RECORDING_MENU_CHANGED);
+                        assert_eq!(reason, Key::NoticeMenuRefusalRecordingChanged);
                         refusals.set(refusals.get() + 1);
                     }
                     _ => {}
@@ -3496,7 +3781,7 @@ mod tests {
                 if surface == "Dock" {
                     dock_actions(
                         DockRecording::from_agent(sources.daemon.read(cx))
-                            .items()
+                            .items(Locale::EnUs)
                             .collect(),
                     )
                 } else {
@@ -3921,11 +4206,11 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            unavailable_reason(&RetranscribeMeeting, &state),
+            unavailable_reason(&RetranscribeMeeting, &state, Locale::EnUs),
             Some("This meeting is being processed")
         );
         assert_eq!(
-            unavailable_reason(&IdentifyMeetingVoices, &state),
+            unavailable_reason(&IdentifyMeetingVoices, &state, Locale::EnUs),
             Some("There are no voices waiting for names")
         );
     }
@@ -4073,7 +4358,7 @@ mod tests {
         );
         assert_eq!(
             rows(&state, "Help"),
-            ["Keyboard Shortcuts", "Diagnostics", "Third-Party Licences"]
+            ["Keyboard Shortcuts", "Diagnostics", "Third-Party Licenses"]
                 .map(|label| (label.to_owned(), false))
         );
         assert_eq!(
@@ -4857,7 +5142,7 @@ mod tests {
             DockRecording::Active(2),
             DockRecording::Idle(3),
         ] {
-            if let Some(items) = menu.update(state) {
+            if let Some(items) = menu.update(Locale::EnUs, state) {
                 jump.replace(&items).unwrap();
             }
         }
@@ -5200,5 +5485,315 @@ mod tests {
         assert!(menus[1].1.contains(&("Close".into(), false)));
         assert!(menus[7].1.contains(&("Minimize".into(), false)));
         assert!(menus[7].1.contains(&("Zoom".into(), false)));
+    }
+
+    #[gpui::test]
+    fn native_app_menu_relabels_live_on_locale_change_without_duplicate_actions(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::views::meeting::{MeetingEditKind, MeetingEditMenuStep, MeetingMenuState};
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let app = state(cx, dir.path());
+        let about_count = Rc::new(Cell::new(0usize));
+        let main = cx.add_window(|_, _| Blank);
+        let mut meeting = MeetingMenuState::transcribing_for_test();
+        meeting.undo = Some(MeetingEditMenuStep {
+            id: 1,
+            kind: MeetingEditKind::Rename,
+        });
+        main.update(cx, |_, window, cx| {
+            window.activate_window();
+            let id = window.window_handle().window_id();
+            let count = about_count.clone();
+            install_app_menu(
+                Some(&app),
+                move |command, _| {
+                    if matches!(command, AppCommand::About) {
+                        count.set(count.get() + 1);
+                    }
+                },
+                cx,
+            );
+            publish_main_menu(
+                id,
+                MainMenuState {
+                    meeting: Some(meeting),
+                    target: Some(MainMenuTarget {
+                        view: ViewMenuTarget {
+                            window: id,
+                            library: app.read(cx).library().root().to_path_buf(),
+                            route: app.read(cx).route().clone(),
+                        },
+                        person: None,
+                        recording: None,
+                    }),
+                    ..Default::default()
+                },
+                cx,
+            );
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update(|cx| i18n::apply_locale(Locale::FrFr, cx));
+        cx.run_until_parked();
+
+        let menus = cx.update(|cx| cx.get_menus()).unwrap();
+        let top_names: Vec<_> = menus.iter().map(|menu| menu.name.as_str()).collect();
+        assert_eq!(
+            top_names,
+            [
+                "BroScribe",
+                "Fichier",
+                "Édition",
+                "Présentation",
+                "Aller",
+                "Réunion",
+                "Enregistrement",
+                "Window",
+                "Aide",
+            ]
+        );
+        let item_names = |menu_name: &str| -> Vec<String> {
+            menus
+                .iter()
+                .find(|menu| menu.name == menu_name)
+                .unwrap()
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    OwnedMenuItem::Action { name, .. } => Some(name.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let window_items = item_names("Window");
+        assert!(
+            window_items.contains(&"Réduire".to_owned()),
+            "{window_items:?}"
+        );
+        assert!(
+            window_items.contains(&"Tout ramener au premier plan".to_owned()),
+            "{window_items:?}"
+        );
+        let edit_items = item_names("Édition");
+        assert!(
+            edit_items.contains(&"Annuler\u{00a0}: Renommer".to_owned()),
+            "{edit_items:?}"
+        );
+
+        cx.update(|cx| cx.dispatch_action(&ShowAbout));
+        cx.run_until_parked();
+        assert_eq!(about_count.get(), 1);
+    }
+
+    #[gpui::test]
+    fn tray_and_dock_menus_relabel_live_on_locale_change(cx: &mut TestAppContext) {
+        use broscribe_platform::fakes::{FakeJumpList, FakeNotifier, FakeStatusItem};
+        use std::sync::Arc;
+
+        struct NoCalls;
+        impl crate::daemon::Transport for NoCalls {
+            fn subscribe(&self) -> Result<Box<dyn crate::daemon::EventStream>, IpcError> {
+                unreachable!("detached fake")
+            }
+            fn call(&self, _: broscribe_ipc::Call) -> Result<serde_json::Value, IpcError> {
+                unreachable!("no daemon calls")
+            }
+        }
+
+        struct SharedStatusItem(Rc<RefCell<FakeStatusItem>>);
+        impl StatusItem for SharedStatusItem {
+            fn set_title(&mut self, title: &str) -> broscribe_platform::Result<()> {
+                self.0.borrow_mut().set_title(title)
+            }
+            fn set_icon(&mut self, icon: StatusIcon) -> broscribe_platform::Result<()> {
+                self.0.borrow_mut().set_icon(icon)
+            }
+            fn set_menu(&mut self, items: Vec<MenuItemSpec>) -> broscribe_platform::Result<()> {
+                self.0.borrow_mut().set_menu(items)
+            }
+            fn set_badge_count(&mut self, n: usize) -> broscribe_platform::Result<()> {
+                self.0.borrow_mut().set_badge_count(n)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let app = state(cx, dir.path());
+        let (tx, clicks) = futures::channel::mpsc::unbounded();
+        let status = Rc::new(RefCell::new(FakeStatusItem::new(tx)));
+        let jump = FakeJumpList::default();
+        let daemon = cx.update(|cx| DaemonClient::detached(Arc::new(NoCalls), cx));
+        daemon.update(cx, |daemon, cx| {
+            daemon.connected = true;
+            cx.notify();
+        });
+        cx.update(|cx| {
+            let notifications = NotificationHost::attach(
+                daemon.clone(),
+                Box::new(FakeNotifier::default()),
+                dir.path().into(),
+                cx,
+            );
+            let agent = cx.new(|cx| AgentStarter::new(app.clone(), daemon.clone(), cx));
+            install(
+                Some(Box::new(SharedStatusItem(status.clone()))),
+                clicks,
+                StatusSources {
+                    state: app,
+                    daemon: daemon.clone(),
+                    notifications,
+                    agent,
+                },
+                None,
+                cx,
+            );
+            install_dock_menu(false, Some(Box::new(jump.clone())), &daemon, cx);
+        });
+        cx.run_until_parked();
+
+        cx.update(|cx| i18n::apply_locale(Locale::FrFr, cx));
+        cx.run_until_parked();
+
+        let tray_titles: Vec<_> = status
+            .borrow()
+            .menu
+            .iter()
+            .map(|item| item.title.clone())
+            .collect();
+        for expected in [
+            "Ouvrir BroScribe",
+            "Démarrer l’enregistrement",
+            "Réglages",
+            "Quitter BroScribe",
+        ] {
+            assert!(
+                tray_titles.iter().any(|title| title == expected),
+                "missing French tray item {expected:?} in {tray_titles:?}"
+            );
+        }
+        let dock_labels: Vec<_> = jump
+            .0
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .iter()
+            .map(|item| item.label)
+            .collect();
+        assert_eq!(
+            dock_labels,
+            [
+                "Démarrer l’enregistrement",
+                "Afficher les contrôles d’enregistrement",
+                "Révision",
+            ]
+        );
+    }
+
+    #[gpui::test]
+    fn shortcuts_dialog_and_menu_refusals_relabel_live_in_french(cx: &mut TestAppContext) {
+        use broscribe_platform::HostPlatform;
+        use broscribe_platform::fakes::{FakeMicCapture, FakeSystemInfo};
+        use std::sync::Arc;
+
+        let (_, visual) = crate::ui::kit::root_window(cx, 640., 420., |_, cx| {
+            gpui::AppContext::new(cx, |_| Blank)
+        });
+        let handle = visual.update(|window, _| window.window_handle());
+        visual.update(|_, cx| i18n::apply_locale(Locale::FrFr, cx));
+        visual.update(|_, cx| show_shortcuts(handle, cx));
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("shortcuts-title")).1,
+                "Raccourcis clavier"
+            );
+            assert_eq!(tree.read(tree.find("shortcuts-close")).1, "Fermer");
+            assert!(!tree.nodes.iter().any(|node| node.name == "Close"));
+            let rows = shortcut_rows(HostPlatform::MacOs, cx);
+            assert!(rows.iter().any(|(group, _, _)| group == "Fenêtre"));
+            assert!(!rows.iter().any(|(group, _, _)| group == "Window"));
+        });
+        visual.simulate_keystrokes("escape");
+        visual.run_until_parked();
+
+        visual.update(|_, cx| show_meeting_shortcuts(handle, cx));
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("shortcuts-title")).1,
+                "Raccourcis clavier d’une réunion"
+            );
+            assert_eq!(tree.read(tree.find("meeting-shortcuts-close")).1, "Fermer");
+            assert!(!tree.nodes.iter().any(|node| node.name == "Close"));
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config
+            .setup
+            .completed_steps
+            .push(crate::views::setup::ASSISTANT_DONE.into());
+        let app = cx.new(|cx| {
+            AppState::new(
+                crate::test_support::app_init(
+                    resolve_paths(&FakePaths::new(dir.path())).unwrap(),
+                    config,
+                    Library::open(dir.path().join("lib")).unwrap(),
+                    dir.path().join("no-such-cli"),
+                ),
+                cx,
+            )
+        });
+        crate::test_support::open_meetings(&app, cx);
+        let deps = crate::views::setup::SetupDeps {
+            mic: Arc::new(FakeMicCapture::new(16_000)),
+            system: Arc::new(FakeSystemInfo::default()),
+        };
+        let main_handle = cx
+            .update(|cx| {
+                i18n::apply_locale(Locale::EnUs, cx);
+                crate::ui::theme::init(cx);
+                crate::ui::open_main_window(&app, &deps, cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert!(show_menu_refusal(
+                main_handle.into(),
+                Key::NoticeMenuRefusalViewChanged,
+                cx,
+            ));
+        });
+        let mut main_visual = gpui::VisualTestContext::from_window(main_handle.into(), cx);
+        main_visual.run_until_parked();
+        main_visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            let notice = &tree.read(tree.find("command-notice")).1;
+            assert!(
+                notice.contains("Menu command unavailable.")
+                    && notice.contains("The view changed."),
+                "{notice}"
+            );
+        });
+        main_visual.update(|_, cx| i18n::apply_locale(Locale::FrFr, cx));
+        main_visual.run_until_parked();
+        main_visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            let notice = &tree.read(tree.find("command-notice")).1;
+            assert!(
+                notice.contains("Commande du menu indisponible.")
+                    && notice.contains(
+                        "La vue a changé. Rouvrez le menu pour voir les commandes actuelles."
+                    ),
+                "{notice}"
+            );
+        });
     }
 }

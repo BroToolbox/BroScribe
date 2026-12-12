@@ -33,6 +33,7 @@ use gpui::{App, Context, Entity, Subscription, Task};
 use serde_json::Value;
 
 use crate::daemon::{DaemonClient, DaemonEvent};
+use crate::i18n::{self, Key, Locale, MenuKey};
 use crate::jobs::{self, ChildKind, CliError};
 use crate::state::{AppState, AppStateInit};
 
@@ -315,6 +316,9 @@ impl PartialEq for StartupFailure {
         self.stage == other.stage && self.path == other.path
     }
 }
+/// Command shown on the maintenance screen to exit maintenance mode.
+pub(crate) const MAINTENANCE_DISABLE_COMMAND: &str = "broscribe maintenance disable";
+
 impl Eq for StartupFailure {}
 impl StartupFailure {
     // Source errors can contain file contents, process output or private paths.
@@ -330,80 +334,111 @@ impl StartupFailure {
     pub fn admission(&self) -> Option<Arc<ModeLease>> {
         self.admission.clone()
     }
+
+    /// The window's heading in `locale`.
+    pub fn title_in(&self, locale: Locale) -> &'static str {
+        let key = match self.stage {
+            StartupStage::Paths => Key::StartupStagePathsTitle,
+            StartupStage::Admission => Key::StartupStageAdmissionTitle,
+            StartupStage::Instance => Key::StartupStageInstanceTitle,
+            StartupStage::Config => Key::StartupStageConfigTitle,
+            StartupStage::Library => Key::StartupStageLibraryTitle,
+            StartupStage::Cli => Key::StartupStageCliTitle,
+        };
+        i18n::t_in(locale, key)
+    }
+
     /// The window's heading.
     pub fn title(&self) -> &'static str {
-        match self.stage {
-            StartupStage::Paths => "Couldn't find BroScribe's folders",
-            StartupStage::Admission => "Couldn't use BroScribe's data folder",
-            StartupStage::Instance => "Couldn't lock BroScribe's data folder",
-            StartupStage::Config => "Couldn't read BroScribe's settings",
-            StartupStage::Library => "Couldn't open BroScribe's library",
-            StartupStage::Cli => "Couldn't start BroScribe's command-line tool",
-        }
+        self.title_in(Locale::EnUs)
+    }
+
+    /// A support detail drawn from the launch stage in `locale`, with no input values.
+    pub fn detail_in(&self, locale: Locale) -> &'static str {
+        let key = match self.stage {
+            StartupStage::Paths => Key::StartupStagePathsDetail,
+            StartupStage::Admission => Key::StartupStageAdmissionDetail,
+            StartupStage::Instance => Key::StartupStageInstanceDetail,
+            StartupStage::Config => Key::StartupStageConfigDetail,
+            StartupStage::Library => Key::StartupStageLibraryDetail,
+            StartupStage::Cli => Key::StartupStageCliDetail,
+        };
+        i18n::t_in(locale, key)
     }
 
     /// A support detail drawn from the launch stage, with no input values.
     pub fn detail(&self) -> &'static str {
-        match self.stage {
-            StartupStage::Paths => "A data or library folder couldn't be found.",
-            StartupStage::Admission => {
-                "Another BroScribe window or command may be using the data folder."
-            }
-            StartupStage::Instance => "BroScribe couldn't get exclusive access to the data folder.",
-            StartupStage::Config => "The settings file may have a mistake or be unreadable.",
-            StartupStage::Library => "The library folder may be unavailable or unwritable.",
-            StartupStage::Cli => "The command-line tool is missing or couldn't run.",
-        }
+        self.detail_in(Locale::EnUs)
+    }
+
+    /// The location's purpose in `locale` (safe to share even when its path is private).
+    pub fn location_kind_in(&self, locale: Locale) -> &'static str {
+        let key = match self.stage {
+            StartupStage::Paths => Key::StartupStagePathsLocation,
+            StartupStage::Admission | StartupStage::Instance => Key::StartupStageDataLocation,
+            StartupStage::Config => Key::StartupStageConfigLocation,
+            StartupStage::Library => Key::StartupStageLibraryLocation,
+            StartupStage::Cli => Key::StartupStageCliLocation,
+        };
+        i18n::t_in(locale, key)
     }
 
     /// The location's purpose is safe to share even when its path is private.
     pub fn location_kind(&self) -> &'static str {
-        match self.stage {
-            StartupStage::Paths => "Data or library folder",
-            StartupStage::Admission | StartupStage::Instance => "Data folder",
-            StartupStage::Config => "Settings file",
-            StartupStage::Library => "Library folder",
-            StartupStage::Cli => "Command-line tool",
-        }
+        self.location_kind_in(Locale::EnUs)
     }
 
-    /// A shareable report. The file path stays in the local window.
-    pub(crate) fn support_report(&self) -> String {
+    /// A shareable report in `locale`. The file path stays in the local window.
+    pub(crate) fn support_report_in(&self, locale: Locale) -> String {
+        let details = i18n::fmt_in(
+            locale,
+            Key::StartupErrorDetailsLine,
+            &[("detail", self.detail_in(locale))],
+        );
         let mut text = format!(
-            "{}.\n\nDetails: {}\n\n{}",
-            self.title(),
-            self.detail(),
-            self.guidance()
+            "{}.\n\n{details}\n\n{}",
+            self.title_in(locale),
+            self.guidance_in(locale)
         );
         if self.path.is_some() {
-            text.push_str(&format!("\n\nLocation: {}", self.location_kind()));
+            let location = i18n::fmt_in(
+                locale,
+                Key::StartupErrorLocationLine,
+                &[("path", self.location_kind_in(locale))],
+            );
+            text.push_str(&format!("\n\n{location}"));
         }
         if self.stage == StartupStage::Cli {
-            text.push_str("\n\nCheck that the custom command-line tool is installed correctly.");
+            text.push_str(&format!(
+                "\n\n{}",
+                i18n::t_in(locale, Key::StartupErrorCliReportHint)
+            ));
         }
         text
     }
 
+    /// A shareable report. The file path stays in the local window.
+    #[cfg(test)]
+    pub(crate) fn support_report(&self) -> String {
+        self.support_report_in(Locale::EnUs)
+    }
+
+    /// What the user can do about it in `locale`. Nothing here was changed or replaced.
+    pub fn guidance_in(&self, locale: Locale) -> &'static str {
+        let key = match self.stage {
+            StartupStage::Paths => Key::StartupStagePathsGuidance,
+            StartupStage::Admission => Key::StartupStageAdmissionGuidance,
+            StartupStage::Instance => Key::StartupStageInstanceGuidance,
+            StartupStage::Config => Key::StartupStageConfigGuidance,
+            StartupStage::Library => Key::StartupStageLibraryGuidance,
+            StartupStage::Cli => Key::StartupStageCliGuidance,
+        };
+        i18n::t_in(locale, key)
+    }
+
     /// What the user can do about it. Nothing here was changed or replaced.
     pub fn guidance(&self) -> &'static str {
-        match self.stage {
-            StartupStage::Paths => {
-                "Check any custom data or library folder you set, then choose Try again. Nothing was opened or changed."
-            }
-            StartupStage::Admission => {
-                "Close other BroScribe windows or commands, then choose Try again. Nothing was changed."
-            }
-            StartupStage::Instance => {
-                "Check that the data folder exists and that you can write to it, then choose Try again."
-            }
-            StartupStage::Config => {
-                "Fix the settings file below or move it elsewhere, then choose Try again. BroScribe hasn't changed it."
-            }
-            StartupStage::Library => {
-                "Check that the library folder below is available, for example that its drive is connected, and that you can write to it. Then choose Try again. Nothing in it was changed."
-            }
-            StartupStage::Cli => "Reinstall BroScribe, then open it again.",
-        }
+        self.guidance_in(Locale::EnUs)
     }
 }
 
@@ -499,16 +534,18 @@ pub(crate) enum AgentRecovery {
 }
 
 impl AgentRecovery {
-    pub(crate) fn label(self, mac_menu: bool) -> &'static str {
+    pub(crate) fn label_in(self, locale: Locale, mac_menu: bool) -> &'static str {
         match self {
-            Self::Start => "Start BroScribe Agent",
-            Self::Setup if mac_menu => "Set Up BroScribe Agent",
-            Self::Setup => "Set up BroScribe Agent",
-            Self::LoginItems => "Open Login Items",
-            Self::Reinstall => "Reinstall",
-            Self::Retry if mac_menu => "Try Again",
-            Self::Retry => "Try again",
+            Self::Start => i18n::t_in(locale, Key::AgentRecoveryStart),
+            Self::Setup => i18n::t_menu_in(locale, MenuKey::AgentRecoverySetup, mac_menu),
+            Self::LoginItems => i18n::t_in(locale, Key::AgentRecoveryLoginItems),
+            Self::Reinstall => i18n::t_in(locale, Key::AgentRecoveryReinstall),
+            Self::Retry => i18n::t_menu_in(locale, MenuKey::AgentRecoveryRetry, mac_menu),
         }
+    }
+
+    pub(crate) fn label(self, mac_menu: bool) -> &'static str {
+        self.label_in(Locale::EnUs, mac_menu)
     }
 }
 
@@ -553,30 +590,32 @@ impl AgentStartStatus {
         Some(format!("BroScribe {app} (protocol {protocol})\n{detail}"))
     }
 
+    /// The line shown beside the control in `locale`, if any.
+    pub fn message_in(&self, locale: Locale) -> Option<String> {
+        let key = match self {
+            Self::Idle => Key::AgentStatusIdle,
+            Self::Connecting => Key::AgentStatusConnecting,
+            Self::Stopped => Key::AgentStatusStopped,
+            Self::Starting => Key::AgentStatusStarting,
+            Self::WaitingForAgent => Key::AgentStatusWaiting,
+            Self::NotInstalled => Key::AgentStatusNotInstalled,
+            Self::NeedsApproval => Key::AgentStatusNeedsApproval,
+            Self::Outdated { .. } => Key::AgentStatusOutdated,
+            Self::DidNotConnect => Key::AgentStatusDidNotConnect,
+            Self::Failed(cause) => {
+                return Some(crate::jobs::failure_text(
+                    i18n::t_in(locale, Key::AgentStatusFailedPrefix),
+                    cause,
+                    "",
+                ));
+            }
+        };
+        Some(i18n::t_in(locale, key).to_owned())
+    }
+
     /// The line shown beside the control, if any.
     pub fn message(&self) -> Option<String> {
-        match self {
-            Self::Idle => Some(format!("Can't reach {}.", crate::ui::terms::AGENT_NAME)),
-            Self::Connecting => Some("Connecting to BroScribe Agent…".into()),
-            Self::Stopped => Some("BroScribe Agent isn't running.".into()),
-            Self::Starting => Some("Starting BroScribe Agent…".into()),
-            Self::WaitingForAgent => {
-                Some("BroScribe Agent started. Waiting for it to connect…".into())
-            }
-            Self::NotInstalled => Some("BroScribe Agent isn't installed.".into()),
-            Self::NeedsApproval => Some("Waiting for your approval in Login Items".into()),
-            Self::Outdated { .. } => {
-                Some("BroScribe Agent is older than this app. Reinstall it to continue.".into())
-            }
-            Self::DidNotConnect => {
-                Some("Couldn't start BroScribe Agent. It didn't respond within 20 seconds.".into())
-            }
-            Self::Failed(cause) => Some(crate::jobs::failure_text(
-                "Couldn't start BroScribe Agent.",
-                cause,
-                "",
-            )),
-        }
+        self.message_in(Locale::EnUs)
     }
 
     /// A failure (`Alert`) rather than progress (`Status`).

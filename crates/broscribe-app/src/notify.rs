@@ -44,12 +44,27 @@ fn is_update_notice(id: &str) -> bool {
 
 pub(crate) const FINAL_PREFIX: &str = "final-";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FinalMeetingUnavailableReason {
+    WrongLibrary,
+    Missing,
+}
+
+impl FinalMeetingUnavailableReason {
+    pub(crate) fn key(self) -> crate::i18n::Key {
+        match self {
+            Self::WrongLibrary => crate::i18n::Key::NoticeFinalMeetingWrongLibrary,
+            Self::Missing => crate::i18n::Key::NoticeFinalMeetingMissing,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum NotificationEvent {
     FallbackChanged,
     OpenMainWindow,
     OpenMeeting(String),
-    FinalMeetingUnavailable(&'static str),
+    FinalMeetingUnavailable(FinalMeetingUnavailableReason),
     OpenPanel,
     OpenRecording(String),
     OpenLibrary,
@@ -471,12 +486,17 @@ impl NotificationHost {
             if !matches!(claim.delivery, UpdateDelivery::Claimed) {
                 return;
             }
+            let title = crate::i18n::fmt(
+                crate::i18n::Key::NotifyUpdateAvailableTitle,
+                &[("version", &release.version)],
+                cx,
+            );
+            let body = crate::i18n::t(crate::i18n::Key::NotifyUpdateAvailableBody, cx).into();
             let delivery = self.submit(
                 NotificationRequest {
                     id: id.clone(),
-                    title: format!("BroScribe {} is available", release.version),
-                    body: "Open Settings to download it. Installation needs your confirmation."
-                        .into(),
+                    title,
+                    body,
                     actions: Vec::new(),
                     meeting_id: None,
                 },
@@ -628,14 +648,14 @@ impl NotificationHost {
     }
 
     /// Reports a stale command when neither window can show the refusal.
-    pub fn post_menu_refusal(&mut self, reason: &str, cx: &mut Context<Self>) {
+    pub fn post_menu_refusal(&mut self, reason: crate::i18n::Key, cx: &mut Context<Self>) {
         // Each refusal is a new event. Distinct native IDs keep overlapping
         // asynchronous deliveries from replacing each other.
         self.post_new(
             NotificationRequest {
                 id: format!("menu-command-unavailable-{:032x}", rand::random::<u128>()),
-                title: crate::menu::MENU_REFUSAL_TITLE.into(),
-                body: reason.into(),
+                title: crate::i18n::t(crate::i18n::Key::NoticeMenuRefusalTitle, cx).into(),
+                body: crate::i18n::t(reason, cx).into(),
                 actions: Vec::new(),
                 meeting_id: None,
             },
@@ -652,20 +672,21 @@ impl NotificationHost {
         use broscribe_platform::HostPlatform;
         let body = match host {
             HostPlatform::Windows => {
-                "Recording and processing continue. Open BroScribe from the Start menu or from Show hidden icons (^) on the taskbar."
+                crate::i18n::t(crate::i18n::Key::NotifyMainWindowClosedBodyWindows, cx)
             }
             HostPlatform::Linux => {
-                "Recording and processing continue. Open BroScribe from your app launcher."
+                crate::i18n::t(crate::i18n::Key::NotifyMainWindowClosedBodyLinux, cx)
             }
             HostPlatform::MacOs => return,
         };
         let seen = crate::ui_state::current(cx)
             .is_some_and(|state| state.seen_notices.iter().any(|id| id == MAIN_WINDOW_CLOSED));
         if !seen && crate::ui::once::claim(&self.data_dir, MAIN_WINDOW_CLOSED) {
+            let title = crate::i18n::t(crate::i18n::Key::NotifyMainWindowClosedTitle, cx).into();
             self.post_local(
                 NotificationRequest {
                     id: MAIN_WINDOW_CLOSED.into(),
-                    title: "BroScribe is still running".into(),
+                    title,
                     body: body.into(),
                     actions: Vec::new(),
                     meeting_id: None,
@@ -685,33 +706,56 @@ impl NotificationHost {
             return;
         }
         let mac = host == HostPlatform::MacOs;
-        let reopen = match (host, crate::ui::status_icon_place(cx)) {
+        let reopen: String = match (host, crate::ui::status_icon_place(cx)) {
             (HostPlatform::MacOs, StatusIconPlace::MenuBar)
                 if !crate::menu::status_item_hidden(cx) =>
             {
-                "The BroScribe icon in the menu bar opens them again."
+                crate::i18n::t(
+                    crate::i18n::Key::NotifyRecordingControlsClosedReopenMenuBar,
+                    cx,
+                )
+                .into()
             }
-            (HostPlatform::MacOs, _) => "Window › Show Recording Controls opens them again.",
-            (HostPlatform::Windows, _) => {
-                "The BroScribe icon in the notification area opens them again; Windows may keep it under Show hidden icons (^)."
-            }
-            (HostPlatform::Linux, StatusIconPlace::SystemTray) => {
-                "The BroScribe icon in the system tray opens them again."
-            }
-            (HostPlatform::Linux, _) => {
-                "The Recording button in BroScribe's toolbar opens them again."
-            }
+            (HostPlatform::MacOs, _) => crate::i18n::fmt(
+                crate::i18n::Key::NotifyRecordingControlsClosedReopenWindowMenu,
+                &[(
+                    "item",
+                    crate::i18n::t_menu(crate::i18n::MenuKey::MenuRecordingShowControls, true, cx),
+                )],
+                cx,
+            ),
+            (HostPlatform::Windows, _) => crate::i18n::t(
+                crate::i18n::Key::NotifyRecordingControlsClosedReopenNotificationArea,
+                cx,
+            )
+            .into(),
+            (HostPlatform::Linux, StatusIconPlace::SystemTray) => crate::i18n::t(
+                crate::i18n::Key::NotifyRecordingControlsClosedReopenSystemTray,
+                cx,
+            )
+            .into(),
+            (HostPlatform::Linux, _) => crate::i18n::t(
+                crate::i18n::Key::NotifyRecordingControlsClosedReopenToolbar,
+                cx,
+            )
+            .into(),
         };
+        let title = crate::i18n::t_menu(
+            crate::i18n::MenuKey::NotifyRecordingControlsClosedTitle,
+            mac,
+            cx,
+        )
+        .into();
+        let body = crate::i18n::fmt(
+            crate::i18n::Key::NotifyRecordingControlsClosedBody,
+            &[("reopen", reopen.as_str())],
+            cx,
+        );
         self.post_local(
             NotificationRequest {
                 id: PANEL_CLOSED_WHILE_RECORDING.into(),
-                title: if mac {
-                    "Still Recording"
-                } else {
-                    "Still recording"
-                }
-                .into(),
-                body: format!("Closing the controls doesn’t stop the recording. {reopen}"),
+                title,
+                body,
                 actions: Vec::new(),
                 meeting_id: None,
             },
@@ -798,10 +842,10 @@ impl NotificationHost {
         self.dismiss(id, cx);
     }
     fn open_final_meeting(&mut self, id: &str, cx: &mut Context<Self>) {
-        const WRONG_LIBRARY: &str =
-            "Open the library and profile where the meeting was recorded, then find it there.";
         let Some(state) = self.app_state.as_ref().and_then(gpui::WeakEntity::upgrade) else {
-            cx.emit(NotificationEvent::FinalMeetingUnavailable(WRONG_LIBRARY));
+            cx.emit(NotificationEvent::FinalMeetingUnavailable(
+                FinalMeetingUnavailableReason::WrongLibrary,
+            ));
             return;
         };
         let library = state.read(cx).library().clone();
@@ -821,9 +865,9 @@ impl NotificationHost {
                             meeting,
                         )
                     })
-                    .ok_or(WRONG_LIBRARY)?;
+                    .ok_or(FinalMeetingUnavailableReason::WrongLibrary)?;
                 if !matches!(library.meeting_exists(&meeting), Ok(true)) {
-                    return Err("The meeting is missing or unavailable in this library.");
+                    return Err(FinalMeetingUnavailableReason::Missing);
                 }
                 Ok(meeting.to_string())
             }
@@ -1070,8 +1114,8 @@ mod tests {
             let daemon = DaemonClient::detached(Arc::new(NoCalls), cx);
             NotificationHost::attach(daemon, Box::new(notifier.clone()), dir.path().into(), cx)
         });
-        let first = "The recording changed. Open the menu again.";
-        let second = "The meeting changed. Open the menu again.";
+        let first = crate::i18n::Key::NoticeMenuRefusalRecordingChanged;
+        let second = crate::i18n::Key::NoticeMenuRefusalViewChanged;
         host.update(cx, |host, cx| host.post_menu_refusal(first, cx));
         let first_id = notifier.actions.lock().unwrap()[0].id.clone();
         host.update(cx, |host, cx| {
@@ -1080,9 +1124,11 @@ mod tests {
             host.post_menu_refusal(second, cx);
             host.post_menu_refusal(second, cx);
         });
+        let first_text = crate::i18n::t_in(crate::i18n::Locale::EnUs, first);
+        let second_text = crate::i18n::t_in(crate::i18n::Locale::EnUs, second);
         let notices = notifier.actions.lock().unwrap();
         let bodies: Vec<_> = notices.iter().map(|notice| notice.body.as_str()).collect();
-        assert_eq!(bodies, [first, second, second]);
+        assert_eq!(bodies, [first_text, second_text, second_text]);
         let ids: BTreeSet<_> = notices.iter().map(|notice| &notice.id).collect();
         assert_eq!(ids.len(), notices.len());
     }

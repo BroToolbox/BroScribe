@@ -666,7 +666,11 @@ impl MeetingView {
         let anchor = ElementId::from("meeting-name-voices");
         let trigger = button(
             "meeting-name-voices",
-            crate::menu::NAME_VOICES_LABEL,
+            crate::i18n::t_menu_in(
+                crate::i18n::Locale::EnUs,
+                crate::i18n::MenuKey::MenuMeetingNameVoices,
+                false,
+            ),
             true,
             cx,
             move |this, window, cx| {

@@ -62,6 +62,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use crate::i18n::{self, Key, Locale, PluralKey};
 use crate::ui::kit::Button;
 use crate::ui::kit::DialogBody as _;
 use crate::ui::kit::Input;
@@ -100,6 +101,7 @@ use crate::views::setup::{self, SetupDeps};
 
 const SIDEBAR_WIDTH: gpui::Rems = gpui::rems(12.5);
 const SIDEBAR_OVERLAY_BREAKPOINT: f32 = 62.5;
+#[cfg(test)]
 const TOOLBAR_SEARCH_LABEL: &str = "Search what was said, people, tags";
 const TOOLBAR_SEARCH_WIDTH: gpui::Rems = gpui::rems(21.5);
 
@@ -123,13 +125,32 @@ impl SidebarPlace {
         }
     }
 
-    fn labels(self) -> (&'static str, &'static str, gpui::assets::IconName) {
+    const fn id(self) -> &'static str {
         match self {
-            Self::Today => ("nav-today", "Today", gpui::assets::IconName::Sun),
-            Self::Meetings => ("nav-meetings", "Meetings", icons::LIBRARY),
-            Self::People => ("nav-people", "People", icons::PEOPLE),
-            Self::Review => ("nav-review", "Review", icons::REVIEW_QUEUE),
+            Self::Today => "nav-today",
+            Self::Meetings => "nav-meetings",
+            Self::People => "nav-people",
+            Self::Review => "nav-review",
         }
+    }
+
+    const fn icon(self) -> gpui::assets::IconName {
+        match self {
+            Self::Today => gpui::assets::IconName::Sun,
+            Self::Meetings => icons::LIBRARY,
+            Self::People => icons::PEOPLE,
+            Self::Review => icons::REVIEW_QUEUE,
+        }
+    }
+
+    fn label_in(self, locale: Locale) -> &'static str {
+        let key = match self {
+            Self::Today => Key::NavToday,
+            Self::Meetings => Key::NavMeetings,
+            Self::People => Key::NavPeople,
+            Self::Review => Key::NavReview,
+        };
+        i18n::t_in(locale, key)
     }
 
     fn for_route(route: &Route) -> Option<usize> {
@@ -177,7 +198,7 @@ struct ShellSnapshot {
     route: Route,
     review_count: Option<usize>,
     review_count_error: Option<String>,
-    index_upgrade_progress: Option<&'static str>,
+    index_upgrade_progress: Option<Key>,
     worker_notice: Option<WorkerNotice>,
     setup_incomplete: bool,
     setup_progress: Option<usize>,
@@ -189,7 +210,7 @@ impl ShellSnapshot {
             route: state.route().clone(),
             review_count: state.review_count(),
             review_count_error: state.review_count_error().map(str::to_owned),
-            index_upgrade_progress: state.index_upgrade().progress(),
+            index_upgrade_progress: state.index_upgrade().progress_key(),
             worker_notice: match state.jobs().worker {
                 WorkerState::Restarting { crashes } => Some(WorkerNotice::Restarting {
                     attempt: crashes + 1,
@@ -243,6 +264,72 @@ fn is_meeting_list(route: &Route) -> bool {
     matches!(route, Route::Meetings | Route::LibraryPerson { .. })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TrayNoticeKind {
+    TrayTip,
+    NoTray,
+}
+
+impl TrayNoticeKind {
+    const fn id(self) -> &'static str {
+        match self {
+            Self::TrayTip => "tray-tip",
+            Self::NoTray => "no-tray",
+        }
+    }
+
+    const fn key(self) -> Key {
+        match self {
+            Self::TrayTip => Key::ShellTrayTip,
+            Self::NoTray => Key::ShellTrayNoTray,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum CommandNotice {
+    Keys {
+        title: Key,
+        detail: Key,
+    },
+    QuitStopFailed {
+        timeout: bool,
+        cause: Option<String>,
+    },
+}
+
+impl CommandNotice {
+    fn render_texts(&self, cx: &App) -> (&'static str, SharedString) {
+        let locale = i18n::locale(cx);
+        match self {
+            Self::Keys { title, detail } => (
+                i18n::t_in(locale, *title),
+                i18n::t_in(locale, *detail).into(),
+            ),
+            Self::QuitStopFailed { timeout: true, .. } => {
+                let timeout = i18n::t_in(locale, Key::QuitStopTimeout);
+                let detail = crate::jobs::failure_text(
+                    "",
+                    timeout,
+                    i18n::t_in(locale, Key::QuitStopFailedHint),
+                );
+                (i18n::t_in(locale, Key::QuitStopFailedTitle), detail.into())
+            }
+            Self::QuitStopFailed {
+                timeout: false,
+                cause,
+            } => {
+                let detail = crate::jobs::failure_text(
+                    "",
+                    cause.as_deref().unwrap_or_default(),
+                    i18n::t_in(locale, Key::QuitStopFailedHint),
+                );
+                (i18n::t_in(locale, Key::QuitStopFailedTitle), detail.into())
+            }
+        }
+    }
+}
+
 pub struct MainWindow {
     state: Entity<AppState>,
     deps: SetupDeps,
@@ -290,8 +377,8 @@ pub struct MainWindow {
     sidebar_focus: gpui::FocusHandle,
     content_focus: gpui::FocusHandle,
     last_area_focus: [Option<gpui::WeakFocusHandle>; 4],
-    command_notice: Option<(&'static str, SharedString)>,
-    tray_notice: Option<(&'static str, &'static str)>,
+    command_notice: Option<CommandNotice>,
+    tray_notice: Option<TrayNoticeKind>,
     tray_place: StatusIconPlace,
     /// What was last rendered from the state.
     shown: ShellSnapshot,
@@ -299,20 +386,33 @@ pub struct MainWindow {
 }
 
 impl MainWindow {
-    pub fn show_command_notice(
-        view: gpui::AnyView,
-        title: &'static str,
-        detail: impl Into<SharedString>,
-        cx: &mut App,
-    ) -> bool {
+    fn set_command_notice(view: gpui::AnyView, notice: CommandNotice, cx: &mut App) -> bool {
         let Ok(view) = view.downcast::<Self>() else {
             return false;
         };
         view.update(cx, |view, cx| {
-            view.command_notice = Some((title, detail.into()));
+            view.command_notice = Some(notice);
             cx.notify();
         });
         true
+    }
+
+    pub(crate) fn show_command_notice_keys(
+        view: gpui::AnyView,
+        title: Key,
+        detail: Key,
+        cx: &mut App,
+    ) -> bool {
+        Self::set_command_notice(view, CommandNotice::Keys { title, detail }, cx)
+    }
+
+    pub(crate) fn show_quit_stop_failed_notice(
+        view: gpui::AnyView,
+        timeout: bool,
+        cause: Option<String>,
+        cx: &mut App,
+    ) -> bool {
+        Self::set_command_notice(view, CommandNotice::QuitStopFailed { timeout, cause }, cx)
     }
 
     pub fn new(
@@ -330,8 +430,9 @@ impl MainWindow {
         let imports = ImportRuns::global(cx);
         let updates = crate::views::update::UpdateView::shared(&state, cx);
         let update_banner = std::cell::RefCell::new(updates.read(cx).banner_state(cx));
-        let toolbar_search =
-            cx.new(|cx| InputState::new(window, cx).placeholder(TOOLBAR_SEARCH_LABEL));
+        let toolbar_search = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(i18n::t(Key::ShellSearchPlaceholder, cx))
+        });
         let recording_control = cx.new(|cx| record_control::RecordControl::new(state.clone(), cx));
         let sidebar_recording =
             cx.new(|cx| record_control::SidebarRecording::new(&recording_control, cx));
@@ -562,6 +663,15 @@ impl MainWindow {
                     reload_config(&state, cx);
                 }
             }),
+            cx.observe_global_in::<i18n::ActiveLocale>(window, |this, window, cx| {
+                this.close_main_menu(window, cx);
+                let placeholder = i18n::t(Key::ShellSearchPlaceholder, cx);
+                this.toolbar_search.update(cx, |input, cx| {
+                    input.set_placeholder(placeholder, window, cx);
+                });
+                this.update_window_title(window, cx);
+                cx.notify();
+            }),
         ];
         let shown = ShellSnapshot::of(state.read(cx));
         let tray_place = status_icon_place(cx);
@@ -783,7 +893,7 @@ impl MainWindow {
             self.meeting_subscriptions = None;
         }
         if route.selected_meeting().is_none() {
-            window.set_window_title(&windows::title_for(self.host, history_destination(&route)));
+            self.update_window_title(window, cx);
         }
         self.actions.sync(&route, window, cx);
         self.activity.sync(&route, window, cx);
@@ -797,17 +907,14 @@ impl MainWindow {
                 if self.meeting.is_none() {
                     let view =
                         cx.new(|cx| MeetingView::new(state, id.clone(), window, cx).embedded());
-                    window.set_window_title(&windows::title_for(
+                    window.set_window_title(&windows::title_for_in(
+                        i18n::locale(cx),
                         self.host,
                         &view.read(cx).window_title(),
                     ));
                     self.meeting_subscriptions = Some([
-                        cx.observe_in(&view, window, |this, view, window, cx| {
-                            let title =
-                                windows::title_for(this.host, &view.read(cx).window_title());
-                            if window.window_title() != title {
-                                window.set_window_title(&title);
-                            }
+                        cx.observe_in(&view, window, |this, _, window, cx| {
+                            this.update_window_title(window, cx);
                             this.publish_menu(window, cx);
                             if !this.retry_confirmations.is_empty() {
                                 cx.notify();
@@ -1009,21 +1116,39 @@ impl MainWindow {
         cx.notify();
     }
 
+    fn window_title_text(&self, cx: &App) -> String {
+        let locale = i18n::locale(cx);
+        let route = self.last_route.as_ref().unwrap_or(&self.shown.route);
+        let location = match &self.meeting {
+            Some((_, view)) => view.read(cx).window_title(),
+            None => history_destination_in(route, locale).to_owned(),
+        };
+        windows::title_for_in(locale, self.host, &location)
+    }
+
+    fn update_window_title(&self, window: &mut Window, cx: &App) {
+        let title = self.window_title_text(cx);
+        if window.window_title() != title {
+            window.set_window_title(&title);
+        }
+    }
+
     fn history_destination(&self, forward: bool, cx: &App) -> Option<&'static str> {
+        let locale = i18n::locale(cx);
         if self.people_history_target(cx) == Some(!forward) {
-            return Some("People");
+            return Some(i18n::t_in(locale, Key::NavPeople));
         }
         let routes = if forward { &self.forward } else { &self.back };
         routes
             .back()
-            .map(|entry| history_destination(&entry.route))
+            .map(|entry| history_destination_in(&entry.route, locale))
             .or_else(|| {
                 if forward {
                     return None;
                 }
                 match self.shown.route {
-                    Route::Meeting { .. } => Some("Meetings"),
-                    Route::Identify { .. } => Some("Review"),
+                    Route::Meeting { .. } => Some(i18n::t_in(locale, Key::NavMeetings)),
+                    Route::Identify { .. } => Some(i18n::t_in(locale, Key::NavReview)),
                     _ => None,
                 }
             })
@@ -1405,37 +1530,52 @@ impl MainWindow {
 
     fn nav_item(&self, index: usize, window: &Window, cx: &Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let (id, label, icon) = SidebarPlace::ALL[index].labels();
+        let locale = i18n::locale(cx);
+        let place = SidebarPlace::ALL[index];
+        let id = place.id();
+        let label = place.label_in(locale);
+        let icon = place.icon();
         let selected = SidebarPlace::for_route(&self.shown.route) == Some(index);
         let tab_stop = index == self.sidebar_cursor;
         let focused = self.sidebar_rows[index].is_focused(window);
         let progress = (index == SidebarPlace::Review as usize)
             .then_some(self.shown.index_upgrade_progress)
-            .flatten();
+            .flatten()
+            .map(|key| i18n::t_in(locale, key));
         let (spoken, badge, error) = match (
             index,
             self.shown.review_count,
             &self.shown.review_count_error,
             progress,
         ) {
-            (_, _, _, Some(progress)) => (format!("Review, {progress}").into(), None, None),
-            (i, _, Some(error), _) if i == SidebarPlace::Review as usize => (
-                "Review, count unavailable".into(),
+            (_, _, _, Some(progress)) => (
+                i18n::fmt_in(locale, Key::NavReviewProgress, &[("progress", progress)]).into(),
                 None,
-                Some(format!(
-                    "Couldn't count decisions to review. {}",
-                    crate::jobs::sentence(error)
+                None,
+            ),
+            (i, _, Some(error), _) if i == SidebarPlace::Review as usize => (
+                i18n::t_in(locale, Key::NavReviewCountUnavailable).into(),
+                None,
+                Some(i18n::fmt_in(
+                    locale,
+                    Key::NavReviewCountError,
+                    &[("error", &crate::jobs::sentence(error))],
                 )),
             ),
-            (i, Some(count), _, _) if i == SidebarPlace::Review as usize && count > 0 => (
-                format!(
-                    "Review, {}",
-                    crate::views::review::ReviewCountLabel::Decisions.text(count)
+            (i, Some(count), _, _) if i == SidebarPlace::Review as usize && count > 0 => {
+                let decisions =
+                    i18n::plural_in(locale, PluralKey::NavReviewDecisions, count as u64);
+                (
+                    i18n::fmt_in(
+                        locale,
+                        Key::NavReviewWithCount,
+                        &[("decisions", &decisions)],
+                    )
+                    .into(),
+                    Some(count),
+                    None,
                 )
-                .into(),
-                Some(count),
-                None,
-            ),
+            }
             _ => (SharedString::from(label), None, None),
         };
         let row = div().id(id).w_full().flex();
@@ -1495,10 +1635,12 @@ impl MainWindow {
 
     fn sidebar(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
+        let locale = i18n::locale(cx);
+        let settings_label = i18n::t_in(locale, Key::NavSettings);
         kit::scroll_y("sidebar")
             .debug_selector(|| "main-sidebar".into())
             .role(Role::Navigation)
-            .aria_label("Sections")
+            .aria_label(i18n::t_in(locale, Key::ShellSidebarAria))
             .track_focus(&self.sidebar_focus)
             .tab_index(2)
             .tab_group()
@@ -1531,7 +1673,7 @@ impl MainWindow {
                 div()
                     .id("sidebar-sections")
                     .role(Role::List)
-                    .aria_label("Main sections")
+                    .aria_label(i18n::t_in(locale, Key::ShellSidebarMainSectionsAria))
                     .set_size(SidebarPlace::ALL.len())
                     .flex()
                     .flex_col()
@@ -1548,7 +1690,7 @@ impl MainWindow {
                 Button::new("nav-settings")
                     .tab_stop(true)
                     .flex_none()
-                    .accessibility_label(crate::menu::SETTINGS_LABEL)
+                    .accessibility_label(settings_label)
                     .ghost()
                     .px(kit::SPACE_2)
                     .child(
@@ -1562,11 +1704,7 @@ impl MainWindow {
                                 icons::icon(gpui::assets::IconName::SlidersHorizontal)
                                     .text_color(theme.muted_foreground),
                             )
-                            .child(text_line(
-                                "nav-settings-text",
-                                Role::Label,
-                                crate::menu::SETTINGS_LABEL,
-                            )),
+                            .child(text_line("nav-settings-text", Role::Label, settings_label)),
                     )
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.close_sidebar_overlay(window, cx);
@@ -1620,7 +1758,7 @@ impl MainWindow {
             kit::RowPopup::open_below(
                 (self.main_menu_bounds.clone(), gpui::base::Align::End),
                 &return_focus,
-                "Main menu",
+                i18n::t(Key::ShellMainMenuAria, cx),
                 window,
                 cx,
                 |_| items,
@@ -1632,11 +1770,12 @@ impl MainWindow {
         cx.notify();
     }
 
-    fn toolbar_title(&self) -> &'static str {
+    fn toolbar_title(&self, cx: &App) -> &'static str {
+        let locale = i18n::locale(cx);
         match &self.shown.route {
-            Route::Search { .. } => "Search",
-            route if is_meeting_list(route) => "Meetings",
-            route => history_destination(&crate::ui_state::Section::of(route).route()),
+            Route::Search { .. } => i18n::t_in(locale, Key::NavSearch),
+            route if is_meeting_list(route) => i18n::t_in(locale, Key::NavMeetings),
+            route => history_destination_in(&crate::ui_state::Section::of(route).route(), locale),
         }
     }
 
@@ -1655,7 +1794,7 @@ impl MainWindow {
             .child(
                 Input::new(&self.toolbar_search)
                     .prefix(icons::icon(icons::SEARCH).text_color(cx.theme().muted_foreground))
-                    .aria_label(TOOLBAR_SEARCH_LABEL)
+                    .aria_label(i18n::t(Key::ShellSearchPlaceholder, cx))
                     .bg(brand::brand(cx).field)
                     .cleanable(true),
             )
@@ -1674,14 +1813,14 @@ impl MainWindow {
                 .child(
                     Button::new("toolbar-more")
                         .icon(icons::MAIN_MENU)
-                        .label("Menu")
+                        .label(i18n::t(Key::ShellMainMenuButton, cx))
                         .ghost()
                         .selected(open)
                         .aria_expanded(open)
                         .track_focus(&self.main_menu_focus)
                         .debug_selector(|| "toolbar-more".into())
-                        .accessibility_label("Main menu")
-                        .tooltip("Main menu (F10)")
+                        .accessibility_label(i18n::t(Key::ShellMainMenuAria, cx))
+                        .tooltip(i18n::t(Key::ShellMainMenuTooltip, cx))
                         .on_click(cx.listener(|this, _, window, cx| {
                             if this.main_menu.is_some() {
                                 this.close_main_menu(window, cx);
@@ -1708,7 +1847,7 @@ impl MainWindow {
             .id("identify-toolbar")
             .debug_selector(|| "identify-toolbar".into())
             .role(Role::Toolbar)
-            .aria_label("BroScribe controls")
+            .aria_label(i18n::t(Key::ShellToolbarAria, cx))
             .track_focus(&self.toolbar_focus)
             .tab_index(0)
             .tab_group()
@@ -1751,11 +1890,15 @@ impl MainWindow {
         window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let sidebar_label = if self.show_sidebar(narrow) {
-            "Hide sidebar"
-        } else {
-            "Show sidebar"
-        };
+        let locale = i18n::locale(cx);
+        let sidebar_label = i18n::t_in(
+            locale,
+            if self.show_sidebar(narrow) {
+                Key::ShellSidebarHide
+            } else {
+                Key::ShellSidebarShow
+            },
+        );
         let capturing = self.recording_control.read(cx).in_capture();
         let inline_minimum = match (capturing, chrome) {
             (true, ToolbarChrome::Unified) => 66.,
@@ -1786,17 +1929,21 @@ impl MainWindow {
             .on_click(
                 cx.listener(move |this, _, window, cx| this.toggle_sidebar(narrow, window, cx)),
             );
-        let label = self.toolbar_title();
+        let label = self.toolbar_title(cx);
         let search_in_navigation = wrap && width >= 28.;
         let search_button = || {
             Button::new("toolbar-show-search")
                 .track_focus(&self.toolbar_search_button)
                 .debug_selector(|| "toolbar-show-search".into())
                 .icon(icons::SEARCH)
-                .label("Search")
+                .label(i18n::t_in(locale, Key::NavSearch))
                 .selected(show_search_row)
                 .ghost()
-                .tooltip_with_action("Search meetings", &crate::menu::SearchMeetings, None)
+                .tooltip_with_action(
+                    i18n::t_in(locale, Key::ShellSearchMeetingsTooltip),
+                    &crate::menu::SearchMeetings,
+                    None,
+                )
                 .on_click(cx.listener(|this, _, window, cx| this.focus_toolbar_search(window, cx)))
         };
         // When the actions do not fit beside the page's name, they move to
@@ -1837,7 +1984,10 @@ impl MainWindow {
                                 text_line(
                                     "toolbar-today-date",
                                     Role::Label,
-                                    chrono::Local::now().format("%A %-d %B").to_string(),
+                                    format::today_banner_date_in(
+                                        locale,
+                                        chrono::Local::now().date_naive(),
+                                    ),
                                 )
                                 .min_w_0()
                                 .truncate()
@@ -1896,7 +2046,7 @@ impl MainWindow {
             .id("main-toolbar")
             .debug_selector(|| "main-toolbar".into())
             .role(Role::Toolbar)
-            .aria_label("BroScribe controls")
+            .aria_label(i18n::t_in(locale, Key::ShellToolbarAria))
             .track_focus(&self.toolbar_focus)
             .tab_index(0)
             .tab_group()
@@ -1935,27 +2085,34 @@ impl MainWindow {
     }
 
     fn history_button(&self, forward: bool, cx: &Context<Self>) -> Button {
-        let (id, label) = if forward {
-            ("history-forward", "Forward")
+        let locale = i18n::locale(cx);
+        let (base_key, to_key) = if forward {
+            (Key::NavForward, Key::NavForwardTo)
         } else {
-            ("history-back", "Back")
+            (Key::NavBack, Key::NavBackTo)
         };
         let target = self.history_destination(forward, cx);
-        let label =
-            target.map_or_else(|| label.to_owned(), |target| format!("{label} to {target}"));
-        Button::new(id)
-            .icon(if forward {
-                gpui::assets::IconName::ArrowRight
-            } else {
-                gpui::assets::IconName::ArrowLeft
-            })
-            .accessibility_label(label.clone())
-            .ghost()
-            .disabled(target.is_none())
-            .when(target.is_some(), |button| button.tooltip(label))
-            .on_click(
-                cx.listener(move |this, _, window, cx| this.navigate_history(forward, window, cx)),
-            )
+        let label = target.map_or_else(
+            || i18n::t_in(locale, base_key).to_owned(),
+            |target| i18n::fmt_in(locale, to_key, &[("target", target)]),
+        );
+        Button::new(if forward {
+            "history-forward"
+        } else {
+            "history-back"
+        })
+        .icon(if forward {
+            gpui::assets::IconName::ArrowRight
+        } else {
+            gpui::assets::IconName::ArrowLeft
+        })
+        .accessibility_label(label.clone())
+        .ghost()
+        .disabled(target.is_none())
+        .when(target.is_some(), |button| button.tooltip(label))
+        .on_click(
+            cx.listener(move |this, _, window, cx| this.navigate_history(forward, window, cx)),
+        )
     }
 
     fn content(&self, cx: &Context<Self>) -> AnyElement {
@@ -1974,24 +2131,27 @@ impl MainWindow {
     }
 
     fn processing_notice(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let locale = i18n::locale(cx);
         let (kind, role, text, retry) = match self.shown.worker_notice.as_ref()? {
-            WorkerNotice::Restarting { attempt } => (
-                kit::StatusKind::Attention,
-                Role::Status,
-                format!("Background jobs stopped unexpectedly. Retrying · attempt {attempt}"),
-                false,
-            ),
+            WorkerNotice::Restarting { attempt } => {
+                let attempt = attempt.to_string();
+                (
+                    kit::StatusKind::Attention,
+                    Role::Status,
+                    i18n::fmt_in(locale, Key::ShellJobsRestarting, &[("attempt", &attempt)]),
+                    false,
+                )
+            }
             WorkerNotice::Unavailable { crashes } => (
                 kit::StatusKind::Failed,
                 Role::Alert,
                 match crashes {
-                    Some(crashes) => format!(
-                        "Background jobs can't run. They stopped unexpectedly {crashes} times in a row."
+                    Some(crashes) => i18n::plural_in(
+                        locale,
+                        PluralKey::ShellJobsUnavailableCrashes,
+                        u64::from(*crashes),
                     ),
-                    None => {
-                        "Background jobs can't run. BroScribe's command-line tool couldn't start."
-                            .into()
-                    }
+                    None => i18n::t_in(locale, Key::ShellJobsUnavailableCli).to_owned(),
                 },
                 true,
             ),
@@ -2006,7 +2166,7 @@ impl MainWindow {
                         .when(retry, |actions| {
                             actions.child(
                                 Button::new("jobs-worker-retry")
-                                    .label("Try again")
+                                    .label(i18n::t_in(locale, Key::CommonTryAgain))
                                     .ghost()
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.state.update(cx, |state, cx| state.kick_jobs(cx));
@@ -2016,7 +2176,7 @@ impl MainWindow {
                         .when(!retry, |actions| {
                             actions.child(
                                 Button::new("jobs-worker-diagnostics")
-                                    .label("Diagnostics")
+                                    .label(i18n::t_in(locale, Key::CommonDiagnostics))
                                     .ghost()
                                     .on_click(|_, window, cx| {
                                         window.dispatch_action(Box::new(crate::menu::ShowAbout), cx)
@@ -2025,7 +2185,7 @@ impl MainWindow {
                         })
                         .child(
                             Button::new("jobs-worker-copy")
-                                .label("Copy details")
+                                .label(i18n::t_in(locale, Key::CommonCopyDetails))
                                 .ghost()
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     let jobs = this.state.read(cx).jobs();
@@ -2058,17 +2218,18 @@ fn push_history(history: &mut VecDeque<HistoryEntry>, entry: HistoryEntry) {
     }
 }
 
-fn history_destination(route: &Route) -> &'static str {
-    match route {
-        Route::Today => "Today",
-        Route::Meetings | Route::LibraryPerson { .. } => "Meetings",
-        Route::Meeting { .. } => "the meeting",
-        Route::People { .. } => "People",
-        Route::Review => "Review",
-        Route::Identify { .. } => "Identify voices",
-        Route::Search { .. } => "Search",
-        Route::Actions => "Actions",
-    }
+fn history_destination_in(route: &Route, locale: Locale) -> &'static str {
+    let key = match route {
+        Route::Today => Key::NavToday,
+        Route::Meetings | Route::LibraryPerson { .. } => Key::NavMeetings,
+        Route::Meeting { .. } => Key::NavHistoryMeeting,
+        Route::People { .. } => Key::NavPeople,
+        Route::Review => Key::NavReview,
+        Route::Identify { .. } => Key::NavIdentifyVoices,
+        Route::Search { .. } => Key::NavSearch,
+        Route::Actions => Key::NavActions,
+    };
+    i18n::t_in(locale, key)
 }
 
 /// Reads the saved settings again on the background executor and gives them
@@ -2153,6 +2314,10 @@ pub fn follow_reading_size(state: &Entity<AppState>, cx: &mut App) {
     let shown_now = saved_reading_size(state, cx);
     apply_reading_size(shown_now, cx);
     theme::apply_theme_choice(state.read(cx).config().appearance.theme, cx);
+    crate::i18n::apply_locale(
+        crate::i18n::resolve_app_language(&state.read(cx).config().app.language, cx),
+        cx,
+    );
     let mut shown = shown_now;
     let on_config = cx.observe(state, move |state, cx| {
         let now = saved_reading_size(&state, cx);
@@ -2162,6 +2327,10 @@ pub fn follow_reading_size(state: &Entity<AppState>, cx: &mut App) {
         }
         // Light, dark or the system's appearance (a repeat costs nothing).
         theme::apply_theme_choice(state.read(cx).config().appearance.theme, cx);
+        crate::i18n::apply_locale(
+            crate::i18n::resolve_app_language(&state.read(cx).config().app.language, cx),
+            cx,
+        );
     });
     // A theme loaded over the scaled sizes is scaled again.
     let weak = state.downgrade();
@@ -2244,13 +2413,14 @@ impl Render for MainWindow {
                 .tab_index(3)
                 .tab_group()
                 .when(self.meeting.is_some(), |area| {
-                    area.role(Role::Main).aria_label("Meeting")
+                    area.role(Role::Main)
+                        .aria_label(i18n::t(Key::NavMeeting, cx))
                 })
                 .when(
                     matches!(self.shown.route, Route::Today | Route::Actions),
                     |area| {
                         area.role(Role::Main)
-                            .aria_label(history_destination(&self.shown.route))
+                            .aria_label(history_destination_in(&self.shown.route, i18n::locale(cx)))
                     },
                 )
                 .flex()
@@ -2279,13 +2449,17 @@ impl Render for MainWindow {
                                     .border_color(theme.foreground)
                                     .bg(theme.popover)
                                     .child(if accepted {
-                                        text_line("drop-hint-title", Role::Status, "Drop to import")
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        text_line(
+                                            "drop-hint-title",
+                                            Role::Status,
+                                            i18n::t(Key::ShellDropTitle, cx),
+                                        )
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
                                     } else {
                                         kit::status_line(
                                             "drop-hint-title",
                                             kit::StatusKind::Failed,
-                                            "BroScribe can't import these files.",
+                                            i18n::t(Key::ShellDropRejected, cx),
                                             cx,
                                         )
                                     })
@@ -2294,7 +2468,7 @@ impl Render for MainWindow {
                                             text_line(
                                                 "drop-hint-body",
                                                 Role::Label,
-                                                "Recordings, folders or an import manifest",
+                                                i18n::t(Key::ShellDropBody, cx),
                                             )
                                             .text_role(TextRole::Label)
                                             .text_color(theme.muted_foreground),
@@ -2655,7 +2829,9 @@ impl Render for MainWindow {
             .child(
                 kit::scroll_y("app-banners")
                     .debug_selector(|| "app-banners".into())
-                    .when(!banner_controls, |el| el.text_region("Notices"))
+                    .when(!banner_controls, |el| {
+                        el.text_region(i18n::t(Key::ShellRegionNotices, cx))
+                    })
                     // Room for the focus ring the text region paints outside its edge.
                     .when(!banner_controls && has_banners, |el| el.m(kit::RING_OUTSET))
                     .flex()
@@ -2666,7 +2842,7 @@ impl Render for MainWindow {
                         self.recording_confirmation_results.front().cloned(),
                         |shell, (title, result)| {
                             let dismiss = Button::new("dismiss-meeting-write-result")
-                                .label("Dismiss")
+                                .label(i18n::t(Key::CommonDismiss, cx))
                                 .ghost()
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.recording_confirmation_results.pop_front();
@@ -2674,7 +2850,7 @@ impl Render for MainWindow {
                                 }));
                             let copy = result.details.map(|details| {
                                 Button::new("copy-meeting-write-result")
-                                    .label("Copy details")
+                                    .label(i18n::t(Key::CommonCopyDetails, cx))
                                     .ghost()
                                     .on_click(move |_, _, cx| {
                                         cx.write_to_clipboard(ClipboardItem::new_string(
@@ -2693,7 +2869,8 @@ impl Render for MainWindow {
                             ))
                         },
                     )
-                    .when_some(self.command_notice.clone(), |shell, (title, detail)| {
+                    .when_some(self.command_notice.clone(), |shell, notice| {
+                        let (title, detail) = notice.render_texts(cx);
                         shell.child(
                             kit::app_banner(
                                 "command-notice",
@@ -2701,7 +2878,7 @@ impl Render for MainWindow {
                                 title,
                                 detail,
                                 [Button::new("dismiss-command-notice")
-                                    .label("Dismiss")
+                                    .label(i18n::t(Key::CommonDismiss, cx))
                                     .ghost()
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.command_notice = None;
@@ -2719,20 +2896,23 @@ impl Render for MainWindow {
                     })
                     .child(self.recording_banners.clone())
                     .when_some(self.shown.setup_progress, |el, completed| {
+                        let completed_text = completed.to_string();
+                        let total_text = setup::ESSENTIAL_SETUP_COUNT.to_string();
                         el.child(
                             kit::banner(
                                 "setup-banner",
                                 kit::StatusKind::Attention,
                                 Role::Status,
-                                format!(
-                                    "Setup unfinished · {completed} of {} essentials completed",
-                                    setup::ESSENTIAL_SETUP_COUNT
+                                i18n::fmt(
+                                    Key::ShellSetupUnfinished,
+                                    &[("completed", &completed_text), ("total", &total_text)],
+                                    cx,
                                 ),
                                 cx,
                             )
                             .child(
                                 Button::new("finish-setup")
-                                    .label("Finish setup")
+                                    .label(i18n::t(Key::ShellSetupFinish, cx))
                                     .ghost()
                                     .on_click(cx.listener(|this, _, _, cx| {
                                     if let Err(error) =
@@ -2749,11 +2929,18 @@ impl Render for MainWindow {
                     ))
                     .child(crate::views::library::IndexBanner(self.library.clone()))
                     .children(self.processing_notice(cx))
-                    .when_some(self.tray_notice, |shell, (id, text)| {
+                    .when_some(self.tray_notice, |shell, kind| {
                         shell.child(
-                            kit::banner(id, kit::StatusKind::Info, Role::Note, text, cx).child(
+                            kit::banner(
+                                kind.id(),
+                                kit::StatusKind::Info,
+                                Role::Note,
+                                i18n::t(kind.key(), cx),
+                                cx,
+                            )
+                            .child(
                                 Button::new("dismiss-tray-notice")
-                                    .label("Dismiss")
+                                    .label(i18n::t(Key::CommonDismiss, cx))
                                     .ghost()
                                     .self_start()
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -2777,13 +2964,7 @@ impl Render for MainWindow {
             .child(shell);
         if chrome == ToolbarChrome::Client {
             layout.child(chrome::framed(
-                windows::title_for(
-                    self.host,
-                    &self.meeting.as_ref().map_or_else(
-                        || history_destination(&self.shown.route).into(),
-                        |(_, view)| view.read(cx).window_title(),
-                    ),
-                ),
+                self.window_title_text(cx),
                 div()
                     .size_full()
                     .flex()
@@ -2798,6 +2979,7 @@ impl Render for MainWindow {
     }
 }
 
+#[cfg(test)]
 pub const NO_TRAY_TEXT: &str =
     "Your desktop doesn't show tray icons. Recording controls are in this window's toolbar.";
 pub(crate) const TRAY_TIP: &str = "BroScribe's icon is under Show hidden icons (^) on the taskbar. To keep it in view, drag it onto the taskbar.";
@@ -2821,15 +3003,15 @@ fn tray_notice(
     setup_complete: bool,
     data_dir: &std::path::Path,
     cx: &App,
-) -> Option<(&'static str, &'static str)> {
-    let notice = match place {
-        StatusIconPlace::NotificationArea if setup_complete => ("tray-tip", TRAY_TIP),
-        StatusIconPlace::NoTrayHost => ("no-tray", NO_TRAY_TEXT),
+) -> Option<TrayNoticeKind> {
+    let kind = match place {
+        StatusIconPlace::NotificationArea if setup_complete => TrayNoticeKind::TrayTip,
+        StatusIconPlace::NoTrayHost => TrayNoticeKind::NoTray,
         _ => return None,
     };
     let already_seen = crate::ui_state::current(cx)
-        .is_some_and(|state| state.seen_notices.iter().any(|id| id == notice.0));
-    (!already_seen && once::claim(data_dir, notice.0)).then_some(notice)
+        .is_some_and(|state| state.seen_notices.iter().any(|id| id == kind.id()));
+    (!already_seen && once::claim(data_dir, kind.id())).then_some(kind)
 }
 
 /// The window a launch that cannot start shows (an app opened from the
@@ -2857,7 +3039,9 @@ impl StartupErrorView {
     }
 
     pub fn copy_details(&self, cx: &mut App) {
-        cx.write_to_clipboard(ClipboardItem::new_string(self.failure.support_report()));
+        cx.write_to_clipboard(ClipboardItem::new_string(
+            self.failure.support_report_in(i18n::locale(cx)),
+        ));
     }
 
     pub fn quit(&self, cx: &mut App) {
@@ -2868,12 +3052,16 @@ impl StartupErrorView {
 impl Render for StartupErrorView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
+        let locale = i18n::locale(cx);
+        let failure_title = self.failure.title_in(locale);
+        let failure_detail = self.failure.detail_in(locale);
+        let failure_guidance = self.failure.guidance_in(locale);
         let path = self.failure.path.clone();
         let view = kit::scroll_y("startup-error")
             .key_context(keymap::STARTUP_ERROR)
             .text_role(TextRole::Body)
             .role(Role::Main)
-            .aria_label("BroScribe startup problem")
+            .aria_label(i18n::t(Key::StartupErrorAria, cx))
             .size_full()
             .p_4()
             .flex()
@@ -2892,32 +3080,34 @@ impl Render for StartupErrorView {
                             .size(gpui::rems(1.25))
                             .text_color(theme.foreground),
                     )
-                    .child(title("startup-error-title", self.failure.title())),
+                    .child(title("startup-error-title", failure_title)),
             )
             .child(
                 // The note is a card on the window's desk.
                 kit::card("startup-error-alert", cx)
-                    .spoken(
-                        Role::Alert,
-                        format!("{} {}", self.failure.detail(), self.failure.guidance()),
-                    )
+                    .spoken(Role::Alert, format!("{failure_detail} {failure_guidance}"))
                     .child(text_line(
                         "startup-error-details",
                         Role::Label,
-                        format!("Details: {}", self.failure.detail()),
+                        i18n::fmt(
+                            Key::StartupErrorDetailsLine,
+                            &[("detail", failure_detail)],
+                            cx,
+                        ),
                     ))
                     .child(text_line(
                         "startup-error-guidance",
                         Role::Label,
-                        self.failure.guidance(),
+                        failure_guidance,
                     )),
             )
             .when_some(path.clone(), |el, path| {
+                let display = path.display().to_string();
                 el.child(
                     text_line(
                         "startup-error-location",
                         Role::Label,
-                        format!("Location: {}", path.display()),
+                        i18n::fmt(Key::StartupErrorLocationLine, &[("path", &display)], cx),
                     )
                     .text_role(TextRole::Mono)
                     .font_family(theme.mono_font_family.clone()),
@@ -2934,7 +3124,7 @@ impl Render for StartupErrorView {
                     .gap_3()
                     .child(
                         Button::new("startup-error-copy")
-                            .label("Copy details")
+                            .label(i18n::t(Key::CommonCopyDetails, cx))
                             .outline()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.copy_details(cx);
@@ -2943,8 +3133,10 @@ impl Render for StartupErrorView {
                             })),
                     )
                     .when_some(path, |el, path| {
-                        let label = broscribe_platform_native::NativePlatform::host_platform()
-                            .reveal_label();
+                        let label = i18n::reveal_label(
+                            broscribe_platform_native::NativePlatform::host_platform(),
+                            cx,
+                        );
                         el.child(
                             Button::new("startup-error-reveal")
                                 .label(label)
@@ -2958,11 +3150,11 @@ impl Render for StartupErrorView {
                     })
                     .child(kit::confirm_actions(
                         Button::new("startup-error-quit")
-                            .label("Quit BroScribe")
+                            .label(i18n::t(Key::CommonQuitBroscribe, cx))
                             .outline()
                             .on_click(cx.listener(|this, _, _, cx| this.quit(cx))),
                         Button::new("startup-error-retry")
-                            .label("Try again")
+                            .label(i18n::t(Key::CommonTryAgain, cx))
                             .track_focus(&self.retry_focus)
                             .map(|button| kit::primary(button, false, cx))
                             .on_click(|_, _, cx| cx.restart()),
@@ -2973,11 +3165,11 @@ impl Render for StartupErrorView {
                 view.child(kit::status_line(
                     "startup-error-copied",
                     kit::StatusKind::Done,
-                    "Details copied.",
+                    i18n::t(Key::StartupErrorDetailsCopied, cx),
                     cx,
                 ))
             });
-        chrome::framed(windows::STARTUP_TITLE, view, window)
+        chrome::framed(i18n::t(Key::WindowStartupTitle, cx), view, window)
     }
 }
 
@@ -2990,14 +3182,16 @@ struct MaintenanceView {
 
 impl Render for MaintenanceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        const SUMMARY: &str = "BroScribe is in maintenance mode for this data folder, so the library and recording are unavailable. BroScribe hasn't checked the library, recordings or queue.";
-        const RESUME: &str = "To leave maintenance mode, quit BroScribe and BroScribe Agent, then run this command for this data folder:";
-        const COMMAND: &str = "broscribe maintenance disable";
-        let folder: SharedString = format!("Data folder: {}", self.data_dir.display()).into();
+        let locale = i18n::locale(cx);
+        let host = broscribe_platform_native::NativePlatform::host_platform();
+        let command = crate::launch::MAINTENANCE_DISABLE_COMMAND;
+        let folder_path = self.data_dir.display().to_string();
+        let folder: SharedString =
+            i18n::fmt(Key::MaintenanceDataFolder, &[("path", &folder_path)], cx).into();
         let view = kit::scroll_y("maintenance")
             .text_role(TextRole::Body)
             .role(Role::Main)
-            .aria_label("BroScribe maintenance")
+            .aria_label(i18n::t(Key::MaintenanceAria, cx))
             .size_full()
             .p_4()
             .flex()
@@ -3005,17 +3199,28 @@ impl Render for MaintenanceView {
             .gap_3()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            .child(title("maintenance-heading", "Maintenance mode"))
+            .child(title(
+                "maintenance-heading",
+                i18n::t(Key::MaintenanceHeading, cx),
+            ))
             .child(
                 // The note is a card on the window's desk.
                 kit::card("maintenance-note", cx)
                     .gap_3()
-                    .child(text_line("maintenance-summary", Role::Label, SUMMARY))
+                    .child(text_line(
+                        "maintenance-summary",
+                        Role::Label,
+                        i18n::t(Key::MaintenanceSummary, cx),
+                    ))
                     .child(
                         text_line("maintenance-folder", Role::Label, folder)
                             .text_role(TextRole::Mono),
                     )
-                    .child(text_line("maintenance-resume", Role::Label, RESUME)),
+                    .child(text_line(
+                        "maintenance-resume",
+                        Role::Label,
+                        i18n::t(Key::MaintenanceResume, cx),
+                    )),
             )
             .child(
                 div()
@@ -3024,7 +3229,7 @@ impl Render for MaintenanceView {
                     .items_center()
                     .gap_2()
                     .child(
-                        text_line("maintenance-command", Role::Label, COMMAND)
+                        text_line("maintenance-command", Role::Label, command)
                             .text_role(TextRole::Mono)
                             .bg(cx.theme().muted)
                             .px_2()
@@ -3032,11 +3237,11 @@ impl Render for MaintenanceView {
                     )
                     .child(
                         Button::new("maintenance-copy")
-                            .label("Copy command")
+                            .label(i18n::t(Key::MaintenanceCopyCommand, cx))
                             .outline()
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(
-                                    COMMAND.to_owned(),
+                                    command.to_owned(),
                                 ));
                                 this.copied = true;
                                 cx.notify();
@@ -3047,25 +3252,23 @@ impl Render for MaintenanceView {
                 view.child(kit::status_line(
                     "maintenance-copied",
                     kit::StatusKind::Done,
-                    "Command copied.",
+                    i18n::t(Key::MaintenanceCommandCopied, cx),
                     cx,
                 ))
             })
             .child(text_line(
                 "maintenance-after",
                 Role::Label,
-                "Leaving maintenance mode starts nothing. Open BroScribe again afterwards.",
+                i18n::t(Key::MaintenanceAfter, cx),
             ))
             .child(
                 Button::new("maintenance-quit")
-                    .label("Quit BroScribe")
+                    .label(i18n::t(Key::CommonQuitBroscribe, cx))
                     .map(|button| kit::primary(button, false, cx))
                     .on_click(|_, _, cx| cx.quit()),
             );
         chrome::framed(
-            windows::title(windows::maintenance_title(
-                broscribe_platform_native::NativePlatform::host_platform(),
-            )),
+            windows::title_in(locale, windows::maintenance_title_in(locale, host)),
             view,
             window,
         )
@@ -3073,33 +3276,28 @@ impl Render for MaintenanceView {
 }
 
 /// The title of the window a second launch shows when the running app
-/// didn't come forward (SHL-14).
+/// didn't come forward in tests (SHL-14).
+#[cfg(test)]
 pub const ALREADY_RUNNING_TITLE: &str = "BroScribe is already running";
+
+/// What that window says in `locale`: where the running app's icon is, in the
+/// platform's own words, or, on a Linux desktop without a tray, what to do
+/// instead.
+pub fn already_running_text_in(locale: i18n::Locale, place: StatusIconPlace) -> &'static str {
+    let key = match place {
+        StatusIconPlace::MenuBar => Key::AlreadyRunningMenuBar,
+        StatusIconPlace::NotificationArea => Key::AlreadyRunningNotificationArea,
+        StatusIconPlace::SystemTray => Key::AlreadyRunningSystemTray,
+        StatusIconPlace::NoTrayHost => Key::AlreadyRunningNoTrayHost,
+    };
+    i18n::t_in(locale, key)
+}
 
 /// What that window says: where the running app's icon is, in the
 /// platform's own words, or, on a Linux desktop without a tray, what to do
 /// instead.
 pub fn already_running_text(place: StatusIconPlace) -> &'static str {
-    match place {
-        StatusIconPlace::MenuBar => {
-            "BroScribe couldn't bring its window forward. Open it from the BroScribe icon in the \
-             menu bar, or quit BroScribe there and open it again."
-        }
-        StatusIconPlace::NotificationArea => {
-            "BroScribe couldn't bring its window forward. Open it from the BroScribe icon in the \
-             notification area (under ^ on the taskbar), or quit BroScribe there and open it \
-             again."
-        }
-        StatusIconPlace::SystemTray => {
-            "BroScribe couldn't bring its window forward. Open it from the BroScribe icon in the \
-             system tray, or quit BroScribe there and open it again."
-        }
-        StatusIconPlace::NoTrayHost => {
-            "BroScribe is running but didn't respond. Wait a moment, then open BroScribe again. \
-             If it still doesn't appear, end broscribe-app in your system monitor, then open \
-             BroScribe."
-        }
-    }
+    already_running_text_in(i18n::Locale::EnUs, place)
 }
 
 /// The notice a second launch shows when the single-instance handoff
@@ -3121,9 +3319,11 @@ impl AlreadyRunningView {
 
 impl Render for AlreadyRunningView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let locale = i18n::locale(cx);
+        let heading = i18n::t(Key::AlreadyRunningTitle, cx);
         let view = kit::scroll_y("already-running")
             .role(Role::Main)
-            .aria_label(ALREADY_RUNNING_TITLE)
+            .aria_label(heading)
             .size_full()
             .p_4()
             .flex()
@@ -3131,20 +3331,20 @@ impl Render for AlreadyRunningView {
             .gap_3()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            .child(title("already-running-heading", ALREADY_RUNNING_TITLE))
+            .child(title("already-running-heading", heading))
             .child(kit::card("already-running-note", cx).child(text_line(
                 "already-running-text",
                 Role::Label,
-                self.text(),
+                already_running_text_in(locale, self.place),
             )))
             .child(
                 div().flex().justify_end().child(
                     Button::new("already-running-close")
-                        .label("Close")
+                        .label(i18n::t(Key::CommonClose, cx))
                         .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
                 ),
             );
-        chrome::framed(ALREADY_RUNNING_TITLE, view, window)
+        chrome::framed(heading, view, window)
     }
 }
 
@@ -3156,13 +3356,9 @@ pub fn open_already_running_window(
     cx: &mut App,
 ) -> gpui::Result<WindowHandle<Root>> {
     let on_close: Rc<dyn Fn(&mut App)> = Rc::new(on_close);
+    let title = i18n::t(Key::AlreadyRunningTitle, cx);
     let handle = cx.open_window(
-        fixed_window_options(
-            ALREADY_RUNNING_TITLE,
-            windows::NOTICE_SIZE,
-            windows::NOTICE_SIZE,
-            cx,
-        ),
+        fixed_window_options(title, windows::NOTICE_SIZE, windows::NOTICE_SIZE, cx),
         move |window, cx| {
             theme::follow_appearance(window, cx);
             let view = cx.new(|_| AlreadyRunningView { place, on_close });
@@ -3182,7 +3378,7 @@ pub fn open_already_running_window(
 /// A launch window that remembers nothing: centred at `default`, at least
 /// `min`.
 fn fixed_window_options(
-    title: &'static str,
+    title: &str,
     default: (f32, f32),
     min: (f32, f32),
     cx: &App,
@@ -3195,7 +3391,7 @@ fn fixed_window_options(
         ))),
         window_min_size: Some(windows::px_size(min)),
         titlebar: Some(TitlebarOptions {
-            title: Some(windows::title(title).into()),
+            title: Some(windows::title_in(i18n::locale(cx), title).into()),
             ..Default::default()
         }),
         ..crate::ui::assets::window_options()
@@ -3207,8 +3403,12 @@ pub fn open_maintenance_window(
     data_dir: PathBuf,
     cx: &mut App,
 ) -> gpui::Result<WindowHandle<Root>> {
+    let title = windows::maintenance_title_in(
+        i18n::locale(cx),
+        broscribe_platform_native::NativePlatform::host_platform(),
+    );
     open_startup_window(
-        windows::maintenance_title(broscribe_platform_native::NativePlatform::host_platform()),
+        title,
         move |_, cx| {
             cx.new(|_| MaintenanceView {
                 data_dir,
@@ -3228,7 +3428,7 @@ pub fn open_startup_error_window(
     keymap::bind_startup_error(cx);
     let on_quit: Rc<dyn Fn(&mut App)> = Rc::new(on_quit);
     open_startup_window(
-        windows::STARTUP_TITLE,
+        i18n::t(Key::WindowStartupTitle, cx),
         move |window, cx| {
             cx.new(|cx| {
                 let view = StartupErrorView::new(failure, on_quit, cx);
@@ -3241,15 +3441,16 @@ pub fn open_startup_error_window(
 }
 
 fn open_startup_window<V: Render + 'static>(
-    title: &'static str,
+    title: &str,
     view: impl FnOnce(&mut Window, &mut App) -> Entity<V> + 'static,
     cx: &mut App,
 ) -> gpui::Result<WindowHandle<Root>> {
+    let window_title = windows::title_in(i18n::locale(cx), title);
     let handle = cx.open_window(
         fixed_window_options(title, windows::STARTUP_SIZE, windows::STARTUP_MIN, cx),
         |window, cx| {
             theme::follow_appearance(window, cx);
-            window.set_window_title(&windows::title(title));
+            window.set_window_title(&window_title);
             let view = view(window, cx);
             cx.new(|cx| {
                 cx.observe_window_activation(window, |_, _, cx| {
@@ -3365,7 +3566,7 @@ fn main_window_options(cx: &App) -> WindowOptions {
         window_min_size: Some(windows::px_size(windows::MAIN_MIN)),
         app_owns_titlebar_drag: unified,
         titlebar: Some(TitlebarOptions {
-            title: Some(windows::title("Meetings").into()),
+            title: Some(windows::title_in(i18n::locale(cx), i18n::t(Key::NavMeetings, cx)).into()),
             appears_transparent: unified,
             traffic_light_position: unified.then(|| gpui::point(px(20.), px(18.))),
         }),
@@ -7076,7 +7277,8 @@ mod tests {
         });
         visual.update(|_, cx| {
             main.update(cx, |main, cx| {
-                main.shown.index_upgrade_progress = crate::state::IndexUpgrade::Updating.progress();
+                main.shown.index_upgrade_progress =
+                    crate::state::IndexUpgrade::Updating.progress_key();
                 cx.notify();
             })
         });
@@ -14921,5 +15123,107 @@ mod tests {\n\
 }\n\
 fn late() -> String { format!(\"{error}\") }\n";
         assert_eq!(raw_errors_in(&shipping_text(source)), [(6, "{error}")]);
+    }
+
+    #[gpui::test]
+    fn main_window_relabels_shell_and_command_notice_live_without_resetting_route(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = shell_state(cx, dir.path());
+        let meeting = split_meeting(&state, "Synthetic lunar planning", cx);
+        let (main, visual) = split_shell(&state, cx);
+        visual.simulate_resize(size(px(1440.), px(900.)));
+        let host = visual.update(|_, cx| main.read(cx).host);
+
+        assert!(visual.update(|_, cx| {
+            MainWindow::show_command_notice_keys(
+                main.clone().into(),
+                Key::NoticeFinalMeetingTitle,
+                crate::notify::FinalMeetingUnavailableReason::Missing.key(),
+                cx,
+            )
+        }));
+        visual.run_until_parked();
+
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            assert_eq!(tree.read(tree.find("nav-today")).1, "Today");
+            assert_eq!(tree.read(tree.find("nav-meetings")).1, "Meetings");
+            assert_eq!(tree.read(tree.find("nav-settings")).1, "Settings");
+            assert_eq!(tree.read(tree.find("toolbar-title")).1, "Meetings");
+            let notice = tree.read(tree.find("command-notice")).1;
+            assert!(
+                notice.contains("Couldn't open the transcript.")
+                    && notice.contains("The meeting is missing or unavailable in this library."),
+                "unexpected command notice: {notice}"
+            );
+            window.draw(cx).clear(cx);
+            assert!(
+                gpui::base::test_support::snapshots(window)
+                    .into_iter()
+                    .any(|node| node.placeholder() == Some(TOOLBAR_SEARCH_LABEL))
+            );
+        });
+        assert_eq!(
+            visual.window_title(),
+            Some(windows::title_for_in(Locale::EnUs, host, "Meetings"))
+        );
+
+        visual.update(|_, cx| i18n::apply_locale(Locale::FrFr, cx));
+        visual.run_until_parked();
+
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            assert_eq!(tree.read(tree.find("nav-today")).1, "Aujourd’hui");
+            assert_eq!(tree.read(tree.find("nav-meetings")).1, "Réunions");
+            assert_eq!(tree.read(tree.find("nav-settings")).1, "Réglages");
+            assert_eq!(tree.read(tree.find("toolbar-title")).1, "Réunions");
+            assert_eq!(tree.read(tree.find("dismiss-command-notice")).1, "Ignorer");
+            let notice = tree.read(tree.find("command-notice")).1;
+            assert!(
+                notice.contains("Impossible d’ouvrir la transcription.")
+                    && notice.contains(
+                        "La réunion est introuvable ou indisponible dans cette bibliothèque."
+                    ),
+                "unexpected French command notice: {notice}"
+            );
+            window.draw(cx).clear(cx);
+            assert!(
+                gpui::base::test_support::snapshots(window)
+                    .into_iter()
+                    .any(|node| {
+                        node.placeholder() == Some("Rechercher dans les échanges, personnes, tags")
+                    })
+            );
+        });
+        assert_eq!(
+            visual.window_title(),
+            Some(windows::title_for_in(Locale::FrFr, host, "Réunions"))
+        );
+
+        state.update(visual, |state, cx| {
+            state.navigate(Route::meeting(meeting.clone()), cx)
+        });
+        visual.run_until_parked();
+        let before = visual.update(|_, cx| main.read(cx).meeting_view().unwrap().clone());
+
+        visual.update(|_, cx| i18n::apply_locale(Locale::PtBr, cx));
+        visual.run_until_parked();
+
+        assert_eq!(
+            state.read_with(visual, |state, _| state.route().clone()),
+            Route::meeting(meeting)
+        );
+        assert_eq!(
+            visual.update(|_, cx| main.read(cx).meeting_view().unwrap().clone()),
+            before
+        );
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            assert_eq!(tree.read(tree.find("nav-today")).1, "Hoje");
+            assert_eq!(tree.read(tree.find("nav-meetings")).1, "Reuniões");
+            assert_eq!(tree.read(tree.find("nav-settings")).1, "Configurações");
+        });
     }
 }

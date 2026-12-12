@@ -1482,6 +1482,10 @@ impl RecordingPanel {
                 });
             }
         };
+        let rename_label = crate::i18n::t_in(
+            crate::i18n::Locale::EnUs,
+            crate::i18n::Key::MenuMeetingRename,
+        );
         self.more_menu = Some(
             kit::RowPopup::open_below(
                 (self.more_bounds.clone(), gpui::base::Align::End),
@@ -1510,7 +1514,7 @@ impl RecordingPanel {
                                 })),
                         )
                         .item(
-                            kit::MenuItem::new(crate::menu::RENAME_LABEL)
+                            kit::MenuItem::new(rename_label)
                                 .icon(IconName::Pencil)
                                 .id("panel-rename")
                                 .on_click(command(|this, shown, window, cx| {
@@ -1568,12 +1572,13 @@ impl RecordingPanel {
     fn show_window_help(window: &mut Window, cx: &mut App) {
         window.open_dialog(cx, |dialog, window, cx| {
             let host = broscribe_platform_native::NativePlatform::host_platform();
+            let locale = crate::i18n::locale(cx);
             let keys = crate::ui::keymap::shortcuts(host)
                 .into_iter()
-                .filter(|row| row.group == "Recording")
+                .filter(|row| row.group == crate::i18n::Key::MenuTopRecording)
                 .filter_map(|row| {
                     let key = gpui::component::kbd::Kbd::format(&row.keystroke(cx)?);
-                    Some(format!("{} · {key}", row.label))
+                    Some(format!("{} · {key}", crate::i18n::t_in(locale, row.label)))
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
@@ -3196,8 +3201,9 @@ impl Render for RecordingPanel {
         let mut footer = None;
         let mut attention = Vec::new();
         let command_notice = self.menu_refusal.map(|reason| {
+            let locale = crate::i18n::locale(cx);
             let dismiss = Button::new("dismiss-command-notice")
-                .label("Dismiss")
+                .label(crate::i18n::t_in(locale, crate::i18n::Key::CommonDismiss))
                 .ghost()
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.menu_refusal = None;
@@ -3206,8 +3212,8 @@ impl Render for RecordingPanel {
             kit::notice_line(
                 "command-notice",
                 kit::StatusKind::Failed,
-                crate::menu::MENU_REFUSAL_TITLE,
-                reason,
+                crate::i18n::t_in(locale, crate::i18n::Key::NoticeMenuRefusalTitle),
+                crate::i18n::t_in(locale, reason),
                 Some(dismiss.into_any_element()),
                 cx,
             )
@@ -3367,6 +3373,7 @@ impl Render for RecordingPanel {
                         "menu-start-recovery",
                         refusal,
                         &self.state,
+                        cx,
                     ))
                     .into_any_element(),
             );
@@ -3904,7 +3911,7 @@ impl Render for RecordingPanel {
                             }))))
                     .children(self.status_line(&ControlKey::new(Control::Start, None), cx))
                     .children(self.start_refusal.as_ref().and_then(|refusal| {
-                        kit::start_recovery_button("panel-start-recovery", refusal, &self.state)
+                        kit::start_recovery_button("panel-start-recovery", refusal, &self.state, cx)
                     }));
             } else {
                 let connecting = matches!(agent_status, Some(AgentStartStatus::Connecting));

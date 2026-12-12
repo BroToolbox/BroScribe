@@ -168,38 +168,50 @@ impl SettingsPage {
         Self::HelpAndDiagnostics,
     ];
 
+    pub fn title_in(self, locale: crate::i18n::Locale) -> &'static str {
+        let key = match self {
+            Self::General => crate::i18n::Key::SettingsPageGeneralTitle,
+            Self::Recording => crate::i18n::Key::SettingsPageRecordingTitle,
+            Self::Transcription => crate::i18n::Key::SettingsPageTranscriptionTitle,
+            Self::Voices => crate::i18n::Key::SettingsPageVoicesTitle,
+            Self::SummariesAndTemplates => crate::i18n::Key::SettingsPageSummariesAndTemplatesTitle,
+            Self::Search => crate::i18n::Key::SettingsPageSearchTitle,
+            Self::Calendars => crate::i18n::Key::SettingsPageCalendarsTitle,
+            Self::Storage => crate::i18n::Key::SettingsPageStorageTitle,
+            Self::AiTools => crate::i18n::Key::SettingsPageAiToolsTitle,
+            Self::Privacy => crate::i18n::Key::SettingsPagePrivacyTitle,
+            Self::Updates => crate::i18n::Key::SettingsPageUpdatesTitle,
+            Self::HelpAndDiagnostics => crate::i18n::Key::SettingsPageHelpAndDiagnosticsTitle,
+        };
+        crate::i18n::t_in(locale, key)
+    }
+
     pub fn title(self) -> &'static str {
-        match self {
-            Self::General => "General",
-            Self::Recording => "Recording",
-            Self::Transcription => "Transcription",
-            Self::Voices => "Voices",
-            Self::SummariesAndTemplates => "Summaries and templates",
-            Self::Search => "Search",
-            Self::Calendars => "Calendars",
-            Self::Storage => "Storage",
-            Self::AiTools => "AI tools",
-            Self::Privacy => "Privacy",
-            Self::Updates => "Updates",
-            Self::HelpAndDiagnostics => "Help and diagnostics",
-        }
+        self.title_in(crate::i18n::Locale::EnUs)
+    }
+
+    pub fn description_in(self, locale: crate::i18n::Locale) -> &'static str {
+        let key = match self {
+            Self::General => crate::i18n::Key::SettingsPageGeneralDescription,
+            Self::Recording => crate::i18n::Key::SettingsPageRecordingDescription,
+            Self::Transcription => crate::i18n::Key::SettingsPageTranscriptionDescription,
+            Self::Voices => crate::i18n::Key::SettingsPageVoicesDescription,
+            Self::SummariesAndTemplates => {
+                crate::i18n::Key::SettingsPageSummariesAndTemplatesDescription
+            }
+            Self::Search => crate::i18n::Key::SettingsPageSearchDescription,
+            Self::Calendars => crate::i18n::Key::SettingsPageCalendarsDescription,
+            Self::Storage => crate::i18n::Key::SettingsPageStorageDescription,
+            Self::AiTools => crate::i18n::Key::SettingsPageAiToolsDescription,
+            Self::Privacy => crate::i18n::Key::SettingsPagePrivacyDescription,
+            Self::Updates => crate::i18n::Key::SettingsPageUpdatesDescription,
+            Self::HelpAndDiagnostics => crate::i18n::Key::SettingsPageHelpAndDiagnosticsDescription,
+        };
+        crate::i18n::t_in(locale, key)
     }
 
     pub fn description(self) -> &'static str {
-        match self {
-            Self::General => "How BroScribe starts and looks.",
-            Self::Recording => "What BroScribe records and when.",
-            Self::Transcription => "How speech becomes text and how speakers are grouped.",
-            Self::Voices => "Your voice reading and suggested names.",
-            Self::SummariesAndTemplates => "What your AI provider writes from a transcript.",
-            Self::Search => "How BroScribe finds meetings by meaning.",
-            Self::Calendars => "Name meetings and their participants from your calendar.",
-            Self::Storage => "Where meetings live and how long recordings are kept.",
-            Self::AiTools => "Let AI tools such as Claude Code and Codex search your meetings.",
-            Self::Privacy => "What stays on this computer and what can leave it.",
-            Self::Updates => "Which version you have and how it updates.",
-            Self::HelpAndDiagnostics => "Keyboard shortcuts, diagnostics and version information.",
-        }
+        self.description_in(crate::i18n::Locale::EnUs)
     }
 }
 
@@ -308,12 +320,17 @@ pub(crate) enum IndexUpgrade {
 }
 
 impl IndexUpgrade {
-    pub(crate) fn progress(&self) -> Option<&'static str> {
+    pub(crate) fn progress_key(&self) -> Option<crate::i18n::Key> {
         match self {
-            Self::Checking => Some("Checking the library index…"),
-            Self::Updating => Some("Updating the library index…"),
+            Self::Checking => Some(crate::i18n::Key::ShellIndexChecking),
+            Self::Updating => Some(crate::i18n::Key::ShellIndexUpdating),
             _ => None,
         }
+    }
+
+    pub(crate) fn progress(&self) -> Option<&'static str> {
+        self.progress_key()
+            .map(|key| crate::i18n::t_in(crate::i18n::Locale::EnUs, key))
     }
 
     pub(crate) fn blocks_review(&self) -> bool {

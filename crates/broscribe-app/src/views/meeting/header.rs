@@ -10,8 +10,8 @@ use gpui::base::ElementExt as _;
 
 use super::*;
 use crate::menu::{
-    BackFifteenSecondsShortcut, DELETE_MEETING_LABEL, ExportMeeting, ForwardFifteenSecondsShortcut,
-    RENAME_LABEL, TRANSCRIBE_AGAIN_LABEL, ToggleMeetingPlaybackShortcut,
+    BackFifteenSecondsShortcut, ExportMeeting, ForwardFifteenSecondsShortcut,
+    ToggleMeetingPlaybackShortcut,
 };
 use crate::ui::format::{
     count, language_name, length, local_date_time, progress_value, spoken_date_time,
@@ -383,12 +383,25 @@ impl MeetingView {
             .as_ref()
             .is_some_and(|result| !result.summary.trim().is_empty());
         let delete = !self.dialog_open();
-        let transcribe_block = self.transcribe_again_unavailable(data);
+        let locale = crate::i18n::Locale::EnUs;
+        let transcribe_block = self
+            .transcribe_again_unavailable(data)
+            .map(|key| crate::i18n::t_in(locale, key));
         let allowed = self.recording_request_block(data, cx).is_none();
         let owned = allowed && recording_actions::can_delete_recording(data);
         let manage = owned && self.busy.is_none() && delete;
         let kept = recording_actions::is_kept(data);
-        let keep_reason = self.recording_keep_reason(data, cx);
+        let keep_reason = self
+            .recording_keep_reason(data, cx)
+            .map(|reason| reason.text_in(locale));
+        let rename_label = crate::i18n::t_in(locale, crate::i18n::Key::MenuMeetingRename);
+        let transcribe_again_label = crate::i18n::t_menu_in(
+            locale,
+            crate::i18n::MenuKey::MenuMeetingTranscribeAgain,
+            false,
+        );
+        let delete_meeting_label =
+            crate::i18n::t_menu_in(locale, crate::i18n::MenuKey::MenuMeetingDelete, false);
         let referenced = recording_actions::is_referenced(data);
         let view = cx.weak_entity();
         Button::new("meeting-more")
@@ -413,7 +426,7 @@ impl MeetingView {
                         menu.item(action("Export…", Self::present_export).icon(IconName::Download))
                     })
                     .item(
-                        action(RENAME_LABEL, |this, window, cx| {
+                        action(rename_label, |this, window, cx| {
                             this.start_rename_from(this.delete_focus.clone(), window, cx);
                         })
                         .icon(IconName::Pencil)
@@ -431,7 +444,7 @@ impl MeetingView {
                         )
                     })
                     .item(
-                        action(TRANSCRIBE_AGAIN_LABEL, Self::offer_transcribe_again)
+                        action(transcribe_again_label, Self::offer_transcribe_again)
                             .icon(IconName::RefreshCw)
                             .when_some(transcribe_block, kit::MenuItem::detail)
                             .disabled(!delete || transcribe_block.is_some()),
@@ -490,7 +503,7 @@ impl MeetingView {
                     )
                     .separator()
                     .item(
-                        action(DELETE_MEETING_LABEL, Self::present_delete)
+                        action(delete_meeting_label, Self::present_delete)
                             .icon(crate::ui::icons::icon(IconName::Trash))
                             .shortcut_for(crate::menu::DeleteMeeting)
                             .disabled(!delete),

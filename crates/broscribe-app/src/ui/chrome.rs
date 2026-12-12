@@ -34,6 +34,7 @@
 #[path = "../views/search/shell.rs"]
 pub(crate) mod search;
 
+use crate::i18n::{self, Key};
 use crate::ui::kit::Button;
 use gpui::base::TextSelection;
 use gpui::component::button::ButtonVariants as _;
@@ -51,17 +52,20 @@ use gpui::{
 use super::text_line;
 use super::type_scale::{TextRole, TextRoleExt as _};
 
-/// What assistive technology calls the Minimize button.
+/// What assistive technology calls the Minimize button in test fixtures.
+#[cfg(test)]
 pub(crate) const MINIMIZE_LABEL: &str = "Minimize";
-/// What assistive technology calls the Maximize button of a window that is
-/// not maximized.
+/// What assistive technology calls the Maximize button in test fixtures.
+#[cfg(test)]
 pub(crate) const MAXIMIZE_LABEL: &str = "Maximize";
-/// What assistive technology calls the same button while the window is
-/// maximized.
+/// What assistive technology calls the Restore button in test fixtures.
+#[cfg(test)]
 pub(crate) const RESTORE_LABEL: &str = "Restore";
-/// What assistive technology calls an ordinary window's Close button.
+/// What assistive technology calls an ordinary window's Close button in test fixtures.
+#[cfg(test)]
 pub(crate) const CLOSE_LABEL: &str = "Close";
-/// What assistive technology calls the recording controls' Close button.
+/// What assistive technology calls the recording controls' Close button in test fixtures.
+#[cfg(test)]
 pub(crate) const PANEL_CLOSE_LABEL: &str = "Close recording controls";
 
 /// The bar.
@@ -279,6 +283,15 @@ impl RenderOnce for WindowBar {
             })
             .child(self.title);
 
+        let minimize_label = i18n::t(Key::WindowControlMinimize, cx);
+        let maximize_label = i18n::t(Key::WindowControlMaximize, cx);
+        let restore_label = i18n::t(Key::WindowControlRestore, cx);
+        let close_label = if ordinary {
+            i18n::t(Key::CommonClose, cx)
+        } else {
+            i18n::t(Key::WindowControlClosePanel, cx)
+        };
+
         bar_row(window, cx)
             .on_mouse_down_out(
                 window.listener_for(&drag, |state, _: &MouseDownEvent, _, _| {
@@ -291,15 +304,15 @@ impl RenderOnce for WindowBar {
                 bar.child(control(
                     MINIMIZE,
                     IconName::WindowMinimize,
-                    MINIMIZE_LABEL,
+                    minimize_label,
                     |window, _| window.minimize_window(),
                 ))
             })
             .when(can_maximize, |bar| {
                 let (icon, label) = if maximized {
-                    (IconName::WindowRestore, RESTORE_LABEL)
+                    (IconName::WindowRestore, restore_label)
                 } else {
-                    (IconName::WindowMaximize, MAXIMIZE_LABEL)
+                    (IconName::WindowMaximize, maximize_label)
                 };
                 bar.child(control(MAXIMIZE, icon, label, |window, _| {
                     window.zoom_window()
@@ -308,11 +321,7 @@ impl RenderOnce for WindowBar {
             .child(control(
                 CLOSE,
                 IconName::WindowClose,
-                if ordinary {
-                    CLOSE_LABEL
-                } else {
-                    PANEL_CLOSE_LABEL
-                },
+                close_label,
                 super::windows::close_window_checked,
             ))
     }
@@ -987,5 +996,24 @@ mod tests {
                 assert_eq!(style.size.height, Some(TITLE_BAR_HEIGHT.into()));
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn client_window_controls_relabel_for_active_locale(cx: &mut TestAppContext) {
+        cx.update(gpui::init);
+        report_client_decorations(cx);
+        let ordinary = open(false, cx);
+        let panel = open(true, cx);
+        cx.update(|cx| {
+            crate::i18n::apply_locale(crate::i18n::Locale::FrFr, cx);
+        });
+        assert_eq!(
+            chrome(ordinary.into(), cx).control_labels(),
+            ["Réduire", "Agrandir", "Fermer"]
+        );
+        assert_eq!(
+            chrome(panel.into(), cx).control_labels(),
+            ["Fermer les contrôles d’enregistrement"]
+        );
     }
 }

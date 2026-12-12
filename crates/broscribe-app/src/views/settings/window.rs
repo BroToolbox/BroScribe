@@ -224,7 +224,13 @@ fn window_options(page: SettingsPage, cx: &App) -> WindowOptions {
         window_min_size: Some(windows::px_size(MINIMUM_SIZE)),
         is_minimizable: false,
         titlebar: Some(TitlebarOptions {
-            title: Some(windows::title(page.title()).into()),
+            title: Some(
+                windows::title_in(
+                    crate::i18n::locale(cx),
+                    page.title_in(crate::i18n::locale(cx)),
+                )
+                .into(),
+            ),
             ..Default::default()
         }),
         ..assets::window_options()

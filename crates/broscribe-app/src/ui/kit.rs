@@ -1424,42 +1424,46 @@ pub(crate) fn start_recovery_button(
     id: impl Into<ElementId>,
     refusal: &crate::daemon::StartRefusal,
     state: &gpui::Entity<crate::state::AppState>,
+    cx: &App,
 ) -> Option<Button> {
+    use crate::i18n::{self, Key};
     use crate::state::{AppEvent, SettingsPage};
     use broscribe_ipc::recording_words::StartRecovery;
-    let (label, event) = match refusal.recovery? {
+    let (key, event) = match refusal.recovery? {
         StartRecovery::Storage => (
-            "Open Storage settings",
+            Key::RecordRecoveryStorage,
             Some(AppEvent::OpenSettings(Some(SettingsPage::Storage))),
         ),
-        StartRecovery::Setup => ("Show setup assistant", Some(AppEvent::ShowSetup)),
+        StartRecovery::Setup => (Key::RecordRecoverySetup, Some(AppEvent::ShowSetup)),
         StartRecovery::Updates => (
-            "Open update settings",
+            Key::RecordRecoveryUpdates,
             Some(AppEvent::OpenSettings(Some(SettingsPage::Updates))),
         ),
         StartRecovery::Recording => (
-            "Open Recording settings",
+            Key::RecordRecoveryRecording,
             Some(AppEvent::OpenSettings(Some(SettingsPage::Recording))),
         ),
         StartRecovery::MicrophonePrivacy => (
-            "Open Windows Settings",
+            Key::RecordRecoveryMicPrivacy,
             Some(AppEvent::OpenMicrophonePrivacy),
         ),
-        StartRecovery::CopyDetails => ("Copy details", None),
+        StartRecovery::CopyDetails => (Key::CommonCopyDetails, None),
     };
     let state = state.clone();
     let code = refusal.code.clone();
     Some(
         Button::new(id)
-            .label(label)
+            .label(i18n::t(key, cx))
             .outline()
             .small()
             .on_click(move |_, _, cx| {
                 if let Some(event) = &event {
                     state.update(cx, |_, cx| cx.emit(event.clone()));
                 } else {
-                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(format!(
-                        "Recording start failed ({code})."
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(i18n::fmt(
+                        Key::RecordRecoveryCopyMessage,
+                        &[("code", &code)],
+                        cx,
                     )));
                 }
             }),
@@ -1472,37 +1476,34 @@ pub(crate) fn capture_access_warnings<'a>(
     state: &'a gpui::Entity<crate::state::AppState>,
     cx: &'a App,
 ) -> impl Iterator<Item = Stateful<Div>> + 'a {
+    use crate::i18n::{self, Key};
     use crate::state::AppEvent;
     use broscribe_ipc::{RecordingStatus, Track};
     [Track::Mic, Track::System]
         .into_iter()
         .filter(move |track| access.denied(*track))
         .map(move |track| {
-            let (control, agent, name, event) = match track {
+            let (sentence_key, a11y_key, event) = match track {
                 Track::Mic => (
-                    "Microphone access",
-                    "can't use the microphone",
-                    "Me",
+                    match recording {
+                        Some(RecordingStatus::Recording) => Key::RecordAccessMicRecording,
+                        Some(RecordingStatus::Paused) => Key::RecordAccessMicPaused,
+                        None => Key::RecordAccessMicIdle,
+                    },
+                    Key::RecordAccessOpenSettingsMic,
                     AppEvent::OpenMicrophonePrivacy,
                 ),
                 Track::System => (
-                    "System audio access",
-                    "can't record system audio",
-                    "Others",
+                    match recording {
+                        Some(RecordingStatus::Recording) => Key::RecordAccessSystemRecording,
+                        Some(RecordingStatus::Paused) => Key::RecordAccessSystemPaused,
+                        None => Key::RecordAccessSystemIdle,
+                    },
+                    Key::RecordAccessOpenSettingsSystem,
                     AppEvent::OpenSystemAudioPrivacy,
                 ),
             };
-            let text = match recording {
-                Some(RecordingStatus::Recording) => {
-                    format!("BroScribe Agent {agent}, so {name} is recording silence.")
-                }
-                Some(RecordingStatus::Paused) => format!(
-                    "BroScribe Agent {agent}, so {name} will record silence when you resume."
-                ),
-                None => {
-                    format!("{control} is off for BroScribe Agent, so {name} would record silence.")
-                }
-            };
+            let text = i18n::t(sentence_key, cx);
             let state = state.clone();
             div()
                 .flex()
@@ -1522,8 +1523,8 @@ pub(crate) fn capture_access_warnings<'a>(
                 ))
                 .child(
                     Button::new(("open-capture-privacy", track.index()))
-                        .label("Open System Settings")
-                        .accessibility_label(format!("Open System Settings for {control}"))
+                        .label(i18n::t(Key::RecordAccessOpenSettings, cx))
+                        .accessibility_label(i18n::t(a11y_key, cx))
                         .outline()
                         .small()
                         .on_click(move |_, _, cx| state.update(cx, |_, cx| cx.emit(event.clone()))),
@@ -1681,10 +1682,11 @@ impl RenderOnce for PendingElapsed {
             .child(anchor.absolute().top_0().left_0())
             .when(elapsed >= SHOW_WAIT_AFTER, |el| {
                 let seconds = elapsed.as_secs();
+                let locale = crate::i18n::locale(cx);
                 el.child(super::timer_line(
                     "pending-elapsed",
-                    "Waiting time",
-                    super::spoken_seconds(seconds),
+                    crate::i18n::t_in(locale, crate::i18n::Key::StatusPendingWaitingTime),
+                    super::format::spoken_seconds_in(locale, seconds),
                     super::format_clock(seconds as f64),
                 ))
                 .when(seconds >= 30, |el| {
@@ -1692,7 +1694,7 @@ impl RenderOnce for PendingElapsed {
                         super::text_line(
                             "pending-help",
                             Role::Label,
-                            "If this continues, check Diagnostics for details.",
+                            crate::i18n::t_in(locale, crate::i18n::Key::StatusPendingHelp),
                         )
                         .text_role(TextRole::Caption),
                     )
@@ -1986,7 +1988,7 @@ pub struct ConfirmSpec {
     pub body_id: &'static str,
     pub footer_id: &'static str,
     pub cancel_id: &'static str,
-    pub cancel_label: &'static str,
+    pub cancel_key: crate::i18n::Key,
     pub action: ConfirmLine,
     pub warning: Option<ConfirmLine>,
     pub goes: Vec<ConfirmLine>,
@@ -2021,7 +2023,7 @@ impl ConfirmSpec {
             body_id,
             footer_id,
             cancel_id,
-            cancel_label: "Cancel",
+            cancel_key: crate::i18n::Key::CommonCancel,
             action,
             warning: None,
             goes: Vec::new(),
@@ -2054,7 +2056,7 @@ impl ConfirmSpec {
             && (!self.action_enabled || !self.action_visible)
     }
 
-    fn description(&self) -> String {
+    fn description(&self, locale: crate::i18n::Locale) -> String {
         let consequences = !self.refused();
         let lines = consequences.then_some(
             self.warning
@@ -2069,7 +2071,12 @@ impl ConfirmSpec {
             .map(|(line, _)| line)
             .chain(lines.into_iter().flatten())
             .map(|(_, text)| text.as_ref())
-            .chain((consequences && self.irreversible).then_some("This can't be undone."))
+            .chain(
+                (consequences && self.irreversible).then_some(crate::i18n::t_in(
+                    locale,
+                    crate::i18n::Key::ConfirmIrreversible,
+                )),
+            )
             .collect::<Vec<_>>()
             .join(" ")
     }
@@ -2144,15 +2151,18 @@ pub fn confirm_dialog(
         if initial_focus.replace(false) {
             cancel_focus.focus(window, cx);
         }
-        let description = spec.description();
+        let description = spec.description(crate::i18n::locale(cx));
         let consequences = !spec.refused();
+        let what_goes = crate::i18n::t(crate::i18n::Key::ConfirmWhatGoes, cx);
+        let what_changes = crate::i18n::t(crate::i18n::Key::ConfirmWhatChanges, cx);
+        let what_stays = crate::i18n::t(crate::i18n::Key::ConfirmWhatStays, cx);
         let (warning, lists, caveat) = if consequences {
             (
                 spec.warning,
                 [
-                    ("What goes", spec.goes),
-                    ("What changes", spec.changes),
-                    ("What stays", spec.stays),
+                    (what_goes, spec.goes),
+                    (what_changes, spec.changes),
+                    (what_stays, spec.stays),
                 ],
                 spec.caveat,
             )
@@ -2160,9 +2170,9 @@ pub fn confirm_dialog(
             (
                 None,
                 [
-                    ("What goes", Vec::new()),
-                    ("What changes", Vec::new()),
-                    ("What stays", Vec::new()),
+                    (what_goes, Vec::new()),
+                    (what_changes, Vec::new()),
+                    (what_stays, Vec::new()),
                 ],
                 None,
             )
@@ -2256,9 +2266,13 @@ pub fn confirm_dialog(
             })
             .when(consequences && spec.irreversible, |body| {
                 body.child(
-                    super::text_line(spec.irreversible_id, Role::Label, "This can't be undone.")
-                        .debug_selector(move || spec.irreversible_id.into())
-                        .text_role(TextRole::Body),
+                    super::text_line(
+                        spec.irreversible_id,
+                        Role::Label,
+                        crate::i18n::t(crate::i18n::Key::ConfirmIrreversible, cx),
+                    )
+                    .debug_selector(move || spec.irreversible_id.into())
+                    .text_role(TextRole::Body),
                 )
             });
         let on_escape = on_cancel.clone();
@@ -2270,7 +2284,7 @@ pub fn confirm_dialog(
         let cancel_id = spec.cancel_id;
         let safe = Button::new(cancel_id)
             .debug_selector(move || cancel_id.to_owned())
-            .label(spec.cancel_label)
+            .label(crate::i18n::t(spec.cancel_key, cx))
             .outline()
             .track_focus(&cancel_focus.clone().tab_stop(spec.cancel_enabled))
             .map(|button| disable_action(button, !spec.cancel_enabled, cx))
@@ -2317,7 +2331,12 @@ pub fn confirm_dialog(
             .when_some(header, |alert, heading| alert.title(heading))
             // The body explains; its actions stay in the footer. A long
             // explanation is one Tab stop that the keyboard scrolls.
-            .scroll_text_body("confirm-dialog-body", "Explanation", None, body)
+            .scroll_text_body(
+                "confirm-dialog-body",
+                crate::i18n::t(crate::i18n::Key::ShellRegionExplanation, cx),
+                None,
+                body,
+            )
             .footer(
                 div()
                     .id(spec.footer_id)
@@ -2343,7 +2362,10 @@ pub fn confirm_dialog(
                                     ))
                                     .children(spec.copy_details.map(|details| {
                                         Button::new("confirm-copy-details")
-                                            .label("Copy details")
+                                            .label(crate::i18n::t(
+                                                crate::i18n::Key::CommonCopyDetails,
+                                                cx,
+                                            ))
                                             .outline()
                                             .on_click(move |_, _, cx| {
                                                 cx.write_to_clipboard(
@@ -4317,6 +4339,56 @@ mod tests {
             })
             .unwrap();
         assert!(tree(cx).all("pending-elapsed").is_empty());
+    }
+
+    #[gpui::test]
+    fn pending_elapsed_uses_active_locale_and_spoken_seconds(cx: &mut TestAppContext) {
+        struct Probe;
+        impl gpui::Render for Probe {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                status_line("waiting", StatusKind::Pending, "Patienter…", cx)
+            }
+        }
+
+        cx.update(|cx| {
+            crate::ui::theme::init(cx);
+            crate::i18n::apply_locale(crate::i18n::Locale::FrFr, cx);
+        });
+        let window = cx.add_window(|_, _| Probe);
+        let read_tree = |cx: &mut TestAppContext| {
+            cx.update_window(window.into(), |_, window, cx| {
+                crate::ui::a11y_tree::draw_and_read(window, cx)
+            })
+            .unwrap()
+        };
+        assert!(read_tree(cx).all("pending-elapsed").is_empty());
+        cx.executor().advance_clock(Duration::from_secs(30));
+        let tree = read_tree(cx);
+        let timer = &tree.nodes[tree.find("pending-elapsed")];
+        assert_eq!((&*timer.role, &*timer.name), ("Timer", "Temps d’attente"));
+        assert_eq!(
+            tree.read(tree.find("pending-help")),
+            (
+                "Label",
+                crate::i18n::t_in(
+                    crate::i18n::Locale::FrFr,
+                    crate::i18n::Key::StatusPendingHelp
+                ),
+            )
+        );
+        let (_, spoken) = cx
+            .update_window(window.into(), |_, window, cx| {
+                super::super::spoken_log::while_building(|| window.draw(cx).clear(cx))
+            })
+            .unwrap();
+        assert!(
+            spoken
+                .iter()
+                .any(|(id, role, words)| id == "pending-elapsed"
+                    && *role == Role::Timer
+                    && words == "30 secondes"),
+            "expected French spoken timer value in {spoken:?}"
+        );
     }
 
     #[gpui::test]

@@ -12,12 +12,85 @@ use gpui::{
 };
 
 use crate::daemon::{DaemonClient, agent_error_text};
+use crate::i18n::{self, Key, Locale};
 use crate::jobs::failure_text;
 use crate::launch::{AgentStartStatus, AgentStarter};
 use crate::menu::{BeginRecording, PauseOrResumeRecording, ShowRecordingControls};
 use crate::state::{AppEvent, AppState};
 
 use super::{assets, format, icons, kit, text_line};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SavingStatus {
+    Queued,
+    Transcribing(Option<u8>),
+    Retrying,
+    Failed,
+}
+
+impl SavingStatus {
+    fn text(self, locale: Locale) -> String {
+        match self {
+            Self::Queued => i18n::t_in(locale, Key::RecordSavingQueued).to_owned(),
+            Self::Transcribing(Some(percent)) => {
+                let percent = format::percent_in(locale, percent);
+                i18n::fmt_in(
+                    locale,
+                    Key::RecordSavingTranscribingPercent,
+                    &[("percent", &percent)],
+                )
+            }
+            Self::Transcribing(None) => {
+                i18n::t_in(locale, Key::RecordSavingTranscribing).to_owned()
+            }
+            Self::Retrying => i18n::t_in(locale, Key::RecordSavingRetrying).to_owned(),
+            Self::Failed => i18n::t_in(locale, Key::RecordSavingFailed).to_owned(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecordCommandKind {
+    Pause,
+    Resume,
+    Stop,
+}
+
+impl RecordCommandKind {
+    const fn key(self) -> Key {
+        match self {
+            Self::Pause => Key::RecordErrorPause,
+            Self::Resume => Key::RecordErrorResume,
+            Self::Stop => Key::RecordErrorStop,
+        }
+    }
+}
+
+enum RecordControlFailure {
+    StartRefusal(crate::daemon::StartRefusal),
+    Command {
+        kind: RecordCommandKind,
+        cause: String,
+    },
+}
+
+impl RecordControlFailure {
+    fn text(&self, locale: Locale) -> String {
+        match self {
+            Self::StartRefusal(refusal) => refusal.words_in(locale),
+            Self::Command { kind, cause } => {
+                failure_text(i18n::t_in(locale, kind.key()), cause, "")
+            }
+        }
+    }
+
+    fn start_refusal(&self) -> Option<&crate::daemon::StartRefusal> {
+        match self {
+            Self::StartRefusal(refusal) => Some(refusal),
+            Self::Command { .. } => None,
+        }
+    }
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Snapshot {
@@ -26,8 +99,8 @@ struct Snapshot {
     start_pending: bool,
     incompatible_agent: Option<Option<u32>>,
     active: Option<(String, RecordingStatus)>,
-    disk_alert: Option<&'static str>,
-    saving: Option<(String, String)>,
+    disk_alert: Option<DiskLevel>,
+    saving: Option<(String, SavingStatus)>,
     automatic_save: Option<u64>,
     access: broscribe_ipc::CaptureAccess,
 }
@@ -40,21 +113,18 @@ impl Snapshot {
             .iter()
             .find(|recording| recording.state.is_pending_save())
             .map(|recording| {
-                let text = match recording.state {
-                    StoppedRecordingState::Queued { .. } => "Queued".to_owned(),
+                let status = match recording.state {
+                    StoppedRecordingState::Queued { .. } => SavingStatus::Queued,
                     StoppedRecordingState::Running { fraction } => {
-                        fraction.and_then(format::progress_percent).map_or_else(
-                            || "Transcribing".into(),
-                            |percent| format!("Transcribing · {percent}"),
-                        )
+                        SavingStatus::Transcribing(fraction.and_then(format::progress_value))
                     }
-                    StoppedRecordingState::Retrying { .. } => "Waiting to finish saving".into(),
-                    StoppedRecordingState::Failed { .. } => "Couldn't save recording".into(),
+                    StoppedRecordingState::Retrying { .. } => SavingStatus::Retrying,
+                    StoppedRecordingState::Failed { .. } => SavingStatus::Failed,
                     StoppedRecordingState::Discarding { .. } => {
                         unreachable!("excluded by is_pending_save")
                     }
                 };
-                (recording.session_id.clone(), text)
+                (recording.session_id.clone(), status)
             });
         let level = panel
             .recording
@@ -62,13 +132,13 @@ impl Snapshot {
             .and_then(|r| r.health.disk)
             .map(|disk| disk.level);
         let disk_alert = if matches!(level, Some(DiskLevel::Low)) {
-            crate::views::panel::disk_alert_text(DiskLevel::Low)
+            Some(DiskLevel::Low)
         } else if matches!(level, Some(DiskLevel::Warning))
             || panel
                 .capture_warnings()
                 .any(|warning| matches!(warning, CaptureWarning::DiskLow { .. }))
         {
-            crate::views::panel::disk_alert_text(DiskLevel::Warning)
+            Some(DiskLevel::Warning)
         } else {
             None
         };
@@ -182,7 +252,12 @@ impl Render for SidebarRecording {
                 .as_ref()
                 .filter(|(_, status)| *status == RecordingStatus::Recording)
                 .map(|(session, _)| {
-                    let label = format!("Recording · {}", clock.display());
+                    let label = i18n::fmt(
+                        Key::RecordSidebarLabel,
+                        &[("elapsed", &clock.display())],
+                        cx,
+                    );
+                    let a11y = i18n::fmt(Key::RecordShowControlsSuffix, &[("status", &label)], cx);
                     div()
                         .id(SharedString::from(format!(
                             "sidebar-controls-{session}-recording"
@@ -191,7 +266,7 @@ impl Render for SidebarRecording {
                             Button::new("sidebar-recording")
                                 .ghost()
                                 .flex_none()
-                                .accessibility_label(format!("{label} · show recording controls"))
+                                .accessibility_label(a11y)
                                 .child(kit::record_dot(false, false, cx))
                                 .child(label),
                         ))
@@ -209,8 +284,7 @@ pub(super) struct RecordControl {
     snapshot: Snapshot,
     clock: Entity<CaptureClock>,
     pending: bool,
-    failure: Option<String>,
-    start_refusal: Option<crate::daemon::StartRefusal>,
+    failure: Option<RecordControlFailure>,
     _update_status: gpui::Subscription,
     _subscriptions: Vec<Subscription>,
 }
@@ -235,7 +309,6 @@ impl RecordControl {
                 if snapshot != this.snapshot {
                     if snapshot.session() != this.snapshot.session() {
                         this.failure = None;
-                        this.start_refusal = None;
                     }
                     this.snapshot = snapshot;
                     cx.notify();
@@ -266,7 +339,6 @@ impl RecordControl {
             clock,
             pending: false,
             failure: None,
-            start_refusal: None,
             _update_status: update_status,
             _subscriptions: subscriptions,
         }
@@ -288,20 +360,22 @@ impl RecordControl {
     }
 
     fn start_disabled_reason(&self, cx: &App) -> Option<String> {
+        let locale = i18n::locale(cx);
         if !self.snapshot.connected {
-            self.unavailable_status(cx).message()
+            self.unavailable_status(cx).message_in(locale)
         } else if crate::menu::update_waiting(cx) {
-            Some(crate::views::update::RECORDING_HELD.to_owned())
+            Some(i18n::t_in(locale, Key::RecordUpdateHeld).to_owned())
         } else {
             None
         }
     }
 
     fn banners(&self, cx: &Context<Self>) -> Div {
+        let locale = i18n::locale(cx);
         let mut banners = div().flex().flex_col();
         if !self.snapshot.connected {
             let status = self.unavailable_status(cx);
-            if let Some(text) = status.message() {
+            if let Some(text) = status.message_in(locale) {
                 let kind = if status.is_failure() {
                     kit::StatusKind::Failed
                 } else if status.is_pending() {
@@ -315,7 +389,7 @@ impl RecordControl {
                             banner.child(
                                 Button::new("toolbar-start-recorder")
                                     .outline()
-                                    .label(action.label(false))
+                                    .label(action.label_in(locale, false))
                                     .disabled(self.agent.is_none())
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         if let Some(agent) = &this.agent {
@@ -330,7 +404,7 @@ impl RecordControl {
                             banner.child(
                                 Button::new("toolbar-agent-details")
                                     .ghost()
-                                    .label("Copy details")
+                                    .label(i18n::t_in(locale, Key::CommonCopyDetails))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         if let Some(agent) = &this.agent {
                                             agent.update(cx, |agent, cx| {
@@ -351,7 +425,11 @@ impl RecordControl {
                     cx,
                 ));
             }
-            if let Some(text) = self.snapshot.disk_alert {
+            if let Some(text) = self
+                .snapshot
+                .disk_alert
+                .and_then(|level| crate::views::panel::disk_alert_text_in(locale, level))
+            {
                 banners = banners.child(
                     kit::banner(
                         "main-disk-warning",
@@ -395,17 +473,15 @@ impl RecordControl {
         if start && daemon.read(cx).record_start_pending() {
             return;
         }
-        let prefix = match &call {
-            Call::RecordStart(_) => "Couldn't start recording.",
-            Call::RecordPause { .. } => "Couldn't pause recording.",
-            Call::RecordResume { .. } => "Couldn't resume recording.",
-            _ => "Couldn't stop and save recording.",
+        let command_kind = match &call {
+            Call::RecordPause { .. } => RecordCommandKind::Pause,
+            Call::RecordResume { .. } => RecordCommandKind::Resume,
+            _ => RecordCommandKind::Stop,
         };
         let task = daemon.read(cx).request(call, cx);
         let session = session.map(str::to_owned);
         self.pending = true;
         self.failure = None;
-        self.start_refusal = None;
         cx.notify();
         if start {
             self.state
@@ -423,10 +499,12 @@ impl RecordControl {
                             &error,
                             crate::ui::setup_window::capture_active(cx),
                         );
-                        this.failure = Some(refusal.words.clone());
-                        this.start_refusal = Some(refusal);
+                        this.failure = Some(RecordControlFailure::StartRefusal(refusal));
                     } else {
-                        this.failure = Some(failure_text(prefix, &agent_error_text(&error), ""));
+                        this.failure = Some(RecordControlFailure::Command {
+                            kind: command_kind,
+                            cause: agent_error_text(&error),
+                        });
                     }
                 }
                 cx.notify();
@@ -444,6 +522,7 @@ fn open_controls(button: Button) -> Button {
 
 impl Render for RecordControl {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let locale = i18n::locale(cx);
         let mut layout = div()
             .flex()
             .flex_wrap()
@@ -451,14 +530,17 @@ impl Render for RecordControl {
             .gap_1()
             .flex_none()
             .max_w_full();
-        let feedback = if let Some(text) = &self.failure {
-            Some((kit::StatusKind::Failed, text.clone()))
+        let feedback = if let Some(failure) = &self.failure {
+            Some((kit::StatusKind::Failed, failure.text(locale)))
         } else if self.pending {
-            let message = if self.snapshot.active.is_none() {
-                "Starting recording…"
-            } else {
-                "Sending recording command…"
-            };
+            let message = i18n::t_in(
+                locale,
+                if self.snapshot.active.is_none() {
+                    Key::RecordPendingStarting
+                } else {
+                    Key::RecordPendingSending
+                },
+            );
             Some((kit::StatusKind::Pending, message.into()))
         } else {
             None
@@ -468,7 +550,14 @@ impl Render for RecordControl {
         {
             let session = session.clone();
             let paused = *status == RecordingStatus::Paused;
-            let label = if paused { "Paused" } else { "Recording" };
+            let label = i18n::t_in(
+                locale,
+                if paused {
+                    Key::RecordStatusPaused
+                } else {
+                    Key::RecordStatusRecording
+                },
+            );
             let elapsed = self.clock.read(cx).display();
             let mark = if paused {
                 kit::glyph(assets::STATUS_PAUSED, cx.theme().muted_foreground).into_any_element()
@@ -476,7 +565,23 @@ impl Render for RecordControl {
                 kit::record_dot(false, false, cx).into_any_element()
             };
             let toggle_session = session.clone();
-            let toggle = if paused { "Resume" } else { "Pause" };
+            let (toggle, toggle_tooltip) = if paused {
+                (
+                    i18n::t_in(locale, Key::RecordActionResume),
+                    i18n::t_in(locale, Key::RecordTooltipResume),
+                )
+            } else {
+                (
+                    i18n::t_in(locale, Key::RecordActionPause),
+                    i18n::t_in(locale, Key::RecordTooltipPause),
+                )
+            };
+            let stop_tooltip = i18n::t_in(locale, Key::RecordTooltipStopAndSave);
+            let a11y_label = i18n::fmt_in(
+                locale,
+                Key::RecordToolbarActiveA11y,
+                &[("status", label), ("elapsed", &elapsed)],
+            );
             // Notification and tray commands use the same daemon methods.
             layout = layout.child(
                 div()
@@ -492,9 +597,7 @@ impl Render for RecordControl {
                         Button::new("toolbar-recording")
                             .track_focus(&self.focus)
                             .ghost()
-                            .accessibility_label(format!(
-                                "{label} · {elapsed} · show recording controls"
-                            ))
+                            .accessibility_label(a11y_label)
                             .child(mark)
                             .child(text_line("toolbar-capture-status", Role::Status, label))
                             .child(format!("· {elapsed}")),
@@ -507,11 +610,7 @@ impl Render for RecordControl {
                         })
                         .icon(if paused { icons::PLAY } else { icons::PAUSE })
                         .label(toggle)
-                        .tooltip_with_action(
-                            format!("{toggle} recording"),
-                            &PauseOrResumeRecording,
-                            None,
-                        )
+                        .tooltip_with_action(toggle_tooltip, &PauseOrResumeRecording, None)
                         .disabled(self.pending)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let session_id = toggle_session.clone();
@@ -526,9 +625,9 @@ impl Render for RecordControl {
                     .child(
                         Button::new("toolbar-stop")
                             .icon(icons::STOP)
-                            .label("Stop and save")
-                            .accessibility_label("Stop and save recording")
-                            .tooltip("Stop and save recording")
+                            .label(i18n::t_in(locale, Key::RecordActionStopAndSave))
+                            .accessibility_label(stop_tooltip)
+                            .tooltip(stop_tooltip)
                             .disabled(self.pending)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.request(
@@ -545,11 +644,14 @@ impl Render for RecordControl {
             let reason = self.start_disabled_reason(cx);
             let starting = self.pending || self.snapshot.start_pending;
             let held = reason.is_some() || starting;
-            let words = if starting {
-                "Starting…"
-            } else {
-                "Start recording"
-            };
+            let words = i18n::t_in(
+                locale,
+                if starting {
+                    Key::RecordButtonStarting
+                } else {
+                    Key::RecordButtonStart
+                },
+            );
             // The record dot sits before the words, so they are children
             // rather than the label (which the button draws first).
             layout = layout.child(
@@ -558,11 +660,19 @@ impl Render for RecordControl {
                     .accessibility_label(words)
                     .child(kit::record_dot(false, held, cx))
                     .child(words)
-                    .tooltip_with_action("Start recording", &BeginRecording, None)
+                    .tooltip_with_action(
+                        i18n::t_in(locale, Key::RecordButtonStart),
+                        &BeginRecording,
+                        None,
+                    )
                     .disabled(held)
                     .when_some(reason, |button, reason| {
                         button
-                            .accessibility_label(format!("{words}, unavailable. {reason}"))
+                            .accessibility_label(i18n::fmt_in(
+                                locale,
+                                Key::RecordButtonUnavailableA11y,
+                                &[("label", words), ("reason", &reason)],
+                            ))
                             .tooltip(reason)
                     })
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -573,15 +683,31 @@ impl Render for RecordControl {
         let saving = self
             .snapshot
             .automatic_save
-            .map(|seconds| format!("Saving in {seconds} s"))
-            .or_else(|| self.snapshot.saving.as_ref().map(|(_, text)| text.clone()));
+            .map(|seconds| {
+                let duration = format::seconds_in(locale, seconds);
+                i18n::fmt_in(
+                    locale,
+                    Key::RecordSavingInDuration,
+                    &[("duration", &duration)],
+                )
+            })
+            .or_else(|| {
+                self.snapshot
+                    .saving
+                    .as_ref()
+                    .map(|(_, status)| status.text(locale))
+            });
         if self.snapshot.connected
             && let Some(saving) = saving
         {
             layout = layout.child(open_controls(
                 Button::new("toolbar-saving")
                     .ghost()
-                    .accessibility_label(format!("{saving} · show recording controls"))
+                    .accessibility_label(i18n::fmt_in(
+                        locale,
+                        Key::RecordShowControlsSuffix,
+                        &[("status", &saving)],
+                    ))
                     .child(text_line("toolbar-saving-status", Role::Status, saving)),
             ));
         }
@@ -593,9 +719,14 @@ impl Render for RecordControl {
                 cx,
             ));
         }
-        layout = layout.children(self.start_refusal.as_ref().and_then(|refusal| {
-            kit::start_recovery_button("toolbar-start-recovery", refusal, &self.state)
-        }));
+        layout = layout.children(
+            self.failure
+                .as_ref()
+                .and_then(RecordControlFailure::start_refusal)
+                .and_then(|refusal| {
+                    kit::start_recovery_button("toolbar-start-recovery", refusal, &self.state, cx)
+                }),
+        );
         layout
     }
 }
@@ -646,7 +777,7 @@ impl RecordBanners {
     ) -> (
         Option<AgentStartStatus>,
         broscribe_ipc::CaptureAccess,
-        Option<&'static str>,
+        Option<DiskLevel>,
     ) {
         let control = control.read(cx);
         (
@@ -824,6 +955,7 @@ mod tests {
                 .failure
                 .as_ref()
                 .unwrap()
+                .text(Locale::EnUs)
                 .starts_with("Couldn't start recording.")
         }));
 
@@ -962,5 +1094,211 @@ mod tests {
             cx.notify();
         });
         inspect(cx, "toolbar-saving-status", "Transcribing · 42%");
+    }
+
+    #[gpui::test]
+    fn record_control_and_banners_relabel_live_on_locale_change(cx: &mut TestAppContext) {
+        struct FailingPause;
+
+        impl Transport for FailingPause {
+            fn subscribe(&self) -> Result<Box<dyn EventStream>, IpcError> {
+                unreachable!("detached fake")
+            }
+
+            fn call(&self, call: Call) -> Result<Value, IpcError> {
+                if matches!(call, Call::RecordPause { .. }) {
+                    Err(IpcError::new("failed", ""))
+                } else {
+                    Ok(json!({}))
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = cx.new(|cx| {
+            AppState::new(
+                crate::test_support::app_init_fake(
+                    broscribe_platform::resolve_paths(&FakePaths::new(dir.path())).unwrap(),
+                    Config::default(),
+                    Library::open(dir.path().join("library")).unwrap(),
+                    |_, _| Ok(json!({"installed": false})),
+                ),
+                cx,
+            )
+        });
+        let daemon = cx.update(|cx| DaemonClient::detached(Arc::new(FailingPause), cx));
+        let agent = cx.new(|cx| AgentStarter::new(state.clone(), daemon.clone(), cx));
+        state.update(cx, |state, cx| {
+            state.attach_daemon(daemon.clone(), cx);
+            state.attach_agent_starter(&agent);
+        });
+        cx.update(gpui::init);
+        struct TestToolbar {
+            control: Entity<RecordControl>,
+            banners: Entity<RecordBanners>,
+            sidebar: Entity<SidebarRecording>,
+        }
+        impl Render for TestToolbar {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(self.control.clone())
+                    .child(self.banners.clone())
+                    .child(self.sidebar.clone())
+            }
+        }
+        let window = cx.add_window(|_, cx| {
+            let control = cx.new(|cx| RecordControl::new(state.clone(), cx));
+            TestToolbar {
+                banners: cx.new(|cx| RecordBanners::new(control.clone(), cx)),
+                sidebar: cx.new(|cx| SidebarRecording::new(&control, cx)),
+                control,
+            }
+        });
+        let control = window
+            .root(cx)
+            .unwrap()
+            .read_with(cx, |toolbar, _| toolbar.control.clone());
+        let inspect = |cx: &mut TestAppContext, id: &str, expected: &str| {
+            VisualTestContext::from_window(window.into(), cx).update(|window, cx| {
+                let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                assert_eq!(tree.nodes[tree.find(id)].name, expected, "{id}");
+            });
+        };
+
+        cx.update(|cx| i18n::apply_locale(Locale::FrFr, cx));
+        inspect(cx, "toolbar-agent-status", "Connexion à BroScribe Agent…");
+        inspect(
+            cx,
+            "toolbar-start",
+            "Démarrer l’enregistrement, indisponible. Connexion à BroScribe Agent…",
+        );
+
+        daemon.update(cx, |daemon, cx| daemon.lost(None, cx));
+        inspect(cx, "toolbar-start-recorder", "Démarrer BroScribe Agent");
+
+        daemon.update(cx, |daemon, cx| {
+            daemon.connected = true;
+            daemon.panel.recording = Some(recording("synthetic-a", "recording"));
+            cx.notify();
+        });
+        control.update(cx, |control, cx| {
+            control.request(
+                Call::RecordPause {
+                    session_id: "synthetic-a".into(),
+                },
+                Some("synthetic-a"),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        inspect(
+            cx,
+            "toolbar-record-status",
+            "Impossible de mettre l’enregistrement en pause.",
+        );
+        cx.update(|cx| i18n::apply_locale(Locale::EnUs, cx));
+        inspect(cx, "toolbar-record-status", "Couldn't pause recording.");
+        cx.update(|cx| i18n::apply_locale(Locale::FrFr, cx));
+        inspect(
+            cx,
+            "toolbar-record-status",
+            "Impossible de mettre l’enregistrement en pause.",
+        );
+
+        daemon.update(cx, |daemon, cx| {
+            daemon.panel.recording = None;
+            daemon.panel.stopped.push(StoppedRecording {
+                session_id: "synthetic-b".into(),
+                title: None,
+                tags: vec![],
+                stopped_at: chrono::Utc::now(),
+                stop_reason: None,
+                frozen_journal_folder: None,
+                state: StoppedRecordingState::Running {
+                    fraction: Some(0.42),
+                },
+            });
+            cx.notify();
+        });
+        inspect(cx, "toolbar-saving-status", "Transcription · 42\u{00a0}%");
+    }
+
+    #[gpui::test]
+    fn record_control_start_refusal_localizes_and_relabels_live(cx: &mut TestAppContext) {
+        struct FailingStart;
+
+        impl Transport for FailingStart {
+            fn subscribe(&self) -> Result<Box<dyn EventStream>, IpcError> {
+                unreachable!("detached fake")
+            }
+
+            fn call(&self, call: Call) -> Result<Value, IpcError> {
+                if matches!(call, Call::RecordStart(_)) {
+                    Err(IpcError::new(IpcError::MICROPHONE_PRIVACY, ""))
+                } else {
+                    Ok(json!({}))
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = cx.new(|cx| {
+            AppState::new(
+                crate::test_support::app_init_fake(
+                    broscribe_platform::resolve_paths(&FakePaths::new(dir.path())).unwrap(),
+                    Config::default(),
+                    Library::open(dir.path().join("library")).unwrap(),
+                    |_, _| Ok(json!({"installed": false})),
+                ),
+                cx,
+            )
+        });
+        let daemon = cx.update(|cx| {
+            let daemon = DaemonClient::detached(Arc::new(FailingStart), cx);
+            daemon.update(cx, |daemon, cx| {
+                daemon.connected = true;
+                cx.notify();
+            });
+            daemon
+        });
+        let agent = cx.new(|cx| AgentStarter::new(state.clone(), daemon.clone(), cx));
+        state.update(cx, |state, cx| {
+            state.attach_daemon(daemon.clone(), cx);
+            state.attach_agent_starter(&agent);
+        });
+        cx.update(gpui::init);
+        let window = cx.add_window(|_, cx| RecordControl::new(state.clone(), cx));
+        let control = window.root(cx).unwrap();
+        let inspect = |cx: &mut TestAppContext, expected_contains: &str| {
+            VisualTestContext::from_window(window.into(), cx).update(|window, cx| {
+                let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                let text = &tree.nodes[tree.find("toolbar-record-status")].name;
+                assert!(text.contains(expected_contains), "{text:?}");
+            });
+        };
+
+        cx.update(|cx| i18n::apply_locale(Locale::FrFr, cx));
+        control.update(cx, |control, cx| {
+            control.request(Call::RecordStart(Default::default()), None, cx);
+        });
+        cx.run_until_parked();
+        inspect(
+            cx,
+            "Impossible de démarrer l’enregistrement. Autorisez l’accès au microphone",
+        );
+
+        cx.update(|cx| i18n::apply_locale(Locale::EnUs, cx));
+        inspect(
+            cx,
+            "Couldn't start recording. Allow microphone access in Settings › Privacy & security › Microphone",
+        );
+
+        cx.update(|cx| i18n::apply_locale(Locale::PtBr, cx));
+        inspect(
+            cx,
+            "Não foi possível iniciar a gravação. Permita o acesso ao microfone",
+        );
     }
 }

@@ -57,20 +57,98 @@ pub const CAPTURE_FAILED: &str = "capture_failed";
 pub const AGENT_NOT_OPERATIONAL: &str = "agent_not_operational";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum StartRefusalKind {
+    DiskLow,
+    BusySetup,
+    BusyAgent,
+    Installing,
+    AdmissionDamaged,
+    ShuttingDown,
+    MicrophonePrivacy,
+    DeviceFailed,
+    Fallback(String),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct StartRefusal {
     pub words: String,
+    pub kind: StartRefusalKind,
     pub recovery: Option<broscribe_ipc::recording_words::StartRecovery>,
     pub code: String,
 }
 
+impl StartRefusal {
+    pub(crate) fn words_in(&self, locale: crate::i18n::Locale) -> String {
+        let cause: std::borrow::Cow<'_, str> = match &self.kind {
+            StartRefusalKind::DiskLow => {
+                let mb =
+                    (broscribe_ipc::recording_words::MIN_FREE_BYTES / (1024 * 1024)).to_string();
+                let minutes =
+                    (broscribe_ipc::recording_words::MIN_HEADROOM_SECONDS / 60).to_string();
+                crate::i18n::fmt_in(
+                    locale,
+                    crate::i18n::Key::RecordRefusalDiskLow,
+                    &[("mb", &mb), ("minutes", &minutes)],
+                )
+                .into()
+            }
+            StartRefusalKind::BusySetup => {
+                crate::i18n::t_in(locale, crate::i18n::Key::RecordRefusalBusySetup).into()
+            }
+            StartRefusalKind::BusyAgent => {
+                crate::i18n::t_in(locale, crate::i18n::Key::RecordRefusalBusyAgent).into()
+            }
+            StartRefusalKind::Installing => {
+                crate::i18n::t_in(locale, crate::i18n::Key::RecordUpdateHeld).into()
+            }
+            StartRefusalKind::AdmissionDamaged => {
+                crate::i18n::t_in(locale, crate::i18n::Key::RecordRefusalAdmissionDamaged).into()
+            }
+            StartRefusalKind::ShuttingDown => {
+                crate::i18n::t_in(locale, crate::i18n::Key::RecordRefusalShuttingDown).into()
+            }
+            StartRefusalKind::MicrophonePrivacy => {
+                crate::i18n::t_in(locale, crate::i18n::Key::RecordRefusalMicrophonePrivacy).into()
+            }
+            StartRefusalKind::DeviceFailed => {
+                crate::i18n::t_in(locale, crate::i18n::Key::RecordRefusalDeviceFailed).into()
+            }
+            StartRefusalKind::Fallback(cause) => cause.as_str().into(),
+        };
+        crate::jobs::failure_text(
+            crate::i18n::t_in(locale, crate::i18n::Key::RecordErrorStart),
+            &cause,
+            "",
+        )
+    }
+}
+
 pub(crate) fn start_refusal(error: &IpcError, setup_capturing: bool) -> StartRefusal {
-    let (cause, recovery) = broscribe_ipc::recording_words::start_refusal(error, setup_capturing)
-        .unwrap_or_else(|| (agent_error_text(error), None));
-    StartRefusal {
-        words: crate::jobs::failure_text("Couldn't start recording.", &cause, ""),
+    let recovery = broscribe_ipc::recording_words::start_refusal(error, setup_capturing)
+        .and_then(|(_, recovery)| recovery);
+    let kind = match error.code.as_str() {
+        IpcError::DISK_LOW => StartRefusalKind::DiskLow,
+        IpcError::BUSY if setup_capturing => StartRefusalKind::BusySetup,
+        IpcError::BUSY => StartRefusalKind::BusyAgent,
+        IpcError::INSTALLING => StartRefusalKind::Installing,
+        IpcError::ADMISSION_DAMAGED => StartRefusalKind::AdmissionDamaged,
+        IpcError::SHUTTING_DOWN => StartRefusalKind::ShuttingDown,
+        IpcError::MICROPHONE_PRIVACY => StartRefusalKind::MicrophonePrivacy,
+        "not_found"
+        | "unsupported"
+        | "platform"
+        | "capture_failed"
+        | "capture_device_unavailable" => StartRefusalKind::DeviceFailed,
+        _ => StartRefusalKind::Fallback(agent_error_text(error)),
+    };
+    let mut refusal = StartRefusal {
+        words: String::new(),
+        kind,
         recovery,
         code: error.code.clone(),
-    }
+    };
+    refusal.words = refusal.words_in(crate::i18n::Locale::EnUs);
+    refusal
 }
 
 /// A failed agent call as `{code, message}`; its text stays the message the
@@ -1819,5 +1897,75 @@ mod tests {
                 "{kind:?} must not trigger a pooled retry"
             );
         }
+    }
+
+    #[test]
+    fn start_refusal_localizes_known_reasons_and_preserves_unknown_diagnostics() {
+        use crate::i18n::Locale;
+        use broscribe_ipc::recording_words::StartRecovery;
+
+        for (code, setup_capturing) in [
+            (IpcError::DISK_LOW, false),
+            (IpcError::BUSY, true),
+            (IpcError::BUSY, false),
+            (IpcError::INSTALLING, false),
+            (IpcError::ADMISSION_DAMAGED, false),
+            (IpcError::SHUTTING_DOWN, false),
+            (IpcError::MICROPHONE_PRIVACY, false),
+            ("capture_failed", false),
+        ] {
+            let err = IpcError::new(code, "");
+            let expected_en = broscribe_ipc::recording_words::start_refusal(&err, setup_capturing)
+                .map(|(cause, _)| {
+                    crate::jobs::failure_text("Couldn't start recording.", &cause, "")
+                })
+                .unwrap();
+            let refusal = start_refusal(&err, setup_capturing);
+            assert_eq!(refusal.words, expected_en, "{code}");
+            assert_eq!(refusal.words_in(Locale::EnUs), expected_en, "{code}");
+        }
+
+        let mic = start_refusal(&IpcError::new(IpcError::MICROPHONE_PRIVACY, ""), false);
+        assert_eq!(mic.recovery, Some(StartRecovery::MicrophonePrivacy));
+        assert!(
+            mic.words_in(Locale::FrFr)
+                .starts_with("Impossible de démarrer l’enregistrement."),
+            "{:?}",
+            mic.words_in(Locale::FrFr)
+        );
+        assert!(
+            mic.words_in(Locale::FrFr)
+                .contains("Réglages › Confidentialité et sécurité › Microphone"),
+            "{:?}",
+            mic.words_in(Locale::FrFr)
+        );
+        assert!(
+            mic.words_in(Locale::PtBr)
+                .contains("Configurações › Privacidade e segurança › Microfone"),
+            "{:?}",
+            mic.words_in(Locale::PtBr)
+        );
+
+        let disk = start_refusal(&IpcError::new(IpcError::DISK_LOW, ""), false);
+        assert!(
+            disk.words_in(Locale::FrFr).contains("500\u{00a0}Mo"),
+            "{:?}",
+            disk.words_in(Locale::FrFr)
+        );
+        assert!(
+            disk.words_in(Locale::PtBr).contains("500 MB"),
+            "{:?}",
+            disk.words_in(Locale::PtBr)
+        );
+
+        let unknown = start_refusal(
+            &IpcError::new("custom_backend", "Driver X returned unexpected status 42"),
+            false,
+        );
+        assert_eq!(unknown.recovery, None);
+        assert_eq!(
+            unknown.words_in(Locale::FrFr),
+            "Impossible de démarrer l’enregistrement. Driver X returned unexpected status 42."
+        );
     }
 }

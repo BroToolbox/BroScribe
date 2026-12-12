@@ -122,7 +122,7 @@ impl Shell {
             DockCommand::ReviewQueue => AppCommand::ReviewQueue,
             DockCommand::ShowRecordingControls => AppCommand::RecordingControlsFromStatus,
             DockCommand::RefreshRecordingMenu => {
-                AppCommand::MenuRefused(menu::RECORDING_MENU_CHANGED)
+                AppCommand::MenuRefused(crate::i18n::Key::NoticeMenuRefusalRecordingChanged)
             }
             DockCommand::StartRecording(_) | DockCommand::StopRecording(_) => {
                 let daemon = self.daemon.read(cx);
@@ -131,7 +131,7 @@ impl Shell {
                     return;
                 }
                 menu::dock_recording_command(command, daemon, cold_launch).map_or(
-                    AppCommand::MenuRefused(menu::RECORDING_MENU_CHANGED),
+                    AppCommand::MenuRefused(crate::i18n::Key::NoticeMenuRefusalRecordingChanged),
                     AppCommand::Record,
                 )
             }
@@ -139,7 +139,7 @@ impl Shell {
         self.app_command(action, cx);
     }
 
-    fn menu_refused(&mut self, reason: &'static str, cx: &mut App) {
+    fn menu_refused(&mut self, reason: crate::i18n::Key, cx: &mut App) {
         if self.panel.as_ref().is_some_and(|panel| {
             panel.handle.is_active(cx) == Some(true) && panel.show_menu_refusal(reason, cx)
         }) {
@@ -252,7 +252,7 @@ impl Shell {
     fn recording_command(&mut self, command: menu::RecordingCommand, cx: &mut App) {
         use menu::RecordingCommand;
         if !command.is_current(self.daemon.read(cx), cx) {
-            self.menu_refused(menu::RECORDING_MENU_CHANGED, cx);
+            self.menu_refused(crate::i18n::Key::NoticeMenuRefusalRecordingChanged, cx);
             return;
         }
         if let RecordingCommand::Note(target) = &command {
@@ -390,17 +390,25 @@ pub fn main() -> ExitCode {
     launch::init_logging();
     let args = Args::parse();
     let platform_paths = NativePlatform::paths();
+    let system_info: Arc<dyn broscribe_platform::SystemInfo> =
+        Arc::from(NativePlatform::system_info());
+    let preferred_locales = system_info.preferred_locales();
     let (init, mut instance) = match launch::prepare(&args, platform_paths.as_ref()) {
         Ok(Prepared::Normal(normal)) => match normal.initialize(&args) {
             Ok(initialized) => initialized,
-            Err(failure) => return startup_failed(failure, args.accessory),
+            Err(failure) => return startup_failed(failure, args.accessory, preferred_locales),
         },
         Ok(Prepared::Maintenance { paths, admission }) => {
-            return maintenance_started(paths.data_dir, admission, args.accessory);
+            return maintenance_started(
+                paths.data_dir,
+                admission,
+                args.accessory,
+                preferred_locales,
+            );
         }
         Ok(Prepared::Exit(code)) => return code,
-        Ok(Prepared::AlreadyRunning(place)) => return already_running(place),
-        Err(failure) => return startup_failed(failure, args.accessory),
+        Ok(Prepared::AlreadyRunning(place)) => return already_running(place, preferred_locales),
+        Err(failure) => return startup_failed(failure, args.accessory, preferred_locales),
     };
     let handoffs = instance.take_handoffs();
     // AppKit may exit from `terminate:` without returning from `run`.
@@ -417,7 +425,17 @@ pub fn main() -> ExitCode {
             }
         }
     });
-    app.run(move |cx| launched(init, args, handoffs, &shell, cx));
+    app.run(move |cx| {
+        launched(
+            init,
+            args,
+            handoffs,
+            system_info,
+            preferred_locales,
+            &shell,
+            cx,
+        )
+    });
     drop(instance);
     ExitCode::SUCCESS
 }
@@ -425,7 +443,7 @@ pub fn main() -> ExitCode {
 /// A second launch whose handoff failed: says the app is already running
 /// and where its icon is (SHL-14), then exits with a failure status when
 /// closed. Nothing else starts.
-fn already_running(place: StatusIconPlace) -> ExitCode {
+fn already_running(place: StatusIconPlace, preferred_locales: Vec<String>) -> ExitCode {
     let app = gpui::application().with_assets(ui::assets::Assets);
     let window: Rc<RefCell<Option<WindowHandle<Root>>>> = Rc::new(RefCell::new(None));
     app.on_reopen({
@@ -439,6 +457,10 @@ fn already_running(place: StatusIconPlace) -> ExitCode {
         }
     });
     app.run(move |cx| {
+        crate::i18n::set_system_locales(preferred_locales, cx);
+        let locale =
+            broscribe_core::config::AppLanguage::System.resolve(crate::i18n::system_locales(cx));
+        crate::i18n::apply_locale(locale, cx);
         ui::theme::init(cx);
         ui::install_announcer(NativePlatform::announcer(), cx);
         let about = Rc::new(RefCell::new(None));
@@ -480,6 +502,7 @@ fn maintenance_started(
     data_dir: std::path::PathBuf,
     admission: Arc<broscribe_core::maintenance::ModeLease>,
     accessory: bool,
+    preferred_locales: Vec<String>,
 ) -> ExitCode {
     let _admission = admission;
     let app = gpui::application().with_assets(ui::assets::Assets);
@@ -495,6 +518,10 @@ fn maintenance_started(
         }
     });
     app.run(move |cx| {
+        crate::i18n::set_system_locales(preferred_locales, cx);
+        let locale =
+            broscribe_core::config::AppLanguage::System.resolve(crate::i18n::system_locales(cx));
+        crate::i18n::apply_locale(locale, cx);
         ui::theme::init(cx);
         ui::install_announcer(NativePlatform::announcer(), cx);
         if accessory {
@@ -535,7 +562,11 @@ fn maintenance_started(
 /// Shows why the launch failed until the user quits or closes the window,
 /// then exits with a failure status. Nothing else starts: no agent link,
 /// library or status item.
-fn startup_failed(failure: StartupFailure, accessory: bool) -> ExitCode {
+fn startup_failed(
+    failure: StartupFailure,
+    accessory: bool,
+    preferred_locales: Vec<String>,
+) -> ExitCode {
     tracing::error!("cannot start: {failure}");
     let _admission = failure.admission();
     let window: Rc<RefCell<Option<WindowHandle<Root>>>> = Rc::new(RefCell::new(None));
@@ -553,6 +584,10 @@ fn startup_failed(failure: StartupFailure, accessory: bool) -> ExitCode {
         }
     });
     app.run(move |cx| {
+        crate::i18n::set_system_locales(preferred_locales, cx);
+        let locale =
+            broscribe_core::config::AppLanguage::System.resolve(crate::i18n::system_locales(cx));
+        crate::i18n::apply_locale(locale, cx);
         ui::theme::init(cx);
         ui::install_announcer(NativePlatform::announcer(), cx);
         if accessory {
@@ -600,16 +635,22 @@ fn launched(
     init: AppStateInit,
     args: Args,
     handoffs: Option<HandoffReceiver>,
+    system_info: Arc<dyn broscribe_platform::SystemInfo>,
+    preferred_locales: Vec<String>,
     shell: &Rc<RefCell<Option<Shell>>>,
     cx: &mut App,
 ) {
     let accessory = args.accessory || args.dock_action.is_some();
+    crate::i18n::set_system_locales(preferred_locales, cx);
     ui::theme::init(cx);
     // Increase Contrast, Reduce Transparency and contrast themes (ACC-32).
     ui::theme::follow_display_accessibility(NativePlatform::display_accessibility(), cx);
     ui::install_announcer(NativePlatform::announcer(), cx);
     let mac = NativePlatform::host_platform() == broscribe_platform::HostPlatform::MacOs;
     let state = cx.new(|cx| AppState::new(init, cx));
+    let initial_locale =
+        crate::i18n::resolve_app_language(&state.read(cx).config().app.language, cx);
+    crate::i18n::apply_locale(initial_locale, cx);
     state.update(cx, |state, cx| state.check_index_upgrade(cx));
     windows::install_presence(
         accessory,
@@ -707,7 +748,7 @@ fn launched(
     });
     let deps = SetupDeps {
         mic: Arc::from(NativePlatform::mic_capture()),
-        system: Arc::from(NativePlatform::system_info()),
+        system: system_info,
     };
 
     let watcher = NativePlatform::library_watcher();
@@ -991,7 +1032,7 @@ fn launched(
                 if let Some(shell) = shell.borrow_mut().as_mut()
                     && shell.pending_dock_recording.take().is_some()
                 {
-                    shell.menu_refused(menu::RECORDING_MENU_CHANGED, cx);
+                    shell.menu_refused(crate::i18n::Key::NoticeMenuRefusalRecordingChanged, cx);
                 }
             }
             if matches!(
@@ -1090,10 +1131,10 @@ fn launched(
                         if let Some(window) = shell.window {
                             let _ = window.update(cx, |root, _, cx| {
                                 let view = root.view().clone();
-                                ui::MainWindow::show_command_notice(
+                                ui::MainWindow::show_command_notice_keys(
                                     view,
-                                    "Couldn't open the transcript.",
-                                    *reason,
+                                    crate::i18n::Key::NoticeFinalMeetingTitle,
+                                    reason.key(),
                                     cx,
                                 );
                             });
@@ -1872,7 +1913,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let agent = Arc::new(Agent::default());
         let shell = shell_fixture(cx, dir.path(), agent.clone(), FakeNotifier::default());
-        let reason = "The status menu changed. Open it again to see the current commands.";
+        let reason = crate::i18n::Key::NoticeMenuRefusalStatusChanged;
         let panel = cx.update(|cx| {
             let mut slot = shell.borrow_mut();
             let shell = slot.as_mut().unwrap();
@@ -1883,7 +1924,14 @@ mod tests {
         });
         let mut visual = VisualTestContext::from_window(panel.into(), cx);
         visual.simulate_resize(size(px(420.), px(900.)));
-        let expected = format!("Menu command unavailable. {reason}");
+        let expected = format!(
+            "{} {}",
+            crate::i18n::t_in(
+                crate::i18n::Locale::EnUs,
+                crate::i18n::Key::NoticeMenuRefusalTitle,
+            ),
+            crate::i18n::t_in(crate::i18n::Locale::EnUs, reason),
+        );
         visual.update(|window, cx| {
             window.activate_a11y_for_tests();
             window.draw(cx).clear(cx);
@@ -1938,7 +1986,7 @@ mod tests {
                 .borrow_mut()
                 .as_mut()
                 .unwrap()
-                .menu_refused("Try the current menu.", cx)
+                .menu_refused(crate::i18n::Key::NoticeMenuRefusalViewChanged, cx)
         });
         assert_eq!(cx.update(|cx| cx.active_window()), Some(panel.into()));
         gpui::VisualTestContext::from_window(panel.into(), cx).update(|window, cx| {
@@ -1948,7 +1996,10 @@ mod tests {
                 window
                     .debug_a11y_tree_json()
                     .unwrap()
-                    .contains("Try the current menu.")
+                    .contains(crate::i18n::t_in(
+                        crate::i18n::Locale::EnUs,
+                        crate::i18n::Key::NoticeMenuRefusalViewChanged,
+                    ))
             );
         });
     }
@@ -1983,14 +2034,14 @@ mod tests {
                 .borrow_mut()
                 .as_mut()
                 .unwrap()
-                .menu_refused("Try the current menu.", cx)
+                .menu_refused(crate::i18n::Key::NoticeMenuRefusalViewChanged, cx)
         });
         cx.run_until_parked();
         assert_eq!(cx.update(|cx| cx.active_window()), Some(main.into()));
         cx.update(|cx| {
             let mut slot = shell.borrow_mut();
             let shell = slot.as_mut().unwrap();
-            shell.menu_refused("Try the main menu again.", cx);
+            shell.menu_refused(crate::i18n::Key::NoticeMenuRefusalRecordingChanged, cx);
             assert!(shell.panel.is_none());
         });
         gpui::VisualTestContext::from_window(main.into(), cx).update(|window, cx| {
@@ -2000,7 +2051,10 @@ mod tests {
                 window
                     .debug_a11y_tree_json()
                     .unwrap()
-                    .contains("Try the main menu again.")
+                    .contains(crate::i18n::t_in(
+                        crate::i18n::Locale::EnUs,
+                        crate::i18n::Key::NoticeMenuRefusalRecordingChanged,
+                    ))
             );
         });
     }
@@ -2215,6 +2269,45 @@ mod tests {
             assert!(notice.opens_on_click);
             assert!(dir.path().join("state/still-recording-shown").is_file());
         }
+    }
+
+    #[gpui::test]
+    fn shell_notifications_use_active_locale_and_localized_window_menu_item(
+        cx: &mut TestAppContext,
+    ) {
+        use broscribe_platform::system::NotificationDelivery;
+
+        let dir = tempfile::tempdir().unwrap();
+        let notifier = FakeNotifier::default();
+        *notifier.delivery.lock().unwrap() = Some(NotificationDelivery::Delivered);
+        let agent = Arc::new(Agent::default());
+        let shell = shell_fixture(cx, dir.path(), agent, notifier.clone());
+        cx.update(|cx| {
+            crate::i18n::apply_locale(crate::i18n::Locale::FrFr, cx);
+            ui::remember_status_icon_place(StatusIconPlace::NoTrayHost, cx);
+            let mut slot = shell.borrow_mut();
+            let shell = slot.as_mut().unwrap();
+            shell.notifications.update(cx, |notify, cx| {
+                notify.main_window_closed(HostPlatform::Linux, cx);
+                notify.recording_controls_closed(HostPlatform::MacOs, cx);
+            });
+        });
+        let notices = notifier.actions.lock().unwrap();
+        let [window_notice, panel_notice] = notices.as_slice() else {
+            panic!("expected two notices, got {notices:?}");
+        };
+        assert_eq!(window_notice.title, "BroScribe continue de fonctionner");
+        assert!(
+            window_notice.body.contains("lanceur d’applications"),
+            "{window_notice:?}"
+        );
+        assert_eq!(panel_notice.title, "Enregistrement en cours");
+        assert!(
+            panel_notice
+                .body
+                .contains("Window › Afficher les contrôles d’enregistrement"),
+            "{panel_notice:?}"
+        );
     }
 
     #[gpui::test]

@@ -135,9 +135,16 @@ impl LibraryView {
         };
         use gpui::assets::IconName;
         let reveal = broscribe_platform_native::NativePlatform::host_platform().reveal_label();
-        let delete = command(crate::menu::DELETE_MEETING_LABEL, Some(RowCommand::Delete))
-            .icon(IconName::Trash)
-            .shortcut_for(crate::menu::DeleteMeeting);
+        let delete = command(
+            crate::i18n::t_menu_in(
+                crate::i18n::Locale::EnUs,
+                crate::i18n::MenuKey::MenuMeetingDelete,
+                false,
+            ),
+            Some(RowCommand::Delete),
+        )
+        .icon(IconName::Trash)
+        .shortcut_for(crate::menu::DeleteMeeting);
         menu.item(command("Open", None).icon(IconName::ExternalLink))
             .when_some(retry_available, |menu, available| {
                 menu.item(
@@ -150,9 +157,15 @@ impl LibraryView {
                 )
             })
             .item(
-                command(crate::menu::RENAME_LABEL, Some(RowCommand::Rename))
-                    .icon(IconName::Pencil)
-                    .shortcut_for(crate::menu::RenameMeeting),
+                command(
+                    crate::i18n::t_in(
+                        crate::i18n::Locale::EnUs,
+                        crate::i18n::Key::MenuMeetingRename,
+                    ),
+                    Some(RowCommand::Rename),
+                )
+                .icon(IconName::Pencil)
+                .shortcut_for(crate::menu::RenameMeeting),
             )
             .item(command("Export…", Some(RowCommand::Export)).icon(IconName::Download))
             .item(command("Add tag…", Some(RowCommand::AddTag)).icon(IconName::Tag))
