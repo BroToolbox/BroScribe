@@ -32,6 +32,25 @@ bytes = 2313101
 archive = false
 
 [[model]]
+id = "webrtc-vad"
+display_name = "WebRTC VAD"
+roles = ["vad"]
+runtime = "builtin"
+runtime_label = "Built in · Pure Rust"
+platforms = ["macos", "windows", "linux"]
+languages = ["*"]
+license = "BSD-3-Clause"
+license_verified = true
+accepts_hotwords = false
+
+[model.params]
+threshold = 0.5
+min_silence_duration = 0.5
+min_speech_duration = 0.25
+max_speech_duration = 28.0
+speech_pad_ms = 30
+
+[[model]]
 id = "parakeet-tdt-0.6b-v3"
 display_name = "Parakeet TDT 0.6B v3"
 roles = ["live", "asr"]
@@ -268,6 +287,40 @@ sha256 = "59dfb9a4acb36fe2a2affc14bacbee2920ff435cb13cc314a08c13f66ba7860e"
 bytes = 352078
 archive = false
 
+# Moonshine Base (Useful Sensors, MIT): English-only lightweight offline ONNX ASR.
+# English FLEURS WER is not reported in the primary Moonshine paper, so
+# `language_scores` stays empty (unmeasured) until published FLEURS numbers exist.
+[[model]]
+id = "moonshine-base"
+display_name = "Moonshine Base"
+roles = ["asr"]
+runtime = "onnx"
+runtime_label = "sherpa-onnx · INT8"
+platforms = ["macos", "windows", "linux"]
+languages = ["en"]
+license = "MIT"
+license_verified = true
+accepts_hotwords = false
+live_model = "parakeet-tdt-0.6b-v3"
+accuracy = 3
+speed = 5
+
+[model.params]
+architecture = "moonshine"
+preprocessor = "preprocess.onnx"
+encoder = "encode.int8.onnx"
+uncached_decoder = "uncached_decode.int8.onnx"
+cached_decoder = "cached_decode.int8.onnx"
+tokens = "tokens.txt"
+num_threads = 6
+
+[[model.files]]
+url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-moonshine-base-en-int8.tar.bz2"
+sha256 = "21870cecaa2e44e4e2bf63e02d1072bed183ccd10284871353bd9d24dad14e5e"
+bytes = 250807309
+archive = true
+path_in_archive_root = "sherpa-onnx-moonshine-base-en-int8"
+
 # ---------------------------------------------------------------------------
 # Profiles (design §4.1 step 3, §8.3): the speech models the setup assistant and
 # `setup --profile` offer. Choosing one sets these four roles; the text-embedding
@@ -308,6 +361,14 @@ id = "whisper-large-v3"
 description = "Whisper large-v3"
 vad = "silero-vad"
 asr = "whisper-large-v3"
+diarization = "pyannote-segmentation-3.0"
+speaker_embedding = "nemo-titanet-large"
+
+[[profile]]
+id = "moonshine-base"
+description = "Moonshine Base"
+vad = "silero-vad"
+asr = "moonshine-base"
 diarization = "pyannote-segmentation-3.0"
 speaker_embedding = "nemo-titanet-large"
 

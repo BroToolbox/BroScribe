@@ -222,9 +222,10 @@ impl ModelStore {
         }
     }
 
-    /// Whether this cache contains known downloadable model files.
+    /// Whether this cache contains known downloadable model files (never true
+    /// for built-in models that store no files on disk).
     pub fn has_model_files(&self, entry: &ModelEntry) -> bool {
-        self.has_id_files(&entry.id)
+        !entry.is_built_in() && self.has_id_files(&entry.id)
     }
 
     /// Whether `<root>/<id>` contains recognised downloadable model files or
@@ -439,6 +440,12 @@ impl ModelStore {
         })
     }
 
+    /// Whether `entry` is ready for use (built-in or carrying a `.verified`
+    /// marker on disk).
+    pub fn is_entry_installed(&self, entry: &ModelEntry) -> bool {
+        entry.is_built_in() || self.is_installed(&entry.id)
+    }
+
     /// Whether the model has a `.verified` marker; an invalid ID is never
     /// installed.
     pub fn is_installed(&self, id: &str) -> bool {
@@ -462,6 +469,9 @@ impl ModelStore {
     /// and every listed file must exist with its recorded size; with `rehash`
     /// every file's SHA-256 is recomputed too.
     pub fn doctor(&self, entry: &ModelEntry, rehash: bool) -> Result<Health> {
+        if entry.is_built_in() {
+            return Ok(Health::Installed);
+        }
         let dir = self.model_dir(&entry.id)?;
         let marker = match read_marker(&dir) {
             Ok(Some(m)) => m,
@@ -814,5 +824,56 @@ mod tests {
         let reg = Registry::builtin().unwrap();
         assert!(!store.is_recognised_orphan(&reg, "linked-orphan"));
         assert!(store.orphaned_models(&reg).unwrap().is_empty());
+    }
+
+    #[test]
+    fn builtin_vad_lifecycle_and_moonshine_archive_inventory_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ModelStore::new(dir.path());
+        let reg = Registry::builtin().unwrap();
+
+        let webrtc = reg.get("webrtc-vad").unwrap();
+        assert!(store.is_entry_installed(webrtc));
+        assert_eq!(store.doctor(webrtc, true).unwrap(), Health::Installed);
+        assert_eq!(store.disk_bytes(webrtc).unwrap(), 0);
+        assert!(!store.has_model_files(webrtc));
+
+        let moonshine = reg.get("moonshine-base").unwrap();
+        let root = moonshine.content_root().unwrap();
+        let required = [
+            "preprocess.onnx",
+            "encode.int8.onnx",
+            "uncached_decode.int8.onnx",
+            "cached_decode.int8.onnx",
+            "tokens.txt",
+        ];
+        let full_files: Vec<InstalledFile> = required
+            .iter()
+            .map(|name| InstalledFile {
+                path: format!("{root}/{name}"),
+                bytes: 1,
+                sha256: String::new(),
+            })
+            .collect();
+        let marker = VerifiedMarker {
+            id: moonshine.id.clone(),
+            sources: Vec::new(),
+            files: full_files.clone(),
+        };
+        assert!(marker.check_inventory(moonshine).is_ok());
+
+        for (idx, name) in required.iter().enumerate() {
+            let mut missing = full_files.clone();
+            missing.remove(idx);
+            let bad = VerifiedMarker {
+                id: moonshine.id.clone(),
+                sources: Vec::new(),
+                files: missing,
+            };
+            assert!(
+                bad.check_inventory(moonshine).is_err(),
+                "expected inventory failure when {name} is missing"
+            );
+        }
     }
 }
