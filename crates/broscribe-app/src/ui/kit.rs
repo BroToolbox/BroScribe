@@ -2803,81 +2803,96 @@ pub fn bro_logo(size: Pixels, cx: &App) -> Div {
 
 /// The visor's face, 44 by 36 points at Standard: two eyes and the state's mouth.
 pub fn visor_face(face: Face, cx: &App) -> Div {
+    visor_face_sized(face, false, cx)
+}
+
+/// The compact floating pill's visor face, 30 by 25 points at Standard.
+pub fn compact_visor_face(face: Face, cx: &App) -> Div {
+    visor_face_sized(face, true, cx)
+}
+
+fn visor_face_sized(face: Face, compact: bool, cx: &App) -> Div {
     let colours = brand(cx);
     let closed_eyes = face == Face::Sleep;
+    let s = |standard: f32, compact_val: f32| rems(if compact { compact_val } else { standard });
     let eye = || {
         div()
             .debug_selector(|| "visor-eye".into())
-            .w(rems(0.3125))
+            .w(s(0.3125, 0.21875))
             .h(if closed_eyes {
-                rems(0.1875)
+                s(0.1875, 0.125)
             } else {
-                rems(0.8125)
+                s(0.8125, 0.5625)
             })
             .rounded_full()
             .bg(colours.visor_foreground)
     };
+    let art_text = |el: Div| {
+        if compact {
+            super::type_scale::compact_visor_art_text(el)
+        } else {
+            super::type_scale::visor_art_text(el)
+        }
+    };
     let mouth = match face {
         Face::Recording | Face::Dictating => div()
-            .size(rems(0.5))
+            .size(s(0.5, 0.375))
             .rounded_full()
             .bg(colours.visor_recording)
             .into_any_element(),
         Face::Paused => div()
-            .w(rems(0.625))
-            .h(rems(0.1875))
+            .w(s(0.625, 0.4375))
+            .h(s(0.1875, 0.125))
             .rounded_full()
             .bg(colours.bro_mouth)
             .into_any_element(),
         Face::Sleep => div()
-            .w(rems(0.5))
-            .h(rems(0.1875))
+            .w(s(0.5, 0.375))
+            .h(s(0.1875, 0.125))
             .rounded_full()
             .bg(colours.bro_mouth)
             .into_any_element(),
-        Face::Waiting => div().h(rems(0.5)).into_any_element(),
-        Face::Logo | Face::Working => super::type_scale::visor_art_text(div())
+        Face::Waiting => div().h(s(0.5, 0.375)).into_any_element(),
+        Face::Logo | Face::Working => art_text(div())
             .debug_selector(|| "visor-mouth-glyph".into())
             .child(bro_wordmark(&colours))
             .into_any_element(),
-        Face::Attention | Face::CantRecord | Face::Failed => {
-            super::type_scale::visor_art_text(div())
-                .debug_selector(|| "visor-mouth-glyph".into())
-                .text_color(if face == Face::Failed {
-                    colours.visor_recording
-                } else {
-                    colours.bro_mouth
-                })
-                .child("!")
-                .into_any_element()
-        }
+        Face::Attention | Face::CantRecord | Face::Failed => art_text(div())
+            .debug_selector(|| "visor-mouth-glyph".into())
+            .text_color(if face == Face::Failed {
+                colours.visor_recording
+            } else {
+                colours.bro_mouth
+            })
+            .child("!")
+            .into_any_element(),
         Face::Saved => svg()
             .path(assets::VISOR_SMILE_WIDE)
-            .w(rems(1.1))
-            .h(rems(0.6))
+            .w(s(1.1, 0.75))
+            .h(s(0.6, 0.4125))
             .text_color(colours.bro_mouth)
             .into_any_element(),
         Face::Ready => svg()
             .path(assets::VISOR_SMILE)
-            .w(rems(0.875))
-            .h(rems(0.375))
+            .w(s(0.875, 0.6))
+            .h(s(0.375, 0.25))
             .text_color(colours.bro_mouth)
             .into_any_element(),
     };
     div()
         .flex_none()
-        .w(rems(2.75))
-        .h(rems(2.25))
+        .w(s(2.75, 1.875))
+        .h(s(2.25, 1.5625))
         .flex()
         .flex_col()
         .items_center()
         .justify_center()
-        .gap(rems(0.25))
-        .child(div().flex().gap(rems(0.375)).child(eye()).child(eye()))
+        .gap(s(0.25, 0.15625))
+        .child(div().flex().gap(s(0.375, 0.25)).child(eye()).child(eye()))
         .child(
             div()
                 .debug_selector(|| "visor-mouth".into())
-                .h(rems(0.625))
+                .h(s(0.625, 0.4375))
                 .flex()
                 .items_center()
                 .child(mouth),
@@ -3824,27 +3839,36 @@ mod tests {
 
     #[gpui::test]
     fn visor_mouth_clears_the_eyes_even_at_double_text_size(cx: &mut TestAppContext) {
-        struct FaceProbe(Face, f32);
+        struct FaceProbe(Face, f32, bool);
         impl Render for FaceProbe {
             fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
                 window.set_rem_size(px(self.1));
-                visor(self.0, cx)
+                if self.2 {
+                    visor_shell(cx).child(compact_visor_face(self.0, cx))
+                } else {
+                    visor(self.0, cx)
+                }
             }
         }
         cx.update(gpui::init);
-        for face in [Face::Working, Face::Attention, Face::Failed] {
-            for rem in [16., 32.] {
-                let window = cx.add_window(|_, _| FaceProbe(face, rem));
-                let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
-                dialog_gate::draw(&mut visual);
-                let eye = visual.debug_bounds("visor-eye").unwrap();
-                let mouth = visual.debug_bounds("visor-mouth").unwrap();
-                let glyph = visual.debug_bounds("visor-mouth-glyph").unwrap();
-                assert!(eye.bottom() < mouth.top(), "{face:?} at {rem}");
-                assert!(
-                    glyph.top() >= mouth.top() && glyph.bottom() <= mouth.bottom(),
-                    "{face:?} at {rem}: {glyph:?} in {mouth:?}"
-                );
+        for compact in [false, true] {
+            for face in [Face::Working, Face::Attention, Face::Failed] {
+                for rem in [16., 32.] {
+                    let window = cx.add_window(|_, _| FaceProbe(face, rem, compact));
+                    let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+                    dialog_gate::draw(&mut visual);
+                    let eye = visual.debug_bounds("visor-eye").unwrap();
+                    let mouth = visual.debug_bounds("visor-mouth").unwrap();
+                    let glyph = visual.debug_bounds("visor-mouth-glyph").unwrap();
+                    assert!(
+                        eye.bottom() < mouth.top(),
+                        "{face:?} (compact={compact}) at {rem}"
+                    );
+                    assert!(
+                        glyph.top() >= mouth.top() && glyph.bottom() <= mouth.bottom(),
+                        "{face:?} (compact={compact}) at {rem}: {glyph:?} in {mouth:?}"
+                    );
+                }
             }
         }
     }

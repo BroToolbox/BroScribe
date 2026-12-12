@@ -1915,6 +1915,7 @@ pub struct RecordingPanel {
     compact_height: Option<Pixels>,
     expanded_height: Pixels,
     compact_focus: gpui::FocusHandle,
+    compact_meters: Entity<view::CompactLiveMeters>,
     details_scroll: gpui::ScrollHandle,
     header_scroll: gpui::ScrollHandle,
     live_scroll: gpui::ScrollHandle,
@@ -2544,6 +2545,10 @@ fn post_overlay_notice(notifications: &Entity<NotificationHost>, cx: &mut App) {
 /// BroScribe draws ([`crate::ui::chrome::framed_panel`]).
 const WINDOW_TITLE: &str = "Recording controls";
 
+/// Minimum height of the compact floating pill window (`64 px` at Standard;
+/// expanded controls keep the 360×440 minimum in `PANEL_MIN`).
+const COMPACT_MIN_HEIGHT: f32 = 64.;
+
 /// Where and how a panel window of `mode` opens, and how the overlay then
 /// places it.
 fn panel_window_options(
@@ -2577,7 +2582,10 @@ fn panel_window_options(
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         display_id,
-        window_min_size: Some(size(px(crate::ui_state::PANEL_MIN.0), px(160.))),
+        window_min_size: Some(size(
+            px(crate::ui_state::PANEL_MIN.0),
+            px(COMPACT_MIN_HEIGHT),
+        )),
         kind,
         show,
         focus,
@@ -7458,7 +7466,10 @@ mod tests {
             )
         });
         assert_eq!(placement, OverlayPlacement::RightEdge);
-        assert_eq!(options.window_min_size, Some(size(px(360.), px(160.))));
+        assert_eq!(
+            options.window_min_size,
+            Some(size(px(360.), px(COMPACT_MIN_HEIGHT)))
+        );
         assert!(!options.is_minimizable);
         assert_eq!(options.display_id, None);
         shown.show(cx, PanelReason::Automatic);
@@ -12220,5 +12231,368 @@ mod tests {
         let (nodes, spoken) = loading(&h, cx, 9_800);
         assert_eq!(nodes, expected());
         assert!(spoken.is_empty(), "{spoken:?}");
+    }
+
+    #[gpui::test]
+    fn compact_pill_shrinks_below_legacy_floor_grows_for_attention_fits_largest_and_restores_height(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::ui::kit::dialog_gate::{click, draw};
+
+        let h = Harness::new(cx);
+        h.event(cx, recording("synthetic"));
+        let vcx = &mut gpui::VisualTestContext::from_window(h.window.into(), cx);
+        vcx.simulate_resize(size(px(360.), px(712.)));
+        draw(vcx);
+
+        click(vcx, "recording-more-button", Role::Button);
+        click(vcx, "panel-compact", Role::MenuItem);
+        vcx.update(|window, cx| window.simulate_next_frame(cx));
+        vcx.run_until_parked();
+
+        let bare_height = h
+            .window
+            .update(vcx, |panel, window, _| {
+                assert!(panel.compact_layout());
+                window.bounds().size.height
+            })
+            .unwrap();
+        assert!(
+            bare_height >= px(COMPACT_MIN_HEIGHT) && bare_height < px(160.),
+            "compact pill should fit below 160 px (got {bare_height:?})"
+        );
+        let a11y = vcx.update(crate::ui::a11y_tree::draw_and_read);
+        a11y.find("compact-meter-me");
+        a11y.find("compact-meter-others");
+
+        // Attention cards grow the compact window beneath the pill.
+        h.event(
+            vcx,
+            Event::Notification(broscribe_ipc::NotificationRequest {
+                id: "final-m-000123".into(),
+                title: "Final transcript ready".into(),
+                body: "A synthetic meeting is ready.".into(),
+                actions: Vec::new(),
+                meeting_id: Some("m-000123".into()),
+            }),
+        );
+        draw(vcx);
+        vcx.update(|window, cx| window.simulate_next_frame(cx));
+        vcx.run_until_parked();
+        let tree = vcx.update(crate::ui::a11y_tree::draw_and_read);
+        tree.find("panel-attention");
+        vcx.run_until_parked();
+        let with_attention = h
+            .window
+            .update(vcx, |_, window, _| window.bounds().size.height)
+            .unwrap();
+        assert!(
+            with_attention > bare_height,
+            "attention card should grow compact window ({with_attention:?} <= {bare_height:?})"
+        );
+        draw(vcx);
+        let standard_viewport = vcx.update(|window, _| {
+            gpui::Bounds::new(gpui::point(px(0.), px(0.)), window.viewport_size())
+        });
+        let attention_standard = vcx
+            .debug_bounds("panel-attention")
+            .expect("panel-attention");
+        assert!(
+            attention_standard.right() <= standard_viewport.right()
+                && attention_standard.bottom() <= standard_viewport.bottom(),
+            "panel-attention clipped at Standard in {standard_viewport:?}: {attention_standard:?}"
+        );
+
+        // At Largest text, compact controls wrap inside the viewport width and auto-grow height.
+        set_largest_text(vcx);
+        draw(vcx);
+        vcx.update(|window, cx| window.simulate_next_frame(cx));
+        vcx.run_until_parked();
+        draw(vcx);
+        let viewport = vcx.update(|window, _| {
+            gpui::Bounds::new(gpui::point(px(0.), px(0.)), window.viewport_size())
+        });
+        assert!(
+            viewport.size.height > with_attention,
+            "compact window should grow toward expanded cap at Largest ({:?} <= {with_attention:?})",
+            viewport.size.height
+        );
+        for selector in [
+            "recording-visor",
+            "compact-audio-levels",
+            "visor-elapsed",
+            "panel-controls",
+            "panel-bookmark",
+            "panel-pause",
+        ] {
+            let bounds = vcx.debug_bounds(selector).expect(selector);
+            assert!(
+                bounds.right() <= viewport.right() && bounds.bottom() <= viewport.bottom(),
+                "{selector} clipped at Largest in {viewport:?}: {bounds:?}"
+            );
+        }
+        let attention_largest = vcx
+            .debug_bounds("panel-attention")
+            .expect("panel-attention");
+        assert!(
+            attention_largest.right() <= viewport.right(),
+            "panel-attention overflowed horizontally at Largest in {viewport:?}: {attention_largest:?}"
+        );
+
+        // Expanding back restores expanded_height.
+        click(vcx, "panel-compact", Role::Button);
+        vcx.update(|window, cx| window.simulate_next_frame(cx));
+        vcx.run_until_parked();
+        h.window
+            .update(vcx, |panel, window, _| {
+                assert!(!panel.compact_layout());
+                assert_eq!(window.bounds().size.height, px(712.));
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn compact_grace_countdown_keeps_recording_inline_without_duplicate_attention_card(
+        cx: &mut TestAppContext,
+    ) {
+        use broscribe_platform::AnnouncementPriority;
+        use broscribe_platform::fakes::FakeAnnouncer;
+
+        use crate::ui::install_announcer;
+        use crate::ui::kit::dialog_gate::{click, draw};
+
+        let announcer = Arc::new(FakeAnnouncer::new());
+        cx.update(|cx| install_announcer(announcer.clone(), cx));
+        let h = Harness::new(cx);
+        let auto_stop_at = |remaining_s: Option<u64>| {
+            recording_auto(
+                "s1",
+                json!({
+                    "enabled": true, "app": teams(), "generation": 4,
+                    "reader_available": true,
+                    "pending": remaining_s.map(|r| json!({ "reason": "call_ended", "remaining_s": r })),
+                    "candidates": []
+                }),
+            )
+        };
+        h.event(cx, auto_stop_at(None));
+        h.act(cx, |panel, _, cx| {
+            panel.compact = true;
+            cx.notify();
+        });
+        let vcx = &mut gpui::VisualTestContext::from_window(h.window.into(), cx);
+        vcx.simulate_resize(size(px(360.), px(120.)));
+        draw(vcx);
+        announcer.clear();
+
+        h.event(vcx, auto_stop_at(Some(10)));
+        draw(vcx);
+
+        let tree = vcx.update(crate::ui::a11y_tree::draw_and_read);
+        assert!(tree.all("panel-attention").is_empty());
+        let countdown = tree.read(tree.find("auto-stop-countdown"));
+        assert_eq!(countdown.0, "Timer");
+        assert!(countdown.1.contains("Saving in"), "{countdown:?}");
+        let alert = tree.read(tree.find("auto-stop-pending"));
+        assert_eq!(
+            alert,
+            (
+                "Alert",
+                "Synthetic Teams shows the call has ended. Saving automatically unless you keep recording."
+            )
+        );
+        assert_eq!(tree.all("auto-stop-keep").len(), 1);
+        assert_eq!(
+            announcer.take(),
+            vec![(
+                "Synthetic Teams shows the call has ended. Saving automatically unless you keep recording.".to_owned(),
+                AnnouncementPriority::High
+            )]
+        );
+
+        // Countdown ticks update only the timer without repeating the alert.
+        h.event(vcx, auto_stop_at(Some(8)));
+        draw(vcx);
+        assert!(announcer.take().is_empty());
+
+        // Refused Keep recording surfaces feedback in compact mode.
+        h.agent
+            .answer(|_| Err(refusal("the binding changed (stale_binding)")));
+        click(vcx, "auto-stop-keep", Role::Button);
+        draw(vcx);
+        let err_tree = vcx.update(crate::ui::a11y_tree::draw_and_read);
+        let status = err_tree.read(err_tree.find("status-autostop-s1-"));
+        assert_eq!(status.0, "Alert");
+        assert!(status.1.contains("changed meanwhile"), "{status:?}");
+
+        h.agent.answer(|call| match call {
+            Call::RecordAutoStop(p) => Ok(json!({
+                "enabled": p.enabled, "app": teams(), "generation": 4,
+                "reader_available": true, "pending": null, "candidates": []
+            })),
+            _ => Ok(json!({})),
+        });
+        click(vcx, "auto-stop-keep", Role::Button);
+        assert!(matches!(
+            &h.agent.calls()[..],
+            [
+                Call::RecordAutoStop(first),
+                Call::RecordAutoStop(second)
+            ] if first.session_id == "s1" && !first.enabled && second.session_id == "s1" && !second.enabled
+        ));
+    }
+
+    #[gpui::test]
+    fn compact_idle_surfaces_start_refusal_retry_error_and_wraps_at_420_largest(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::ui::kit::dialog_gate::{click, draw};
+
+        let h = Harness::new(cx);
+        h.event(cx, daemon_state(None, json!([]), json!([])));
+        h.act(cx, |panel, _, cx| {
+            panel.compact = true;
+            cx.notify();
+        });
+        let vcx = &mut gpui::VisualTestContext::from_window(h.window.into(), cx);
+        vcx.simulate_resize(size(px(360.), px(240.)));
+        draw(vcx);
+
+        // Refused Start recording surfaces status + recovery action in compact Needs attention.
+        h.agent
+            .answer(|_| Err(IpcError::new(IpcError::DISK_LOW, "synthetic raw error")));
+        click(vcx, "panel-start", Role::Button);
+        draw(vcx);
+        let refused = vcx.update(crate::ui::a11y_tree::draw_and_read);
+        refused.find("panel-attention");
+        assert_eq!(
+            refused.read(refused.find("panel-start-recovery")),
+            ("Button", "Open Storage settings")
+        );
+        assert!(
+            refused
+                .nodes
+                .iter()
+                .any(|n| n.role == "Alert" && n.name.contains("500 MB"))
+        );
+
+        // Failed Try again surfaces Control::Retry feedback in compact Needs attention.
+        let mut failed_entry = stopped_entry("s-failed", Some("Synthetic session"));
+        failed_entry["state"] = json!({ "phase": "failed", "error": "worker crashed" });
+        h.event(vcx, daemon_state(None, json!([failed_entry]), json!([])));
+        h.agent
+            .answer(|_| Err(IpcError::new("not_retryable", "already saved")));
+        draw(vcx);
+        click(vcx, "visor-retry", Role::Button);
+        draw(vcx);
+        let retry_tree = vcx.update(crate::ui::a11y_tree::draw_and_read);
+        retry_tree.find("panel-attention");
+        let retry_err = retry_tree.read(retry_tree.find("status-retry-s-failed-"));
+        assert_eq!(retry_err.0, "Alert");
+        assert!(
+            retry_err.1.contains("not waiting for a retry"),
+            "{retry_err:?}"
+        );
+
+        // Clear status errors cleanly before Largest width wrapping checks, then check 360 px Failed.
+        h.act(cx, |panel, _, cx| {
+            panel.controls.clear();
+            panel.start_refusal = None;
+            cx.notify();
+        });
+        let vcx = &mut gpui::VisualTestContext::from_window(h.window.into(), cx);
+        set_largest_text(vcx);
+        vcx.simulate_resize(size(px(360.), px(712.)));
+        draw(vcx);
+        vcx.update(|window, cx| window.simulate_next_frame(cx));
+        vcx.run_until_parked();
+        draw(vcx);
+        let idle_viewport = vcx.update(|window, _| {
+            gpui::Bounds::new(gpui::point(px(0.), px(0.)), window.viewport_size())
+        });
+        let label_bounds = vcx.debug_bounds("visor-state").expect("visor-state");
+        assert!(
+            label_bounds.size.width >= px(100.) && label_bounds.right() <= idle_viewport.right(),
+            "compact Failed label squashed at 360px Largest: {label_bounds:?}"
+        );
+
+        // Default 420 px width at 200% Largest keeps compact meters, elapsed time, and controls unclipped.
+        h.event(vcx, recording("s-active"));
+        vcx.simulate_resize(size(px(420.), px(712.)));
+        draw(vcx);
+        vcx.update(|window, cx| window.simulate_next_frame(cx));
+        vcx.run_until_parked();
+        draw(vcx);
+        let wide_viewport = vcx.update(|window, _| {
+            gpui::Bounds::new(gpui::point(px(0.), px(0.)), window.viewport_size())
+        });
+        for selector in [
+            "recording-visor",
+            "compact-audio-levels",
+            "visor-elapsed",
+            "panel-controls",
+            "panel-bookmark",
+            "panel-pause",
+        ] {
+            let bounds = vcx.debug_bounds(selector).expect(selector);
+            assert!(
+                bounds.right() <= wide_viewport.right()
+                    && bounds.bottom() <= wide_viewport.bottom(),
+                "{selector} clipped at 420px Largest in {wide_viewport:?}: {bounds:?}"
+            );
+        }
+        let meters = vcx
+            .debug_bounds("compact-audio-levels")
+            .expect("compact-audio-levels");
+        assert!(
+            meters.size.width >= px(120.),
+            "compact meters squashed at 420px Largest: {meters:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn selected_live_transcript_row_uses_accessible_metadata_colour_in_dark_theme(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::Rgba;
+        use gpui::component::{Theme, ThemeMode};
+
+        cx.update(|cx| {
+            crate::ui::theme::init(cx);
+            Theme::change(ThemeMode::Dark, None, cx);
+        });
+        cx.update(|cx| {
+            let expected = crate::ui::kit::row_metadata_colour(true, cx);
+            assert_eq!(expected, cx.theme().foreground);
+            assert_ne!(expected, cx.theme().muted_foreground);
+
+            let mut time_el = RecordingPanel::transcript_time("12:48".into(), true, cx);
+            assert_eq!(time_el.style().text.color, Some(expected));
+            let mut unselected_time = RecordingPanel::transcript_time("12:48".into(), false, cx);
+            assert_eq!(
+                unselected_time.style().text.color,
+                Some(cx.theme().muted_foreground)
+            );
+
+            // Verify AA contrast of selected metadata ink on the dark selected row fill.
+            let lum = |c: gpui::Hsla| {
+                let rgb: Rgba = c.into();
+                let lin = [rgb.r, rgb.g, rgb.b].map(|ch| {
+                    let v = f64::from(ch);
+                    if v <= 0.040_45 {
+                        v / 12.92
+                    } else {
+                        ((v + 0.055) / 1.055).powf(2.4)
+                    }
+                });
+                0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
+            };
+            let (a, b) = (lum(expected), lum(cx.theme().list_active));
+            let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+            assert!(
+                ratio >= 4.5,
+                "dark selected transcript metadata contrast is {ratio:.2}:1"
+            );
+        });
     }
 }
