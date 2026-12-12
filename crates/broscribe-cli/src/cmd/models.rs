@@ -754,7 +754,7 @@ pub(super) fn models(ctx: &mut Ctx<'_>, action: ModelsCmd) -> Result<()> {
                 })?
                 .0;
             }
-            if changed && role == Role::Asr {
+            if changed && role == Role::Asr && config.dictation.asr_model.is_none() {
                 super::dictate::unload_for_model_change(&data_dir)?;
             }
             let reembed = embedder

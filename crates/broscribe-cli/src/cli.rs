@@ -4689,7 +4689,7 @@ pub(crate) enum DictateCmd {
     },
     /// Load the dictation speech model in the background.
     Warmup,
-    /// Cancel active dictation and release the warm worker.
+    /// Release the warm dictation worker after any active dictation finishes.
     Unload,
     /// View or remove saved dictations.
     Recents {

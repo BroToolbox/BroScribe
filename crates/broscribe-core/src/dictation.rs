@@ -218,7 +218,7 @@ impl DictationStore {
             return Err(Error::AlreadyExists(entry.id.to_string()));
         }
         entries.insert(0, entry.clone());
-        self.apply_retention(&mut entries, now, history_max, keep_audio)?;
+        self.apply_retention(&mut entries, now, history_max, keep_audio, true)?;
 
         if let Some(saved) = entries.iter_mut().find(|saved| saved.id == entry.id)
             && let Some(wav) = wav_bytes
@@ -312,7 +312,7 @@ impl DictationStore {
             }
             Err(error) => return Err(error),
         };
-        let changed = self.apply_retention(&mut entries, now, history_max, keep_audio)?;
+        let changed = self.apply_retention(&mut entries, now, history_max, keep_audio, false)?;
         let cleanup = self.sweep_files(&entries)?;
         if changed {
             self.save(&entries)?;
@@ -346,6 +346,7 @@ impl DictationStore {
         now: DateTime<FixedOffset>,
         history_max: u16,
         keep_audio: DictationAudioRetention,
+        allow_audio_unavailable: bool,
     ) -> Result<bool> {
         let mut changed = entries.len() > usize::from(history_max);
         entries.truncate(history_max.into());
@@ -356,8 +357,32 @@ impl DictationStore {
                     .zip(entry.audio_expires_at)
                     .map(|(policy, saved)| policy.min(saved))
                     .filter(|expiry| *expiry > now);
-                let has_audio = self.audio_path(entry)?.is_some() && expiry.is_some();
-                (expiry.filter(|_| has_audio), has_audio)
+                match self.audio_path(entry) {
+                    Ok(path) => {
+                        let has_audio = path.is_some() && expiry.is_some();
+                        (expiry.filter(|_| has_audio), has_audio)
+                    }
+                    Err(error) if allow_audio_unavailable => {
+                        let name = entry.audio_name()?;
+                        let dir = self.root.join(AUDIO);
+                        let unsafe_dir = fs::symlink_metadata(&dir)
+                            .is_ok_and(|meta| is_symlink_or_reparse(&meta));
+                        let unsafe_file = !unsafe_dir
+                            && name.is_some_and(|name| {
+                                fs::symlink_metadata(dir.join(name))
+                                    .is_ok_and(|meta| is_symlink_or_reparse(&meta))
+                            });
+                        if unsafe_dir || unsafe_file {
+                            return Err(error);
+                        }
+                        tracing::warn!(
+                            code = error.code(),
+                            "dictation audio could not be checked during append"
+                        );
+                        (expiry, expiry.is_some())
+                    }
+                    Err(error) => return Err(error),
+                }
             } else {
                 (None, false)
             };
@@ -558,15 +583,19 @@ fn create_private_dir(path: &Path) -> Result<()> {
     }
 }
 
-fn matches_kind(meta: &fs::Metadata, accepts: fn(&fs::Metadata) -> bool) -> bool {
+fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt as _;
         if meta.file_attributes() & 0x400 != 0 {
-            return false;
+            return true;
         }
     }
-    !meta.is_symlink() && accepts(meta)
+    meta.is_symlink()
+}
+
+fn matches_kind(meta: &fs::Metadata, accepts: fn(&fs::Metadata) -> bool) -> bool {
+    !is_symlink_or_reparse(meta) && accepts(meta)
 }
 
 fn check_path(path: &Path, accepts: fn(&fs::Metadata) -> bool) -> Result<bool> {
@@ -1273,6 +1302,75 @@ mod tests {
             assert_eq!(
                 fs::metadata(path).unwrap().permissions().mode() & 0o777,
                 mode
+            );
+        }
+    }
+
+    #[test]
+    fn append_saves_text_when_existing_audio_dir_is_unavailable_and_rejects_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DictationStore::new(dir.path());
+        let first = store
+            .append(
+                entry(now()),
+                Some(b"retained wav"),
+                10,
+                DictationAudioRetention::Days3,
+                now(),
+            )
+            .unwrap();
+        let audio_dir = store.root.join(AUDIO);
+        fs::remove_dir_all(&audio_dir).unwrap();
+        fs::write(&audio_dir, b"occupied").unwrap();
+
+        let second = store
+            .append(
+                entry(now()),
+                Some(b"second wav"),
+                10,
+                DictationAudioRetention::Days3,
+                now(),
+            )
+            .unwrap();
+        assert!(second.audio_file.is_none());
+        let list = store.list().unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0], second);
+        assert_eq!(list[1], first);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            fs::remove_file(&audio_dir).unwrap();
+            fs::create_dir(&audio_dir).unwrap();
+            fs::set_permissions(&audio_dir, fs::Permissions::from_mode(0o000)).unwrap();
+            let third = store
+                .append(
+                    entry(now()),
+                    None,
+                    10,
+                    DictationAudioRetention::Days3,
+                    now(),
+                )
+                .unwrap();
+            fs::set_permissions(&audio_dir, fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(store.list().unwrap().len(), 3);
+            assert_eq!(store.list().unwrap()[0], third);
+
+            let outside = tempfile::tempdir().unwrap();
+            fs::remove_dir_all(&audio_dir).unwrap();
+            std::os::unix::fs::symlink(outside.path(), &audio_dir).unwrap();
+            assert!(
+                store
+                    .append(
+                        entry(now()),
+                        None,
+                        10,
+                        DictationAudioRetention::Days3,
+                        now(),
+                    )
+                    .is_err()
             );
         }
     }
