@@ -142,8 +142,38 @@ fn released_for(
     Some(now.saturating_duration_since(since))
 }
 
-fn policy_for(rule: &AppRule, overrides: &PolicyOverrides, titles_unknown: bool) -> Policy {
-    let policy = overrides.get(&rule.id).copied().unwrap_or(rule.policy);
+/// The per-app policies in force.
+#[derive(Clone, Copy)]
+struct Policies<'a> {
+    overrides: &'a PolicyOverrides,
+    /// `config.toml` does not load, so `overrides` is only a fail-safe cap.
+    config_unreadable: bool,
+}
+
+/// The policy an app may use now. A calendar choice sampled at detection
+/// either lowers the app's rule ([`PolicyChoice::Cap`]) or replaces it
+/// ([`PolicyChoice::Override`]). Unreadable window titles still cap the result
+/// at the rule's `policy_without_titles`, and an unreadable `config.toml`
+/// keeps even an explicit choice at `ask`.
+fn effective_policy(
+    rule: &AppRule,
+    policies: Policies<'_>,
+    titles_unknown: bool,
+    sample: Option<&PolicySample>,
+) -> Policy {
+    let configured = policies
+        .overrides
+        .get(&rule.id)
+        .copied()
+        .unwrap_or(rule.policy);
+    let policy = match sample.map(|s| s.choice) {
+        None => configured,
+        Some(PolicyChoice::Cap(cap)) => configured.min(cap),
+        Some(PolicyChoice::Override(choice)) if policies.config_unreadable => {
+            choice.min(Policy::Ask)
+        }
+        Some(PolicyChoice::Override(choice)) => choice,
+    };
     if rule.needs_title() && titles_unknown {
         policy.min(rule.policy_without_titles.unwrap_or(policy))
     } else {
@@ -161,10 +191,20 @@ pub struct OpenDetection {
     pub sample: Option<PolicySample>,
 }
 
-/// The occurrence association and its policy cap when the mic was detected.
+/// What a linked calendar occurrence says about the app's rule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PolicyChoice {
+    /// At most this policy: the app's rule decides below it. Also what an
+    /// unreadable or incomplete calendar leaves.
+    Cap(Policy),
+    /// The user's explicit choice for this occurrence, above or below the app's rule.
+    Override(Policy),
+}
+
+/// The occurrence association and its policy choice when the mic was detected.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PolicySample {
-    pub maximum: Policy,
+    pub choice: PolicyChoice,
     pub occurrence_id: Option<String>,
     pub detected_at: SystemTime,
 }
@@ -172,11 +212,19 @@ pub struct PolicySample {
 #[derive(Debug, Default)]
 pub struct DetectionMachine {
     states: HashMap<String, AppState>,
+    /// `config.toml` does not load, so the app policies are only a fail-safe cap.
+    config_unreadable: bool,
 }
 
 impl DetectionMachine {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Whether the per-app policies come from the fail-safe cap because
+    /// `config.toml` does not load. Set before applying the policies.
+    pub fn set_config_unreadable(&mut self, unreadable: bool) {
+        self.config_unreadable = unreadable;
     }
 
     /// The state of one app (`Idle` for apps never seen).
@@ -230,18 +278,22 @@ impl DetectionMachine {
         overrides: &PolicyOverrides,
         sightings: &BTreeMap<String, Sighting>,
     ) -> Vec<DetectEvent> {
-        self.step_with_policy_cap(now, rules, overrides, sightings, |_| None)
+        self.step_with_event_policy(now, rules, overrides, sightings, |_| None)
     }
 
-    pub(crate) fn step_with_policy_cap(
+    pub(crate) fn step_with_event_policy(
         &mut self,
         now: Instant,
         rules: &DetectRules,
         overrides: &PolicyOverrides,
         sightings: &BTreeMap<String, Sighting>,
-        mut policy_cap: impl FnMut(&str) -> Option<PolicySample>,
+        mut event_policy: impl FnMut(&str) -> Option<PolicySample>,
     ) -> Vec<DetectEvent> {
         let timing = rules.timing();
+        let policies = Policies {
+            overrides,
+            config_unreadable: self.config_unreadable,
+        };
         let mut events = Vec::new();
         for rule in rules.apps() {
             let absent;
@@ -258,9 +310,9 @@ impl DetectionMachine {
                 now,
                 timing,
                 rule,
-                overrides,
+                policies,
                 sighting,
-                &mut policy_cap,
+                &mut event_policy,
             ) {
                 events.push(event);
             }
@@ -293,6 +345,7 @@ impl DetectionMachine {
             .cloned()
             .collect();
         ids.sort();
+        let config_unreadable = self.config_unreadable;
         let mut events = Vec::new();
         for app_id in ids {
             let (Some(rule), Some(state)) = (rules.app(&app_id), self.states.get_mut(&app_id))
@@ -313,8 +366,15 @@ impl DetectionMachine {
             };
             let released_at = *released_at;
             let mut pending = pending.clone();
-            let policy = policy_for(rule, overrides, pending.titles_unknown)
-                .min(pending.sample.as_ref().map_or(Policy::Auto, |s| s.maximum));
+            let policy = effective_policy(
+                rule,
+                Policies {
+                    overrides,
+                    config_unreadable,
+                },
+                pending.titles_unknown,
+                pending.sample.as_ref(),
+            );
             *state = match (policy, asking, pending.policy) {
                 (Policy::Off, ..) => {
                     if asking {
@@ -411,9 +471,9 @@ fn advance(
     now: Instant,
     timing: Timing,
     rule: &AppRule,
-    overrides: &PolicyOverrides,
+    policies: Policies<'_>,
     sighting: &Sighting,
-    policy_cap: &mut impl FnMut(&str) -> Option<PolicySample>,
+    event_policy: &mut impl FnMut(&str) -> Option<PolicySample>,
 ) -> Option<DetectEvent> {
     if let AppState::Cooldown { until } = state {
         if now < *until {
@@ -434,12 +494,17 @@ fn advance(
                 return None;
             }
             let titles_unknown = sighting.title == TitleState::Unknown;
-            let policy = policy_for(rule, overrides, titles_unknown);
-            if policy == Policy::Off {
+            // An explicit occurrence choice can lift an app that is off or asks,
+            // so the calendar is sampled even then.
+            let sample = event_policy(&rule.id);
+            let policy = effective_policy(rule, policies, titles_unknown, sample.as_ref());
+            // An app that is off stays quiet unless the occurrence lifts it; a
+            // calendar `never` over an active app ends in `Ignored` below.
+            if policy == Policy::Off
+                && effective_policy(rule, policies, titles_unknown, None) == Policy::Off
+            {
                 return None;
             }
-            let sample = policy_cap(&rule.id);
-            let policy = policy.min(sample.as_ref().map_or(Policy::Auto, |s| s.maximum));
             let pending = Pending {
                 app_name: rule.name.clone(),
                 bundle_id: sighting.bundle_id.clone(),
@@ -938,5 +1003,125 @@ mod tests {
             r#"{"event":"meeting_ended","app_id":"teams","reason":"confirmation_timeout"}"#
         );
         assert_eq!(serde_json::from_str::<DetectEvent>(&json).unwrap(), e);
+    }
+
+    /// One poll that samples `choice` from the calendar, as the daemon does.
+    fn start_with(
+        app: &str,
+        app_policy: Policy,
+        title: TitleState,
+        choice: Option<PolicyChoice>,
+        config_unreadable: bool,
+    ) -> (Timeline, Vec<DetectEvent>) {
+        let mut tl = Timeline::new();
+        tl.overrides.insert(app.into(), app_policy);
+        tl.machine.set_config_unreadable(config_unreadable);
+        let map = BTreeMap::from([(app.to_owned(), held(title))]);
+        let events =
+            tl.machine
+                .step_with_event_policy(tl.t0, &tl.rules, &tl.overrides, &map, |_| {
+                    choice.map(|choice| PolicySample {
+                        choice,
+                        occurrence_id: Some("synthetic-occurrence".into()),
+                        detected_at: SystemTime::UNIX_EPOCH,
+                    })
+                });
+        (tl, events)
+    }
+
+    #[test]
+    fn explicit_override_replaces_the_app_rule_and_a_cap_only_lowers_it() {
+        use PolicyChoice::{Cap, Override};
+        for (app_policy, choice, expected) in [
+            // Explicit choices go both ways.
+            (Policy::Off, Override(Policy::Auto), DetectState::Active),
+            (Policy::Ask, Override(Policy::Auto), DetectState::Active),
+            (Policy::Off, Override(Policy::Ask), DetectState::Asking),
+            (Policy::Auto, Override(Policy::Ask), DetectState::Asking),
+            (Policy::Auto, Override(Policy::Off), DetectState::Ignored),
+            (Policy::Off, Override(Policy::Off), DetectState::Idle),
+            // A legacy or fail-closed cap never lifts the app rule.
+            (Policy::Off, Cap(Policy::Auto), DetectState::Idle),
+            (Policy::Ask, Cap(Policy::Auto), DetectState::Asking),
+            (Policy::Auto, Cap(Policy::Ask), DetectState::Asking),
+            (Policy::Auto, Cap(Policy::Off), DetectState::Ignored),
+        ] {
+            let (tl, _) = start_with(
+                "zoom",
+                app_policy,
+                TitleState::NotRequired,
+                Some(choice),
+                false,
+            );
+            assert_eq!(
+                tl.machine.state("zoom"),
+                expected,
+                "app {app_policy:?}, calendar {choice:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rules_for_unreadable_titles_and_config_still_cap_an_explicit_auto() {
+        use PolicyChoice::Override;
+        // Meet without readable titles stays at its `policy_without_titles`.
+        for app_policy in [Policy::Off, Policy::Ask, Policy::Auto] {
+            let (tl, events) = start_with(
+                "meet",
+                app_policy,
+                TitleState::Unknown,
+                Some(Override(Policy::Auto)),
+                false,
+            );
+            assert_eq!(
+                tl.machine.state("meet"),
+                DetectState::Asking,
+                "{app_policy:?}"
+            );
+            assert!(matches!(&events[..], [DetectEvent::AskUser { .. }]));
+        }
+        let (tl, _) = start_with(
+            "meet",
+            Policy::Off,
+            TitleState::Matched("Meet - abc".into()),
+            Some(Override(Policy::Auto)),
+            false,
+        );
+        assert_eq!(tl.machine.state("meet"), DetectState::Active);
+        // An unreadable `config.toml` holds an explicit auto at ask.
+        let (tl, _) = start_with(
+            "zoom",
+            Policy::Ask,
+            TitleState::NotRequired,
+            Some(Override(Policy::Auto)),
+            true,
+        );
+        assert_eq!(tl.machine.state("zoom"), DetectState::Asking);
+        let (tl, _) = start_with(
+            "zoom",
+            Policy::Ask,
+            TitleState::NotRequired,
+            Some(Override(Policy::Off)),
+            true,
+        );
+        assert_eq!(tl.machine.state("zoom"), DetectState::Ignored);
+    }
+
+    #[test]
+    fn a_policy_reload_keeps_an_explicit_override_of_an_open_detection() {
+        use PolicyChoice::Override;
+        let (mut tl, _) = start_with(
+            "zoom",
+            Policy::Off,
+            TitleState::NotRequired,
+            Some(Override(Policy::Auto)),
+            false,
+        );
+        assert_eq!(tl.machine.state("zoom"), DetectState::Active);
+        // The app rule stays off, then asks: the occurrence choice decides.
+        for app_policy in [Policy::Off, Policy::Ask] {
+            assert!(reclassify(&mut tl, &[("zoom", app_policy)], None).is_empty());
+            assert_eq!(tl.machine.state("zoom"), DetectState::Active);
+        }
     }
 }

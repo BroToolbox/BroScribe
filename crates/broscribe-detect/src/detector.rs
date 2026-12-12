@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime};
 use broscribe_platform::{MicUsageMonitor, Result, WindowInspector};
 
 use crate::machine::{
-    Answer, DetectEvent, DetectState, DetectionMachine, OpenDetection, PolicySample,
+    Answer, DetectEvent, DetectState, DetectionMachine, OpenDetection, PolicyChoice, PolicySample,
 };
 use crate::observe::{Sighting, observe};
 use crate::rules::{DetectRules, Policy, PolicyOverrides};
@@ -152,13 +152,18 @@ impl Detector {
     /// detections whose policy changed are reclassified (see
     /// [`DetectionMachine::reclassify`]), except `recording`'s, whose
     /// recording runs; act on the returned events as on [`poll`](Self::poll)'s.
+    ///
+    /// `config_unreadable`: `policies` is the fail-safe cap for a `config.toml`
+    /// that does not load, which also holds explicit occurrence choices at `ask`.
     #[must_use]
     pub fn set_policies(
         &mut self,
         policies: PolicyOverrides,
         recording: Option<&str>,
+        config_unreadable: bool,
     ) -> Vec<DetectEvent> {
         self.policies = policies;
+        self.machine.set_config_unreadable(config_unreadable);
         self.machine
             .reclassify(&self.rules, &self.policies, recording)
     }
@@ -228,15 +233,15 @@ impl Detector {
     /// holds the mic, a detection is open (to confirm its end) or an app is
     /// watched. A failure clears the last observation.
     pub fn poll(&mut self) -> Result<Vec<DetectEvent>> {
-        self.poll_with_policy_cap(|_, _| (Policy::Auto, None))
+        self.poll_with_event_policy(|_, _| (PolicyChoice::Cap(Policy::Auto), None))
     }
 
-    /// Resolve an additional cap only when a new meeting would otherwise
-    /// start or ask, with the ID of any occurrence linked at that time.
+    /// Resolve the calendar's say on a new meeting when an app holds the mic
+    /// with a matching rule, with the ID of any occurrence linked at that time.
     /// Both remain with the detection through policy reloads.
-    pub fn poll_with_policy_cap(
+    pub fn poll_with_event_policy(
         &mut self,
-        mut cap: impl FnMut(&str, ClockReading) -> (Policy, Option<String>),
+        mut event_policy: impl FnMut(&str, ClockReading) -> (PolicyChoice, Option<String>),
     ) -> Result<Vec<DetectEvent>> {
         self.last = None;
         let users = self.mic.mic_users()?;
@@ -260,15 +265,15 @@ impl Detector {
         };
         let sightings = observe(&self.rules, &users, &windows);
         let at = self.reading();
-        let events = self.machine.step_with_policy_cap(
+        let events = self.machine.step_with_event_policy(
             at.mono,
             &self.rules,
             &self.policies,
             &sightings,
             |app| {
-                let (maximum, occurrence_id) = cap(app, at);
+                let (choice, occurrence_id) = event_policy(app, at);
                 Some(PolicySample {
-                    maximum,
+                    choice,
                     occurrence_id,
                     detected_at: at.wall,
                 })

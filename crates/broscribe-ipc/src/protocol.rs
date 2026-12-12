@@ -449,7 +449,13 @@ pub enum Call {
     #[serde(rename = "calendar.policy")]
     CalendarPolicy {
         event_id: String,
-        policy: broscribe_core::calendar::EventRecordingPolicy,
+        /// `None` returns the occurrence to its app rule.
+        #[serde(default)]
+        policy: Option<broscribe_core::calendar::EventRecordingPolicy>,
+        /// The choice replaces the app rule. Without it (older callers) a saved
+        /// choice only lowers the rule.
+        #[serde(default)]
+        explicit_override: bool,
     },
     #[serde(rename = "audio_check")]
     AudioCheck { seconds: f64 },
@@ -2076,6 +2082,45 @@ mod extension_tests {
                 !matches!(request.call, Call::DetectStatus)
             );
         }
+    }
+
+    #[test]
+    fn calendar_policy_stays_v9_compatible_and_can_clear() {
+        use broscribe_core::calendar::EventRecordingPolicy;
+        use serde_json::json;
+        let parse = |params: Value| {
+            let line = json!({"v": PROTOCOL_VERSION, "id": "r-1", "method": "calendar.policy", "params": params});
+            Request::parse(&line.to_string()).unwrap().call
+        };
+        // A caller from before explicit overrides sends a bare policy: it only lowers.
+        assert_eq!(
+            parse(json!({"event_id": "e", "policy": "auto"})),
+            Call::CalendarPolicy {
+                event_id: "e".into(),
+                policy: Some(EventRecordingPolicy::Auto),
+                explicit_override: false,
+            }
+        );
+        assert_eq!(
+            parse(json!({"event_id": "e", "policy": null, "explicit_override": true})),
+            Call::CalendarPolicy {
+                event_id: "e".into(),
+                policy: None,
+                explicit_override: true,
+            }
+        );
+        let line: Value = serde_json::from_str(
+            &Request::new(Call::CalendarPolicy {
+                event_id: "e".into(),
+                policy: Some(EventRecordingPolicy::Never),
+                explicit_override: true,
+            })
+            .to_line()
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(line["params"]["policy"], "never");
+        assert_eq!(line["params"]["explicit_override"], true);
     }
 
     #[test]

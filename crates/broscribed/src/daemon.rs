@@ -1457,8 +1457,15 @@ impl Daemon {
             Call::CalendarUpcoming { limit, library } => {
                 blocking(move || crate::calendar::upcoming(&s, limit, library.as_deref())).await
             }
-            Call::CalendarPolicy { event_id, policy } => {
-                blocking(move || crate::calendar::set_policy(&s, &event_id, policy)).await
+            Call::CalendarPolicy {
+                event_id,
+                policy,
+                explicit_override,
+            } => {
+                blocking(move || {
+                    crate::calendar::set_policy(&s, &event_id, policy, explicit_override)
+                })
+                .await
             }
             Call::AudioCheck { seconds } => {
                 blocking(move || crate::audio_check::run(&s, seconds)).await
@@ -6101,6 +6108,7 @@ pub(crate) mod tests {
         let events = teams.set_policies(
             [("teams".to_owned(), broscribe_detect::Policy::Off)].into(),
             None,
+            false,
         );
         assert!(events.is_empty());
         teams.poll().unwrap();

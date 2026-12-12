@@ -3115,6 +3115,8 @@ pub(crate) enum CalendarCmd {
         limit: usize,
     },
     /// Set a recording preference for an event ID returned by calendar upcoming.
+    /// `auto`, `ask` and `never` replace the app rule for this occurrence;
+    /// `default` returns it to the app rule.
     Policy {
         event: String,
         #[arg(value_enum)]
@@ -3127,6 +3129,8 @@ pub(crate) enum CalendarPolicyArg {
     Auto,
     Ask,
     Never,
+    /// Use the app rule.
+    Default,
 }
 
 #[derive(Debug, Subcommand)]

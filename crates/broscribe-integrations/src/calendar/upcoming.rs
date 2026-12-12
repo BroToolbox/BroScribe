@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{Attendee, CalendarCache, CalendarEvent};
 use crate::{
-    Capability, IntegrationId, Result,
+    Capability, IntegrationError, IntegrationId, Result,
     store::{read_json_opt, write_json_private},
 };
 
@@ -57,6 +57,9 @@ pub struct UpcomingEvent {
     #[serde(default)]
     pub app_policy: Option<EventRecordingPolicy>,
     pub policy_overridden: bool,
+    /// The saved choice replaces the app rule instead of only lowering it.
+    #[serde(default)]
+    pub explicit_override: bool,
     pub policy_applies: bool,
     /// The policy of a matching detection or what would happen if one starts.
     pub effective_policy: Option<EventRecordingPolicy>,
@@ -64,14 +67,10 @@ pub struct UpcomingEvent {
 }
 
 impl UpcomingEvent {
-    /// Whether this choice fits the configured app policy.
-    pub fn allows_policy(&self, choice: EventRecordingPolicy) -> bool {
-        use EventRecordingPolicy::{Ask, Auto, Never};
-
-        !matches!(
-            (self.app_policy, choice),
-            (Some(Ask), Auto) | (Some(Never), Auto | Ask)
-        )
+    /// Whether this occurrence can take an explicit choice, in either direction
+    /// from the app rule. Without a stable event ID nothing can be saved.
+    pub fn allows_policy(&self, _choice: EventRecordingPolicy) -> bool {
+        self.event_id.is_some()
     }
 }
 
@@ -190,12 +189,59 @@ fn policy_path(data_dir: &Path, id: &str) -> Result<PathBuf> {
         .join(format!("{id}.json")))
 }
 
-pub fn event_policy(data_dir: &Path, id: &str) -> Result<Option<EventRecordingPolicy>> {
-    read_json_opt(&policy_path(data_dir, id)?)
+/// A saved occurrence preference. Without `explicit_override` it is a legacy
+/// choice that only lowers the app rule; with it the choice replaces the rule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventPolicyChoice {
+    pub policy: EventRecordingPolicy,
+    #[serde(default)]
+    pub explicit_override: bool,
 }
 
-pub fn set_event_policy(data_dir: &Path, id: &str, policy: EventRecordingPolicy) -> Result<()> {
-    write_json_private(&policy_path(data_dir, id)?, &policy)
+/// Files written before explicit overrides hold the bare policy string.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StoredPolicy {
+    Choice(EventPolicyChoice),
+    Legacy(EventRecordingPolicy),
+}
+
+pub fn event_policy(data_dir: &Path, id: &str) -> Result<Option<EventPolicyChoice>> {
+    Ok(
+        read_json_opt::<StoredPolicy>(&policy_path(data_dir, id)?)?.map(|stored| match stored {
+            StoredPolicy::Choice(choice) => choice,
+            StoredPolicy::Legacy(policy) => EventPolicyChoice {
+                policy,
+                explicit_override: false,
+            },
+        }),
+    )
+}
+
+pub fn set_event_policy(
+    data_dir: &Path,
+    id: &str,
+    policy: EventRecordingPolicy,
+    explicit_override: bool,
+) -> Result<()> {
+    write_json_private(
+        &policy_path(data_dir, id)?,
+        &EventPolicyChoice {
+            policy,
+            explicit_override,
+        },
+    )
+}
+
+/// Return the occurrence to the app rule. Clearing nothing is not an error.
+pub fn clear_event_policy(data_dir: &Path, id: &str) -> Result<()> {
+    let path = policy_path(data_dir, id)?;
+    match std::fs::remove_file(&path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            Err(IntegrationError::io(&path, error))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Unique matches only. A supplied email takes priority; a name or alias alone
@@ -314,7 +360,7 @@ mod tests {
         assert!(event.is_upcoming(start));
         assert!(!event.is_upcoming(start + TimeDelta::nanoseconds(1)));
         assert_eq!(event_policy(data.path(), &id).unwrap(), None);
-        set_event_policy(data.path(), &id, EventRecordingPolicy::Never).unwrap();
+        set_event_policy(data.path(), &id, EventRecordingPolicy::Never, true).unwrap();
         let mut moved = event.clone();
         moved.start += TimeDelta::days(1);
         moved.end += TimeDelta::days(1);
@@ -322,16 +368,19 @@ mod tests {
         assert_eq!(moved.recording_policy_id().as_deref(), Some(id.as_str()));
         assert_eq!(
             event_policy(data.path(), &moved.recording_policy_id().unwrap()).unwrap(),
-            Some(EventRecordingPolicy::Never)
+            Some(EventPolicyChoice {
+                policy: EventRecordingPolicy::Never,
+                explicit_override: true
+            })
         );
         let mut next = moved.clone();
         next.occurrence_id = Some(next.start.to_rfc3339());
         let next_id = next.recording_policy_id().unwrap();
         assert_ne!(next_id, id);
         assert_eq!(event_policy(data.path(), &next_id).unwrap(), None);
-        set_event_policy(data.path(), &next_id, EventRecordingPolicy::Ask).unwrap();
+        set_event_policy(data.path(), &next_id, EventRecordingPolicy::Ask, true).unwrap();
         assert_eq!(
-            event_policy(data.path(), &id).unwrap(),
+            event_policy(data.path(), &id).unwrap().map(|c| c.policy),
             Some(EventRecordingPolicy::Never)
         );
         #[cfg(unix)]
@@ -355,5 +404,41 @@ mod tests {
         );
         assert_eq!(cache.detection_event_id("zoom", moved.start), None);
         assert_eq!(cache.detection_event_id("teams", moved.end), None);
+    }
+
+    #[test]
+    fn legacy_files_stay_non_explicit_and_clear_restores_the_app_rule() {
+        let data = tempfile::tempdir().unwrap();
+        let id = "a".repeat(64);
+        let path = policy_path(data.path(), &id).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "\"auto\"").unwrap();
+        assert_eq!(
+            event_policy(data.path(), &id).unwrap(),
+            Some(EventPolicyChoice {
+                policy: EventRecordingPolicy::Auto,
+                explicit_override: false
+            })
+        );
+        // An object without the new field is also a legacy choice.
+        std::fs::write(&path, r#"{"policy":"ask"}"#).unwrap();
+        assert!(
+            !event_policy(data.path(), &id)
+                .unwrap()
+                .unwrap()
+                .explicit_override
+        );
+        set_event_policy(data.path(), &id, EventRecordingPolicy::Auto, true).unwrap();
+        assert!(
+            event_policy(data.path(), &id)
+                .unwrap()
+                .unwrap()
+                .explicit_override
+        );
+        clear_event_policy(data.path(), &id).unwrap();
+        assert_eq!(event_policy(data.path(), &id).unwrap(), None);
+        clear_event_policy(data.path(), &id).unwrap();
+        std::fs::write(&path, "not json").unwrap();
+        assert!(event_policy(data.path(), &id).is_err());
     }
 }

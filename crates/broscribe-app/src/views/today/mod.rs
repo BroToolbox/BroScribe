@@ -613,7 +613,8 @@ impl TodayView {
         let write = daemon.read(cx).request(
             Call::CalendarPolicy {
                 event_id: id.clone(),
-                policy,
+                policy: Some(policy),
+                explicit_override: true,
             },
             cx,
         );

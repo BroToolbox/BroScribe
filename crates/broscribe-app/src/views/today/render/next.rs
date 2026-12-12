@@ -267,12 +267,12 @@ impl TodayView {
             .effective_policy
             .or_else(|| event.policy.filter(|choice| event.allows_policy(*choice)));
         let app_cap = match event.app_policy {
-            Some(EventRecordingPolicy::Ask) => {
-                Some("The meeting app is set to Ask me in Recording settings.")
-            }
-            Some(EventRecordingPolicy::Never) => {
-                Some("The meeting app is set to Don’t record in Recording settings.")
-            }
+            Some(EventRecordingPolicy::Ask) => Some(
+                "The meeting app is set to Ask me in Recording settings. A choice here replaces that for this event.",
+            ),
+            Some(EventRecordingPolicy::Never) => Some(
+                "The meeting app is set to Don’t record in Recording settings. A choice here replaces that for this event.",
+            ),
             _ => None,
         };
         self.policy_popover.render(

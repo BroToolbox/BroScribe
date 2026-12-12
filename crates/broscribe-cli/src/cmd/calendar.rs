@@ -20,10 +20,12 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: CalendarCmd) -> Result<()> {
         CalendarCmd::Policy { event, policy } => Call::CalendarPolicy {
             event_id: event,
             policy: match policy {
-                CalendarPolicyArg::Auto => EventRecordingPolicy::Auto,
-                CalendarPolicyArg::Ask => EventRecordingPolicy::Ask,
-                CalendarPolicyArg::Never => EventRecordingPolicy::Never,
+                CalendarPolicyArg::Auto => Some(EventRecordingPolicy::Auto),
+                CalendarPolicyArg::Ask => Some(EventRecordingPolicy::Ask),
+                CalendarPolicyArg::Never => Some(EventRecordingPolicy::Never),
+                CalendarPolicyArg::Default => None,
             },
+            explicit_override: true,
         },
     };
     ctx.check_request_cancelled()?;
