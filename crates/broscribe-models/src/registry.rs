@@ -313,9 +313,30 @@ impl Registry {
                     m.id
                 )));
             }
-            if m.is_built_in() && !m.files.is_empty() {
+            if m.is_built_in() {
+                if !m.files.is_empty() {
+                    return Err(Error::InvalidInput(format!(
+                        "{what}: built-in model {} must declare no download files",
+                        m.id
+                    )));
+                }
+                if m.roles.is_empty()
+                    || m.roles
+                        .iter()
+                        .any(|role| !role_runtimes(*role).contains(&BUILTIN_RUNTIME))
+                {
+                    return Err(Error::InvalidInput(format!(
+                        "{what}: built-in model {} declares unsupported role(s) {:?}",
+                        m.id, m.roles
+                    )));
+                }
+            }
+            if m.runtime == crate::sherpa::RUNTIME
+                && m.has_role(Role::Live)
+                && m.param_str("architecture")? == Some("moonshine")
+            {
                 return Err(Error::InvalidInput(format!(
-                    "{what}: built-in model {} must declare no download files",
+                    "{what}: model {} cannot declare the live role with architecture \"moonshine\"",
                     m.id
                 )));
             }
@@ -412,7 +433,7 @@ impl Registry {
 
     /// `id` as the model of `role`: listed, holding the role, and on a
     /// runtime that can load it in that role.
-    pub(crate) fn require_as(&self, id: &str, role: Role) -> Result<&ModelEntry> {
+    pub fn require_as(&self, id: &str, role: Role) -> Result<&ModelEntry> {
         let entry = self.require(id)?;
         if !entry.has_role(role) {
             return Err(Error::InvalidInput(format!(
@@ -617,9 +638,8 @@ pub fn best_speech_model<'a>(
 fn role_runtimes(role: Role) -> &'static [&'static str] {
     match role {
         Role::Asr => &[crate::sherpa::RUNTIME, crate::whisper::RUNTIME],
-        Role::Vad | Role::Live | Role::Diarization | Role::SpeakerEmbedding => {
-            &[crate::sherpa::RUNTIME]
-        }
+        Role::Vad => &[crate::sherpa::RUNTIME, BUILTIN_RUNTIME],
+        Role::Live | Role::Diarization | Role::SpeakerEmbedding => &[crate::sherpa::RUNTIME],
         Role::TextEmbedding => &[crate::text_embedding::MODEL2VEC_RUNTIME],
         Role::Ocr => &[OCRS_RUNTIME],
         Role::Joint | Role::Aec | Role::Llm => &[],
@@ -1257,5 +1277,60 @@ live_model = "parakeet-tdt-0.6b-v3"
             }]
         );
         assert_eq!(custom.asr, "whisper-base");
+    }
+
+    #[test]
+    fn webrtc_vad_and_moonshine_base_registry_contracts() {
+        let r = Registry::builtin().unwrap();
+
+        let webrtc = r.require_as("webrtc-vad", Role::Vad).unwrap();
+        assert!(webrtc.is_built_in());
+        assert!(webrtc.files.is_empty());
+        assert_eq!(webrtc.license, "BSD-3-Clause");
+        assert!(webrtc.license_verified);
+
+        let moonshine = r.require_as("moonshine-base", Role::Asr).unwrap();
+        assert_eq!(moonshine.languages, ["en"]);
+        assert_eq!(language_score(moonshine, "en"), LanguageSupport::Unmeasured);
+        assert_eq!(
+            language_score(moonshine, "pt"),
+            LanguageSupport::Unsupported
+        );
+        assert_eq!(
+            moonshine.live_model.as_deref(),
+            Some("parakeet-tdt-0.6b-v3")
+        );
+        assert!(moonshine.license_verified);
+
+        let profile = r
+            .profile("moonshine-base")
+            .unwrap()
+            .apply(&Profile::default());
+        assert_eq!(profile.asr, "moonshine-base");
+        assert_eq!(r.live_model(&profile).unwrap().id, "parakeet-tdt-0.6b-v3");
+    }
+
+    #[test]
+    fn user_registry_rejects_unsupported_builtin_roles_and_live_moonshine() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(USER_REGISTRY_FILE),
+            "[[model]]\nid = \"bad-builtin\"\nroles = [\"diarization\"]\nruntime = \"builtin\"\nlicense = \"MIT\"\nlicense_verified = true\n",
+        )
+        .unwrap();
+        assert_eq!(
+            Registry::load(dir.path()).unwrap_err().code(),
+            "invalid_input"
+        );
+
+        std::fs::write(
+            dir.path().join(USER_REGISTRY_FILE),
+            "[[model]]\nid = \"bad-moonshine\"\nroles = [\"asr\", \"live\"]\nruntime = \"onnx\"\nlicense = \"MIT\"\nlicense_verified = true\n[model.params]\narchitecture = \"moonshine\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            Registry::load(dir.path()).unwrap_err().code(),
+            "invalid_input"
+        );
     }
 }

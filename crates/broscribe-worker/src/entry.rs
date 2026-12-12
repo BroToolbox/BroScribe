@@ -143,7 +143,7 @@ fn run(args: Args) -> broscribe_core::Result<()> {
             crate::live(
                 &mut std::io::stdin().lock(),
                 &mut std::io::stdout().lock(),
-                &mut vad,
+                &mut *vad,
                 &asr,
                 &live,
             )
@@ -441,7 +441,7 @@ fn resolve_live(data_dir: &Path, profile: &mut Profile) -> Result<(SherpaProvide
     let provider = SherpaProvider::from_data_dir(data_dir)?;
     let registry = provider.registry();
     registry.migrate_profile(profile);
-    require_sherpa_model(registry, &profile.vad, Role::Vad)?;
+    registry.require_as(&profile.vad, Role::Vad)?;
     let live = registry.live_model(profile)?.id.clone();
     Ok((provider, live))
 }
@@ -560,6 +560,16 @@ mod tests {
         let (_, live) = live_settings(&mut out, tmp.path(), &mut ok_profile).unwrap();
         assert!(!live.is_empty());
         assert!(out.is_empty());
+
+        let mut webrtc_profile = Profile {
+            vad: "webrtc-vad".into(),
+            ..default
+        };
+        let mut out = Vec::new();
+        let (provider, live) = live_settings(&mut out, tmp.path(), &mut webrtc_profile).unwrap();
+        assert!(!live.is_empty());
+        assert!(out.is_empty());
+        assert!(provider.load_vad(&webrtc_profile.vad).is_ok());
     }
 
     /// An unreadable config or user model registry ends the live worker as
