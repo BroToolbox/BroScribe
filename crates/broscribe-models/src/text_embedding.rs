@@ -23,8 +23,8 @@ use rten::{Model as RtenModel, NodeId as RtenNodeId, ValueView as RtenValueView}
 use serde::Deserialize;
 use serde_json::json;
 use tokenizers::{
-    PaddingDirection, PaddingParams, PaddingStrategy, Tokenizer, TruncationParams,
-    TruncationStrategy,
+    PaddingDirection, PaddingParams, PaddingStrategy, PostProcessor as _, Tokenizer,
+    TruncationParams, TruncationStrategy,
 };
 
 use crate::adapters::l2_normalize;
@@ -51,6 +51,13 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(120);
 /// Maximum compressed and decompressed bytes accepted from an embedding reply.
 const MAX_EMBEDDING_REPLY_BYTES: u64 = 64 << 20;
 
+fn single_vector(vectors: Vec<Vec<f32>>) -> Result<Vec<f32>> {
+    vectors
+        .into_iter()
+        .next()
+        .ok_or_else(|| Error::Inference("the text model returned no vector".into()))
+}
+
 /// A text-embedding model.
 pub trait TextEmbedder: Send + Sync {
     /// Vector-cache key: the registry model ID, or `<provider>:<model>` for a
@@ -68,19 +75,13 @@ pub trait TextEmbedder: Send + Sync {
     /// One L2-normalised vector for a search query (asymmetric models such as
     /// E5 apply their query prefix here).
     fn embed_query(&self, query: &str) -> Result<Vec<f32>> {
-        self.embed(&[query.to_owned()])?
-            .into_iter()
-            .next()
-            .ok_or_else(|| Error::Inference("the text model returned no vector".into()))
+        single_vector(self.embed(&[query.to_owned()])?)
     }
 
     /// Embeds a search query under `scope`. Defaults to `embed_scoped` so
     /// remote HTTP embedders keep full outbound consent enforcement.
     fn embed_query_scoped(&self, query: &str, scope: &RequestScope<'_>) -> Result<Vec<f32>> {
-        self.embed_scoped(&[query.to_owned()], scope)?
-            .into_iter()
-            .next()
-            .ok_or_else(|| Error::Inference("the text model returned no vector".into()))
+        single_vector(self.embed_scoped(&[query.to_owned()], scope)?)
     }
 }
 
@@ -111,6 +112,12 @@ fn finish(key: &str, n: usize, mut vectors: Vec<Vec<f32>>) -> Result<Vec<Vec<f32
         if v.is_empty() || v.len() != dim || v.iter().any(|x| !x.is_finite()) {
             return Err(Error::Inference(format!(
                 "text model {key} returned an empty, mixed-size or non-finite vector"
+            )));
+        }
+        let norm_sq: f64 = v.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
+        if !norm_sq.is_finite() || norm_sq <= 0.0 {
+            return Err(Error::Inference(format!(
+                "text model {key} returned a zero-norm or non-finite vector"
             )));
         }
         l2_normalize(v);
@@ -153,6 +160,11 @@ struct LoadedRten {
 }
 
 /// Local transformer text embeddings via `rten` and Hugging Face `tokenizers`.
+///
+/// Expects an ONNX export exposing `input_ids` and `attention_mask` (plus
+/// optional `token_type_ids`) graph inputs and a rank-3
+/// `[batch, seq_len, hidden]` hidden-state tensor on `"last_hidden_state"` (or
+/// as the first graph output).
 pub struct RtenTextEmbedder {
     id: String,
     dir: PathBuf,
@@ -199,7 +211,12 @@ impl RtenTextEmbedder {
             )));
         }
         let model_file = entry.param_str("model")?.unwrap_or("model.onnx");
-        if model_file.is_empty() || !entry.files.iter().any(|f| f.file_name() == model_file) {
+        if model_file.is_empty()
+            || !entry
+                .files
+                .iter()
+                .any(|f| !f.archive && f.file_name() == model_file)
+        {
             return Err(Error::InvalidInput(format!(
                 "model {} does not list {model_file}",
                 entry.id
@@ -208,7 +225,7 @@ impl RtenTextEmbedder {
         if !entry
             .files
             .iter()
-            .any(|f| f.file_name() == "tokenizer.json")
+            .any(|f| !f.archive && f.file_name() == "tokenizer.json")
         {
             return Err(Error::InvalidInput(format!(
                 "model {} does not list tokenizer.json",
@@ -277,23 +294,31 @@ impl RtenTextEmbedder {
     fn loaded(&self) -> Result<&LoadedRten> {
         load_once(&self.loaded, &self.loading, || {
             let model_path = self.dir.join(&self.model_file);
-            // SAFETY: `model_path` and any external `.onnx_data` weights live
-            // inside `store.content_dir(entry)` and were verified by
-            // `store.doctor` when creating this embedder; completed model
-            // folders are never mutated in place (upgrades swap atomically via
-            // staging).
+            // SAFETY: `model_path` and any external `.onnx_data` weights live inside
+            // `store.content_dir(entry)`, whose directory, marker, inventory and expected
+            // file sizes were checked by `store.doctor(entry, false)` in `new()`.
+            // Completed model directories are published atomically via `pull.rs` staging
+            // renames and are never mutated in place while mapped.
             let model = unsafe { RtenModel::load_mmap(&model_path) }
                 .map_err(|e| Error::Inference(format!("loading {}: {e}", self.id)))?;
-            let input_ids = model
-                .node_id("input_ids")
-                .map_err(|e| Error::Inference(format!("model {}: {e}", self.id)))?;
-            let attention_mask = model
-                .node_id("attention_mask")
-                .map_err(|e| Error::Inference(format!("model {}: {e}", self.id)))?;
-            let token_type_ids = model.find_node("token_type_ids");
-            let output = *model
-                .output_ids()
-                .first()
+            let model_inputs = model.input_ids();
+            let find_input =
+                |name: &str| model.find_node(name).filter(|id| model_inputs.contains(id));
+            let input_ids = find_input("input_ids").ok_or_else(|| {
+                Error::Inference(format!("model {} has no `input_ids` input node", self.id))
+            })?;
+            let attention_mask = find_input("attention_mask").ok_or_else(|| {
+                Error::Inference(format!(
+                    "model {} has no `attention_mask` input node",
+                    self.id
+                ))
+            })?;
+            let token_type_ids = find_input("token_type_ids");
+            let model_outputs = model.output_ids();
+            let output = model
+                .find_node("last_hidden_state")
+                .filter(|id| model_outputs.contains(id))
+                .or_else(|| model_outputs.first().copied())
                 .ok_or_else(|| Error::Inference(format!("model {} has no output node", self.id)))?;
 
             let tokenizer_path = self.dir.join("tokenizer.json");
@@ -304,32 +329,7 @@ impl RtenTextEmbedder {
                     tokenizer_path.display()
                 ))
             })?;
-            let (pad_id, pad_token) = if let Some(pad) = tokenizer.get_padding() {
-                (pad.pad_id, pad.pad_token.clone())
-            } else if let Some(id) = tokenizer.token_to_id("<pad>") {
-                (id, "<pad>".to_owned())
-            } else if let Some(id) = tokenizer.token_to_id("[PAD]") {
-                (id, "[PAD]".to_owned())
-            } else {
-                (0, "[PAD]".to_owned())
-            };
-            tokenizer
-                .with_truncation(Some(TruncationParams {
-                    max_length: self.max_length,
-                    strategy: TruncationStrategy::LongestFirst,
-                    ..Default::default()
-                }))
-                .map_err(|e| {
-                    Error::Inference(format!("configuring {} truncation: {e}", self.id))
-                })?;
-            tokenizer.with_padding(Some(PaddingParams {
-                strategy: PaddingStrategy::BatchLongest,
-                direction: PaddingDirection::Right,
-                pad_to_multiple_of: None,
-                pad_id,
-                pad_type_id: 0,
-                pad_token,
-            }));
+            configure_tokenizer(&self.id, &mut tokenizer, self.max_length)?;
 
             Ok(LoadedRten {
                 model,
@@ -446,37 +446,108 @@ impl RtenTextEmbedder {
                 )));
             }
 
-            for row in 0..batch_len {
-                let mut pooled = vec![0.0_f32; hidden];
-                match self.pooling {
-                    Pooling::Cls => {
-                        let base = row * seq_len * hidden;
-                        pooled.copy_from_slice(&data[base..base + hidden]);
-                    }
-                    Pooling::Mean => {
-                        let mut mask_sum = 0.0_f32;
-                        for tok in 0..seq_len {
-                            let m = attention_mask[row * seq_len + tok] as f32;
-                            if m != 0.0 {
-                                mask_sum += m;
-                                let base = (row * seq_len + tok) * hidden;
-                                for (dst, &src) in pooled.iter_mut().zip(&data[base..base + hidden])
-                                {
-                                    *dst += src * m;
-                                }
-                            }
-                        }
-                        let denom = mask_sum.max(1e-9);
-                        for v in &mut pooled {
-                            *v /= denom;
-                        }
-                    }
-                }
-                vectors.push(pooled);
-            }
+            vectors.extend(pool_hidden_states(
+                &self.id,
+                self.pooling,
+                &data,
+                &attention_mask,
+                batch_len,
+                seq_len,
+                hidden,
+            )?);
         }
         finish(&self.id, texts.len(), vectors)
     }
+}
+
+fn configure_tokenizer(id: &str, tokenizer: &mut Tokenizer, max_length: usize) -> Result<()> {
+    let added_tokens = tokenizer
+        .get_post_processor()
+        .map_or(0, |processor| processor.added_tokens(false));
+    if max_length <= added_tokens {
+        return Err(Error::InvalidInput(format!(
+            "model {id}: parameter `max_length` ({max_length}) must exceed the tokenizer's {added_tokens} special tokens"
+        )));
+    }
+    let (pad_id, pad_token) = if let Some(pad) = tokenizer.get_padding() {
+        (pad.pad_id, pad.pad_token.clone())
+    } else if let Some(id) = tokenizer.token_to_id("<pad>") {
+        (id, "<pad>".to_owned())
+    } else if let Some(id) = tokenizer.token_to_id("[PAD]") {
+        (id, "[PAD]".to_owned())
+    } else {
+        (0, "[PAD]".to_owned())
+    };
+    tokenizer
+        .with_truncation(Some(TruncationParams {
+            max_length,
+            strategy: TruncationStrategy::LongestFirst,
+            ..Default::default()
+        }))
+        .map_err(|e| Error::Inference(format!("configuring {id} truncation: {e}")))?;
+    tokenizer.with_padding(Some(PaddingParams {
+        strategy: PaddingStrategy::BatchLongest,
+        direction: PaddingDirection::Right,
+        pad_to_multiple_of: None,
+        pad_id,
+        pad_type_id: 0,
+        pad_token,
+    }));
+    Ok(())
+}
+
+fn pool_hidden_states(
+    id: &str,
+    pooling: Pooling,
+    data: &[f32],
+    attention_mask: &[i32],
+    batch_len: usize,
+    seq_len: usize,
+    hidden: usize,
+) -> Result<Vec<Vec<f32>>> {
+    let expected_data = batch_len
+        .checked_mul(seq_len)
+        .and_then(|n| n.checked_mul(hidden))
+        .ok_or_else(|| Error::Inference(format!("model {id} output shape overflows usize")))?;
+    let expected_mask = batch_len
+        .checked_mul(seq_len)
+        .ok_or_else(|| Error::Inference(format!("model {id} attention mask overflows usize")))?;
+    if data.len() != expected_data || attention_mask.len() != expected_mask {
+        return Err(Error::Inference(format!(
+            "model {id} output size {} does not match [{batch_len}, {seq_len}, {hidden}]",
+            data.len()
+        )));
+    }
+    let mut vectors = Vec::with_capacity(batch_len);
+    for row in 0..batch_len {
+        let mut pooled = vec![0.0_f32; hidden];
+        match pooling {
+            Pooling::Cls => {
+                let base = row * seq_len * hidden;
+                pooled.copy_from_slice(&data[base..base + hidden]);
+            }
+            Pooling::Mean => {
+                let mut mask_sum = 0.0_f32;
+                for tok in 0..seq_len {
+                    let m = attention_mask[row * seq_len + tok] as f32;
+                    if m != 0.0 {
+                        mask_sum += m;
+                        let base = (row * seq_len + tok) * hidden;
+                        for (dst, &src) in pooled.iter_mut().zip(&data[base..base + hidden]) {
+                            *dst += src * m;
+                        }
+                    }
+                }
+                if mask_sum > 0.0 {
+                    for v in &mut pooled {
+                        *v /= mask_sum;
+                    }
+                }
+            }
+        }
+        vectors.push(pooled);
+    }
+    Ok(vectors)
 }
 
 impl TextEmbedder for RtenTextEmbedder {
@@ -495,19 +566,13 @@ impl TextEmbedder for RtenTextEmbedder {
     }
 
     fn embed_query(&self, query: &str) -> Result<Vec<f32>> {
-        self.embed_with_prefix(&[query.to_owned()], &self.query_prefix, None)?
-            .into_iter()
-            .next()
-            .ok_or_else(|| Error::Inference("the text model returned no vector".into()))
+        single_vector(self.embed_with_prefix(&[query.to_owned()], &self.query_prefix, None)?)
     }
 
     fn embed_query_scoped(&self, query: &str, scope: &RequestScope<'_>) -> Result<Vec<f32>> {
-        dispatch(None, None, scope, || {
+        single_vector(dispatch(None, None, scope, || {
             self.embed_with_prefix(&[query.to_owned()], &self.query_prefix, Some(scope))
-        })?
-        .into_iter()
-        .next()
-        .ok_or_else(|| Error::Inference("the text model returned no vector".into()))
+        })?)
     }
 }
 
@@ -1008,6 +1073,124 @@ mod tests {
                 "invalid_input",
                 "key={key} val={bad_val}"
             );
+        }
+
+        for idx in [0, 1] {
+            let mut archived = e5.clone();
+            archived.files[idx].archive = true;
+            assert_eq!(
+                RtenTextEmbedder::new(&archived, &store)
+                    .err()
+                    .unwrap()
+                    .code(),
+                "invalid_input",
+                "archive file index {idx}"
+            );
+        }
+    }
+
+    #[test]
+    fn configure_tokenizer_rejects_max_length_within_special_tokens() {
+        let bytes = serde_json::to_vec(&json!({
+            "version": "1.0",
+            "model": {
+                "type": "WordLevel",
+                "vocab": {
+                    "<s>": 0,
+                    "<pad>": 1,
+                    "</s>": 2,
+                    "<unk>": 3,
+                    "alpha": 4,
+                    "beta": 5,
+                    "gamma": 6
+                },
+                "unk_token": "<unk>"
+            }
+        }))
+        .unwrap();
+        let build_tokenizer = || {
+            let mut tok = Tokenizer::from_bytes(&bytes).unwrap();
+            let template = tokenizers::processors::template::TemplateProcessing::builder()
+                .try_single("<s> $0 </s>")
+                .unwrap()
+                .special_tokens(vec![("<s>", 0), ("</s>", 2)])
+                .build()
+                .unwrap();
+            tok.with_pre_tokenizer(Some(tokenizers::pre_tokenizers::whitespace::Whitespace));
+            tok.with_post_processor(Some(template));
+            tok
+        };
+
+        for too_small in [1, 2] {
+            let mut tok = build_tokenizer();
+            let err = configure_tokenizer("tok-test", &mut tok, too_small).unwrap_err();
+            assert_eq!(err.code(), "invalid_input", "max_length={too_small}");
+            assert!(err.to_string().contains("special tokens"), "{err}");
+        }
+
+        let mut tok = build_tokenizer();
+        configure_tokenizer("tok-test", &mut tok, 3).unwrap();
+        let encs = tok
+            .encode_batch(vec!["alpha beta gamma", "alpha"], true)
+            .unwrap();
+        assert_eq!(encs[0].get_ids(), &[0, 4, 2]);
+        assert_eq!(encs[1].get_ids(), &[0, 4, 2]);
+
+        configure_tokenizer("tok-test", &mut tok, 4).unwrap();
+        let encs = tok.encode_batch(vec!["alpha beta", "alpha"], true).unwrap();
+        assert_eq!(encs[0].get_ids(), &[0, 4, 5, 2]);
+        assert_eq!(encs[1].get_ids(), &[0, 4, 2, 1]);
+        assert_eq!(encs[1].get_attention_mask(), &[1, 1, 1, 0]);
+    }
+
+    #[test]
+    fn pool_hidden_states_supports_masked_mean_cls_and_finish_rejects_zero_norm() {
+        // Batch of 2, seq_len 3, hidden 2.
+        #[rustfmt::skip]
+        let data = vec![
+            // row 0: [3.0, 0.0], [1.0, 4.0], padded [100.0, 100.0]
+            3.0, 0.0, 1.0, 4.0, 100.0, 100.0,
+            // row 1: [0.0, 2.0], [0.0, 6.0], [0.0, 0.0]
+            0.0, 2.0, 0.0, 6.0, 0.0, 0.0,
+        ];
+        #[rustfmt::skip]
+        let mask = vec![
+            1, 1, 0,
+            1, 1, 1,
+        ];
+
+        let mean = pool_hidden_states("m", Pooling::Mean, &data, &mask, 2, 3, 2).unwrap();
+        assert_eq!(mean, vec![vec![2.0, 2.0], vec![0.0, 8.0 / 3.0]]);
+        let normed_mean = finish("m", 2, mean).unwrap();
+        for v in &normed_mean {
+            assert!((dot(v, v) - 1.0).abs() < 1e-6);
+        }
+
+        let cls = pool_hidden_states("m", Pooling::Cls, &data, &mask, 2, 3, 2).unwrap();
+        assert_eq!(cls, vec![vec![3.0, 0.0], vec![0.0, 2.0]]);
+
+        let zero_mask = vec![0, 0, 0, 1, 1, 1];
+        let zero_pooled =
+            pool_hidden_states("m", Pooling::Mean, &data, &zero_mask, 2, 3, 2).unwrap();
+        assert_eq!(zero_pooled[0], vec![0.0, 0.0]);
+        let err = finish("m", 2, zero_pooled).unwrap_err();
+        assert_eq!(err.code(), "inference");
+        assert!(err.to_string().contains("zero-norm"), "{err}");
+
+        for bad in [
+            vec![vec![0.0, 0.0]],
+            vec![vec![f32::NAN, 1.0]],
+            vec![vec![f32::INFINITY, 1.0]],
+            vec![],
+            vec![vec![1.0, 2.0], vec![1.0]],
+        ] {
+            let expected = if bad.is_empty() { 0 } else { bad.len() };
+            let res = if expected == 0 {
+                finish("m", 1, bad)
+            } else {
+                finish("m", expected, bad)
+            };
+            assert!(res.is_err());
         }
     }
 

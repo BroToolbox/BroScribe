@@ -845,21 +845,23 @@ pub(super) fn rebuild(ctx: &mut Ctx<'_>, dry_run: bool, expect_search: Option<&s
         });
     }
     let mut model_error = None;
-    let outcome = broscribe_pipeline::vectors::rebuild_index_checked(&lib, || {
-        ctx.check_request_cancelled()?;
-        let config = ctx.config()?;
-        let bound =
-            broscribe_pipeline::vectors::admit_search(&config, ctx.data_dir(), expect_search)?;
-        let model = broscribe_pipeline::vectors::text_model(
-            &config,
-            ctx.data_dir(),
-            ctx.deps.secrets.as_ref(),
-            &ctx.deps.execution,
-        )
-        .map_err(|error| model_error = Some(error))
-        .ok();
-        Ok((model, bound))
-    })?;
+    let cancel = ctx.request_cancel.clone();
+    let outcome =
+        broscribe_pipeline::vectors::rebuild_index_checked(&lib, cancel.as_deref(), || {
+            ctx.check_request_cancelled()?;
+            let config = ctx.config()?;
+            let bound =
+                broscribe_pipeline::vectors::admit_search(&config, ctx.data_dir(), expect_search)?;
+            let model = broscribe_pipeline::vectors::text_model(
+                &config,
+                ctx.data_dir(),
+                ctx.deps.secrets.as_ref(),
+                &ctx.deps.execution,
+            )
+            .map_err(|error| model_error = Some(error))
+            .ok();
+            Ok((model, bound))
+        })?;
     if let Some(error) = model_error {
         ctx.note(format!("note: no search vectors: {error}"));
     }
