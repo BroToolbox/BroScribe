@@ -28,6 +28,10 @@ pub struct DictationConfig {
     pub mute_system: bool,
     /// BCP 47 language tag. Unset enables language detection.
     pub language: Option<String>,
+    /// Unset uses the active profile's ASR model.
+    pub asr_model: Option<String>,
+    /// Additional instructions used only when AI rewrite is explicitly requested.
+    pub ai_prompt: Option<String>,
     pub translate: DictationTranslateMode,
     pub last_translate_language: Option<String>,
     pub recent_translate_languages: Vec<String>,
@@ -57,6 +61,8 @@ impl Default for DictationConfig {
             sound_name: DictationSound::Marimba,
             mute_system: false,
             language: None,
+            asr_model: None,
+            ai_prompt: None,
             translate: DictationTranslateMode::Off,
             last_translate_language: None,
             recent_translate_languages: Vec::new(),
@@ -203,6 +209,14 @@ pub(crate) fn validate_history_max(history_max: u16) -> Result<()> {
 impl DictationConfig {
     pub fn is_default(&self) -> bool {
         self == &Self::default()
+    }
+
+    pub fn translation_target(&self) -> Option<&str> {
+        match &self.translate {
+            DictationTranslateMode::Off => None,
+            DictationTranslateMode::LastUsed => self.last_translate_language.as_deref(),
+            DictationTranslateMode::Language(tag) => Some(tag),
+        }
     }
 
     pub fn validate(&self) -> Result<()> {

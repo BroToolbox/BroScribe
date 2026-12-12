@@ -22,6 +22,8 @@ struct Args {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Serve warm dictation requests from stdin.
+    Dictate,
     RunOne {
         job_id: String,
     },
@@ -120,6 +122,9 @@ fn run(args: Args) -> broscribe_core::Result<()> {
         broscribe_core::maintenance::profile_storage(&paths.data_dir, &paths.cache_dir);
     let _ = NativePlatform::process_priority()
         .set_current_process(broscribe_platform::PriorityClass::Utility);
+    if matches!(args.command, Command::Dictate) {
+        return crate::dictation::run(&paths.data_dir);
+    }
     let read_config = || load_config(&args.command, &paths.data_dir, &mut std::io::stdout());
     let explicit_library = args.library.is_some() || paths.library_from_env.is_some();
     let config = if explicit_library && matches!(args.command, Command::RunOne { .. }) {
@@ -159,6 +164,7 @@ fn run(args: Args) -> broscribe_core::Result<()> {
         ]);
     let probe = NativePlatform::process_probe();
     match args.command {
+        Command::Dictate => unreachable!("dictation uses no meeting library"),
         Command::Live { session_id: _ } => {
             let mut out = std::io::stdout();
             let (provider, live) = live_settings(&mut out, &paths.data_dir, &mut config.profile)?;

@@ -171,8 +171,27 @@ async fn accept_retry<S, T>(
 /// closes (read end, error or abort drop the connection handle).
 async fn serve_connection(daemon: Daemon, connection: Connection) -> io::Result<()> {
     let (mut read, mut write) = connection.into_split();
-    let client = daemon.connect();
-    while let Some(line) = read.read_line().await? {
+    let mut client = daemon.connect();
+    let mut events = client.take_dictation_events();
+    loop {
+        // Keep a partial incoming request alive across outgoing telemetry.
+        // The platform line reader consumes bytes before a line is complete.
+        let line = {
+            let next = read.read_line();
+            tokio::pin!(next);
+            loop {
+                tokio::select! {
+                    biased;
+                    line = &mut next => break line?,
+                    Some(event) = events.recv() => {
+                        let line = event.to_line().map_err(io::Error::other)?;
+                        tokio::time::timeout(std::time::Duration::from_secs(2), write.write_line(line))
+                            .await.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "dictation event writer stalled"))??;
+                    }
+                }
+            }
+        };
+        let Some(line) = line else { return Ok(()) };
         let request = match parse_request(&line) {
             Ok(request) => request,
             Err(response) => {
@@ -215,7 +234,6 @@ async fn serve_connection(daemon: Daemon, connection: Connection) -> io::Result<
             return Ok(());
         }
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -287,6 +305,55 @@ mod tests {
         .unwrap();
         server.await.unwrap();
         assert!(!shutdown.is_triggered());
+    }
+
+    #[tokio::test]
+    async fn maintenance_refuses_all_dictation_methods() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut listener = Listener::bind(temp.path()).unwrap();
+        let endpoint = ipc::Endpoint::new(temp.path());
+        let server = tokio::spawn(async move {
+            serve_control_connection(
+                listener.accept().await.unwrap(),
+                std::sync::Arc::new(None),
+                std::sync::Arc::new(crate::shutdown::Shutdown::new()),
+            )
+            .await
+            .unwrap();
+        });
+        tokio::task::spawn_blocking(move || {
+            let mut client =
+                ipc::Client::connect_daemon(&endpoint, std::time::Duration::from_secs(5))
+                    .unwrap()
+                    .unwrap();
+            let id = broscribe_core::dictation::DictationId::generate();
+            let calls = [
+                Call::DictationStart(Default::default()),
+                Call::DictationFinish {
+                    dictation_id: id.clone(),
+                },
+                Call::DictationCancel {
+                    dictation_id: id.clone(),
+                },
+                Call::DictationStatus,
+                Call::DictationRecentsList { before: None },
+                Call::DictationRecentsDelete { id },
+                Call::DictationRecentsClear,
+                Call::DictationWarmup,
+                Call::DictationUnload,
+            ];
+            for call in calls {
+                let method = call.method();
+                assert!(
+                    matches!(client.call(call), Err(ipc::CallError::Remote(error))
+                    if error.code == broscribe_core::maintenance::ERROR_CODE),
+                    "{method}"
+                );
+            }
+        })
+        .await
+        .unwrap();
+        server.await.unwrap();
     }
 
     #[tokio::test]

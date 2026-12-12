@@ -281,6 +281,7 @@ fn check_model_removable(config: &Config, registry: &Registry, id: &str) -> Resu
     .into_iter()
     .any(matches)
         || live.is_some_and(matches)
+        || config.dictation.asr_model.as_deref().is_some_and(matches)
     {
         return Err(Error::Service {
             code: "model_in_use",
@@ -886,6 +887,9 @@ pub(super) fn models(ctx: &mut Ctx<'_>, action: ModelsCmd) -> Result<()> {
                     .completed_steps
                     .iter()
                     .any(|step| step == "models");
+            if previous != id && role == Role::Asr {
+                super::dictate::unload_for_model_change(&data_dir)?;
+            }
             if role == Role::Asr
                 || previous != id
                 || library.is_some()
@@ -1027,6 +1031,7 @@ pub(super) fn models(ctx: &mut Ctx<'_>, action: ModelsCmd) -> Result<()> {
                 return Err(registry.require(&id).unwrap_err());
             }
             check_model_removable(&config, &registry, &id)?;
+            super::dictate::unload_for_model_change(&data_dir)?;
             let lock = store.lock_for_id_removal(&id)?;
             let (_, removed) = Config::update(&data_dir, |current| {
                 check_model_removable(current, &registry, &id)?;

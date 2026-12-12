@@ -161,6 +161,7 @@ pub(super) fn configure(ctx: &mut Ctx<'_>, id: &str, address: &str, model: &str)
     validate_provider_address(address)?;
     broscribe_core::config::validate_model_name(model)?;
     let origin = normalized_origin(address)?;
+    super::dictate::unload_for_model_change(ctx.data_dir())?;
     let secrets = &ctx.deps.secrets;
     Config::update(ctx.data_dir(), |config| {
         ctx.check_request_cancelled()?;
@@ -238,6 +239,7 @@ pub(super) fn set_model(ctx: &mut Ctx<'_>, id: &str, model: Option<&str>) -> Res
 pub(super) fn prefer(ctx: &mut Ctx<'_>, id: &str) -> Result<()> {
     let registry = registry(ctx)?;
     registry.require(id)?.require_llm()?;
+    super::dictate::unload_for_model_change(ctx.data_dir())?;
     let (config, ()) = Config::update(ctx.data_dir(), |config| {
         ctx.check_request_cancelled()?;
         broscribe_pipeline::enrich::llm_provider_ids(config, &registry, Some(id))?;

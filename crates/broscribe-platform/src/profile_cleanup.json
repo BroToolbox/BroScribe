@@ -13,6 +13,7 @@
       "agents.lock",
       "dictation/.lock",
       "dictation/recents.json",
+      "dictation/mute-recovery.json",
       "dictation/audio/d-[.wav",
       "daemon-start.lock",
       "ui-state.json",
@@ -118,6 +119,7 @@
     "atomic": [
       "activity/cleanup-receipt-).json",
       "dictation/recents.json",
+      "dictation/mute-recovery.json",
       "dictation/audio/d-[.wav",
       ".broscribe-profile",
       ".broscribe-profile-location",

@@ -244,6 +244,9 @@ pub enum SearchRevision<'a> {
 /// (a search query or a synthetic provider test).
 pub enum RequestScope<'a> {
     Direct,
+    Dictation {
+        cancelled: Option<&'a AtomicBool>,
+    },
     Windows {
         library: &'a Library,
         revisions: &'a HashMap<MeetingId, Option<String>>,
@@ -288,6 +291,16 @@ fn check_job(tx: &broscribe_core::WriteTx<'_>, job: &Option<JobApproval<'_>>) ->
 }
 
 impl RequestScope<'_> {
+    pub(crate) fn cancellation(&self) -> Option<&AtomicBool> {
+        match self {
+            Self::Transcript { cancelled, .. }
+            | Self::Translation { cancelled, .. }
+            | Self::Windows { cancelled, .. }
+            | Self::Dictation { cancelled } => *cancelled,
+            Self::Direct => None,
+        }
+    }
+
     pub(crate) fn check_cancelled(&self) -> Result<()> {
         let state = match self {
             Self::Transcript {
@@ -305,10 +318,14 @@ impl RequestScope<'_> {
                 *flag,
                 "search indexing was interrupted; completed batches were kept",
             )),
+            Self::Dictation {
+                cancelled: Some(flag),
+            } => Some((*flag, "dictation was interrupted")),
             Self::Direct
             | Self::Transcript { .. }
             | Self::Translation { .. }
-            | Self::Windows { .. } => None,
+            | Self::Windows { .. }
+            | Self::Dictation { .. } => None,
         };
         if let Some((flag, message)) = state
             && flag.load(Ordering::SeqCst)
@@ -352,7 +369,9 @@ pub(crate) fn dispatch<T>(
         error => error,
     };
     match scope {
-        RequestScope::Direct => check_destination(AutoApproval::Manual, None)?,
+        RequestScope::Direct | RequestScope::Dictation { .. } => {
+            check_destination(AutoApproval::Manual, None)?
+        }
         RequestScope::Windows {
             library,
             revisions,
@@ -494,6 +513,7 @@ pub(crate) fn dispatch<T>(
             })?;
         }
     }
+    scope.check_cancelled()?;
     send()
 }
 

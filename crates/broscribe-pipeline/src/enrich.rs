@@ -867,7 +867,7 @@ fn open_llm_providers(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn open_llm_providers_at(
+pub fn open_llm_providers_at(
     config: &Config,
     registry: &ProviderRegistry,
     search: &SearchPaths,
