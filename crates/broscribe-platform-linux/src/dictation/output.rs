@@ -369,7 +369,7 @@ impl Selection {
         }
         if owner == self.owner {
             return Ok(self.current.as_ref().and_then(|value| {
-                if value.timing.restore_at.is_some() {
+                if value.timing.is_transient() {
                     value.previous.clone()
                 } else {
                     Some(value.bytes.clone())

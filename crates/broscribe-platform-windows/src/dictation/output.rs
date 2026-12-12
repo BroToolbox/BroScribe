@@ -367,8 +367,11 @@ fn contents(text: &str, paste: bool) -> Result<Snapshot> {
             .collect(),
     )];
     if paste {
-        for name in PRIVACY_FORMATS {
-            formats.push((privacy_format(name)?, 0u32.to_le_bytes().to_vec()));
+        for (index, name) in PRIVACY_FORMATS.into_iter().enumerate() {
+            formats.push((
+                privacy_format(name)?,
+                u32::from(index == 0).to_le_bytes().to_vec(),
+            ));
         }
     }
     Ok(formats)
@@ -558,14 +561,12 @@ impl DictationOutput for WinDictationOutput {
             app_name: String::new(),
             secure_input: false,
         });
-        let reason = if target.is_none() {
-            Some(CopyReason::TargetChanged)
-        } else if !opts.paste {
+        let reason = if !opts.paste {
             Some(CopyReason::CopyOnlyMode)
-        } else if opts.expected_target.as_ref().is_some_and(|expected| {
-            target
+        } else if target.as_ref().is_none_or(|target| {
+            opts.expected_target
                 .as_ref()
-                .is_none_or(|target| !target_matches(expected, target))
+                .is_some_and(|expected| !target_matches(expected, target))
         }) {
             Some(CopyReason::TargetChanged)
         } else {
@@ -579,16 +580,12 @@ impl DictationOutput for WinDictationOutput {
         let mut pending = CLIPBOARD.lock().unwrap_or_else(|e| e.into_inner());
         let clipboard = Clipboard::open()?;
         let prior_sequence = unsafe { GetClipboardSequenceNumber() };
-        let before = if initial_state == DeliveryOutcome::Pasted {
-            match pending
-                .as_ref()
-                .filter(|value| value.sequence == prior_sequence)
-            {
-                Some(value) => value.snapshot.clone(),
-                None => snapshot()?,
-            }
-        } else {
-            Snapshot::new()
+        let before = match pending
+            .as_ref()
+            .filter(|value| value.sequence == prior_sequence)
+        {
+            Some(value) => value.snapshot.clone(),
+            None => snapshot()?,
         };
         let snapshot_sequence = unsafe { GetClipboardSequenceNumber() };
         drop(clipboard);

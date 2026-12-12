@@ -84,6 +84,10 @@ impl TransferTiming {
     pub fn restore_due(&self, now: Instant) -> bool {
         self.wait_for_text.is_none() && self.restore_at.is_some_and(|at| now >= at)
     }
+
+    pub fn is_transient(&self) -> bool {
+        self.wait_for_text.is_some() || self.restore_at.is_some()
+    }
 }
 
 pub fn keysym(key: HotkeyKey) -> Option<u32> {
@@ -331,6 +335,19 @@ mod tests {
         assert!(!timing.take_enter(deadline));
         assert!(timing.restore_due(deadline));
         assert!(!timing.take_enter(deadline + ENTER));
+    }
+
+    #[test]
+    fn unconfirmed_transfer_without_restore_stays_transient_until_consumed() {
+        let start = Instant::now();
+        let mut timing = TransferTiming::awaiting_text(start, false, false);
+        assert!(timing.is_transient());
+
+        timing.confirm_text(start + ENTER, Some(42), Some(42));
+        assert!(!timing.is_transient());
+
+        let keep = TransferTiming::awaiting_text(start, true, true);
+        assert!(keep.is_transient());
     }
 
     #[test]

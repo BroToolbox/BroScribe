@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 use std::future::{Future, pending};
 use std::io::Read;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -282,10 +283,12 @@ impl Drop for Held<'_> {
 struct Subscription {
     commands: async_mpsc::UnboundedSender<Vec<Shortcut>>,
     shutdown: Option<oneshot::Sender<()>>,
+    stopped: Arc<AtomicBool>,
 }
 
 impl Drop for Subscription {
     fn drop(&mut self) {
+        self.stopped.store(true, Ordering::Release);
         if let Some(shutdown) = self.shutdown.take() {
             shutdown.send(()).ok();
         }
@@ -321,6 +324,13 @@ pub(super) fn start(
     let (commands, receiver) = async_mpsc::unbounded();
     let (stop, shutdown) = oneshot::channel();
     let (ready, started) = mpsc::sync_channel(1);
+    let stopped = Arc::new(AtomicBool::new(false));
+    let worker_stopped = Arc::clone(&stopped);
+    let callback: HotkeyCallback = Arc::new(move |action| {
+        if !worker_stopped.load(Ordering::Acquire) {
+            callback(action);
+        }
+    });
     thread::Builder::new()
         .name("dictation-hotkeys".into())
         .spawn(move || futures::executor::block_on(run(receiver, ready, callback, shutdown)))
@@ -328,6 +338,7 @@ pub(super) fn start(
     let subscription = Subscription {
         commands,
         shutdown: Some(stop),
+        stopped,
     };
     // Only the bounded, non-interactive version probe gates startup.
     started
@@ -490,6 +501,7 @@ mod tests {
         let subscription = Subscription {
             commands: send,
             shutdown: Some(shutdown),
+            stopped: Arc::new(AtomicBool::new(false)),
         };
         let current = Cell::new(None);
         let released = Cell::new(false);
