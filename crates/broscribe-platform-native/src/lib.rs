@@ -27,8 +27,9 @@ pub mod uninstall;
 
 use broscribe_platform::{
     AppPaths, AppUiReader, AudioPlayer, BrowserLauncher, CalendarAuthority, DecoderChain,
-    LibraryWatcher, MicCapture, MicUsageMonitor, ProcessProbe, ResourceUsage, Result, SecretStore,
-    StatusClickSender, StatusItem, SystemCalendar, SystemInfo, WindowInspector,
+    FollowUpLauncher, LibraryWatcher, MicCapture, MicUsageMonitor, ProcessProbe, ResourceUsage,
+    Result, SecretStore, StatusClickSender, StatusItem, SystemCalendar, SystemInfo,
+    WindowInspector,
 };
 use broscribe_platform::{HostPlatform, SystemSettingsOpener};
 
@@ -168,6 +169,11 @@ impl NativePlatform {
         Box::new(imp::MacBrowserLauncher)
     }
 
+    /// Follow-up drafts staged under `cache_dir` (the profile's cache folder).
+    pub fn follow_up(cache_dir: &std::path::Path) -> Box<dyn FollowUpLauncher> {
+        Box::new(imp::MacFollowUpLauncher::new(cache_dir.to_path_buf()))
+    }
+
     /// The Keychain store for provider API keys and integration tokens of
     /// the data folder `data_dir` (see [`Self::secret_service`]).
     pub fn secret_store(data_dir: &std::path::Path) -> Box<dyn SecretStore> {
@@ -292,6 +298,10 @@ impl NativePlatform {
     pub fn browser() -> Box<dyn BrowserLauncher> {
         Box::new(imp::WinBrowserLauncher)
     }
+    /// Follow-up drafts staged under `cache_dir` (the profile's cache folder).
+    pub fn follow_up(cache_dir: &std::path::Path) -> Box<dyn FollowUpLauncher> {
+        Box::new(imp::WinFollowUpLauncher::new(cache_dir.to_path_buf()))
+    }
     /// Credential Manager for the data folder `data_dir` (see [`Self::secret_service`]).
     pub fn secret_store(data_dir: &std::path::Path) -> Box<dyn SecretStore> {
         Box::new(imp::WinSecretStore::with_service(&Self::secret_service(
@@ -407,6 +417,10 @@ impl NativePlatform {
     }
     pub fn browser() -> Box<dyn BrowserLauncher> {
         Box::new(imp::LinuxBrowserLauncher)
+    }
+    /// Follow-up drafts staged under `cache_dir` (the profile's cache folder).
+    pub fn follow_up(cache_dir: &std::path::Path) -> Box<dyn FollowUpLauncher> {
+        Box::new(imp::LinuxFollowUpLauncher::new(cache_dir.to_path_buf()))
     }
     /// Secret Service for the data folder `data_dir` (see [`Self::secret_service`]).
     pub fn secret_store(data_dir: &std::path::Path) -> Box<dyn SecretStore> {

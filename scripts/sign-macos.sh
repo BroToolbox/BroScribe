@@ -55,6 +55,7 @@ cat > "$entitlements" <<'PLIST'
 <plist version="1.0"><dict>
     <key>com.apple.security.device.audio-input</key><true/>
     <key>com.apple.security.personal-information.calendars</key><true/>
+    <key>com.apple.security.automation.apple-events</key><true/>
 </dict></plist>
 PLIST
 timestamp=(--timestamp)

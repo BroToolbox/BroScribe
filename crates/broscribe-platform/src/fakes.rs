@@ -7,11 +7,14 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::follow_up::FollowUpLauncher;
 use crate::player::{
     PREPARE_TIMEOUT, PlaybackPreparation, PlaybackRequests, PreparedPlayback, ProbedPlayback,
     check_range, needs_playable_cache,
 };
 use crate::system::check_web_url;
+use broscribe_core::follow_up::{CalendarInviteDraft, EmailDraft, TaskDraft};
+
 use crate::{
     AnnouncementPriority, Announcer, AppPaths, AppUiReader, AudioDevice, AudioPlayer, Autostart,
     AxChange, AxChangeCallback, AxLimits, AxNode, AxObservation, AxTree, BrowserLauncher,
@@ -1011,6 +1014,65 @@ impl BrowserLauncher for FakeBrowserLauncher {
     }
 }
 
+/// Records follow-up drafts. Like the real launchers it renders each draft
+/// first, so a draft that would be rejected there is rejected here.
+#[derive(Default)]
+pub struct FakeFollowUpLauncher {
+    pub mail: Mutex<Vec<EmailDraft>>,
+    pub invites: Mutex<Vec<CalendarInviteDraft>>,
+    pub reminders: Mutex<Vec<TaskDraft>>,
+    /// Whether [`FollowUpLauncher::supports_native_reminders`] answers yes.
+    pub native_reminders: bool,
+    /// When set, every call that would open or create something fails with it.
+    pub failure: Mutex<Option<String>>,
+}
+
+impl FakeFollowUpLauncher {
+    pub fn with_native_reminders() -> Self {
+        Self {
+            native_reminders: true,
+            ..Self::default()
+        }
+    }
+
+    fn check_failure(&self) -> Result<()> {
+        match lock(&self.failure).clone() {
+            Some(message) => Err(Error::Internal(message)),
+            None => Ok(()),
+        }
+    }
+}
+
+impl FollowUpLauncher for FakeFollowUpLauncher {
+    fn open_mail_draft(&self, draft: &EmailDraft) -> Result<()> {
+        draft.render_eml()?;
+        self.check_failure()?;
+        lock(&self.mail).push(draft.clone());
+        Ok(())
+    }
+
+    fn open_calendar_invite(&self, draft: &CalendarInviteDraft) -> Result<()> {
+        draft.render_ics()?;
+        self.check_failure()?;
+        lock(&self.invites).push(draft.clone());
+        Ok(())
+    }
+
+    fn supports_native_reminders(&self) -> bool {
+        self.native_reminders
+    }
+
+    fn create_reminders(&self, tasks: &[TaskDraft]) -> Result<usize> {
+        if !self.native_reminders {
+            return Err(Error::Unsupported("reminders are unavailable".into()));
+        }
+        crate::follow_up::validate_task_drafts(tasks)?;
+        self.check_failure()?;
+        lock(&self.reminders).extend_from_slice(tasks);
+        Ok(tasks.len())
+    }
+}
+
 pub struct FakeSystemSettings {
     pub host: crate::HostPlatform,
     pub supported: Vec<crate::SettingsPane>,
@@ -1999,6 +2061,64 @@ mod tests {
         browser.open("https://example.org/licence").unwrap();
         assert!(browser.open("file:///etc/hosts").is_err());
         assert_eq!(lock(&browser.opened).len(), 1);
+
+        let follow_up = FakeFollowUpLauncher::default();
+        let mail = EmailDraft {
+            to: vec!["ada@example.invalid".into()],
+            subject: "Notes".into(),
+            body: String::new(),
+        };
+        follow_up.open_mail_draft(&mail).unwrap();
+        let bad = EmailDraft {
+            subject: "Hi\r\nBcc: x@example.invalid".into(),
+            ..mail.clone()
+        };
+        assert_eq!(
+            follow_up.open_mail_draft(&bad).unwrap_err().code(),
+            "invalid_input"
+        );
+        assert_eq!(*lock(&follow_up.mail), std::slice::from_ref(&mail));
+        assert!(!follow_up.supports_native_reminders());
+        let task = TaskDraft {
+            title: "Send notes".into(),
+            ..TaskDraft::default()
+        };
+        assert_eq!(
+            follow_up
+                .create_reminders(std::slice::from_ref(&task))
+                .unwrap_err()
+                .code(),
+            "unsupported"
+        );
+        let follow_up = FakeFollowUpLauncher::with_native_reminders();
+        assert_eq!(
+            follow_up.create_reminders(&[]).unwrap_err().code(),
+            "invalid_input"
+        );
+        assert_eq!(
+            follow_up
+                .create_reminders(&[TaskDraft {
+                    title: "   ".into(),
+                    ..TaskDraft::default()
+                }])
+                .unwrap_err()
+                .code(),
+            "invalid_input"
+        );
+        assert_eq!(
+            follow_up
+                .create_reminders(std::slice::from_ref(&task))
+                .unwrap(),
+            1
+        );
+        *lock(&follow_up.failure) = Some("no mail client".into());
+        assert!(follow_up.open_mail_draft(&mail).is_err());
+        assert!(
+            follow_up
+                .create_reminders(std::slice::from_ref(&task))
+                .is_err()
+        );
+        assert_eq!(*lock(&follow_up.reminders), [task]);
 
         let (tx, mut rx) = futures::channel::mpsc::unbounded();
         let mut item = FakeStatusItem::new(tx);
