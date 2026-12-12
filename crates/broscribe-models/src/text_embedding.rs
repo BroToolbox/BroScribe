@@ -27,7 +27,6 @@ use tokenizers::{
     TruncationParams, TruncationStrategy,
 };
 
-use crate::adapters::l2_normalize;
 use crate::execution::ExecutionContext;
 use crate::llm::http::{endpoint_url, normalized_origin};
 use crate::llm::registry::{ProviderEntry, ProviderPurpose, ProviderRuntime};
@@ -120,7 +119,10 @@ fn finish(key: &str, n: usize, mut vectors: Vec<Vec<f32>>) -> Result<Vec<Vec<f32
                 "text model {key} returned a zero-norm or non-finite vector"
             )));
         }
-        l2_normalize(v);
+        let norm = norm_sq.sqrt();
+        for x in v.iter_mut() {
+            *x = (f64::from(*x) / norm) as f32;
+        }
     }
     Ok(vectors)
 }
@@ -1176,6 +1178,14 @@ mod tests {
         let err = finish("m", 2, zero_pooled).unwrap_err();
         assert_eq!(err.code(), "inference");
         assert!(err.to_string().contains("zero-norm"), "{err}");
+
+        // Large (1e20) and subnormal-squared (1e-25) components must normalise
+        // without f32 norm_sq overflow or underflow.
+        let extreme = finish("m", 2, vec![vec![1e20_f32, 1e20_f32], vec![1e-25_f32, 0.0]]).unwrap();
+        for v in &extreme {
+            assert!(v.iter().all(|x| x.is_finite()));
+            assert!((dot(v, v) - 1.0).abs() < 1e-6, "{v:?}");
+        }
 
         for bad in [
             vec![vec![0.0, 0.0]],
