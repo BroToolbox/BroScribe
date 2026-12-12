@@ -225,9 +225,7 @@ fn review_needs(work: ops::ReviewWork) -> Vec<ReviewNeed> {
         let title = meeting_title(item.meeting_title.as_deref());
         if entry.identity_conflict.is_some() {
             conflicts += 1;
-            continue;
-        }
-        if let Some(name) = &item.suggested_name {
+        } else if let Some(name) = &item.suggested_name {
             suggestions.push(ReviewNeed {
                 title: format!("Is this {name}?"),
                 detail: Some(title.to_owned()),

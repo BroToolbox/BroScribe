@@ -566,7 +566,8 @@ fn srt_never_emits_orphan_label_cue_for_slow_first_word_or_long_speaker_name() {
     assert_eq!((found[0].0, found[0].1), (10_000, 18_000));
     assert_eq!(found[0].2, ["Ana Example: Hello."]);
 
-    // Multi-word speaker name wider than 42 chars must stay attached to its spoken text.
+    // Multi-word speaker name wider than 42 chars must be truncated to <=42 chars
+    // with its `…:` suffix and stay attached to its spoken text.
     let long_id = PersonId::parse("p-c3c3c3").unwrap();
     let long_person = Person::new(
         long_id.clone(),
@@ -587,13 +588,38 @@ fn srt_never_emits_orphan_label_cue_for_slow_first_word_or_long_speaker_name() {
     .content;
     let found2 = cues(&doc);
     assert_eq!(found2.len(), 1, "{found2:?}");
-    assert_eq!(
-        found2[0].2,
-        [
-            "Prof. Dr. Bartholomew-Wellington-Smythe-Jones:",
-            "Hello. World."
-        ]
-    );
+    for (_, _, lines) in &found2 {
+        assert!(lines.iter().all(|l| l.chars().count() <= 42), "{lines:?}");
+    }
+    assert!(found2[0].2[0].ends_with("…:"), "{:?}", found2[0].2);
+    assert_eq!(found2[0].2[0].chars().count(), 42);
+    assert_eq!(found2[0].2[1], "Hello. World.");
+
+    // Boundary check: 41-char label (42 with `:`) is kept whole; 42-char label truncates.
+    for (len, expect_truncated) in [(41, false), (42, true)] {
+        let exact_id = PersonId::parse("p-d4d4d4").unwrap();
+        let exact_name = "A".repeat(len);
+        let exact_person = Person::new(exact_id.clone(), &exact_name);
+        let mut m3 = meeting();
+        m3.speakers[0].person_id = Some(exact_id);
+        m3.speakers[0].assignment = crate::schema::Assignment::Confirmed;
+        m3.segments = vec![segment(0, 1, 1.0, 3.0, "Hi.", vec![])];
+        let doc3 = crate::export::render_export(
+            &m3,
+            &PeopleLookup::new([exact_person]),
+            &[crate::export::ExportSection::Transcript],
+            crate::export::ExportFormat::Srt,
+            true,
+        )
+        .unwrap()
+        .content;
+        let found3 = cues(&doc3);
+        assert_eq!(found3.len(), 1, "{found3:?}");
+        for (_, _, lines) in &found3 {
+            assert!(lines.iter().all(|l| l.chars().count() <= 42), "{lines:?}");
+        }
+        assert_eq!(found3[0].2[0].ends_with("…:"), expect_truncated);
+    }
 }
 
 #[test]
@@ -788,20 +814,21 @@ fn saved_notes_join_the_notes_section_of_every_format() {
     let json = render_export(&m, &people(), &only, ExportFormat::Json, true).unwrap();
     assert!(!json.content.contains("notes_body"));
     assert!(srt(&meeting()).contains("Ana Example"));
+}
 
-    // An implicit export with no section filter omits Saved Notes (`notes_body`).
-    let m_default = {
-        let mut copy = meeting();
-        copy.notes_body = Some("PRIVATE_SAVED_NOTE_BODY".into());
-        copy
-    };
-    let explicit_default = render_export(
-        &m_default,
+#[test]
+fn render_export_omits_saved_notes_when_notes_section_is_excluded() {
+    // `render_export` omits `notes_body` whenever `ExportSection::Notes` is not requested;
+    // CLI/MCP default empty-`include` omission is tested in `broscribe-cli`.
+    let mut m = meeting();
+    m.notes_body = Some("PRIVATE_SAVED_NOTE_BODY".into());
+    let rendered = render_export(
+        &m,
         &people(),
         &[ExportSection::Transcript],
         ExportFormat::Markdown,
         true,
     )
     .unwrap();
-    assert!(!explicit_default.content.contains("PRIVATE_SAVED_NOTE_BODY"));
+    assert!(!rendered.content.contains("PRIVATE_SAVED_NOTE_BODY"));
 }

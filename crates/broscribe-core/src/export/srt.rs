@@ -150,7 +150,17 @@ fn tokens(segment: &Segment) -> Vec<Token> {
 /// flushing an orphan label-only cue.
 fn cues_of(label: &str, words: Vec<Token>) -> Vec<Cue> {
     let mut cues = Vec::new();
-    let prefix = label.split_whitespace().collect::<Vec<_>>().join(" ");
+    let raw_prefix = label.split_whitespace().collect::<Vec<_>>().join(" ");
+    let prefix = if raw_prefix.chars().count() >= MAX_LINE_CHARS {
+        let mut cut: String = raw_prefix.chars().take(MAX_LINE_CHARS - 2).collect();
+        while cut.ends_with(' ') {
+            cut.pop();
+        }
+        cut.push('…');
+        cut
+    } else {
+        raw_prefix
+    };
     let mut lines: Vec<String> = Vec::new();
     let mut line = if prefix.is_empty() {
         String::from(":")

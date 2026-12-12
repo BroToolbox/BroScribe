@@ -554,7 +554,10 @@ pub(crate) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<()> {
         Command::Templates { action } => templates::run(ctx, action),
         Command::Export(mut a) => {
             if a.spec_stdin {
-                a.out = Some(ctx.input_json::<ExportSpec>("export")?.out);
+                let spec = ctx.input_json::<ExportSpec>("export")?;
+                a.out = Some(spec.out);
+                a.include_saved_notes = spec.include_saved_notes;
+                a.include_timed_notes = spec.include_timed_notes;
             }
             export::run(ctx, a)
         }

@@ -2123,6 +2123,8 @@ impl Server {
                 no_timestamps: p.no_timestamps,
                 out: Some(p.out),
                 spec_stdin: false,
+                include_saved_notes: None,
+                include_timed_notes: None,
             }),
             None,
         )

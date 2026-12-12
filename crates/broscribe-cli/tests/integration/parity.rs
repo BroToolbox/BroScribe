@@ -3351,6 +3351,90 @@ fn default_exports_and_transcript_resource_omit_saved_notes() {
 }
 
 #[test]
+fn export_spec_stdin_isolates_timed_and_saved_notes() {
+    use broscribe_core::schema::Note;
+    const PRIVATE_SAVED_NOTE_SENTINEL: &str = "PRIVATE_SAVED_NOTE_STALE_FORM_SENTINEL";
+
+    let f = Fixture::new_small();
+    let lib = Library::open(f.lib()).unwrap();
+    let id = f.ids[0].clone();
+    lib.write(|tx| {
+        let mut meeting = tx.load_meeting(&id)?;
+        meeting.notes.push(Note {
+            at_s: 12.0,
+            text: "Timed observation".into(),
+        });
+        tx.save_meeting(&meeting)?;
+        Index::open(tx.root())?.upsert_meeting(tx, &meeting)
+    })
+    .unwrap();
+    f.cli_stdin_ok(
+        &["meeting", "notes", id.as_str(), "--stdin"],
+        PRIVATE_SAVED_NOTE_SENTINEL,
+    );
+
+    let out_dir = f.root.join("spec_exports");
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    // App stale-form safeguard: `include_saved_notes: false` keeps concurrently added
+    // `notes_body` out even though `--include notes` was requested for timed notes.
+    let timed_only_out = out_dir.join("timed_only.md");
+    f.cli_stdin_ok(
+        &[
+            "export",
+            id.as_str(),
+            "--include",
+            "notes",
+            "--format",
+            "md",
+            "--spec-stdin",
+        ],
+        &json!({ "out": timed_only_out, "include_saved_notes": false }).to_string(),
+    );
+    let timed_only = std::fs::read_to_string(&timed_only_out).unwrap();
+    assert!(timed_only.contains("Timed observation"), "{timed_only}");
+    assert!(
+        !timed_only.contains(PRIVATE_SAVED_NOTE_SENTINEL) && !timed_only.contains("## Saved notes"),
+        "{timed_only}"
+    );
+
+    // Explicit Saved Notes opt-in without timed notes (`include_timed_notes: false`).
+    let saved_only_out = out_dir.join("saved_only.md");
+    f.cli_stdin_ok(
+        &[
+            "export",
+            id.as_str(),
+            "--include",
+            "notes",
+            "--format",
+            "md",
+            "--spec-stdin",
+        ],
+        &json!({ "out": saved_only_out, "include_timed_notes": false }).to_string(),
+    );
+    let saved_only = std::fs::read_to_string(&saved_only_out).unwrap();
+    assert!(
+        saved_only.contains(PRIVATE_SAVED_NOTE_SENTINEL),
+        "{saved_only}"
+    );
+    assert!(!saved_only.contains("Timed observation"), "{saved_only}");
+
+    // Default export (empty `include`) must still omit `notes_body` even if stdin
+    // sends `include_saved_notes: true`.
+    let default_out = out_dir.join("default.md");
+    f.cli_stdin_ok(
+        &["export", id.as_str(), "--format", "md", "--spec-stdin"],
+        &json!({ "out": default_out, "include_saved_notes": true }).to_string(),
+    );
+    let default_md = std::fs::read_to_string(&default_out).unwrap();
+    assert!(default_md.contains("Timed observation"), "{default_md}");
+    assert!(
+        !default_md.contains(PRIVATE_SAVED_NOTE_SENTINEL),
+        "{default_md}"
+    );
+}
+
+#[test]
 fn mixed_voice_naming_counts_agree_across_cli_mcp_and_core_fallbacks() {
     use broscribe_core::schema::{
         Assignment, Centroid, GroupOrigin, Person, Segment, Speaker, SpeakerGroup, Suggestion, now,

@@ -305,11 +305,31 @@ pub(crate) fn export_doc(
     format: ExportFormat,
     timestamps: bool,
 ) -> Result<ExportDoc> {
+    export_doc_with_notes_options(lib, meeting, include, format, timestamps, None, None)
+}
+
+/// Variant of [`export_doc`] accepting optional Saved Notes / timed-notes
+/// opt-outs from `export --spec-stdin`.
+pub(crate) fn export_doc_with_notes_options(
+    lib: &Library,
+    meeting: &MeetingId,
+    include: &[String],
+    format: ExportFormat,
+    timestamps: bool,
+    include_saved_notes: Option<bool>,
+    include_timed_notes: Option<bool>,
+) -> Result<ExportDoc> {
     let mut m = lib.load_meeting(meeting)?;
+    if include.is_empty() || include_saved_notes == Some(false) {
+        m.notes_body = None;
+    }
+    if include_timed_notes == Some(false) {
+        m.bookmarks.clear();
+        m.notes.clear();
+    }
     let sections = if include.is_empty() && format == ExportFormat::Srt {
         vec![ExportSection::Transcript]
     } else if include.is_empty() {
-        m.notes_body = None;
         export::available_sections(&m)
     } else {
         include

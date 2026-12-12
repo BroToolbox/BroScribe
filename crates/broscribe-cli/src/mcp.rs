@@ -968,7 +968,7 @@ impl From<ExportFormatParam> for ExportFormat {
 struct ExportParams {
     /// `m-xxxxxx`
     meeting_id: String,
-    /// `transcript`, `summary`, `decisions`, `actions`, `notes`, `template:<id>`; omit for all.
+    /// `transcript`, `summary`, `decisions`, `actions`, `notes`, `template:<id>`; omit for all except Saved Notes.
     #[serde(default)]
     include: Vec<String>,
     /// Output format (default `md`).

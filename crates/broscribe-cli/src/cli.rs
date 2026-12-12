@@ -941,7 +941,8 @@ pub(crate) struct ExportArgs {
     /// Meeting ID (m-…).
     pub meeting: String,
     /// Sections, comma-separated: transcript, summary, decisions, actions, notes,
-    /// template:<id> (default: every one the meeting has).
+    /// template:<id> (default: every one the meeting has except private Saved Notes,
+    /// which require `--include notes`).
     #[arg(long, value_delimiter = ',', value_name = "SECTIONS")]
     pub include: Vec<String>,
     /// md, txt, json or srt (subtitles of the transcript only).
@@ -957,6 +958,12 @@ pub(crate) struct ExportArgs {
     /// path never appears in argv (the app's path).
     #[arg(long, conflicts_with = "out")]
     pub spec_stdin: bool,
+    /// Opt out of Saved Notes even when `notes` is included (supplied on stdin by the app).
+    #[arg(skip)]
+    pub include_saved_notes: Option<bool>,
+    /// Opt out of timed bookmarks/notes even when `notes` is included (supplied on stdin by the app).
+    #[arg(skip)]
+    pub include_timed_notes: Option<bool>,
 }
 
 /// `export --spec-stdin` input.
@@ -965,6 +972,13 @@ pub(crate) struct ExportArgs {
 pub(crate) struct ExportSpec {
     /// As `--out`: a file written with mode 0600, or `-` for stdout.
     pub out: PathBuf,
+    /// Opt out of Saved Notes even when `notes` is included (the app sets this
+    /// unless the user explicitly checks the separate Saved notes option).
+    #[serde(default)]
+    pub include_saved_notes: Option<bool>,
+    /// Opt out of timed bookmarks/notes even when `notes` is included.
+    #[serde(default)]
+    pub include_timed_notes: Option<bool>,
 }
 
 /// Keyset paging of `meetings`, `search` and `actions`, the same pages MCP
@@ -4664,7 +4678,22 @@ mod recording_args_tests {
         );
         assert_eq!(
             serde_json::from_str::<ExportSpec>(r#"{"out":"-"}"#).unwrap(),
-            ExportSpec { out: "-".into() }
+            ExportSpec {
+                out: "-".into(),
+                include_saved_notes: None,
+                include_timed_notes: None,
+            }
+        );
+        assert_eq!(
+            serde_json::from_str::<ExportSpec>(
+                r#"{"out":"-","include_saved_notes":false,"include_timed_notes":true}"#
+            )
+            .unwrap(),
+            ExportSpec {
+                out: "-".into(),
+                include_saved_notes: Some(false),
+                include_timed_notes: Some(true),
+            }
         );
         assert!(serde_json::from_str::<ExportSpec>(r#"{"out":"-","format":"md"}"#).is_err());
         assert_eq!(
