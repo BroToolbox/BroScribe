@@ -140,17 +140,30 @@ const RAW_FUNCTIONS: &[&str] = &["list", "uniform_list", "v_virtual_list", "h_vi
 /// Native focusable components the kit does not wrap.
 const NATIVE: &[&str] = &["NumberInput", "Slider", "Select"];
 
+fn cfg_meta_is_test_only(meta: &syn::Meta) -> bool {
+    match meta {
+        syn::Meta::Path(path) => path.is_ident("test"),
+        syn::Meta::List(list) if list.path.is_ident("all") => list
+            .parse_args_with(
+                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+            )
+            .is_ok_and(|items| items.iter().any(cfg_meta_is_test_only)),
+        syn::Meta::List(list) if list.path.is_ident("any") => list
+            .parse_args_with(
+                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+            )
+            .is_ok_and(|items| !items.is_empty() && items.iter().all(cfg_meta_is_test_only)),
+        _ => false,
+    }
+}
+
 /// Whether `attrs` hold a `#[cfg(…)]` that only holds under `test`.
 pub(super) fn test_only(attrs: &[syn::Attribute]) -> bool {
     attrs.iter().any(|attr| {
-        attr.path().is_ident("cfg") && {
-            let tokens = attr
-                .meta
-                .require_list()
-                .map(|list| list.tokens.to_string())
-                .unwrap_or_default();
-            tokens.contains("test") && !tokens.contains("not")
-        }
+        attr.path().is_ident("cfg")
+            && attr
+                .parse_args::<syn::Meta>()
+                .is_ok_and(|meta| cfg_meta_is_test_only(&meta))
     })
 }
 
@@ -735,4 +748,25 @@ fn text_region_matcher_accepts_literal_and_localized_key() {
     assert!(!body_names_text_region(wrong_key_body, "Notices"));
     assert!(!body_names_text_region(prefix_collision, "Notices"));
     assert!(!body_names_text_region(suffix_collision, "Notices"));
+}
+
+#[test]
+fn test_only_parses_cfg_predicates() {
+    let is_test = |attr: &str| {
+        let src = format!("{attr}\nfn item() {{}}");
+        let file = syn::parse_file(&src).expect("parse cfg attr");
+        let syn::Item::Fn(func) = &file.items[0] else {
+            unreachable!();
+        };
+        test_only(&func.attrs)
+    };
+
+    assert!(is_test("#[cfg(test)]"));
+    assert!(is_test("#[cfg(all(test, unix))]"));
+    assert!(is_test("#[cfg(any(all(test, unix), all(test, windows)))]"));
+
+    assert!(!is_test("#[cfg(any(test, debug_assertions))]"));
+    assert!(!is_test("#[cfg(not(test))]"));
+    assert!(!is_test("#[cfg(feature = \"test_helpers\")]"));
+    assert!(!is_test("#[cfg(all(not(test), unix))]"));
 }

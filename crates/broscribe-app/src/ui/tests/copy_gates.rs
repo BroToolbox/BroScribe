@@ -410,10 +410,87 @@ fn strip_placeholders(text: &str) -> String {
     out
 }
 
-fn en_us_tokens(words: &str) -> impl Iterator<Item = &str> {
-    words
-        .split(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '\'' | '’' | '-'))
+fn is_british_spelling(word: &str) -> bool {
+    matches!(
+        word,
+        "recognise"
+            | "recognised"
+            | "recognising"
+            | "summarise"
+            | "summarised"
+            | "summarising"
+            | "organisation"
+            | "organisations"
+            | "organise"
+            | "organised"
+            | "organising"
+            | "authorise"
+            | "authorised"
+            | "authorising"
+            | "optimise"
+            | "optimised"
+            | "optimising"
+            | "realise"
+            | "realised"
+            | "realising"
+            | "cancelled"
+            | "cancelling"
+            | "customise"
+            | "customised"
+            | "customising"
+            | "colour"
+            | "colours"
+            | "colouring"
+            | "behaviour"
+            | "behaviours"
+            | "centre"
+            | "centres"
+            | "centred"
+            | "favour"
+            | "favours"
+            | "favoured"
+            | "favourite"
+            | "favourites"
+            | "analyse"
+            | "analysed"
+            | "analysing"
+            | "catalogue"
+            | "catalogues"
+            | "dialogue"
+            | "dialogues"
+            | "grey"
+            | "labelled"
+            | "labelling"
+            | "synchronise"
+            | "synchronised"
+            | "synchronising"
+            | "minimise"
+            | "minimised"
+            | "minimising"
+            | "maximise"
+            | "maximised"
+            | "maximising"
+            | "licence"
+            | "licences"
+    )
+}
+
+fn find_non_us_word(text: &str) -> Option<&str> {
+    for token in text
+        .split(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '-'))
         .filter(|word| !word.is_empty())
+    {
+        if matches!(token, "e-mail" | "e-mails") {
+            return Some(token);
+        }
+        if let Some(british) = token
+            .split('-')
+            .find(|part| !part.is_empty() && is_british_spelling(part))
+        {
+            return Some(british);
+        }
+    }
+    None
 }
 
 #[test]
@@ -425,57 +502,7 @@ fn catalog_en_us_uses_american_spelling_and_email() {
         }
         let plain = strip_placeholders(entry.text);
         let lower = plain.to_ascii_lowercase();
-        let british = en_us_tokens(&lower).find(|word| {
-            matches!(
-                *word,
-                "recognised"
-                    | "recognising"
-                    | "summarise"
-                    | "summarised"
-                    | "summarising"
-                    | "organisation"
-                    | "organisations"
-                    | "cancelled"
-                    | "cancelling"
-                    | "customise"
-                    | "customised"
-                    | "colour"
-                    | "colours"
-                    | "colouring"
-                    | "behaviour"
-                    | "behaviours"
-                    | "centre"
-                    | "centres"
-                    | "centred"
-                    | "favour"
-                    | "favours"
-                    | "favoured"
-                    | "favourite"
-                    | "favourites"
-                    | "analyse"
-                    | "analysed"
-                    | "analysing"
-                    | "catalogue"
-                    | "catalogues"
-                    | "dialogue"
-                    | "dialogues"
-                    | "grey"
-                    | "labelled"
-                    | "labelling"
-                    | "synchronise"
-                    | "synchronised"
-                    | "synchronising"
-                    | "minimise"
-                    | "minimised"
-                    | "maximise"
-                    | "maximised"
-                    | "licence"
-                    | "licences"
-                    | "e-mail"
-                    | "e-mails"
-            )
-        });
-        if let Some(word) = british {
+        if let Some(word) = find_non_us_word(&lower) {
             findings.push(format!(
                 "{} ({}): British/retired spelling {word:?}: {:?}",
                 entry.key, entry.variant, entry.text
@@ -499,6 +526,29 @@ fn catalog_en_us_uses_american_spelling_and_email() {
         "en-US catalog entries must use American spelling, glossary terms, and no e.g.:\n{}",
         findings.join("\n")
     );
+}
+
+#[test]
+fn en_us_spelling_gate_catches_hyphenated_possessive_and_british_forms() {
+    for bad in [
+        "colour-coded",
+        "colour's",
+        "grey-blue",
+        "e-mail",
+        "recognise",
+        "organise",
+        "authorise",
+        "optimise",
+        "realise",
+    ] {
+        assert!(
+            find_non_us_word(bad).is_some(),
+            "expected non-US spelling {bad:?} to be flagged"
+        );
+    }
+    for ok in ["color-coded", "email", "organized", "gray"] {
+        assert_eq!(find_non_us_word(ok), None, "unexpected match for {ok:?}");
+    }
 }
 
 #[test]
@@ -736,9 +786,11 @@ fn localized_ast_gate_catches_hardcoded_text_and_allows_ids_and_keys() {
                 let id_ok = button("demo-btn", i18n::t(Key::CommonCancel, cx))
                     .id("demo-btn-wrap")
                     .aria_id("demo-aria")
-                    .debug_selector("demo-debug")
-                    .key_context("DemoContext")
-                    .set_value("app-language");
+                    .debug_selector(|| "demo-debug".into())
+                    .key_context("DemoContext");
+                let idx = 1usize;
+                let _dbg_fmt = div().debug_selector(move || format!("demo-debug-{idx}"));
+                let _clear = input.set_value("");
                 let _sw = switch_setting(
                     "sw-title",
                     "sw-state",
@@ -808,6 +860,8 @@ fn localized_ast_gate_catches_hardcoded_text_and_allows_ids_and_keys() {
                 let _bad_i18n_val = i18n::fmt(Key::SettingsAppLanguageSystem, &[("language", "Hardcoded arg")], cx);
                 let _bad_sw = switch_setting("ok-1", "ok-2", "Hardcoded switch", ("ok-note", "Hardcoded note"));
                 let _bad_macro = some_unknown_macro!("Hardcoded in unknown macro");
+                let _bad_set_value = input.set_value("Hardcoded input text");
+                let _bad_dbg_arg = div().debug_selector(|| format!("ok-{}", "Hardcoded debug arg"));
             }
             fn render_bad_shortcuts() {
                 group!("Hardcoded group";
@@ -886,7 +940,9 @@ fn localized_ast_gate_catches_hardcoded_text_and_allows_ids_and_keys() {
         "missing write! finding: {bad:?}"
     );
     assert!(
-        bad.iter().any(|f| f.contains("Hard")),
+        bad.iter().any(
+            |f| f.contains("hardcoded string in macro `concat`!") && f.contains("coded concat")
+        ),
         "missing concat! finding: {bad:?}"
     );
     assert!(
@@ -920,6 +976,14 @@ fn localized_ast_gate_catches_hardcoded_text_and_allows_ids_and_keys() {
     assert!(
         bad.iter().any(|f| f.contains("Hardcoded in unknown macro")),
         "missing unknown macro finding: {bad:?}"
+    );
+    assert!(
+        bad.iter().any(|f| f.contains("Hardcoded input text")),
+        "missing set_value hardcoded text finding: {bad:?}"
+    );
+    assert!(
+        bad.iter().any(|f| f.contains("Hardcoded debug arg")),
+        "missing debug_selector closure format arg finding: {bad:?}"
     );
     assert!(
         bad.iter().any(|f| f.contains("Hardcoded group")),
@@ -1146,6 +1210,14 @@ impl<'a> HardcodedUiVisitor<'a> {
                 }
             }
             _ => self.visit_expr(expr),
+        }
+    }
+
+    fn visit_allowlisted_debug_selector(&mut self, expr: &Expr) {
+        match expr {
+            Expr::Closure(closure) => self.visit_allowlisted_string_expr(&closure.body),
+            Expr::Paren(p) => self.visit_allowlisted_debug_selector(&p.expr),
+            _ => self.visit_allowlisted_string_expr(expr),
         }
     }
 
@@ -1504,9 +1576,7 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
         let allow_arg0 = matches!(
             method.as_str(),
             "id" | "aria_id"
-                | "debug_selector"
                 | "key_context"
-                | "set_value"
                 | "scroll_body"
                 | "scroll_text_body"
                 | "settings_link"
@@ -1521,7 +1591,9 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
         let allow_arg1 = method == "binding_for";
 
         for (idx, arg) in call.args.iter().enumerate() {
-            if (idx == 0 && allow_arg0) || (idx == 1 && allow_arg1) {
+            if idx == 0 && method == "debug_selector" {
+                self.visit_allowlisted_debug_selector(arg);
+            } else if (idx == 0 && allow_arg0) || (idx == 1 && allow_arg1) {
                 self.visit_allowlisted_string_expr(arg);
             } else {
                 self.visit_expr(arg);

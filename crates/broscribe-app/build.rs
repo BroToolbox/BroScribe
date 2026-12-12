@@ -307,6 +307,10 @@ fn validate_catalogs(catalogs: &[(&str, &str, BTreeMap<String, CatalogValue>)]) 
                             mac: loc_mac,
                             other: loc_other,
                         } => {
+                            assert_ne!(
+                                loc_mac, loc_other,
+                                "{tag} host-cased key {key:?} has identical mac and other forms ({loc_mac:?}); use a plain string instead"
+                            );
                             for (form, text) in [("mac", loc_mac), ("other", loc_other)] {
                                 let ph = parse_placeholders(text)
                                     .unwrap_or_else(|e| panic!("{tag} key {key:?}.{form}: {e}"));
