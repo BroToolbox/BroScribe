@@ -1232,6 +1232,8 @@ dependencies = [
  "serde_json",
  "sha2 0.11.1",
  "tempfile",
+ "wayland-client",
+ "wayland-protocols",
  "x11rb 0.14.0",
  "zbus 5.19.0",
 ]
