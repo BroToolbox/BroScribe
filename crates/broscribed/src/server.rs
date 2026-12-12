@@ -195,8 +195,28 @@ pub(crate) async fn serve_connection(daemon: Daemon, connection: Connection) -> 
     }
 }
 
+trait LineReader: Send {
+    fn read_line(&mut self)
+    -> impl std::future::Future<Output = io::Result<Option<String>>> + Send;
+}
+
+impl LineReader for ConnectionReader {
+    fn read_line(
+        &mut self,
+    ) -> impl std::future::Future<Output = io::Result<Option<String>>> + Send {
+        ConnectionReader::read_line(self)
+    }
+}
+
 async fn read_requests(
-    mut read: ConnectionReader,
+    read: ConnectionReader,
+    send: tokio::sync::mpsc::Sender<String>,
+) -> io::Result<()> {
+    read_requests_from(read, send).await
+}
+
+async fn read_requests_from<R: LineReader>(
+    mut read: R,
     send: tokio::sync::mpsc::Sender<String>,
 ) -> io::Result<()> {
     let mut pending = std::collections::VecDeque::new();
@@ -483,5 +503,164 @@ mod tests {
         .await;
         assert_eq!(result, 7);
         assert_eq!(calls, 4);
+    }
+
+    #[tokio::test]
+    async fn saturated_pipeline_preserves_fragmented_request_bytes() {
+        use broscribe_platform_native::ipc::read_line_into;
+        use std::pin::Pin;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::task::{Context, Poll};
+        use tokio::io::{AsyncBufRead, AsyncRead, AsyncWriteExt, BufReader, ReadBuf};
+        use tokio::sync::Notify;
+
+        struct TrackedStream {
+            inner: BufReader<tokio::io::DuplexStream>,
+            bytes_read: Arc<AtomicUsize>,
+            expected_bytes: usize,
+            notified_pending: Arc<AtomicBool>,
+            prefix_pending: Arc<Notify>,
+        }
+
+        impl AsyncRead for TrackedStream {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_read(cx, buf)
+            }
+        }
+
+        impl AsyncBufRead for TrackedStream {
+            fn poll_fill_buf(
+                self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<io::Result<&[u8]>> {
+                let bytes_read = self.bytes_read.clone();
+                let expected_bytes = self.expected_bytes;
+                let notified_pending = self.notified_pending.clone();
+                let prefix_pending = self.prefix_pending.clone();
+                let res = Pin::new(&mut self.get_mut().inner).poll_fill_buf(cx);
+                if res.is_pending()
+                    && bytes_read.load(Ordering::SeqCst) >= expected_bytes
+                    && !notified_pending.swap(true, Ordering::SeqCst)
+                {
+                    prefix_pending.notify_one();
+                }
+                res
+            }
+
+            fn consume(mut self: Pin<&mut Self>, amt: usize) {
+                self.bytes_read.fetch_add(amt, Ordering::SeqCst);
+                Pin::new(&mut self.inner).consume(amt);
+            }
+        }
+
+        struct GateReader {
+            stream: TrackedStream,
+            partial: Vec<u8>,
+            prefix_cancelled: Arc<Notify>,
+        }
+
+        impl LineReader for GateReader {
+            async fn read_line(&mut self) -> io::Result<Option<String>> {
+                struct CancelGuard {
+                    bytes_read: Arc<AtomicUsize>,
+                    expected_bytes: usize,
+                    prefix_cancelled: Arc<Notify>,
+                    completed: bool,
+                }
+                impl Drop for CancelGuard {
+                    fn drop(&mut self) {
+                        if !self.completed
+                            && self.bytes_read.load(Ordering::SeqCst) >= self.expected_bytes
+                        {
+                            self.prefix_cancelled.notify_one();
+                        }
+                    }
+                }
+                let mut guard = CancelGuard {
+                    bytes_read: self.stream.bytes_read.clone(),
+                    expected_bytes: self.stream.expected_bytes,
+                    prefix_cancelled: self.prefix_cancelled.clone(),
+                    completed: false,
+                };
+                let line = read_line_into(
+                    &mut self.stream,
+                    &mut self.partial,
+                    broscribe_ipc::MAX_LINE_BYTES,
+                )
+                .await;
+                guard.completed = true;
+                line
+            }
+        }
+
+        let count = REQUEST_CHANNEL_CAPACITY + 2;
+        let mut requests: Vec<_> = (0..count).map(|_| Request::new(Call::Ping)).collect();
+        let fragmented = Request::new(Call::Ping);
+        let fragmented_line = fragmented.to_line().unwrap();
+        let (head, tail) = fragmented_line.split_at(fragmented_line.len() / 2);
+
+        let mut batch = String::new();
+        for req in &requests {
+            batch.push_str(&req.to_line().unwrap());
+            batch.push('\n');
+        }
+        batch.push_str(head);
+        let expected_bytes = batch.len();
+
+        let (mut writer, reader) = tokio::io::duplex(8192);
+        let prefix_pending = Arc::new(Notify::new());
+        let prefix_cancelled = Arc::new(Notify::new());
+        let gate = GateReader {
+            stream: TrackedStream {
+                inner: BufReader::new(reader),
+                bytes_read: Arc::new(AtomicUsize::new(0)),
+                expected_bytes,
+                notified_pending: Arc::new(AtomicBool::new(false)),
+                prefix_pending: prefix_pending.clone(),
+            },
+            partial: Vec::new(),
+            prefix_cancelled: prefix_cancelled.clone(),
+        };
+
+        let (send, mut recv) = tokio::sync::mpsc::channel(REQUEST_CHANNEL_CAPACITY);
+        let task = tokio::spawn(read_requests_from(gate, send));
+
+        writer.write_all(batch.as_bytes()).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), prefix_pending.notified())
+            .await
+            .expect("server must consume fragmented prefix while queue is saturated");
+
+        // Free one channel slot so send.reserve() wins select! and cancels the pending read_line.
+        let mut received = Vec::with_capacity(count + 1);
+        received.push(recv.recv().await.unwrap());
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            prefix_cancelled.notified(),
+        )
+        .await
+        .expect("send.reserve() must cancel the in-flight prefix read");
+
+        writer
+            .write_all(format!("{tail}\n").as_bytes())
+            .await
+            .unwrap();
+        drop(writer);
+
+        while let Some(line) = recv.recv().await {
+            received.push(line);
+        }
+        task.await.unwrap().unwrap();
+
+        requests.push(fragmented);
+        assert_eq!(received.len(), requests.len());
+        for (line, expected) in received.into_iter().zip(requests) {
+            let parsed = parse_request(&line).unwrap();
+            assert_eq!(parsed.id, expected.id);
+        }
     }
 }
