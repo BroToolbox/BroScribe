@@ -318,9 +318,28 @@ impl SettingsView {
         .detach();
     }
 
+    fn agent_maintenance_feedback(&self, op: Operation, cx: &Context<Self>) -> Div {
+        let locale = crate::i18n::locale(cx);
+        let lines = self
+            .maintenance
+            .agent_feedback
+            .get(&op)
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .map(|(index, line)| {
+                let (kind, words) = line.render_in(locale);
+                kit::status_line((op.id(), index), kind, words, cx)
+                    .debug_selector(move || format!("{}-feedback-{index}", op.id()))
+            });
+        kit::stack().children(lines)
+    }
+
     pub(super) fn render_agent_maintenance(&self, cx: &Context<Self>) -> impl IntoElement {
+        use crate::i18n::{Key, t_in};
         use Operation::{AgentRestart, AgentStart, AgentStatus, AgentStop};
         use kit::ActionVariant::{Outline, Primary};
+        let locale = crate::i18n::locale(cx);
         let status = &self.maintenance.agent;
         let recording = self
             .state
@@ -328,9 +347,9 @@ impl SettingsView {
             .daemon()
             .is_some_and(|agent| agent.read(cx).panel.recording.is_some());
         let disabled = if self.maintenance.agent_busy(cx) {
-            Some("Wait for the current agent command to finish.")
+            Some(t_in(locale, Key::SettingsAgentDisabledBusy))
         } else if recording {
-            Some("Finish the recording before stopping BroScribe Agent.")
+            Some(t_in(locale, Key::SettingsAgentDisabledRecording))
         } else {
             None
         };
@@ -340,14 +359,17 @@ impl SettingsView {
             Some(AgentStatusSnapshot::Stopped | AgentStatusSnapshot::Unreachable)
         );
         settings_group(cx)
-            .child(heading("settings-agent-heading", "BroScribe Agent"))
+            .child(heading(
+                "settings-agent-heading",
+                t_in(locale, Key::SettingsAgentHeading),
+            ))
             .child(muted(
                 "settings-agent-help",
-                "Records and transcribes in the background, even when you close the app window.",
+                t_in(locale, Key::SettingsAgentHelp),
                 cx,
             ))
             .when_some(status.as_ref(), |el, status| {
-                let (kind, words) = status.feedback();
+                let (kind, words) = status.feedback_in(locale);
                 el.child(kit::status_line(
                     "settings-agent-observation",
                     kind,
@@ -360,18 +382,18 @@ impl SettingsView {
                     .into_iter()
                     .filter(|op| {
                         self.maintenance
-                            .feedback
+                            .agent_feedback
                             .get(op)
                             .is_some_and(|lines| !lines.is_empty())
                     })
-                    .map(|op| self.maintenance_feedback(op, cx)),
+                    .map(|op| self.agent_maintenance_feedback(op, cx)),
             )
             .child(
                 row()
                     .when(ready, |el| {
                         el.child(self.maintenance_button(
                             AgentRestart,
-                            "Restart agent",
+                            t_in(locale, Key::SettingsAgentRestart),
                             Primary,
                             disabled,
                             cx,
@@ -381,7 +403,7 @@ impl SettingsView {
                         ))
                         .child(self.maintenance_button(
                             AgentStop,
-                            "Stop agent",
+                            t_in(locale, Key::SettingsAgentStop),
                             Outline,
                             disabled,
                             cx,
@@ -393,7 +415,7 @@ impl SettingsView {
                     .when(can_start, |el| {
                         el.child(self.maintenance_button(
                             AgentStart,
-                            "Start agent",
+                            t_in(locale, Key::SettingsAgentStart),
                             Primary,
                             disabled,
                             cx,
@@ -403,11 +425,11 @@ impl SettingsView {
                     .child(
                         self.maintenance_button(
                             AgentStatus,
-                            "Refresh status",
+                            t_in(locale, Key::SettingsAgentRefreshStatus),
                             if ready || can_start { Outline } else { Primary },
                             self.maintenance
                                 .agent_busy(cx)
-                                .then_some("An agent command is already running."),
+                                .then_some(t_in(locale, Key::SettingsAgentDisabledRefreshBusy)),
                             cx,
                             |this, _, cx| this.reload_agent_status(cx),
                         ),

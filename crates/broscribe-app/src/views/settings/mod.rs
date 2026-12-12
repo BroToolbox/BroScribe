@@ -69,12 +69,14 @@ use crate::views::setup::{self, MeetingApp, SetupAssistant, SetupDeps, Step};
 use crate::views::templates::TemplatesSettings;
 use crate::views::update::UpdateView;
 
+mod general;
 mod maintenance;
 mod render;
 mod render_maintenance;
 mod speaker_grouping;
 mod speaker_naming;
 mod uninstall;
+use general::LoginError;
 use speaker_grouping::SpeakerGroupingEditor;
 use speaker_naming::SpeakerNamingEditor;
 
@@ -115,11 +117,7 @@ pub(crate) fn edit_config(data_dir: &Path, edit: impl FnOnce(&mut Config)) -> Re
     .map(|(config, ())| config)
 }
 
-/// [`edit_config`] on the background executor, then hands the saved config
-/// to [`AppState`] (which drops it if a newer revision is already applied).
-/// Resolves to the failure line on failure ("Couldn't save the settings.
-/// {Cause}."), the error itself going to the log.
-pub(crate) fn update_config(
+pub(crate) fn update_config_cause(
     state: &Entity<AppState>,
     edit: impl FnOnce(&mut Config) + Send + 'static,
     cx: &mut App,
@@ -135,10 +133,26 @@ pub(crate) fn update_config(
     cx.spawn(async move |cx| {
         let config = task.await.map_err(|e| {
             tracing::warn!(code = e.code(), "saving the settings");
-            failure_text("Couldn't save the settings.", &core_user_text(&e), "")
+            core_user_text(&e)
         })?;
         state.update(cx, |s, cx| s.set_config(config, cx));
         Ok(())
+    })
+}
+
+/// [`edit_config`] on the background executor, then hands the saved config
+/// to [`AppState`] (which drops it if a newer revision is already applied).
+/// Resolves to the failure line on failure ("Couldn't save the settings.
+/// {Cause}."), the error itself going to the log.
+pub(crate) fn update_config(
+    state: &Entity<AppState>,
+    edit: impl FnOnce(&mut Config) + Send + 'static,
+    cx: &mut App,
+) -> Task<std::result::Result<(), String>> {
+    let task = update_config_cause(state, edit, cx);
+    cx.spawn(async move |_| {
+        task.await
+            .map_err(|cause| failure_text("Couldn't save the settings.", &cause, ""))
     })
 }
 
@@ -1651,6 +1665,12 @@ struct Notice {
     error: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SettingNoticeKind {
+    SaveFailed(String),
+    OpenSetupFailed,
+}
+
 #[derive(Default)]
 struct ModelsModel {
     list: ModelsList,
@@ -1723,7 +1743,7 @@ struct LoginModel {
     /// An `app open-at-login on|off` child is running.
     running: bool,
     generation: u64,
-    error: Option<String>,
+    error: Option<LoginError>,
 }
 
 impl LoginModel {
@@ -1734,9 +1754,9 @@ impl LoginModel {
                     self.value = Some(on);
                     self.error = None;
                 }
-                None => self.error = Some("BroScribe got an answer it didn't expect.".into()),
+                None => self.error = Some(LoginError::UnexpectedAnswer),
             },
-            Err(e) => self.error = Some(e.user_text()),
+            Err(e) => self.error = Some(LoginError::Cli(e.user_text())),
         }
     }
 }
@@ -1767,6 +1787,7 @@ pub struct SettingsView {
     speaker_grouping: SpeakerGroupingEditor,
     speaker_naming: SpeakerNamingEditor,
     setting_notices: std::collections::BTreeMap<&'static str, Notice>,
+    localized_notices: BTreeMap<&'static str, SettingNoticeKind>,
     saving: std::collections::BTreeSet<&'static str>,
     summary_section_focus: [FocusHandle; 3],
     window_page: Option<SettingsPage>,
@@ -2011,6 +2032,7 @@ impl SettingsView {
             speaker_grouping,
             speaker_naming,
             setting_notices: std::collections::BTreeMap::new(),
+            localized_notices: BTreeMap::new(),
             saving: std::collections::BTreeSet::new(),
             summary_section_focus: std::array::from_fn(|_| cx.focus_handle()),
             window_page: None,
@@ -2102,6 +2124,13 @@ impl SettingsView {
                 },
             ));
         }
+        this._subscriptions
+            .push(
+                cx.observe_global_in::<crate::i18n::ActiveLocale>(window, |this, window, cx| {
+                    this.refresh_window_title(window, cx);
+                    cx.notify();
+                }),
+            );
         this.load_models(cx);
         this.load_enrollment(cx);
         this.entered_settings(cx);
@@ -2114,6 +2143,7 @@ impl SettingsView {
         result: std::result::Result<String, String>,
         cx: &mut Context<Self>,
     ) {
+        self.localized_notices.remove(control);
         let notice = match result {
             Ok(text) => Notice { text, error: false },
             Err(text) => Notice { text, error: true },
@@ -2123,11 +2153,31 @@ impl SettingsView {
     }
 
     fn setting_notice(&self, control: &'static str, cx: &App) -> Option<Stateful<Div>> {
+        let locale = crate::i18n::locale(cx);
         if self.saving.contains(control) {
             return Some(kit::status_line(
                 format!("status-{control}"),
                 StatusKind::Pending,
-                "Saving…",
+                crate::i18n::t_in(locale, crate::i18n::Key::CommonSaving),
+                cx,
+            ));
+        }
+        if let Some(kind) = self.localized_notices.get(control) {
+            let text = match kind {
+                SettingNoticeKind::SaveFailed(cause) => failure_text(
+                    crate::i18n::t_in(locale, crate::i18n::Key::SettingsSaveFailed),
+                    cause,
+                    "",
+                ),
+                SettingNoticeKind::OpenSetupFailed => {
+                    crate::i18n::t_in(locale, crate::i18n::Key::SettingsGeneralSetupOpenFailed)
+                        .to_owned()
+                }
+            };
+            return Some(kit::status_line(
+                format!("status-{control}"),
+                StatusKind::Failed,
+                text,
                 cx,
             ));
         }
@@ -2157,6 +2207,7 @@ impl SettingsView {
             return false;
         }
         self.setting_notices.remove(control);
+        self.localized_notices.remove(control);
         cx.notify();
         true
     }
@@ -2175,6 +2226,25 @@ impl SettingsView {
         }
     }
 
+    fn finish_save_cause(
+        &mut self,
+        control: &'static str,
+        result: std::result::Result<(), String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.saving.remove(control);
+        if let Err(cause) = result {
+            let text = failure_text("Couldn't save the settings.", &cause, "");
+            self.setting_notices
+                .insert(control, Notice { text, error: true });
+            self.localized_notices
+                .insert(control, SettingNoticeKind::SaveFailed(cause));
+            cx.notify();
+        } else {
+            cx.notify();
+        }
+    }
+
     fn apply_setting(
         &mut self,
         control: &'static str,
@@ -2184,10 +2254,10 @@ impl SettingsView {
         if !self.begin_save(control, cx) {
             return;
         }
-        let task = update_config(&self.state, edit, cx);
+        let task = update_config_cause(&self.state, edit, cx);
         cx.spawn(async move |this, cx| {
             let result = task.await;
-            let _ = this.update(cx, |this, cx| this.finish_save(control, result, cx));
+            let _ = this.update(cx, |this, cx| this.finish_save_cause(control, result, cx));
         })
         .detach();
     }
@@ -2216,14 +2286,28 @@ impl SettingsView {
         cx.notify();
     }
 
+    pub(super) fn refresh_window_title(&self, window: &mut Window, cx: &App) {
+        let Some(page) = self.window_page else {
+            return;
+        };
+        let locale = crate::i18n::locale(cx);
+        let location = if self.show_narrow_list(window) {
+            crate::i18n::t_in(locale, crate::i18n::Key::SettingsTitle)
+        } else {
+            page.title_in(locale)
+        };
+        window.set_window_title(&crate::ui::windows::title_in(locale, location));
+    }
+
     pub(crate) fn set_page(
         &mut self,
         page: SettingsPage,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let locale = crate::i18n::locale(cx);
         if self.narrow_page_cursor.take().is_some() {
-            window.set_window_title(&crate::ui::windows::title(page.title()));
+            window.set_window_title(&crate::ui::windows::title_in(locale, page.title_in(locale)));
             cx.notify();
         }
         if self.window_page == Some(page) {
@@ -2278,7 +2362,7 @@ impl SettingsView {
         }
         self.window_page = Some(page);
         self.page_scroll.set_offset(gpui::point(px(0.), px(0.)));
-        window.set_window_title(&crate::ui::windows::title(page.title()));
+        window.set_window_title(&crate::ui::windows::title_in(locale, page.title_in(locale)));
         crate::ui_state::remember_settings_page(page, cx);
         cx.notify();
     }
@@ -2343,6 +2427,8 @@ impl SettingsView {
                     Err("Couldn't open the setup assistant.".into()),
                     cx,
                 );
+                self.localized_notices
+                    .insert("setup", SettingNoticeKind::OpenSetupFailed);
                 return;
             }
         };
@@ -4237,25 +4323,6 @@ fn retention_days_text(config: &Config) -> String {
     .to_string()
 }
 
-/// The visible and accessible name of a reading-size step.
-fn theme_choice_label(choice: ThemeChoice) -> &'static str {
-    match choice {
-        ThemeChoice::System => "System",
-        ThemeChoice::Light => "Light",
-        ThemeChoice::Dark => "Dark",
-    }
-}
-
-fn reading_size_label(size: ReadingSize) -> &'static str {
-    match size {
-        ReadingSize::Small => "Small",
-        ReadingSize::Standard => "Standard",
-        ReadingSize::Large => "Large",
-        ReadingSize::Larger => "Larger",
-        ReadingSize::Largest => "Largest",
-    }
-}
-
 pub(crate) use crate::ui::kit::{ChoiceGroup, choice};
 
 /// What assistive technology reads for a [`ChoiceGroup`], as GPUI's own
@@ -4413,20 +4480,6 @@ pub(crate) fn parse_retention_days(text: &str) -> Option<u32> {
         .parse()
         .ok()
         .filter(|days| (1..=Retention::MAX_DAYS).contains(days))
-}
-
-fn login_description(place: broscribe_platform::StatusIconPlace) -> &'static str {
-    use broscribe_platform::StatusIconPlace::*;
-    match place {
-        MenuBar => "Opens with only its icon in the menu bar. No window opens.",
-        NotificationArea => {
-            "Opens with only its icon in the notification area. Windows may keep the icon under Show hidden icons (^)."
-        }
-        SystemTray => "Opens with only its icon in the system tray. No window opens.",
-        NoTrayHost => {
-            "Your desktop doesn't show tray icons, so BroScribe opens its window when you log in."
-        }
-    }
 }
 
 pub(crate) fn speech_model_choices<V: 'static>(
@@ -5856,6 +5909,7 @@ mod tests {
     #[test]
     fn login_description_names_the_platform_surface() {
         use broscribe_platform::StatusIconPlace::*;
+        use general::login_description;
         assert!(login_description(MenuBar).contains("menu bar"));
         assert!(login_description(NotificationArea).contains("Show hidden icons"));
         assert!(login_description(SystemTray).contains("system tray"));

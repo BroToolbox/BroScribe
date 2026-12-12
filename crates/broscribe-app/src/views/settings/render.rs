@@ -244,74 +244,6 @@ impl SettingsView {
         )
     }
 
-    /// Appearance (`[appearance] theme`): System (the default), Light or
-    /// Dark, one radio each.
-    fn render_theme_choice(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let current = self.state.read(cx).config().appearance.theme;
-        let mut group = ChoiceGroup::new(kit::choice_row(), "settings-theme", "Appearance");
-        for (ix, choice) in ThemeChoice::ALL.into_iter().enumerate() {
-            group = group.option(kit::radio_option(
-                ("theme", ix),
-                theme_choice_label(choice),
-                choice == current,
-                true,
-                cx,
-                move |this, _, cx| this.set_theme_choice(choice, cx),
-            ));
-        }
-        kit::field_heading(
-            "settings-theme-title",
-            "Appearance",
-            Some((
-                "settings-theme-note".into(),
-                "System follows your computer's light or dark setting.".into(),
-            )),
-            |_| group,
-            cx,
-        )
-        .children(self.setting_notice("theme", cx))
-    }
-
-    /// Reading size (`[appearance] reading_size`): one radio per step,
-    /// smallest first. The app applies it to the theme's text sizes;
-    /// colours and theme stay as they are.
-    fn render_reading_size(&self, inline: bool, cx: &mut Context<Self>) -> impl IntoElement {
-        let current = self.state.read(cx).config().appearance.reading_size;
-        let layout = if inline {
-            kit::choice_row()
-        } else {
-            div().flex().flex_col().items_start().gap(kit::SPACE_1)
-        };
-        let mut group = ChoiceGroup::new(
-            layout.debug_selector(|| "settings-reading-size".into()),
-            "settings-reading-size",
-            "Text size",
-        );
-        for (ix, size) in ReadingSize::ALL.into_iter().enumerate() {
-            let selected = size == current;
-            let label = reading_size_label(size);
-            group = group.option(kit::radio_option(
-                ("reading-size", ix),
-                label,
-                selected,
-                true,
-                cx,
-                move |this, _, cx| this.set_reading_size(size, cx),
-            ));
-        }
-        kit::field_heading(
-            "settings-reading-size-title",
-            "Text size",
-            Some((
-                "settings-reading-size-note".into(),
-                "Size of text in every BroScribe window.".into(),
-            )),
-            |_| group,
-            cx,
-        )
-        .children(self.setting_notice("reading-size", cx))
-    }
-
     /// `[live] identity`, read by the recording agent while it records.
     fn render_live_identity(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let on = self.state.read(cx).config().live_identity_enabled();
@@ -2141,86 +2073,6 @@ impl SettingsView {
             )
             .children(self.render_model_switch("text_embedding", cx))
     }
-
-    fn render_status_item(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let enabled = self.state.read(cx).config().show_status_item();
-        let control = Switch::new("settings-status-item")
-            .when(self.use_vertical_fields(cx), |switch| switch.large())
-            .checked(enabled)
-            .disabled(self.saving.contains("status-item"))
-            .on_change(cx.listener(|this, checked, _, cx| {
-                let show = *checked;
-                this.apply_setting(
-                    "status-item",
-                    move |c| c.app.show_status_item = Some(show),
-                    cx,
-                );
-            }));
-        switch_setting(
-            "settings-status-item-title",
-            "settings-status-item-state",
-            "Show BroScribe in the menu bar",
-            (
-                "settings-status-item-note",
-                "Get to recording controls and see what BroScribe is doing from the menu bar.",
-            ),
-            enabled,
-            control,
-            cx,
-        )
-        .children(self.setting_notice("status-item", cx))
-    }
-
-    fn render_login(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let login = &self.login;
-        let enabled = login
-            .value
-            .unwrap_or_else(|| self.state.read(cx).config().open_at_login());
-        let pending = if login.running {
-            Some("Saving…")
-        } else if login.value.is_none() && login.error.is_none() {
-            Some("Checking whether BroScribe starts at login…")
-        } else {
-            None
-        };
-        let control = Switch::new("settings-login")
-            .when(self.use_vertical_fields(cx), |switch| switch.large())
-            .checked(enabled)
-            .disabled(login.running)
-            .on_change(cx.listener(|this, checked, _, cx| this.set_open_at_login(*checked, cx)));
-        switch_setting(
-            "settings-login-title",
-            "settings-login-state",
-            "Start BroScribe at login",
-            ("settings-login-note", login_description(self.tray_place)),
-            enabled,
-            control,
-            cx,
-        )
-        .children(pending.map(|message| {
-            kit::status_line("settings-login-pending", StatusKind::Pending, message, cx)
-        }))
-        .children(login.error.as_ref().map(|e| {
-            kit::status_line(
-                "settings-login-error",
-                StatusKind::Failed,
-                failure_text("Couldn't change this setting.", e, ""),
-                cx,
-            )
-        }))
-        .when(
-            self.tray_place == broscribe_platform::StatusIconPlace::NoTrayHost,
-            |el| {
-                el.child(kit::banner(
-                    "settings-no-tray",
-                    StatusKind::Info,
-                    Role::Note,
-                    crate::ui::NO_TRAY_TEXT,
-                    cx,
-                ))
-            },
-        )
-    }
 }
 
 #[test]
@@ -2239,7 +2091,14 @@ pub(super) fn switch_with_words(
     control: impl IntoElement,
     cx: &App,
 ) -> Div {
-    let words = if enabled { "On" } else { "Off" };
+    let words = crate::i18n::t(
+        if enabled {
+            crate::i18n::Key::CommonOn
+        } else {
+            crate::i18n::Key::CommonOff
+        },
+        cx,
+    );
     row().child(kit::focus_target(control)).child(
         div()
             .id(id)
@@ -2250,7 +2109,7 @@ pub(super) fn switch_with_words(
     )
 }
 
-fn switch_setting(
+pub(super) fn switch_setting(
     label_id: &'static str,
     state_id: &'static str,
     label: &'static str,
@@ -2259,7 +2118,14 @@ fn switch_setting(
     control: Switch,
     cx: &App,
 ) -> Div {
-    let words = if enabled { "On" } else { "Off" };
+    let words = crate::i18n::t(
+        if enabled {
+            crate::i18n::Key::CommonOn
+        } else {
+            crate::i18n::Key::CommonOff
+        },
+        cx,
+    );
     let help = muted(note.0, note.1, cx);
     #[cfg(test)]
     let help = gpui::base::TestSupportExt::test_support(help);
@@ -2354,39 +2220,42 @@ fn page_icon(page: SettingsPage) -> &'static str {
     }
 }
 
-pub(super) fn pane_intro(page: SettingsPage) -> &'static str {
+pub(super) fn pane_intro_in(locale: crate::i18n::Locale, page: SettingsPage) -> &'static str {
+    use crate::i18n::Key;
     match page {
-        SettingsPage::General => {
-            "How BroScribe starts, how large its text is, and the status of BroScribe Agent."
-        }
-        SettingsPage::Recording => {
-            "Which microphone BroScribe uses, what it does when a meeting starts, and what your computer allows it to hear."
-        }
+        SettingsPage::General => crate::i18n::t_in(locale, Key::SettingsPaneIntroGeneral),
+        SettingsPage::Recording => crate::i18n::t_in(locale, Key::SettingsPaneIntroRecording),
         SettingsPage::Transcription => {
-            "How speech becomes text on this computer: the speech model, the language, your words and how voices are grouped."
+            crate::i18n::t_in(locale, Key::SettingsPaneIntroTranscription)
         }
-        SettingsPage::Voices => "Your own voice, and how BroScribe suggests who spoke.",
+        SettingsPage::Voices => crate::i18n::t_in(locale, Key::SettingsPaneIntroVoices),
         SettingsPage::SummariesAndTemplates => {
-            "Who writes summaries, when, with which instructions, and the templates you run on meetings."
+            crate::i18n::t_in(locale, Key::SettingsPaneIntroSummariesAndTemplates)
         }
-        SettingsPage::Search => "Find meetings by meaning as well as by the words people said.",
-        SettingsPage::Storage => {
-            "Where your library lives, how much space it takes and how long recordings are kept."
-        }
+        SettingsPage::Search => crate::i18n::t_in(locale, Key::SettingsPaneIntroSearch),
+        SettingsPage::Storage => crate::i18n::t_in(locale, Key::SettingsPaneIntroStorage),
         SettingsPage::HelpAndDiagnostics => {
-            "Check that BroScribe and your library are healthy, repair them, and collect details for support."
+            crate::i18n::t_in(locale, Key::SettingsPaneIntroHelpAndDiagnostics)
         }
-        _ => page.description(),
+        _ => page.description_in(locale),
     }
 }
 
 /// The Settings page's Main landmark. Its name differs from the page title it
 /// holds, so a screen reader never reads "Settings" twice on arrival.
-pub(super) fn settings_landmark() -> Stateful<Div> {
+pub(super) fn settings_landmark_in(locale: crate::i18n::Locale) -> Stateful<Div> {
     div()
         .id("settings")
         .role(Role::Main)
-        .aria_label("BroScribe settings")
+        .aria_label(crate::i18n::t_in(
+            locale,
+            crate::i18n::Key::SettingsLandmarkAria,
+        ))
+}
+
+#[cfg(test)]
+pub(super) fn settings_landmark() -> Stateful<Div> {
+    settings_landmark_in(crate::i18n::Locale::EnUs)
 }
 
 /// The Settings page title, a heading.
@@ -2421,7 +2290,8 @@ impl SettingsView {
         window: &Window,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        const SAVING_HELP: &str = "Switches and choices apply at once. Text fields with a Save button apply when you save. Changes made elsewhere appear when you return to this window.";
+        let locale = crate::i18n::locale(cx);
+        let saving_help = crate::i18n::t_in(locale, crate::i18n::Key::SettingsSavingHelp);
         let narrow = narrow_settings(window);
         let cursor = if narrow {
             self.narrow_page_cursor.unwrap_or(page)
@@ -2433,9 +2303,12 @@ impl SettingsView {
             .track_scroll(&self.page_list_scroll)
             .debug_selector(|| "settings-pages".into())
             .role(Role::ListBox)
-            .aria_label("Settings panes")
+            .aria_label(crate::i18n::t_in(
+                locale,
+                crate::i18n::Key::SettingsPanesAria,
+            ))
             .set_size(SettingsPage::ALL.len())
-            .aria_description(SAVING_HELP)
+            .aria_description(saving_help)
             .track_focus(&self.page_list_focus.clone().tab_index(0).tab_stop(true))
             .on_key_down(
                 cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
@@ -2487,11 +2360,12 @@ impl SettingsView {
                     .enumerate()
                     .map(|(index, item)| {
                         let selected = item == page;
+                        let item_title = item.title_in(locale);
                         let row = div()
                             .id(("settings-page", index))
                             .debug_selector(move || format!("settings-page-{index}"))
                             .role(Role::ListBoxOption)
-                            .aria_label(item.title())
+                            .aria_label(item_title)
                             .in_set(index, SettingsPage::ALL.len())
                             .flex_none()
                             .min_w_0()
@@ -2517,7 +2391,7 @@ impl SettingsView {
                                     .flex_1()
                                     .min_w_0()
                                     .whitespace_normal()
-                                    .child(item.title()),
+                                    .child(item_title),
                             );
                         kit::sidebar_item(row, selected, pane_list_focused && item == cursor, cx)
                             .when(item == cursor, |row| row.aria_active_descendant())
@@ -2533,7 +2407,7 @@ impl SettingsView {
                     .pr(kit::SPACE_2)
                     .text_role(TextRole::Caption)
                     .text_color(cx.theme().muted_foreground)
-                    .child(SAVING_HELP),
+                    .child(saving_help),
             );
         div()
             .id("settings-sidebar")
@@ -2546,9 +2420,10 @@ impl SettingsView {
             .when_else(
                 narrow,
                 |el| {
-                    el.w_full()
-                        .p(kit::SPACE_4)
-                        .child(title("settings-list-title", "Settings"))
+                    el.w_full().p(kit::SPACE_4).child(title(
+                        "settings-list-title",
+                        crate::i18n::t_in(locale, crate::i18n::Key::SettingsTitle),
+                    ))
                 },
                 |el| {
                     el.w(SETTINGS_NAV_WIDTH)
@@ -2558,6 +2433,56 @@ impl SettingsView {
                 },
             )
             .child(list)
+    }
+
+    fn render_page_header(&self, page: SettingsPage, cx: &App) -> Div {
+        let locale = crate::i18n::locale(cx);
+        kit::stack()
+            .gap(kit::SPACE_1)
+            .flex_none()
+            .items_stretch()
+            .child(title("settings-page-title", page.title_in(locale)))
+            .child(
+                muted("settings-page-description", pane_intro_in(locale, page), cx)
+                    .text_role(TextRole::Body),
+            )
+    }
+
+    fn render_narrow_back_button(&self, page: SettingsPage, cx: &Context<Self>) -> Button {
+        let locale = crate::i18n::locale(cx);
+        kit::design_button(
+            "settings-all-panes",
+            crate::i18n::t_in(locale, crate::i18n::Key::SettingsAllPanes),
+            kit::ActionStyle {
+                variant: kit::ActionVariant::Ghost,
+                before: Some(gpui::assets::IconName::ArrowLeft),
+                ..Default::default()
+            },
+            cx,
+            move |this, window, cx| {
+                this.narrow_page_cursor = Some(page);
+                let locale = crate::i18n::locale(cx);
+                window.set_window_title(&crate::ui::windows::title_in(
+                    locale,
+                    crate::i18n::t_in(locale, crate::i18n::Key::SettingsTitle),
+                ));
+                this.page_list_focus.focus(window, cx);
+                let scroll = this.page_list_scroll.clone();
+                if let Some(index) = SettingsPage::ALL.iter().position(|item| *item == page) {
+                    window.on_next_frame(move |_, _| scroll.scroll_to_item(index));
+                }
+                cx.notify();
+            },
+        )
+    }
+
+    fn settings_frame_title(list_only: bool, page: SettingsPage, cx: &App) -> &'static str {
+        let locale = crate::i18n::locale(cx);
+        if list_only {
+            crate::i18n::t_in(locale, crate::i18n::Key::SettingsTitle)
+        } else {
+            page.title_in(locale)
+        }
     }
 
     fn render_window_page(
@@ -2589,52 +2514,12 @@ impl SettingsView {
             .when(
                 page != SettingsPage::Calendars
                     && (page != SettingsPage::Updates || self.updates.is_none()),
-                |pane| {
-                    pane.child(
-                        kit::stack()
-                            .gap(kit::SPACE_1)
-                            .flex_none()
-                            .items_stretch()
-                            .child(title("settings-page-title", page.title()))
-                            .child(
-                                muted("settings-page-description", pane_intro(page), cx)
-                                    .text_role(TextRole::Body),
-                            ),
-                    )
-                },
+                |pane| pane.child(self.render_page_header(page, cx)),
             );
         // The pane is the desk; each settings group is a card on it.
         let group = settings_group;
         content = match page {
-            SettingsPage::General => content
-                .child(group(cx)
-                    .child(heading("settings-starting", "Starting and showing"))
-                    .child(self.render_login(cx))
-                    .when(NativePlatform::host_platform() == broscribe_platform::HostPlatform::MacOs, |el| {
-                        el.child(self.render_status_item(cx))
-                    }))
-                .child(group(cx)
-                    .child(heading("settings-text-and-appearance", "Text and appearance"))
-                    .child(self.render_reading_size(!narrow && self.use_vertical_fields(cx), cx))
-                    .child(row().children([
-                        ("Larger", gpui::component::kbd::Kbd::binding_for_action(&crate::menu::LargerText, None, window)),
-                        ("Smaller", gpui::component::kbd::Kbd::binding_for_action(&crate::menu::SmallerText, None, window)),
-                        ("Standard", gpui::component::kbd::Kbd::binding_for_action(&crate::menu::StandardTextSize, None, window)),
-                    ].into_iter().filter_map(|(label, key)| key.map(|key|
-                        row().child(muted(format!("settings-text-size-{label}"), label, cx)).child(key)))))
-                    .child(self.render_theme_choice(cx)))
-                .child(group(cx).child(heading("settings-setup-group", "Setup")).child(kit::field_row(
-                    "settings-setup",
-                    "Setup assistant",
-                    Some(("settings-setup-help".into(), "Walks through languages, permissions, models, your voice and more. Progress is saved.".into())),
-                    self.use_vertical_fields(cx),
-                    |_| Button::new("open-setup")
-                        .label("Open setup assistant")
-                        .on_click(cx.listener(|this, _, window, cx| this.open_setup(window, cx))),
-                    cx,
-                ))
-                .children(self.setting_notice("setup", cx)))
-                .child(self.render_agent_maintenance(cx)),
+            SettingsPage::General => self.append_general_pane(content, narrow, window, cx),
             SettingsPage::Recording => content
                 .child(group(cx).child(self.render_mic(cx)))
                 .child(group(cx).child(self.render_meeting_apps(cx)))
@@ -2738,38 +2623,18 @@ impl SettingsView {
                 .bg(cx.theme().background)
                 .when(narrow, |el| {
                     el.child(
-                        kit::design_button(
-                            "settings-all-panes",
-                            "All settings",
-                            kit::ActionStyle {
-                                variant: kit::ActionVariant::Ghost,
-                                before: Some(gpui::assets::IconName::ArrowLeft),
-                                ..Default::default()
-                            },
-                            cx,
-                            move |this, window, cx| {
-                                this.narrow_page_cursor = Some(page);
-                                window.set_window_title(&crate::ui::windows::title("Settings"));
-                                this.page_list_focus.focus(window, cx);
-                                let scroll = this.page_list_scroll.clone();
-                                if let Some(index) =
-                                    SettingsPage::ALL.iter().position(|item| *item == page)
-                                {
-                                    window.on_next_frame(move |_, _| scroll.scroll_to_item(index));
-                                }
-                                cx.notify();
-                            },
-                        )
-                        .debug_selector(|| "settings-all-panes".into())
-                        .self_start()
-                        .m(kit::SPACE_2),
+                        self.render_narrow_back_button(page, cx)
+                            .debug_selector(|| "settings-all-panes".into())
+                            .self_start()
+                            .m(kit::SPACE_2),
                     )
                 })
                 .child(content)
         });
+        let locale = crate::i18n::locale(cx);
         crate::ui::chrome::framed(
-            if list_only { "Settings" } else { page.title() },
-            settings_landmark()
+            Self::settings_frame_title(list_only, page, cx),
+            settings_landmark_in(locale)
                 .size_full()
                 .flex()
                 .flex_col()
@@ -2809,10 +2674,10 @@ impl Render for SettingsView {
             if narrow_settings(window) {
                 if self.page_list_focus.is_focused(window) && self.narrow_page_cursor.is_none() {
                     self.narrow_page_cursor = Some(page);
-                    window.set_window_title(&crate::ui::windows::title("Settings"));
+                    self.refresh_window_title(window, cx);
                 }
             } else if self.narrow_page_cursor.take().is_some() {
-                window.set_window_title(&crate::ui::windows::title(page.title()));
+                self.refresh_window_title(window, cx);
             }
             if page == SettingsPage::Storage
                 && !self.show_narrow_list(window)

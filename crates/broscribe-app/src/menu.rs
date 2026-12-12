@@ -208,6 +208,37 @@ const TRAY_GROUPS: &[&[TrayItem]] = &[
     &[TrayItem::Quit],
 ];
 
+#[derive(Clone, Copy)]
+enum PromptAction {
+    Record,
+    Ignore,
+}
+
+impl PromptAction {
+    const ALL: [Self; 2] = [Self::Record, Self::Ignore];
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Record => "record",
+            Self::Ignore => "ignore",
+        }
+    }
+
+    const fn tray_key(self) -> Key {
+        match self {
+            Self::Record => Key::TrayPromptRecord,
+            Self::Ignore => Key::TrayPromptIgnore,
+        }
+    }
+
+    const fn menu_key(self) -> Key {
+        match self {
+            Self::Record => Key::MenuPromptRecord,
+            Self::Ignore => Key::MenuPromptIgnore,
+        }
+    }
+}
+
 impl TrayItem {
     fn id(&self) -> String {
         match self {
@@ -433,15 +464,15 @@ fn recording_menu(state: TrayMenu<'_>) -> Vec<MenuItemSpec> {
                     MenuItemSpec::new(format!("prompt-caption:{}", prompt.id), &prompt.body);
                 caption.enabled = false;
                 items.push(caption);
-                for (action, title) in [
-                    ("record", i18n::t_in(locale, Key::TrayPromptRecord)),
-                    ("ignore", i18n::t_in(locale, Key::TrayPromptIgnore)),
-                ] {
+                for action in PromptAction::ALL {
                     let command = TrayItem::Prompt {
                         id: prompt.id.clone(),
-                        action,
+                        action: action.as_str(),
                     };
-                    items.push(MenuItemSpec::new(command.id(), title));
+                    items.push(MenuItemSpec::new(
+                        command.id(),
+                        i18n::t_in(locale, action.tray_key()),
+                    ));
                 }
             }
         }
@@ -2393,15 +2424,12 @@ fn command_menus(state: &NativeMenuState, host: broscribe_platform::HostPlatform
     if !state.prompts.is_empty() {
         recording.push(separator());
         for (id, meeting) in &state.prompts {
-            for (action, key) in [
-                ("record", Key::MenuPromptRecord),
-                ("ignore", Key::MenuPromptIgnore),
-            ] {
+            for prompt_action in PromptAction::ALL {
                 recording.push(MenuItem::action(
-                    i18n::fmt_in(locale, key, &[("target", meeting)]),
+                    i18n::fmt_in(locale, prompt_action.menu_key(), &[("target", meeting)]),
                     AnswerRecordingPrompt {
                         id: id.clone(),
-                        action,
+                        action: prompt_action.as_str(),
                     },
                 ));
             }

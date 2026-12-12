@@ -2862,7 +2862,7 @@ impl Render for UpdateView {
         let page = crate::state::SettingsPage::Updates;
         let intro = super::muted(
             "settings-page-description",
-            super::render::pane_intro(page),
+            super::render::pane_intro_in(crate::i18n::locale(cx), page),
             cx,
         )
         .text_role(TextRole::Body);

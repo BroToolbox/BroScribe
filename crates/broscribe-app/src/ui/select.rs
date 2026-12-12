@@ -367,7 +367,6 @@ impl Picker {
         self
     }
 
-    #[cfg(test)]
     pub(crate) fn searchable(mut self, searchable: bool) -> Self {
         self.searchable = searchable;
         self
@@ -519,7 +518,10 @@ impl RenderOnce for Picker {
             None => select.placeholder(crate::i18n::t(crate::i18n::Key::SelectPlaceholder, cx)),
         };
         let select = if self.language_codes {
-            select.search_placeholder("Type a language name or code, such as nl or ja")
+            select.search_placeholder(crate::i18n::t(
+                crate::i18n::Key::SelectSearchLanguagePlaceholder,
+                cx,
+            ))
         } else {
             select
         };

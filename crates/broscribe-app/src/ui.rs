@@ -125,29 +125,32 @@ impl SidebarPlace {
         }
     }
 
-    fn labels_in(self, locale: Locale) -> (&'static str, &'static str, gpui::assets::IconName) {
+    const fn id(self) -> &'static str {
         match self {
-            Self::Today => (
-                "nav-today",
-                i18n::t_in(locale, Key::NavToday),
-                gpui::assets::IconName::Sun,
-            ),
-            Self::Meetings => (
-                "nav-meetings",
-                i18n::t_in(locale, Key::NavMeetings),
-                icons::LIBRARY,
-            ),
-            Self::People => (
-                "nav-people",
-                i18n::t_in(locale, Key::NavPeople),
-                icons::PEOPLE,
-            ),
-            Self::Review => (
-                "nav-review",
-                i18n::t_in(locale, Key::NavReview),
-                icons::REVIEW_QUEUE,
-            ),
+            Self::Today => "nav-today",
+            Self::Meetings => "nav-meetings",
+            Self::People => "nav-people",
+            Self::Review => "nav-review",
         }
+    }
+
+    const fn icon(self) -> gpui::assets::IconName {
+        match self {
+            Self::Today => gpui::assets::IconName::Sun,
+            Self::Meetings => icons::LIBRARY,
+            Self::People => icons::PEOPLE,
+            Self::Review => icons::REVIEW_QUEUE,
+        }
+    }
+
+    fn label_in(self, locale: Locale) -> &'static str {
+        let key = match self {
+            Self::Today => Key::NavToday,
+            Self::Meetings => Key::NavMeetings,
+            Self::People => Key::NavPeople,
+            Self::Review => Key::NavReview,
+        };
+        i18n::t_in(locale, key)
     }
 
     fn for_route(route: &Route) -> Option<usize> {
@@ -1527,7 +1530,10 @@ impl MainWindow {
     fn nav_item(&self, index: usize, window: &Window, cx: &Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let locale = i18n::locale(cx);
-        let (id, label, icon) = SidebarPlace::ALL[index].labels_in(locale);
+        let place = SidebarPlace::ALL[index];
+        let id = place.id();
+        let label = place.label_in(locale);
+        let icon = place.icon();
         let selected = SidebarPlace::for_route(&self.shown.route) == Some(index);
         let tab_stop = index == self.sidebar_cursor;
         let focused = self.sidebar_rows[index].is_focused(window);
@@ -2079,29 +2085,33 @@ impl MainWindow {
 
     fn history_button(&self, forward: bool, cx: &Context<Self>) -> Button {
         let locale = i18n::locale(cx);
-        let (id, base_key, to_key) = if forward {
-            ("history-forward", Key::NavForward, Key::NavForwardTo)
+        let (base_key, to_key) = if forward {
+            (Key::NavForward, Key::NavForwardTo)
         } else {
-            ("history-back", Key::NavBack, Key::NavBackTo)
+            (Key::NavBack, Key::NavBackTo)
         };
         let target = self.history_destination(forward, cx);
         let label = target.map_or_else(
             || i18n::t_in(locale, base_key).to_owned(),
             |target| i18n::fmt_in(locale, to_key, &[("target", target)]),
         );
-        Button::new(id)
-            .icon(if forward {
-                gpui::assets::IconName::ArrowRight
-            } else {
-                gpui::assets::IconName::ArrowLeft
-            })
-            .accessibility_label(label.clone())
-            .ghost()
-            .disabled(target.is_none())
-            .when(target.is_some(), |button| button.tooltip(label))
-            .on_click(
-                cx.listener(move |this, _, window, cx| this.navigate_history(forward, window, cx)),
-            )
+        Button::new(if forward {
+            "history-forward"
+        } else {
+            "history-back"
+        })
+        .icon(if forward {
+            gpui::assets::IconName::ArrowRight
+        } else {
+            gpui::assets::IconName::ArrowLeft
+        })
+        .accessibility_label(label.clone())
+        .ghost()
+        .disabled(target.is_none())
+        .when(target.is_some(), |button| button.tooltip(label))
+        .on_click(
+            cx.listener(move |this, _, window, cx| this.navigate_history(forward, window, cx)),
+        )
     }
 
     fn content(&self, cx: &Context<Self>) -> AnyElement {
@@ -2968,6 +2978,7 @@ impl Render for MainWindow {
     }
 }
 
+#[cfg(test)]
 pub const NO_TRAY_TEXT: &str =
     "Your desktop doesn't show tray icons. Recording controls are in this window's toolbar.";
 pub(crate) const TRAY_TIP: &str = "BroScribe's icon is under Show hidden icons (^) on the taskbar. To keep it in view, drag it onto the taskbar.";

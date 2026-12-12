@@ -759,7 +759,153 @@ enum LocalizedScope {
 
 /// Sources governed by the default-deny UI string AST gate.
 /// Populated as views migrate in P0-3+.
-const LOCALIZED_SOURCES: &[LocalizedScope] = &[];
+const LOCALIZED_SOURCES: &[LocalizedScope] = &[
+    LocalizedScope::WholeFile("ui/keymap.rs"),
+    LocalizedScope::WholeFile("views/settings/general.rs"),
+    LocalizedScope::WholeFile("views/settings/window.rs"),
+    LocalizedScope::WholeFile("ui/record_control.rs"),
+    LocalizedScope::Items(
+        "ui/chrome.rs",
+        &["framed", "framed_panel", "WindowBar::render", "control"],
+    ),
+    LocalizedScope::Items(
+        "ui/windows.rs",
+        &[
+            "title_for_in",
+            "title_in",
+            "maintenance_title_in",
+            "QuitPromptKind::build_spec",
+            "quit_dialog",
+        ],
+    ),
+    LocalizedScope::Items(
+        "ui/kit.rs",
+        &[
+            "ConfirmSpec::description",
+            "confirm_dialog",
+            "start_recovery_button",
+            "capture_access_warnings",
+        ],
+    ),
+    LocalizedScope::Items("ui/select.rs", &["no_matches", "Picker::render"]),
+    LocalizedScope::Items(
+        "launch.rs",
+        &[
+            "StartupFailure::title_in",
+            "StartupFailure::detail_in",
+            "StartupFailure::location_kind_in",
+            "StartupFailure::support_report_in",
+            "StartupFailure::guidance_in",
+            "AgentRecovery::label_in",
+            "AgentStartStatus::message_in",
+        ],
+    ),
+    LocalizedScope::Items(
+        "state.rs",
+        &[
+            "SettingsPage::title_in",
+            "SettingsPage::description_in",
+            "IndexUpgrade::progress_key",
+        ],
+    ),
+    LocalizedScope::Items(
+        "views/meeting/mod.rs",
+        &[
+            "MeetingEditKind::label_in",
+            "MenuReason::text_in",
+            "command_menu",
+        ],
+    ),
+    LocalizedScope::Items(
+        "views/settings/render.rs",
+        &[
+            "switch_with_words",
+            "switch_setting",
+            "pane_intro_in",
+            "settings_landmark_in",
+            "SettingsView::render_sidebar",
+            "SettingsView::render_page_header",
+            "SettingsView::render_narrow_back_button",
+            "SettingsView::settings_frame_title",
+        ],
+    ),
+    LocalizedScope::Items(
+        "views/settings/render_maintenance.rs",
+        &[
+            "SettingsView::render_agent_maintenance",
+            "SettingsView::agent_maintenance_feedback",
+        ],
+    ),
+    LocalizedScope::Items(
+        "views/settings/maintenance.rs",
+        &[
+            "AgentStatusSnapshot::feedback_in",
+            "AgentFailureCause::text_in",
+            "AgentFeedback::render_in",
+            "Operation::agent_working_key",
+            "Operation::agent_failed_key",
+            "agent_confirm_spec",
+        ],
+    ),
+    LocalizedScope::Items(
+        "entry.rs",
+        &[
+            "Shell::menu_refused",
+            "already_running",
+            "maintenance_started",
+            "startup_failed",
+        ],
+    ),
+    LocalizedScope::Items(
+        "menu.rs",
+        &[
+            "DockRecording::items",
+            "install_dock_menu",
+            "UpdateMenu::label_in",
+            "controls_label",
+            "pause_label",
+            "agent_label",
+            "recording_menu",
+            "status_look_in",
+            "toolbar_menu",
+            "popup_entries",
+            "unavailable_reason",
+            "show_shortcut_dialog",
+            "meeting_shortcut_rows",
+            "shortcut_rows",
+            "show_menu_refusal",
+            "command_menus",
+            "update_label",
+            "install_app_menu",
+        ],
+    ),
+    LocalizedScope::Items(
+        "ui.rs",
+        &[
+            "SidebarPlace::label_in",
+            "CommandNotice::render_texts",
+            "MainWindow::window_title_text",
+            "MainWindow::history_destination",
+            "MainWindow::nav_item",
+            "MainWindow::sidebar",
+            "MainWindow::toolbar_title",
+            "MainWindow::search_field",
+            "MainWindow::main_menu_control",
+            "MainWindow::toolbar",
+            "MainWindow::history_button",
+            "MainWindow::processing_notice",
+            "MainWindow::render",
+            "history_destination_in",
+            "StartupErrorView::render",
+            "MaintenanceView::render",
+            "already_running_text_in",
+            "AlreadyRunningView::render",
+            "open_already_running_window",
+            "open_startup_error_window",
+            "open_maintenance_window",
+        ],
+    ),
+];
 
 #[test]
 fn no_hardcoded_ui_strings_in_localized_views() {
@@ -824,6 +970,46 @@ fn localized_ast_gate_catches_hardcoded_text_and_allows_ids_and_keys() {
                     None,
                     id_ok,
                 );
+                let _fr = kit::field_row(
+                    "fr-label",
+                    i18n::t(Key::CommonClose, cx),
+                    Some(("fr-help".into(), i18n::t(Key::CommonCancel, cx).into())),
+                    false,
+                    |_| kit::design_button("fr-btn", i18n::t(Key::CommonClose, cx)),
+                    cx,
+                );
+                let _cg = ChoiceGroup::new(layout, "cg-id", i18n::t(Key::CommonClose, cx)).option(
+                    kit::radio_option(("ro-id", idx), i18n::t(Key::CommonCancel, cx)),
+                );
+                let _fh = kit::field_heading(
+                    "fh-id",
+                    i18n::t(Key::CommonClose, cx),
+                    Some(("fh-help".into(), i18n::t(Key::CommonCancel, cx).into())),
+                    |_| div(),
+                    cx,
+                );
+                let _cs = kit::ConfirmSpec::new(
+                    kit::confirm_line("cs-title", i18n::t(Key::CommonClose, cx)),
+                    "cs-body",
+                    "cs-footer",
+                    "cs-cancel",
+                    kit::confirm_line("cs-action", i18n::t(Key::CommonCancel, cx)),
+                );
+                let _sl = kit::status_line(("sl-id", idx), StatusKind::Done, i18n::t(Key::CommonClose, cx), cx);
+                let _sw = kit::status_without_wait_clock("sl-wait-id", StatusKind::Done, i18n::t(Key::CommonClose, cx), cx);
+                let _ab = kit::app_banner("ab-id", StatusKind::Done, i18n::t(Key::CommonClose, cx), "", [], cx);
+                let _cd = kit::card("cd-id", cx);
+                let _dh = kit::dialog_heading("dh-id", i18n::t(Key::CommonClose, cx));
+                let _sr = kit::start_recovery_button("sr-id", refusal, &state, cx);
+                let _dyn_id = div().id(SharedString::from(format!("sidebar-controls-{idx}-recording")));
+                let _tip = btn.tooltip_with_action(i18n::t(Key::CommonClose, cx), &Act, Some("BroScribeMain"));
+                let _ctx = window.context_stack().iter().any(|context| context.contains("Input"));
+                if event.keystroke.key == "escape" {}
+                match event.keystroke.key.as_str() {
+                    "up" | "down" | "home" | "end" | "enter" | "space" => {}
+                    _ => {}
+                }
+                let _icon = gpui::svg().path("icons/settings.svg");
                 Err(()).inspect_err(|error| tracing::warn!(%error, "shortcut warn"))?;
                 Ok(())
             }
@@ -862,6 +1048,27 @@ fn localized_ast_gate_catches_hardcoded_text_and_allows_ids_and_keys() {
                 let _bad_macro = some_unknown_macro!("Hardcoded in unknown macro");
                 let _bad_set_value = input.set_value("Hardcoded input text");
                 let _bad_dbg_arg = div().debug_selector(|| format!("ok-{}", "Hardcoded debug arg"));
+                let _bad_fr = kit::field_row(
+                    "fr-id",
+                    "Hardcoded field label",
+                    Some(("fr-help".into(), "Hardcoded help text".into())),
+                    false,
+                    |_| div(),
+                    cx,
+                );
+                let _bad_ro = kit::radio_option(("ro-id", 0), "Hardcoded radio");
+                let _bad_cg = ChoiceGroup::new(div(), "cg-id", "Hardcoded group title");
+                let _bad_cs = kit::ConfirmSpec::new(
+                    ("t", "Hardcoded confirm title"),
+                    "body",
+                    "footer",
+                    "cancel",
+                    ("a", "Hardcoded confirm action"),
+                );
+                let _bad_dh = kit::dialog_heading("dh-id", "Hardcoded dialog heading");
+                let _bad_ab = kit::app_banner("ab-id", StatusKind::Done, "Hardcoded banner title", "Hardcoded banner body", [], cx);
+                let _bad_tip = btn.tooltip_with_action("Hardcoded tooltip", &Act, Some("BroScribeMain"));
+                let _bad_id_words = div().id(SharedString::from(format!("Bad sentence {idx}")));
             }
             fn render_bad_shortcuts() {
                 group!("Hardcoded group";
@@ -988,6 +1195,44 @@ fn localized_ast_gate_catches_hardcoded_text_and_allows_ids_and_keys() {
     assert!(
         bad.iter().any(|f| f.contains("Hardcoded group")),
         "missing group! heading finding: {bad:?}"
+    );
+    assert!(
+        bad.iter().any(|f| f.contains("Hardcoded field label")),
+        "missing field_row label finding: {bad:?}"
+    );
+    assert!(
+        bad.iter().any(|f| f.contains("Hardcoded help text")),
+        "missing field_row help finding: {bad:?}"
+    );
+    assert!(
+        bad.iter().any(|f| f.contains("Hardcoded radio")),
+        "missing radio_option label finding: {bad:?}"
+    );
+    assert!(
+        bad.iter().any(|f| f.contains("Hardcoded group title")),
+        "missing ChoiceGroup::new title finding: {bad:?}"
+    );
+    assert!(
+        bad.iter().any(|f| f.contains("Hardcoded confirm title"))
+            && bad.iter().any(|f| f.contains("Hardcoded confirm action")),
+        "missing ConfirmSpec::new title/action finding: {bad:?}"
+    );
+    assert!(
+        bad.iter().any(|f| f.contains("Hardcoded dialog heading")),
+        "missing dialog_heading title finding: {bad:?}"
+    );
+    assert!(
+        bad.iter().any(|f| f.contains("Hardcoded banner title"))
+            && bad.iter().any(|f| f.contains("Hardcoded banner body")),
+        "missing app_banner title/body finding: {bad:?}"
+    );
+    assert!(
+        bad.iter().any(|f| f.contains("Hardcoded tooltip")),
+        "missing tooltip_with_action text finding: {bad:?}"
+    );
+    assert!(
+        bad.iter().any(|f| f.contains("Bad sentence")),
+        "missing whitespace format ID finding: {bad:?}"
     );
     assert!(
         bad.iter().any(|f| f.contains("Hardcoded shortcut")),
@@ -1151,6 +1396,7 @@ impl<'a> HardcodedUiVisitor<'a> {
 
     fn is_always_allowed_literal(value: &str) -> bool {
         matches!(value, "BroScribe" | " - BroScribe" | " — BroScribe")
+            || matches!(value.trim(), "- BroScribe" | "— BroScribe")
             || !value.chars().any(char::is_alphabetic)
     }
 
@@ -1163,6 +1409,12 @@ impl<'a> HardcodedUiVisitor<'a> {
     fn visit_allowlisted_string_expr(&mut self, expr: &Expr) {
         match expr {
             Expr::Lit(lit) if matches!(lit.lit, Lit::Str(_)) => {}
+            Expr::Tuple(tuple) if !tuple.elems.is_empty() => {
+                self.visit_allowlisted_string_expr(&tuple.elems[0]);
+                for elem in tuple.elems.iter().skip(1) {
+                    self.visit_expr(elem);
+                }
+            }
             Expr::Reference(r) => self.visit_allowlisted_string_expr(&r.expr),
             Expr::Paren(p) => self.visit_allowlisted_string_expr(&p.expr),
             Expr::MethodCall(call)
@@ -1178,9 +1430,17 @@ impl<'a> HardcodedUiVisitor<'a> {
                 self.visit_allowlisted_string_expr(&call.args[0]);
             }
             Expr::Call(call)
-                if path_last(&call.func).as_deref() == Some("Some") && call.args.len() == 1 =>
+                if matches!(
+                    path_tail_two(&call.func).as_deref(),
+                    Some("Some" | "SharedString::from" | "SharedString::new")
+                ) || path_last(&call.func).as_deref() == Some("Some")
+                    && call.args.len() == 1 =>
             {
-                self.visit_allowlisted_string_expr(&call.args[0]);
+                if call.args.len() == 1 {
+                    self.visit_allowlisted_string_expr(&call.args[0]);
+                } else {
+                    self.visit_expr_call(call);
+                }
             }
             Expr::If(if_expr) => {
                 self.visit_expr(&if_expr.cond);
@@ -1203,6 +1463,13 @@ impl<'a> HardcodedUiVisitor<'a> {
                 {
                     for (idx, arg) in args.iter().enumerate() {
                         if idx == 0 {
+                            if let Expr::Lit(lit) = arg
+                                && let Lit::Str(s) = &lit.lit
+                                && !s.value().contains(char::is_whitespace)
+                            {
+                                continue;
+                            }
+                            self.visit_expr(arg);
                             continue;
                         }
                         self.visit_expr(arg);
@@ -1282,6 +1549,7 @@ impl<'a> HardcodedUiVisitor<'a> {
                         | "cfg"
                         | "matches"
                         | "macro_rules"
+                        | "actions"
                 )
             )
         {
@@ -1445,6 +1713,27 @@ fn pat_ident_name(pat: &Pat) -> Option<String> {
     }
 }
 
+fn expr_is_keystroke_key(expr: &Expr) -> bool {
+    match expr {
+        Expr::MethodCall(call) if call.method == "as_str" && call.args.is_empty() => {
+            expr_is_keystroke_key(&call.receiver)
+        }
+        Expr::Field(field) => {
+            matches!(&field.member, syn::Member::Named(id) if id == "key")
+                && matches!(
+                    &*field.base,
+                    Expr::Field(inner)
+                        if matches!(&inner.member, syn::Member::Named(id) if id == "keystroke")
+                )
+        }
+        _ => false,
+    }
+}
+
+fn is_str_literal(expr: &Expr) -> bool {
+    matches!(expr, Expr::Lit(lit) if matches!(lit.lit, Lit::Str(_)))
+}
+
 impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
     fn visit_attribute(&mut self, _: &'ast syn::Attribute) {}
 
@@ -1470,6 +1759,15 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
             _ => None,
         };
         if attrs.is_some_and(|a| test_only(a)) {
+            return;
+        }
+        if self.path == "ui/keymap.rs"
+            && let Item::Const(c) = item
+            && matches!(
+                c.ident.to_string().as_str(),
+                "STARTUP_ERROR" | "TRANSIENT_EDITORS" | "CANCELABLE_SURFACE"
+            )
+        {
             return;
         }
         visit::visit_item(self, item);
@@ -1570,6 +1868,34 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
         }
     }
 
+    fn visit_expr_match(&mut self, expr: &'ast syn::ExprMatch) {
+        if expr_is_keystroke_key(&expr.expr) {
+            self.visit_expr(&expr.expr);
+            for arm in &expr.arms {
+                if let Some((_, guard)) = &arm.guard {
+                    self.visit_expr(guard);
+                }
+                self.visit_expr(&arm.body);
+            }
+            return;
+        }
+        visit::visit_expr_match(self, expr);
+    }
+
+    fn visit_expr_binary(&mut self, expr: &'ast syn::ExprBinary) {
+        if matches!(expr.op, syn::BinOp::Eq(_) | syn::BinOp::Ne(_)) {
+            if expr_is_keystroke_key(&expr.left) && is_str_literal(&expr.right) {
+                self.visit_expr(&expr.left);
+                return;
+            }
+            if expr_is_keystroke_key(&expr.right) && is_str_literal(&expr.left) {
+                self.visit_expr(&expr.right);
+                return;
+            }
+        }
+        visit::visit_expr_binary(self, expr);
+    }
+
     fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
         self.visit_expr(&call.receiver);
         let method = call.method.to_string();
@@ -1585,15 +1911,28 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                 | "arg"
                 | "args"
                 | "env"
+                | "expect"
         ) || (matches!(method.as_str(), "contains" | "insert" | "remove")
             && receiver_looks_like_saving(&call.receiver))
+            || (method == "contains"
+                && path_last(&call.receiver)
+                    .is_some_and(|ident| matches!(ident.as_str(), "context" | "ctx")))
             || (method == "join" && receiver_looks_like_path(&call.receiver));
         let allow_arg1 = method == "binding_for";
+        let allow_arg2 = method == "tooltip_with_action";
+        let allow_icon_path = method == "path"
+            && matches!(
+                call.args.first(),
+                Some(Expr::Lit(lit)) if matches!(&lit.lit, Lit::Str(s) if s.value().starts_with("icons/"))
+            );
 
         for (idx, arg) in call.args.iter().enumerate() {
             if idx == 0 && method == "debug_selector" {
                 self.visit_allowlisted_debug_selector(arg);
-            } else if (idx == 0 && allow_arg0) || (idx == 1 && allow_arg1) {
+            } else if (idx == 0 && (allow_arg0 || allow_icon_path))
+                || (idx == 1 && allow_arg1)
+                || (idx == 2 && allow_arg2)
+            {
                 self.visit_allowlisted_string_expr(arg);
             } else {
                 self.visit_expr(arg);
@@ -1605,6 +1944,16 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
         self.visit_expr(&call.func);
         let last = path_last(&call.func);
         let tail = path_tail_two(&call.func);
+
+        if self.path == "menu.rs"
+            && last.as_deref() == Some("keys")
+            && call.args.len() == 1
+            && let Expr::Reference(r) = &call.args[0]
+            && let Expr::Array(arr) = &*r.expr
+            && arr.elems.iter().all(is_str_literal)
+        {
+            return;
+        }
 
         if self.path == "menu.rs"
             && tail.as_deref() == Some("Menu::new")
@@ -1623,6 +1972,28 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                     self.visit_allowlisted_string_expr(arg);
                 } else if idx == 3
                     && let Expr::Tuple(tuple) = arg
+                    && tuple.elems.len() >= 2
+                {
+                    self.visit_allowlisted_string_expr(&tuple.elems[0]);
+                    for elem in tuple.elems.iter().skip(1) {
+                        self.visit_expr(elem);
+                    }
+                } else {
+                    self.visit_expr(arg);
+                }
+            }
+            return;
+        }
+
+        if matches!(last.as_deref(), Some("field_row" | "field_heading")) {
+            for (idx, arg) in call.args.iter().enumerate() {
+                if idx == 0 {
+                    self.visit_allowlisted_string_expr(arg);
+                } else if idx == 2
+                    && let Expr::Call(some_call) = arg
+                    && path_last(&some_call.func).as_deref() == Some("Some")
+                    && some_call.args.len() == 1
+                    && let Expr::Tuple(tuple) = &some_call.args[0]
                     && tuple.elems.len() >= 2
                 {
                     self.visit_allowlisted_string_expr(&tuple.elems[0]);
@@ -1656,8 +2027,13 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
             if tail.as_deref() == Some("KeyBinding::new") {
                 return idx == 0 || idx == 2;
             }
-            if tail.as_deref() == Some("Kbd::binding_for_action") {
+            if tail.as_deref() == Some("Kbd::binding_for_action")
+                || tail.as_deref() == Some("ChoiceGroup::new")
+            {
                 return idx == 1;
+            }
+            if tail.as_deref() == Some("ConfirmSpec::new") {
+                return matches!(idx, 1..=3);
             }
             idx == 0
                 && (matches!(
@@ -1669,6 +2045,22 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                             | "disclosure"
                             | "text_line"
                             | "banner"
+                            | "title"
+                            | "muted"
+                            | "status_line"
+                            | "status_line_role"
+                            | "status_without_wait_clock"
+                            | "start_recovery_button"
+                            | "dialog_heading"
+                            | "app_banner"
+                            | "card"
+                            | "design_button"
+                            | "confirm_line"
+                            | "radio_option"
+                            | "scroll_y"
+                            | "scroll_x"
+                            | "scroll_both"
+                            | "a11y_host"
                             | "var"
                             | "var_os"
                     )
@@ -1677,6 +2069,9 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                     Some(
                         "Switch::new"
                             | "Picker::new"
+                            | "Button::new"
+                            | "OptionItem::new"
+                            | "MenuItemSpec::new"
                             | "Command::new"
                             | "Path::new"
                             | "PathBuf::from"
