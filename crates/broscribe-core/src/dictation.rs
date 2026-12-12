@@ -170,7 +170,10 @@ impl DictationStore {
             .map_err(|error| Error::Schema(format!("{}: {error}", path.display())))?;
         let mut ids = HashSet::new();
         for entry in &entries {
-            entry.validate()?;
+            entry.validate().map_err(|error| match error {
+                Error::Schema(_) => error,
+                other => Error::Schema(format!("{}: {other}", path.display())),
+            })?;
             if !ids.insert(&entry.id) {
                 return Err(Error::Schema("Duplicate dictation ID in Recents".into()));
             }
@@ -237,7 +240,9 @@ impl DictationStore {
             write_private(&path, wav)?;
         }
         self.save(&entries)?;
-        self.delete_files(cleanup)?;
+        if let Err(error) = self.delete_files(cleanup) {
+            tracing::warn!(%error, "dictation audio cleanup left an orphan after commit");
+        }
         Ok(entry)
     }
 
@@ -610,9 +615,17 @@ fn strip_pause_markers(mut suffix: &str) -> &str {
     }
 }
 
-fn ends_sentence(text: &str) -> bool {
-    let end = text.trim_end_matches(['"', '\'', ')', ']', '}', '”', '’', '»']);
-    end.ends_with(['!', '?']) || (end.ends_with('.') && !end.ends_with("..."))
+fn is_closing_punct(c: char) -> bool {
+    matches!(c, '"' | '\'' | '”' | '’' | '»' | ')' | ']' | '}')
+}
+
+fn update_sentence_end(current: bool, appended: &str) -> bool {
+    let trimmed = appended.trim_end_matches(is_closing_punct);
+    if trimmed.is_empty() {
+        current
+    } else {
+        trimmed.ends_with(['!', '?']) || (trimmed.ends_with('.') && !trimmed.ends_with("..."))
+    }
 }
 
 /// Remove unambiguous spoken fillers and immediate single-word stutters.
@@ -631,6 +644,7 @@ fn clean_dictation_line(text: &str, language: Option<&str>) -> String {
     let mut cleaned = String::with_capacity(text.len());
     let mut previous: Option<(String, bool)> = None;
     let mut capitalize = true;
+    let mut sentence_end = false;
 
     for chunk in text.split_whitespace() {
         let rest = chunk.trim_start_matches(|c| !is_word(c));
@@ -669,7 +683,9 @@ fn clean_dictation_line(text: &str, language: Option<&str>) -> String {
                         }
                     }
                     cleaned.push_str(kept_suffix);
-                    if ends_sentence(&cleaned) {
+                    sentence_end = update_sentence_end(sentence_end, kept_suffix);
+                    previous = None;
+                    if sentence_end {
                         capitalize = true;
                     }
                 }
@@ -692,6 +708,7 @@ fn clean_dictation_line(text: &str, language: Option<&str>) -> String {
             .is_some_and(|(prev, prev_title)| prev == &lower && !(is_title_case && *prev_title));
         if single_word && prefix.is_empty() && !repeatable && same_word {
             cleaned.push_str(suffix);
+            sentence_end = update_sentence_end(sentence_end, suffix);
         } else {
             if !cleaned.is_empty()
                 && !chunk.starts_with([',', '.', '!', '?', ':', ';', ')', ']', '}', '”', '»', '…'])
@@ -710,11 +727,14 @@ fn clean_dictation_line(text: &str, language: Option<&str>) -> String {
                 cleaned.push_str(word);
             }
             cleaned.push_str(suffix);
+            sentence_end = update_sentence_end(sentence_end, prefix);
+            sentence_end = update_sentence_end(sentence_end, word);
+            sentence_end = update_sentence_end(sentence_end, suffix);
         }
         if !word.is_empty() {
             capitalize = false;
         }
-        if ends_sentence(&cleaned) {
+        if sentence_end {
             capitalize = true;
         }
         previous = (single_word && prefix.is_empty() && suffix.is_empty())
@@ -923,6 +943,10 @@ mod tests {
             (
                 "future_schema",
                 br#"[{"schema_version":99,"id":"d-0123456789abcdef","created_at":"2026-12-01T12:00:00+01:00","target_app":null,"text":"Future.","original_text":null,"source_language":"en","target_language":null,"ai_rewritten":false,"audio_file":"d-0123456789abcdef.wav","audio_expires_at":null,"outcome":{"kind":"pasted"}}]"#,
+            ),
+            (
+                "invalid_audio_file",
+                br#"[{"schema_version":1,"id":"d-0123456789abcdef","created_at":"2026-12-01T12:00:00+01:00","target_app":null,"text":"Bad audio.","original_text":null,"source_language":"en","target_language":null,"ai_rewritten":false,"audio_file":"wrong.wav","audio_expires_at":null,"outcome":{"kind":"pasted"}}]"#,
             ),
         ] {
             let dir = tempfile::tempdir().unwrap();
@@ -1272,6 +1296,10 @@ mod tests {
                 "Well (this) works.",
             ),
             ("  uh, um ", Some("en"), ""),
+            ("Go um. Go now.", Some("en"), "Go. Go now."),
+            ("go um go", Some("en"), "Go"),
+            ("Wait um? wait", Some("en"), "Wait? Wait"),
+            ("Hello.\" ) next", Some("en"), "Hello.\") Next"),
         ] {
             assert_eq!(clean_dictation_text(text, language), expected, "{text}");
         }
