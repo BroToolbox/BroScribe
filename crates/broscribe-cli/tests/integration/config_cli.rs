@@ -849,3 +849,94 @@ fn parity_about_exposes_the_same_notices_file_as_the_app() {
     assert_eq!(code, 0);
     assert_eq!(value["third_party_notices_path"], notices.to_str().unwrap());
 }
+
+#[test]
+fn app_language_defaults_persists_with_json_preserves_unknown_and_honours_maintenance() {
+    let dir = tempfile::tempdir().unwrap();
+    let deps = fixture(dir.path());
+
+    let (code, initial, _) = command(&deps, &["settings", "app-language"]);
+    assert_eq!(code, 0);
+    assert_eq!(initial, json!({"language": "system"}));
+
+    for tag in ["en-US", "pt-BR", "fr-FR", "system"] {
+        let (code, saved, _) = command(&deps, &["settings", "app-language", tag]);
+        assert_eq!(code, 0, "{saved}");
+        assert_eq!(saved, json!({"language": tag}));
+        let (_, read, _) = command(&deps, &["settings", "app-language"]);
+        assert_eq!(read, json!({"language": tag}));
+    }
+
+    for bad in ["de-DE", "en-us"] {
+        let argv = ["broscribe", "settings", "app-language", bad]
+            .into_iter()
+            .map(OsString::from)
+            .collect();
+        let (mut out, mut err) = (vec![], vec![]);
+        let code = run_isolated(argv, &deps, &mut out, &mut err);
+        assert_ne!(code, 0, "expected {bad:?} to be rejected by clap");
+    }
+
+    let data = broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None)
+        .unwrap()
+        .data_dir;
+    std::fs::write(Config::path(&data), "[app]\nlanguage = \"de-DE\"\n").unwrap();
+    let (code, unknown, _) = command(&deps, &["settings", "app-language"]);
+    assert_eq!(code, 0);
+    assert_eq!(unknown, json!({"language": "system", "stored": "de-DE"}));
+
+    // Escapes control bytes in human output while preserving the raw tag in JSON.
+    std::fs::write(
+        Config::path(&data),
+        "[app]\nlanguage = \"de-DE\\n\\u001b[31m\"\n",
+    )
+    .unwrap();
+    let (code, unknown_ctrl, _) = command(&deps, &["settings", "app-language"]);
+    assert_eq!(code, 0);
+    assert_eq!(
+        unknown_ctrl,
+        json!({"language": "system", "stored": "de-DE\n\u{1b}[31m"})
+    );
+    let plain_argv = ["broscribe", "settings", "app-language"]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+    let (mut plain_out, mut plain_err) = (vec![], vec![]);
+    let plain_code = run_isolated(plain_argv, &deps, &mut plain_out, &mut plain_err);
+    assert_eq!(plain_code, 0);
+    assert_eq!(
+        String::from_utf8(plain_out).unwrap(),
+        "App language: system (unrecognized stored value: de-DE\\n\\u{1b}[31m)\n"
+    );
+    assert!(plain_err.is_empty());
+
+    let (code, _, _) = command(&deps, &["settings", "theme", "dark"]);
+    assert_eq!(code, 0);
+    let (_, still_unknown, _) = command(&deps, &["settings", "app-language"]);
+    assert_eq!(
+        still_unknown,
+        json!({"language": "system", "stored": "de-DE\n\u{1b}[31m"})
+    );
+
+    let (code, _, _) = command(&deps, &["maintenance", "enable"]);
+    assert_eq!(code, 0);
+    let (code, denied, _) = command(&deps, &["settings", "app-language", "pt-BR"]);
+    assert_eq!(code, 1);
+    assert_eq!(denied["error"]["code"], "maintenance");
+    let (code, _, _) = command(&deps, &["maintenance", "disable"]);
+    assert_eq!(code, 0);
+
+    let (code, overwritten, _) = command(&deps, &["settings", "app-language", "pt-BR"]);
+    assert_eq!(code, 0);
+    assert_eq!(overwritten, json!({"language": "pt-BR"}));
+
+    let plain_set_argv = ["broscribe", "settings", "app-language"]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+    let (mut set_out, mut set_err) = (vec![], vec![]);
+    let set_code = run_isolated(plain_set_argv, &deps, &mut set_out, &mut set_err);
+    assert_eq!(set_code, 0);
+    assert_eq!(String::from_utf8(set_out).unwrap(), "App language: pt-BR\n");
+    assert!(set_err.is_empty());
+}

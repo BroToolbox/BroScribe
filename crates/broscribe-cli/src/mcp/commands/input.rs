@@ -736,6 +736,13 @@ pub(super) struct ThemeInput {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub(super) struct AppLanguageInput {
+    /// App UI language (`system`, `en-US`, `pt-BR` or `fr-FR`).
+    pub(super) language: AppLanguageArg,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub(super) struct GroupingInput {
     pub(super) preset: GroupingPreset,
 }

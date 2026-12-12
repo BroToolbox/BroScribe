@@ -21,11 +21,12 @@ use std::path::PathBuf;
 use broscribe_core::{
     MeetingId,
     config::{
-        AppConfig, AppearanceConfig, AudioCheckChoice, AudioConfig, AudioSetupOverride, AutoEnrich,
-        CONFIG_STALE, Config, DetectConfig, EnrichmentConfig, ExportConfig, IdentityCheckConfig,
-        LiveConfig, McpConfig, PanelConfig, Profile, ProviderConfig, ReadingSize, Retention,
-        SetupProgress, SpeakerGrouping, SpeakerGroupingPreset, SpeakerNaming, SpeakerNamingPreset,
-        TemplatesConfig, ThemeChoice, Thresholds, UpdateSettings,
+        AppConfig, AppLanguage, AppearanceConfig, AudioCheckChoice, AudioConfig,
+        AudioSetupOverride, AutoEnrich, CONFIG_STALE, Config, DetectConfig, EnrichmentConfig,
+        ExportConfig, IdentityCheckConfig, LiveConfig, Locale, McpConfig, PanelConfig, Profile,
+        ProviderConfig, ReadingSize, Retention, SetupProgress, SpeakerGrouping,
+        SpeakerGroupingPreset, SpeakerNaming, SpeakerNamingPreset, TemplatesConfig, ThemeChoice,
+        Thresholds, UpdateSettings,
     },
     maintenance::{ModeLease, PROFILE_MARKER, profile_id, profile_storage},
     schema::{Handling, Meeting, SCHEMA_VERSION, migrate_meeting},
@@ -156,6 +157,13 @@ fn valid_config_strategy() -> impl Strategy<Value = Config> {
             Just(SpeakerNamingPreset::Conservative),
             Just(SpeakerNamingPreset::Custom),
         ],
+        prop_oneof![
+            Just(AppLanguage::System),
+            Just(AppLanguage::Fixed(Locale::EnUs)),
+            Just(AppLanguage::Fixed(Locale::PtBr)),
+            Just(AppLanguage::Fixed(Locale::FrFr)),
+            Just(AppLanguage::Unknown("de-DE".into())),
+        ],
     );
     (basic, extra).prop_map(
         |(
@@ -182,6 +190,7 @@ fn valid_config_strategy() -> impl Strategy<Value = Config> {
                 custom_thresholds,
                 grouping_preset,
                 naming_preset,
+                app_language,
             ),
         )| {
             let mut cfg = Config::default();
@@ -247,6 +256,7 @@ fn valid_config_strategy() -> impl Strategy<Value = Config> {
                 open_at_login,
                 show_status_item,
                 hide_controls_from_screen_sharing: hide_controls,
+                language: app_language,
             };
             cfg.panel = PanelConfig {
                 compact: panel_compact,

@@ -429,6 +429,11 @@ pub trait SystemInfo: Send + Sync {
         None
     }
 
+    /// Preferred UI locale tags in OS preference order (BCP-47, e.g. `["pt-BR", "en-US"]`).
+    fn preferred_locales(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// CPU / chip name, e.g. `Apple M2 Pro`; empty when unknown.
     fn chip(&self) -> String;
     /// Physical memory in bytes; 0 when unknown.
@@ -455,6 +460,68 @@ pub struct ProcessUsage {
 /// Measures the calling process (bench workers report their own peak memory).
 pub trait ResourceUsage: Send + Sync {
     fn self_usage(&self) -> Result<ProcessUsage>;
+}
+
+/// Parses POSIX locale variables (`LC_ALL`, `LC_MESSAGES`, `LANG`, `LANGUAGE`)
+/// in GNU gettext preference order, returning normalized BCP-47-like tags.
+pub fn parse_posix_locales(
+    lc_all: Option<&str>,
+    lc_messages: Option<&str>,
+    lang: Option<&str>,
+    language: Option<&str>,
+) -> Vec<String> {
+    use broscribe_core::config::{is_posix_c_locale, normalize_locale_tag};
+
+    // An absent base locale defaults to POSIX `C`, which also ignores `LANGUAGE`.
+    let Some(effective) = [lc_all, lc_messages, lang]
+        .into_iter()
+        .flatten()
+        .find_map(normalize_locale_tag)
+    else {
+        return Vec::new();
+    };
+    if is_posix_c_locale(&effective) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut push_unique = |tag: String| {
+        if !out
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(&tag))
+        {
+            out.push(tag);
+        }
+    };
+    if let Some(language_list) = language {
+        let mut saw_entry = false;
+        for entry in language_list.split(':') {
+            let Some(normalized) = normalize_locale_tag(entry) else {
+                continue;
+            };
+            saw_entry = true;
+            if is_posix_c_locale(&normalized) {
+                return out;
+            }
+            push_unique(normalized);
+        }
+        if saw_entry {
+            return out;
+        }
+    }
+    push_unique(effective);
+    out
+}
+
+/// Parses a double-NUL-terminated `GetUserPreferredUILanguages(MUI_LANGUAGE_NAME)`
+/// UTF-16 buffer into ordered BCP-47 tags.
+pub fn parse_windows_mui_languages(buf: &[u16]) -> Vec<String> {
+    buf.split(|&unit| unit == 0)
+        .take_while(|slice| !slice.is_empty())
+        .filter_map(|slice| {
+            let tag = String::from_utf16_lossy(slice).trim().to_owned();
+            (!tag.is_empty()).then_some(tag)
+        })
+        .collect()
 }
 
 /// Test double for [`ResourceUsage`]: returns a fixed value, or an error
@@ -514,5 +581,80 @@ mod tests {
         ] {
             assert!(check_web_url(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn posix_locale_parser_respects_gettext_precedence() {
+        assert_eq!(
+            parse_posix_locales(
+                Some("fr_CA.UTF-8"),
+                Some("pt_BR.UTF-8"),
+                Some("en_US.UTF-8"),
+                None,
+            ),
+            vec!["fr-CA"]
+        );
+        assert_eq!(
+            parse_posix_locales(
+                Some("C.UTF-8"),
+                Some("pt_BR.UTF-8"),
+                Some("en_US.UTF-8"),
+                Some("fr_FR:en_US"),
+            ),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            parse_posix_locales(None, None, Some("POSIX"), Some("pt_BR")),
+            Vec::<String>::new()
+        );
+        // When no base locale variable is set, the default C locale ignores `LANGUAGE`.
+        assert_eq!(
+            parse_posix_locales(None, None, None, Some("fr_FR")),
+            Vec::<String>::new()
+        );
+        // A non-empty `LANGUAGE` list is the complete preference list and does not append `LANG`.
+        assert_eq!(
+            parse_posix_locales(None, None, Some("fr_FR.UTF-8"), Some("de_DE")),
+            vec!["de-DE"]
+        );
+        assert_eq!(
+            parse_posix_locales(
+                None,
+                Some("fr_FR@euro"),
+                Some("en_US.UTF-8"),
+                Some("pt_BR.UTF-8:fr_FR:pt-BR"),
+            ),
+            vec!["pt-BR", "fr-FR"]
+        );
+        // A `C` or `POSIX` item inside `LANGUAGE` halts further entries.
+        assert_eq!(
+            parse_posix_locales(None, None, Some("fr_FR.UTF-8"), Some("pt_BR:C:en_US")),
+            vec!["pt-BR"]
+        );
+        assert_eq!(
+            parse_posix_locales(None, None, Some("fr_FR.UTF-8"), Some("C:en_US")),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            parse_posix_locales(None, None, Some("de_DE.UTF-8"), Some("en_GB.UTF-8::fr_FR"),),
+            vec!["en-GB", "fr-FR"]
+        );
+        // An empty `LANGUAGE` value falls back to the base locale.
+        assert_eq!(
+            parse_posix_locales(None, None, Some("fr_FR.UTF-8"), Some("")),
+            vec!["fr-FR"]
+        );
+    }
+
+    #[test]
+    fn windows_mui_language_buffer_parses_double_nul_strings() {
+        let mut buf: Vec<u16> = "pt-BR".encode_utf16().collect();
+        buf.push(0);
+        buf.extend("en-US".encode_utf16());
+        buf.push(0);
+        buf.push(0);
+        assert_eq!(parse_windows_mui_languages(&buf), vec!["pt-BR", "en-US"]);
+        assert_eq!(parse_windows_mui_languages(&[0, 0]), Vec::<String>::new());
+        assert_eq!(parse_windows_mui_languages(&[]), Vec::<String>::new());
     }
 }

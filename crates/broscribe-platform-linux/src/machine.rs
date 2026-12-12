@@ -159,6 +159,15 @@ impl ProcessProbe for LinuxProcessProbe {
 #[derive(Default)]
 pub struct LinuxSystemInfo;
 impl SystemInfo for LinuxSystemInfo {
+    fn preferred_locales(&self) -> Vec<String> {
+        broscribe_platform::system::parse_posix_locales(
+            std::env::var("LC_ALL").ok().as_deref(),
+            std::env::var("LC_MESSAGES").ok().as_deref(),
+            std::env::var("LANG").ok().as_deref(),
+            std::env::var("LANGUAGE").ok().as_deref(),
+        )
+    }
+
     fn application_installed(&self, identities: &[String]) -> Option<bool> {
         use std::os::unix::fs::PermissionsExt as _;
         let paths = std::env::var_os("PATH").unwrap_or_default();

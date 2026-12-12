@@ -55,6 +55,34 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: SettingsCmd) -> Result<()> {
                 writeln!(out, "Appearance: {theme}")
             })
         }
+        SettingsCmd::AppLanguage { value } => {
+            let config = if let Some(value) = value {
+                Config::update(ctx.data_dir(), |config| {
+                    ctx.check_request_cancelled()?;
+                    config.app.language = value.into();
+                    Ok(())
+                })?
+                .0
+            } else {
+                ctx.config()?
+            };
+            let language = config.app.language.as_canonical_str();
+            let stored = config.app.language.unknown_stored();
+            let payload = match stored {
+                Some(raw) => json!({ "language": language, "stored": raw }),
+                None => json!({ "language": language }),
+            };
+            ctx.emit(payload, |out| match stored {
+                Some(raw) => {
+                    writeln!(
+                        out,
+                        "App language: {language} (unrecognized stored value: {})",
+                        raw.escape_debug()
+                    )
+                }
+                None => writeln!(out, "App language: {language}"),
+            })
+        }
         SettingsCmd::SpeakerGrouping { preset } => speaker_grouping(ctx, preset),
         SettingsCmd::SpeakerNaming {
             expected_model,

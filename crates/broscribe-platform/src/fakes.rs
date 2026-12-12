@@ -606,6 +606,8 @@ pub struct FakeSystemInfo {
     pub cpu_cores: usize,
     /// Known application aliases. `None` models unavailable discovery.
     pub installed_applications: Option<HashSet<String>>,
+    /// Ordered preferred locale tags reported by [`SystemInfo::preferred_locales`].
+    pub preferred_locales: Vec<String>,
 }
 
 impl Default for FakeSystemInfo {
@@ -616,6 +618,7 @@ impl Default for FakeSystemInfo {
             free_disk_bytes: 100 << 30,
             cpu_cores: 10,
             installed_applications: None,
+            preferred_locales: Vec::new(),
         }
     }
 }
@@ -627,6 +630,10 @@ impl SystemInfo for FakeSystemInfo {
                 .iter()
                 .any(|identity| installed.contains(identity))
         })
+    }
+
+    fn preferred_locales(&self) -> Vec<String> {
+        self.preferred_locales.clone()
     }
 
     fn chip(&self) -> String {

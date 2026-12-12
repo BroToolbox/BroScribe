@@ -850,6 +850,21 @@ impl Server {
     }
 
     #[tool(
+        description = "Read app UI language (`system`, `en-US`, `pt-BR` or `fr-FR`; includes `stored` when unrecognized).",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn get_app_language(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
+        self.command_read(
+            &ctx,
+            Command::Settings {
+                action: SettingsCmd::AppLanguage { value: None },
+            },
+            None,
+        )
+        .await
+    }
+
+    #[tool(
         description = "Read grouping thresholds for the active speaker model.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
