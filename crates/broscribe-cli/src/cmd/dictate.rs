@@ -11,7 +11,7 @@ use broscribe_ipc::Call;
 use broscribe_ipc::dictation::{
     DictationEvent, DictationRecentsPage, DictationStart, DictationStarted, MAX_CAPTURE_SECONDS,
 };
-use broscribe_platform_native::ipc::Client;
+use broscribe_platform_native::ipc::{CallError, Client};
 use serde_json::Value;
 
 use crate::Ctx;
@@ -78,13 +78,24 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: DictateCmd) -> Result<()> {
     })
 }
 
-/// Reap the old worker before modifying model files or their configured selection.
+/// Reap the current worker, tolerating agents that predate dictation.
 pub(super) fn unload_for_model_change(data_dir: &std::path::Path) -> Result<()> {
     let Some(mut client) = connect(data_dir, Duration::from_secs(5))? else {
         return Ok(());
     };
-    client.call(Call::DictationUnload).map_err(call_error)?;
-    Ok(())
+    match client.call(Call::DictationUnload) {
+        Ok(_) => Ok(()),
+        Err(CallError::Remote(error)) if unload_unsupported(&error) => Ok(()),
+        Err(error) => Err(call_error(error)),
+    }
+}
+
+fn unload_unsupported(error: &broscribe_ipc::IpcError) -> bool {
+    matches!(error.code.as_str(), "unknown_method" | "unsupported_method")
+        || (error.code == broscribe_ipc::IpcError::INVALID_REQUEST
+            && error
+                .message
+                .starts_with("unknown variant `dictation.unload`"))
 }
 
 fn start(
@@ -116,7 +127,11 @@ fn start(
     let finish_at = duration
         .filter(|&seconds| seconds < MAX_CAPTURE_SECONDS)
         .map(|seconds| began + Duration::from_secs(seconds));
-    let deadline = began + Duration::from_secs(duration.unwrap_or(MAX_CAPTURE_SECONDS) + 180);
+    // Finishing can wait for an outstanding warmup or partial, recognition,
+    // and then translation or rewrite. Leave room for the IPC transitions.
+    let processing_budget = Duration::from_secs(120 + 180 + 180 + 20);
+    let deadline =
+        began + Duration::from_secs(duration.unwrap_or(MAX_CAPTURE_SECONDS)) + processing_budget;
     let mut processing = false;
     loop {
         let now = Instant::now();
@@ -200,4 +215,32 @@ fn value(entry: &DictationEntry) -> Result<Value> {
 
 fn from_value<T: serde::de::DeserializeOwned>(value: Value) -> Result<T> {
     serde_json::from_value(value).map_err(|_| Error::Internal("invalid dictation response".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use broscribe_ipc::IpcError;
+
+    #[test]
+    fn unload_accepts_only_old_agents_that_lack_the_method() {
+        for error in [
+            IpcError::new("unknown_method", "unsupported"),
+            IpcError::new("unsupported_method", "unsupported"),
+            IpcError::new(
+                IpcError::INVALID_REQUEST,
+                "unknown variant `dictation.unload`, expected a known method",
+            ),
+        ] {
+            assert!(unload_unsupported(&error));
+        }
+        assert!(!unload_unsupported(&IpcError::new(
+            IpcError::INVALID_REQUEST,
+            "malformed request"
+        )));
+        assert!(!unload_unsupported(&IpcError::new(
+            IpcError::BUSY,
+            "worker is busy"
+        )));
+    }
 }

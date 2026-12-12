@@ -36,9 +36,28 @@ pub fn parse_json_text(text: &str) -> Option<Value> {
     None
 }
 
+/// Dictation accepts one complete object with exactly one text field.
+pub(super) fn parse_dictation_text(text: &str) -> Option<Value> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Reply {
+        text: String,
+    }
+    let reply = serde_json::from_str::<Reply>(text).ok()?;
+    // Serde can decode structs from array representations, but the protocol
+    // requires an object.
+    text.trim_start()
+        .starts_with('{')
+        .then(|| serde_json::json!({"text": reply.text}))
+}
+
 /// The reply inside a CLI's JSON envelope: the first of `keys` holding an
 /// object (or a string that parses as JSON); with no keys, the whole value.
-pub fn unwrap_envelope(envelope: Value, keys: &[String]) -> Result<Value, String> {
+pub fn unwrap_envelope(
+    envelope: Value,
+    keys: &[String],
+    parse: fn(&str) -> Option<Value>,
+) -> Result<Value, String> {
     if keys.is_empty() {
         return Ok(envelope);
     }
@@ -49,7 +68,7 @@ pub fn unwrap_envelope(envelope: Value, keys: &[String]) -> Result<Value, String
         match map.remove(key) {
             Some(v @ Value::Object(_)) => return Ok(v),
             Some(Value::String(s)) => {
-                if let Some(v) = parse_json_text(&s) {
+                if let Some(v) = parse(&s) {
                     return Ok(v);
                 }
             }
@@ -214,12 +233,18 @@ mod tests {
     fn unwraps_envelopes() {
         let keys = vec!["structured_output".to_string(), "result".to_string()];
         let env = json!({"type":"result","structured_output":{"x":1},"result":"ignored"});
-        assert_eq!(unwrap_envelope(env, &keys).unwrap(), json!({"x":1}));
-        let env = json!({"type":"result","result":"```json\n{\"x\":2}\n```"});
-        assert_eq!(unwrap_envelope(env, &keys).unwrap(), json!({"x":2}));
-        assert!(unwrap_envelope(json!({"result":"plain words"}), &keys).is_err());
         assert_eq!(
-            unwrap_envelope(json!({"y":1}), &[]).unwrap(),
+            unwrap_envelope(env, &keys, parse_json_text).unwrap(),
+            json!({"x":1})
+        );
+        let env = json!({"type":"result","result":"```json\n{\"x\":2}\n```"});
+        assert_eq!(
+            unwrap_envelope(env, &keys, parse_json_text).unwrap(),
+            json!({"x":2})
+        );
+        assert!(unwrap_envelope(json!({"result":"plain words"}), &keys, parse_json_text).is_err());
+        assert_eq!(
+            unwrap_envelope(json!({"y":1}), &[], parse_json_text).unwrap(),
             json!({"y":1})
         );
     }

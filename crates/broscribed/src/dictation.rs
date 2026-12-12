@@ -1,5 +1,6 @@
 //! Dictation has its own capture lease and worker. The session mutex fences
-//! admission against meeting starts and holds, before this manager's mutex.
+//! admission against meeting starts and holds. It may take the short-lived
+//! state lock, but never the operation lock used for devices, storage and workers.
 
 use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Write};
@@ -13,14 +14,14 @@ use broscribe_core::dictation::{
     DictationDeliveryRecord, DictationEntry, DictationId, DictationStore,
 };
 use broscribe_core::dictation_config::{
-    DictationAudioRetention, DictationPopupMode, DictationUnloadPolicy,
+    DictationAudioRetention, DictationConfig, DictationPopupMode, DictationUnloadPolicy,
 };
 use broscribe_core::schema::now;
 use broscribe_ipc::IpcError;
 use broscribe_ipc::dictation::{
     DictationEvent, DictationMetrics, DictationMode, DictationRecentsPage, DictationStart,
     DictationStarted, DictationState, DictationStatus, DictationText, DictationWorkerState,
-    MAX_CAPTURE_SECONDS, WorkerReply, WorkerRequest,
+    MAX_CAPTURE_SECONDS, WorkerFence, WorkerReply, WorkerRequest,
 };
 use broscribe_platform::dictation::MuteOutcome;
 use broscribe_platform::process_tree::{ProcessTreeHandle, wait_tree};
@@ -36,12 +37,18 @@ const CAPTURE_LIMIT: Duration = Duration::from_secs(MAX_CAPTURE_SECONDS);
 const LEVEL_INTERVAL: Duration = Duration::from_millis(100);
 const PARTIAL_WINDOW: Duration = Duration::from_secs(4);
 const WORKER_TIMEOUT: Duration = Duration::from_secs(120);
+const FINISH_TIMEOUT: Duration = Duration::from_secs(180);
 const MAX_SAMPLE_RATE: u32 = 192_000;
+const REPLY_QUEUE_SIZE: usize = 4;
 
 pub(crate) type Events = async_mpsc::Sender<DictationEvent>;
 
 pub(crate) struct Manager {
+    // Blocking operations serialize device ownership and worker reaping. Admission
+    // and disconnect flags take only state, even while an operation is in flight.
+    operation: Mutex<()>,
     state: Mutex<State>,
+    capture: Mutex<Option<Box<dyn CaptureSession>>>,
     data_dir: PathBuf,
     store: DictationStore,
     mic: Arc<dyn MicCapture>,
@@ -55,6 +62,8 @@ pub(crate) struct Manager {
 
 #[derive(Default)]
 struct State {
+    starting: Option<Starting>,
+    stopping_capture: bool,
     active: Option<Active>,
     worker: Option<Worker>,
     config: Option<Config>,
@@ -67,16 +76,23 @@ struct State {
 
 type FileStamp = (std::time::SystemTime, u64);
 
+struct Starting {
+    id: DictationId,
+    owner: Option<ConnectionId>,
+    cancelled: bool,
+}
+
 struct Active {
     id: DictationId,
     owner: ConnectionId,
+    disconnected: bool,
+    meeting_pending: bool,
     events: Events,
     params: DictationStart,
     created_at: chrono::DateTime<chrono::FixedOffset>,
     deadline: Instant,
-    capture: Option<Box<dyn CaptureSession>>,
+    recording: bool,
     muted: bool,
-    rate: u32,
     audio: Arc<Mutex<Audio>>,
     last_level: Instant,
     partial_end: usize,
@@ -87,6 +103,7 @@ struct Active {
 
 #[derive(Default)]
 struct Audio {
+    rate: Option<u32>,
     samples: Vec<f32>,
     rate_changed: bool,
 }
@@ -104,13 +121,23 @@ impl Manager {
             .recover_from_crash_marker(&marker)
             .err()
             .map(|error| error.to_string());
+        let store = DictationStore::new(data_dir);
+        let last_issue = match store.sweep_scratch() {
+            Ok(_) => last_issue,
+            Err(error) => Some(format!(
+                "Could not clean dictation scratch audio ({})",
+                error.code()
+            )),
+        };
         Self {
+            operation: Mutex::new(()),
+            capture: Mutex::new(None),
             state: Mutex::new(State {
                 last_issue,
                 ..State::default()
             }),
             data_dir: data_dir.into(),
-            store: DictationStore::new(data_dir),
+            store,
             mic,
             muter,
             marker,
@@ -121,21 +148,99 @@ impl Manager {
         }
     }
 
+    pub(crate) fn reserve(&self, owner: Option<ConnectionId>) -> Result<DictationId, IpcError> {
+        let mut state = lock(&self.state);
+        if state.starting.is_some() || (owner.is_some() && state.active.is_some()) {
+            return Err(IpcError::new(
+                IpcError::BUSY,
+                "a dictation is already active or starting",
+            ));
+        }
+        let id = DictationId::generate();
+        state.starting = Some(Starting {
+            id: id.clone(),
+            owner,
+            cancelled: false,
+        });
+        Ok(id)
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        let state = lock(&self.state);
+        state.stopping_capture
+            || state.active.is_some()
+            || state
+                .starting
+                .as_ref()
+                .is_some_and(|start| start.owner.is_some())
+    }
+
+    pub(crate) fn has_dictation_for(&self, owner: ConnectionId) -> bool {
+        let state = lock(&self.state);
+        state
+            .active
+            .as_ref()
+            .is_some_and(|active| active.owner == owner)
+            || state
+                .starting
+                .as_ref()
+                .is_some_and(|start| start.owner == Some(owner))
+    }
+
+    pub(crate) fn invalidate_start(&self) {
+        if let Some(start) = lock(&self.state).starting.as_mut() {
+            start.cancelled = true;
+        }
+    }
+
+    pub(crate) fn reserve_meeting(&self) {
+        let mut state = lock(&self.state);
+        if let Some(start) = state.starting.as_mut() {
+            start.cancelled = true;
+        }
+        if let Some(active) = state.active.as_mut() {
+            active.meeting_pending = true;
+        }
+    }
+
+    fn with_reservation<T>(
+        &self,
+        id: &DictationId,
+        run: impl FnOnce() -> Result<T, IpcError>,
+    ) -> Result<T, IpcError> {
+        let _operation = lock(&self.operation);
+        let result = self.check_start(id).and_then(|()| run());
+        lock(&self.state).starting.take();
+        result
+    }
+
+    fn check_start(&self, id: &DictationId) -> Result<(), IpcError> {
+        lock(&self.state).check_start(id)
+    }
+
     pub(crate) fn start(
         &self,
+        id: DictationId,
+        owner: ConnectionId,
+        events: Events,
+        params: DictationStart,
+        closed: impl Fn() -> bool,
+    ) -> Result<DictationStarted, IpcError> {
+        self.with_reservation(&id, || {
+            self.open_capture(&id, owner, events, params, closed)
+        })
+    }
+
+    fn open_capture(
+        &self,
+        id: &DictationId,
         owner: ConnectionId,
         events: Events,
         mut params: DictationStart,
+        closed: impl Fn() -> bool,
     ) -> Result<DictationStarted, IpcError> {
-        let mut state = lock(&self.state);
-        let config = self.refresh(&mut state)?;
-        if state.active.is_some() {
-            return Err(IpcError::new(
-                IpcError::BUSY,
-                "a dictation is already active",
-            ));
-        }
-        if events.is_closed() || events.capacity() < 2 {
+        let config = self.refresh()?;
+        if closed() || events.is_closed() || events.capacity() < 2 {
             return Err(IpcError::new(
                 "dictation_connection_closed",
                 "the starting connection is closed or has not drained prior dictation events",
@@ -165,19 +270,18 @@ impl Manager {
         }
         params.ai_rewrite |= params.mode == DictationMode::Ai;
         params.emit_partials &= config.dictation.popup == DictationPopupMode::WithText;
-        self.ensure_worker(&mut state)?;
+        self.check_start(id)?;
 
         let audio = Arc::new(Mutex::new(Audio::default()));
         let sink_audio = audio.clone();
         let limit = self.capture_limit;
-        let mut source_rate = None;
         let capture = self
             .mic
             .start(
                 config.dictation.mic.as_deref(),
                 Box::new(move |chunk| {
                     let mut audio = lock(&sink_audio);
-                    let rate = *source_rate.get_or_insert(chunk.sample_rate);
+                    let rate = *audio.rate.get_or_insert(chunk.sample_rate);
                     if chunk.sample_rate != rate || !(1..=MAX_SAMPLE_RATE).contains(&rate) {
                         audio.rate_changed = true;
                         return;
@@ -190,45 +294,71 @@ impl Manager {
                 }),
             )
             .map_err(|error| {
-                state.last_issue = Some(error.to_string());
+                self.issue(error.to_string());
                 IpcError::new(
                     "dictation_microphone",
                     "Could not start the dictation microphone.",
                 )
             })?;
-        let rate = capture.sample_rate();
-        if !(1..=MAX_SAMPLE_RATE).contains(&rate) {
+        if !(1..=MAX_SAMPLE_RATE).contains(&capture.sample_rate()) || lock(&audio).rate_changed {
+            let _ = capture.stop();
             return Err(IpcError::new(
                 "dictation_microphone",
-                "The dictation microphone rate is unsupported.",
+                "The dictation microphone rate is unsupported or changed.",
             ));
         }
-        let muted = config.dictation.mute_system && self.mute(&mut state);
-        let id = DictationId::generate();
         let start = Instant::now();
-        state.active = Some(Active {
+        let mut active = Active {
             id: id.clone(),
             owner,
+            disconnected: false,
+            meeting_pending: false,
             events,
             params,
             created_at: now(),
             deadline: start + limit,
-            capture: Some(capture),
-            muted,
-            rate,
+            recording: true,
+            muted: false,
             audio,
             last_level: start,
             partial_end: 0,
             partial: String::new(),
             final_sent: false,
             recognized: None,
+        };
+        let prepare = self.check_start(id).and_then(|()| {
+            active.muted = config.dictation.mute_system && self.mute();
+            self.check_start(id)?;
+            self.ensure_worker()?;
+            Ok(())
         });
+        let mut state = lock(&self.state);
+        let admitted = prepare.and_then(|()| state.check_start(id)).and_then(|()| {
+            if closed() || active.events.is_closed() {
+                Err(IpcError::new(
+                    "dictation_connection_closed",
+                    "the starting connection closed",
+                ))
+            } else {
+                Ok(())
+            }
+        });
+        if let Err(error) = admitted {
+            drop(state);
+            self.stop_capture(Some(capture), active.muted);
+            self.end(End::Cancel);
+            return Err(error);
+        }
+        state.active = Some(active);
+        *lock(&self.capture) = Some(capture);
         state.metrics.started += 1;
         self.wake.notify_one();
-        Ok(DictationStarted { dictation_id: id })
+        Ok(DictationStarted {
+            dictation_id: id.clone(),
+        })
     }
 
-    fn mute(&self, state: &mut State) -> bool {
+    fn mute(&self) -> bool {
         let result = broscribe_platform_native::ipc::ensure_private_dir(
             self.marker.parent().expect("marker directory"),
         )
@@ -241,12 +371,12 @@ impl Manager {
         match result {
             Ok(MuteOutcome::Muted) => true,
             Ok(MuteOutcome::Unsupported) => {
-                state.last_issue = Some("System output muting is unavailable.".into());
+                self.issue("System output muting is unavailable.".into());
                 false
             }
             Ok(_) => false,
             Err(error) => {
-                state.last_issue = Some(error);
+                self.issue(error);
                 // A failed attempt may have left a recovery marker.
                 true
             }
@@ -254,78 +384,86 @@ impl Manager {
     }
 
     pub(crate) fn finish(&self, owner: ConnectionId, id: &DictationId) -> Result<(), IpcError> {
-        let mut state = lock(&self.state);
-        self.check_owner(&state, owner, id)?;
-        self.finish_capture(&mut state);
+        let _operation = lock(&self.operation);
+        lock(&self.state).check_owner(owner, id)?;
+        self.finish_capture();
         self.wake.notify_one();
         Ok(())
     }
 
-    fn finish_capture(&self, state: &mut State) {
+    fn finish_capture(&self) {
+        let mut state = lock(&self.state);
         if let Some(active) = state.active.as_mut()
-            && active.capture.is_some()
+            && active.recording
+            && !active.meeting_pending
         {
-            if let Some(issue) = self.stop_capture(active) {
-                state.last_issue = Some(issue);
-            }
-            active.send(DictationEvent::Processing {
-                dictation_id: active.id.clone(),
-            });
+            active.recording = false;
+            let muted = std::mem::take(&mut active.muted);
+            let (id, events) = (active.id.clone(), active.events.clone());
+            drop(state);
+            let capture = lock(&self.capture).take();
+            self.stop_capture(capture, muted);
+            let _ = events.try_send(DictationEvent::Processing { dictation_id: id });
         }
     }
 
     pub(crate) fn cancel(&self, owner: ConnectionId, id: &DictationId) -> Result<(), IpcError> {
-        let mut state = lock(&self.state);
-        self.check_owner(&state, owner, id)?;
-        self.end(&mut state, End::Cancel);
+        let _operation = lock(&self.operation);
+        lock(&self.state).check_owner(owner, id)?;
+        self.end(End::Cancel);
         Ok(())
     }
 
-    fn check_owner(
-        &self,
-        state: &State,
-        owner: ConnectionId,
-        id: &DictationId,
-    ) -> Result<(), IpcError> {
-        if state
-            .active
-            .as_ref()
-            .is_some_and(|active| active.owner == owner && active.id == *id)
-        {
-            Ok(())
-        } else {
-            Err(IpcError::new(
-                "dictation_not_owned",
-                "No active dictation with that ID on this connection.",
-            ))
+    pub(crate) fn mark_disconnected(&self, owner: ConnectionId) -> bool {
+        let mut state = lock(&self.state);
+        if let Some(active) = state.active.as_mut().filter(|active| active.owner == owner) {
+            active.disconnected = true;
+            return true;
         }
+        if let Some(start) = state
+            .starting
+            .as_mut()
+            .filter(|start| start.owner == Some(owner))
+        {
+            start.cancelled = true;
+            return true;
+        }
+        false
     }
 
     pub(crate) fn disconnect(&self, owner: ConnectionId) {
-        let mut state = lock(&self.state);
-        if state
-            .active
-            .as_ref()
-            .is_some_and(|active| active.owner == owner)
-        {
-            self.end(&mut state, End::Cancel);
+        if self.mark_disconnected(owner) {
+            let _operation = lock(&self.operation);
+            if self.has_dictation_for(owner) {
+                self.end(End::Cancel);
+            }
         }
     }
 
     pub(crate) fn unload(&self) {
-        self.end(&mut lock(&self.state), End::Cancel);
+        self.invalidate_start();
+        let _operation = lock(&self.operation);
+        self.end(End::Cancel);
     }
 
     pub(crate) fn preempt(&self) {
-        self.end(&mut lock(&self.state), End::Meeting);
+        self.reserve_meeting();
+        let _operation = lock(&self.operation);
+        self.end(End::Meeting);
     }
 
-    pub(crate) fn warmup(&self) -> Result<DictationStatus, IpcError> {
-        let mut state = lock(&self.state);
-        self.refresh(&mut state)?;
-        self.ensure_worker(&mut state)?;
-        self.wake.notify_one();
-        Ok(state.status())
+    pub(crate) fn warmup(&self, id: DictationId) -> Result<DictationStatus, IpcError> {
+        self.with_reservation(&id, || {
+            self.refresh()?;
+            self.check_start(&id)?;
+            self.ensure_worker()?;
+            if let Err(error) = self.check_start(&id) {
+                self.end(End::Cancel);
+                return Err(error);
+            }
+            self.wake.notify_one();
+            Ok(self.status())
+        })
     }
 
     pub(crate) fn status(&self) -> DictationStatus {
@@ -383,22 +521,26 @@ impl Manager {
         })
     }
 
-    fn ensure_worker(&self, state: &mut State) -> Result<(), IpcError> {
-        if state.worker.is_none() {
-            let result = Worker::spawn(&self.worker_command, &self.library);
-            state.worker = Some(result.map_err(|error| {
-                state.last_issue = Some(error.to_string());
+    fn issue(&self, issue: String) {
+        lock(&self.state).last_issue = Some(issue);
+    }
+
+    fn ensure_worker(&self) -> Result<(), IpcError> {
+        if lock(&self.state).worker.is_none() {
+            let worker = Worker::spawn(&self.worker_command, &self.library).map_err(|error| {
+                self.issue(error.to_string());
                 IpcError::new("dictation_worker", "Could not start the dictation worker.")
-            })?);
+            })?;
+            lock(&self.state).worker = Some(worker);
         }
         Ok(())
     }
 
-    fn refresh(&self, state: &mut State) -> Result<Config, IpcError> {
-        state.checked_config = Some(Instant::now());
+    fn refresh(&self) -> Result<Config, IpcError> {
+        lock(&self.state).checked_config = Some(Instant::now());
         let config = Config::load(&self.data_dir).inspect_err(|error| {
-            self.end(state, End::Cancel);
-            state.last_issue = Some(format!(
+            self.end(End::Cancel);
+            self.issue(format!(
                 "Dictation settings could not be read ({})",
                 error.code()
             ));
@@ -423,144 +565,182 @@ impl Manager {
                 None
             },
         ];
-        if state.config.as_ref().is_some_and(|old| {
-            old.dictation != config.dictation
+        let mut state = lock(&self.state);
+        let invalidated = state.config.as_ref().is_some_and(|old| {
+            old.dictation.asr_model != config.dictation.asr_model
+                || old.dictation.language != config.dictation.language
+                || old.dictation.remove_hesitations != config.dictation.remove_hesitations
+                || old.dictation.ai_prompt != config.dictation.ai_prompt
+                || old.dictation.mic != config.dictation.mic
                 || old.profile.asr != config.profile.asr
                 || old.profile.llm != config.profile.llm
                 || old.providers != config.providers
-                || old.hotwords != config.hotwords
         }) || state
             .model_stamp
-            .is_some_and(|previous| previous != model_stamp)
-        {
-            self.end(state, End::Cancel);
-        }
+            .is_some_and(|previous| previous != model_stamp);
         state.config = Some(config.clone());
         state.model_stamp = Some(model_stamp);
+        drop(state);
+        if invalidated {
+            self.end(End::Cancel);
+        }
         Ok(config)
     }
 
-    fn stop_capture(&self, active: &mut Active) -> Option<String> {
-        let stopped = active
-            .capture
-            .take()
-            .and_then(|capture| capture.stop().err())
-            .map(|error| error.to_string());
-        let restore = if std::mem::take(&mut active.muted) {
-            self.muter
-                .restore(&self.marker)
-                .err()
-                .map(|error| error.to_string())
-        } else {
-            None
-        };
-        restore.or(stopped)
+    fn stop_capture(&self, capture: Option<Box<dyn CaptureSession>>, muted: bool) {
+        let stopped = capture.and_then(|capture| capture.stop().err());
+        let restore = muted
+            .then(|| self.muter.restore(&self.marker).err())
+            .flatten();
+        if let Some(error) = restore.or(stopped) {
+            self.issue(error.to_string());
+        }
     }
 
-    fn end(&self, state: &mut State, end: End) {
-        if let Some(mut active) = state.active.take() {
-            if let Some(issue) = self.stop_capture(&mut active) {
-                state.last_issue = Some(issue);
+    fn end(&self, end: End<'_>) {
+        let (end, mut active, mut worker, config) = {
+            let mut state = lock(&self.state);
+            let active = state.active.take();
+            let end = if active.as_ref().is_some_and(|active| active.meeting_pending) {
+                End::Meeting
+            } else {
+                end
+            };
+            state.stopping_capture = active.as_ref().is_some_and(|active| active.recording);
+            match end {
+                End::Cancel if active.is_some() => state.metrics.cancelled += 1,
+                End::Meeting if active.is_some() => state.metrics.preempted += 1,
+                End::Failed(code) => {
+                    state.metrics.failed += 1;
+                    state.last_issue = Some(format!("{} ({code})", failure_message(code)));
+                }
+                _ => {}
             }
-            if matches!(end, End::Meeting) {
-                // An outstanding reply might already include more text than
-                // the last preview. No model load or inference delays capture.
-                if let Some(worker) = state.worker.as_mut() {
-                    while let Ok(reply) = worker.replies.try_recv() {
-                        match reply {
-                            WorkerReply::Partial { text } => active.add_partial(&text),
-                            WorkerReply::Recognized {
-                                text,
-                                source_language,
-                            } => {
-                                active.recognized = Some((text, source_language));
-                            }
-                            WorkerReply::Finished { result } => {
-                                active.recognized = Some((
-                                    result.original_text.unwrap_or(result.text),
-                                    result.source_language,
-                                ));
-                            }
-                            _ => {}
-                        }
-                    }
+            (
+                end,
+                active,
+                state.worker.take(),
+                state.config.as_ref().map(|c| c.dictation.clone()),
+            )
+        };
+        let mut finished = None;
+        if matches!(end, End::Meeting)
+            && let (Some(worker), Some(active)) = (worker.as_mut(), active.as_mut())
+        {
+            // Keep the replies already queued when the meeting took admission.
+            for _ in 0..REPLY_QUEUE_SIZE {
+                let Ok(reply) = worker.replies.try_recv() else {
+                    break;
+                };
+                if !worker.accepts(&reply, Some(active)) {
+                    continue;
                 }
-                let reason = "A meeting recording started.";
-                let (text, source_language) = active.recognized.take().unwrap_or_else(|| {
-                    (
-                        std::mem::take(&mut active.partial),
-                        state
-                            .config
-                            .as_ref()
-                            .and_then(|c| c.dictation.language.clone()),
-                    )
-                });
-                if !text.trim().is_empty() {
-                    let result = DictationText {
+                match reply {
+                    WorkerReply::Partial { text, .. } => active.add_partial(&text),
+                    WorkerReply::Recognized {
                         text,
-                        original_text: None,
                         source_language,
-                        target_language: None,
-                        ai_rewritten: false,
-                    };
-                    if let Err(error) = self.save(state, &active, result, Some(reason), None) {
-                        state.last_issue = Some(format!(
-                            "Could not save pre-empted dictation ({})",
-                            error.code()
-                        ));
+                        ..
+                    } => {
+                        active.recognized = Some((text, source_language));
                     }
+                    WorkerReply::Finished { result, .. } => finished = Some(result),
+                    _ => {}
                 }
-                state.metrics.preempted += 1;
+            }
+        }
+        if let Some(worker) = worker.as_mut() {
+            worker.request_stop();
+        }
+        if let Some(active) = active.as_ref() {
+            let capture = lock(&self.capture).take();
+            self.stop_capture(capture, active.muted);
+            lock(&self.state).stopping_capture = false;
+        }
+        // Reap before a meeting, update or another dictation can open resources.
+        drop(worker);
+        let Some(mut active) = active else { return };
+        match end {
+            End::Cancel => active.send(DictationEvent::Cancelled {
+                dictation_id: active.id.clone(),
+            }),
+            End::Meeting => {
+                let reason = "A meeting recording started.";
+                self.save_copy_only(&mut active, config.as_ref(), finished, reason);
                 active.send(DictationEvent::Preempted {
                     dictation_id: active.id.clone(),
                     reason: reason.into(),
                 });
-            } else {
-                state.metrics.cancelled += 1;
-                active.send(DictationEvent::Cancelled {
-                    dictation_id: active.id.clone(),
-                });
+            }
+            End::Failed(code) => {
+                let message = failure_message(code);
+                if let Some(entry) =
+                    self.save_copy_only(&mut active, config.as_ref(), None, message)
+                {
+                    active.send(DictationEvent::Completed {
+                        dictation_id: active.id.clone(),
+                        entry: Box::new(entry),
+                    });
+                } else {
+                    active.send(DictationEvent::Failed {
+                        dictation_id: active.id.clone(),
+                        code: code.into(),
+                        message: message.into(),
+                    });
+                }
             }
         }
-        // Drop sends cancellation, closes stdin and reaps before returning.
-        drop(state.worker.take());
     }
 
-    fn fail(&self, state: &mut State, code: &str) {
-        let message = match code {
-            "model_missing" => "Install the selected dictation ASR model and try again.",
-            "dictation_microphone" => "The dictation microphone stopped unexpectedly.",
-            "consent_required" => "The dictation text provider needs current consent.",
-            _ => "Dictation processing failed.",
-        };
-        state.last_issue = Some(format!("{message} ({code})"));
-        state.metrics.failed += 1;
-        if let Some(mut active) = state.active.take() {
-            if let Some(issue) = self.stop_capture(&mut active) {
-                state.last_issue = Some(issue);
-            }
-            active.send(DictationEvent::Failed {
-                dictation_id: active.id.clone(),
-                code: code.to_owned(),
-                message: message.into(),
+    fn save_copy_only(
+        &self,
+        active: &mut Active,
+        config: Option<&DictationConfig>,
+        finished: Option<DictationText>,
+        reason: &str,
+    ) -> Option<DictationEntry> {
+        let config = config?;
+        let result = finished
+            .filter(|result| !result.text.trim().is_empty())
+            .unwrap_or_else(|| {
+                let (text, source_language) = active
+                    .recognized
+                    .take()
+                    .filter(|(text, _)| !text.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        (std::mem::take(&mut active.partial), config.language.clone())
+                    });
+                DictationText {
+                    text,
+                    source_language,
+                    original_text: None,
+                    target_language: None,
+                    ai_rewritten: false,
+                }
             });
+        if result.text.trim().is_empty() {
+            return None;
         }
-        drop(state.worker.take());
+        match self.save(config, active, result, Some(reason), None) {
+            Ok(entry) => Some(entry),
+            Err(error) => {
+                self.issue(format!(
+                    "Could not save dictation for copying ({})",
+                    error.code()
+                ));
+                None
+            }
+        }
     }
 
     fn save(
         &self,
-        state: &State,
+        config: &DictationConfig,
         active: &Active,
         result: DictationText,
         reason: Option<&str>,
         wav: Option<&Path>,
     ) -> broscribe_core::Result<DictationEntry> {
-        let config = &state
-            .config
-            .as_ref()
-            .expect("configured dictation")
-            .dictation;
         let bytes = match (config.keep_audio, wav) {
             (DictationAudioRetention::Never, _) | (_, None) => None,
             (_, Some(path)) => Some(std::fs::read(path)?),
@@ -590,165 +770,272 @@ impl Manager {
     }
 
     fn tick(&self) -> Duration {
-        let mut state = lock(&self.state);
+        let _operation = lock(&self.operation);
         let time = Instant::now();
-        let sweep = state
-            .last_sweep
-            .is_none_or(|last| time.duration_since(last) >= Duration::from_secs(60));
-        if (sweep || state.worker.is_some())
-            && state
-                .checked_config
-                .is_none_or(|last| time.duration_since(last) >= Duration::from_secs(1))
-            && let Ok(config) = self.refresh(&mut state)
-            && sweep
-        {
-            state.last_sweep = Some(time);
-            if let Err(error) = self.store.sweep(
-                now(),
-                config.dictation.history_max,
-                config.dictation.keep_audio,
-            ) {
-                state.last_issue = Some(format!(
+        let (refresh, sweep) = {
+            let state = lock(&self.state);
+            if state
+                .active
+                .as_ref()
+                .is_some_and(|active| active.meeting_pending)
+            {
+                return Duration::from_millis(50);
+            }
+            let sweep = state.active.is_none()
+                && state
+                    .last_sweep
+                    .is_none_or(|last| time.duration_since(last) >= Duration::from_secs(60))
+                && state
+                    .worker
+                    .as_ref()
+                    .is_none_or(|worker| worker.wav.is_none());
+            let refresh = (sweep || state.worker.is_some())
+                && state
+                    .checked_config
+                    .is_none_or(|last| time.duration_since(last) >= Duration::from_secs(1));
+            (refresh, sweep)
+        };
+        if refresh {
+            let _ = self.refresh();
+        }
+        if sweep {
+            let config = {
+                let mut state = lock(&self.state);
+                state.last_sweep = Some(time);
+                state.config.as_ref().map(|c| c.dictation.clone())
+            };
+            if let Some(config) = config
+                && let Err(error) = self
+                    .store
+                    .sweep(now(), config.history_max, config.keep_audio)
+            {
+                self.issue(format!(
                     "Could not apply dictation retention ({})",
                     error.code()
                 ));
             }
         }
-        if let Some(active) = state.active.as_ref() {
-            if active.events.is_closed() {
-                self.end(&mut state, End::Cancel);
-            } else if active
-                .capture
+
+        let (disconnected, audio, capture_expired) = {
+            let state = lock(&self.state);
+            state
+                .active
                 .as_ref()
-                .is_some_and(|capture| capture.failure().is_some())
-                || lock(&active.audio).rate_changed
-            {
-                self.fail(&mut state, "dictation_microphone");
-            } else if time >= active.deadline {
-                self.finish_capture(&mut state);
-            }
+                .map_or((false, None, false), |active| {
+                    (
+                        active.disconnected || active.events.is_closed(),
+                        Some(active.audio.clone()),
+                        active.recording && time >= active.deadline,
+                    )
+                })
+        };
+        let capture_failed = audio.is_some_and(|audio| {
+            let changed = lock(&audio).rate_changed;
+            changed
+                || lock(&self.capture)
+                    .as_ref()
+                    .is_some_and(|capture| capture.failure().is_some())
+        });
+        if disconnected {
+            self.end(End::Cancel);
+        } else if capture_failed {
+            self.end(End::Failed("dictation_microphone"));
+        } else if capture_expired {
+            self.finish_capture();
         }
-        self.poll_worker(&mut state, time);
-        if let Err(error) = self.send_audio(&mut state, time) {
-            self.fail(&mut state, error.code());
+        let time = Instant::now();
+        self.poll_worker(time);
+        if let Err(error) = self.send_audio(time) {
+            self.end(End::Failed(error.code()));
         }
-        if state.active.is_some() {
+        if self.is_active() {
             Duration::from_millis(50)
         } else {
             Duration::from_millis(250)
         }
     }
 
-    fn poll_worker(&self, state: &mut State, time: Instant) {
-        let Some(worker) = state.worker.as_mut() else {
-            return;
-        };
-        let response = worker.replies.try_recv();
-        let reply = match response {
-            Ok(reply) => reply,
-            Err(mpsc::TryRecvError::Empty) if worker.pending && time >= worker.deadline => {
-                self.fail(state, "dictation_worker_timeout");
-                return;
-            }
-            Err(mpsc::TryRecvError::Empty) => {
-                if !worker.pending
-                    && state.active.is_none()
-                    && let Some(config) = state.config.as_ref()
-                {
-                    let expired = match config.dictation.unload_after {
-                        DictationUnloadPolicy::Immediate => true,
-                        DictationUnloadPolicy::Minutes(n) => {
-                            time.duration_since(worker.last_used)
-                                >= Duration::from_secs(u64::from(n) * 60)
-                        }
-                        DictationUnloadPolicy::Never => false,
-                    };
-                    if expired {
-                        drop(state.worker.take());
-                    }
-                }
-                return;
-            }
-            Err(mpsc::TryRecvError::Disconnected) => {
-                self.fail(state, "dictation_worker_exited");
-                return;
-            }
-        };
-        if let WorkerReply::Recognized {
-            text,
-            source_language,
-        } = reply
-        {
-            if let Some(active) = state.active.as_mut() {
-                active.recognized = Some((text, source_language));
-            }
+    fn poll_worker(&self, time: Instant) {
+        let mut state = lock(&self.state);
+        let State { worker, active, .. } = &mut *state;
+        if active.as_ref().is_some_and(|active| active.meeting_pending) {
             return;
         }
-        worker.pending = false;
-        worker.last_used = time;
-        let wav = worker.wav.take();
+        if active.as_ref().is_some_and(|active| active.disconnected) {
+            drop(state);
+            self.end(End::Cancel);
+            return;
+        }
+        let Some(worker) = worker.as_mut() else {
+            return;
+        };
+        let reply = match worker.next_reply(active.as_ref()) {
+            Ok(reply) => Some(reply),
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                drop(state);
+                self.end(End::Failed("dictation_worker_exited"));
+                return;
+            }
+        };
         match reply {
-            WorkerReply::Ready => worker.ready = true,
-            WorkerReply::Recognized { .. } => unreachable!("handled as progress"),
-            WorkerReply::Partial { text } => {
-                if let Some(active) = state.active.as_mut() {
-                    active.add_partial(&text);
-                    if !text.trim().is_empty() && active.capture.is_some() {
-                        active.send(DictationEvent::Partial {
-                            dictation_id: active.id.clone(),
-                            text: active.partial.clone(),
-                        });
-                    }
+            Some(WorkerReply::Recognized {
+                text,
+                source_language,
+                ..
+            }) => {
+                let active = active.as_mut().expect("fenced dictation");
+                if active.recognized.is_none() {
+                    active.recognized = Some((text, source_language));
+                    worker.deadline = time + FINISH_TIMEOUT;
                 }
             }
-            WorkerReply::Finished { result } => {
-                let Some(active) = state.active.take() else {
-                    return;
-                };
-                if result.text.trim().is_empty() {
-                    state.metrics.cancelled += 1;
-                    active.send(DictationEvent::Cancelled {
-                        dictation_id: active.id.clone(),
-                    });
-                    return;
+            Some(WorkerReply::Failed { code, .. } | WorkerReply::WarmupFailed { code }) => {
+                drop(state);
+                self.end(End::Failed(&code));
+            }
+            Some(reply) => {
+                worker.pending = None;
+                worker.last_used = time;
+                let wav = worker.wav.take();
+                match reply {
+                    WorkerReply::Ready => worker.ready = true,
+                    WorkerReply::Partial { text, .. } => {
+                        let active = active.as_mut().expect("fenced dictation");
+                        active.add_partial(&text);
+                        if !text.trim().is_empty() && active.recording {
+                            active.send(DictationEvent::Partial {
+                                dictation_id: active.id.clone(),
+                                text: active.partial.clone(),
+                            });
+                        }
+                    }
+                    WorkerReply::Finished { result, .. } => {
+                        let active = active.take().expect("fenced dictation");
+                        let config = state
+                            .config
+                            .as_ref()
+                            .expect("configured dictation")
+                            .dictation
+                            .clone();
+                        drop(state);
+                        return self.complete(
+                            active,
+                            &config,
+                            result,
+                            wav.as_ref().map(tempfile::NamedTempFile::path),
+                        );
+                    }
+                    _ => unreachable!("progress and errors handled above"),
                 }
-                match self.save(
-                    state,
-                    &active,
-                    result,
-                    None,
-                    wav.as_ref().map(tempfile::NamedTempFile::path),
-                ) {
-                    Ok(entry) => {
-                        state.metrics.completed += 1;
-                        active.send(DictationEvent::Completed {
-                            dictation_id: active.id.clone(),
-                            entry: Box::new(entry),
-                        });
+                drop(state);
+                drop(wav);
+            }
+            None if worker.pending.is_some() && time >= worker.deadline => {
+                drop(state);
+                self.end(End::Failed("dictation_worker_timeout"));
+            }
+            None if worker.pending.is_none() && active.is_none() => {
+                let last_used = worker.last_used;
+                let expired = state.config.as_ref().is_some_and(|config| {
+                    match config.dictation.unload_after {
+                        DictationUnloadPolicy::Immediate => true,
+                        DictationUnloadPolicy::Minutes(n) => {
+                            time.duration_since(last_used) >= Duration::from_secs(u64::from(n) * 60)
+                        }
+                        DictationUnloadPolicy::Never => false,
                     }
-                    Err(error) => {
-                        state.active = Some(active);
-                        self.fail(state, error.code());
-                    }
+                });
+                if expired {
+                    let worker = state.worker.take();
+                    drop(state);
+                    drop(worker);
                 }
             }
-            WorkerReply::Failed { code } => self.fail(state, &code),
-            WorkerReply::Cancelled => self.end(state, End::Cancel),
+            None => {}
         }
     }
 
-    fn send_audio(&self, state: &mut State, time: Instant) -> broscribe_core::Result<()> {
-        let (Some(active), Some(worker)) = (&mut state.active, &mut state.worker) else {
-            return Ok(());
-        };
-        if active.capture.is_some() && time.duration_since(active.last_level) >= LEVEL_INTERVAL {
-            let audio = lock(&active.audio);
-            let count =
-                (u64::from(active.rate) * LEVEL_INTERVAL.as_millis() as u64 / 1000) as usize;
-            let level = broscribe_platform::capture::levels(
-                &audio.samples[audio.samples.len().saturating_sub(count)..],
+    fn complete(
+        &self,
+        active: Active,
+        config: &DictationConfig,
+        result: DictationText,
+        wav: Option<&Path>,
+    ) {
+        if result.text.trim().is_empty() {
+            lock(&self.state).metrics.cancelled += 1;
+            active.send(DictationEvent::Cancelled {
+                dictation_id: active.id.clone(),
+            });
+            return;
+        }
+        match self.save(config, &active, result, None, wav) {
+            Ok(entry) => {
+                lock(&self.state).metrics.completed += 1;
+                active.send(DictationEvent::Completed {
+                    dictation_id: active.id.clone(),
+                    entry: Box::new(entry),
+                });
+            }
+            Err(error) => {
+                lock(&self.state).active = Some(active);
+                self.end(End::Failed(error.code()));
+            }
+        }
+    }
+
+    fn send_audio(&self, time: Instant) -> broscribe_core::Result<()> {
+        let (audio, recording, meter_due, partial_start, send) = {
+            let state = lock(&self.state);
+            let Some(active) = state.active.as_ref() else {
+                return Ok(());
+            };
+            (
+                active.audio.clone(),
+                active.recording,
+                active.recording && time.duration_since(active.last_level) >= LEVEL_INTERVAL,
+                active.params.emit_partials.then_some(active.partial_end),
+                !active.final_sent
+                    && !active.disconnected
+                    && !active.meeting_pending
+                    && state
+                        .worker
+                        .as_ref()
+                        .is_some_and(|worker| worker.pending.is_none()),
             )
-            .1;
+        };
+        let (rate, level, samples) = {
+            let audio = lock(&audio);
+            let rate = audio.rate.unwrap_or_default();
+            let level = meter_due.then(|| {
+                let count = (u64::from(rate) * LEVEL_INTERVAL.as_millis() as u64 / 1000) as usize;
+                broscribe_platform::capture::levels(
+                    &audio.samples[audio.samples.len().saturating_sub(count)..],
+                )
+                .1
+            });
+            let samples = if !send {
+                None
+            } else if !recording {
+                Some(audio.samples.clone())
+            } else {
+                let window = rate as usize * PARTIAL_WINDOW.as_secs() as usize;
+                partial_start
+                    .filter(|_| window > 0)
+                    .and_then(|start| audio.samples.get(start..start + window))
+                    .map(<[f32]>::to_vec)
+            };
+            (rate, level, samples)
+        };
+
+        let mut state = lock(&self.state);
+        let State { active, worker, .. } = &mut *state;
+        let active = active.as_mut().expect("operation owns capture");
+        if active.disconnected || active.meeting_pending {
+            return Ok(());
+        }
+        if let Some(level) = level {
             active.last_level = time;
             if level.is_finite() {
                 active.send(DictationEvent::Level {
@@ -757,24 +1044,10 @@ impl Manager {
                 });
             }
         }
-        if worker.pending || active.final_sent {
-            return Ok(());
-        }
-        let audio = lock(&active.audio);
-        let window = active.rate as usize * PARTIAL_WINDOW.as_secs() as usize;
-        let finish = active.capture.is_none();
-        let samples = if finish {
-            &audio.samples[..]
-        } else if active.params.emit_partials && audio.samples.len() >= active.partial_end + window
-        {
-            let start = active.partial_end;
-            active.partial_end += window;
-            &audio.samples[start..active.partial_end]
-        } else {
+        let Some(samples) = samples else {
             return Ok(());
         };
         if samples.is_empty() {
-            drop(audio);
             let active = state.active.take().expect("dictation active");
             state.metrics.cancelled += 1;
             active.send(DictationEvent::Cancelled {
@@ -782,24 +1055,48 @@ impl Manager {
             });
             return Ok(());
         }
-        let mut wav = tempfile::Builder::new().suffix(".wav").tempfile()?;
-        crate::audio_check::write_wav(wav.as_file_mut(), samples, active.rate)?;
-        let request = if finish {
-            active.final_sent = true;
-            WorkerRequest::Finish {
-                wav: wav.path().into(),
-                ai_rewrite: active.params.ai_rewrite,
-                translate_to: active.params.translate_to.clone(),
-            }
-        } else {
-            WorkerRequest::TranscribeChunk {
-                wav: wav.path().into(),
-                emit_partials: true,
-            }
+        if recording {
+            active.partial_end += samples.len();
+        }
+        let mut worker = worker.take().expect("worker ready");
+        let fence = WorkerFence {
+            dictation_id: active.id.clone(),
+            seq: worker.next_seq,
         };
-        worker.send(&request)?;
-        worker.wav = Some(wav);
-        Ok(())
+        let (ai_rewrite, translate_to) =
+            (active.params.ai_rewrite, active.params.translate_to.clone());
+        active.final_sent = !recording;
+        drop(state);
+
+        let sent = (|| {
+            let dir = self.marker.parent().expect("dictation directory");
+            broscribe_platform_native::ipc::ensure_private_dir(dir)?;
+            let id = DictationId::generate();
+            let mut wav = tempfile::Builder::new()
+                .prefix(&format!(".scratch-{}", &id.as_str()[2..]))
+                .suffix(".wav")
+                .rand_bytes(0)
+                .tempfile_in(dir)?;
+            crate::audio_check::write_wav(wav.as_file_mut(), &samples, rate)?;
+            let request = if recording {
+                WorkerRequest::TranscribeChunk {
+                    fence,
+                    wav: wav.path().into(),
+                }
+            } else {
+                WorkerRequest::Finish {
+                    fence,
+                    wav: wav.path().into(),
+                    ai_rewrite,
+                    translate_to,
+                }
+            };
+            worker.send(&request)?;
+            worker.wav = Some(wav);
+            Ok(())
+        })();
+        lock(&self.state).worker = Some(worker);
+        sent
     }
 }
 
@@ -810,9 +1107,20 @@ impl Drop for Manager {
 }
 
 #[derive(Clone, Copy)]
-enum End {
+enum End<'a> {
     Cancel,
     Meeting,
+    Failed(&'a str),
+}
+
+fn failure_message(code: &str) -> &'static str {
+    match code {
+        "model_missing" => "Install the selected dictation ASR model and try again.",
+        "dictation_microphone" => "The dictation microphone stopped unexpectedly.",
+        "consent_required" => "The dictation text provider needs current consent.",
+        "dictation_worker_timeout" => "Dictation processing timed out.",
+        _ => "Dictation processing failed.",
+    }
 }
 
 impl Active {
@@ -841,10 +1149,40 @@ impl Active {
 }
 
 impl State {
+    fn check_start(&self, id: &DictationId) -> Result<(), IpcError> {
+        if self
+            .starting
+            .as_ref()
+            .is_some_and(|start| start.id == *id && !start.cancelled)
+        {
+            Ok(())
+        } else {
+            Err(IpcError::new(
+                IpcError::BUSY,
+                "dictation admission ended during startup",
+            ))
+        }
+    }
+
+    fn check_owner(&self, owner: ConnectionId, id: &DictationId) -> Result<(), IpcError> {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.owner == owner && active.id == *id && !active.disconnected)
+        {
+            Ok(())
+        } else {
+            Err(IpcError::new(
+                "dictation_not_owned",
+                "No active dictation with that ID on this connection.",
+            ))
+        }
+    }
+
     fn status(&self) -> DictationStatus {
         DictationStatus {
             state: match &self.active {
-                Some(active) if active.capture.is_some() => DictationState::Recording,
+                Some(active) if active.recording => DictationState::Recording,
                 Some(_) => DictationState::Processing,
                 None => DictationState::Idle,
             },
@@ -880,9 +1218,16 @@ struct Worker {
     replies: mpsc::Receiver<WorkerReply>,
     wav: Option<tempfile::NamedTempFile>,
     ready: bool,
-    pending: bool,
+    pending: Option<Pending>,
+    next_seq: u64,
     deadline: Instant,
     last_used: Instant,
+}
+
+enum Pending {
+    Warmup,
+    Chunk(WorkerFence),
+    Finish(WorkerFence),
 }
 
 struct WorkerProcess {
@@ -910,7 +1255,7 @@ impl Worker {
         })?;
         let input = Box::new(child.stdin.take().expect("piped dictation stdin"));
         let output = child.stdout.take().expect("piped dictation stdout");
-        let (sender, replies) = mpsc::sync_channel(4);
+        let (sender, replies) = mpsc::sync_channel(REPLY_QUEUE_SIZE);
         let reader = std::thread::spawn(move || {
             let mut output = BufReader::new(output);
             loop {
@@ -941,7 +1286,8 @@ impl Worker {
             replies,
             wav: None,
             ready: false,
-            pending: false,
+            pending: None,
+            next_seq: 1,
             deadline: start,
             last_used: start,
         };
@@ -951,9 +1297,58 @@ impl Worker {
 
     fn send(&mut self, request: &WorkerRequest) -> broscribe_core::Result<()> {
         self.write(request)?;
-        self.pending = true;
-        self.deadline = Instant::now() + WORKER_TIMEOUT;
+        self.pending = Some(match request {
+            WorkerRequest::Warmup => Pending::Warmup,
+            WorkerRequest::TranscribeChunk { fence, .. } => Pending::Chunk(fence.clone()),
+            WorkerRequest::Finish { fence, .. } => Pending::Finish(fence.clone()),
+            _ => unreachable!("control requests do not wait for replies"),
+        });
+        self.next_seq += u64::from(request.fence().is_some());
+        let timeout = if matches!(request, WorkerRequest::Finish { .. }) {
+            FINISH_TIMEOUT
+        } else {
+            WORKER_TIMEOUT
+        };
+        self.deadline = Instant::now() + timeout;
         Ok(())
+    }
+
+    fn next_reply(&self, active: Option<&Active>) -> Result<WorkerReply, mpsc::TryRecvError> {
+        for _ in 0..REPLY_QUEUE_SIZE {
+            let reply = self.replies.try_recv()?;
+            if self.accepts(&reply, active) {
+                return Ok(reply);
+            }
+        }
+        Err(mpsc::TryRecvError::Empty)
+    }
+
+    fn accepts(&self, reply: &WorkerReply, active: Option<&Active>) -> bool {
+        let fence = match (&self.pending, reply) {
+            (Some(Pending::Warmup), WorkerReply::Ready | WorkerReply::WarmupFailed { .. }) => {
+                return true;
+            }
+            (
+                Some(Pending::Chunk(fence)),
+                WorkerReply::Partial { .. } | WorkerReply::Failed { .. },
+            )
+            | (
+                Some(Pending::Finish(fence)),
+                WorkerReply::Recognized { .. }
+                | WorkerReply::Finished { .. }
+                | WorkerReply::Failed { .. },
+            ) => fence,
+            _ => return false,
+        };
+        reply.fence() == Some(fence) && active.is_some_and(|a| a.id == fence.dictation_id)
+    }
+
+    fn request_stop(&mut self) {
+        if self.input.is_some() {
+            let _ = self.write(&WorkerRequest::Cancel);
+            let _ = self.write(&WorkerRequest::Shutdown);
+            drop(self.input.take());
+        }
     }
 
     fn write(&mut self, request: &WorkerRequest) -> std::io::Result<()> {
@@ -966,9 +1361,7 @@ impl Worker {
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        let _ = self.write(&WorkerRequest::Cancel);
-        let _ = self.write(&WorkerRequest::Shutdown);
-        drop(self.input.take());
+        self.request_stop();
         if let Some(mut process) = self.process.take() {
             let deadline = Instant::now() + Duration::from_millis(500);
             if wait_tree(
@@ -1031,7 +1424,7 @@ mod tests {
         muter: Arc<FakeSystemAudioMuter>,
         requests: Arc<Mutex<Vec<WorkerRequest>>>,
         replies: mpsc::Sender<WorkerReply>,
-        _data: tempfile::TempDir,
+        data: tempfile::TempDir,
     }
 
     impl Fixture {
@@ -1066,7 +1459,8 @@ mod tests {
                 replies: received,
                 wav: None,
                 ready: true,
-                pending: false,
+                pending: None,
+                next_seq: 1,
                 deadline: start,
                 last_used: start,
             });
@@ -1076,7 +1470,7 @@ mod tests {
                 muter,
                 requests,
                 replies,
-                _data: data,
+                data,
             }
         }
 
@@ -1084,9 +1478,30 @@ mod tests {
             let (send, receive) = async_mpsc::channel(32);
             let started = self
                 .manager
-                .start(OWNER, send, DictationStart::default())
+                .start(
+                    self.manager.reserve(Some(OWNER)).unwrap(),
+                    OWNER,
+                    send,
+                    DictationStart::default(),
+                    || false,
+                )
                 .unwrap();
             (started.dictation_id, receive)
+        }
+
+        fn finish(&self, id: &DictationId) -> WorkerFence {
+            self.manager.finish(OWNER, id).unwrap();
+            self.manager.tick();
+            self.fence()
+        }
+
+        fn fence(&self) -> WorkerFence {
+            lock(&self.requests)
+                .last()
+                .unwrap()
+                .fence()
+                .unwrap()
+                .clone()
         }
     }
 
@@ -1094,13 +1509,9 @@ mod tests {
     fn owner_and_unique_id_fence_capture_and_disconnect_restores_mute() {
         let fixture = Fixture::new(true, CAPTURE_LIMIT);
         let (id, mut rec) = fixture.start();
-        let (other, mut outside) = async_mpsc::channel(32);
+        let (_other, mut outside) = async_mpsc::channel::<DictationEvent>(32);
         assert_eq!(
-            fixture
-                .manager
-                .start(OTHER, other.clone(), Default::default())
-                .unwrap_err()
-                .code,
+            fixture.manager.reserve(Some(OTHER)).unwrap_err().code,
             IpcError::BUSY
         );
         assert_eq!(
@@ -1172,6 +1583,14 @@ mod tests {
             };
             let metadata = std::fs::metadata(wav).unwrap();
             assert_eq!(metadata.len(), 44 + 1600 * 4);
+            assert_eq!(wav.parent().unwrap(), fixture.data.path().join("dictation"));
+            assert!(
+                wav.file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .starts_with(".scratch-")
+            );
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -1181,6 +1600,7 @@ mod tests {
         fixture
             .replies
             .send(WorkerReply::Finished {
+                fence: fixture.fence(),
                 result: DictationText {
                     text: "A short synthetic dictation.".into(),
                     original_text: None,
@@ -1216,31 +1636,414 @@ mod tests {
     }
 
     #[test]
-    fn meeting_preemption_keeps_recognized_text_for_copy_and_reaps_worker() {
+    fn meeting_preemption_keeps_finished_text_and_rewrite_metadata() {
         let fixture = Fixture::new(true, CAPTURE_LIMIT);
         let (id, mut rec) = fixture.start();
+        let fence = fixture.finish(&id);
+        assert!(matches!(
+            rec.try_recv().unwrap(),
+            DictationEvent::Processing { .. }
+        ));
         fixture
             .replies
             .send(WorkerReply::Recognized {
-                text: "Copy this sentence.".into(),
-                source_language: None,
+                fence: fence.clone(),
+                text: "Recognized sentence.".into(),
+                source_language: Some("en".into()),
             })
             .unwrap();
+        fixture
+            .replies
+            .send(WorkerReply::Finished {
+                fence,
+                result: DictationText {
+                    text: "Phrase reformulée.".into(),
+                    original_text: Some("Original sentence.".into()),
+                    source_language: Some("en".into()),
+                    target_language: Some("fr".into()),
+                    ai_rewritten: true,
+                },
+            })
+            .unwrap();
+        fixture.manager.reserve_meeting();
+        fixture.manager.tick();
+        assert!(
+            rec.try_recv().is_err(),
+            "a pending meeting must own the terminal transition"
+        );
         fixture.manager.preempt();
         assert!(!fixture.muter.muted());
         assert!(
             matches!(rec.try_recv().unwrap(), DictationEvent::Preempted { dictation_id, .. } if dictation_id == id)
         );
         let entry = fixture.manager.store.get(&id).unwrap().unwrap();
-        assert_eq!(entry.text, "Copy this sentence.");
+        assert_eq!(entry.text, "Phrase reformulée.");
+        assert_eq!(entry.original_text.as_deref(), Some("Original sentence."));
+        assert_eq!(entry.source_language.as_deref(), Some("en"));
+        assert_eq!(entry.target_language.as_deref(), Some("fr"));
+        assert!(entry.ai_rewritten);
         assert!(matches!(
             entry.outcome,
             DictationDeliveryRecord::SavedOnly { reason: Some(_) }
         ));
+        assert!(entry.audio_file.is_none());
         assert_eq!(
             fixture.manager.status().worker,
             DictationWorkerState::Unloaded
         );
+        assert!(matches!(
+            &lock(&fixture.requests)[1..],
+            [WorkerRequest::Cancel, WorkerRequest::Shutdown]
+        ));
+    }
+
+    #[test]
+    fn failed_or_timed_out_transform_keeps_recognized_text_and_gets_fresh_deadline() {
+        for timed_out in [false, true] {
+            let fixture = Fixture::new(false, CAPTURE_LIMIT);
+            let (id, mut rec) = fixture.start();
+            let fence = fixture.finish(&id);
+            assert!(matches!(
+                rec.try_recv().unwrap(),
+                DictationEvent::Processing { .. }
+            ));
+            {
+                let mut state = lock(&fixture.manager.state);
+                let worker = state.worker.as_mut().unwrap();
+                assert!(worker.deadline > Instant::now() + WORKER_TIMEOUT);
+                worker.deadline = Instant::now();
+            }
+            fixture
+                .replies
+                .send(WorkerReply::Recognized {
+                    fence: fence.clone(),
+                    text: "Keep my words.".into(),
+                    source_language: Some("en".into()),
+                })
+                .unwrap();
+            let before = Instant::now();
+            fixture.manager.tick();
+            let after = Instant::now();
+            {
+                let mut state = lock(&fixture.manager.state);
+                let worker = state.worker.as_mut().unwrap();
+                assert!(
+                    (before + FINISH_TIMEOUT..=after + FINISH_TIMEOUT).contains(&worker.deadline)
+                );
+                if timed_out {
+                    worker.deadline = Instant::now();
+                } else {
+                    fixture
+                        .replies
+                        .send(WorkerReply::Failed {
+                            fence,
+                            code: "inference_error".into(),
+                        })
+                        .unwrap();
+                }
+            }
+            fixture.manager.tick();
+            let DictationEvent::Completed {
+                dictation_id,
+                entry,
+            } = rec.try_recv().unwrap()
+            else {
+                panic!("the recognized transcript should be available for copying");
+            };
+            assert_eq!(dictation_id, id);
+            let reason = if timed_out {
+                "Dictation processing timed out."
+            } else {
+                "Dictation processing failed."
+            };
+            assert_eq!(
+                entry.outcome,
+                DictationDeliveryRecord::SavedOnly {
+                    reason: Some(reason.into())
+                }
+            );
+            assert_eq!(entry.text, "Keep my words.");
+            assert_eq!(entry.source_language.as_deref(), Some("en"));
+            assert!(entry.audio_file.is_none());
+            assert_eq!(fixture.manager.store.get(&id).unwrap(), Some(*entry));
+            assert_eq!(fixture.manager.status().metrics.failed, 1);
+        }
+    }
+
+    #[test]
+    fn replies_from_a_different_dictation_or_sequence_cannot_mutate_capture() {
+        let fixture = Fixture::new(false, CAPTURE_LIMIT);
+        let (id, mut rec) = fixture.start();
+        let fence = fixture.finish(&id);
+        assert!(matches!(
+            rec.try_recv().unwrap(),
+            DictationEvent::Processing { .. }
+        ));
+        for stale in [
+            WorkerFence {
+                dictation_id: DictationId::generate(),
+                seq: fence.seq,
+            },
+            WorkerFence {
+                dictation_id: id.clone(),
+                seq: fence.seq + 1,
+            },
+        ] {
+            fixture
+                .replies
+                .send(WorkerReply::Recognized {
+                    fence: stale.clone(),
+                    text: "Wrong text.".into(),
+                    source_language: None,
+                })
+                .unwrap();
+            fixture
+                .replies
+                .send(WorkerReply::Failed {
+                    fence: stale,
+                    code: "model_missing".into(),
+                })
+                .unwrap();
+            fixture.manager.tick();
+            fixture.manager.tick();
+            let state = lock(&fixture.manager.state);
+            assert!(state.active.as_ref().unwrap().recognized.is_none());
+            assert!(matches!(
+                state.worker.as_ref().unwrap().pending,
+                Some(Pending::Finish(_))
+            ));
+            assert!(rec.try_recv().is_err());
+        }
+        fixture
+            .replies
+            .send(WorkerReply::Finished {
+                fence,
+                result: DictationText {
+                    text: "Right text.".into(),
+                    original_text: None,
+                    source_language: None,
+                    target_language: None,
+                    ai_rewritten: false,
+                },
+            })
+            .unwrap();
+        fixture.manager.tick();
+        assert!(
+            matches!(rec.try_recv().unwrap(), DictationEvent::Completed { entry, .. } if entry.text == "Right text.")
+        );
+    }
+
+    #[tokio::test]
+    async fn dictation_blocks_nonmeeting_capture_and_idle_shutdown_during_start_and_capture() {
+        use broscribe_ipc::{Call, Request};
+        let temp = tempfile::tempdir().unwrap();
+        let mut daemon = crate::daemon::tests::fake_recording_daemon(temp.path());
+        let fixture = Fixture::new(true, CAPTURE_LIMIT);
+        let muter = fixture.muter.clone();
+        Arc::get_mut(&mut daemon.shared).unwrap().dictation = fixture.manager;
+        let owner = daemon.connect();
+        let reservation = daemon.shared.dictation.reserve(Some(OWNER)).unwrap();
+        let (events, _receive) = async_mpsc::channel(32);
+        for starting in [true, false] {
+            for call in [
+                Call::AudioCheck { seconds: 1.0 },
+                Call::CaptureSample {
+                    session: "sample-1".into(),
+                    seconds: 1.0,
+                    purpose: "enrollment".into(),
+                },
+                Call::PermissionsRequest {
+                    permission: "microphone".into(),
+                },
+                Call::ShutdownIfIdle,
+                Call::ShutdownAcquire,
+            ] {
+                let method = call.method();
+                let error = owner.handle(Request::new(call)).await.outcome.unwrap_err();
+                assert_eq!(error.code, IpcError::BUSY, "{method}, starting={starting}");
+            }
+            if starting {
+                daemon
+                    .shared
+                    .dictation
+                    .start(
+                        reservation.clone(),
+                        OWNER,
+                        events.clone(),
+                        Default::default(),
+                        || false,
+                    )
+                    .unwrap();
+            }
+        }
+        assert!(muter.muted());
+        owner.disconnect().await;
+        assert!(!muter.muted());
+    }
+
+    struct GatedMic {
+        mic: Arc<FakeMicCapture>,
+        opening: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        resume: Mutex<mpsc::Receiver<()>>,
+    }
+
+    impl MicCapture for GatedMic {
+        fn devices(&self) -> broscribe_platform::Result<Vec<broscribe_platform::AudioDevice>> {
+            self.mic.devices()
+        }
+        fn start(
+            &self,
+            device: Option<&str>,
+            sink: broscribe_platform::MicSink,
+        ) -> broscribe_platform::Result<Box<dyn CaptureSession>> {
+            lock(&self.opening).take().unwrap().send(()).unwrap();
+            lock(&self.resume)
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            self.mic.start(device, sink)
+        }
+    }
+
+    #[tokio::test]
+    async fn meeting_preempts_an_opening_dictation_without_holding_the_session_mutex() {
+        use broscribe_ipc::{Call, Request};
+        let temp = tempfile::tempdir().unwrap();
+        let mut daemon = crate::daemon::tests::fake_recording_daemon(temp.path());
+        let mut fixture = Fixture::new(true, CAPTURE_LIMIT);
+        let mic = fixture.mic.clone();
+        let muter = fixture.muter.clone();
+        let (opening, entered) = tokio::sync::oneshot::channel();
+        let (resume, release) = mpsc::channel();
+        fixture.manager.mic = Arc::new(GatedMic {
+            mic: mic.clone(),
+            opening: Mutex::new(Some(opening)),
+            resume: Mutex::new(release),
+        });
+        Arc::get_mut(&mut daemon.shared).unwrap().dictation = fixture.manager;
+        let source = daemon.connect();
+        let dictation = tokio::spawn(async move {
+            source
+                .handle(Request::new(Call::DictationStart(Default::default())))
+                .await
+        });
+        entered.await.unwrap();
+        assert!(daemon.shared.session.try_lock().is_ok());
+        assert!(daemon.shared.dictation.state.try_lock().is_ok());
+        let meeting = tokio::spawn({
+            let daemon = daemon.clone();
+            async move {
+                daemon
+                    .handle(Request::new(Call::RecordStart(Default::default())))
+                    .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !lock(&daemon.shared.dictation.state)
+                .starting
+                .as_ref()
+                .unwrap()
+                .cancelled
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("meeting could not fence dictation admission");
+        assert!(daemon.shared.session.try_lock().is_ok());
+        resume.send(()).unwrap();
+        assert!(dictation.await.unwrap().outcome.is_err());
+        meeting.await.unwrap().outcome.unwrap();
+        assert_eq!(mic.stopped.load(std::sync::atomic::Ordering::Acquire), 1);
+        assert!(!muter.muted());
+        assert_eq!(
+            daemon.shared.dictation.status().worker,
+            DictationWorkerState::Unloaded
+        );
+        daemon.finish().await;
+    }
+
+    #[tokio::test]
+    async fn idle_shutdown_reaps_a_warm_worker() {
+        use broscribe_ipc::{Call, Request};
+        let temp = tempfile::tempdir().unwrap();
+        let mut daemon = crate::daemon::tests::fake_recording_daemon(temp.path());
+        let fixture = Fixture::new(false, CAPTURE_LIMIT);
+        Arc::get_mut(&mut daemon.shared).unwrap().dictation = fixture.manager;
+        assert_eq!(
+            daemon.shared.dictation.status().worker,
+            DictationWorkerState::Ready
+        );
+        daemon
+            .handle(Request::new(Call::ShutdownIfIdle))
+            .await
+            .outcome
+            .unwrap();
+        assert_eq!(
+            daemon.shared.dictation.status().worker,
+            DictationWorkerState::Unloaded
+        );
+    }
+
+    #[tokio::test]
+    async fn subscribe_is_refused_and_peer_eof_unmutes_during_a_slow_rpc() {
+        use broscribe_ipc::Call;
+        use broscribe_platform_native::ipc::{CallError, Client, Endpoint, Listener};
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut daemon = crate::daemon::tests::fake_recording_daemon(temp.path());
+        let fixture = Fixture::new(true, CAPTURE_LIMIT);
+        let muter = fixture.muter.clone();
+        let mic = fixture.mic.clone();
+        Arc::get_mut(&mut daemon.shared).unwrap().dictation = fixture.manager;
+        let endpoint = Endpoint::new(temp.path());
+        let mut listener = Listener::bind(temp.path()).unwrap();
+        let server_daemon = daemon.clone();
+        let server = tokio::spawn(async move {
+            crate::server::serve_connection(server_daemon, listener.accept().await.unwrap()).await
+        });
+        let (started, start_seen) = tokio::sync::oneshot::channel();
+        let (send_slow, await_slow) = tokio::sync::oneshot::channel();
+        let peer = tokio::task::spawn_blocking(move || {
+            let mut client = Client::connect_daemon(&endpoint, Duration::from_secs(1))
+                .unwrap()
+                .unwrap();
+            client
+                .call(Call::DictationStart(Default::default()))
+                .unwrap();
+            assert!(matches!(
+                client.call(Call::Subscribe),
+                Err(CallError::Remote(error)) if error.code == IpcError::BUSY
+            ));
+            started.send(()).unwrap();
+            await_slow.blocking_recv().unwrap();
+            assert!(matches!(
+                client.call(Call::DictationRecentsClear),
+                Err(CallError::NotSent(error)) if error.kind() == std::io::ErrorKind::TimedOut
+            ));
+        });
+        start_seen.await.unwrap();
+        assert!(muter.muted());
+        assert_eq!(daemon.shared.bus.subscriber_count(), 0);
+        let history_lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(fixture.data.path().join("dictation/.lock"))
+            .unwrap();
+        history_lock.lock().unwrap();
+        send_slow.send(()).unwrap();
+        peer.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while muter.muted() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("EOF did not release the dictation while Recents was blocked");
+        assert!(!server.is_finished(), "the unrelated RPC is still blocked");
+        assert_eq!(mic.stopped.load(std::sync::atomic::Ordering::Acquire), 1);
+        history_lock.unlock().unwrap();
+        server.await.unwrap().unwrap();
     }
 
     #[tokio::test]
@@ -1249,8 +2052,6 @@ mod tests {
         for call in [
             Call::InstallAcquire,
             Call::LibrarySwitchAcquire,
-            Call::ShutdownAcquire,
-            Call::ShutdownIfIdle,
             Call::Shutdown,
         ] {
             let temp = tempfile::tempdir().unwrap();
@@ -1281,10 +2082,7 @@ mod tests {
             assert!(
                 matches!(events.try_recv().unwrap(), DictationEvent::Cancelled { dictation_id } if dictation_id == id.dictation_id)
             );
-            if matches!(
-                call,
-                Call::InstallAcquire | Call::LibrarySwitchAcquire | Call::ShutdownAcquire
-            ) {
+            if matches!(call, Call::InstallAcquire | Call::LibrarySwitchAcquire) {
                 let refused = source
                     .handle(Request::new(Call::DictationStart(Default::default())))
                     .await;
@@ -1294,9 +2092,39 @@ mod tests {
     }
 
     #[test]
+    fn ui_only_settings_and_hotwords_leave_active_dictation_running() {
+        use broscribe_core::dictation_config::DictationPopupPosition;
+        let fixture = Fixture::new(true, CAPTURE_LIMIT);
+        let (id, mut rec) = fixture.start();
+        Config::update(&fixture.manager.data_dir, |config| {
+            config.dictation.position = DictationPopupPosition::Top;
+            config.dictation.sound_enabled = !config.dictation.sound_enabled;
+            config.dictation.history_max = 25;
+            config.dictation.keep_audio = DictationAudioRetention::Never;
+            config.dictation.last_translate_language = Some("fr".into());
+            config.dictation.recent_translate_languages = vec!["fr".into()];
+            config.dictation.unload_after = DictationUnloadPolicy::Immediate;
+            config.hotwords = vec!["Synthetic".into()];
+            Ok(())
+        })
+        .unwrap();
+        lock(&fixture.manager.state).checked_config = None;
+        fixture.manager.tick();
+        assert_eq!(fixture.manager.status().dictation_id, Some(id));
+        assert!(fixture.muter.muted());
+        assert!(!matches!(
+            rec.try_recv(),
+            Ok(DictationEvent::Cancelled { .. })
+        ));
+    }
+
+    #[test]
     fn warm_worker_expires_and_reloads_on_settings_changes() {
         let fixture = Fixture::new(false, CAPTURE_LIMIT);
-        fixture.manager.warmup().unwrap();
+        fixture
+            .manager
+            .warmup(fixture.manager.reserve(None).unwrap())
+            .unwrap();
         lock(&fixture.manager.state)
             .worker
             .as_mut()

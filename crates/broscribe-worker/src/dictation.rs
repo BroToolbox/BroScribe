@@ -39,14 +39,19 @@ pub fn run(data_dir: &Path) -> Result<()> {
         if stopped.load(Ordering::Acquire) || matches!(request, WorkerRequest::Shutdown) {
             break;
         }
+        let fence = request.fence().cloned();
         let reply = match worker.handle(request, &cancelled, &mut |reply| {
             write_reply(&mut stdout, &reply)
         }) {
-            _ if cancelled.load(Ordering::Acquire) => WorkerReply::Cancelled,
+            _ if cancelled.load(Ordering::Acquire) => break,
             Ok(reply) => reply,
-            Err(error) => WorkerReply::Failed {
-                code: error.code().into(),
-            },
+            Err(error) => {
+                let code = error.code().into();
+                match fence {
+                    Some(fence) => WorkerReply::Failed { fence, code },
+                    None => WorkerReply::WarmupFailed { code },
+                }
+            }
         };
         write_reply(&mut stdout, &reply)?;
     }
@@ -110,17 +115,6 @@ impl Worker<'_> {
         progress: &mut impl FnMut(WorkerReply) -> Result<()>,
     ) -> Result<WorkerReply> {
         check_cancelled(cancelled)?;
-        if matches!(
-            request,
-            WorkerRequest::TranscribeChunk {
-                emit_partials: false,
-                ..
-            }
-        ) {
-            return Ok(WorkerReply::Partial {
-                text: String::new(),
-            });
-        }
         let config = Config::load(self.data_dir)?;
         if self.asr.is_none() && matches!(request, WorkerRequest::Warmup) {
             let model = config
@@ -135,22 +129,25 @@ impl Worker<'_> {
             .as_deref_mut()
             .ok_or_else(|| Error::NotConfigured("dictation ASR needs warmup".into()))?;
         apply_hotwords(asr, &config.hotwords)?;
-        let (wav, transforms) = match request {
+        let (fence, wav, transforms) = match request {
             WorkerRequest::Warmup => return Ok(WorkerReply::Ready),
-            WorkerRequest::TranscribeChunk { wav, .. } => (wav, None),
+            WorkerRequest::TranscribeChunk { fence, wav } => (fence, wav, None),
             WorkerRequest::Finish {
+                fence,
                 wav,
                 ai_rewrite,
                 translate_to,
-            } => (wav, Some((ai_rewrite, translate_to))),
-            WorkerRequest::Cancel | WorkerRequest::Shutdown => return Ok(WorkerReply::Cancelled),
+            } => (fence, wav, Some((ai_rewrite, translate_to))),
+            WorkerRequest::Cancel | WorkerRequest::Shutdown => {
+                unreachable!("handled by the command reader")
+            }
         };
         check_cancelled(cancelled)?;
         let audio = decode_16k(&NativePlatform::decoder_chain(), &wav)?;
         let language = config.dictation.language.as_deref();
         let raw = recognize(asr, &audio.samples, language, cancelled)?;
         let Some((rewrite, target)) = transforms else {
-            return Ok(WorkerReply::Partial { text: raw });
+            return Ok(WorkerReply::Partial { fence, text: raw });
         };
         let cleaned = if config.dictation.remove_hesitations {
             clean_dictation_text(&raw, language)
@@ -166,6 +163,7 @@ impl Worker<'_> {
         };
         if !result.text.is_empty() && (target.is_some() || rewrite) {
             progress(WorkerReply::Recognized {
+                fence: fence.clone(),
                 text: result.text.clone(),
                 source_language: result.source_language.clone(),
             })?;
@@ -195,13 +193,20 @@ impl Worker<'_> {
                 result.target_language = Some(tag);
             }
             if rewrite {
-                result.text = transform(&providers, config.dictation.ai_prompt.as_deref().unwrap_or("Rewrite the supplied dictation for clarity and grammar. Preserve its meaning."), result.target_language.as_deref().or(language), &result.text, cancelled)?;
+                let instruction = rewrite_instruction(config.dictation.ai_prompt.as_deref());
+                result.text = transform(
+                    &providers,
+                    &instruction,
+                    result.target_language.as_deref().or(language),
+                    &result.text,
+                    cancelled,
+                )?;
                 result.ai_rewritten = true;
             }
         }
         result.original_text = (result.text != raw).then_some(raw);
         check_cancelled(cancelled)?;
-        Ok(WorkerReply::Finished { result })
+        Ok(WorkerReply::Finished { fence, result })
     }
 }
 
@@ -262,6 +267,16 @@ fn recognize(
 
 fn rms(samples: &[f32]) -> f32 {
     broscribe_platform::capture::levels(samples).1
+}
+
+fn rewrite_instruction(additional: Option<&str>) -> String {
+    let mut instruction =
+        "Rewrite the supplied dictation for clarity and grammar. Preserve its meaning.".to_owned();
+    if let Some(additional) = additional {
+        instruction.push('\n');
+        instruction.push_str(additional);
+    }
+    instruction
 }
 
 fn transform(
@@ -355,26 +370,10 @@ mod tests {
     }
 
     #[test]
-    fn disabled_partials_skip_audio_reads_and_decodes() {
-        let tmp = tempfile::tempdir().unwrap();
-        let asr = TestAsr::default();
-        let calls = asr.calls.clone();
-        let mut worker = Worker {
-            data_dir: tmp.path(),
-            asr: Some(Box::new(asr)),
-        };
-        let reply = worker
-            .handle(
-                WorkerRequest::TranscribeChunk {
-                    wav: tmp.path().join("missing.wav"),
-                    emit_partials: false,
-                },
-                &AtomicBool::new(false),
-                &mut |_| panic!("unexpected dictation progress"),
-            )
-            .unwrap();
-        assert!(matches!(reply, WorkerReply::Partial { text } if text.is_empty()));
-        assert!(calls.lock().unwrap().is_empty());
+    fn custom_rewrite_instructions_extend_the_default() {
+        let instruction = rewrite_instruction(Some("Use short sentences."));
+        assert!(instruction.starts_with("Rewrite the supplied dictation"));
+        assert!(instruction.ends_with("Use short sentences."));
     }
 
     #[test]

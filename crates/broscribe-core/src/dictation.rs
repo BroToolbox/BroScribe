@@ -283,6 +283,7 @@ impl DictationStore {
     }
 
     /// Apply the current policy and return the number of audio and temporary files removed.
+    /// The profile owner must have no in-flight scratch WAV when running this.
     pub fn sweep(
         &self,
         now: DateTime<FixedOffset>,
@@ -294,6 +295,7 @@ impl DictationStore {
             return Ok(0);
         }
         let _lock = self.lock()?;
+        let removed_scratch = self.delete_files(self.scratch_files()?)?;
         let mut entries = match self.list() {
             Ok(entries) => entries,
             Err(error @ Error::Schema(_)) => {
@@ -310,7 +312,27 @@ impl DictationStore {
         if changed {
             self.save(&entries)?;
         }
-        self.delete_files(cleanup)
+        Ok(removed_scratch + self.delete_files(cleanup)?)
+    }
+
+    /// Removes scratch WAVs when the profile owner has no in-flight audio request.
+    pub fn sweep_scratch(&self) -> Result<usize> {
+        if !self.root_exists()? {
+            return Ok(0);
+        }
+        let _lock = self.lock()?;
+        self.delete_files(self.scratch_files()?)
+    }
+
+    fn scratch_files(&self) -> Result<Vec<PathBuf>> {
+        matching_files(&self.root, |name| {
+            name.to_str()
+                .and_then(|name| name.strip_prefix(".scratch-"))
+                .and_then(|name| name.strip_suffix(".wav"))
+                .is_some_and(|id| {
+                    id.len() == 16 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                })
+        })
     }
 
     fn apply_retention(
@@ -848,6 +870,28 @@ mod tests {
             5
         );
         assert!(store.list().unwrap().iter().all(|e| e.audio_file.is_none()));
+    }
+
+    #[test]
+    fn sweeps_remove_only_owned_scratch_wavs() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DictationStore::new(dir.path());
+        fs::create_dir(&store.root).unwrap();
+        let scratch = store.root.join(".scratch-1234abcdef123456.wav");
+        let foreign = store.root.join(".scratch-0234ABCDEF123456.wav");
+        fs::write(&foreign, b"foreign").unwrap();
+        fs::write(&scratch, b"synthetic").unwrap();
+        assert_eq!(store.sweep_scratch().unwrap(), 1);
+        assert!(!scratch.exists());
+        fs::write(&scratch, b"synthetic").unwrap();
+        assert_eq!(
+            store
+                .sweep(now(), 10, DictationAudioRetention::Never)
+                .unwrap(),
+            1
+        );
+        assert!(!scratch.exists());
+        assert!(foreign.exists());
     }
 
     #[test]

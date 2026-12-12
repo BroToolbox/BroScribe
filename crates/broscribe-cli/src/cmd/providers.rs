@@ -161,7 +161,6 @@ pub(super) fn configure(ctx: &mut Ctx<'_>, id: &str, address: &str, model: &str)
     validate_provider_address(address)?;
     broscribe_core::config::validate_model_name(model)?;
     let origin = normalized_origin(address)?;
-    super::dictate::unload_for_model_change(ctx.data_dir())?;
     let secrets = &ctx.deps.secrets;
     Config::update(ctx.data_dir(), |config| {
         ctx.check_request_cancelled()?;
@@ -186,6 +185,7 @@ pub(super) fn configure(ctx: &mut Ctx<'_>, id: &str, address: &str, model: &str)
         provider.model = Some(model.to_owned());
         Ok(())
     })?;
+    super::dictate::unload_for_model_change(ctx.data_dir())?;
     ctx.emit(
         json!({"id": id, "base_url": address, "model": model}),
         |out| writeln!(out, "Saved the server address and model for {id}."),
@@ -239,7 +239,6 @@ pub(super) fn set_model(ctx: &mut Ctx<'_>, id: &str, model: Option<&str>) -> Res
 pub(super) fn prefer(ctx: &mut Ctx<'_>, id: &str) -> Result<()> {
     let registry = registry(ctx)?;
     registry.require(id)?.require_llm()?;
-    super::dictate::unload_for_model_change(ctx.data_dir())?;
     let (config, ()) = Config::update(ctx.data_dir(), |config| {
         ctx.check_request_cancelled()?;
         broscribe_pipeline::enrich::llm_provider_ids(config, &registry, Some(id))?;
@@ -252,6 +251,7 @@ pub(super) fn prefer(ctx: &mut Ctx<'_>, id: &str) -> Result<()> {
         config.profile.llm.insert(0, id.to_owned());
         Ok(())
     })?;
+    super::dictate::unload_for_model_change(ctx.data_dir())?;
     ctx.emit(json!({"preferred": id, "llm": config.profile.llm}), |out| {
         writeln!(out, "{id} is first for automatic summaries.")
     })
@@ -329,6 +329,7 @@ pub(super) fn enable(
         }
         Ok(grant_consent(c, id))
     })?;
+    super::dictate::unload_for_model_change(ctx.data_dir())?;
     let consented_at = config.provider(id).and_then(|p| p.consented_at);
     let in_profile = config.profile.llm.contains(&entry.id);
     ctx.emit(
@@ -361,6 +362,7 @@ pub(super) fn disable(ctx: &mut Ctx<'_>, id: &str) -> Result<()> {
         ctx.check_request_cancelled()?;
         Ok(withdraw_consent(c, id))
     })?;
+    super::dictate::unload_for_model_change(ctx.data_dir())?;
     ctx.emit(json!({ "id": id, "enabled": false }), |out| {
         writeln!(out, "{id} is disabled.")
     })
@@ -473,6 +475,7 @@ fn set_key_from(
         check_http_origin(current, id, &origin)?;
         ctx.deps.secrets.set(&api_key_secret(id), &key)
     })?;
+    super::dictate::unload_for_model_change(ctx.data_dir())?;
     ctx.emit(json!({ "provider": id, "stored": true }), |out| {
         writeln!(out, "Stored the API key for {id}.")
     })
@@ -486,6 +489,7 @@ pub(super) fn delete_key(ctx: &mut Ctx<'_>, id: &str) -> Result<()> {
     if deleted {
         ctx.deps.secrets.delete(&account)?;
     }
+    super::dictate::unload_for_model_change(ctx.data_dir())?;
     ctx.emit(json!({ "provider": id, "deleted": deleted }), |out| {
         if deleted {
             writeln!(out, "Deleted the API key for {id}.")

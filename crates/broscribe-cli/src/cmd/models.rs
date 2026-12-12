@@ -887,9 +887,6 @@ pub(super) fn models(ctx: &mut Ctx<'_>, action: ModelsCmd) -> Result<()> {
                     .completed_steps
                     .iter()
                     .any(|step| step == "models");
-            if previous != id && role == Role::Asr {
-                super::dictate::unload_for_model_change(&data_dir)?;
-            }
             if role == Role::Asr
                 || previous != id
                 || library.is_some()
@@ -944,6 +941,9 @@ pub(super) fn models(ctx: &mut Ctx<'_>, action: ModelsCmd) -> Result<()> {
                 }
             }
             let changed = previous != id;
+            if changed && role == Role::Asr {
+                super::dictate::unload_for_model_change(&data_dir)?;
+            }
             let reembed = embedder
                 .zip(library)
                 .map(|(e, lib)| reembed_in(ctx, &lib, &config, e.as_ref()))

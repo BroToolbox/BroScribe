@@ -199,6 +199,7 @@ impl Control {
 struct Marker {
     device_uid: String,
     control: Control,
+    pending: bool,
 }
 
 impl Marker {
@@ -206,6 +207,7 @@ impl Marker {
         match self.control {
             Control::Mute => json!({
                 "device_uid": self.device_uid,
+                "pending": self.pending,
                 "kind": "mute",
                 "prior_volume": null
             }),
@@ -214,6 +216,7 @@ impl Marker {
                 prior_volume,
             } => json!({
                 "device_uid": self.device_uid,
+                "pending": self.pending,
                 "kind": "volume",
                 "selector": selector,
                 "prior_volume": prior_volume
@@ -249,6 +252,10 @@ impl Marker {
         Ok(Self {
             device_uid: device_uid.into(),
             control,
+            pending: match data.get("pending") {
+                Some(value) => value.as_bool().ok_or_else(invalid)?,
+                None => false,
+            },
         })
     }
 }
@@ -502,6 +509,7 @@ fn mute_for_dictation_with(backend: &dyn AudioBackend, path: &Path) -> Result<Mu
     journal.devices.push(Marker {
         device_uid: device_uid.clone(),
         control,
+        pending: true,
     });
     journal.write(path)?;
 
@@ -518,6 +526,8 @@ fn mute_for_dictation_with(backend: &dyn AudioBackend, path: &Path) -> Result<Mu
         return Err(err);
     }
     control.confirm(backend, device, true)?;
+    journal.devices.last_mut().expect("new mute marker").pending = false;
+    journal.write(path)?;
     Ok(MuteOutcome::Muted)
 }
 
@@ -532,10 +542,17 @@ fn recover_with(backend: &dyn AudioBackend, path: &Path) -> Result<bool> {
     let mut remaining = Vec::with_capacity(journal.devices.len());
     let mut recovered_any = false;
     let mut first_error = None;
-    for entry in journal.devices {
+    for mut entry in journal.devices {
         match backend.device_for_uid(&entry.device_uid) {
             Ok(Some(device)) => {
                 let res = (|| {
+                    if entry.pending {
+                        // A successful set can become visible after the first
+                        // confirmation timed out. Keep the durable marker
+                        // until the requested mute is visible and reversed.
+                        entry.control.confirm(backend, device, true)?;
+                        entry.pending = false;
+                    }
                     if entry.control.is_quiet(backend, device)? {
                         entry.control.set(backend, device, false)?;
                         entry.control.confirm(backend, device, false)?;
@@ -778,6 +795,7 @@ mod tests {
                 devices: vec![Marker {
                     device_uid: "test-output".into(),
                     control,
+                    pending: false,
                 }],
             };
             journal.write(&path).unwrap();
@@ -846,6 +864,20 @@ mod tests {
             mute_for_dictation_with(&backend, &path),
             Err(Error::AlreadyExists(_))
         ));
+        assert!(recover_with(&backend, &path).is_err());
+        assert!(
+            path.exists(),
+            "cancel must keep recovery for an unconfirmed mute"
+        );
+        {
+            let mut devices = backend.devices.borrow_mut();
+            let device = devices.get_mut(&1).unwrap();
+            device.freeze_readback = false;
+            device.muted = Some(true);
+        }
+        assert!(recover_with(&backend, &path).unwrap());
+        assert_eq!(backend.devices.borrow()[&1].muted, Some(false));
+        assert!(!path.exists());
     }
 
     #[test]

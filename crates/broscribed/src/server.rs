@@ -6,7 +6,7 @@ use crate::Daemon;
 use broscribe_ipc::{AgentBuild, AgentPing, Call, IpcError, Request, Response};
 use broscribe_platform_native::{
     NativePlatform,
-    ipc::{self, Connection, Listener},
+    ipc::{self, Connection, ConnectionReader, ConnectionWriter, Listener},
 };
 use std::io;
 
@@ -169,26 +169,57 @@ async fn accept_retry<S, T>(
 /// One connection: its requests are answered on its own [`ClientConnection`],
 /// so an install admission it acquired and did not confirm ends when it
 /// closes (read end, error or abort drop the connection handle).
-async fn serve_connection(daemon: Daemon, connection: Connection) -> io::Result<()> {
-    let (mut read, mut write) = connection.into_split();
+pub(crate) async fn serve_connection(daemon: Daemon, connection: Connection) -> io::Result<()> {
+    let (read, write) = connection.into_split();
     let mut client = daemon.connect();
-    let mut events = client.take_dictation_events();
-    loop {
-        // Keep a partial incoming request alive across outgoing telemetry.
-        // The platform line reader consumes bytes before a line is complete.
-        let line = {
-            let next = read.read_line();
-            tokio::pin!(next);
-            loop {
-                tokio::select! {
-                    biased;
-                    line = &mut next => break line?,
-                    Some(event) = events.recv() => {
-                        let line = event.to_line().map_err(io::Error::other)?;
-                        tokio::time::timeout(std::time::Duration::from_secs(2), write.write_line(line))
-                            .await.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "dictation event writer stalled"))??;
-                    }
-                }
+    let events = client.take_dictation_events();
+    let (send, recv) = tokio::sync::mpsc::channel(4);
+    let requests = serve_requests(&daemon, &client, write, recv, events);
+    tokio::pin!(requests);
+    tokio::select! {
+        biased;
+        result = read_requests(read, send) => {
+            client.disconnect().await;
+            // Finish an admitted RPC so its outcome remains available for
+            // reconciliation, even when the peer no longer needs the answer.
+            let _ = requests.await;
+            result
+        }
+        result = &mut requests => {
+            client.disconnect().await;
+            result
+        }
+    }
+}
+
+async fn read_requests(
+    mut read: ConnectionReader,
+    send: tokio::sync::mpsc::Sender<String>,
+) -> io::Result<()> {
+    while let Some(line) = read.read_line().await? {
+        send.try_send(line).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "too many pipelined requests")
+        })?;
+    }
+    Ok(())
+}
+
+async fn serve_requests(
+    daemon: &Daemon,
+    client: &crate::daemon::ClientConnection,
+    mut write: ConnectionWriter,
+    mut read: tokio::sync::mpsc::Receiver<String>,
+    mut events: tokio::sync::mpsc::Receiver<broscribe_ipc::dictation::DictationEvent>,
+) -> io::Result<()> {
+    while !client.is_closed() {
+        let line = tokio::select! {
+            biased;
+            line = read.recv() => line,
+            Some(event) = events.recv() => {
+                let line = event.to_line().map_err(io::Error::other)?;
+                tokio::time::timeout(std::time::Duration::from_secs(2), write.write_line(line))
+                    .await.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "dictation event writer stalled"))??;
+                continue;
             }
         };
         let Some(line) = line else { return Ok(()) };
@@ -204,12 +235,15 @@ async fn serve_connection(daemon: Daemon, connection: Connection) -> io::Result<
             }
         };
         let subscribe = matches!(request.call, Call::Subscribe);
-        let mut subscriber = subscribe.then(|| daemon.subscribe());
         let response = client.handle(request).await;
+        if client.is_closed() {
+            return Ok(());
+        }
+        let subscriber = (subscribe && response.outcome.is_ok()).then(|| daemon.subscribe());
         write
             .write_line(response.to_line().map_err(io::Error::other)?)
             .await?;
-        if let Some(sub) = subscriber.as_mut() {
+        if let Some(mut sub) = subscriber {
             for event in daemon.subscription_snapshot() {
                 write
                     .write_line(event.to_line().map_err(io::Error::other)?)
@@ -218,7 +252,7 @@ async fn serve_connection(daemon: Daemon, connection: Connection) -> io::Result<
             while let Some(published) = tokio::select! {
                 published = sub.next_published() => published,
                 // A subscription is output-only. EOF wakes it even while idle.
-                result = read.read_line() => return result.map(|_| ()),
+                _ = read.recv() => return Ok(()),
             } {
                 let framed = published.framed_line().map_err(io::Error::other)?;
                 write.write_framed_line(framed.as_bytes()).await?;
@@ -234,6 +268,7 @@ async fn serve_connection(daemon: Daemon, connection: Connection) -> io::Result<
             return Ok(());
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]

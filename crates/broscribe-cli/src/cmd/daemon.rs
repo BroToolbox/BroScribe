@@ -76,6 +76,7 @@ const SERVICE_CODES: &[&str] = &[
     IpcError::STALE_READER,
     "partial_outcome",
     "cancelled",
+    "dictation_busy",
     "dictation_connection_closed",
     "dictation_not_owned",
     "dictation_microphone",
