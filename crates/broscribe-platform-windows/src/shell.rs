@@ -1,6 +1,6 @@
 use broscribe_platform::follow_up::{
-    CalendarInviteDraft, EmailDraft, FOLLOW_UP_DIR, TaskDraft, stage_calendar_invite,
-    stage_mail_draft,
+    CalendarInviteDraft, EmailDraft, FOLLOW_UP_DIR, TaskDraft, stage_calendar_invite_with_dir,
+    stage_mail_draft_with_dir,
 };
 use broscribe_platform::{
     AppPaths, Autostart, BrowserLauncher, Error, FollowUpLauncher, HostPlatform, LoginJob,
@@ -24,7 +24,7 @@ use windows::{
         },
         System::{
             Com::{
-                CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree, IPersistFile,
+                CLSCTX_INPROC_SERVER, CoCreateGuid, CoCreateInstance, CoTaskMemFree, IPersistFile,
                 StructuredStorage::*,
             },
             Memory::{GetProcessHeap, HEAP_FLAGS, HeapAlloc, HeapFree},
@@ -198,6 +198,35 @@ fn ensure_private_follow_up_dir(cache_dir: &Path) -> Result<()> {
     }
 }
 
+fn create_private_staging_folder(root: &Path) -> Result<PathBuf> {
+    let security = crate::ipc::PipeSecurity::private_directory()
+        .map_err(|e| Error::io("securing the follow-up draft folder", e))?;
+    for _ in 0..8 {
+        let id = unsafe { CoCreateGuid() }
+            .map_err(|e| crate::error("naming the follow-up draft folder", e))?;
+        let name = format!("{:016x}", id.to_u128() & u128::from(u64::MAX));
+        let folder = root.join(name);
+        let wide = crate::wide(&folder);
+        match unsafe { CreateDirectoryW(PCWSTR(wide.as_ptr()), Some(security.attributes())) } {
+            Ok(()) => return Ok(folder),
+            Err(e) if e.code() == ERROR_ALREADY_EXISTS.to_hresult() => continue,
+            Err(e) => {
+                return Err(crate::error(
+                    "creating the private follow-up draft folder",
+                    e,
+                ));
+            }
+        }
+    }
+    Err(Error::io(
+        "naming the follow-up draft folder",
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "could not allocate a unique follow-up draft folder",
+        ),
+    ))
+}
+
 fn open_staged(path: &Path, operation: &'static str) -> Result<()> {
     open_shell_target(plain_verbatim(path), operation)
 }
@@ -205,13 +234,15 @@ fn open_staged(path: &Path, operation: &'static str) -> Result<()> {
 impl FollowUpLauncher for WinFollowUpLauncher {
     fn open_mail_draft(&self, draft: &EmailDraft) -> Result<()> {
         ensure_private_follow_up_dir(&self.cache_dir)?;
-        let path = stage_mail_draft(&self.cache_dir, draft)?;
+        let path =
+            stage_mail_draft_with_dir(&self.cache_dir, draft, create_private_staging_folder)?;
         open_staged(&path, "opening the mail draft")
     }
 
     fn open_calendar_invite(&self, draft: &CalendarInviteDraft) -> Result<()> {
         ensure_private_follow_up_dir(&self.cache_dir)?;
-        let path = stage_calendar_invite(&self.cache_dir, draft)?;
+        let path =
+            stage_calendar_invite_with_dir(&self.cache_dir, draft, create_private_staging_folder)?;
         open_staged(&path, "opening the calendar invite")
     }
 

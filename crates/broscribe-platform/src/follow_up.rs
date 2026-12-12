@@ -39,26 +39,106 @@ pub fn stage_mail_draft(cache_dir: &Path, draft: &EmailDraft) -> Result<PathBuf>
     stage(cache_dir, MAIL_FILENAME, &draft.render_eml()?)
 }
 
+/// Renders `draft` and stages it inside a caller-created private subfolder of
+/// `<cache>/follow-up`.
+pub fn stage_mail_draft_with_dir<F>(
+    cache_dir: &Path,
+    draft: &EmailDraft,
+    create_folder: F,
+) -> Result<PathBuf>
+where
+    F: FnOnce(&Path) -> Result<PathBuf>,
+{
+    stage_with_dir(
+        cache_dir,
+        MAIL_FILENAME,
+        &draft.render_eml()?,
+        create_folder,
+    )
+}
+
 /// Renders `draft` and stages it as `<cache>/follow-up/<id>/follow-up.ics`.
 pub fn stage_calendar_invite(cache_dir: &Path, draft: &CalendarInviteDraft) -> Result<PathBuf> {
     stage(cache_dir, INVITE_FILENAME, &draft.render_ics()?)
 }
 
-fn stage(cache_dir: &Path, filename: &str, text: &str) -> Result<PathBuf> {
+/// Renders `draft` and stages it inside a caller-created private subfolder of
+/// `<cache>/follow-up`.
+pub fn stage_calendar_invite_with_dir<F>(
+    cache_dir: &Path,
+    draft: &CalendarInviteDraft,
+    create_folder: F,
+) -> Result<PathBuf>
+where
+    F: FnOnce(&Path) -> Result<PathBuf>,
+{
+    stage_with_dir(
+        cache_dir,
+        INVITE_FILENAME,
+        &draft.render_ics()?,
+        create_folder,
+    )
+}
+
+fn prepare_staging_root(cache_dir: &Path) -> Result<PathBuf> {
     let root = cache_dir.join(FOLLOW_UP_DIR);
     ensure_private_dir(&root)?;
     remove_stale(&root);
+    Ok(root)
+}
+
+fn stage_in_folder(folder: &Path, filename: &str, text: &str) -> Result<PathBuf> {
+    let path = folder.join(filename);
+    write_atomic_with_mode(&path, text.as_bytes(), Some(0o600))?;
+    Ok(path)
+}
+
+fn stage(cache_dir: &Path, filename: &str, text: &str) -> Result<PathBuf> {
+    let root = prepare_staging_root(cache_dir)?;
     // A fresh folder with a random 16-character name, owner-only on Unix.
     let mut builder = tempfile::Builder::new();
     builder.prefix("").rand_bytes(STAGED_FOLDER_LEN);
     #[cfg(unix)]
     builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
     let folder = builder.tempdir_in(&root)?;
-    let path = folder.path().join(filename);
-    write_atomic_with_mode(&path, text.as_bytes(), Some(0o600))?;
+    stage_in_folder(folder.path(), filename, text)?;
     // Keep only after the atomic write succeeds, so a failed write leaves no empty folder.
     let kept = folder.keep();
     Ok(kept.join(filename))
+}
+
+fn stage_with_dir<F>(
+    cache_dir: &Path,
+    filename: &str,
+    text: &str,
+    create_folder: F,
+) -> Result<PathBuf>
+where
+    F: FnOnce(&Path) -> Result<PathBuf>,
+{
+    let root = prepare_staging_root(cache_dir)?;
+    let folder = create_folder(&root)?;
+    if folder.parent() != Some(root.as_path())
+        || !folder.file_name().is_some_and(is_staged_folder_name)
+    {
+        return Err(Error::InvalidInput(
+            "follow-up staging folder must be a 16-character subfolder of follow-up".into(),
+        ));
+    }
+    let meta = std::fs::symlink_metadata(&folder).map_err(|e| Error::io_at(&folder, e))?;
+    if meta.file_type().is_symlink() || crate::release_layout::is_reparse(&meta) || !meta.is_dir() {
+        return Err(Error::io_at(
+            &folder,
+            std::io::Error::new(ErrorKind::PermissionDenied, "not a plain directory"),
+        ));
+    }
+    match stage_in_folder(&folder, filename, text) {
+        Ok(path) => Ok(path),
+        Err(err) => {
+            let _ = std::fs::remove_dir(&folder);
+            Err(err)
+        }
+    }
 }
 
 /// Creates `path` (and missing parents) if absent, refuses symlinks or
@@ -68,9 +148,13 @@ fn ensure_private_dir(path: &Path) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| Error::io_at(parent, e))?;
     }
-    let mut builder = std::fs::DirBuilder::new();
+    let builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    let builder = {
+        let mut builder = builder;
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder
+    };
     match builder.create(path) {
         Ok(()) => {}
         Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
@@ -109,6 +193,15 @@ fn is_staged_folder_name(name: &std::ffi::OsStr) -> bool {
     name.to_str().is_some_and(|s| {
         s.len() == STAGED_FOLDER_LEN && s.bytes().all(|b| b.is_ascii_alphanumeric())
     })
+}
+
+fn is_staged_file_name(name: &std::ffi::OsStr) -> bool {
+    let Some(text) = name.to_str() else {
+        return false;
+    };
+    matches!(text, MAIL_FILENAME | INVITE_FILENAME)
+        || broscribe_core::fsutil::atomic_temp_target(text)
+            .is_some_and(|(target, _)| matches!(target, MAIL_FILENAME | INVITE_FILENAME))
 }
 
 fn is_stale(meta: &std::fs::Metadata) -> bool {
@@ -158,7 +251,7 @@ fn remove_stale(root: &Path) {
         let mut removed_any = false;
         for file_entry in files.flatten() {
             let name = file_entry.file_name();
-            if name != MAIL_FILENAME && name != INVITE_FILENAME {
+            if !is_staged_file_name(&name) {
                 continue;
             }
             let file = file_entry.path();
@@ -314,5 +407,69 @@ mod tests {
         symlink(external.path(), bad_cache.path().join(FOLLOW_UP_DIR)).unwrap();
         assert!(stage_mail_draft(bad_cache.path(), &mail()).is_err());
         assert!(victim.exists());
+    }
+
+    #[test]
+    fn cleanup_sweeps_stale_atomic_temp_files_only() {
+        let cache = tempfile::tempdir().unwrap();
+        let root = cache.path().join(FOLLOW_UP_DIR);
+        let stale_dir = root.join("StaleTempDir1234");
+        let fresh_dir = root.join("FreshTempDir1234");
+        std::fs::create_dir_all(&stale_dir).unwrap();
+        std::fs::create_dir_all(&fresh_dir).unwrap();
+
+        let stale_tmp = stale_dir.join(".follow-up.eml.tmp-1234-deadbeef");
+        let fresh_tmp = fresh_dir.join(".follow-up.ics.tmp-1234-deadbeef");
+        let unrelated_tmp = fresh_dir.join(".other.tmp-1234-deadbeef");
+        std::fs::write(&stale_tmp, "interrupted eml").unwrap();
+        std::fs::write(&fresh_tmp, "in-progress ics").unwrap();
+        std::fs::write(&unrelated_tmp, "unrelated").unwrap();
+
+        let day_ago = SystemTime::now() - STAGED_LIFETIME - Duration::from_secs(60);
+        for target in [&stale_tmp, &unrelated_tmp] {
+            std::fs::File::options()
+                .write(true)
+                .open(target)
+                .unwrap()
+                .set_modified(day_ago)
+                .unwrap();
+        }
+
+        stage_mail_draft(cache.path(), &mail()).unwrap();
+        assert!(!stale_tmp.exists(), "stale interrupted draft temp is swept");
+        assert!(!stale_dir.exists(), "emptied stale draft folder is removed");
+        assert!(fresh_tmp.exists(), "fresh temp draft stays");
+        assert!(unrelated_tmp.exists(), "unrelated stale temp file stays");
+    }
+
+    #[test]
+    fn custom_folder_staging_isolates_and_validates_target_folder() {
+        let cache = tempfile::tempdir().unwrap();
+        let path = stage_mail_draft_with_dir(cache.path(), &mail(), |root| {
+            let folder = root.join("CustomFolder1234");
+            std::fs::create_dir(&folder)?;
+            Ok(folder)
+        })
+        .unwrap();
+        assert_eq!(path.file_name().unwrap(), MAIL_FILENAME);
+        assert_eq!(
+            path.parent().unwrap().file_name().unwrap(),
+            "CustomFolder1234"
+        );
+
+        let wrong_name = stage_calendar_invite_with_dir(cache.path(), &invite(), |root| {
+            let folder = root.join("bad");
+            std::fs::create_dir(&folder)?;
+            Ok(folder)
+        });
+        assert_eq!(wrong_name.unwrap_err().code(), "invalid_input");
+
+        let outside = tempfile::tempdir().unwrap();
+        let wrong_parent = stage_mail_draft_with_dir(cache.path(), &mail(), |_| {
+            let folder = outside.path().join("ValidName1234567");
+            std::fs::create_dir(&folder)?;
+            Ok(folder)
+        });
+        assert_eq!(wrong_parent.unwrap_err().code(), "invalid_input");
     }
 }
