@@ -232,5 +232,374 @@
   "record.pending.sending": "Sending recording command…",
   "record.error.pause": "Couldn't pause recording.",
   "record.error.resume": "Couldn't resume recording.",
-  "record.error.stop": "Couldn't stop and save recording."
+  "record.error.stop": "Couldn't stop and save recording.",
+  "menu.top.file": "File",
+  "menu.top.edit": "Edit",
+  "menu.top.find": "Find",
+  "menu.top.view": "View",
+  "menu.top.go": "Go",
+  "menu.top.recording": "Recording",
+  "menu.top.window": "Window",
+  "menu.top.help": "Help",
+  "menu.app.about": "About BroScribe",
+  "menu.app.services": "Services",
+  "menu.app.hide": "Hide BroScribe",
+  "menu.app.hide_others": "Hide Others",
+  "menu.app.show_all": "Show All",
+  "menu.find.search_broscribe": "Search BroScribe",
+  "menu.view.enter_full_screen": "Enter Full Screen",
+  "menu.view.exit_full_screen": "Exit Full Screen",
+  "menu.edit.undo": "Undo",
+  "menu.edit.redo": "Redo",
+  "menu.edit.undo_named": "Undo {step}",
+  "menu.edit.redo_named": "Redo {step}",
+  "menu.edit.typing": "Typing",
+  "menu.edit.cut": "Cut",
+  "menu.edit.copy": "Copy",
+  "menu.edit.paste": "Paste",
+  "menu.window.zoom": "Zoom",
+  "menu.window.bring_all_to_front": "Bring All to Front",
+  "menu.recording.show_window": "Show recording window",
+  "menu.prompt.record": "Record {target}",
+  "menu.prompt.ignore": "Ignore {target}",
+  "menu.settings": {
+    "mac": "Settings…",
+    "other": "Settings"
+  },
+  "menu.setup_assistant": {
+    "mac": "Setup Assistant",
+    "other": "Setup assistant"
+  },
+  "menu.update.check": {
+    "mac": "Check for Updates",
+    "other": "Check for updates"
+  },
+  "menu.update.available": {
+    "mac": "Update Available",
+    "other": "Update available"
+  },
+  "menu.update.finish": {
+    "mac": "Finish Updating",
+    "other": "Finish updating"
+  },
+  "menu.file.import_recordings": {
+    "mac": "Import Recordings…",
+    "other": "Import recordings…"
+  },
+  "menu.file.import_folder": {
+    "mac": "Import Folder…",
+    "other": "Import folder…"
+  },
+  "menu.file.export_meeting": {
+    "mac": "Export Meeting…",
+    "other": "Export meeting…"
+  },
+  "menu.file.close": {
+    "mac": "Close",
+    "other": "Close window"
+  },
+  "menu.find.in_view": {
+    "mac": "Find…",
+    "other": "Find in this view"
+  },
+  "menu.find.next": {
+    "mac": "Find Next",
+    "other": "Find next"
+  },
+  "menu.find.previous": {
+    "mac": "Find Previous",
+    "other": "Find previous"
+  },
+  "menu.view.hide_sidebar": {
+    "mac": "Hide Sidebar",
+    "other": "Hide sidebar"
+  },
+  "menu.view.show_sidebar": {
+    "mac": "Show Sidebar",
+    "other": "Show sidebar"
+  },
+  "menu.view.larger_text": {
+    "mac": "Larger Text",
+    "other": "Larger text"
+  },
+  "menu.view.smaller_text": {
+    "mac": "Smaller Text",
+    "other": "Smaller text"
+  },
+  "menu.view.standard_text_size": {
+    "mac": "Standard Text Size",
+    "other": "Standard text size"
+  },
+  "menu.go.action_items": {
+    "mac": "Action Items",
+    "other": "Action items"
+  },
+  "menu.edit.select_all": {
+    "mac": "Select All",
+    "other": "Select all"
+  },
+  "menu.edit.undo_edit_person": {
+    "mac": "Edit Person",
+    "other": "edit person"
+  },
+  "menu.edit.undo_cant_tell": {
+    "mac": "Can’t Tell",
+    "other": "can’t tell"
+  },
+  "menu.edit.undo_action_status": {
+    "mac": "Action Item Status Change",
+    "other": "action item status change"
+  },
+  "menu.recording.show_controls": {
+    "mac": "Show Recording Controls",
+    "other": "Show recording controls"
+  },
+  "menu.recording.start": {
+    "mac": "Start Recording",
+    "other": "Start recording"
+  },
+  "menu.recording.pause": {
+    "mac": "Pause Recording",
+    "other": "Pause recording"
+  },
+  "menu.recording.resume": {
+    "mac": "Resume Recording",
+    "other": "Resume recording"
+  },
+  "menu.recording.stop_and_save": {
+    "mac": "Stop and Save Recording",
+    "other": "Stop and save recording"
+  },
+  "menu.recording.keep": {
+    "mac": "Keep Recording",
+    "other": "Keep recording"
+  },
+  "menu.recording.add_bookmark": {
+    "mac": "Add Bookmark",
+    "other": "Add bookmark"
+  },
+  "menu.recording.add_note": {
+    "mac": "Add Note",
+    "other": "Add note"
+  },
+  "menu.recording.copy_agent_details": {
+    "mac": "Copy Details",
+    "other": "Copy agent details"
+  },
+  "menu.help.shortcuts": {
+    "mac": "Keyboard Shortcuts",
+    "other": "Keyboard shortcuts"
+  },
+  "tray.finish_setup": {
+    "mac": "Finish Setup",
+    "other": "Finish setup"
+  },
+  "tray.copy_details": {
+    "mac": "Copy Details",
+    "other": "Copy details"
+  },
+  "tray.open_broscribe": "Open BroScribe",
+  "tray.status.not_recording": "Not recording",
+  "tray.status.update_held": "Recording off until the update is kept",
+  "tray.status.update_recover": "Recording off until update recovery finishes",
+  "tray.journal.library_mismatch": "Open the original library to recover recordings",
+  "tray.journal.library_unknown": "Older recordings need a choice in recording controls",
+  "tray.prompt.record": "Record",
+  "tray.prompt.ignore": "Ignore",
+  "tray.update.keep_version": "Keep BroScribe {version}",
+  "tray.look.recording": "BroScribe · Recording",
+  "tray.look.paused": "BroScribe · Paused",
+  "tray.tooltip.update_waiting": "update waiting",
+  "tray.tooltip.agent_unreachable": "can't reach BroScribe Agent",
+  "tray.tooltip.meetings_to_answer": {
+    "one": "{n} meeting to answer",
+    "other": "{n} meetings to answer"
+  },
+  "menu.meeting.rename": "Rename",
+  "menu.meeting.reveal_mac": "Show Recording in Finder",
+  "menu.meeting.play": "Play",
+  "menu.meeting.play_or_pause": "Play or pause",
+  "menu.meeting.copy_transcript": {
+    "mac": "Copy Transcript",
+    "other": "Copy transcript"
+  },
+  "menu.meeting.back_15s": {
+    "mac": "Back 15 Seconds",
+    "other": "Back 15 seconds"
+  },
+  "menu.meeting.forward_15s": {
+    "mac": "Forward 15 Seconds",
+    "other": "Forward 15 seconds"
+  },
+  "menu.meeting.name_voices": {
+    "mac": "Name Voices",
+    "other": "Name voices"
+  },
+  "menu.meeting.generate_summary": {
+    "mac": "Generate Summary…",
+    "other": "Generate summary…"
+  },
+  "menu.meeting.regenerate_summary": {
+    "mac": "Regenerate Summary…",
+    "other": "Regenerate summary…"
+  },
+  "menu.meeting.copy_summary": {
+    "mac": "Copy Summary",
+    "other": "Copy summary"
+  },
+  "menu.meeting.transcribe_again": {
+    "mac": "Transcribe Again…",
+    "other": "Transcribe again…"
+  },
+  "menu.meeting.keep_recording": {
+    "mac": "Keep This Recording",
+    "other": "Keep this recording"
+  },
+  "menu.meeting.stop_keeping_recording": {
+    "mac": "Stop Keeping This Recording",
+    "other": "Stop keeping this recording"
+  },
+  "menu.meeting.previous": {
+    "mac": "Previous Meeting",
+    "other": "Previous meeting"
+  },
+  "menu.meeting.next": {
+    "mac": "Next Meeting",
+    "other": "Next meeting"
+  },
+  "menu.meeting.delete": {
+    "mac": "Delete Meeting",
+    "other": "Delete meeting"
+  },
+  "meeting.edit.rename": "Rename",
+  "meeting.edit.add_tag": "Add Tag",
+  "meeting.edit.remove_tag": "Remove Tag",
+  "meeting.edit.mark_done": "Mark Done",
+  "meeting.edit.drop_action": "Drop Action",
+  "meeting.edit.reopen_action": "Reopen Action",
+  "meeting.edit.line_name": "Line Name",
+  "meeting.edit.identification": "Identification",
+  "meeting.edit.removed_identification": "Removed identification",
+  "meeting.edit.cant_tell": "Can’t Tell",
+  "meeting.edit.restore": "Restore",
+  "meeting.edit.speaker_merge": "Speaker Merge",
+  "meeting.edit.speaker_separation": "Speaker Separation",
+  "meeting.edit.different_speakers": "Different Speakers",
+  "meeting.edit.edit_transcript": "Edit Transcript",
+  "meeting.edit.restore_original_text": "Restore Original Text",
+  "meeting.edit.split_line": "Split Line",
+  "meeting.edit.keep_recording": "Keep Recording",
+  "meeting.edit.stop_keeping": "Stop Keeping",
+  "notice.menu_refusal.recording_changed": "The recording changed. Open the menu again to see the current controls.",
+  "notice.menu_refusal.view_changed": "The view changed. Open the menu again to see the current commands.",
+  "notice.menu_refusal.line_changed": "The transcript line changed. Open the menu again to copy it.",
+  "notice.menu_refusal.history_changed": "The meeting edit changed. Open the menu again to see what can be undone or redone.",
+  "notice.menu_refusal.window_changed": "The window changed. Open the menu again to see the current commands.",
+  "notice.menu_refusal.retention_changed": "The meeting recording changed. Open the menu again to review its retention choice.",
+  "notice.menu_refusal.prompt_changed": "That recording prompt is no longer pending.",
+  "notice.menu_refusal.status_changed": "The status menu changed. Open it again to see the current commands.",
+  "menu.reason.unavailable_in_view": "Unavailable in this view",
+  "menu.reason.largest_text": "Already at the largest size",
+  "menu.reason.smallest_text": "Already at the smallest size",
+  "menu.reason.standard_text": "Already at Standard",
+  "menu.reason.no_previous_page": "No previous page",
+  "menu.reason.no_next_page": "No next page",
+  "menu.reason.already_recording": "Already recording",
+  "menu.reason.recording_starting": "A recording is starting",
+  "menu.reason.nothing_recording": "Nothing is recording",
+  "menu.reason.nothing_to_undo": "Nothing to undo",
+  "menu.reason.nothing_to_redo": "Nothing to redo",
+  "menu.reason.nothing_to_find": "There is nothing to find in this view",
+  "menu.reason.no_search_matches": "No active search matches",
+  "menu.reason.requires_meeting": "Requires an open meeting",
+  "menu.reason.no_neighbour_meeting": "No meeting in that direction",
+  "menu.reason.no_transcript": "There is no transcript to copy",
+  "menu.reason.no_summary": "There is no summary to copy",
+  "menu.reason.recording_required": "An available recording is required",
+  "menu.reason.nothing_selected": "Nothing is selected",
+  "menu.reason.no_active_editor": "No active editor",
+  "menu.reason.meeting_processing": "This meeting is being processed",
+  "menu.reason.meeting_waiting": "This meeting is waiting to be processed",
+  "menu.reason.meeting_busy": "Another meeting action is in progress",
+  "menu.reason.no_voices_waiting": "There are no voices waiting for names",
+  "menu.reason.voices_check_failed": "Couldn’t check which voices need names",
+  "menu.reason.keep_other_profile": "Started from another BroScribe profile.",
+  "menu.reason.keep_removal_started": "This removal already started. Choose Try again.",
+  "menu.reason.keep_outside_library": "The original file is kept outside the library.",
+  "menu.reason.keep_missing_recording": "The saved recording is missing. Delete recording can remove leftover capture files and keep the transcript.",
+  "menu.reason.keep_no_recording": "There is no recording to keep or delete.",
+  "menu.reason.keep_scheduled_deletion": "This recording is scheduled for deletion.",
+  "menu.reason.keep_close_dialog": "Close the open dialog first.",
+  "shortcuts.dialog.title": "Keyboard shortcuts",
+  "shortcuts.dialog.meeting_title": "Keyboard shortcuts on a meeting",
+  "shortcuts.meeting.back_or_forward_15s": "Back or forward 15 seconds",
+  "shortcuts.meeting.find_transcript": "Find in the transcript",
+  "shortcuts.meeting.next_match": "Next match",
+  "shortcuts.meeting.previous_match": "Previous match",
+  "shortcuts.meeting.move_lines": "Move between lines",
+  "shortcuts.meeting.play_line": "Play the line",
+  "shortcuts.meeting.name_line": "Name the line",
+  "shortcuts.meeting.copy_line": "Copy the line",
+  "shortcuts.meeting.open_line_menu": "Open the line’s menu",
+  "shortcuts.meeting.undo_edits": "Undo this meeting’s edits",
+  "shortcuts.meeting.redo_edits": "Redo this meeting’s edits",
+  "shortcuts.meeting.close_transient": "Close find, a field or a popover",
+  "shortcuts.group.import": "Import",
+  "shortcuts.group.generation_options": "Generation options",
+  "shortcuts.group.app_and_windows": "App and windows",
+  "shortcuts.group.go_and_find": "Go and find",
+  "shortcuts.group.meeting_view": "Meeting view",
+  "shortcuts.group.transcript": "Transcript",
+  "shortcuts.group.meeting_tags": "Meeting tags",
+  "shortcuts.group.lists": "Lists",
+  "shortcuts.group.editors": "Editors",
+  "shortcuts.group.review_queue": "Review queue",
+  "shortcuts.group.speakers": "Speakers",
+  "shortcuts.label.generate_summary": "Generate summary",
+  "shortcuts.label.close_window": "Close window",
+  "shortcuts.label.minimize_window": "Minimize window",
+  "shortcuts.label.hide_other_apps": "Hide other apps",
+  "shortcuts.label.toggle_full_screen": "Enter or exit full screen",
+  "shortcuts.label.toggle_sidebar": "Show or hide the sidebar",
+  "shortcuts.label.larger_text": "Larger text",
+  "shortcuts.label.smaller_text": "Smaller text",
+  "shortcuts.label.standard_text_size": "Standard text size",
+  "shortcuts.label.focus_next_area": "Focus next area",
+  "shortcuts.label.focus_previous_area": "Focus previous area",
+  "shortcuts.label.pause_or_resume": "Pause or resume recording",
+  "shortcuts.label.add_bookmark": "Add bookmark",
+  "shortcuts.label.add_note": "Add note",
+  "shortcuts.label.find_in_view": "Find in this view",
+  "shortcuts.label.find_next": "Find next",
+  "shortcuts.label.find_previous": "Find previous",
+  "shortcuts.label.import_recordings": "Import recordings",
+  "shortcuts.label.select_all": "Select all",
+  "shortcuts.label.play_or_pause_meeting": "Play or pause meeting",
+  "shortcuts.label.back_15s": "Back 15 seconds",
+  "shortcuts.label.forward_15s": "Forward 15 seconds",
+  "shortcuts.label.next_meeting_section": "Next meeting section",
+  "shortcuts.label.previous_meeting_section": "Previous meeting section",
+  "shortcuts.label.export_meeting": "Export meeting",
+  "shortcuts.label.previous_meeting": "Previous meeting",
+  "shortcuts.label.next_meeting": "Next meeting",
+  "shortcuts.label.rename_meeting": "Rename meeting",
+  "shortcuts.label.delete_meeting": "Delete meeting",
+  "shortcuts.label.play_from_line": "Play from the line",
+  "shortcuts.label.edit_line_text": "Edit line text",
+  "shortcuts.label.split_line": "Split line",
+  "shortcuts.label.remove_focused_tag": "Remove focused tag",
+  "shortcuts.label.open_row_menu": "Open row menu",
+  "shortcuts.label.forget_person": "Forget person",
+  "shortcuts.label.save_person": "Save person",
+  "shortcuts.label.cancel_person_edit": "Cancel person edit",
+  "shortcuts.label.keep_editing_person": "Keep editing person",
+  "shortcuts.label.cancel_editing": "Cancel editing",
+  "shortcuts.label.accept_name_or_restore": "Accept, name or restore",
+  "shortcuts.label.reject": "Reject",
+  "shortcuts.label.name": "Name",
+  "shortcuts.label.cant_tell": "Can't tell",
+  "shortcuts.label.play_or_stop_sample": "Play or stop sample",
+  "shortcuts.label.previous_sample": "Previous sample",
+  "shortcuts.label.next_sample": "Next sample",
+  "shortcuts.label.name_or_change_person": "Name or change person"
 }

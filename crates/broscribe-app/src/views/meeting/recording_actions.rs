@@ -430,29 +430,30 @@ impl MeetingView {
         }
     }
 
-    pub(super) fn recording_keep_reason(
-        &self,
-        data: &MeetingData,
-        cx: &App,
-    ) -> Option<&'static str> {
+    pub(super) fn recording_keep_reason(&self, data: &MeetingData, cx: &App) -> Option<MenuReason> {
+        use crate::i18n::Key;
         if let Some(reason) = self.recording_request_block(data, cx) {
-            Some(reason)
+            Some(MenuReason::Key(
+                if reason == broscribe_core::cleanup::OTHER_PROFILE {
+                    Key::MenuReasonKeepOtherProfile
+                } else {
+                    Key::MenuReasonKeepRemovalStarted
+                },
+            ))
         } else if is_referenced(data) {
-            Some("The original file is kept outside the library.")
+            Some(MenuReason::Key(Key::MenuReasonKeepOutsideLibrary))
         } else if data.failed_missing_recording {
-            Some(
-                "The saved recording is missing. Delete recording can remove leftover capture files and keep the transcript.",
-            )
+            Some(MenuReason::Key(Key::MenuReasonKeepMissingRecording))
         } else if !can_manage_recording(data) {
-            Some("There is no recording to keep or delete.")
+            Some(MenuReason::Key(Key::MenuReasonKeepNoRecording))
         } else if data.meeting.recording.as_ref().is_some_and(|recording| {
             recording.retention_override == Some(RetentionOverride::DeleteNow)
         }) {
-            Some("This recording is scheduled for deletion.")
+            Some(MenuReason::Key(Key::MenuReasonKeepScheduledDeletion))
         } else if self.dialog_open() {
-            Some("Close the open dialog first.")
+            Some(MenuReason::Key(Key::MenuReasonKeepCloseDialog))
         } else {
-            self.busy.as_ref().map(|(_, wait)| *wait)
+            self.busy.as_ref().map(|(_, wait)| MenuReason::Busy(wait))
         }
     }
 
@@ -598,14 +599,14 @@ impl MeetingView {
                         if let Some(redo) = redo {
                             view.finish_recording_keep_replay(redo, Ok(edit.recording))
                         } else {
-                            let (name, message) = if let Some(effect) = effect {
+                            let (kind, message) = if let Some(effect) = effect {
                                 let timing = policy_effect(
                                     &effect.status,
                                     effect.policy,
                                     broscribe_core::schema::now(),
                                 );
                                 (
-                                    "Stop Keeping",
+                                    MeetingEditKind::StopKeeping,
                                     if effect.status.verdict == Verdict::Keep(KeepReason::Legacy) {
                                         format!("Keep choice cleared. {timing}")
                                     } else {
@@ -614,11 +615,11 @@ impl MeetingView {
                                 )
                             } else {
                                 (
-                                    "Keep Recording",
+                                    MeetingEditKind::KeepRecording,
                                     "Kept. Storage settings won’t delete this recording.".into(),
                                 )
                             };
-                            view.remember_recording_keep(name, edit.recording);
+                            view.remember_recording_keep(kind, edit.recording);
                             Notice::Info(message)
                         }
                     }
@@ -1369,7 +1370,9 @@ impl MeetingView {
             kit::ActionStyle {
                 variant: kit::ActionVariant::Outline,
                 size: kit::ActionSize::Small,
-                disabled_reason: self.recording_keep_reason(data, cx).map(Into::into),
+                disabled_reason: self
+                    .recording_keep_reason(data, cx)
+                    .map(|reason| reason.text_in(crate::i18n::locale(cx)).into()),
                 ..Default::default()
             },
             cx,
@@ -1462,7 +1465,10 @@ impl MeetingView {
         let undo = self.undo_edits.last().filter(|step| {
             self.busy.is_none()
                 && self.last_edit.as_ref() == Some(&EditTarget::Recording)
-                && matches!(step.name, "Keep Recording" | "Stop Keeping")
+                && matches!(
+                    step.kind,
+                    MeetingEditKind::KeepRecording | MeetingEditKind::StopKeeping
+                )
                 && matches!(
                     self.edit_status.get(&EditTarget::Recording),
                     Some(Notice::Info(_))
@@ -1480,7 +1486,10 @@ impl MeetingView {
                         kit::text_action("recording-keep-undo", "Undo", cx, |view, window, cx| {
                             view.replay_edit(false, window, cx);
                         })
-                        .accessibility_label(format!("Undo {}", step.name)),
+                        .accessibility_label(format!(
+                            "Undo {}",
+                            step.kind.label_in(crate::i18n::locale(cx))
+                        )),
                     )
                     .into_any_element(),
             ),
@@ -3034,8 +3043,8 @@ mod tests {
                 .menu_state(cx)
                 .unwrap()
                 .undo
-                .map(|step| step.name)),
-            Some("Keep Recording")
+                .map(|step| step.kind)),
+            Some(MeetingEditKind::KeepRecording)
         );
         assert!(
             draw(visual)
@@ -3107,8 +3116,8 @@ mod tests {
                     .menu_state(cx)
                     .unwrap()
                     .undo
-                    .map(|step| step.name)),
-                Some("Keep Recording")
+                    .map(|step| step.kind)),
+                Some(MeetingEditKind::KeepRecording)
             );
         };
 
@@ -3207,8 +3216,8 @@ mod tests {
                 .menu_state(cx)
                 .unwrap()
                 .undo
-                .map(|step| step.name)),
-            Some("Stop Keeping")
+                .map(|step| step.kind)),
+            Some(MeetingEditKind::StopKeeping)
         );
         assert!(audio.exists());
         click(visual, "recording-keep-undo", Role::Button);
@@ -3217,8 +3226,8 @@ mod tests {
                 .menu_state(cx)
                 .unwrap()
                 .redo
-                .map(|step| step.name)),
-            Some("Stop Keeping")
+                .map(|step| step.kind)),
+            Some(MeetingEditKind::StopKeeping)
         );
         assert!(
             lib.load_meeting(id)
@@ -3246,8 +3255,8 @@ mod tests {
                 .menu_state(cx)
                 .unwrap()
                 .redo
-                .map(|step| step.name)),
-            Some("Stop Keeping")
+                .map(|step| step.kind)),
+            Some(MeetingEditKind::StopKeeping)
         );
         visual.update(|window, cx| view.update(cx, |view, cx| view.replay_edit(true, window, cx)));
         visual.run_until_parked();

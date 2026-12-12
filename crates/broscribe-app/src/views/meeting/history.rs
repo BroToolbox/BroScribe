@@ -33,17 +33,17 @@ pub(super) enum Value {
 #[derive(Clone)]
 pub(super) struct Step {
     pub(super) target: EditTarget,
-    pub(super) name: &'static str,
+    pub(super) kind: MeetingEditKind,
     id: u64,
     operation: Operation,
 }
 
 impl Step {
-    fn new(target: EditTarget, name: &'static str, operation: Operation) -> Self {
+    fn new(target: EditTarget, kind: MeetingEditKind, operation: Operation) -> Self {
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         Self {
             target,
-            name,
+            kind,
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             operation,
         }
@@ -52,7 +52,7 @@ impl Step {
     pub(super) fn menu_step(&self) -> MeetingEditMenuStep {
         MeetingEditMenuStep {
             id: self.id,
-            name: self.name,
+            kind: self.kind,
         }
     }
 }
@@ -248,7 +248,7 @@ impl MeetingView {
         &mut self,
         target: EditTarget,
         scope: Scope,
-        name: &'static str,
+        kind: MeetingEditKind,
         wait: &'static str,
         window: &Window,
         cx: &mut Context<Self>,
@@ -270,7 +270,7 @@ impl MeetingView {
                     {
                         view.undo_edits.push(Step::new(
                             history_target,
-                            name,
+                            kind,
                             Operation::Fields(edit),
                         ));
                         view.redo_edits.clear();
@@ -285,20 +285,20 @@ impl MeetingView {
     pub(super) fn remember_identity(
         &mut self,
         target: EditTarget,
-        name: &'static str,
+        kind: MeetingEditKind,
         edit: Option<ops::ReviewEdit>,
     ) {
         if let Some(edit) = edit {
             self.undo_edits
-                .push(Step::new(target, name, Operation::Identity(Box::new(edit))));
+                .push(Step::new(target, kind, Operation::Identity(Box::new(edit))));
             self.redo_edits.clear();
         }
     }
 
-    pub(super) fn remember_recording_keep(&mut self, name: &'static str, recording: Recording) {
+    pub(super) fn remember_recording_keep(&mut self, kind: MeetingEditKind, recording: Recording) {
         self.undo_edits.push(Step::new(
             EditTarget::Recording,
-            name,
+            kind,
             Operation::RecordingKeep(Box::new(recording)),
         ));
         self.redo_edits.clear();
@@ -495,12 +495,16 @@ impl MeetingView {
     }
 
     pub(super) fn speaker_history_buttons(&self, cx: &Context<Self>) -> gpui::Div {
+        let locale = crate::i18n::locale(cx);
         let render = |redo: bool, id, label: &'static str, step: Option<&Step>| {
             let live = !redo && step.is_none() && self.latest_live_naming().is_some();
             let action = if live {
                 "Undo name given while recording".to_owned()
             } else {
-                step.map_or_else(|| label.to_owned(), |step| format!("{label} {}", step.name))
+                step.map_or_else(
+                    || label.to_owned(),
+                    |step| format!("{label} {}", step.kind.label_in(locale)),
+                )
             };
             let hint = if step.is_some() || live {
                 action.clone()

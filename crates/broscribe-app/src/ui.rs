@@ -293,10 +293,6 @@ enum CommandNotice {
         timeout: bool,
         cause: Option<String>,
     },
-    Literal {
-        title: Key,
-        detail: SharedString,
-    },
 }
 
 impl CommandNotice {
@@ -327,7 +323,6 @@ impl CommandNotice {
                 );
                 (i18n::t_in(locale, Key::QuitStopFailedTitle), detail.into())
             }
-            Self::Literal { title, detail } => (i18n::t_in(locale, *title), detail.clone()),
         }
     }
 }
@@ -397,22 +392,6 @@ impl MainWindow {
             cx.notify();
         });
         true
-    }
-
-    pub(crate) fn show_command_notice(
-        view: gpui::AnyView,
-        title: Key,
-        detail: impl Into<SharedString>,
-        cx: &mut App,
-    ) -> bool {
-        Self::set_command_notice(
-            view,
-            CommandNotice::Literal {
-                title,
-                detail: detail.into(),
-            },
-            cx,
-        )
     }
 
     pub(crate) fn show_command_notice_keys(

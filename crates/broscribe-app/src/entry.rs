@@ -122,7 +122,7 @@ impl Shell {
             DockCommand::ReviewQueue => AppCommand::ReviewQueue,
             DockCommand::ShowRecordingControls => AppCommand::RecordingControlsFromStatus,
             DockCommand::RefreshRecordingMenu => {
-                AppCommand::MenuRefused(menu::RECORDING_MENU_CHANGED)
+                AppCommand::MenuRefused(crate::i18n::Key::NoticeMenuRefusalRecordingChanged)
             }
             DockCommand::StartRecording(_) | DockCommand::StopRecording(_) => {
                 let daemon = self.daemon.read(cx);
@@ -131,7 +131,7 @@ impl Shell {
                     return;
                 }
                 menu::dock_recording_command(command, daemon, cold_launch).map_or(
-                    AppCommand::MenuRefused(menu::RECORDING_MENU_CHANGED),
+                    AppCommand::MenuRefused(crate::i18n::Key::NoticeMenuRefusalRecordingChanged),
                     AppCommand::Record,
                 )
             }
@@ -139,7 +139,7 @@ impl Shell {
         self.app_command(action, cx);
     }
 
-    fn menu_refused(&mut self, reason: &'static str, cx: &mut App) {
+    fn menu_refused(&mut self, reason: crate::i18n::Key, cx: &mut App) {
         if self.panel.as_ref().is_some_and(|panel| {
             panel.handle.is_active(cx) == Some(true) && panel.show_menu_refusal(reason, cx)
         }) {
@@ -252,7 +252,7 @@ impl Shell {
     fn recording_command(&mut self, command: menu::RecordingCommand, cx: &mut App) {
         use menu::RecordingCommand;
         if !command.is_current(self.daemon.read(cx), cx) {
-            self.menu_refused(menu::RECORDING_MENU_CHANGED, cx);
+            self.menu_refused(crate::i18n::Key::NoticeMenuRefusalRecordingChanged, cx);
             return;
         }
         if let RecordingCommand::Note(target) = &command {
@@ -1032,7 +1032,7 @@ fn launched(
                 if let Some(shell) = shell.borrow_mut().as_mut()
                     && shell.pending_dock_recording.take().is_some()
                 {
-                    shell.menu_refused(menu::RECORDING_MENU_CHANGED, cx);
+                    shell.menu_refused(crate::i18n::Key::NoticeMenuRefusalRecordingChanged, cx);
                 }
             }
             if matches!(
@@ -1913,7 +1913,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let agent = Arc::new(Agent::default());
         let shell = shell_fixture(cx, dir.path(), agent.clone(), FakeNotifier::default());
-        let reason = "The status menu changed. Open it again to see the current commands.";
+        let reason = crate::i18n::Key::NoticeMenuRefusalStatusChanged;
         let panel = cx.update(|cx| {
             let mut slot = shell.borrow_mut();
             let shell = slot.as_mut().unwrap();
@@ -1924,7 +1924,14 @@ mod tests {
         });
         let mut visual = VisualTestContext::from_window(panel.into(), cx);
         visual.simulate_resize(size(px(420.), px(900.)));
-        let expected = format!("Menu command unavailable. {reason}");
+        let expected = format!(
+            "{} {}",
+            crate::i18n::t_in(
+                crate::i18n::Locale::EnUs,
+                crate::i18n::Key::NoticeMenuRefusalTitle,
+            ),
+            crate::i18n::t_in(crate::i18n::Locale::EnUs, reason),
+        );
         visual.update(|window, cx| {
             window.activate_a11y_for_tests();
             window.draw(cx).clear(cx);
@@ -1979,7 +1986,7 @@ mod tests {
                 .borrow_mut()
                 .as_mut()
                 .unwrap()
-                .menu_refused("Try the current menu.", cx)
+                .menu_refused(crate::i18n::Key::NoticeMenuRefusalViewChanged, cx)
         });
         assert_eq!(cx.update(|cx| cx.active_window()), Some(panel.into()));
         gpui::VisualTestContext::from_window(panel.into(), cx).update(|window, cx| {
@@ -1989,7 +1996,10 @@ mod tests {
                 window
                     .debug_a11y_tree_json()
                     .unwrap()
-                    .contains("Try the current menu.")
+                    .contains(crate::i18n::t_in(
+                        crate::i18n::Locale::EnUs,
+                        crate::i18n::Key::NoticeMenuRefusalViewChanged,
+                    ))
             );
         });
     }
@@ -2024,14 +2034,14 @@ mod tests {
                 .borrow_mut()
                 .as_mut()
                 .unwrap()
-                .menu_refused("Try the current menu.", cx)
+                .menu_refused(crate::i18n::Key::NoticeMenuRefusalViewChanged, cx)
         });
         cx.run_until_parked();
         assert_eq!(cx.update(|cx| cx.active_window()), Some(main.into()));
         cx.update(|cx| {
             let mut slot = shell.borrow_mut();
             let shell = slot.as_mut().unwrap();
-            shell.menu_refused("Try the main menu again.", cx);
+            shell.menu_refused(crate::i18n::Key::NoticeMenuRefusalRecordingChanged, cx);
             assert!(shell.panel.is_none());
         });
         gpui::VisualTestContext::from_window(main.into(), cx).update(|window, cx| {
@@ -2041,7 +2051,10 @@ mod tests {
                 window
                     .debug_a11y_tree_json()
                     .unwrap()
-                    .contains("Try the main menu again.")
+                    .contains(crate::i18n::t_in(
+                        crate::i18n::Locale::EnUs,
+                        crate::i18n::Key::NoticeMenuRefusalRecordingChanged,
+                    ))
             );
         });
     }

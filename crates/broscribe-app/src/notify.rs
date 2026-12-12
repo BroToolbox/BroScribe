@@ -643,14 +643,14 @@ impl NotificationHost {
     }
 
     /// Reports a stale command when neither window can show the refusal.
-    pub fn post_menu_refusal(&mut self, reason: &str, cx: &mut Context<Self>) {
+    pub fn post_menu_refusal(&mut self, reason: crate::i18n::Key, cx: &mut Context<Self>) {
         // Each refusal is a new event. Distinct native IDs keep overlapping
         // asynchronous deliveries from replacing each other.
         self.post_new(
             NotificationRequest {
                 id: format!("menu-command-unavailable-{:032x}", rand::random::<u128>()),
-                title: crate::menu::MENU_REFUSAL_TITLE.into(),
-                body: reason.into(),
+                title: crate::i18n::t(crate::i18n::Key::NoticeMenuRefusalTitle, cx).into(),
+                body: crate::i18n::t(reason, cx).into(),
                 actions: Vec::new(),
                 meeting_id: None,
             },
@@ -1085,8 +1085,8 @@ mod tests {
             let daemon = DaemonClient::detached(Arc::new(NoCalls), cx);
             NotificationHost::attach(daemon, Box::new(notifier.clone()), dir.path().into(), cx)
         });
-        let first = "The recording changed. Open the menu again.";
-        let second = "The meeting changed. Open the menu again.";
+        let first = crate::i18n::Key::NoticeMenuRefusalRecordingChanged;
+        let second = crate::i18n::Key::NoticeMenuRefusalViewChanged;
         host.update(cx, |host, cx| host.post_menu_refusal(first, cx));
         let first_id = notifier.actions.lock().unwrap()[0].id.clone();
         host.update(cx, |host, cx| {
@@ -1095,9 +1095,11 @@ mod tests {
             host.post_menu_refusal(second, cx);
             host.post_menu_refusal(second, cx);
         });
+        let first_text = crate::i18n::t_in(crate::i18n::Locale::EnUs, first);
+        let second_text = crate::i18n::t_in(crate::i18n::Locale::EnUs, second);
         let notices = notifier.actions.lock().unwrap();
         let bodies: Vec<_> = notices.iter().map(|notice| notice.body.as_str()).collect();
-        assert_eq!(bodies, [first, second, second]);
+        assert_eq!(bodies, [first_text, second_text, second_text]);
         let ids: BTreeSet<_> = notices.iter().map(|notice| &notice.id).collect();
         assert_eq!(ids.len(), notices.len());
     }

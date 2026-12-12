@@ -4,6 +4,7 @@ use std::rc::Rc;
 use broscribe_platform::HostPlatform;
 use gpui::{Action, App, KeyBinding, KeyBindingContextPredicate};
 
+use crate::i18n::Key;
 use crate::menu::*;
 use crate::views::library::ImportRecordings;
 use crate::views::meeting::{
@@ -27,8 +28,8 @@ pub(super) fn bind_startup_error(cx: &mut App) {
 }
 
 pub(crate) struct Shortcut {
-    pub group: &'static str,
-    pub label: &'static str,
+    pub group: Key,
+    pub label: Key,
     pub keys: &'static str,
     pub action: Box<dyn Action>,
     context: Option<&'static str>,
@@ -77,7 +78,7 @@ pub(crate) fn shortcuts(host: HostPlatform) -> Vec<Shortcut> {
     let delete_meeting = Some("BroScribeMain && !Input && !MeetingTag && !PeopleList");
     let mut shortcuts = Vec::new();
     macro_rules! group {
-        ($group:literal; $(($label:literal, $action:expr, $keys:expr, $context:expr)),* $(,)?) => {
+        ($group:expr; $(($label:expr, $action:expr, $keys:expr, $context:expr)),* $(,)?) => {
             $(if let Some(keys) = $keys {
                 shortcuts.push(Shortcut {
                     group: $group, label: $label, keys, action: Box::new($action), context: $context,
@@ -86,124 +87,124 @@ pub(crate) fn shortcuts(host: HostPlatform) -> Vec<Shortcut> {
         };
     }
     // The tooltip reads the same binding that submits the dialog.
-    group!("Import";
-        ("Import", crate::views::import_sheet::SubmitImport,
+    group!(Key::ShortcutsGroupImport;
+        (Key::ShortcutsGroupImport, crate::views::import_sheet::SubmitImport,
             Some("secondary-enter"), Some("BroScribeImport && !List && !TimeField && !DatePicker")),
     );
-    group!("Generation options";
-        ("Generate summary", crate::views::generate::SubmitGeneration, Some("enter"),
+    group!(Key::ShortcutsGroupGenerationOptions;
+        (Key::ShortcutsLabelGenerateSummary, crate::views::generate::SubmitGeneration, Some("enter"),
             Some("BroScribeGenerationOptions && !List && !Select && !GenerationInstructions && !Button")),
-        ("Generate summary", crate::views::generate::SubmitGeneration, Some("secondary-enter"),
+        (Key::ShortcutsLabelGenerateSummary, crate::views::generate::SubmitGeneration, Some("secondary-enter"),
             Some(crate::views::generate::OPTIONS_CONTEXT)),
     );
-    group!("App and windows";
-        ("Settings", OpenSettings, Some("secondary-,"), None),
-        ("Quit BroScribe", QuitApp, Some("secondary-q"), None),
-        ("Close window", CloseWindow, Some("secondary-w"), None),
-        ("Minimize window", MinimizeWindow, Some("secondary-m"), None),
-        ("Hide BroScribe", HideApp, mac.then_some("cmd-h"), None),
-        ("Hide other apps", HideOtherApps, mac.then_some("alt-cmd-h"), None),
-        ("Enter or exit full screen", ToggleFullScreen, mac.then_some("ctrl-cmd-f"), main),
-        ("Show or hide the sidebar", ToggleSidebar, Some(if mac { "ctrl-cmd-s" } else { "f9" }), main),
-        ("Larger text", LargerText, Some("secondary-+"), None),
-        ("Larger text", LargerText, Some("secondary-="), None),
-        ("Smaller text", SmallerText, Some("secondary--"), None),
-        ("Standard text size", StandardTextSize, Some("secondary-0"), None),
-        ("Keyboard shortcuts", KeyboardShortcuts, Some("secondary-/"), None),
-        ("Main menu", ShowMainMenu, (!mac).then_some("f10"), main),
-        ("Focus next area", FocusNextArea, Some("f6"), None),
-        ("Focus previous area", FocusPreviousArea, Some("shift-f6"), None),
+    group!(Key::ShortcutsGroupAppAndWindows;
+        (Key::NavSettings, OpenSettings, Some("secondary-,"), None),
+        (Key::CommonQuitBroscribe, QuitApp, Some("secondary-q"), None),
+        (Key::ShortcutsLabelCloseWindow, CloseWindow, Some("secondary-w"), None),
+        (Key::ShortcutsLabelMinimizeWindow, MinimizeWindow, Some("secondary-m"), None),
+        (Key::MenuAppHide, HideApp, mac.then_some("cmd-h"), None),
+        (Key::ShortcutsLabelHideOtherApps, HideOtherApps, mac.then_some("alt-cmd-h"), None),
+        (Key::ShortcutsLabelToggleFullScreen, ToggleFullScreen, mac.then_some("ctrl-cmd-f"), main),
+        (Key::ShortcutsLabelToggleSidebar, ToggleSidebar, Some(if mac { "ctrl-cmd-s" } else { "f9" }), main),
+        (Key::ShortcutsLabelLargerText, LargerText, Some("secondary-+"), None),
+        (Key::ShortcutsLabelLargerText, LargerText, Some("secondary-="), None),
+        (Key::ShortcutsLabelSmallerText, SmallerText, Some("secondary--"), None),
+        (Key::ShortcutsLabelStandardTextSize, StandardTextSize, Some("secondary-0"), None),
+        (Key::ShortcutsDialogTitle, KeyboardShortcuts, Some("secondary-/"), None),
+        (Key::ShellMainMenuAria, ShowMainMenu, (!mac).then_some("f10"), main),
+        (Key::ShortcutsLabelFocusNextArea, FocusNextArea, Some("f6"), None),
+        (Key::ShortcutsLabelFocusPreviousArea, FocusPreviousArea, Some("shift-f6"), None),
     );
-    group!("Recording";
-        ("Start recording", BeginRecording, Some("secondary-shift-r"), None),
-        ("Pause or resume recording", PauseOrResumeRecording, Some("secondary-shift-p"), None),
-        ("Add bookmark", AddBookmark, Some("secondary-d"), None),
-        ("Add note", AddRecordingNote, Some("secondary-shift-n"), None),
-        ("Show recording window", ShowRecordingControls, Some(if mac { "alt-cmd-r" } else { "secondary-shift-k" }), None),
+    group!(Key::MenuTopRecording;
+        (Key::RecordButtonStart, BeginRecording, Some("secondary-shift-r"), None),
+        (Key::ShortcutsLabelPauseOrResume, PauseOrResumeRecording, Some("secondary-shift-p"), None),
+        (Key::ShortcutsLabelAddBookmark, AddBookmark, Some("secondary-d"), None),
+        (Key::ShortcutsLabelAddNote, AddRecordingNote, Some("secondary-shift-n"), None),
+        (Key::MenuRecordingShowWindow, ShowRecordingControls, Some(if mac { "alt-cmd-r" } else { "secondary-shift-k" }), None),
     );
-    group!("Go and find";
-        ("Back", NavigateBack, Some(if mac { "secondary-[" } else { "alt-left" }), outside_input),
-        ("Forward", NavigateForward, Some(if mac { "secondary-]" } else { "alt-right" }), outside_input),
-        ("Today", ShowToday, Some("secondary-1"), None),
-        ("Meetings", ShowLibrary, Some("secondary-2"), None),
-        ("People", ShowPeople, Some("secondary-3"), None),
-        ("Review", ShowReviewQueue, Some("secondary-4"), None),
-        ("Search BroScribe", SearchMeetings, Some(if mac { "alt-cmd-f" } else { "secondary-e" }), None),
-        ("Find in this view", FindInView, Some("secondary-f"), main),
-        ("Find next", FindNext, Some("secondary-g"), main),
-        ("Find previous", FindPrevious, Some("secondary-shift-g"), main),
-        ("Find next", FindNext, (!mac).then_some("f3"), main),
-        ("Find previous", FindPrevious, (!mac).then_some("shift-f3"), main),
-        ("Import recordings", ImportRecordings, Some("secondary-o"), None),
+    group!(Key::ShortcutsGroupGoAndFind;
+        (Key::NavBack, NavigateBack, Some(if mac { "secondary-[" } else { "alt-left" }), outside_input),
+        (Key::NavForward, NavigateForward, Some(if mac { "secondary-]" } else { "alt-right" }), outside_input),
+        (Key::NavToday, ShowToday, Some("secondary-1"), None),
+        (Key::NavMeetings, ShowLibrary, Some("secondary-2"), None),
+        (Key::NavPeople, ShowPeople, Some("secondary-3"), None),
+        (Key::NavReview, ShowReviewQueue, Some("secondary-4"), None),
+        (Key::MenuFindSearchBroscribe, SearchMeetings, Some(if mac { "alt-cmd-f" } else { "secondary-e" }), None),
+        (Key::ShortcutsLabelFindInView, FindInView, Some("secondary-f"), main),
+        (Key::ShortcutsLabelFindNext, FindNext, Some("secondary-g"), main),
+        (Key::ShortcutsLabelFindPrevious, FindPrevious, Some("secondary-shift-g"), main),
+        (Key::ShortcutsLabelFindNext, FindNext, (!mac).then_some("f3"), main),
+        (Key::ShortcutsLabelFindPrevious, FindPrevious, (!mac).then_some("shift-f3"), main),
+        (Key::ShortcutsLabelImportRecordings, ImportRecordings, Some("secondary-o"), None),
     );
-    group!("Edit";
-        ("Undo", Undo, Some("secondary-z"), None),
-        ("Redo", Redo, Some("secondary-shift-z"), None),
-        ("Redo", Redo, (!mac).then_some("secondary-y"), None),
-        ("Cut", Cut, Some("secondary-x"), None),
-        ("Copy", Copy, Some("secondary-c"), None),
-        ("Paste", Paste, Some("secondary-v"), None),
-        ("Select all", SelectAll, Some("secondary-a"), None),
+    group!(Key::MenuTopEdit;
+        (Key::MenuEditUndo, Undo, Some("secondary-z"), None),
+        (Key::MenuEditRedo, Redo, Some("secondary-shift-z"), None),
+        (Key::MenuEditRedo, Redo, (!mac).then_some("secondary-y"), None),
+        (Key::MenuEditCut, Cut, Some("secondary-x"), None),
+        (Key::MenuEditCopy, Copy, Some("secondary-c"), None),
+        (Key::MenuEditPaste, Paste, Some("secondary-v"), None),
+        (Key::ShortcutsLabelSelectAll, SelectAll, Some("secondary-a"), None),
     );
-    group!("Meeting view";
-        ("Play or pause meeting", ToggleMeetingPlaybackShortcut, Some("space"), Some("MeetingView && !Input && !MeetingControls && !SpeakerList")),
-        ("Back 15 seconds", BackFifteenSecondsShortcut, Some("shift-left"), playback),
-        ("Forward 15 seconds", ForwardFifteenSecondsShortcut, Some("shift-right"), playback),
-        ("Next meeting section", NextMeetingTab, Some("ctrl-tab"), Some("MeetingView")),
-        ("Previous meeting section", PreviousMeetingTab, Some("ctrl-shift-tab"), Some("MeetingView")),
-        ("Export meeting", ExportMeeting, Some(if host == HostPlatform::Linux { "ctrl-shift-x" } else { "secondary-shift-e" }), Some("MeetingView && !Input")),
-        ("Previous meeting", PreviousMeeting, Some(if mac { "alt-cmd-up" } else { "alt-up" }), Some("MeetingView && !Input")),
-        ("Next meeting", NextMeeting, Some(if mac { "alt-cmd-down" } else { "alt-down" }), Some("MeetingView && !Input")),
-        ("Rename meeting", RenameMeeting, Some("f2"), Some("(BroScribeMain || LibraryList) && !Input")),
-        ("Delete meeting", DeleteMeeting, Some(if mac { "secondary-backspace" } else { "delete" }), delete_meeting),
+    group!(Key::ShortcutsGroupMeetingView;
+        (Key::ShortcutsLabelPlayOrPauseMeeting, ToggleMeetingPlaybackShortcut, Some("space"), Some("MeetingView && !Input && !MeetingControls && !SpeakerList")),
+        (Key::ShortcutsLabelBack15s, BackFifteenSecondsShortcut, Some("shift-left"), playback),
+        (Key::ShortcutsLabelForward15s, ForwardFifteenSecondsShortcut, Some("shift-right"), playback),
+        (Key::ShortcutsLabelNextMeetingSection, NextMeetingTab, Some("ctrl-tab"), Some("MeetingView")),
+        (Key::ShortcutsLabelPreviousMeetingSection, PreviousMeetingTab, Some("ctrl-shift-tab"), Some("MeetingView")),
+        (Key::ShortcutsLabelExportMeeting, ExportMeeting, Some(if host == HostPlatform::Linux { "ctrl-shift-x" } else { "secondary-shift-e" }), Some("MeetingView && !Input")),
+        (Key::ShortcutsLabelPreviousMeeting, PreviousMeeting, Some(if mac { "alt-cmd-up" } else { "alt-up" }), Some("MeetingView && !Input")),
+        (Key::ShortcutsLabelNextMeeting, NextMeeting, Some(if mac { "alt-cmd-down" } else { "alt-down" }), Some("MeetingView && !Input")),
+        (Key::ShortcutsLabelRenameMeeting, RenameMeeting, Some("f2"), Some("(BroScribeMain || LibraryList) && !Input")),
+        (Key::ShortcutsLabelDeleteMeeting, DeleteMeeting, Some(if mac { "secondary-backspace" } else { "delete" }), delete_meeting),
     );
-    group!("Transcript";
-        ("Play from the line", PlayTranscriptLine, Some("enter"), Some("Transcript")),
-        ("Name the line", NameTranscriptLine, Some("n"), Some("Transcript")),
-        ("Edit line text", EditTranscriptLine, Some("e"), Some("Transcript && !Input")),
-        ("Split line", SplitTranscriptLine, Some("s"), Some("Transcript && !Input")),
+    group!(Key::ShortcutsGroupTranscript;
+        (Key::ShortcutsLabelPlayFromLine, PlayTranscriptLine, Some("enter"), Some("Transcript")),
+        (Key::ShortcutsMeetingNameLine, NameTranscriptLine, Some("n"), Some("Transcript")),
+        (Key::ShortcutsLabelEditLineText, EditTranscriptLine, Some("e"), Some("Transcript && !Input")),
+        (Key::ShortcutsLabelSplitLine, SplitTranscriptLine, Some("s"), Some("Transcript && !Input")),
     );
-    group!("Meeting tags";
-        ("Remove focused tag", RemoveMeetingTag, Some("backspace"), Some("MeetingTag")),
-        ("Remove focused tag", RemoveMeetingTag, Some("delete"), Some("MeetingTag")),
+    group!(Key::ShortcutsGroupMeetingTags;
+        (Key::ShortcutsLabelRemoveFocusedTag, RemoveMeetingTag, Some("backspace"), Some("MeetingTag")),
+        (Key::ShortcutsLabelRemoveFocusedTag, RemoveMeetingTag, Some("delete"), Some("MeetingTag")),
     );
-    group!("Lists";
-        ("Open row menu", super::kit::OpenRowMenu, (!mac).then_some("shift-f10"), Some("LibraryList || PeopleList || Transcript || KitRowMenuButton || (SpeakerList && !Input) || (ReviewQueue && !Input)")),
-        ("Open row menu", super::kit::OpenRowMenu, (!mac).then_some("menu"), Some("LibraryList || PeopleList || Transcript || KitRowMenuButton || (SpeakerList && !Input) || (ReviewQueue && !Input)")),
+    group!(Key::ShortcutsGroupLists;
+        (Key::ShortcutsLabelOpenRowMenu, super::kit::OpenRowMenu, (!mac).then_some("shift-f10"), Some("LibraryList || PeopleList || Transcript || KitRowMenuButton || (SpeakerList && !Input) || (ReviewQueue && !Input)")),
+        (Key::ShortcutsLabelOpenRowMenu, super::kit::OpenRowMenu, (!mac).then_some("menu"), Some("LibraryList || PeopleList || Transcript || KitRowMenuButton || (SpeakerList && !Input) || (ReviewQueue && !Input)")),
     );
     use crate::views::people::{
         CancelPersonEdit, ForgetSelectedPerson, KeepEditingPerson, SavePerson,
     };
-    group!("People";
-        ("Forget person", ForgetSelectedPerson, Some(if mac { "secondary-backspace" } else { "delete" }), Some("PeopleList")),
-        ("Save person", SavePerson, Some("secondary-enter"), Some("PersonEditor")),
-        ("Cancel person edit", CancelPersonEdit, Some("escape"), Some("PersonEditor")),
-        ("Keep editing person", KeepEditingPerson, Some("enter"), Some("PersonDiscard")),
+    group!(Key::NavPeople;
+        (Key::ShortcutsLabelForgetPerson, ForgetSelectedPerson, Some(if mac { "secondary-backspace" } else { "delete" }), Some("PeopleList")),
+        (Key::ShortcutsLabelSavePerson, SavePerson, Some("secondary-enter"), Some("PersonEditor")),
+        (Key::ShortcutsLabelCancelPersonEdit, CancelPersonEdit, Some("escape"), Some("PersonEditor")),
+        (Key::ShortcutsLabelKeepEditingPerson, KeepEditingPerson, Some("enter"), Some("PersonDiscard")),
     );
-    group!("Editors";
-        ("Cancel editing", CancelTransient, Some("escape"), Some(TRANSIENT_EDITORS)),
+    group!(Key::ShortcutsGroupEditors;
+        (Key::ShortcutsLabelCancelEditing, CancelTransient, Some("escape"), Some(TRANSIENT_EDITORS)),
         // Dispatch the component action so the innermost dialog or menu
         // handles the chord before an enclosing editor sees it.
-        ("Cancel editing", gpui::base::actions::Cancel, Some("secondary-."), Some(CANCELABLE_SURFACE)),
+        (Key::ShortcutsLabelCancelEditing, gpui::base::actions::Cancel, Some("secondary-."), Some(CANCELABLE_SURFACE)),
     );
     use crate::views::review;
-    group!("Review queue";
-        ("Accept, name or restore", review::Decide, Some("enter"), Some("ReviewQueue && !ReviewActions && !Input")),
-        ("Reject", review::Reject, Some("r"), Some("ReviewQueue && !Input")),
-        ("Name", review::Name, Some("n"), Some("ReviewQueue && !Input")),
-        ("Can't tell", review::Dismiss, Some("d"), Some("ReviewQueue && !Input")),
-        ("Play or stop sample", review::PlaySample, Some("space"), Some("ReviewQueue && !ReviewActions && !Input")),
-        ("Previous sample", review::PreviousSample, Some("left"), Some("ReviewQueue && !Input")),
-        ("Next sample", review::NextSample, Some("right"), Some("ReviewQueue && !Input")),
+    group!(Key::ShortcutsGroupReviewQueue;
+        (Key::ShortcutsLabelAcceptNameOrRestore, review::Decide, Some("enter"), Some("ReviewQueue && !ReviewActions && !Input")),
+        (Key::ShortcutsLabelReject, review::Reject, Some("r"), Some("ReviewQueue && !Input")),
+        (Key::ShortcutsLabelName, review::Name, Some("n"), Some("ReviewQueue && !Input")),
+        (Key::ShortcutsLabelCantTell, review::Dismiss, Some("d"), Some("ReviewQueue && !Input")),
+        (Key::ShortcutsLabelPlayOrStopSample, review::PlaySample, Some("space"), Some("ReviewQueue && !ReviewActions && !Input")),
+        (Key::ShortcutsLabelPreviousSample, review::PreviousSample, Some("left"), Some("ReviewQueue && !Input")),
+        (Key::ShortcutsLabelNextSample, review::NextSample, Some("right"), Some("ReviewQueue && !Input")),
     );
-    group!("Speakers";
-        ("Accept, name or restore", speakers::Decide, Some("enter"), Some("SpeakerList && !SpeakerActions && !Input")),
-        ("Reject", speakers::Reject, Some("r"), Some("SpeakerList && !Input")),
-        ("Name or change person", speakers::Name, Some("n"), Some("SpeakerList && !Input")),
-        ("Can't tell", speakers::Dismiss, Some("d"), Some("SpeakerList && !Input")),
-        ("Play or stop sample", speakers::PlaySample, Some("space"), Some("SpeakerList && !SpeakerActions && !Input")),
-        ("Previous sample", speakers::PreviousSample, Some("left"), Some("SpeakerList && !Input")),
-        ("Next sample", speakers::NextSample, Some("right"), Some("SpeakerList && !Input")),
+    group!(Key::ShortcutsGroupSpeakers;
+        (Key::ShortcutsLabelAcceptNameOrRestore, speakers::Decide, Some("enter"), Some("SpeakerList && !SpeakerActions && !Input")),
+        (Key::ShortcutsLabelReject, speakers::Reject, Some("r"), Some("SpeakerList && !Input")),
+        (Key::ShortcutsLabelNameOrChangePerson, speakers::Name, Some("n"), Some("SpeakerList && !Input")),
+        (Key::ShortcutsLabelCantTell, speakers::Dismiss, Some("d"), Some("SpeakerList && !Input")),
+        (Key::ShortcutsLabelPlayOrStopSample, speakers::PlaySample, Some("space"), Some("SpeakerList && !SpeakerActions && !Input")),
+        (Key::ShortcutsLabelPreviousSample, speakers::PreviousSample, Some("left"), Some("SpeakerList && !Input")),
+        (Key::ShortcutsLabelNextSample, speakers::NextSample, Some("right"), Some("SpeakerList && !Input")),
     );
     shortcuts
 }

@@ -2044,7 +2044,7 @@ pub struct RecordingPanel {
     overlay_warning: Option<String>,
     /// That this platform has no persistent overlay (informational).
     overlay_note: Option<String>,
-    menu_refusal: Option<&'static str>,
+    menu_refusal: Option<crate::i18n::Key>,
     _subscriptions: Vec<Subscription>,
     /// The once-a-second redraw, only while something shown counts (the
     /// recording clock, an automatic-stop or retry countdown) and the
@@ -2407,7 +2407,7 @@ impl PanelWindow {
         })
     }
 
-    pub fn show_menu_refusal(&self, reason: &'static str, cx: &mut App) -> bool {
+    pub fn show_menu_refusal(&self, reason: crate::i18n::Key, cx: &mut App) -> bool {
         self.panel
             .update(cx, |panel, cx| {
                 panel.menu_refusal = Some(reason);

@@ -600,7 +600,11 @@ impl MeetingView {
                     {
                         view.finish_transcript_text_edit(true, window, cx);
                     }
-                    view.remember_identity(history_target.clone(), "Edit Transcript", edit_receipt);
+                    view.remember_identity(
+                        history_target.clone(),
+                        MeetingEditKind::EditTranscript,
+                        edit_receipt,
+                    );
                     if outcome.changed {
                         view.finish_vector_refresh(
                             history_target,
@@ -713,7 +717,7 @@ impl MeetingView {
                     }
                     view.remember_identity(
                         history_target.clone(),
-                        "Restore Original Text",
+                        MeetingEditKind::RestoreOriginalText,
                         edit_receipt,
                     );
                     if outcome.changed {
@@ -1095,7 +1099,11 @@ impl MeetingView {
                             .copied()
                             .map(|seg_id| (seg_id, should_focus));
                     }
-                    view.remember_identity(history_target.clone(), "Split Line", edit_receipt);
+                    view.remember_identity(
+                        history_target.clone(),
+                        MeetingEditKind::SplitLine,
+                        edit_receipt,
+                    );
                     view.state.update(cx, |s, cx| s.refresh_recheck(cx));
                     let voice = view
                         .data
