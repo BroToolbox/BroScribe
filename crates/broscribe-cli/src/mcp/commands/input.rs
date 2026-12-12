@@ -1053,7 +1053,7 @@ pub(super) struct NoticeInput {
 pub(super) struct ExportFileInput {
     pub(super) meeting_id: String,
     pub(super) format: ExportFormatArg,
-    /// Sections; omit for all.
+    /// Sections; omit for all except Saved Notes.
     #[serde(default)]
     pub(super) include: Vec<String>,
     #[serde(default)]

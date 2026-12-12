@@ -10,6 +10,9 @@
 //! - Stale content is marked "(predates transcript changes)".
 //! - Requested sections the meeting does not have are left out and listed
 //!   in [`ExportDoc::omitted`].
+//! - `.srt` ([`ExportFormat::Srt`]) holds the transcript only, as timed cues:
+//!   the requested sections other than the transcript are listed in
+//!   [`ExportDoc::omitted`] and `timestamps` does not apply.
 //! - [`write_export`] writes atomically with mode 0600: an export holds a
 //!   transcript.
 
@@ -23,6 +26,8 @@ use crate::render::{
 };
 use crate::schema::{Action, ActionStatus, Meeting, TemplateResult};
 use crate::{Error, Result, fsutil};
+
+mod srt;
 
 /// The marker of stale content.
 pub const STALE_MARK: &str = "(predates transcript changes)";
@@ -85,27 +90,31 @@ pub enum ExportFormat {
     Markdown,
     Text,
     Json,
+    /// SubRip subtitles: the transcript as timed cues.
+    Srt,
 }
 
 impl ExportFormat {
-    /// `md`, `txt` or `json` (also `markdown`, `text`).
+    /// `md`, `txt`, `json` or `srt` (also `markdown`, `text`).
     pub fn parse(s: &str) -> Result<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "md" | "markdown" => Ok(Self::Markdown),
             "txt" | "text" => Ok(Self::Text),
             "json" => Ok(Self::Json),
+            "srt" => Ok(Self::Srt),
             other => Err(Error::InvalidInput(format!(
-                "unknown export format {other:?} (md, txt or json)"
+                "unknown export format {other:?} (md, txt, json or srt)"
             ))),
         }
     }
 
-    /// The file extension: `md`, `txt` or `json`.
+    /// The file extension: `md`, `txt`, `json` or `srt`.
     pub fn extension(self) -> &'static str {
         match self {
             Self::Markdown => "md",
             Self::Text => "txt",
             Self::Json => "json",
+            Self::Srt => "srt",
         }
     }
 }
@@ -122,9 +131,11 @@ pub struct ExportDoc {
 }
 
 /// The sections `meeting` can export, in output order: summary, decisions
-/// and action items when the enrichment has them, each template result,
-/// then the transcript when it has lines. The export form offers these and
-/// checks them all by default.
+/// and action items when the enrichment has them, notes when bookmarks,
+/// timed notes or Saved Notes are present, each template result, then the
+/// transcript when it has lines. Implicit/default callers (`export_doc`
+/// without `include`) clear Saved Notes beforehand so they export only
+/// when `notes` is requested explicitly.
 pub fn available_sections(meeting: &Meeting) -> Vec<ExportSection> {
     let mut out = Vec::new();
     if let Some(e) = &meeting.enrichment {
@@ -138,7 +149,7 @@ pub fn available_sections(meeting: &Meeting) -> Vec<ExportSection> {
             out.push(ExportSection::Actions);
         }
     }
-    if !meeting.bookmarks.is_empty() || !meeting.notes.is_empty() {
+    if !meeting.bookmarks.is_empty() || !meeting.notes.is_empty() || meeting.notes_body.is_some() {
         out.push(ExportSection::Notes);
     }
     for r in &meeting.template_results {
@@ -161,7 +172,10 @@ pub fn render_export(
     format: ExportFormat,
     timestamps: bool,
 ) -> Result<ExportDoc> {
-    let available = available_sections(meeting);
+    let mut available = available_sections(meeting);
+    if format == ExportFormat::Srt {
+        available.retain(|s| *s == ExportSection::Transcript);
+    }
     let included: Vec<ExportSection> = available
         .iter()
         .filter(|s| sections.contains(s))
@@ -177,6 +191,8 @@ pub fn render_export(
     let content = match format {
         ExportFormat::Markdown => markdown(meeting, people, &included, timestamps),
         ExportFormat::Text => text(meeting, people, &included, timestamps),
+        ExportFormat::Srt if included.is_empty() => String::new(),
+        ExportFormat::Srt => srt::render(meeting, people),
         ExportFormat::Json => {
             let v = json_value(meeting, people, &included, timestamps);
             let mut s = serde_json::to_string(&v)
@@ -446,8 +462,19 @@ fn markdown(
                 out.push_str(&actions_table(meeting, people, timestamps));
             }
             ExportSection::Notes => {
-                out.push_str("## Bookmarks and notes\n\n");
-                write_notes(&mut out, meeting, md);
+                let timed = !meeting.bookmarks.is_empty() || !meeting.notes.is_empty();
+                if timed {
+                    out.push_str("## Bookmarks and notes\n\n");
+                    write_notes(&mut out, meeting, md);
+                }
+                if let Some(body) = &meeting.notes_body {
+                    if timed {
+                        out.push('\n');
+                    }
+                    out.push_str("## Saved notes\n\n");
+                    out.push_str(body);
+                    out.push('\n');
+                }
             }
             ExportSection::Template(id) => {
                 let Some(r) = meeting.template_result(id) else {
@@ -561,8 +588,19 @@ fn text(
                 }
             }
             ExportSection::Notes => {
-                heading(&mut out, "Bookmarks and notes");
-                write_notes(&mut out, meeting, plain);
+                let timed = !meeting.bookmarks.is_empty() || !meeting.notes.is_empty();
+                if timed {
+                    heading(&mut out, "Bookmarks and notes");
+                    write_notes(&mut out, meeting, plain);
+                }
+                if let Some(body) = &meeting.notes_body {
+                    if timed {
+                        out.push('\n');
+                    }
+                    heading(&mut out, "Saved notes");
+                    out.push_str(body);
+                    out.push('\n');
+                }
             }
             ExportSection::Template(id) => {
                 let Some(r) = meeting.template_result(id) else {
@@ -684,6 +722,9 @@ fn json_value(
             ExportSection::Notes => {
                 out.insert("bookmarks".into(), json!(meeting.bookmarks));
                 out.insert("notes".into(), json!(meeting.notes));
+                if let Some(body) = &meeting.notes_body {
+                    out.insert("notes_body".into(), json!(body));
+                }
             }
             ExportSection::Template(id) => {
                 if let Some(r) = meeting.template_result(id) {

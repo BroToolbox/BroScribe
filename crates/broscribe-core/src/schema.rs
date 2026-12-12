@@ -122,6 +122,12 @@ pub struct Meeting {
     pub track_pauses: Vec<TrackPause>,
     #[serde(default)]
     pub notes: Vec<Note>,
+    /// Saved Notes: free text the user wrote about the whole meeting, kept
+    /// separate from the timestamped recording `notes`. Local only: it never
+    /// enters a provider prompt, a transcript revision or staleness. Omitted
+    /// when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes_body: Option<String>,
     /// Note on how the language choice affected recognition.
     #[serde(default)]
     pub language_effective: Option<String>,
@@ -224,6 +230,7 @@ impl Meeting {
             bookmarks: Vec::new(),
             track_pauses: Vec::new(),
             notes: Vec::new(),
+            notes_body: None,
             language_effective: None,
             participants: Vec::new(),
             tags: Vec::new(),

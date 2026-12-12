@@ -114,7 +114,7 @@ mod cases {
         config.set_review_min_speech_s(2.0).unwrap();
         let rows = LibraryRows::read(&lib, &config, true).unwrap();
         assert_eq!(rows.review.len(), 1);
-        assert_eq!(rows.review[0].title, "1 voice to name");
+        assert_eq!(rows.review[0].title, "1 speaker to check");
         for recent in &rows.recent {
             assert_eq!(recent.hit.row.unnamed_voice_count, Some(1));
             assert_eq!(recent.hit.row.short_voice_count, Some(0));
@@ -544,10 +544,23 @@ mod cases {
             daemon.panel.access = permission_granted();
         });
         state.update(cx, |state, cx| {
-            state.set_config(saved, cx);
+            state.set_config(saved.clone(), cx);
             state.attach_daemon(daemon, cx);
             state.refresh_review_count(cx);
         });
+        let rows = LibraryRows::read(&library, &saved, true).unwrap();
+        assert_eq!(
+            rows.review
+                .iter()
+                .map(|r| r.title.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Is this Robin Example?", "2 speakers to check"]
+        );
+        assert_eq!(rows.recent[0].hit.row.unnamed_voice_count, Some(2));
+        assert_eq!(
+            broscribe_core::ops::meeting_needs_names_count(&library, &saved, &meeting).unwrap(),
+            2
+        );
         let (width, height) = (pixels(1440.), pixels(900.));
         let handle = cx.open_window(gpui::size(width, height), |window, cx| {
             let main = cx.new(|cx| {
@@ -570,7 +583,7 @@ mod cases {
             let tree = a11y_tree::draw_and_read(window, cx);
             assert_eq!(
                 tree.read(tree.find("today-review-row-1")),
-                ("Label", "1 voice to name")
+                ("Label", "2 speakers to check")
             );
             tree.find("today-review-action-0");
             tree.find("today-review-action-1");
@@ -1266,5 +1279,113 @@ mod cases {
         state.read_with(visual, |state, _| {
             assert_eq!(state.route(), &Route::Meeting { id });
         });
+    }
+
+    #[test]
+    fn today_review_needs_count_unnamed_speakers_with_identity_conflicts() {
+        use broscribe_core::schema::{
+            Meeting, Person, ProcessingStatus, Segment, Source, Speaker, UtterancePerson, now,
+        };
+        use broscribe_core::{PersonId, SpeakerId, ops};
+
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open(dir.path()).unwrap();
+        let config = Config::default();
+        let p1 = Person::new(PersonId::random(), "Arden Example");
+        let p2 = Person::new(PersonId::random(), "Robin Example");
+        let id = MeetingId::parse("m-8142ab").unwrap();
+        let mut meeting = Meeting::new(id, Source::Import, now());
+        meeting.title = Some("Synthetic conflicted voices".into());
+        meeting.processing.status = ProcessingStatus::Done;
+        meeting.duration_s = 70.0;
+
+        let s1 = SpeakerId::new(1).unwrap();
+        let s2 = SpeakerId::new(2).unwrap();
+        for sid in [s1, s2] {
+            let mut sp = Speaker::new(sid, "system");
+            sp.talk_s = 35.0;
+            meeting.speakers.push(sp);
+        }
+        let seg1 = Segment {
+            original_text: None,
+            id: 1,
+            track: "system".into(),
+            speaker: Some(s1),
+            start: 0.0,
+            end: 35.0,
+            text: "First unnamed speaker line.".into(),
+            words: vec![],
+            speech_overlap: vec![],
+        };
+        let seg2 = Segment {
+            original_text: None,
+            id: 2,
+            track: "system".into(),
+            speaker: Some(s2),
+            start: 35.0,
+            end: 52.0,
+            text: "Conflicting line one.".into(),
+            words: vec![],
+            speech_overlap: vec![],
+        };
+        let seg3 = Segment {
+            original_text: None,
+            id: 3,
+            track: "system".into(),
+            speaker: Some(s2),
+            start: 52.0,
+            end: 70.0,
+            text: "Conflicting line two.".into(),
+            words: vec![],
+            speech_overlap: vec![],
+        };
+        let fp2 = ops::segment_fingerprint(&seg2);
+        let fp3 = ops::segment_fingerprint(&seg3);
+        let ts = now();
+        meeting.utterance_people = vec![
+            UtterancePerson {
+                track: fp2.track,
+                start: fp2.start,
+                end: fp2.end,
+                text_sha256: fp2.text_sha256,
+                person_id: p1.id.clone(),
+                at: ts,
+                live_decision: None,
+            },
+            UtterancePerson {
+                track: fp3.track,
+                start: fp3.start,
+                end: fp3.end,
+                text_sha256: fp3.text_sha256,
+                person_id: p2.id.clone(),
+                at: ts,
+                live_decision: None,
+            },
+        ];
+        meeting.segments = vec![seg1, seg2, seg3];
+        meeting.speakers[1].identity_conflict =
+            ops::UserSpeakerEvidence::of(&meeting).conflict(&meeting, s2, None);
+        assert!(meeting.speakers[1].identity_conflict.is_some());
+
+        lib.write(|tx| {
+            tx.save_person(&p1)?;
+            tx.save_person(&p2)?;
+            tx.create_meeting_dir(&meeting)?;
+            tx.save_meeting(&meeting)?;
+            broscribe_core::index::Index::rebuild(tx)
+        })
+        .unwrap();
+
+        let rows = LibraryRows::read(&lib, &config, true).unwrap();
+        let review_titles: Vec<&str> = rows.review.iter().map(|r| r.title.as_str()).collect();
+        assert_eq!(
+            review_titles,
+            vec!["2 speakers to check", "Conflicting names for 1 speaker"]
+        );
+        assert_eq!(rows.recent[0].hit.row.unnamed_voice_count, Some(2));
+        assert_eq!(
+            ops::meeting_needs_names_count(&lib, &config, &meeting).unwrap(),
+            2
+        );
     }
 }

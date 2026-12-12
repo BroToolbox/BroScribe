@@ -488,7 +488,7 @@ impl TodayView {
                     .map(|count| {
                         (
                             FlagKind::Attention,
-                            format!("{} to name", plural(count as usize, "voice")),
+                            broscribe_core::ops::speakers_to_check(count as usize),
                         )
                     })
             }

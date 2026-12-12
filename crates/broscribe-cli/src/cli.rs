@@ -933,6 +933,7 @@ pub(crate) enum ExportFormatArg {
     Md,
     Txt,
     Json,
+    Srt,
 }
 
 #[derive(Debug, Args)]
@@ -940,13 +941,14 @@ pub(crate) struct ExportArgs {
     /// Meeting ID (m-…).
     pub meeting: String,
     /// Sections, comma-separated: transcript, summary, decisions, actions, notes,
-    /// template:<id> (default: every one the meeting has).
+    /// template:<id> (default: every one the meeting has except private Saved Notes,
+    /// which require `--include notes`).
     #[arg(long, value_delimiter = ',', value_name = "SECTIONS")]
     pub include: Vec<String>,
-    /// md, txt or json.
+    /// md, txt, json or srt (subtitles of the transcript only).
     #[arg(long, value_enum, default_value = "md")]
     pub format: ExportFormatArg,
-    /// Leave timestamps out of the transcript and items.
+    /// Leave timestamps out of the transcript and items (not for srt).
     #[arg(long)]
     pub no_timestamps: bool,
     /// Write to a file outside the library (mode 0600). Use `-` for stdout.
@@ -956,6 +958,12 @@ pub(crate) struct ExportArgs {
     /// path never appears in argv (the app's path).
     #[arg(long, conflicts_with = "out")]
     pub spec_stdin: bool,
+    /// Opt out of Saved Notes even when `notes` is included (supplied on stdin by the app).
+    #[arg(skip)]
+    pub include_saved_notes: Option<bool>,
+    /// Opt out of timed bookmarks/notes even when `notes` is included (supplied on stdin by the app).
+    #[arg(skip)]
+    pub include_timed_notes: Option<bool>,
 }
 
 /// `export --spec-stdin` input.
@@ -964,6 +972,13 @@ pub(crate) struct ExportArgs {
 pub(crate) struct ExportSpec {
     /// As `--out`: a file written with mode 0600, or `-` for stdout.
     pub out: PathBuf,
+    /// Opt out of Saved Notes even when `notes` is included (the app sets this
+    /// unless the user explicitly checks the separate Saved notes option).
+    #[serde(default)]
+    pub include_saved_notes: Option<bool>,
+    /// Opt out of timed bookmarks/notes even when `notes` is included.
+    #[serde(default)]
+    pub include_timed_notes: Option<bool>,
 }
 
 /// Keyset paging of `meetings`, `search` and `actions`, the same pages MCP
@@ -1722,6 +1737,21 @@ pub(crate) enum MeetingCmd {
     },
     /// List the bookmarks and notes taken while recording, in recording-time order.
     Timeline { meeting: String },
+    /// Replace or clear the meeting's Saved Notes (free text kept on this
+    /// device, never sent to a provider). Read them with `show`.
+    Notes {
+        meeting: String,
+        /// Read the new notes from stdin (at most 256 KB), so they never
+        /// appear in argv.
+        #[arg(long, conflicts_with = "clear", required_unless_present = "clear")]
+        stdin: bool,
+        /// Remove the notes.
+        #[arg(long)]
+        clear: bool,
+        /// Only change notes whose `notes_revision` (from `show`) is this.
+        #[arg(long, value_name = "REVISION")]
+        expect: Option<String>,
+    },
     /// List review notes, or mark a saved note as checked.
     ReviewNotes {
         meeting: String,
@@ -4648,7 +4678,22 @@ mod recording_args_tests {
         );
         assert_eq!(
             serde_json::from_str::<ExportSpec>(r#"{"out":"-"}"#).unwrap(),
-            ExportSpec { out: "-".into() }
+            ExportSpec {
+                out: "-".into(),
+                include_saved_notes: None,
+                include_timed_notes: None,
+            }
+        );
+        assert_eq!(
+            serde_json::from_str::<ExportSpec>(
+                r#"{"out":"-","include_saved_notes":false,"include_timed_notes":true}"#
+            )
+            .unwrap(),
+            ExportSpec {
+                out: "-".into(),
+                include_saved_notes: Some(false),
+                include_timed_notes: Some(true),
+            }
         );
         assert!(serde_json::from_str::<ExportSpec>(r#"{"out":"-","format":"md"}"#).is_err());
         assert_eq!(

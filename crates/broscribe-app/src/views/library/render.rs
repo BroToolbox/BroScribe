@@ -1532,7 +1532,7 @@ fn row_flag(hit: &MeetingHit) -> Option<(kit::FlagKind, String)> {
         ProcessingStatus::Done => hit.row.unnamed_voice_count.filter(|n| *n > 0).map(|n| {
             (
                 Attention,
-                count(n.into(), "voice to name", "voices to name"),
+                broscribe_core::ops::speakers_to_check(n as usize),
             )
         }),
     }

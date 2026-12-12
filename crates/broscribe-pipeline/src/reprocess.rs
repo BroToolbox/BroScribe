@@ -2255,6 +2255,43 @@ mod tests {
         }
     }
 
+    #[test]
+    fn saved_notes_survive_full_and_asr_only_reprocessing() {
+        for asr_only in [false, true] {
+            let fx = Fixture::new();
+            let wav = fx.wav("notes.wav", &[(Some(0), 4.0), (None, 1.0), (Some(1), 4.0)]);
+            let id = import_file(&fx.env(), &mut models(), &wav, &ImportOptions::default())
+                .unwrap()
+                .meeting_id;
+            ops::with_index(&fx.lib, |tx, index| {
+                ops::set_meeting_notes(tx, index, &id, Some("Invented follow-up list"), None)
+            })
+            .unwrap();
+            let before = fx.lib.load_meeting(&id).unwrap();
+            reprocess(&fx.env(), &mut models(), &id, ReprocessOptions { asr_only }).unwrap();
+            let after = fx.lib.load_meeting(&id).unwrap();
+            assert_eq!(
+                after.notes_body.as_deref(),
+                Some("Invented follow-up list"),
+                "asr_only={asr_only}"
+            );
+            assert_eq!(
+                ops::notes_body_revision(&after),
+                ops::notes_body_revision(&before)
+            );
+            let rendered = fx
+                .lib
+                .meeting_dir(&id)
+                .unwrap()
+                .join(broscribe_core::paths::MEETING_MD);
+            assert!(
+                std::fs::read_to_string(rendered)
+                    .unwrap()
+                    .contains("## Saved notes\n\nInvented follow-up list\n")
+            );
+        }
+    }
+
     fn schema_hash(text: &str) -> String {
         broscribe_core::schema::sha256_hex(text.as_bytes())
     }

@@ -2102,7 +2102,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Export meeting sections to a new .md/.txt/.json file outside library/data dir.",
+        description = "Export meeting sections to a new .md/.txt/.json/.srt file outside library/data dir.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -2123,6 +2123,8 @@ impl Server {
                 no_timestamps: p.no_timestamps,
                 out: Some(p.out),
                 spec_stdin: false,
+                include_saved_notes: None,
+                include_timed_notes: None,
             }),
             None,
         )

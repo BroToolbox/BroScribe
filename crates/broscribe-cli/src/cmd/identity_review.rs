@@ -142,6 +142,12 @@ enum SessionCommand {
         fingerprints: Vec<ops::SegmentFingerprint>,
         person: Option<String>,
     },
+    SetNotes {
+        meeting: broscribe_core::MeetingId,
+        /// Absent or `null` clears the notes.
+        body: Option<String>,
+        revision: Option<String>,
+    },
     EditTranscriptText {
         meeting: broscribe_core::MeetingId,
         #[serde(default)]
@@ -401,6 +407,24 @@ fn session_command(
                     remove,
                 } => {
                     json!({ "meeting_id": meeting, "tags": ops::tag(tx, index, &meeting, &add, &remove)? })
+                }
+                SessionCommand::SetNotes {
+                    meeting,
+                    body,
+                    revision,
+                } => {
+                    let saved = ops::set_meeting_notes(
+                        tx,
+                        index,
+                        &meeting,
+                        body.as_deref(),
+                        revision.as_deref(),
+                    )?;
+                    json!({
+                        "meeting_id": saved.id,
+                        "notes_set": saved.notes_body.is_some(),
+                        "notes_revision": ops::notes_body_revision(&saved),
+                    })
                 }
                 SessionCommand::AttributeLines {
                     meeting,

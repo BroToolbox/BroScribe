@@ -50,55 +50,75 @@ pub struct SectionChoice {
     /// It predates transcript or name changes.
     pub stale: bool,
     pub checked: bool,
+    /// Opt-in Saved Notes row (`notes_body`); false for timed bookmarks/notes
+    /// and every other section.
+    pub saved_notes_only: bool,
+}
+
+/// Optional per-notes-subset overrides passed on stdin via `export --spec-stdin`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ExportNotesOptions {
+    pub include_saved_notes: Option<bool>,
+    pub include_timed_notes: Option<bool>,
 }
 
 /// The sections of `meeting`: transcript, summary, decisions, action items,
-/// then each template result; every available one checked.
+/// bookmarks/notes, optional unchecked Saved notes (when `notes_body` is set),
+/// then each template result.
 pub fn section_choices(meeting: &Meeting) -> Vec<SectionChoice> {
     let available = available_sections(meeting);
     let enrichment_stale = meeting.enrichment.is_some() && ops::enrichment_is_stale(meeting);
-    let mut out = vec![
-        (ExportSection::Transcript, "Transcript".to_owned(), false),
-        (
-            ExportSection::Summary,
-            "Summary".to_owned(),
-            enrichment_stale,
-        ),
-        (
-            ExportSection::Decisions,
-            "Decisions".to_owned(),
-            enrichment_stale,
-        ),
-        (
-            ExportSection::Actions,
-            "Action items".to_owned(),
-            enrichment_stale,
-        ),
-        (
-            ExportSection::Notes,
-            "Bookmarks and notes".to_owned(),
-            false,
-        ),
-    ];
-    for result in &meeting.template_results {
-        out.push((
-            ExportSection::Template(result.template_id.clone()),
-            result.template_name.clone(),
-            ops::template_is_stale(meeting, result),
-        ));
+    let mut out: Vec<SectionChoice> = [
+        (ExportSection::Transcript, "Transcript", false),
+        (ExportSection::Summary, "Summary", enrichment_stale),
+        (ExportSection::Decisions, "Decisions", enrichment_stale),
+        (ExportSection::Actions, "Action items", enrichment_stale),
+    ]
+    .into_iter()
+    .map(|(section, label, stale)| {
+        let has = available.contains(&section);
+        SectionChoice {
+            section,
+            label: label.to_owned(),
+            available: has,
+            stale: has && stale,
+            checked: has,
+            saved_notes_only: false,
+        }
+    })
+    .collect();
+    let has_timed_notes = !meeting.bookmarks.is_empty() || !meeting.notes.is_empty();
+    out.push(SectionChoice {
+        section: ExportSection::Notes,
+        label: "Bookmarks and notes".to_owned(),
+        available: has_timed_notes,
+        stale: false,
+        checked: has_timed_notes,
+        saved_notes_only: false,
+    });
+    if meeting.notes_body.is_some() {
+        out.push(SectionChoice {
+            section: ExportSection::Notes,
+            label: "Saved notes".to_owned(),
+            available: true,
+            stale: false,
+            checked: false,
+            saved_notes_only: true,
+        });
     }
-    out.into_iter()
-        .map(|(section, label, stale)| {
-            let has = available.contains(&section);
-            SectionChoice {
-                section,
-                label,
-                available: has,
-                stale: has && stale,
-                checked: has,
-            }
-        })
-        .collect()
+    for result in &meeting.template_results {
+        let section = ExportSection::Template(result.template_id.clone());
+        let has = available.contains(&section);
+        out.push(SectionChoice {
+            section,
+            label: result.template_name.clone(),
+            available: has,
+            stale: has && ops::template_is_stale(meeting, result),
+            checked: has,
+            saved_notes_only: false,
+        });
+    }
+    out
 }
 
 /// `export <meeting> --include a,b,… --format md|txt|json [--no-timestamps]
@@ -130,13 +150,34 @@ pub fn export_args(
     args
 }
 
-/// The stdin of [`export_args`]: `{"out": <path>}`. A path that is not
+/// The stdin of [`export_args`]: `{"out": <path>, ...}`. A path that is not
 /// UTF-8 cannot travel in the JSON spec and is refused.
 pub fn export_spec(out: &Path) -> std::result::Result<Vec<u8>, String> {
+    export_spec_with_notes(out, ExportNotesOptions::default())
+}
+
+#[derive(serde::Serialize)]
+struct ExportSpecPayload<'a> {
+    out: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    include_saved_notes: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    include_timed_notes: Option<bool>,
+}
+
+pub(crate) fn export_spec_with_notes(
+    out: &Path,
+    notes: ExportNotesOptions,
+) -> std::result::Result<Vec<u8>, String> {
     let out = out
         .to_str()
         .ok_or_else(|| crate::jobs::unsendable_path(out, "used"))?;
-    Ok(serde_json::to_vec(&serde_json::json!({ "out": out })).expect("a spec serializes"))
+    Ok(serde_json::to_vec(&ExportSpecPayload {
+        out,
+        include_saved_notes: notes.include_saved_notes,
+        include_timed_notes: notes.include_timed_notes,
+    })
+    .expect("a spec serializes"))
 }
 
 /// “Couldn't export. {Cause}. Choose another folder and try again.”
@@ -160,10 +201,33 @@ pub fn run_export(
     out: &Path,
     cx: &gpui::App,
 ) -> std::result::Result<Task<std::result::Result<serde_json::Value, CliError>>, String> {
+    run_export_with_notes(
+        state,
+        meeting,
+        sections,
+        format,
+        timestamps,
+        ExportNotesOptions::default(),
+        out,
+        cx,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_export_with_notes(
+    state: &AppState,
+    meeting: &MeetingId,
+    sections: &[ExportSection],
+    format: ExportFormat,
+    timestamps: bool,
+    notes: ExportNotesOptions,
+    out: &Path,
+    cx: &gpui::App,
+) -> std::result::Result<Task<std::result::Result<serde_json::Value, CliError>>, String> {
     if outside_library_parent(state.library().root(), out).is_none() {
         return Err("Choose an existing folder outside the BroScribe library.".to_owned());
     }
-    let spec = export_spec(out)?;
+    let spec = export_spec_with_notes(out, notes)?;
     Ok(state.cli().run_with_stdin(
         export_args(meeting, sections, format, timestamps),
         ChildKind::Command,
@@ -372,13 +436,15 @@ impl ExportForm {
         cx.notify();
     }
 
-    /// The checked sections, in the form's order.
+    /// The checked sections, deduplicated in the form's order.
     pub fn chosen(&self) -> Vec<ExportSection> {
-        self.sections
-            .iter()
-            .filter(|c| c.available && c.checked)
-            .map(|c| c.section.clone())
-            .collect()
+        let mut out = Vec::new();
+        for choice in &self.sections {
+            if choice.available && choice.checked && !out.contains(&choice.section) {
+                out.push(choice.section.clone());
+            }
+        }
+        out
     }
 
     /// Asks for a file, then writes the export there through the CLI.
@@ -387,6 +453,17 @@ impl ExportForm {
         if self.running || sections.is_empty() {
             return;
         }
+        let has_notes = sections.contains(&ExportSection::Notes);
+        let timed_checked = self.sections.iter().any(|c| {
+            c.section == ExportSection::Notes && !c.saved_notes_only && c.available && c.checked
+        });
+        let saved_checked = self.sections.iter().any(|c| {
+            c.section == ExportSection::Notes && c.saved_notes_only && c.available && c.checked
+        });
+        let notes_options = ExportNotesOptions {
+            include_saved_notes: (has_notes && !saved_checked).then_some(false),
+            include_timed_notes: (has_notes && !timed_checked).then_some(false),
+        };
         let state = self.state.read(cx);
         let data_dir = state.paths().data_dir.clone();
         let library = state.library().root().to_owned();
@@ -419,12 +496,13 @@ impl ExportForm {
                 }
             };
             let Ok(started) = this.update(cx, |this, cx| {
-                run_export(
+                run_export_with_notes(
                     this.state.read(cx),
                     &meeting,
                     &sections,
                     format,
                     timestamps,
+                    notes_options,
                     &path,
                     cx,
                 )
@@ -819,7 +897,10 @@ mod tests {
         );
         let spec: serde_json::Value =
             serde_json::from_slice(&std::fs::read(dir.path().join("stdin.json")).unwrap()).unwrap();
-        assert_eq!(spec, json!({ "out": out.to_str().unwrap() }));
+        assert_eq!(
+            spec,
+            json!({ "out": out.to_str().unwrap(), "include_saved_notes": false })
+        );
         form.read_with(cx, |f, _| assert!(f.notice().is_none()));
         app.read_with(cx, |app, _| {
             assert_eq!(
@@ -827,5 +908,137 @@ mod tests {
                 Some(dir.path().canonicalize().unwrap())
             )
         });
+    }
+
+    #[gpui::test]
+    fn saved_notes_are_separated_unchecked_and_isolated_in_export_specs(cx: &mut TestAppContext) {
+        // 1. Meeting with only Saved Notes: "Bookmarks and notes" is unavailable/unchecked,
+        //    and "Saved notes" is shown as an available unchecked opt-in.
+        let mut only_saved = Meeting::new(
+            MeetingId::random(),
+            broscribe_core::schema::Source::Import,
+            broscribe_core::schema::now(),
+        );
+        only_saved.notes_body = Some("Private saved note".into());
+        let choices = section_choices(&only_saved);
+        let timed = choices
+            .iter()
+            .find(|c| c.label == "Bookmarks and notes")
+            .unwrap();
+        let saved = choices.iter().find(|c| c.label == "Saved notes").unwrap();
+        assert!(!timed.available && !timed.checked && !timed.saved_notes_only);
+        assert!(saved.available && !saved.checked && saved.saved_notes_only);
+        assert_eq!(saved.section, ExportSection::Notes);
+
+        // 2. Meeting with both timed notes and Saved Notes: timed is checked by default,
+        //    while Saved Notes starts unchecked.
+        let mut both = only_saved.clone();
+        both.notes.push(broscribe_core::schema::Note {
+            at_s: 3.0,
+            text: "Timed note".into(),
+        });
+        let choices = section_choices(&both);
+        let timed = choices
+            .iter()
+            .find(|c| c.label == "Bookmarks and notes")
+            .unwrap();
+        let saved = choices.iter().find(|c| c.label == "Saved notes").unwrap();
+        assert!(timed.available && timed.checked);
+        assert!(saved.available && !saved.checked);
+
+        // 3. ExportForm emits `include_saved_notes: false` by default, `include_timed_notes: false`
+        //    when only Saved notes is checked, and deduplicates `notes` when both are checked.
+        let dir = tempfile::tempdir().unwrap();
+        let runs: std::sync::Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>> =
+            Default::default();
+        let runs_log = runs.clone();
+        let (app, lib, s) = fixtures::state_with_fake_cli(cx, dir.path(), move |req, _| {
+            let spec: serde_json::Value =
+                serde_json::from_slice(req.stdin.unwrap_or_default()).unwrap();
+            runs_log.lock().unwrap().push((req.full_joined(), spec));
+            Ok(json!({"path": "x", "sections": [], "omitted": []}))
+        });
+
+        let mut meeting = generated_meeting(&lib, &s.meeting);
+        meeting.notes.push(broscribe_core::schema::Note {
+            at_s: 4.0,
+            text: "Timed note".into(),
+        });
+        meeting.notes_body = Some("Private saved note".into());
+        let form = cx.new(|_| ExportForm::new(app.clone(), meeting));
+
+        // 3a. Default export: timed checked, Saved notes unchecked -> include_saved_notes: false.
+        let timed_ix = form.read_with(cx, |f, _| {
+            let labels: Vec<&str> = f.sections().iter().map(|c| c.label.as_str()).collect();
+            assert_eq!(
+                labels,
+                [
+                    "Transcript",
+                    "Summary",
+                    "Decisions",
+                    "Action items",
+                    "Bookmarks and notes",
+                    "Saved notes",
+                    "Synthetic notes",
+                ]
+            );
+            f.sections()
+                .iter()
+                .position(|c| c.label == "Bookmarks and notes")
+                .unwrap()
+        });
+        let saved_ix = timed_ix + 1;
+        let out1 = dir.path().join("default.md");
+        form.update(cx, |f, cx| f.export(cx));
+        cx.simulate_new_path_selection({
+            let out1 = out1.clone();
+            move |_| Some(out1)
+        });
+        cx.run_until_parked();
+
+        // 3b. Saved notes only: uncheck timed, check Saved notes -> include_timed_notes: false.
+        let out2 = dir.path().join("saved-only.md");
+        form.update(cx, |f, cx| {
+            f.toggle_section(timed_ix, cx);
+            f.toggle_section(saved_ix, cx);
+            f.export(cx);
+        });
+        cx.simulate_new_path_selection({
+            let out2 = out2.clone();
+            move |_| Some(out2)
+        });
+        cx.run_until_parked();
+
+        // 3c. Both checked: `notes` emitted once in `--include`, neither opt-out flag sent.
+        let out3 = dir.path().join("both.md");
+        form.update(cx, |f, cx| {
+            f.toggle_section(timed_ix, cx);
+            f.export(cx);
+        });
+        cx.simulate_new_path_selection({
+            let out3 = out3.clone();
+            move |_| Some(out3)
+        });
+        cx.run_until_parked();
+
+        let recorded = runs.lock().unwrap();
+        assert_eq!(recorded.len(), 3);
+        let want_args = format!(
+            "--library {} --json export {} --include transcript,summary,decisions,actions,notes,template:synthetic-notes --format md --spec-stdin",
+            lib.root().display(),
+            s.meeting,
+        );
+        assert_eq!(recorded[0].0, want_args);
+        assert_eq!(
+            recorded[0].1,
+            json!({ "out": out1.to_str().unwrap(), "include_saved_notes": false })
+        );
+        assert_eq!(recorded[1].0, want_args);
+        assert_eq!(
+            recorded[1].1,
+            json!({ "out": out2.to_str().unwrap(), "include_timed_notes": false })
+        );
+        assert_eq!(recorded[2].0, want_args);
+        assert_eq!(recorded[2].1, json!({ "out": out3.to_str().unwrap() }));
     }
 }

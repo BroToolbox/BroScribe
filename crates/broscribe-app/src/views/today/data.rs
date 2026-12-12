@@ -225,15 +225,14 @@ fn review_needs(work: ops::ReviewWork) -> Vec<ReviewNeed> {
         let title = meeting_title(item.meeting_title.as_deref());
         if entry.identity_conflict.is_some() {
             conflicts += 1;
-            continue;
-        }
-        if let Some(name) = &item.suggested_name {
+        } else if let Some(name) = &item.suggested_name {
             suggestions.push(ReviewNeed {
                 title: format!("Is this {name}?"),
                 detail: Some(title.to_owned()),
                 destination: ReviewDestination::Identify(item.meeting_id.clone()),
             });
-        } else if entry.needs_name() {
+        }
+        if entry.needs_name() {
             voices
                 .entry(item.meeting_id.clone())
                 .or_insert((title, 0))
@@ -247,7 +246,7 @@ fn review_needs(work: ops::ReviewWork) -> Vec<ReviewNeed> {
             .into_iter()
             .take(1)
             .map(|(id, (title, count))| ReviewNeed {
-                title: format!("{} to name", plural(count, "voice")),
+                title: broscribe_core::ops::speakers_to_check(count),
                 detail: Some(title.to_owned()),
                 destination: ReviewDestination::Identify(id),
             }),

@@ -177,6 +177,12 @@ pub(crate) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<()> {
         Command::Search(a) => read::search(ctx, a),
         Command::Meetings(a) => read::meetings(ctx, a),
         Command::Meeting { action } => match action {
+            MeetingCmd::Notes {
+                meeting,
+                stdin,
+                clear,
+                expect,
+            } => meeting_edits::notes(ctx, &meeting, stdin && !clear, expect.as_deref()),
             MeetingCmd::ReviewNotes {
                 meeting,
                 dismiss,
@@ -548,7 +554,10 @@ pub(crate) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<()> {
         Command::Templates { action } => templates::run(ctx, action),
         Command::Export(mut a) => {
             if a.spec_stdin {
-                a.out = Some(ctx.input_json::<ExportSpec>("export")?.out);
+                let spec = ctx.input_json::<ExportSpec>("export")?;
+                a.out = Some(spec.out);
+                a.include_saved_notes = spec.include_saved_notes;
+                a.include_timed_notes = spec.include_timed_notes;
             }
             export::run(ctx, a)
         }

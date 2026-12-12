@@ -61,6 +61,13 @@ enum SessionEdit {
         /// Person ref; omit to clear.
         person: Option<String>,
     },
+    SetNotes {
+        meeting: String,
+        /// Saved Notes (local only); omit to clear.
+        body: Option<String>,
+        /// `notes_revision` from `show_meeting_record`.
+        revision: Option<String>,
+    },
     EditTranscriptText {
         meeting: String,
         edits: Vec<TranscriptTextEditEntry>,

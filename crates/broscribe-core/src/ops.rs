@@ -95,7 +95,8 @@ pub use live_speaker::{
     sync_live_promotions, undo_live_promotion,
 };
 pub use meeting_edits::{
-    ActionEdit, ActionOwnerExpectation, dismiss_review_note, edit_action, review_note_revision,
+    ActionEdit, ActionOwnerExpectation, NOTES_BODY_MAX_BYTES, dismiss_review_note, edit_action,
+    normalize_notes_body, notes_body_revision, review_note_revision, set_meeting_notes,
 };
 pub use person_edit::{
     NewPersonSpec, PERSON_NOTES_MAX_BYTES, PERSON_UNDO_FILE, PERSON_UNDO_MAX, PERSON_UNDO_WINDOW_S,
@@ -3688,47 +3689,139 @@ pub struct MeetingVoiceReview {
     pub too_short: Vec<SpeakerId>,
 }
 
-/// Actionable unnamed voices and voices set aside as too short, read together.
-/// Indexed results include promotion of recurring voices across meetings.
-pub fn meeting_voice_review(
-    lib: &Library,
-    config: &Config,
-    meeting: &Meeting,
-) -> Result<MeetingVoiceReview> {
+/// The naming queue the index counts per meeting (`unnamed_voice_count`):
+/// recurring-voice promotion included. `None` when the library has no index.
+fn indexed_naming_queue(lib: &Library, config: &Config) -> Result<Option<ReviewQueue>> {
     let index = match Index::open_unmigrated(lib.root()) {
         Ok(index) => index,
-        Err(Error::NotFound(_)) => {
-            let dir = lib.meeting_dir(&meeting.id)?;
-            let mut review = MeetingVoiceReview::default();
-            for speaker in
-                effective_speakers(meeting).filter(|speaker| speaker.named_person().is_none())
-            {
-                match review_placement(
-                    Some((&dir, meeting)),
-                    speaker.id,
-                    config.review_min_speech_s(),
-                ) {
-                    ReviewPlacement::Primary => review.needs_names.push(speaker.id),
-                    ReviewPlacement::TooShort => review.too_short.push(speaker.id),
-                    ReviewPlacement::Hidden | ReviewPlacement::WithoutTranscript => {}
-                }
-            }
-            return Ok(review);
-        }
+        Err(Error::NotFound(_)) => return Ok(None),
         Err(error) => return Err(error),
     };
-    let queue = index.read_snapshot(|| {
-        if index.review_evidence_ready()? {
-            indexed_meeting_naming_queue(lib, &index, config)
-        } else {
-            configured_review_queue(lib, config)
+    index
+        .read_snapshot(|| {
+            if index.review_evidence_ready()? {
+                indexed_meeting_naming_queue(lib, &index, config)
+            } else {
+                configured_review_queue(lib, config)
+            }
+        })
+        .map(Some)
+}
+
+fn display_name_for(person: &Person) -> Option<String> {
+    if !person.name.trim().is_empty() {
+        Some(person.name.clone())
+    } else if person.is_self {
+        Some("Me".into())
+    } else {
+        None
+    }
+}
+
+/// File-backed fallback naming queue when no SQLite index exists yet, applying
+/// the same candidate, placement, and recurring-voice promotion rules as
+/// [`indexed_naming_queue`].
+fn file_naming_queue(lib: &Library, config: &Config) -> Result<ReviewQueue> {
+    let min = config.review_min_speech_s();
+    let people: HashMap<PersonId, Person> = lib
+        .list_people()?
+        .into_iter()
+        .map(|person| (person.id.clone(), person))
+        .collect();
+    let mut raw: Vec<(ReviewItem, bool, bool, Option<GroupEvidence>)> = Vec::new();
+    for dir in lib.list_meeting_dirs()? {
+        let meeting = lib.load_meeting_at(&dir)?;
+        for speaker in effective_speakers(&meeting) {
+            let person = speaker.person_id.as_ref().and_then(|id| people.get(id));
+            let is_candidate =
+                !matches!(speaker.assignment, Assignment::Confirmed | Assignment::Auto)
+                    || person.is_some_and(|p| p.needs_review)
+                    || (speaker.assignment == Assignment::Auto && person.is_none());
+            if !is_candidate {
+                continue;
+            }
+            let talk_s = effective_talk_s(&meeting, speaker.id);
+            let placement = review_placement(Some((&dir, &meeting)), speaker.id, min);
+            if placement == ReviewPlacement::Hidden {
+                continue;
+            }
+            let without_transcript = placement == ReviewPlacement::WithoutTranscript;
+            let too_short = placement == ReviewPlacement::TooShort;
+            let group_evidence = if !without_transcript
+                && !identity_review::settled_auto_name(lib, &meeting, speaker.id)
+            {
+                GroupEvidence::for_index(&meeting, speaker.id)?
+            } else {
+                None
+            };
+            let suggested = speaker
+                .suggestion
+                .as_ref()
+                .and_then(|s| people.get(&s.person_id));
+            let item = ReviewItem {
+                meeting_id: meeting.id.clone(),
+                meeting_title: meeting.title.clone(),
+                started_at: meeting.started_at,
+                speaker_id: speaker.id,
+                talk_s,
+                assignment: speaker.assignment,
+                person_id: speaker.person_id.clone(),
+                person_name: person.and_then(display_name_for),
+                score: speaker.score,
+                suggested_person_id: speaker.suggestion.as_ref().map(|s| s.person_id.clone()),
+                suggested_name: suggested.and_then(display_name_for),
+                suggested_score: speaker.suggestion.as_ref().map(|s| s.score),
+            };
+            raw.push((item, without_transcript, too_short, group_evidence));
         }
-    })?;
+    }
+    raw.sort_by(|a, b| {
+        b.0.talk_s
+            .total_cmp(&a.0.talk_s)
+            .then_with(|| b.0.started_at.timestamp().cmp(&a.0.started_at.timestamp()))
+            .then_with(|| a.0.meeting_id.cmp(&b.0.meeting_id))
+            .then_with(|| a.0.speaker_id.cmp(&b.0.speaker_id))
+    });
+    let too_short_any = raw.iter().any(|(_, _, too_short, _)| *too_short);
+    let mut entries = Vec::with_capacity(raw.len());
+    let mut grouping = Vec::new();
+    for (item, without_transcript, too_short, evidence) in raw {
+        if let Some(evidence) = evidence {
+            grouping.push((evidence, item.talk_s));
+        }
+        entries.push(ReviewEntry {
+            item,
+            sample_text: Vec::new(),
+            sample_text_error: None,
+            without_transcript,
+            too_short,
+            short_target: None,
+            live_suggestion_lines: None,
+            identity_conflict: None,
+        });
+    }
+    let model = &config.profile.speaker_embedding;
+    let groups = if too_short_any {
+        identity_review::indexed_groups(grouping, model, config.thresholds(model).as_ref())
+    } else {
+        Ok(Vec::new())
+    };
+    Ok(finish_review_queue(entries, groups, min))
+}
+
+fn naming_queue(lib: &Library, config: &Config) -> Result<ReviewQueue> {
+    match indexed_naming_queue(lib, config)? {
+        Some(queue) => Ok(queue),
+        None => file_naming_queue(lib, config),
+    }
+}
+
+fn voice_review_of(queue: &ReviewQueue, meeting: &MeetingId) -> MeetingVoiceReview {
     let mut review = MeetingVoiceReview::default();
     for entry in queue
         .entries
         .iter()
-        .filter(|entry| entry.item.meeting_id == meeting.id)
+        .filter(|entry| &entry.item.meeting_id == meeting)
     {
         if entry.too_short {
             review.too_short.push(entry.item.speaker_id);
@@ -3736,7 +3829,70 @@ pub fn meeting_voice_review(
             review.needs_names.push(entry.item.speaker_id);
         }
     }
-    Ok(review)
+    review
+}
+
+/// Actionable unnamed voices and voices set aside as too short, read together.
+/// Both indexed and unindexed libraries include promotion of recurring voices
+/// across meetings.
+pub fn meeting_voice_review(
+    lib: &Library,
+    config: &Config,
+    meeting: &Meeting,
+) -> Result<MeetingVoiceReview> {
+    let queue = naming_queue(lib, config)?;
+    Ok(voice_review_of(&queue, &meeting.id))
+}
+
+/// How many voices of `meeting` are still to be named in Review: the
+/// number the library list, the Today card and the meeting's notice show
+/// as "N speakers to check" ([`speakers_to_check`]).
+pub fn meeting_needs_names_count(
+    lib: &Library,
+    config: &Config,
+    meeting: &Meeting,
+) -> Result<usize> {
+    Ok(meeting_voice_review(lib, config, meeting)?
+        .needs_names
+        .len())
+}
+
+/// Voices to name across the library: the meetings that have some and how
+/// many each, read from one queue snapshot.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct LibrarySpeakerCounts {
+    /// Meetings with at least one voice to name.
+    pub per_meeting: BTreeMap<MeetingId, usize>,
+    /// The sum of `per_meeting`.
+    pub total: usize,
+}
+
+/// The per-meeting counts of [`meeting_needs_names_count`] for the whole
+/// library, from the same queue as the index's `unnamed_voice_count`, so
+/// the Today cards, the Meetings list and Review summaries agree.
+pub fn library_review_speaker_counts(
+    lib: &Library,
+    config: &Config,
+) -> Result<LibrarySpeakerCounts> {
+    let mut per_meeting = BTreeMap::new();
+    let queue = naming_queue(lib, config)?;
+    for entry in queue.entries.iter().filter(|entry| entry.needs_name()) {
+        *per_meeting
+            .entry(entry.item.meeting_id.clone())
+            .or_default() += 1;
+    }
+    let total = per_meeting.values().sum();
+    Ok(LibrarySpeakerCounts { per_meeting, total })
+}
+
+/// `1 speaker to check`, `3 speakers to check`: the one wording of the
+/// count that [`meeting_needs_names_count`] and
+/// [`library_review_speaker_counts`] produce.
+pub fn speakers_to_check(count: usize) -> String {
+    format!(
+        "{count} {} to check",
+        if count == 1 { "speaker" } else { "speakers" }
+    )
 }
 
 /// Actionable unnamed speakers for the meeting's voice notice.
@@ -3748,6 +3904,8 @@ pub fn meeting_naming_voices(
     Ok(meeting_voice_review(lib, config, meeting)?.needs_names)
 }
 
+/// Independent SQLite-oracle cross-check used in tests to verify that
+/// `Index::search_meetings`'s `unnamed_voice_count` matches [`library_review_speaker_counts`].
 #[cfg(test)]
 pub(crate) fn review_naming_counts(
     lib: &Library,
