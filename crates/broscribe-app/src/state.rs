@@ -421,6 +421,7 @@ pub struct AppState {
     /// [`crate::daemon::AgentLibrary::Unknown`] with no daemon client.
     agent_library: crate::daemon::AgentLibraryFlag,
     route: Route,
+    route_visit: u64,
     search: MeetingSearch,
     review: ReviewCount,
     meetings: MeetingsCount,
@@ -502,6 +503,7 @@ impl AppState {
             agent_library: crate::daemon::AgentLibraryFlag::default(),
             config: init.config,
             route: Route::Today,
+            route_visit: 0,
             search: MeetingSearch::default(),
             review: ReviewCount::default(),
             meetings: MeetingsCount::default(),
@@ -651,6 +653,10 @@ impl AppState {
 
     pub fn route(&self) -> &Route {
         &self.route
+    }
+
+    pub(crate) fn route_visit(&self) -> u64 {
+        self.route_visit
     }
 
     pub fn search(&self) -> &MeetingSearch {
@@ -1369,23 +1375,35 @@ impl AppState {
         self.navigate(Route::meeting(id), cx);
     }
 
+    fn cleanup_retry_confirmation_target(
+        reply: &serde_json::Value,
+    ) -> Option<(MeetingId, Option<serde_json::Value>)> {
+        use broscribe_core::cleanup::Target;
+        let target = reply["target"]
+            .as_str()
+            .and_then(|key| Target::parse(key).ok());
+        match (reply["state"].as_str(), target) {
+            (Some("confirm_meeting"), Some(Target::Meeting(id))) => Some((id, None)),
+            (Some("confirm_recording"), Some(Target::Recording(id)))
+                if reply["recording_preview"]["recording_fence"].is_string() =>
+            {
+                Some((id, Some(reply["recording_preview"].clone())))
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_cleanup_retry_confirmation(reply: &serde_json::Value) -> bool {
+        Self::cleanup_retry_confirmation_target(reply).is_some()
+    }
+
     pub(crate) fn open_cleanup_retry_confirmation(
         &mut self,
         reply: &serde_json::Value,
         cx: &mut Context<Self>,
     ) -> bool {
-        use broscribe_core::cleanup::Target;
-        let target = reply["target"]
-            .as_str()
-            .and_then(|key| Target::parse(key).ok());
-        let (id, recording_plan) = match (reply["state"].as_str(), target) {
-            (Some("confirm_meeting"), Some(Target::Meeting(id))) => (id, None),
-            (Some("confirm_recording"), Some(Target::Recording(id)))
-                if reply["recording_preview"]["recording_fence"].is_string() =>
-            {
-                (id, Some(reply["recording_preview"].clone()))
-            }
-            _ => return false,
+        let Some((id, recording_plan)) = Self::cleanup_retry_confirmation_target(reply) else {
+            return false;
         };
         self.refresh_activity(cx);
         cx.emit(AppEvent::OpenMainWindow);
@@ -1471,6 +1489,7 @@ impl AppState {
                 self.review.open_duplicates.set(false);
             }
             self.route = route;
+            self.route_visit = self.route_visit.wrapping_add(1);
             cx.notify();
         }
     }
@@ -1732,14 +1751,14 @@ impl AppState {
     pub fn apply_meetings_count(
         &mut self,
         generation: u64,
-        result: Result<usize>,
+        result: Result<Option<usize>>,
         cx: &mut Context<Self>,
     ) -> bool {
         if generation != self.meetings.generation || self.index_upgrade.blocks_review() {
             return false;
         }
         let next = match result {
-            Ok(n) => Some(n),
+            Ok(n) => n,
             Err(e) => {
                 tracing::warn!(code = e.code(), "reading the meetings count");
                 None
@@ -2199,9 +2218,13 @@ fn read_review_count(root: &Path, config: &Config) -> Result<usize> {
     }
 }
 
-/// Indexed meetings; fails when no index exists so callers keep the count hidden.
-fn read_meetings_count(root: &Path) -> Result<usize> {
-    Index::open_readonly(root)?.meeting_count()
+/// Indexed meetings; `None` when no index exists yet so callers keep the count hidden.
+fn read_meetings_count(root: &Path) -> Result<Option<usize>> {
+    match Index::open_readonly(root).and_then(|index| index.meeting_count()) {
+        Ok(count) => Ok(Some(count)),
+        Err(Error::NotFound(_)) if !Index::path(root).exists() => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 #[cfg(test)]
@@ -2408,6 +2431,8 @@ mod tests {
     #[gpui::test]
     fn meetings_count_hides_missing_blocked_stale_and_failing_indices(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
+        let lib_dir = dir.path().join("lib");
+        assert_eq!(read_meetings_count(&lib_dir).unwrap(), None);
         let state = new_state(cx, dir.path());
         state.update(cx, |s, cx| s.refresh_meetings_count(cx));
         cx.run_until_parked();
@@ -2415,13 +2440,13 @@ mod tests {
 
         state.update(cx, |s, cx| {
             let generation = s.meetings.generation;
-            assert!(!s.apply_meetings_count(generation.saturating_sub(1), Ok(7), cx));
-            assert!(s.apply_meetings_count(generation, Ok(4), cx));
+            assert!(!s.apply_meetings_count(generation.saturating_sub(1), Ok(Some(7)), cx));
+            assert!(s.apply_meetings_count(generation, Ok(Some(4)), cx));
             assert_eq!(s.meetings_count(), Some(4));
 
             s.index_upgrade = IndexUpgrade::Updating;
             assert_eq!(s.meetings_count(), None);
-            assert!(!s.apply_meetings_count(generation, Ok(9), cx));
+            assert!(!s.apply_meetings_count(generation, Ok(Some(9)), cx));
 
             s.index_upgrade = IndexUpgrade::Ready;
             assert_eq!(s.meetings_count(), Some(4));

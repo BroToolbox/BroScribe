@@ -1024,6 +1024,7 @@ impl ActivityProvider for ImportRuns {
                     meeting,
                     target: None,
                     state,
+                    confirmation: None,
                     progress: ActivityProgress {
                         fraction: (state == ActivityState::DoneRecently).then_some(1.0),
                         words: run.words(),
@@ -1249,6 +1250,7 @@ impl AppState {
                     state.kick_jobs(cx);
                     state.rerun_search(cx);
                     state.refresh_review_count(cx);
+                    state.refresh_meetings_count(cx);
                 })
                 .ok();
             }

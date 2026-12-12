@@ -1,6 +1,8 @@
 //! Cards for the operations exposed by Settings.
 
-use broscribe_core::activity::{ActivityAction, ActivityItem, ActivityState, ActivityVerb};
+use broscribe_core::activity::{
+    ActivityAction, ActivityConfirmation, ActivityItem, ActivityState, ActivityVerb,
+};
 use gpui::ClipboardItem;
 
 use crate::jobs::activity::ActivityFeed;
@@ -131,7 +133,7 @@ impl SettingsView {
                             details.clone(),
                         )),
                     )
-                } else if item.label == broscribe_core::activity::DISCARD_NEEDS_CONFIRMATION {
+                } else if item.confirmation == Some(ActivityConfirmation::Discard) {
                     ("settings-cleanup-retry", "Review discard", None)
                 } else {
                     ("settings-cleanup-retry", "Try again", None)
@@ -203,9 +205,7 @@ impl SettingsView {
         kit::stack()
             .child(kit::status_without_wait_clock(
                 ("settings-cleanup-item", index),
-                if item.state == ActivityState::Queued
-                    && item.label != broscribe_core::activity::DISCARD_NEEDS_CONFIRMATION
-                {
+                if item.state == ActivityState::Queued && item.confirmation.is_none() {
                     StatusKind::Pending
                 } else {
                     StatusKind::Attention

@@ -22,8 +22,8 @@ use crate::views::setup::ModelDownloads;
 
 use super::{ActivityToolbar, model};
 
-fn on_activity_page(view: &ActivityToolbar) -> bool {
-    matches!(view.route, Route::Activity)
+fn on_activity_page(view: &ActivityToolbar, cx: &App) -> bool {
+    matches!(view.state.read(cx).route(), Route::Activity)
 }
 
 fn dismiss_popover_if_open(
@@ -44,10 +44,10 @@ fn focus_after_action(
     cx: &mut App,
 ) {
     if opened_from_page {
-        if on_activity_page(view) {
+        if on_activity_page(view, cx) {
             view.page_focus.focus(window, cx);
         }
-    } else if !on_activity_page(view) && view.popover.is_open(cx) {
+    } else if !on_activity_page(view, cx) && view.popover.is_open(cx) {
         view.close_focus.focus(window, cx);
     }
 }
@@ -59,10 +59,10 @@ fn reopen_or_focus_after_confirm(
     cx: &mut Context<ActivityToolbar>,
 ) {
     if opened_from_page {
-        if on_activity_page(view) {
+        if on_activity_page(view, cx) {
             view.page_focus.focus(window, cx);
         }
-    } else {
+    } else if !on_activity_page(view, cx) {
         if !view.popover.is_open(cx) {
             view.popover.toggle(window, cx);
         }
@@ -116,7 +116,7 @@ pub(super) fn activate(
             activate_item(view, item, action, window, cx);
         }
         Operation::ShowImport if row.show_import => {
-            dismiss_popover_if_open(view, on_activity_page(view), window, cx);
+            dismiss_popover_if_open(view, on_activity_page(view, cx), window, cx);
             let target = window.window_handle().window_id();
             view.state.update(cx, |state, cx| {
                 state.navigate(Route::Meetings, cx);
@@ -191,7 +191,7 @@ pub(super) fn activate(
             }
             // If other rows survive, return to a stable point in the dialog or page.
             // If this was the last one in the popover, hide() restores shell focus.
-            focus_after_action(view, on_activity_page(view), window, cx);
+            focus_after_action(view, on_activity_page(view, cx), window, cx);
         }
         _ => {}
     }
@@ -222,10 +222,11 @@ fn activate_item(
             dismiss_queue_job(view, item, action, parsed_id, attempt, window, cx);
         } else {
             let attempt = model::failure_attempt(item);
+            let opened_from_page = on_activity_page(view, cx);
             view.state.update(cx, |state, cx| {
                 state.dismiss_job_failure(item.id.clone(), attempt, cx)
             });
-            focus_after_action(view, on_activity_page(view), window, cx);
+            focus_after_action(view, opened_from_page, window, cx);
         }
     } else if action.verb == ActivityVerb::Discard {
         let (name, frozen) = {
@@ -238,7 +239,7 @@ fn activate_item(
             let frozen = details.and_then(|d| d.frozen_journal_folder.clone());
             (name, frozen)
         };
-        let opened_from_page = on_activity_page(view);
+        let opened_from_page = on_activity_page(view, cx);
         let entity = cx.weak_entity();
         let cancel_entity = entity.clone();
         let cancel_request = (item.id.clone(), action.clone());
@@ -310,7 +311,7 @@ fn activate_item(
             .or_else(|| item.meeting.as_ref().map(|meeting| meeting.title.as_str()))
             .map(str::to_owned);
         let kind = super::cleanup_dismiss_kind(item);
-        let opened_from_page = on_activity_page(view);
+        let opened_from_page = on_activity_page(view, cx);
         let entity = cx.weak_entity();
         let cancel_entity = entity.clone();
         let cancel_request = (item.id.clone(), action.clone());
@@ -346,7 +347,7 @@ fn activate_item(
             ),
         );
     } else if let Some(command) = &action.command {
-        let opened_from_page = on_activity_page(view);
+        let opened_from_page = on_activity_page(view, cx);
         if run_cli(view, item, action, command, window, cx) {
             focus_after_action(view, opened_from_page, window, cx);
         }
@@ -355,7 +356,7 @@ fn activate_item(
         UNREADABLE_CLEANUP_LIST_ROW | UNREADABLE_QUEUE_ROW
     ) && action.verb == ActivityVerb::Retry
     {
-        let opened_from_page = on_activity_page(view);
+        let opened_from_page = on_activity_page(view, cx);
         view.state
             .update(cx, |state, cx| state.refresh_activity(cx));
         focus_after_action(view, opened_from_page, window, cx);
@@ -374,7 +375,7 @@ fn activate_item(
                     .max()
             });
         if let Some(id) = import_run_id {
-            let opened_from_page = on_activity_page(view);
+            let opened_from_page = on_activity_page(view, cx);
             if action.verb == ActivityVerb::Cancel {
                 view.imports
                     .update(cx, |imports, cx| imports.cancel_waiting(Some(id), cx));
@@ -388,7 +389,7 @@ fn activate_item(
             }
         }
     } else if item.kind == ActivityKind::ModelDownload {
-        let opened_from_page = on_activity_page(view);
+        let opened_from_page = on_activity_page(view, cx);
         if item.id.starts_with("setup-model-download:") && action.verb == ActivityVerb::Cancel {
             let downloads = view.state.read(cx).model_downloads().clone();
             downloads.update(cx, ModelDownloads::cancel);
@@ -419,11 +420,11 @@ fn restore_cleanup_action(
         let (entity, id, action) = (entity.clone(), id.clone(), action.clone());
         window.defer(cx, move |window, cx| {
             let _ = entity.update(cx, |view, cx| {
-                if opened_from_page && !on_activity_page(view) {
+                if opened_from_page && !on_activity_page(view, cx) {
                     return;
                 }
                 let rows = model::rows(view, cx);
-                if !opened_from_page && (rows.is_empty() || on_activity_page(view)) {
+                if !opened_from_page && (rows.is_empty() || on_activity_page(view, cx)) {
                     return;
                 }
                 let feed = view.state.read(cx).activity().read(cx);
@@ -462,13 +463,13 @@ fn open_meeting(
     window: &mut Window,
     cx: &mut Context<ActivityToolbar>,
 ) {
-    dismiss_popover_if_open(view, on_activity_page(view), window, cx);
+    dismiss_popover_if_open(view, on_activity_page(view, cx), window, cx);
     view.state
         .update(cx, |state, cx| state.open_meeting(id.clone(), cx));
 }
 
 fn open_models(view: &ActivityToolbar, window: &mut Window, cx: &mut App) {
-    if !on_activity_page(view) && view.popover.is_open(cx) {
+    if !on_activity_page(view, cx) && view.popover.is_open(cx) {
         view.popover.dismiss(window, cx);
     }
     view.state.update(cx, |_, cx| {
@@ -484,9 +485,10 @@ fn run_cli(
     window: &Window,
     cx: &mut Context<ActivityToolbar>,
 ) -> bool {
-    let opened_from_page = on_activity_page(view);
+    let opened_from_page = on_activity_page(view, cx);
     let state = view.state.clone();
     let app = state.read(cx);
+    let visit = app.route_visit();
     let cli = app.cli().clone();
     let library = app.library().clone();
     let feed = app.activity().clone();
@@ -528,15 +530,41 @@ fn run_cli(
                 DiscardReview::from_retry(value, feed, &job_id, &command)
             })
         });
-        let confirm = discard.is_some()
-            || result.as_ref().is_ok_and(|value| {
-                state.update(cx, |state, cx| {
-                    state.open_cleanup_retry_confirmation(value, cx)
+        let allow_confirm_prompt = view
+            .read_with(cx, |view, cx| {
+                if opened_from_page {
+                    on_activity_page(view, cx) && view.state.read(cx).route_visit() == visit
+                } else {
+                    !on_activity_page(view, cx)
+                }
+            })
+            .unwrap_or(false);
+        let confirm = if allow_confirm_prompt {
+            discard.is_some()
+                || result.as_ref().is_ok_and(|value| {
+                    state.update(cx, |state, cx| {
+                        state.open_cleanup_retry_confirmation(value, cx)
+                    })
                 })
-            });
+        } else {
+            false
+        };
+        let suppressed_confirm = !allow_confirm_prompt
+            && (discard.is_some()
+                || result
+                    .as_ref()
+                    .is_ok_and(crate::state::AppState::is_cleanup_retry_confirmation));
         feed.update(cx, |feed, cx| {
-            feed.finish_command(&job_id, result.is_ok() && !confirm, cx)
+            feed.finish_command(
+                &job_id,
+                result.is_ok() && !confirm && !suppressed_confirm,
+                cx,
+            )
         });
+        if suppressed_confirm {
+            state.update(cx, |state, cx| state.refresh_activity(cx));
+            return;
+        }
         if result.is_ok() && !confirm {
             state.update(cx, |state, cx| {
                 if dismissing_receipt {
@@ -641,7 +669,7 @@ fn dismiss_queue_job(
     if keeps_unsaved_recording {
         view.keep_open_for_removal = true;
     }
-    let opened_from_page = on_activity_page(view);
+    let opened_from_page = on_activity_page(view, cx);
     let write = cx.background_executor().spawn(async move {
         let Some(queue) = Queue::open_existing(library.root())? else {
             return Err(broscribe_core::Error::NotFound("job".into()));

@@ -307,6 +307,7 @@ pub struct RecordControl {
     pending: bool,
     failure: Option<RecordControlFailure>,
     card_placement: CardPlacement,
+    sidebar_rail: bool,
     _update_status: gpui::Subscription,
     _subscriptions: Vec<Subscription>,
 }
@@ -365,6 +366,7 @@ impl RecordControl {
             pending: false,
             failure: None,
             card_placement: CardPlacement::LegacyToolbar,
+            sidebar_rail: false,
             _update_status: update_status,
             _subscriptions: subscriptions,
         }
@@ -377,8 +379,23 @@ impl RecordControl {
         }
     }
 
+    pub fn set_sidebar_rail(&mut self, rail: bool, cx: &mut Context<Self>) {
+        if self.sidebar_rail != rail {
+            self.sidebar_rail = rail;
+            cx.notify();
+        }
+    }
+
+    fn effective_card_placement(&self) -> CardPlacement {
+        if self.card_placement == CardPlacement::SidebarInline && self.sidebar_rail {
+            CardPlacement::AppBanners
+        } else {
+            self.card_placement
+        }
+    }
+
     pub fn in_capture(&self) -> bool {
-        self.snapshot.active.is_some()
+        self.snapshot.connected && self.snapshot.active.is_some()
     }
 
     fn unavailable_status(&self, cx: &App) -> AgentStartStatus {
@@ -717,8 +734,9 @@ impl RecordControl {
     fn banners(&self, cx: &App) -> Div {
         let locale = i18n::locale(cx);
         let mut banners = div().flex().flex_col();
+        let placement = self.effective_card_placement();
         if !self.snapshot.connected {
-            if self.card_placement != CardPlacement::SidebarInline {
+            if placement != CardPlacement::SidebarInline {
                 banners = banners.children(self.agent_unavailable_banner(locale, cx));
             }
         } else {
@@ -746,7 +764,7 @@ impl RecordControl {
                     .debug_selector(|| "main-disk-warning".into()),
                 );
             }
-            if self.card_placement == CardPlacement::AppBanners {
+            if placement == CardPlacement::AppBanners {
                 banners = banners.children(self.failure_banner(locale, cx));
             }
         }
@@ -960,13 +978,18 @@ impl Render for RecordControl {
                     Key::RecordButtonStart
                 },
             );
+            let leading = if starting {
+                kit::glyph(assets::STATUS_PENDING, cx.theme().muted_foreground).into_any_element()
+            } else {
+                kit::record_dot(false, held, cx).into_any_element()
+            };
             // The record dot sits before the words, so they are children
             // rather than the label (which the button draws first).
             layout = layout.child(
                 Button::new("toolbar-start")
                     .track_focus(&self.focus)
                     .accessibility_label(words)
-                    .child(kit::record_dot(false, held, cx))
+                    .child(leading)
                     .child(words)
                     .tooltip_with_action(
                         i18n::t_in(locale, Key::RecordButtonStart),
@@ -1001,27 +1024,34 @@ impl Render for RecordControl {
                     .child(text_line("toolbar-saving-status", Role::Status, saving)),
             ));
         }
-        if let Some((kind, text)) = feedback {
-            layout = layout.child(kit::status_without_wait_clock(
-                "toolbar-record-status",
-                kind,
-                text,
-                cx,
-            ));
+        if self.effective_card_placement() == CardPlacement::LegacyToolbar {
+            if let Some((kind, text)) = feedback {
+                layout = layout.child(kit::status_without_wait_clock(
+                    "toolbar-record-status",
+                    kind,
+                    text,
+                    cx,
+                ));
+            }
+            layout = layout.children(
+                self.failure
+                    .as_ref()
+                    .and_then(RecordControlFailure::start_refusal)
+                    .and_then(|refusal| {
+                        kit::start_recovery_button(
+                            "toolbar-start-recovery",
+                            refusal,
+                            &self.state,
+                            cx,
+                        )
+                    })
+                    .map(|button| {
+                        button
+                            .debug_selector(|| "toolbar-start-recovery".into())
+                            .track_focus(&self.start_recovery_focus)
+                    }),
+            );
         }
-        layout = layout.children(
-            self.failure
-                .as_ref()
-                .and_then(RecordControlFailure::start_refusal)
-                .and_then(|refusal| {
-                    kit::start_recovery_button("toolbar-start-recovery", refusal, &self.state, cx)
-                })
-                .map(|button| {
-                    button
-                        .debug_selector(|| "toolbar-start-recovery".into())
-                        .track_focus(&self.start_recovery_focus)
-                }),
-        );
         layout
     }
 }
@@ -1112,7 +1142,6 @@ fn active_mark(paused: bool, cx: &App) -> gpui::AnyElement {
 pub struct SidebarRecordSlot {
     control: Entity<RecordControl>,
     clock: Entity<CaptureClock>,
-    rail: bool,
     _control: Subscription,
     _clock: Subscription,
 }
@@ -1125,17 +1154,15 @@ impl SidebarRecordSlot {
         Self {
             control: control.clone(),
             clock,
-            rail: false,
             _control: control_watch,
             _clock: clock_watch,
         }
     }
 
     pub fn set_rail(&mut self, rail: bool, cx: &mut Context<Self>) {
-        if self.rail != rail {
-            self.rail = rail;
-            cx.notify();
-        }
+        self.control.update(cx, |control, cx| {
+            control.set_sidebar_rail(rail, cx);
+        });
     }
 }
 
@@ -1144,6 +1171,7 @@ impl Render for SidebarRecordSlot {
         let locale = i18n::locale(cx);
         let clock = self.clock.read(cx);
         let control = self.control.read(cx);
+        let rail = control.sidebar_rail;
         let elapsed = clock.display();
         let active = clock.time.active.as_ref().cloned();
         let trigger = if let Some((session, status)) = active {
@@ -1174,7 +1202,7 @@ impl Render for SidebarRecordSlot {
                     .accessibility_label(a11y_label)
                     .child(active_mark(paused, cx)),
             );
-            let button = if self.rail {
+            let button = if rail {
                 button.justify_center().tooltip(shown)
             } else {
                 button
@@ -1201,16 +1229,24 @@ impl Render for SidebarRecordSlot {
                     Key::RecordSidebarStart
                 },
             );
+            let a11y_base = i18n::t_in(
+                locale,
+                if starting {
+                    Key::RecordButtonStarting
+                } else {
+                    Key::RecordButtonStart
+                },
+            );
             let a11y_label = if let Some(reason) = &reason {
                 i18n::fmt_in(
                     locale,
                     Key::RecordButtonUnavailableA11y,
-                    &[("label", visible_words), ("reason", reason)],
+                    &[("label", a11y_base), ("reason", reason)],
                 )
             } else if starting {
                 i18n::t_in(locale, Key::RecordPendingStarting).to_owned()
             } else {
-                i18n::t_in(locale, Key::RecordButtonStart).to_owned()
+                a11y_base.to_owned()
             };
             let leading = if starting {
                 kit::glyph(assets::STATUS_PENDING, cx.theme().muted_foreground).into_any_element()
@@ -1244,7 +1280,7 @@ impl Render for SidebarRecordSlot {
                     None,
                 )
             };
-            let button = if self.rail {
+            let button = if rail {
                 button.justify_center()
             } else {
                 button
@@ -1262,7 +1298,7 @@ impl Render for SidebarRecordSlot {
             .gap(kit::SPACE_2)
             .child(trigger);
 
-        if !self.rail {
+        if !rail {
             if let Some(saving) = control.saving_label(locale) {
                 slot = slot.child(open_controls(
                     Button::new("sidebar-record-saving")
@@ -1282,7 +1318,7 @@ impl Render for SidebarRecordSlot {
                         )),
                 ));
             }
-            if control.card_placement == CardPlacement::SidebarInline {
+            if control.effective_card_placement() == CardPlacement::SidebarInline {
                 if !control.snapshot.connected {
                     slot = slot.children(control.agent_unavailable_sidebar_card(locale, cx));
                 } else if control.failure.is_some() {
@@ -1346,47 +1382,54 @@ impl Render for LiveRecordControls {
                     Key::RecordStatusRecording
                 },
             );
-            let shown = i18n::fmt_in(
-                locale,
-                Key::RecordSidebarElapsed,
-                &[("status", status_label), ("elapsed", &elapsed)],
-            );
             let a11y_label = i18n::fmt_in(
                 locale,
                 Key::RecordToolbarActiveA11y,
                 &[("status", status_label), ("elapsed", &elapsed)],
             );
-            layout = layout
-                .child(open_controls(
-                    Button::new("live-record-active")
-                        .ghost()
-                        .accessibility_label(a11y_label)
-                        .child(active_mark(paused, cx))
-                        .child(text_line("live-record-state", Role::Status, shown)),
-                ))
-                .child(wire_capture_pause_resume_button(
-                    &self.control,
-                    if paused {
-                        Button::new("live-record-resume")
-                            .debug_selector(|| "live-record-resume".into())
-                    } else {
-                        Button::new("live-record-pause")
-                            .debug_selector(|| "live-record-pause".into())
-                    },
-                    session.clone(),
-                    paused,
-                    control.pending,
-                    false,
-                    locale,
-                ))
-                .child(wire_capture_stop_button(
-                    &self.control,
-                    Button::new("live-record-stop").debug_selector(|| "live-record-stop".into()),
-                    session.clone(),
-                    control.pending,
-                    false,
-                    locale,
-                ));
+            layout = layout.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "live-controls-{session}-{paused}"
+                    )))
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(kit::SPACE_2)
+                    .max_w_full()
+                    .child(open_controls(
+                        Button::new("live-record-active")
+                            .ghost()
+                            .accessibility_label(a11y_label)
+                            .child(active_mark(paused, cx))
+                            .child(text_line("live-record-state", Role::Status, status_label))
+                            .child(format!("· {elapsed}")),
+                    ))
+                    .child(wire_capture_pause_resume_button(
+                        &self.control,
+                        if paused {
+                            Button::new("live-record-resume")
+                                .debug_selector(|| "live-record-resume".into())
+                        } else {
+                            Button::new("live-record-pause")
+                                .debug_selector(|| "live-record-pause".into())
+                        },
+                        session.clone(),
+                        paused,
+                        control.pending,
+                        false,
+                        locale,
+                    ))
+                    .child(wire_capture_stop_button(
+                        &self.control,
+                        Button::new("live-record-stop")
+                            .debug_selector(|| "live-record-stop".into()),
+                        session.clone(),
+                        control.pending,
+                        false,
+                        locale,
+                    )),
+            );
         } else {
             let reason = control.start_disabled_reason(cx);
             let starting = control.pending || control.snapshot.start_pending;
@@ -1399,12 +1442,17 @@ impl Render for LiveRecordControls {
                     Key::RecordButtonStart
                 },
             );
+            let leading = if starting {
+                kit::glyph(assets::STATUS_PENDING, cx.theme().muted_foreground).into_any_element()
+            } else {
+                kit::record_dot(false, held, cx).into_any_element()
+            };
             let entity = self.control.clone();
             let start = kit::disable_action(
                 Button::new("live-record-start")
                     .outline()
                     .accessibility_label(words)
-                    .child(kit::record_dot(false, held, cx))
+                    .child(leading)
                     .child(words)
                     .tooltip_with_action(
                         i18n::t_in(locale, Key::RecordButtonStart),
@@ -1440,34 +1488,6 @@ impl Render for LiveRecordControls {
                         &[("status", &saving)],
                     ))
                     .child(text_line("live-record-saving-status", Role::Status, saving)),
-            ));
-        }
-        if let Some(failure) = &control.failure {
-            layout = layout.child(kit::status_without_wait_clock(
-                "live-record-status",
-                kit::StatusKind::Failed,
-                failure.text(locale),
-                cx,
-            ));
-            if let Some(refusal) = failure.start_refusal() {
-                layout = layout.children(kit::start_recovery_button(
-                    "live-record-recovery",
-                    refusal,
-                    &control.state,
-                    cx,
-                ));
-            }
-        } else if control.pending {
-            let key = if control.snapshot.active.is_none() {
-                Key::RecordPendingStarting
-            } else {
-                Key::RecordPendingSending
-            };
-            layout = layout.child(kit::status_without_wait_clock(
-                "live-record-status",
-                kit::StatusKind::Pending,
-                i18n::t_in(locale, key),
-                cx,
             ));
         }
         layout
@@ -1520,57 +1540,63 @@ impl Render for IdentifyRecordControls {
                     Key::RecordStatusRecording
                 },
             );
-            let shown = i18n::fmt_in(
-                locale,
-                Key::RecordSidebarElapsed,
-                &[("status", status_label), ("elapsed", &elapsed)],
-            );
             let a11y_label = i18n::fmt_in(
                 locale,
                 Key::RecordToolbarActiveA11y,
                 &[("status", status_label), ("elapsed", &elapsed)],
             );
-            layout = layout
-                .child(open_controls(
-                    Button::new("identify-record-active")
-                        .ghost()
-                        .small()
-                        .accessibility_label(a11y_label)
-                        .child(active_mark(paused, cx))
-                        .child(text_line("identify-record-state", Role::Status, shown)),
-                ))
-                .child(wire_capture_pause_resume_button(
-                    &self.control,
-                    if paused {
-                        Button::new("identify-record-resume")
-                            .debug_selector(|| "identify-record-resume".into())
-                    } else {
-                        Button::new("identify-record-pause")
-                            .debug_selector(|| "identify-record-pause".into())
-                    },
-                    session.clone(),
-                    paused,
-                    control.pending,
-                    true,
-                    locale,
-                ))
-                .child(wire_capture_stop_button(
-                    &self.control,
-                    Button::new("identify-record-stop")
-                        .debug_selector(|| "identify-record-stop".into()),
-                    session.clone(),
-                    control.pending,
-                    true,
-                    locale,
-                ));
-            if let Some(failure) = &control.failure {
-                layout = layout.child(kit::status_without_wait_clock(
-                    "identify-record-status",
-                    kit::StatusKind::Failed,
-                    failure.text(locale),
-                    cx,
-                ));
-            } else if control.pending {
+            layout = layout.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "identify-controls-{session}-{paused}"
+                    )))
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(kit::SPACE_1)
+                    .flex_none()
+                    .child(open_controls(
+                        Button::new("identify-record-active")
+                            .ghost()
+                            .small()
+                            .accessibility_label(a11y_label)
+                            .child(active_mark(paused, cx))
+                            .child(text_line(
+                                "identify-record-state",
+                                Role::Status,
+                                status_label,
+                            ))
+                            .child(format!("· {elapsed}")),
+                    ))
+                    .child(wire_capture_pause_resume_button(
+                        &self.control,
+                        if paused {
+                            Button::new("identify-record-resume")
+                                .debug_selector(|| "identify-record-resume".into())
+                        } else {
+                            Button::new("identify-record-pause")
+                                .debug_selector(|| "identify-record-pause".into())
+                        },
+                        session.clone(),
+                        paused,
+                        control.pending,
+                        true,
+                        locale,
+                    ))
+                    .child(wire_capture_stop_button(
+                        &self.control,
+                        Button::new("identify-record-stop")
+                            .debug_selector(|| "identify-record-stop".into()),
+                        session.clone(),
+                        control.pending,
+                        true,
+                        locale,
+                    )),
+            );
+            if control.pending
+                && control.failure.is_none()
+                && control.effective_card_placement() != CardPlacement::LegacyToolbar
+            {
                 layout = layout.child(kit::status_without_wait_clock(
                     "identify-record-status",
                     kit::StatusKind::Pending,
@@ -1607,8 +1633,9 @@ impl RecordBanners {
     /// `(any_banner, has_focusable_control)` for the banners `RecordBanners` renders.
     pub(super) fn banner_presence(&self, cx: &App) -> (bool, bool) {
         let control = self.control.read(cx);
+        let placement = control.effective_card_placement();
         if !control.snapshot.connected {
-            if control.card_placement == CardPlacement::SidebarInline {
+            if placement == CardPlacement::SidebarInline {
                 return (false, false);
             }
             let status = control.unavailable_status(cx);
@@ -1623,7 +1650,7 @@ impl RecordBanners {
                 .into_iter()
                 .any(|track| control.snapshot.access.denied(track));
         let disk = control.snapshot.disk_alert.is_some();
-        let failure = (control.card_placement == CardPlacement::AppBanners)
+        let failure = (placement == CardPlacement::AppBanners)
             .then_some(control.failure.as_ref())
             .flatten();
         let failure_controls = failure.is_some_and(|failure| {
@@ -1649,10 +1676,10 @@ impl RecordBanners {
         Option<RecordControlFailure>,
     ) {
         let control = control.read(cx);
-        let agent = (control.card_placement != CardPlacement::SidebarInline
-            && !control.snapshot.connected)
+        let placement = control.effective_card_placement();
+        let agent = (placement != CardPlacement::SidebarInline && !control.snapshot.connected)
             .then(|| control.unavailable_status(cx));
-        let failure = (control.card_placement == CardPlacement::AppBanners)
+        let failure = (placement == CardPlacement::AppBanners)
             .then(|| control.failure.clone())
             .flatten();
         let (access, disk_alert) = if control.snapshot.connected {
@@ -1667,7 +1694,7 @@ impl RecordBanners {
         } else {
             (Default::default(), None)
         };
-        (control.card_placement, agent, access, disk_alert, failure)
+        (placement, agent, access, disk_alert, failure)
     }
 }
 
@@ -2319,8 +2346,10 @@ mod tests {
             assert!(start_recovery_focus.is_focused(window));
         });
 
+        // Even if CardPlacement remains SidebarInline, rail mode falls back to
+        // AppBanners so cards are never hidden everywhere, preserving focus.
         control.update(cx, |control, cx| {
-            control.set_card_placement(CardPlacement::AppBanners, cx);
+            control.set_card_placement(CardPlacement::SidebarInline, cx);
         });
         slot.update(cx, |slot, cx| slot.set_rail(true, cx));
         VisualTestContext::from_window(window.into(), cx).update(|window, cx| {
@@ -2332,6 +2361,16 @@ mod tests {
             assert_eq!(banners.read(cx).banner_presence(cx), (true, true));
             assert!(control.read(cx).start_recovery_focus.is_focused(window));
         });
+
+        // Leaving rail mode returns the failure card cleanly to SidebarInline.
+        slot.update(cx, |slot, cx| slot.set_rail(false, cx));
+        VisualTestContext::from_window(window.into(), cx).update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(tree.all("sidebar-start-failure").len(), 1);
+            assert!(tree.all("banners-record-failure").is_empty());
+            assert_eq!(banners.read(cx).banner_presence(cx), (false, false));
+            assert!(control.read(cx).start_recovery_focus.is_focused(window));
+        });
     }
 
     #[gpui::test]
@@ -2339,6 +2378,7 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         struct Surfaces {
+            control: Entity<RecordControl>,
             slot: Entity<SidebarRecordSlot>,
             live: Entity<LiveRecordControls>,
             identify: Entity<IdentifyRecordControls>,
@@ -2382,12 +2422,12 @@ mod tests {
                 slot: cx.new(|cx| SidebarRecordSlot::new(&control, cx)),
                 live: cx.new(|cx| LiveRecordControls::new(&control, cx)),
                 identify: cx.new(|cx| IdentifyRecordControls::new(&control, cx)),
+                control,
             }
         });
-        let slot = window
-            .root(cx)
-            .unwrap()
-            .read_with(cx, |surfaces, _| surfaces.slot.clone());
+        let (control, slot) = window.root(cx).unwrap().read_with(cx, |surfaces, _| {
+            (surfaces.control.clone(), surfaces.slot.clone())
+        });
 
         daemon.update(cx, |daemon, cx| {
             daemon.connected = true;
@@ -2419,11 +2459,18 @@ mod tests {
         visual.update(|window, cx| {
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
             assert_eq!(tree.nodes[tree.find("live-record-pause")].name, "Pause");
+            // Live status stays static (not polluted with 1 Hz elapsed time).
+            assert_eq!(tree.nodes[tree.find("live-record-state")].name, "Recording");
+            assert_eq!(
+                tree.nodes[tree.find("identify-record-state")].name,
+                "Recording"
+            );
             assert_eq!(
                 tree.nodes[tree.find("identify-record-stop")].name,
                 "Stop and save recording"
             );
         });
+        assert!(control.read_with(&visual, |c, _| c.in_capture()));
         let live_pause = visual.debug_bounds("live-record-pause").unwrap().center();
 
         daemon.update(cx, |daemon, _| {
@@ -2435,11 +2482,62 @@ mod tests {
         visual.run_until_parked();
         assert!(transport.0.lock().unwrap().is_empty());
 
-        // Notify and redraw so buttons re-bind session B; click Identify Stop -> runs!
+        // Held mouse-down on live-record-stop and identify-record-stop across
+        // a notified session replacement and pause transition must not fire on mouse-up.
         daemon.update(cx, |_, cx| cx.notify());
         visual.update(|window, cx| {
             crate::ui::a11y_tree::draw_and_read(window, cx);
         });
+        for stop_id in ["live-record-stop", "identify-record-stop"] {
+            let center = visual.debug_bounds(stop_id).unwrap().center();
+            visual.simulate_mouse_down(center, gpui::MouseButton::Left, gpui::Modifiers::none());
+            daemon.update(&mut visual, |daemon, cx| {
+                let current = daemon.panel.recording.as_mut().unwrap();
+                current.session_id = if current.session_id == "synthetic-b" {
+                    "synthetic-c".into()
+                } else {
+                    "synthetic-d".into()
+                };
+                cx.notify();
+            });
+            visual.update(|window, cx| {
+                crate::ui::a11y_tree::draw_and_read(window, cx);
+            });
+            let after = visual.debug_bounds(stop_id).unwrap().center();
+            visual.simulate_mouse_up(after, gpui::MouseButton::Left, gpui::Modifiers::none());
+            visual.run_until_parked();
+            assert!(
+                transport.0.lock().unwrap().is_empty(),
+                "held {stop_id} fired across session replacement"
+            );
+
+            visual.simulate_mouse_down(after, gpui::MouseButton::Left, gpui::Modifiers::none());
+            daemon.update(&mut visual, |daemon, cx| {
+                let rec = daemon.panel.recording.as_mut().unwrap();
+                rec.status = if rec.status == RecordingStatus::Paused {
+                    RecordingStatus::Recording
+                } else {
+                    RecordingStatus::Paused
+                };
+                cx.notify();
+            });
+            visual.update(|window, cx| {
+                crate::ui::a11y_tree::draw_and_read(window, cx);
+            });
+            let after_pause = visual.debug_bounds(stop_id).unwrap().center();
+            visual.simulate_mouse_up(
+                after_pause,
+                gpui::MouseButton::Left,
+                gpui::Modifiers::none(),
+            );
+            visual.run_until_parked();
+            assert!(
+                transport.0.lock().unwrap().is_empty(),
+                "held {stop_id} fired across pause transition"
+            );
+        }
+
+        // Fresh click on Identify Stop sends for the current session ("synthetic-d").
         let identify_stop = visual
             .debug_bounds("identify-record-stop")
             .unwrap()
@@ -2457,7 +2555,7 @@ mod tests {
         visual.run_until_parked();
         assert!(matches!(
             &transport.0.lock().unwrap()[..],
-            [Call::RecordStop { session_id }] if session_id == "synthetic-b"
+            [Call::RecordStop { session_id }] if session_id == "synthetic-d"
         ));
 
         // Verify SidebarRecordSlot renders cleanly in rail mode too.
@@ -2466,5 +2564,11 @@ mod tests {
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
             assert_eq!(tree.all("sidebar-record-active").len(), 1);
         });
+
+        // Disconnecting while `panel.recording` stays cached flips `in_capture()` to false.
+        daemon.update(cx, |daemon, cx| {
+            daemon.lost(None, cx);
+        });
+        assert!(!control.read_with(&visual, |c, _| c.in_capture()));
     }
 }

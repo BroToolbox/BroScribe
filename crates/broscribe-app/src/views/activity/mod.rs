@@ -216,7 +216,9 @@ impl ActivityToolbar {
             .retain(|id, _| rows.iter().any(|row| row.item.id == *id));
         if self.popover.is_open(cx) || matches!(self.route, Route::Activity) {
             for row in rows {
-                if row.item.label == broscribe_core::activity::DISCARD_NEEDS_CONFIRMATION {
+                if row.item.confirmation
+                    == Some(broscribe_core::activity::ActivityConfirmation::Discard)
+                {
                     self.discard_review_focus
                         .entry(row.item.id.clone())
                         .or_insert_with(|| cx.focus_handle());

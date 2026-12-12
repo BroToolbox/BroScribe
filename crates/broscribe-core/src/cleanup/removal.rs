@@ -27,7 +27,7 @@ use crate::{Error, MeetingId, PersonId, Result, WriteTx};
 
 /// The code of a removal left pending ([`Removed::Pending`]).
 pub const PENDING: &str = "cleanup_pending";
-pub const RECORDING_DELETION_NEEDS_CONFIRMATION: &str = "Recording deletion needs confirmation";
+const RECORDING_DELETION_NEEDS_CONFIRMATION: &str = "Recording deletion needs confirmation";
 
 /// The one instruction for a removal that needs attention.
 pub const ADVICE: &str =

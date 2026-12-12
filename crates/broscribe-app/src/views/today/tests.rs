@@ -817,6 +817,7 @@ mod cases {
                         }),
                         target: None,
                         state: ActivityState::Failed,
+                        confirmation: None,
                         progress: ActivityProgress {
                             fraction: None,
                             words: String::new(),
@@ -1209,6 +1210,7 @@ mod cases {
                     }),
                     target: None,
                     state: ActivityState::Failed,
+                    confirmation: None,
                     progress: ActivityProgress {
                         fraction: None,
                         words: String::new(),

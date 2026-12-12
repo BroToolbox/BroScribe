@@ -1,7 +1,9 @@
 //! Activity trigger, accessible progress rows and their permitted actions.
 
 use crate::ui::kit::Button;
-use broscribe_core::activity::{ActivityItem, ActivityKind, ActivityState, ActivityVerb};
+use broscribe_core::activity::{
+    ActivityConfirmation, ActivityItem, ActivityKind, ActivityState, ActivityVerb,
+};
 use gpui::base::Selectable as _;
 use gpui::component::button::ButtonVariants as _;
 use gpui::component::{ActiveTheme as _, Sizable as _};
@@ -58,8 +60,7 @@ impl ActivityCounts {
 }
 
 pub(super) fn is_confirmation(item: &ActivityItem) -> bool {
-    item.label == broscribe_core::activity::DISCARD_NEEDS_CONFIRMATION
-        || item.label == broscribe_core::activity::RECORDING_DELETION_NEEDS_CONFIRMATION
+    item.confirmation.is_some()
 }
 
 fn summary_text(counts: ActivityCounts) -> (String, &'static str) {
@@ -573,9 +574,7 @@ fn buttons(
             {
                 continue;
             }
-            ActivityVerb::Retry
-                if item.label == broscribe_core::activity::DISCARD_NEEDS_CONFIRMATION =>
-            {
+            ActivityVerb::Retry if item.confirmation == Some(ActivityConfirmation::Discard) => {
                 RowButtonKind::ReviewDiscard
             }
             ActivityVerb::Retry => RowButtonKind::TryAgain,
@@ -816,6 +815,7 @@ mod tests {
             }),
             target: None,
             state: ActivityState::Failed,
+            confirmation: None,
             progress: ActivityProgress {
                 fraction: None,
                 words: "1 item may still be in use. Move the listed items…".into(),
@@ -847,43 +847,44 @@ mod tests {
 
     #[test]
     fn mixed_activity_counts_are_mutually_exclusive() {
-        use broscribe_core::activity::{
-            ActivityAction, ActivityVerb, DISCARD_NEEDS_CONFIRMATION,
-            RECORDING_DELETION_NEEDS_CONFIRMATION,
-        };
+        use broscribe_core::activity::{ActivityAction, ActivityConfirmation, ActivityVerb};
 
         use super::super::model::Row;
 
-        let make =
-            |id: &str, state: ActivityState, label: &str, actions: Vec<ActivityAction>| Row {
-                item: ActivityItem {
-                    id: id.into(),
-                    kind: ActivityKind::Other,
-                    label: label.into(),
-                    meeting: None,
-                    target: None,
-                    state,
-                    progress: ActivityProgress {
-                        fraction: None,
-                        words: "Synthetic".into(),
-                    },
-                    started_at: broscribe_core::schema::now(),
-                    failure_attempt: None,
-                    needs_model: false,
-                    holds_only_copy: false,
-                    actions,
-                    expires_at: None,
-                    related_meetings: Vec::new(),
-                    import_path: None,
+        let make = |id: &str,
+                    state: ActivityState,
+                    confirmation: Option<ActivityConfirmation>,
+                    label: &str,
+                    actions: Vec<ActivityAction>| Row {
+            item: ActivityItem {
+                id: id.into(),
+                kind: ActivityKind::Other,
+                label: label.into(),
+                meeting: None,
+                target: None,
+                state,
+                confirmation,
+                progress: ActivityProgress {
+                    fraction: None,
+                    words: "Synthetic".into(),
                 },
-                show_import: false,
-                open_models: false,
-                detail: None,
-                announcement: String::new(),
-                cleanup_target_name: None,
-                from_queue: false,
-                has_durable_dismiss: false,
-            };
+                started_at: broscribe_core::schema::now(),
+                failure_attempt: None,
+                needs_model: false,
+                holds_only_copy: false,
+                actions,
+                expires_at: None,
+                related_meetings: Vec::new(),
+                import_path: None,
+            },
+            show_import: false,
+            open_models: false,
+            detail: None,
+            announcement: String::new(),
+            cleanup_target_name: None,
+            from_queue: false,
+            has_durable_dismiss: false,
+        };
         let foreign_action = ActivityAction {
             verb: ActivityVerb::Cancel,
             command: Some(vec![
@@ -893,35 +894,45 @@ mod tests {
             ]),
         };
         let rows = vec![
-            make("f-1", ActivityState::Failed, "Failed job", vec![]),
+            make("f-1", ActivityState::Failed, None, "Failed job", vec![]),
             make(
                 "cleanup-recording:foreign",
                 ActivityState::Failed,
+                None,
                 "Foreign",
                 vec![foreign_action],
             ),
             make(
                 "p-1",
                 ActivityState::DoneWithProblems,
+                None,
                 "Partial import",
                 vec![],
             ),
             make(
                 "c-1",
                 ActivityState::Queued,
-                DISCARD_NEEDS_CONFIRMATION,
+                Some(ActivityConfirmation::Discard),
+                "Custom localized or waiting discard label",
                 vec![],
             ),
             make(
                 "c-2",
                 ActivityState::Queued,
-                RECORDING_DELETION_NEEDS_CONFIRMATION,
+                Some(ActivityConfirmation::RecordingDeletion),
+                "Recording deletion",
                 vec![],
             ),
-            make("q-1", ActivityState::Queued, "Queued job", vec![]),
-            make("r-1", ActivityState::Running, "Running job", vec![]),
-            make("s-1", ActivityState::Stopped, "Stopped job", vec![]),
-            make("d-1", ActivityState::DoneRecently, "Recent job", vec![]),
+            make("q-1", ActivityState::Queued, None, "Queued job", vec![]),
+            make("r-1", ActivityState::Running, None, "Running job", vec![]),
+            make("s-1", ActivityState::Stopped, None, "Stopped job", vec![]),
+            make(
+                "d-1",
+                ActivityState::DoneRecently,
+                None,
+                "Recent job",
+                vec![],
+            ),
         ];
         let counts = super::ActivityCounts::from_rows(&rows);
         assert_eq!(counts.failed, 1);

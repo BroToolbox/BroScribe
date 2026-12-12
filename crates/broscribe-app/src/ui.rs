@@ -2698,13 +2698,6 @@ impl Render for MainWindow {
                 cx,
                 |view, _, cx| view.open_neighbour(true, cx),
             ))
-            .on_action(
-                cx.listener(|this, _: &crate::menu::ShowActionItems, _, cx| {
-                    this.state
-                        .update(cx, |state, cx| state.navigate(Route::Actions, cx));
-                    cx.stop_propagation();
-                }),
-            )
             .on_action(Self::meeting_command::<DeleteMeeting>(
                 cx,
                 MeetingView::present_delete,
@@ -9145,6 +9138,7 @@ mod tests {
                         meeting: None,
                         target: None,
                         state: status,
+                        confirmation: None,
                         progress: ActivityProgress {
                             fraction: None,
                             words: String::new(),
@@ -9221,6 +9215,7 @@ mod tests {
                         meeting: None,
                         target: None,
                         state: ActivityState::DoneWithProblems,
+                        confirmation: None,
                         progress: ActivityProgress {
                             fraction: None,
                             words: "Permission denied.".into(),
@@ -10057,6 +10052,7 @@ mod tests {
                     meeting: None,
                     target: None,
                     state: ActivityState::Queued,
+                    confirmation: None,
                     progress: ActivityProgress {
                         fraction: None,
                         words: "Queued · 2 jobs ahead".into(),
@@ -10078,6 +10074,7 @@ mod tests {
                 meeting: None,
                 target: None,
                 state: ActivityState::DoneWithProblems,
+                confirmation: None,
                 progress: ActivityProgress {
                     fraction: None,
                     words: "0 imported · 1 still being processed · Run it again later.".into(),
@@ -10172,6 +10169,7 @@ mod tests {
                     meeting: None,
                     target: None,
                     state: ActivityState::Queued,
+                    confirmation: None,
                     progress: ActivityProgress {
                         fraction: None,
                         words: "Queued · 2 jobs ahead".into(),
@@ -10193,6 +10191,7 @@ mod tests {
                 meeting: None,
                 target: None,
                 state: ActivityState::DoneWithProblems,
+                confirmation: None,
                 progress: ActivityProgress {
                     fraction: None,
                     words: "0 imported · 1 still being processed · Run it again later.".into(),
@@ -10358,12 +10357,178 @@ mod tests {
     }
 
     #[gpui::test]
+    fn cleanup_retry_confirmation_is_fenced_after_leaving_activity(cx: &mut TestAppContext) {
+        use broscribe_core::cleanup::{self, Doubt, PendingEntry, PendingItem, Target};
+        use gpui::component::WindowExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = shell_state_with_fake_cli(cx, dir.path(), |req, _| {
+            let args = req.full_joined();
+            if args.contains("cleanup retry ")
+                && let Some(target) = args
+                    .split_whitespace()
+                    .find(|part| part.starts_with("meeting:"))
+            {
+                return Ok(serde_json::json!({
+                    "target": target,
+                    "state": "confirm_meeting",
+                }));
+            }
+            crate::test_support::cli_result_raw(0, b"")
+        });
+        let meeting = split_meeting(&state, "Synthetic delayed confirm", cx);
+        let lib = state.read_with(cx, |state, _| state.library().clone());
+        let entry = PendingEntry {
+            target: Target::Meeting(meeting.clone()),
+            title: Some("Synthetic delayed confirm".into()),
+            items: vec![PendingItem {
+                path: lib.root().join("synthetic-pending"),
+                reason: Doubt::RestoreProfile,
+            }],
+            advice: cleanup::ADVICE.into(),
+            at: broscribe_core::schema::now(),
+            profile: None,
+            origin_profile: None,
+            dismissed_at: None,
+            identity: Default::default(),
+            capture_files: None,
+            delete_now: false,
+            untouched: true,
+            preview_only: false,
+        };
+        lib.write(|tx| cleanup::put_pending(tx, &entry)).unwrap();
+        state.update(cx, |state, cx| state.refresh_activity(cx));
+
+        let (main, visual) = super::u56_tests::root_shell(&state, cx);
+        visual.simulate_resize(size(px(1200.), px(800.)));
+        state.update(visual, |state, cx| state.navigate(Route::Activity, cx));
+        visual.run_until_parked();
+
+        let retry_center = |visual: &mut gpui::VisualTestContext| {
+            kit::dialog_gate::draw(visual);
+            visual.update(|window, _| {
+                gpui::base::test_support::snapshots(window)
+                    .into_iter()
+                    .find(|node| {
+                        node.role() == Some(Role::Button)
+                            && node
+                                .path()
+                                .last()
+                                .is_some_and(|part| part.to_string() == "job-try-again")
+                    })
+                    .expect("missing job-try-again button")
+                    .bounds()
+                    .center()
+            })
+        };
+        let dispatch_retry = |visual: &mut gpui::VisualTestContext| {
+            let center = retry_center(visual);
+            visual.update(|window, cx| {
+                use gpui::InputEvent as _;
+                window.dispatch_event(
+                    gpui::MouseDownEvent {
+                        position: center,
+                        modifiers: gpui::Modifiers::none(),
+                        button: gpui::MouseButton::Left,
+                        click_count: 1,
+                        first_mouse: false,
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                window.dispatch_event(
+                    gpui::MouseUpEvent {
+                        position: center,
+                        modifiers: gpui::Modifiers::none(),
+                        button: gpui::MouseButton::Left,
+                        click_count: 1,
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+            });
+        };
+        dispatch_retry(visual);
+        // Navigate away synchronously before the async CLI confirmation resolves.
+        state.update(visual, |state, cx| state.navigate(Route::Today, cx));
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            assert_eq!(state.read(cx).route(), &Route::Today);
+            assert!(!window.has_active_dialog(cx));
+            let feed = state.read(cx).activity().read(cx);
+            let row = feed
+                .items()
+                .iter()
+                .find(|item| item.id == format!("cleanup-meeting:{meeting}"))
+                .unwrap();
+            assert!(feed.command_status(row).is_none());
+        });
+
+        // Also guard navigating away and back (new route visit) before completion.
+        state.update(visual, |state, cx| state.navigate(Route::Activity, cx));
+        visual.run_until_parked();
+        dispatch_retry(visual);
+        state.update(visual, |state, cx| {
+            state.navigate(Route::Today, cx);
+            state.navigate(Route::Activity, cx);
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            assert_eq!(state.read(cx).route(), &Route::Activity);
+            assert!(!window.has_active_dialog(cx));
+            assert!(!main.read(cx).activity.is_open(cx));
+            let feed = state.read(cx).activity().read(cx);
+            let row = feed
+                .items()
+                .iter()
+                .find(|item| item.id == format!("cleanup-meeting:{meeting}"))
+                .unwrap();
+            assert!(feed.command_status(row).is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn show_action_items_bubbles_to_app_handler_and_focuses_content(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = shell_state(cx, dir.path());
+        let (main, visual) = super::u56_tests::root_shell(&state, cx);
+        let root_handle =
+            visual.update(|window, _| window.window_handle().downcast::<Root>().unwrap());
+        visual.update(|window, cx| {
+            cx.on_action(move |_: &crate::menu::ShowActionItems, cx| {
+                main_window_command(root_handle, crate::menu::AppCommand::ActionItems, cx);
+            });
+            let toolbar_focus = main.read(cx).toolbar_focus.clone();
+            toolbar_focus.focus(window, cx);
+            assert!(!main.read(cx).content_focus.is_focused(window));
+        });
+        visual.dispatch_action(crate::menu::ShowActionItems);
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            window.simulate_next_frame(cx);
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            assert_eq!(state.read(cx).route(), &Route::Actions);
+            assert!(main.read(cx).content_focus.is_focused(window));
+        });
+    }
+
+    #[gpui::test]
     fn interim_pages_tab_reveal_controls_and_scroll_safely(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let state = shell_state(cx, dir.path());
         let data_dir = state.read_with(cx, |state, _| state.paths().data_dir.clone());
         let saved = save_reading_size(&data_dir, ReadingSize::Largest);
         state.update(cx, |state, cx| state.set_config(saved, cx));
+        let daemon = cx.update(|cx| {
+            crate::daemon::DaemonClient::detached(
+                Arc::new(crate::daemon::SocketTransport::new(data_dir.clone())),
+                cx,
+            )
+        });
+        daemon.update(cx, |daemon, cx| daemon.lost(None, cx));
+        state.update(cx, |state, cx| state.attach_daemon(daemon.clone(), cx));
         let (main, visual) = super::u56_tests::root_shell(&state, cx);
         visual.simulate_resize(size(px(760.), px(560.)));
 
@@ -10379,6 +10544,41 @@ mod tests {
             ],
         );
 
+        // Verify LiveView active body flips back to idle when the daemon
+        // disconnects even with cached `panel.recording`.
+        let active: broscribe_ipc::RecordingState = serde_json::from_value(serde_json::json!({
+            "session_id": "synthetic-live",
+            "status": "recording",
+            "elapsed_s": 4,
+            "started_at": "2026-11-23T00:00:00Z",
+            "health": broscribe_ipc::CaptureHealth::starting(),
+        }))
+        .unwrap();
+        daemon.update(visual, |daemon, cx| {
+            daemon.connected = true;
+            daemon.panel.recording = Some(active);
+            cx.notify();
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("live-page-body")).1,
+                "A recording is active. Open recording controls to watch the live transcript and levels."
+            );
+        });
+        daemon.update(visual, |daemon, cx| {
+            daemon.lost(None, cx);
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("live-page-body")).1,
+                "Start a recording here or open recording controls to see live status."
+            );
+        });
+
         state.update(visual, |state, cx| state.navigate(Route::Import, cx));
         visual.run_until_parked();
         visual.update(|window, cx| {
@@ -10387,7 +10587,7 @@ mod tests {
         });
         kit::assert_tab_region(
             visual,
-            "Import audio or folders",
+            "Transcribe a file",
             "import-page",
             &["Choose files…", "Import folder…"],
         );
@@ -10715,6 +10915,7 @@ mod tests {
                 cx,
             )
         });
+        daemon.update(cx, |daemon, cx| daemon.lost(None, cx));
         state.update(cx, |state, cx| state.attach_daemon(daemon.clone(), cx));
         daemon.update(cx, |daemon, cx| {
             daemon.received(Event::State(Box::new(reported.clone())), cx)

@@ -747,7 +747,7 @@
   "interim.live.idle_body": "Start a recording here or open recording controls to see live status.",
   "interim.live.active_body": "A recording is active. Open recording controls to watch the live transcript and levels.",
   "interim.live.open_controls": "Show recording controls",
-  "interim.import.heading": "Import audio or folders",
+  "interim.import.heading": "Transcribe a file",
   "interim.import.body": "Drop recordings, folders, or an import manifest onto this window, or choose what to import below.",
   "interim.import.choose_files": "Choose files…",
   "interim.import.choose_folder": "Import folder…",

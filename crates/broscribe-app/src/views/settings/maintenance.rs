@@ -149,6 +149,7 @@ fn activity_item(operation: Operation) -> Option<ActivityItem> {
         meeting: None,
         target: None,
         state: ActivityState::Running,
+        confirmation: None,
         progress: ActivityProgress {
             fraction: None,
             words: operation.working().into(),
