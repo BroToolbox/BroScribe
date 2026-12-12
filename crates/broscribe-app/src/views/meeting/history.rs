@@ -495,7 +495,7 @@ impl MeetingView {
     }
 
     pub(super) fn speaker_history_buttons(&self, cx: &Context<Self>) -> gpui::Div {
-        let locale = crate::i18n::locale(cx);
+        let locale = crate::i18n::Locale::EnUs;
         let render = |redo: bool, id, label: &'static str, step: Option<&Step>| {
             let live = !redo && step.is_none() && self.latest_live_naming().is_some();
             let action = if live {

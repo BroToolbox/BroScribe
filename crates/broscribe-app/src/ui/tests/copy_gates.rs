@@ -785,6 +785,17 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
             "confirm_dialog",
             "start_recovery_button",
             "capture_access_warnings",
+            "PendingElapsed::render",
+        ],
+    ),
+    LocalizedScope::Items(
+        "notify.rs",
+        &[
+            "FinalMeetingUnavailableReason::key",
+            "NotificationHost::post_menu_refusal",
+            "NotificationHost::main_window_closed",
+            "NotificationHost::recording_controls_closed",
+            "NotificationHost::post_update_if_ready",
         ],
     ),
     LocalizedScope::Items("ui/select.rs", &["no_matches", "Picker::render"]),
@@ -859,8 +870,14 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
     LocalizedScope::Items(
         "menu.rs",
         &[
+            "install",
             "DockRecording::items",
             "install_dock_menu",
+            "StatusPresentation::new",
+            "unavailable_command",
+            "SelectionTarget::retired_reason",
+            "apply_context_selection",
+            "apply_window_selection",
             "UpdateMenu::label_in",
             "controls_label",
             "pause_label",
@@ -882,8 +899,13 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
     LocalizedScope::Items(
         "ui.rs",
         &[
+            "TrayNoticeKind::key",
             "SidebarPlace::label_in",
             "CommandNotice::render_texts",
+            "MainWindow::new",
+            "MainWindow::open_main_menu",
+            "MainWindow::identify_toolbar",
+            "MainWindow::sync_route",
             "MainWindow::window_title_text",
             "MainWindow::history_destination",
             "MainWindow::nav_item",
@@ -900,11 +922,26 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
             "MaintenanceView::render",
             "already_running_text_in",
             "AlreadyRunningView::render",
+            "open_startup_window",
             "open_already_running_window",
             "open_startup_error_window",
             "open_maintenance_window",
+            "main_window_options",
         ],
     ),
+    LocalizedScope::Items(
+        "views/settings/mod.rs",
+        &[
+            "SettingsView::setting_notice",
+            "SettingsView::refresh_window_title",
+            "SettingsView::set_page",
+        ],
+    ),
+    LocalizedScope::Items(
+        "views/settings/update.rs",
+        &["UpdateView::available_banner", "UpdateBanner::render"],
+    ),
+    LocalizedScope::Items("views/panel/mod.rs", &["disk_alert_text_in"]),
 ];
 
 #[test]
@@ -1069,6 +1106,10 @@ fn localized_ast_gate_catches_hardcoded_text_and_allows_ids_and_keys() {
                 let _bad_ab = kit::app_banner("ab-id", StatusKind::Done, "Hardcoded banner title", "Hardcoded banner body", [], cx);
                 let _bad_tip = btn.tooltip_with_action("Hardcoded tooltip", &Act, Some("BroScribeMain"));
                 let _bad_id_words = div().id(SharedString::from(format!("Bad sentence {idx}")));
+                let _bad_win_title = windows::title("Hardcoded window title");
+                let _test_only_block = #[cfg(test)] {
+                    "Ignored test expression literal"
+                };
             }
             fn render_bad_shortcuts() {
                 group!("Hardcoded group";
@@ -1233,6 +1274,15 @@ fn localized_ast_gate_catches_hardcoded_text_and_allows_ids_and_keys() {
     assert!(
         bad.iter().any(|f| f.contains("Bad sentence")),
         "missing whitespace format ID finding: {bad:?}"
+    );
+    assert!(
+        bad.iter().any(|f| f.contains("Hardcoded window title")),
+        "missing windows::title finding: {bad:?}"
+    );
+    assert!(
+        !bad.iter()
+            .any(|f| f.contains("Ignored test expression literal")),
+        "expected #[cfg(test)] expression literal to be skipped: {bad:?}"
     );
     assert!(
         bad.iter().any(|f| f.contains("Hardcoded shortcut")),
@@ -1734,10 +1784,69 @@ fn is_str_literal(expr: &Expr) -> bool {
     matches!(expr, Expr::Lit(lit) if matches!(lit.lit, Lit::Str(_)))
 }
 
+fn is_keystroke_literal(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Lit(lit)
+            if matches!(
+                &lit.lit,
+                Lit::Str(s) if !s.value().is_empty() && s.value().is_ascii() && !s.value().chars().any(char::is_whitespace)
+            )
+    )
+}
+
+fn expr_attrs(expr: &Expr) -> Option<&[syn::Attribute]> {
+    match expr {
+        Expr::Array(e) => Some(&e.attrs),
+        Expr::Assign(e) => Some(&e.attrs),
+        Expr::Async(e) => Some(&e.attrs),
+        Expr::Binary(e) => Some(&e.attrs),
+        Expr::Block(e) => Some(&e.attrs),
+        Expr::Break(e) => Some(&e.attrs),
+        Expr::Call(e) => Some(&e.attrs),
+        Expr::Cast(e) => Some(&e.attrs),
+        Expr::Closure(e) => Some(&e.attrs),
+        Expr::Const(e) => Some(&e.attrs),
+        Expr::Continue(e) => Some(&e.attrs),
+        Expr::Field(e) => Some(&e.attrs),
+        Expr::ForLoop(e) => Some(&e.attrs),
+        Expr::Group(e) => Some(&e.attrs),
+        Expr::If(e) => Some(&e.attrs),
+        Expr::Index(e) => Some(&e.attrs),
+        Expr::Let(e) => Some(&e.attrs),
+        Expr::Lit(e) => Some(&e.attrs),
+        Expr::Loop(e) => Some(&e.attrs),
+        Expr::Macro(e) => Some(&e.attrs),
+        Expr::Match(e) => Some(&e.attrs),
+        Expr::MethodCall(e) => Some(&e.attrs),
+        Expr::Paren(e) => Some(&e.attrs),
+        Expr::Path(e) => Some(&e.attrs),
+        Expr::Range(e) => Some(&e.attrs),
+        Expr::Reference(e) => Some(&e.attrs),
+        Expr::Repeat(e) => Some(&e.attrs),
+        Expr::Return(e) => Some(&e.attrs),
+        Expr::Struct(e) => Some(&e.attrs),
+        Expr::Try(e) => Some(&e.attrs),
+        Expr::Tuple(e) => Some(&e.attrs),
+        Expr::Unary(e) => Some(&e.attrs),
+        Expr::Unsafe(e) => Some(&e.attrs),
+        Expr::While(e) => Some(&e.attrs),
+        Expr::Yield(e) => Some(&e.attrs),
+        _ => None,
+    }
+}
+
 impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
     fn visit_attribute(&mut self, _: &'ast syn::Attribute) {}
 
     fn visit_abi(&mut self, _: &'ast syn::Abi) {}
+
+    fn visit_expr(&mut self, expr: &'ast Expr) {
+        if expr_attrs(expr).is_some_and(test_only) {
+            return;
+        }
+        visit::visit_expr(self, expr);
+    }
 
     fn visit_item(&mut self, item: &'ast Item) {
         let attrs = match item {
@@ -1846,18 +1955,16 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
     }
 
     fn visit_expr_struct(&mut self, st: &'ast syn::ExprStruct) {
-        let is_shortcut = st
-            .path
-            .segments
-            .last()
-            .is_some_and(|s| s.ident == "Shortcut");
+        let struct_name = st.path.segments.last().map(|s| s.ident.to_string());
         for field in &st.fields {
-            if is_shortcut
+            let is_allowed = (struct_name.as_deref() == Some("Shortcut")
                 && matches!(
                     &field.member,
                     syn::Member::Named(id) if id == "keys" || id == "context"
-                )
-            {
+                ))
+                || (struct_name.as_deref() == Some("NotificationRequest")
+                    && matches!(&field.member, syn::Member::Named(id) if id == "id"));
+            if is_allowed {
                 self.visit_allowlisted_string_expr(&field.expr);
             } else {
                 self.visit_expr(&field.expr);
@@ -1880,6 +1987,25 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
             return;
         }
         visit::visit_expr_match(self, expr);
+    }
+
+    fn visit_expr_index(&mut self, expr: &'ast syn::ExprIndex) {
+        self.visit_expr(&expr.expr);
+        if matches!(
+            &*expr.index,
+            Expr::Lit(lit)
+                if matches!(
+                    &lit.lit,
+                    Lit::Str(s)
+                        if !s.value().is_empty()
+                            && s.value()
+                                .bytes()
+                                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+                )
+        ) {
+            return;
+        }
+        self.visit_expr(&expr.index);
     }
 
     fn visit_expr_binary(&mut self, expr: &'ast syn::ExprBinary) {
@@ -1908,6 +2034,7 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                 | "settings_link"
                 | "apply_setting"
                 | "setting_notice"
+                | "use_keyed_state"
                 | "arg"
                 | "args"
                 | "env"
@@ -1918,7 +2045,7 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                 && path_last(&call.receiver)
                     .is_some_and(|ident| matches!(ident.as_str(), "context" | "ctx")))
             || (method == "join" && receiver_looks_like_path(&call.receiver));
-        let allow_arg1 = method == "binding_for";
+        let allow_arg1 = matches!(method.as_str(), "binding_for" | "hold_banner");
         let allow_arg2 = method == "tooltip_with_action";
         let allow_icon_path = method == "path"
             && matches!(
@@ -1950,7 +2077,7 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
             && call.args.len() == 1
             && let Expr::Reference(r) = &call.args[0]
             && let Expr::Array(arr) = &*r.expr
-            && arr.elems.iter().all(is_str_literal)
+            && arr.elems.iter().all(is_keystroke_literal)
         {
             return;
         }
@@ -2035,6 +2162,13 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
             if tail.as_deref() == Some("ConfirmSpec::new") {
                 return matches!(idx, 1..=3);
             }
+            if idx == 0
+                && last.as_deref() == Some("title")
+                && call.args.len() == 2
+                && tail.as_deref() != Some("windows::title")
+            {
+                return true;
+            }
             idx == 0
                 && (matches!(
                     last.as_deref(),
@@ -2044,8 +2178,8 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                             | "section"
                             | "disclosure"
                             | "text_line"
+                            | "timer_line"
                             | "banner"
-                            | "title"
                             | "muted"
                             | "status_line"
                             | "status_line_role"

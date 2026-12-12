@@ -667,7 +667,7 @@ impl MeetingView {
         let trigger = button(
             "meeting-name-voices",
             crate::i18n::t_menu_in(
-                crate::i18n::locale(cx),
+                crate::i18n::Locale::EnUs,
                 crate::i18n::MenuKey::MenuMeetingNameVoices,
                 false,
             ),

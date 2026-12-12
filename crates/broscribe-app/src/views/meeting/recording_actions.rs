@@ -1488,7 +1488,7 @@ impl MeetingView {
                         })
                         .accessibility_label(format!(
                             "Undo {}",
-                            step.kind.label_in(crate::i18n::locale(cx))
+                            step.kind.label_in(crate::i18n::Locale::EnUs)
                         )),
                     )
                     .into_any_element(),

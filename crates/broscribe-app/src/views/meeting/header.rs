@@ -383,7 +383,7 @@ impl MeetingView {
             .as_ref()
             .is_some_and(|result| !result.summary.trim().is_empty());
         let delete = !self.dialog_open();
-        let locale = crate::i18n::locale(cx);
+        let locale = crate::i18n::Locale::EnUs;
         let transcribe_block = self
             .transcribe_again_unavailable(data)
             .map(|key| crate::i18n::t_in(locale, key));

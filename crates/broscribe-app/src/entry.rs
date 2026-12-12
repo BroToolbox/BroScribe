@@ -2272,6 +2272,45 @@ mod tests {
     }
 
     #[gpui::test]
+    fn shell_notifications_use_active_locale_and_localized_window_menu_item(
+        cx: &mut TestAppContext,
+    ) {
+        use broscribe_platform::system::NotificationDelivery;
+
+        let dir = tempfile::tempdir().unwrap();
+        let notifier = FakeNotifier::default();
+        *notifier.delivery.lock().unwrap() = Some(NotificationDelivery::Delivered);
+        let agent = Arc::new(Agent::default());
+        let shell = shell_fixture(cx, dir.path(), agent, notifier.clone());
+        cx.update(|cx| {
+            crate::i18n::apply_locale(crate::i18n::Locale::FrFr, cx);
+            ui::remember_status_icon_place(StatusIconPlace::NoTrayHost, cx);
+            let mut slot = shell.borrow_mut();
+            let shell = slot.as_mut().unwrap();
+            shell.notifications.update(cx, |notify, cx| {
+                notify.main_window_closed(HostPlatform::Linux, cx);
+                notify.recording_controls_closed(HostPlatform::MacOs, cx);
+            });
+        });
+        let notices = notifier.actions.lock().unwrap();
+        let [window_notice, panel_notice] = notices.as_slice() else {
+            panic!("expected two notices, got {notices:?}");
+        };
+        assert_eq!(window_notice.title, "BroScribe continue de fonctionner");
+        assert!(
+            window_notice.body.contains("lanceur d’applications"),
+            "{window_notice:?}"
+        );
+        assert_eq!(panel_notice.title, "Enregistrement en cours");
+        assert!(
+            panel_notice
+                .body
+                .contains("Window › Afficher les contrôles d’enregistrement"),
+            "{panel_notice:?}"
+        );
+    }
+
+    #[gpui::test]
     fn r20_a_cold_taskbar_start_uses_the_connected_idle_agent(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let transport = Arc::new(Agent::default());

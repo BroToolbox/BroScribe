@@ -517,11 +517,13 @@ impl RenderOnce for Picker {
             Some(placeholder) => select.placeholder(placeholder),
             None => select.placeholder(crate::i18n::t(crate::i18n::Key::SelectPlaceholder, cx)),
         };
-        let select = if self.language_codes {
-            select.search_placeholder(crate::i18n::t(
-                crate::i18n::Key::SelectSearchLanguagePlaceholder,
-                cx,
-            ))
+        let select = if self.searchable {
+            let search_placeholder = if self.language_codes {
+                crate::i18n::Key::SelectSearchLanguagePlaceholder
+            } else {
+                crate::i18n::Key::SelectSearchPlaceholder
+            };
+            select.search_placeholder(crate::i18n::t(search_placeholder, cx))
         } else {
             select
         };

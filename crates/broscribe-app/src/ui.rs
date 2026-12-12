@@ -664,6 +664,7 @@ impl MainWindow {
                 }
             }),
             cx.observe_global_in::<i18n::ActiveLocale>(window, |this, window, cx| {
+                this.close_main_menu(window, cx);
                 let placeholder = i18n::t(Key::ShellSearchPlaceholder, cx);
                 this.toolbar_search.update(cx, |input, cx| {
                     input.set_placeholder(placeholder, window, cx);

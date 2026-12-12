@@ -1482,8 +1482,10 @@ impl RecordingPanel {
                 });
             }
         };
-        let rename_label =
-            crate::i18n::t_in(crate::i18n::locale(cx), crate::i18n::Key::MenuMeetingRename);
+        let rename_label = crate::i18n::t_in(
+            crate::i18n::Locale::EnUs,
+            crate::i18n::Key::MenuMeetingRename,
+        );
         self.more_menu = Some(
             kit::RowPopup::open_below(
                 (self.more_bounds.clone(), gpui::base::Align::End),

@@ -4428,7 +4428,7 @@ impl MeetingView {
             )
             .small()
             .outline()
-            .accessibility_label(format!("Undo {}", kind.label_in(crate::i18n::locale(cx))));
+            .accessibility_label(format!("Undo {}", kind.label_in(crate::i18n::Locale::EnUs)));
             return Some(crate::ui::naming_popover::named_status(
                 id,
                 text.clone(),

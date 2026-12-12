@@ -486,12 +486,17 @@ impl NotificationHost {
             if !matches!(claim.delivery, UpdateDelivery::Claimed) {
                 return;
             }
+            let title = crate::i18n::fmt(
+                crate::i18n::Key::NotifyUpdateAvailableTitle,
+                &[("version", &release.version)],
+                cx,
+            );
+            let body = crate::i18n::t(crate::i18n::Key::NotifyUpdateAvailableBody, cx).into();
             let delivery = self.submit(
                 NotificationRequest {
                     id: id.clone(),
-                    title: format!("BroScribe {} is available", release.version),
-                    body: "Open Settings to download it. Installation needs your confirmation."
-                        .into(),
+                    title,
+                    body,
                     actions: Vec::new(),
                     meeting_id: None,
                 },
@@ -667,20 +672,21 @@ impl NotificationHost {
         use broscribe_platform::HostPlatform;
         let body = match host {
             HostPlatform::Windows => {
-                "Recording and processing continue. Open BroScribe from the Start menu or from Show hidden icons (^) on the taskbar."
+                crate::i18n::t(crate::i18n::Key::NotifyMainWindowClosedBodyWindows, cx)
             }
             HostPlatform::Linux => {
-                "Recording and processing continue. Open BroScribe from your app launcher."
+                crate::i18n::t(crate::i18n::Key::NotifyMainWindowClosedBodyLinux, cx)
             }
             HostPlatform::MacOs => return,
         };
         let seen = crate::ui_state::current(cx)
             .is_some_and(|state| state.seen_notices.iter().any(|id| id == MAIN_WINDOW_CLOSED));
         if !seen && crate::ui::once::claim(&self.data_dir, MAIN_WINDOW_CLOSED) {
+            let title = crate::i18n::t(crate::i18n::Key::NotifyMainWindowClosedTitle, cx).into();
             self.post_local(
                 NotificationRequest {
                     id: MAIN_WINDOW_CLOSED.into(),
-                    title: "BroScribe is still running".into(),
+                    title,
                     body: body.into(),
                     actions: Vec::new(),
                     meeting_id: None,
@@ -700,33 +706,56 @@ impl NotificationHost {
             return;
         }
         let mac = host == HostPlatform::MacOs;
-        let reopen = match (host, crate::ui::status_icon_place(cx)) {
+        let reopen: String = match (host, crate::ui::status_icon_place(cx)) {
             (HostPlatform::MacOs, StatusIconPlace::MenuBar)
                 if !crate::menu::status_item_hidden(cx) =>
             {
-                "The BroScribe icon in the menu bar opens them again."
+                crate::i18n::t(
+                    crate::i18n::Key::NotifyRecordingControlsClosedReopenMenuBar,
+                    cx,
+                )
+                .into()
             }
-            (HostPlatform::MacOs, _) => "Window › Show Recording Controls opens them again.",
-            (HostPlatform::Windows, _) => {
-                "The BroScribe icon in the notification area opens them again; Windows may keep it under Show hidden icons (^)."
-            }
-            (HostPlatform::Linux, StatusIconPlace::SystemTray) => {
-                "The BroScribe icon in the system tray opens them again."
-            }
-            (HostPlatform::Linux, _) => {
-                "The Recording button in BroScribe's toolbar opens them again."
-            }
+            (HostPlatform::MacOs, _) => crate::i18n::fmt(
+                crate::i18n::Key::NotifyRecordingControlsClosedReopenWindowMenu,
+                &[(
+                    "item",
+                    crate::i18n::t_menu(crate::i18n::MenuKey::MenuRecordingShowControls, true, cx),
+                )],
+                cx,
+            ),
+            (HostPlatform::Windows, _) => crate::i18n::t(
+                crate::i18n::Key::NotifyRecordingControlsClosedReopenNotificationArea,
+                cx,
+            )
+            .into(),
+            (HostPlatform::Linux, StatusIconPlace::SystemTray) => crate::i18n::t(
+                crate::i18n::Key::NotifyRecordingControlsClosedReopenSystemTray,
+                cx,
+            )
+            .into(),
+            (HostPlatform::Linux, _) => crate::i18n::t(
+                crate::i18n::Key::NotifyRecordingControlsClosedReopenToolbar,
+                cx,
+            )
+            .into(),
         };
+        let title = crate::i18n::t_menu(
+            crate::i18n::MenuKey::NotifyRecordingControlsClosedTitle,
+            mac,
+            cx,
+        )
+        .into();
+        let body = crate::i18n::fmt(
+            crate::i18n::Key::NotifyRecordingControlsClosedBody,
+            &[("reopen", reopen.as_str())],
+            cx,
+        );
         self.post_local(
             NotificationRequest {
                 id: PANEL_CLOSED_WHILE_RECORDING.into(),
-                title: if mac {
-                    "Still Recording"
-                } else {
-                    "Still recording"
-                }
-                .into(),
-                body: format!("Closing the controls doesn’t stop the recording. {reopen}"),
+                title,
+                body,
                 actions: Vec::new(),
                 meeting_id: None,
             },

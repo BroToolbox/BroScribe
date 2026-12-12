@@ -1682,10 +1682,11 @@ impl RenderOnce for PendingElapsed {
             .child(anchor.absolute().top_0().left_0())
             .when(elapsed >= SHOW_WAIT_AFTER, |el| {
                 let seconds = elapsed.as_secs();
+                let locale = crate::i18n::locale(cx);
                 el.child(super::timer_line(
                     "pending-elapsed",
-                    "Waiting time",
-                    super::spoken_seconds(seconds),
+                    crate::i18n::t_in(locale, crate::i18n::Key::StatusPendingWaitingTime),
+                    super::format::spoken_seconds_in(locale, seconds),
                     super::format_clock(seconds as f64),
                 ))
                 .when(seconds >= 30, |el| {
@@ -1693,7 +1694,7 @@ impl RenderOnce for PendingElapsed {
                         super::text_line(
                             "pending-help",
                             Role::Label,
-                            "If this continues, check Diagnostics for details.",
+                            crate::i18n::t_in(locale, crate::i18n::Key::StatusPendingHelp),
                         )
                         .text_role(TextRole::Caption),
                     )
@@ -4338,6 +4339,56 @@ mod tests {
             })
             .unwrap();
         assert!(tree(cx).all("pending-elapsed").is_empty());
+    }
+
+    #[gpui::test]
+    fn pending_elapsed_uses_active_locale_and_spoken_seconds(cx: &mut TestAppContext) {
+        struct Probe;
+        impl gpui::Render for Probe {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                status_line("waiting", StatusKind::Pending, "Patienter…", cx)
+            }
+        }
+
+        cx.update(|cx| {
+            crate::ui::theme::init(cx);
+            crate::i18n::apply_locale(crate::i18n::Locale::FrFr, cx);
+        });
+        let window = cx.add_window(|_, _| Probe);
+        let read_tree = |cx: &mut TestAppContext| {
+            cx.update_window(window.into(), |_, window, cx| {
+                crate::ui::a11y_tree::draw_and_read(window, cx)
+            })
+            .unwrap()
+        };
+        assert!(read_tree(cx).all("pending-elapsed").is_empty());
+        cx.executor().advance_clock(Duration::from_secs(30));
+        let tree = read_tree(cx);
+        let timer = &tree.nodes[tree.find("pending-elapsed")];
+        assert_eq!((&*timer.role, &*timer.name), ("Timer", "Temps d’attente"));
+        assert_eq!(
+            tree.read(tree.find("pending-help")),
+            (
+                "Label",
+                crate::i18n::t_in(
+                    crate::i18n::Locale::FrFr,
+                    crate::i18n::Key::StatusPendingHelp
+                ),
+            )
+        );
+        let (_, spoken) = cx
+            .update_window(window.into(), |_, window, cx| {
+                super::super::spoken_log::while_building(|| window.draw(cx).clear(cx))
+            })
+            .unwrap();
+        assert!(
+            spoken
+                .iter()
+                .any(|(id, role, words)| id == "pending-elapsed"
+                    && *role == Role::Timer
+                    && words == "30 secondes"),
+            "expected French spoken timer value in {spoken:?}"
+        );
     }
 
     #[gpui::test]

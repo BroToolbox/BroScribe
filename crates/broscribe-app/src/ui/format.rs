@@ -637,7 +637,6 @@ pub fn estimate_in(locale: Locale, seconds: f64) -> String {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn spoken_seconds_in(locale: Locale, seconds: u64) -> String {
     i18n::plural_in(locale, PluralKey::FormatSeconds, seconds)
 }
