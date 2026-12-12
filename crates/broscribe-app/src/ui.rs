@@ -36,7 +36,7 @@ pub(crate) mod once;
 // make it differ from what `--check-generated` expects.
 #[rustfmt::skip]
 mod palette_gen;
-mod record_control;
+pub mod record_control;
 pub(crate) mod rich_text;
 pub(crate) mod select;
 #[path = "views/settings/window.rs"]

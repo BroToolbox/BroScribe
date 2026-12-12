@@ -4,21 +4,23 @@ use std::time::{Duration, Instant};
 use crate::ui::kit::Button;
 use broscribe_ipc::{Call, CaptureWarning, DiskLevel, RecordingStatus, StoppedRecordingState};
 use gpui::component::button::ButtonVariants as _;
-use gpui::component::{ActiveTheme as _, Disableable as _};
+use gpui::component::{ActiveTheme as _, Disableable as _, Sizable as _};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, AppContext as _, Context, Div, Entity, FocusHandle, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, Role, SharedString, Styled as _, Subscription, Task, Window, div,
+    App, AppContext as _, Context, Div, Entity, FocusHandle, FontWeight, InteractiveElement as _,
+    IntoElement, ParentElement as _, Render, Role, SharedString, Styled as _, Subscription, Task,
+    Window, div,
 };
 
 use crate::daemon::{DaemonClient, agent_error_text};
 use crate::i18n::{self, Key, Locale};
 use crate::jobs::failure_text;
-use crate::launch::{AgentStartStatus, AgentStarter};
+use crate::launch::{AgentRecovery, AgentStartStatus, AgentStarter};
 use crate::menu::{BeginRecording, PauseOrResumeRecording, ShowRecordingControls};
 use crate::state::{AppEvent, AppState};
 
-use super::{assets, format, icons, kit, text_line};
+use super::type_scale::{TextRole, TextRoleExt as _};
+use super::{Spoken as _, assets, format, icons, kit, text_line};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SavingStatus {
@@ -66,12 +68,28 @@ impl RecordCommandKind {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum RecordControlFailure {
     StartRefusal(crate::daemon::StartRefusal),
     Command {
         kind: RecordCommandKind,
         cause: String,
     },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CardPlacement {
+    /// P2-1 top toolbar and standalone controller tests: `RecordControl` keeps
+    /// its inline status/recovery row; `RecordBanners` renders Agent-down only.
+    #[default]
+    LegacyToolbar,
+    /// D1 Full sidebar: `SidebarRecordSlot` hosts Agent-down and Start/Command
+    /// failure cards inline; `RecordBanners` omits both.
+    SidebarInline,
+    /// D1 Rail, Hidden, Identify, or narrow overlay: `RecordBanners` hosts both
+    /// Agent-down and Start/Command failure cards; `SidebarRecordSlot` shows
+    /// only the record trigger.
+    AppBanners,
 }
 
 impl RecordControlFailure {
@@ -275,9 +293,12 @@ impl Render for SidebarRecording {
     }
 }
 
-pub(super) struct RecordControl {
+pub struct RecordControl {
     state: Entity<AppState>,
     pub(super) focus: FocusHandle,
+    recovery_focus: FocusHandle,
+    copy_details_focus: FocusHandle,
+    start_recovery_focus: FocusHandle,
     daemon: Option<Entity<DaemonClient>>,
     agent: Option<Entity<AgentStarter>>,
     agent_status: AgentStartStatus,
@@ -285,6 +306,7 @@ pub(super) struct RecordControl {
     clock: Entity<CaptureClock>,
     pending: bool,
     failure: Option<RecordControlFailure>,
+    card_placement: CardPlacement,
     _update_status: gpui::Subscription,
     _subscriptions: Vec<Subscription>,
 }
@@ -332,6 +354,9 @@ impl RecordControl {
         Self {
             state,
             focus: cx.focus_handle(),
+            recovery_focus: cx.focus_handle(),
+            copy_details_focus: cx.focus_handle(),
+            start_recovery_focus: cx.focus_handle(),
             daemon,
             agent,
             agent_status,
@@ -339,8 +364,16 @@ impl RecordControl {
             clock,
             pending: false,
             failure: None,
+            card_placement: CardPlacement::LegacyToolbar,
             _update_status: update_status,
             _subscriptions: subscriptions,
+        }
+    }
+
+    pub fn set_card_placement(&mut self, placement: CardPlacement, cx: &mut Context<Self>) {
+        if self.card_placement != placement {
+            self.card_placement = placement;
+            cx.notify();
         }
     }
 
@@ -370,51 +403,323 @@ impl RecordControl {
         }
     }
 
-    fn banners(&self, cx: &Context<Self>) -> Div {
+    fn saving_label(&self, locale: Locale) -> Option<String> {
+        self.snapshot
+            .connected
+            .then(|| {
+                self.snapshot
+                    .automatic_save
+                    .map(|seconds| {
+                        let duration = format::seconds_in(locale, seconds);
+                        i18n::fmt_in(
+                            locale,
+                            Key::RecordSavingInDuration,
+                            &[("duration", &duration)],
+                        )
+                    })
+                    .or_else(|| {
+                        self.snapshot
+                            .saving
+                            .as_ref()
+                            .map(|(_, status)| status.text(locale))
+                    })
+            })
+            .flatten()
+    }
+
+    fn agent_unavailable_parts(
+        &self,
+        locale: Locale,
+        cx: &App,
+    ) -> Option<(kit::StatusKind, String, Option<AgentRecovery>, bool)> {
+        if self.snapshot.connected {
+            return None;
+        }
+        let status = self.unavailable_status(cx);
+        let text = status.message_in(locale)?;
+        let kind = if status.is_failure() {
+            kit::StatusKind::Failed
+        } else if status.is_pending() {
+            kit::StatusKind::Pending
+        } else {
+            kit::StatusKind::Attention
+        };
+        Some((
+            kind,
+            text,
+            status.recovery(),
+            status.copy_details().is_some(),
+        ))
+    }
+
+    fn wire_agent_recovery_button(
+        &self,
+        button: Button,
+        action: AgentRecovery,
+        locale: Locale,
+        vertical_card: bool,
+    ) -> Button {
+        let label = action.label_in(locale, false);
+        let button = button
+            .outline()
+            .track_focus(&self.recovery_focus)
+            .accessibility_label(label)
+            .disabled(self.agent.is_none());
+        let button = if vertical_card {
+            button
+                .small()
+                .h_auto()
+                .min_h(kit::CONTROL_SM)
+                .max_w_full()
+                .py(kit::SPACE_1)
+                .child(div().min_w_0().whitespace_normal().text_left().child(label))
+        } else {
+            button.label(label)
+        };
+        let agent = self.agent.clone();
+        button.on_click(move |_, _, cx| {
+            if let Some(agent) = &agent {
+                agent.update(cx, |agent, cx| {
+                    agent.recover(cx);
+                });
+            }
+        })
+    }
+
+    fn wire_agent_copy_details_button(
+        &self,
+        button: Button,
+        locale: Locale,
+        vertical_card: bool,
+    ) -> Button {
+        let label = i18n::t_in(locale, Key::CommonCopyDetails);
+        let button = button
+            .ghost()
+            .track_focus(&self.copy_details_focus)
+            .accessibility_label(label);
+        let button = if vertical_card {
+            button
+                .small()
+                .h_auto()
+                .min_h(kit::CONTROL_SM)
+                .max_w_full()
+                .py(kit::SPACE_1)
+                .child(div().min_w_0().whitespace_normal().text_left().child(label))
+        } else {
+            button.label(label)
+        };
+        let agent = self.agent.clone();
+        button.on_click(move |_, _, cx| {
+            if let Some(agent) = &agent {
+                agent.update(cx, |agent, cx| {
+                    agent.copy_recovery_details(cx);
+                });
+            }
+        })
+    }
+
+    fn agent_unavailable_banner(&self, locale: Locale, cx: &App) -> Option<Div> {
+        let (kind, text, recovery, copy_details) = self.agent_unavailable_parts(locale, cx)?;
+        Some(
+            kit::banner("toolbar-agent-status", kind, kind.role(), text, cx)
+                .when_some(recovery, |banner, action| {
+                    banner.child(
+                        self.wire_agent_recovery_button(
+                            Button::new("toolbar-start-recorder")
+                                .debug_selector(|| "toolbar-start-recorder".into()),
+                            action,
+                            locale,
+                            false,
+                        ),
+                    )
+                })
+                .when(copy_details, |banner| {
+                    banner.child(self.wire_agent_copy_details_button(
+                        Button::new("toolbar-agent-details"),
+                        locale,
+                        false,
+                    ))
+                }),
+        )
+    }
+
+    fn agent_unavailable_sidebar_card(&self, locale: Locale, cx: &App) -> Option<Div> {
+        let (kind, text, recovery, copy_details) = self.agent_unavailable_parts(locale, cx)?;
+        let theme = cx.theme();
+        let has_buttons = recovery.is_some() || copy_details;
+        let card = div()
+            .id("sidebar-agent-card")
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(kit::SPACE_2)
+            .p(kit::SPACE_2)
+            .border_1()
+            .border_color(if kind == kit::StatusKind::Failed {
+                theme.danger
+            } else {
+                theme.border
+            })
+            .rounded(kit::RADIUS_INSET)
+            .bg(theme.background)
+            .child(kit::status_without_wait_clock(
+                "sidebar-agent-status",
+                kind,
+                text,
+                cx,
+            ))
+            .when(has_buttons, |card| {
+                card.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .items_start()
+                        .gap(kit::SPACE_1)
+                        .when_some(recovery, |buttons, action| {
+                            buttons.child(
+                                self.wire_agent_recovery_button(
+                                    Button::new("sidebar-start-recorder")
+                                        .debug_selector(|| "sidebar-start-recorder".into()),
+                                    action,
+                                    locale,
+                                    true,
+                                ),
+                            )
+                        })
+                        .when(copy_details, |buttons| {
+                            buttons.child(self.wire_agent_copy_details_button(
+                                Button::new("sidebar-agent-details"),
+                                locale,
+                                true,
+                            ))
+                        }),
+                )
+            });
+        Some(div().w_full().min_w_0().child(card))
+    }
+
+    fn failure_parts(
+        &self,
+        locale: Locale,
+    ) -> Option<(
+        String,
+        Option<String>,
+        Option<&crate::daemon::StartRefusal>,
+        String,
+    )> {
+        let failure = self.failure.as_ref()?;
+        let full = failure.text(locale);
+        match failure {
+            RecordControlFailure::StartRefusal(refusal) => Some((
+                i18n::t_in(locale, Key::RecordErrorStartHeading).to_owned(),
+                Some(refusal.cause_in(locale)),
+                Some(refusal),
+                full,
+            )),
+            RecordControlFailure::Command { kind, cause } => Some((
+                i18n::t_in(locale, kind.key()).to_owned(),
+                (!cause.is_empty()).then(|| cause.clone()),
+                None,
+                full,
+            )),
+        }
+    }
+
+    fn failure_banner(&self, locale: Locale, cx: &App) -> Option<Div> {
+        let (_, _, refusal, full) = self.failure_parts(locale)?;
+        Some(
+            kit::banner(
+                "banners-record-failure",
+                kit::StatusKind::Failed,
+                Role::Alert,
+                full,
+                cx,
+            )
+            .children(
+                refusal
+                    .and_then(|refusal| {
+                        kit::start_recovery_button(
+                            "banners-start-recovery",
+                            refusal,
+                            &self.state,
+                            cx,
+                        )
+                    })
+                    .map(|button| {
+                        button
+                            .debug_selector(|| "banners-start-recovery".into())
+                            .track_focus(&self.start_recovery_focus)
+                    }),
+            ),
+        )
+    }
+
+    fn failure_sidebar_card(&self, locale: Locale, cx: &App) -> Option<Div> {
+        let (heading, cause, refusal, full) = self.failure_parts(locale)?;
+        let theme = cx.theme();
+        let card = div()
+            .id("sidebar-start-failure")
+            .spoken(Role::Alert, full)
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(kit::SPACE_1)
+            .p(kit::SPACE_2)
+            .border_1()
+            .border_color(theme.danger)
+            .rounded(kit::RADIUS_INSET)
+            .bg(theme.background)
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .text_role(TextRole::Label)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.danger)
+                    .child(heading),
+            )
+            .when_some(cause, |card, cause| {
+                card.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .text_role(TextRole::Caption)
+                        .text_color(theme.muted_foreground)
+                        .child(cause),
+                )
+            })
+            .when_some(
+                refusal
+                    .and_then(|refusal| {
+                        kit::start_recovery_button(
+                            "sidebar-start-recovery",
+                            refusal,
+                            &self.state,
+                            cx,
+                        )
+                    })
+                    .map(|button| {
+                        button
+                            .debug_selector(|| "sidebar-start-recovery".into())
+                            .track_focus(&self.start_recovery_focus)
+                    }),
+                |card, button| card.child(div().pt(kit::SPACE_1).max_w_full().child(button)),
+            );
+        Some(div().w_full().min_w_0().child(card))
+    }
+
+    fn banners(&self, cx: &App) -> Div {
         let locale = i18n::locale(cx);
         let mut banners = div().flex().flex_col();
         if !self.snapshot.connected {
-            let status = self.unavailable_status(cx);
-            if let Some(text) = status.message_in(locale) {
-                let kind = if status.is_failure() {
-                    kit::StatusKind::Failed
-                } else if status.is_pending() {
-                    kit::StatusKind::Pending
-                } else {
-                    kit::StatusKind::Attention
-                };
-                banners = banners.child(
-                    kit::banner("toolbar-agent-status", kind, kind.role(), text, cx)
-                        .when_some(status.recovery(), |banner, action| {
-                            banner.child(
-                                Button::new("toolbar-start-recorder")
-                                    .outline()
-                                    .label(action.label_in(locale, false))
-                                    .disabled(self.agent.is_none())
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if let Some(agent) = &this.agent {
-                                            agent.update(cx, |agent, cx| {
-                                                agent.recover(cx);
-                                            });
-                                        }
-                                    })),
-                            )
-                        })
-                        .when(status.copy_details().is_some(), |banner| {
-                            banner.child(
-                                Button::new("toolbar-agent-details")
-                                    .ghost()
-                                    .label(i18n::t_in(locale, Key::CommonCopyDetails))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if let Some(agent) = &this.agent {
-                                            agent.update(cx, |agent, cx| {
-                                                agent.copy_recovery_details(cx)
-                                            });
-                                        }
-                                    })),
-                            )
-                        }),
-                );
+            if self.card_placement != CardPlacement::SidebarInline {
+                banners = banners.children(self.agent_unavailable_banner(locale, cx));
             }
         } else {
             if self.snapshot.active.is_none() {
@@ -440,6 +745,9 @@ impl RecordControl {
                     )
                     .debug_selector(|| "main-disk-warning".into()),
                 );
+            }
+            if self.card_placement == CardPlacement::AppBanners {
+                banners = banners.children(self.failure_banner(locale, cx));
             }
         }
         banners
@@ -680,26 +988,8 @@ impl Render for RecordControl {
                     })),
             );
         }
-        let saving = self
-            .snapshot
-            .automatic_save
-            .map(|seconds| {
-                let duration = format::seconds_in(locale, seconds);
-                i18n::fmt_in(
-                    locale,
-                    Key::RecordSavingInDuration,
-                    &[("duration", &duration)],
-                )
-            })
-            .or_else(|| {
-                self.snapshot
-                    .saving
-                    .as_ref()
-                    .map(|(_, status)| status.text(locale))
-            });
-        if self.snapshot.connected
-            && let Some(saving) = saving
-        {
+        let saving = self.saving_label(locale);
+        if let Some(saving) = saving {
             layout = layout.child(open_controls(
                 Button::new("toolbar-saving")
                     .ghost()
@@ -725,8 +1015,573 @@ impl Render for RecordControl {
                 .and_then(RecordControlFailure::start_refusal)
                 .and_then(|refusal| {
                     kit::start_recovery_button("toolbar-start-recovery", refusal, &self.state, cx)
+                })
+                .map(|button| {
+                    button
+                        .debug_selector(|| "toolbar-start-recovery".into())
+                        .track_focus(&self.start_recovery_focus)
                 }),
         );
+        layout
+    }
+}
+
+fn wire_capture_pause_resume_button(
+    control: &Entity<RecordControl>,
+    button: Button,
+    session: String,
+    paused: bool,
+    pending: bool,
+    compact: bool,
+    locale: Locale,
+) -> Button {
+    let (toggle, toggle_tooltip) = if paused {
+        (
+            i18n::t_in(locale, Key::RecordActionResume),
+            i18n::t_in(locale, Key::RecordTooltipResume),
+        )
+    } else {
+        (
+            i18n::t_in(locale, Key::RecordActionPause),
+            i18n::t_in(locale, Key::RecordTooltipPause),
+        )
+    };
+    let control = control.clone();
+    let button = button
+        .icon(if paused { icons::PLAY } else { icons::PAUSE })
+        .label(toggle)
+        .tooltip_with_action(toggle_tooltip, &PauseOrResumeRecording, None)
+        .disabled(pending)
+        .on_click(move |_, _, cx| {
+            let expected = session.clone();
+            let call = if paused {
+                Call::RecordResume {
+                    session_id: expected.clone(),
+                }
+            } else {
+                Call::RecordPause {
+                    session_id: expected.clone(),
+                }
+            };
+            control.update(cx, |control, cx| {
+                control.request(call, Some(&expected), cx);
+            });
+        });
+    if compact { button.small() } else { button }
+}
+
+fn wire_capture_stop_button(
+    control: &Entity<RecordControl>,
+    button: Button,
+    session: String,
+    pending: bool,
+    compact: bool,
+    locale: Locale,
+) -> Button {
+    let stop_tooltip = i18n::t_in(locale, Key::RecordTooltipStopAndSave);
+    let control = control.clone();
+    // Never bind a global shortcut to Stop and save (K19).
+    let button = button
+        .icon(icons::STOP)
+        .label(i18n::t_in(locale, Key::RecordActionStopAndSave))
+        .accessibility_label(stop_tooltip)
+        .tooltip(stop_tooltip)
+        .disabled(pending)
+        .on_click(move |_, _, cx| {
+            let expected = session.clone();
+            let call = Call::RecordStop {
+                session_id: expected.clone(),
+            };
+            control.update(cx, |control, cx| {
+                control.request(call, Some(&expected), cx);
+            });
+        });
+    if compact { button.small() } else { button }
+}
+
+fn active_mark(paused: bool, cx: &App) -> gpui::AnyElement {
+    if paused {
+        kit::glyph(assets::STATUS_PAUSED, cx.theme().muted_foreground).into_any_element()
+    } else {
+        kit::record_dot(false, false, cx).into_any_element()
+    }
+}
+
+/// D1 sidebar Record slot (wide & rail), observing `RecordControl` and
+/// `CaptureClock` so 1 Hz elapsed ticks repaint only this leaf.
+pub struct SidebarRecordSlot {
+    control: Entity<RecordControl>,
+    clock: Entity<CaptureClock>,
+    rail: bool,
+    _control: Subscription,
+    _clock: Subscription,
+}
+
+impl SidebarRecordSlot {
+    pub fn new(control: &Entity<RecordControl>, cx: &mut Context<Self>) -> Self {
+        let clock = control.read(cx).clock.clone();
+        let control_watch = cx.observe(control, |_, _, cx| cx.notify());
+        let clock_watch = cx.observe(&clock, |_, _, cx| cx.notify());
+        Self {
+            control: control.clone(),
+            clock,
+            rail: false,
+            _control: control_watch,
+            _clock: clock_watch,
+        }
+    }
+
+    pub fn set_rail(&mut self, rail: bool, cx: &mut Context<Self>) {
+        if self.rail != rail {
+            self.rail = rail;
+            cx.notify();
+        }
+    }
+}
+
+impl Render for SidebarRecordSlot {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let locale = i18n::locale(cx);
+        let clock = self.clock.read(cx);
+        let control = self.control.read(cx);
+        let elapsed = clock.display();
+        let active = clock.time.active.as_ref().cloned();
+        let trigger = if let Some((session, status)) = active {
+            let paused = status == RecordingStatus::Paused;
+            let status_label = i18n::t_in(
+                locale,
+                if paused {
+                    Key::RecordStatusPaused
+                } else {
+                    Key::RecordStatusRecording
+                },
+            );
+            let shown = i18n::fmt_in(
+                locale,
+                Key::RecordSidebarElapsed,
+                &[("status", status_label), ("elapsed", &elapsed)],
+            );
+            let a11y_label = i18n::fmt_in(
+                locale,
+                Key::RecordToolbarActiveA11y,
+                &[("status", status_label), ("elapsed", &elapsed)],
+            );
+            let button = open_controls(
+                Button::new("sidebar-record-active")
+                    .track_focus(&control.focus)
+                    .outline()
+                    .w_full()
+                    .accessibility_label(a11y_label)
+                    .child(active_mark(paused, cx)),
+            );
+            let button = if self.rail {
+                button.justify_center().tooltip(shown)
+            } else {
+                button
+                    .justify_start()
+                    .child(div().min_w_0().whitespace_normal().child(shown))
+            };
+            div()
+                .id(SharedString::from(format!(
+                    "sidebar-record-slot-{session}-{paused}"
+                )))
+                .w_full()
+                .min_w_0()
+                .child(button)
+                .into_any_element()
+        } else {
+            let reason = control.start_disabled_reason(cx);
+            let starting = control.pending || control.snapshot.start_pending;
+            let held = reason.is_some() || starting;
+            let visible_words = i18n::t_in(
+                locale,
+                if starting {
+                    Key::RecordButtonStarting
+                } else {
+                    Key::RecordSidebarStart
+                },
+            );
+            let a11y_label = if let Some(reason) = &reason {
+                i18n::fmt_in(
+                    locale,
+                    Key::RecordButtonUnavailableA11y,
+                    &[("label", visible_words), ("reason", reason)],
+                )
+            } else if starting {
+                i18n::t_in(locale, Key::RecordPendingStarting).to_owned()
+            } else {
+                i18n::t_in(locale, Key::RecordButtonStart).to_owned()
+            };
+            let leading = if starting {
+                kit::glyph(assets::STATUS_PENDING, cx.theme().muted_foreground).into_any_element()
+            } else {
+                kit::record_dot(false, held, cx).into_any_element()
+            };
+            let entity = self.control.clone();
+            let mut button = kit::disable_action(
+                Button::new("sidebar-record-start")
+                    .track_focus(&control.focus)
+                    .outline()
+                    .w_full()
+                    .accessibility_label(a11y_label)
+                    .child(leading),
+                held,
+                cx,
+            )
+            .on_click(move |_, _, cx| {
+                entity.update(cx, |control, cx| {
+                    control.request(Call::RecordStart(Default::default()), None, cx);
+                });
+            });
+            button = if let Some(reason) = reason {
+                button.tooltip(reason)
+            } else if starting {
+                button.tooltip(i18n::t_in(locale, Key::RecordPendingStarting))
+            } else {
+                button.tooltip_with_action(
+                    i18n::t_in(locale, Key::RecordButtonStart),
+                    &BeginRecording,
+                    None,
+                )
+            };
+            let button = if self.rail {
+                button.justify_center()
+            } else {
+                button
+                    .justify_start()
+                    .child(div().min_w_0().whitespace_normal().child(visible_words))
+            };
+            div().w_full().min_w_0().child(button).into_any_element()
+        };
+
+        let mut slot = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(kit::SPACE_2)
+            .child(trigger);
+
+        if !self.rail {
+            if let Some(saving) = control.saving_label(locale) {
+                slot = slot.child(open_controls(
+                    Button::new("sidebar-record-saving")
+                        .ghost()
+                        .small()
+                        .w_full()
+                        .justify_start()
+                        .accessibility_label(i18n::fmt_in(
+                            locale,
+                            Key::RecordShowControlsSuffix,
+                            &[("status", &saving)],
+                        ))
+                        .child(text_line(
+                            "sidebar-record-saving-status",
+                            Role::Status,
+                            saving,
+                        )),
+                ));
+            }
+            if control.card_placement == CardPlacement::SidebarInline {
+                if !control.snapshot.connected {
+                    slot = slot.children(control.agent_unavailable_sidebar_card(locale, cx));
+                } else if control.failure.is_some() {
+                    slot = slot.children(control.failure_sidebar_card(locale, cx));
+                } else if control.pending && control.snapshot.active.is_some() {
+                    slot = slot.child(kit::status_without_wait_clock(
+                        "sidebar-record-sending",
+                        kit::StatusKind::Pending,
+                        i18n::t_in(locale, Key::RecordPendingSending),
+                        cx,
+                    ));
+                }
+            }
+        }
+        slot
+    }
+}
+
+/// Session-bound capture controls for the interim (and P8) `Route::Live` page.
+pub struct LiveRecordControls {
+    control: Entity<RecordControl>,
+    clock: Entity<CaptureClock>,
+    _control: Subscription,
+    _clock: Subscription,
+}
+
+impl LiveRecordControls {
+    pub fn new(control: &Entity<RecordControl>, cx: &mut Context<Self>) -> Self {
+        let clock = control.read(cx).clock.clone();
+        let control_watch = cx.observe(control, |_, _, cx| cx.notify());
+        let clock_watch = cx.observe(&clock, |_, _, cx| cx.notify());
+        Self {
+            control: control.clone(),
+            clock,
+            _control: control_watch,
+            _clock: clock_watch,
+        }
+    }
+}
+
+impl Render for LiveRecordControls {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let locale = i18n::locale(cx);
+        let elapsed = self.clock.read(cx).display();
+        let control = self.control.read(cx);
+        let mut layout = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(kit::SPACE_2)
+            .max_w_full();
+        if control.snapshot.connected
+            && let Some((session, status)) = &control.snapshot.active
+        {
+            let paused = *status == RecordingStatus::Paused;
+            let status_label = i18n::t_in(
+                locale,
+                if paused {
+                    Key::RecordStatusPaused
+                } else {
+                    Key::RecordStatusRecording
+                },
+            );
+            let shown = i18n::fmt_in(
+                locale,
+                Key::RecordSidebarElapsed,
+                &[("status", status_label), ("elapsed", &elapsed)],
+            );
+            let a11y_label = i18n::fmt_in(
+                locale,
+                Key::RecordToolbarActiveA11y,
+                &[("status", status_label), ("elapsed", &elapsed)],
+            );
+            layout = layout
+                .child(open_controls(
+                    Button::new("live-record-active")
+                        .ghost()
+                        .accessibility_label(a11y_label)
+                        .child(active_mark(paused, cx))
+                        .child(text_line("live-record-state", Role::Status, shown)),
+                ))
+                .child(wire_capture_pause_resume_button(
+                    &self.control,
+                    if paused {
+                        Button::new("live-record-resume")
+                            .debug_selector(|| "live-record-resume".into())
+                    } else {
+                        Button::new("live-record-pause")
+                            .debug_selector(|| "live-record-pause".into())
+                    },
+                    session.clone(),
+                    paused,
+                    control.pending,
+                    false,
+                    locale,
+                ))
+                .child(wire_capture_stop_button(
+                    &self.control,
+                    Button::new("live-record-stop").debug_selector(|| "live-record-stop".into()),
+                    session.clone(),
+                    control.pending,
+                    false,
+                    locale,
+                ));
+        } else {
+            let reason = control.start_disabled_reason(cx);
+            let starting = control.pending || control.snapshot.start_pending;
+            let held = reason.is_some() || starting;
+            let words = i18n::t_in(
+                locale,
+                if starting {
+                    Key::RecordButtonStarting
+                } else {
+                    Key::RecordButtonStart
+                },
+            );
+            let entity = self.control.clone();
+            let start = kit::primary(
+                kit::disable_action(
+                    Button::new("live-record-start")
+                        .accessibility_label(words)
+                        .child(kit::record_dot(true, held, cx))
+                        .child(words)
+                        .tooltip_with_action(
+                            i18n::t_in(locale, Key::RecordButtonStart),
+                            &BeginRecording,
+                            None,
+                        )
+                        .when_some(reason, |button, reason| {
+                            button
+                                .accessibility_label(i18n::fmt_in(
+                                    locale,
+                                    Key::RecordButtonUnavailableA11y,
+                                    &[("label", words), ("reason", &reason)],
+                                ))
+                                .tooltip(reason)
+                        })
+                        .on_click(move |_, _, cx| {
+                            entity.update(cx, |control, cx| {
+                                control.request(Call::RecordStart(Default::default()), None, cx);
+                            });
+                        }),
+                    held,
+                    cx,
+                ),
+                held,
+                cx,
+            );
+            layout = layout.child(start);
+        }
+        if let Some(saving) = control.saving_label(locale) {
+            layout = layout.child(open_controls(
+                Button::new("live-record-saving")
+                    .ghost()
+                    .accessibility_label(i18n::fmt_in(
+                        locale,
+                        Key::RecordShowControlsSuffix,
+                        &[("status", &saving)],
+                    ))
+                    .child(text_line("live-record-saving-status", Role::Status, saving)),
+            ));
+        }
+        if let Some(failure) = &control.failure {
+            layout = layout.child(kit::status_without_wait_clock(
+                "live-record-status",
+                kit::StatusKind::Failed,
+                failure.text(locale),
+                cx,
+            ));
+            if let Some(refusal) = failure.start_refusal() {
+                layout = layout.children(kit::start_recovery_button(
+                    "live-record-recovery",
+                    refusal,
+                    &control.state,
+                    cx,
+                ));
+            }
+        } else if control.pending {
+            let key = if control.snapshot.active.is_none() {
+                Key::RecordPendingStarting
+            } else {
+                Key::RecordPendingSending
+            };
+            layout = layout.child(kit::status_without_wait_clock(
+                "live-record-status",
+                kit::StatusKind::Pending,
+                i18n::t_in(locale, key),
+                cx,
+            ));
+        }
+        layout
+    }
+}
+
+/// Compact session-bound capture controls shown inside `identify_toolbar`
+/// whenever capture is active.
+pub struct IdentifyRecordControls {
+    control: Entity<RecordControl>,
+    clock: Entity<CaptureClock>,
+    _control: Subscription,
+    _clock: Subscription,
+}
+
+impl IdentifyRecordControls {
+    pub fn new(control: &Entity<RecordControl>, cx: &mut Context<Self>) -> Self {
+        let clock = control.read(cx).clock.clone();
+        let control_watch = cx.observe(control, |_, _, cx| cx.notify());
+        let clock_watch = cx.observe(&clock, |_, _, cx| cx.notify());
+        Self {
+            control: control.clone(),
+            clock,
+            _control: control_watch,
+            _clock: clock_watch,
+        }
+    }
+}
+
+impl Render for IdentifyRecordControls {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let locale = i18n::locale(cx);
+        let elapsed = self.clock.read(cx).display();
+        let control = self.control.read(cx);
+        let mut layout = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(kit::SPACE_1)
+            .flex_none();
+        if control.snapshot.connected
+            && let Some((session, status)) = &control.snapshot.active
+        {
+            let paused = *status == RecordingStatus::Paused;
+            let status_label = i18n::t_in(
+                locale,
+                if paused {
+                    Key::RecordStatusPaused
+                } else {
+                    Key::RecordStatusRecording
+                },
+            );
+            let shown = i18n::fmt_in(
+                locale,
+                Key::RecordSidebarElapsed,
+                &[("status", status_label), ("elapsed", &elapsed)],
+            );
+            let a11y_label = i18n::fmt_in(
+                locale,
+                Key::RecordToolbarActiveA11y,
+                &[("status", status_label), ("elapsed", &elapsed)],
+            );
+            layout = layout
+                .child(open_controls(
+                    Button::new("identify-record-active")
+                        .ghost()
+                        .small()
+                        .accessibility_label(a11y_label)
+                        .child(active_mark(paused, cx))
+                        .child(text_line("identify-record-state", Role::Status, shown)),
+                ))
+                .child(wire_capture_pause_resume_button(
+                    &self.control,
+                    if paused {
+                        Button::new("identify-record-resume")
+                            .debug_selector(|| "identify-record-resume".into())
+                    } else {
+                        Button::new("identify-record-pause")
+                            .debug_selector(|| "identify-record-pause".into())
+                    },
+                    session.clone(),
+                    paused,
+                    control.pending,
+                    true,
+                    locale,
+                ))
+                .child(wire_capture_stop_button(
+                    &self.control,
+                    Button::new("identify-record-stop")
+                        .debug_selector(|| "identify-record-stop".into()),
+                    session.clone(),
+                    control.pending,
+                    true,
+                    locale,
+                ));
+            if let Some(failure) = &control.failure {
+                layout = layout.child(kit::status_without_wait_clock(
+                    "identify-record-status",
+                    kit::StatusKind::Failed,
+                    failure.text(locale),
+                    cx,
+                ));
+            } else if control.pending {
+                layout = layout.child(kit::status_without_wait_clock(
+                    "identify-record-status",
+                    kit::StatusKind::Pending,
+                    i18n::t_in(locale, Key::RecordPendingSending),
+                    cx,
+                ));
+            }
+        }
         layout
     }
 }
@@ -756,45 +1611,72 @@ impl RecordBanners {
     pub(super) fn banner_presence(&self, cx: &App) -> (bool, bool) {
         let control = self.control.read(cx);
         if !control.snapshot.connected {
+            if control.card_placement == CardPlacement::SidebarInline {
+                return (false, false);
+            }
             let status = control.unavailable_status(cx);
             let any = status.message().is_some();
             let controls = any
                 && ((status.recovery().is_some() && control.agent.is_some())
                     || status.copy_details().is_some());
-            (any, controls)
-        } else {
-            let access = control.snapshot.active.is_none()
-                && [broscribe_ipc::Track::Mic, broscribe_ipc::Track::System]
-                    .into_iter()
-                    .any(|track| control.snapshot.access.denied(track));
-            (access || control.snapshot.disk_alert.is_some(), access)
+            return (any, controls);
         }
+        let access = control.snapshot.active.is_none()
+            && [broscribe_ipc::Track::Mic, broscribe_ipc::Track::System]
+                .into_iter()
+                .any(|track| control.snapshot.access.denied(track));
+        let disk = control.snapshot.disk_alert.is_some();
+        let failure = (control.card_placement == CardPlacement::AppBanners)
+            .then_some(control.failure.as_ref())
+            .flatten();
+        let failure_controls = failure.is_some_and(|failure| {
+            failure
+                .start_refusal()
+                .and_then(|refusal| refusal.recovery)
+                .is_some()
+        });
+        (
+            access || disk || failure.is_some(),
+            access || failure_controls,
+        )
     }
 
     fn current(
         control: &Entity<RecordControl>,
         cx: &App,
     ) -> (
+        CardPlacement,
         Option<AgentStartStatus>,
         broscribe_ipc::CaptureAccess,
         Option<DiskLevel>,
+        Option<RecordControlFailure>,
     ) {
         let control = control.read(cx);
-        (
-            (!control.snapshot.connected).then(|| control.unavailable_status(cx)),
-            if control.snapshot.active.is_none() {
-                control.snapshot.access
-            } else {
-                Default::default()
-            },
-            control.snapshot.disk_alert,
-        )
+        let agent = (control.card_placement != CardPlacement::SidebarInline
+            && !control.snapshot.connected)
+            .then(|| control.unavailable_status(cx));
+        let failure = (control.card_placement == CardPlacement::AppBanners)
+            .then(|| control.failure.clone())
+            .flatten();
+        let (access, disk_alert) = if control.snapshot.connected {
+            (
+                if control.snapshot.active.is_none() {
+                    control.snapshot.access
+                } else {
+                    Default::default()
+                },
+                control.snapshot.disk_alert,
+            )
+        } else {
+            (Default::default(), None)
+        };
+        (control.card_placement, agent, access, disk_alert, failure)
     }
 }
 
 impl Render for RecordBanners {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.control.update(cx, |control, cx| control.banners(cx))
+        self.control.read(cx).banners(cx)
     }
 }
 
@@ -806,7 +1688,7 @@ mod tests {
     use broscribe_core::{Library, config::Config};
     use broscribe_ipc::{IpcError, RecordingState, StoppedRecording};
     use broscribe_platform::fakes::FakePaths;
-    use gpui::{TestAppContext, VisualTestContext};
+    use gpui::{TestAppContext, VisualTestContext, px};
     use serde_json::{Value, json};
 
     use crate::daemon::{EventStream, Transport};
@@ -1300,5 +2182,292 @@ mod tests {
             cx,
             "Não foi possível iniciar a gravação. Permita o acesso ao microfone",
         );
+    }
+
+    #[gpui::test]
+    fn sidebar_and_banners_place_agent_and_start_failure_exclusively_with_shared_focus(
+        cx: &mut TestAppContext,
+    ) {
+        struct RefusalTransport;
+        impl Transport for RefusalTransport {
+            fn subscribe(&self) -> Result<Box<dyn EventStream>, IpcError> {
+                unreachable!("detached fake")
+            }
+
+            fn call(&self, call: Call) -> Result<Value, IpcError> {
+                if matches!(call, Call::RecordStart(_)) {
+                    Err(IpcError::new(IpcError::MICROPHONE_PRIVACY, ""))
+                } else {
+                    Ok(json!({}))
+                }
+            }
+        }
+
+        struct Host {
+            control: Entity<RecordControl>,
+            slot: Entity<SidebarRecordSlot>,
+            banners: Entity<RecordBanners>,
+        }
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .w(px(640.))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(div().w(px(220.)).child(self.slot.clone()))
+                    .child(self.banners.clone())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = cx.new(|cx| {
+            AppState::new(
+                crate::test_support::app_init_fake(
+                    broscribe_platform::resolve_paths(&FakePaths::new(dir.path())).unwrap(),
+                    Config::default(),
+                    Library::open(dir.path().join("library")).unwrap(),
+                    |_, _| Ok(json!({"installed": false})),
+                ),
+                cx,
+            )
+        });
+        let daemon = cx.update(|cx| DaemonClient::detached(Arc::new(RefusalTransport), cx));
+        let agent = cx.new(|cx| AgentStarter::new(state.clone(), daemon.clone(), cx));
+        state.update(cx, |state, cx| {
+            state.attach_daemon(daemon.clone(), cx);
+            state.attach_agent_starter(&agent);
+        });
+        cx.update(gpui::init);
+        let window = cx.add_window(|_, cx| {
+            let control = cx.new(|cx| RecordControl::new(state.clone(), cx));
+            control.update(cx, |control, cx| {
+                control.set_card_placement(CardPlacement::SidebarInline, cx);
+            });
+            Host {
+                slot: cx.new(|cx| SidebarRecordSlot::new(&control, cx)),
+                banners: cx.new(|cx| RecordBanners::new(control.clone(), cx)),
+                control,
+            }
+        });
+        let (control, slot, banners) = window.root(cx).unwrap().read_with(cx, |host, _| {
+            (
+                host.control.clone(),
+                host.slot.clone(),
+                host.banners.clone(),
+            )
+        });
+
+        // Disconnected (agent-down): SidebarInline shows sidebar card only;
+        // RecordBanners reports (false, false) and renders nothing.
+        daemon.update(cx, |daemon, cx| daemon.lost(None, cx));
+        VisualTestContext::from_window(window.into(), cx).update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(tree.all("sidebar-agent-status").len(), 1);
+            assert!(tree.all("toolbar-agent-status").is_empty());
+            assert_eq!(banners.read(cx).banner_presence(cx), (false, false));
+
+            let recovery_focus = control.read(cx).recovery_focus.clone();
+            recovery_focus.focus(window, cx);
+            crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert!(recovery_focus.is_focused(window));
+        });
+
+        // Flip to AppBanners (e.g. Rail/Hidden): card moves to RecordBanners,
+        // disappears from sidebar, banner_presence becomes (true, true), and
+        // focus stays on the shared recovery button.
+        control.update(cx, |control, cx| {
+            control.set_card_placement(CardPlacement::AppBanners, cx);
+        });
+        VisualTestContext::from_window(window.into(), cx).update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert!(tree.all("sidebar-agent-status").is_empty());
+            assert_eq!(tree.all("toolbar-agent-status").len(), 1);
+            assert_eq!(banners.read(cx).banner_presence(cx), (true, true));
+            assert!(control.read(cx).recovery_focus.is_focused(window));
+        });
+
+        // Flip back to SidebarInline and verify focus stays preserved.
+        control.update(cx, |control, cx| {
+            control.set_card_placement(CardPlacement::SidebarInline, cx);
+        });
+        VisualTestContext::from_window(window.into(), cx).update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(tree.all("sidebar-agent-status").len(), 1);
+            assert!(tree.all("toolbar-agent-status").is_empty());
+            assert_eq!(banners.read(cx).banner_presence(cx), (false, false));
+            assert!(control.read(cx).recovery_focus.is_focused(window));
+        });
+
+        // Connected + StartRefusal: exclusive placement + shared start_recovery_focus.
+        daemon.update(cx, |daemon, cx| {
+            daemon.connected = true;
+            cx.notify();
+        });
+        control.update(cx, |control, cx| {
+            control.request(Call::RecordStart(Default::default()), None, cx);
+        });
+        cx.run_until_parked();
+        VisualTestContext::from_window(window.into(), cx).update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(tree.all("sidebar-start-failure").len(), 1);
+            assert!(tree.all("banners-record-failure").is_empty());
+            assert_eq!(tree.all("sidebar-start-recovery").len(), 1);
+            assert!(tree.all("banners-start-recovery").is_empty());
+            assert_eq!(banners.read(cx).banner_presence(cx), (false, false));
+
+            let start_recovery_focus = control.read(cx).start_recovery_focus.clone();
+            start_recovery_focus.focus(window, cx);
+            crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert!(start_recovery_focus.is_focused(window));
+        });
+
+        control.update(cx, |control, cx| {
+            control.set_card_placement(CardPlacement::AppBanners, cx);
+        });
+        slot.update(cx, |slot, cx| slot.set_rail(true, cx));
+        VisualTestContext::from_window(window.into(), cx).update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert!(tree.all("sidebar-start-failure").is_empty());
+            assert_eq!(tree.all("banners-record-failure").len(), 1);
+            assert!(tree.all("sidebar-start-recovery").is_empty());
+            assert_eq!(tree.all("banners-start-recovery").len(), 1);
+            assert_eq!(banners.read(cx).banner_presence(cx), (true, true));
+            assert!(control.read(cx).start_recovery_focus.is_focused(window));
+        });
+    }
+
+    #[gpui::test]
+    fn live_and_identify_record_controls_enforce_session_fencing_and_rail_mode(
+        cx: &mut TestAppContext,
+    ) {
+        struct Surfaces {
+            slot: Entity<SidebarRecordSlot>,
+            live: Entity<LiveRecordControls>,
+            identify: Entity<IdentifyRecordControls>,
+        }
+        impl Render for Surfaces {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .w(px(720.))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(div().w(px(220.)).child(self.slot.clone()))
+                    .child(self.live.clone())
+                    .child(self.identify.clone())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = cx.new(|cx| {
+            AppState::new(
+                crate::test_support::app_init_fake(
+                    broscribe_platform::resolve_paths(&FakePaths::new(dir.path())).unwrap(),
+                    Config::default(),
+                    Library::open(dir.path().join("library")).unwrap(),
+                    |_, _| Ok(json!({"installed": false})),
+                ),
+                cx,
+            )
+        });
+        let transport = Arc::new(Recorder::default());
+        let daemon = cx.update(|cx| DaemonClient::detached(transport.clone(), cx));
+        let agent = cx.new(|cx| AgentStarter::new(state.clone(), daemon.clone(), cx));
+        state.update(cx, |state, cx| {
+            state.attach_daemon(daemon.clone(), cx);
+            state.attach_agent_starter(&agent);
+        });
+        cx.update(gpui::init);
+        let window = cx.add_window(|_, cx| {
+            let control = cx.new(|cx| RecordControl::new(state.clone(), cx));
+            Surfaces {
+                slot: cx.new(|cx| SidebarRecordSlot::new(&control, cx)),
+                live: cx.new(|cx| LiveRecordControls::new(&control, cx)),
+                identify: cx.new(|cx| IdentifyRecordControls::new(&control, cx)),
+            }
+        });
+        let slot = window
+            .root(cx)
+            .unwrap()
+            .read_with(cx, |surfaces, _| surfaces.slot.clone());
+
+        daemon.update(cx, |daemon, cx| {
+            daemon.connected = true;
+            cx.notify();
+        });
+        // Idle state: IdentifyRecordControls is empty; Live & Sidebar show Start/Record.
+        VisualTestContext::from_window(window.into(), cx).update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert!(tree.all("identify-record-active").is_empty());
+            assert!(tree.all("identify-record-pause").is_empty());
+            assert!(tree.all("identify-record-stop").is_empty());
+            assert_eq!(
+                tree.nodes[tree.find("live-record-start")].name,
+                "Start recording"
+            );
+            assert_eq!(
+                tree.nodes[tree.find("sidebar-record-start")].name,
+                "Start recording"
+            );
+        });
+
+        // Start session A, draw so buttons bind session A, then change daemon
+        // to session B WITHOUT notifying/redrawing before clicking stale frame A.
+        daemon.update(cx, |daemon, cx| {
+            daemon.panel.recording = Some(recording("synthetic-a", "recording"));
+            cx.notify();
+        });
+        let mut visual = VisualTestContext::from_window(window.into(), cx);
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(tree.nodes[tree.find("live-record-pause")].name, "Pause");
+            assert_eq!(
+                tree.nodes[tree.find("identify-record-stop")].name,
+                "Stop and save recording"
+            );
+        });
+        let live_pause = visual.debug_bounds("live-record-pause").unwrap().center();
+
+        daemon.update(cx, |daemon, _| {
+            daemon.panel.recording = Some(recording("synthetic-b", "recording"));
+        });
+        // Click stale session-a Pause before window redraw: must no-op (K29/K30).
+        visual.simulate_mouse_down(live_pause, gpui::MouseButton::Left, gpui::Modifiers::none());
+        visual.simulate_mouse_up(live_pause, gpui::MouseButton::Left, gpui::Modifiers::none());
+        visual.run_until_parked();
+        assert!(transport.0.lock().unwrap().is_empty());
+
+        // Notify and redraw so buttons re-bind session B; click Identify Stop -> runs!
+        daemon.update(cx, |_, cx| cx.notify());
+        visual.update(|window, cx| {
+            crate::ui::a11y_tree::draw_and_read(window, cx);
+        });
+        let identify_stop = visual
+            .debug_bounds("identify-record-stop")
+            .unwrap()
+            .center();
+        visual.simulate_mouse_down(
+            identify_stop,
+            gpui::MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        visual.simulate_mouse_up(
+            identify_stop,
+            gpui::MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        visual.run_until_parked();
+        assert!(matches!(
+            &transport.0.lock().unwrap()[..],
+            [Call::RecordStop { session_id }] if session_id == "synthetic-b"
+        ));
+
+        // Verify SidebarRecordSlot renders cleanly in rail mode too.
+        slot.update(cx, |slot, cx| slot.set_rail(true, cx));
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(tree.all("sidebar-record-active").len(), 1);
+        });
     }
 }
