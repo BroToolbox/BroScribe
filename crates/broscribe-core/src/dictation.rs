@@ -198,26 +198,34 @@ impl DictationStore {
         Ok(check_path(&path, fs::Metadata::is_file)?.then_some(path))
     }
 
-    pub fn append(
+    fn begin_append(
         &self,
         mut entry: DictationEntry,
+    ) -> Result<(DictationLock, DictationEntry, Vec<DictationEntry>)> {
+        entry.validate()?;
+        // The store owns the audio metadata; it never adopts a caller's filename.
+        entry.audio_file = None;
+        entry.audio_expires_at = None;
+
+        let lock = self.lock()?;
+        let mut entries = self.list()?;
+        if entries.iter().any(|saved| saved.id == entry.id) {
+            return Err(Error::AlreadyExists(entry.id.to_string()));
+        }
+        entries.insert(0, entry.clone());
+        Ok((lock, entry, entries))
+    }
+
+    pub fn append(
+        &self,
+        entry: DictationEntry,
         wav_bytes: Option<&[u8]>,
         history_max: u16,
         keep_audio: DictationAudioRetention,
         now: DateTime<FixedOffset>,
     ) -> Result<DictationEntry> {
         validate_history_max(history_max)?;
-        entry.validate()?;
-        // The store owns the audio metadata; it never adopts a caller's filename.
-        entry.audio_file = None;
-        entry.audio_expires_at = None;
-
-        let _lock = self.lock()?;
-        let mut entries = self.list()?;
-        if entries.iter().any(|saved| saved.id == entry.id) {
-            return Err(Error::AlreadyExists(entry.id.to_string()));
-        }
-        entries.insert(0, entry.clone());
+        let (_lock, mut entry, mut entries) = self.begin_append(entry)?;
         self.apply_retention(&mut entries, now, history_max, keep_audio, true)?;
 
         if let Some(saved) = entries.iter_mut().find(|saved| saved.id == entry.id)
@@ -248,6 +256,14 @@ impl DictationStore {
         {
             tracing::warn!(%error, "dictation audio cleanup left an orphan after commit");
         }
+        Ok(entry)
+    }
+
+    /// Saves text without pruning existing entries or deleting retained audio when
+    /// current retention settings could not be loaded.
+    pub fn append_without_retention(&self, entry: DictationEntry) -> Result<DictationEntry> {
+        let (_lock, entry, entries) = self.begin_append(entry)?;
+        self.save(&entries)?;
         Ok(entry)
     }
 
@@ -1121,6 +1137,45 @@ mod tests {
         assert!(store.audio_path(&rolled_back).unwrap().is_some());
         assert!(store.get(&future_entries[0].id).unwrap().is_none());
         assert!(store.audio_path(&future_entries[0]).unwrap().is_none());
+    }
+
+    #[test]
+    fn append_without_retention_preserves_existing_entries_and_audio() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DictationStore::new(dir.path());
+        let base = now();
+        let mut prior = Vec::new();
+        for minute in 0..5 {
+            let ts = base + Duration::minutes(minute);
+            prior.push(
+                store
+                    .append(
+                        entry(ts),
+                        Some(b"retained audio"),
+                        5,
+                        DictationAudioRetention::Days3,
+                        ts,
+                    )
+                    .unwrap(),
+            );
+        }
+        let oldest_audio = store.audio_path(&prior[0]).unwrap().unwrap();
+        assert!(oldest_audio.exists());
+
+        let sixth_id = DictationId::generate();
+        let mut sixth = entry(base + Duration::minutes(6));
+        sixth.id = sixth_id.clone();
+        sixth.audio_file = Some(sixth_id.audio_name());
+        sixth.audio_expires_at = Some(base + Duration::days(3));
+
+        let saved = store.append_without_retention(sixth).unwrap();
+        assert!(saved.audio_file.is_none());
+        assert!(saved.audio_expires_at.is_none());
+        let entries = store.list().unwrap();
+        assert_eq!(entries.len(), 6);
+        assert_eq!(entries[0].id, sixth_id);
+        assert_eq!(entries.last().unwrap().id, prior[0].id);
+        assert!(oldest_audio.exists());
     }
 
     #[test]

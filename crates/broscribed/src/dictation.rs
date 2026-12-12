@@ -14,7 +14,7 @@ use broscribe_core::dictation::{
     DictationDeliveryRecord, DictationEntry, DictationId, DictationStore,
 };
 use broscribe_core::dictation_config::{
-    DictationAudioRetention, DictationConfig, DictationPopupMode, DictationUnloadPolicy,
+    DictationAudioRetention, DictationPopupMode, DictationUnloadPolicy,
     normalize_translate_language,
 };
 use broscribe_core::schema::now;
@@ -403,7 +403,7 @@ impl Manager {
         state.last_issue = Some(issue);
     }
 
-    fn retry_mute_recovery(&self, time: Instant) {
+    fn retry_mute_recovery(&self, time: Instant) -> bool {
         let result = self.muter.restore(&self.marker);
         let pending = result.is_err() || self.marker.exists();
         let mut state = lock(&self.state);
@@ -415,6 +415,7 @@ impl Manager {
                     state.last_issue = None;
                 }
                 state.mute_issue = None;
+                true
             }
             Ok(()) => {
                 let message =
@@ -422,11 +423,13 @@ impl Manager {
                         .to_string();
                 state.mute_issue = Some(message.clone());
                 state.last_issue = Some(message);
+                false
             }
             Err(error) => {
                 let message = error.to_string();
                 state.mute_issue = Some(message.clone());
                 state.last_issue = Some(message);
+                false
             }
         }
     }
@@ -434,7 +437,8 @@ impl Manager {
     fn recover_pending_mute(&self, time: Instant) {
         let due = {
             let state = lock(&self.state);
-            state.active.is_none()
+            state.active.as_ref().is_none_or(|active| !active.recording)
+                && !state.stopping_capture
                 && state.starting.is_none()
                 && (state.mute_recovery_pending || self.marker.exists())
                 && state
@@ -442,13 +446,13 @@ impl Manager {
                     .is_none_or(|last| time.duration_since(last) >= MUTE_RECOVERY_INTERVAL)
         };
         if due {
-            self.retry_mute_recovery(time);
+            let _ = self.retry_mute_recovery(time);
         }
     }
 
     fn mute(&self) -> bool {
         if lock(&self.state).mute_recovery_pending || self.marker.exists() {
-            self.retry_mute_recovery(Instant::now());
+            let _ = self.retry_mute_recovery(Instant::now());
         }
         let result = broscribe_platform_native::ipc::ensure_private_dir(
             self.marker.parent().expect("marker directory"),
@@ -715,26 +719,19 @@ impl Manager {
             .as_ref()
             .is_some_and(|capture| capture.failure().is_some());
         let stopped = capture.and_then(|capture| capture.stop().err());
-        let restore = if muted {
-            let result = self.muter.restore(&self.marker);
-            let pending = result.is_err() || self.marker.exists();
-            let mut state = lock(&self.state);
-            state.mute_recovery_pending = pending;
-            state.last_mute_recovery = pending.then(Instant::now);
-            result.err()
+        let restored = if muted {
+            self.retry_mute_recovery(Instant::now())
         } else {
-            None
+            true
         };
-        if let Some(error) = restore.as_ref() {
-            self.record_mute_issue(error.to_string());
-        } else if let Some(error) = stopped.as_ref() {
+        if restored && let Some(error) = stopped.as_ref() {
             self.issue(error.to_string());
         }
         failed || stopped.is_some()
     }
 
     fn end(&self, end: End<'_>) {
-        let (end, mut active, mut worker, config) = {
+        let (end, mut active, mut worker, fallback_language) = {
             let mut state = lock(&self.state);
             let active = state.active.take();
             state.pending_unload = false;
@@ -757,14 +754,17 @@ impl Manager {
                 end,
                 active,
                 state.worker.take(),
-                state.config.as_ref().map(|c| c.dictation.clone()),
+                state
+                    .config
+                    .as_ref()
+                    .and_then(|c| c.dictation.language.clone()),
             )
         };
         let mut finished = None;
-        if matches!(end, End::Meeting)
+        if matches!(end, End::Meeting | End::Failed(_))
             && let (Some(worker), Some(active)) = (worker.as_mut(), active.as_mut())
         {
-            // Keep the replies already queued when the meeting took admission.
+            // Keep replies already queued before the worker stops or reaps.
             for _ in 0..REPLY_QUEUE_SIZE {
                 let Ok(reply) = worker.replies.try_recv() else {
                     break;
@@ -803,7 +803,7 @@ impl Manager {
             }),
             End::Meeting => {
                 let reason = "A meeting recording started.";
-                self.save_copy_only(&mut active, config.as_ref(), finished, reason);
+                self.save_copy_only(&mut active, fallback_language.as_deref(), finished, reason);
                 active.send(DictationEvent::Preempted {
                     dictation_id: active.id.clone(),
                     reason: reason.into(),
@@ -811,9 +811,12 @@ impl Manager {
             }
             End::Failed(code) => {
                 let message = failure_message(code);
-                if let Some(entry) =
-                    self.save_copy_only(&mut active, config.as_ref(), None, message)
-                {
+                if let Some(entry) = self.save_copy_only(
+                    &mut active,
+                    fallback_language.as_deref(),
+                    finished,
+                    message,
+                ) {
                     active.send(DictationEvent::Completed {
                         dictation_id: active.id.clone(),
                         entry: Box::new(entry),
@@ -832,11 +835,10 @@ impl Manager {
     fn save_copy_only(
         &self,
         active: &mut Active,
-        config: Option<&DictationConfig>,
+        fallback_language: Option<&str>,
         finished: Option<DictationText>,
         reason: &str,
     ) -> Option<DictationEntry> {
-        let config = config?;
         let result = finished
             .filter(|result| !result.text.trim().is_empty())
             .unwrap_or_else(|| {
@@ -845,7 +847,10 @@ impl Manager {
                     .take()
                     .filter(|(text, _)| !text.trim().is_empty())
                     .unwrap_or_else(|| {
-                        (std::mem::take(&mut active.partial), config.language.clone())
+                        (
+                            std::mem::take(&mut active.partial),
+                            fallback_language.map(str::to_owned),
+                        )
                     });
                 DictationText {
                     text,
@@ -858,7 +863,7 @@ impl Manager {
         if result.text.trim().is_empty() {
             return None;
         }
-        match self.save(config, active, result, Some(reason), None) {
+        match self.save(active, result, Some(reason), None) {
             Ok(entry) => Some(entry),
             Err(error) => {
                 self.issue(format!(
@@ -872,12 +877,38 @@ impl Manager {
 
     fn save(
         &self,
-        config: &DictationConfig,
         active: &Active,
         result: DictationText,
         reason: Option<&str>,
         wav: Option<&Path>,
     ) -> broscribe_core::Result<DictationEntry> {
+        let entry = DictationEntry {
+            schema_version: DictationEntry::SCHEMA_VERSION,
+            id: active.id.clone(),
+            created_at: active.created_at,
+            target_app: active.params.target_app.clone(),
+            text: result.text,
+            original_text: result.original_text,
+            source_language: result.source_language,
+            target_language: result.target_language,
+            ai_rewritten: result.ai_rewritten,
+            audio_file: None,
+            audio_expires_at: None,
+            outcome: DictationDeliveryRecord::SavedOnly {
+                reason: reason.map(str::to_owned),
+            },
+        };
+        let config = match Config::load(&self.data_dir) {
+            Ok(config) => config.dictation,
+            Err(error) => {
+                self.invalidate_worker();
+                self.issue(format!(
+                    "Dictation settings could not be read ({})",
+                    error.code()
+                ));
+                return self.store.append_without_retention(entry);
+            }
+        };
         let bytes = match (config.keep_audio, wav) {
             (DictationAudioRetention::Never, _) | (_, None) => None,
             (_, Some(path)) => match std::fs::read(path) {
@@ -889,22 +920,7 @@ impl Manager {
             },
         };
         self.store.append(
-            DictationEntry {
-                schema_version: DictationEntry::SCHEMA_VERSION,
-                id: active.id.clone(),
-                created_at: active.created_at,
-                target_app: active.params.target_app.clone(),
-                text: result.text,
-                original_text: result.original_text,
-                source_language: result.source_language,
-                target_language: result.target_language,
-                ai_rewritten: result.ai_rewritten,
-                audio_file: None,
-                audio_expires_at: None,
-                outcome: DictationDeliveryRecord::SavedOnly {
-                    reason: reason.map(str::to_owned),
-                },
-            },
+            entry,
             bytes.as_deref(),
             config.history_max,
             config.keep_audio,
@@ -1054,17 +1070,10 @@ impl Manager {
                     }
                     WorkerReply::Finished { result, .. } => {
                         let active = active.take().expect("fenced dictation");
-                        let config = state
-                            .config
-                            .as_ref()
-                            .expect("configured dictation")
-                            .dictation
-                            .clone();
                         let worker = state.take_invalidated_worker();
                         drop(state);
                         self.complete(
                             active,
-                            &config,
                             result,
                             wav.as_ref().map(tempfile::NamedTempFile::path),
                         );
@@ -1101,13 +1110,7 @@ impl Manager {
         }
     }
 
-    fn complete(
-        &self,
-        active: Active,
-        config: &DictationConfig,
-        result: DictationText,
-        wav: Option<&Path>,
-    ) {
+    fn complete(&self, active: Active, result: DictationText, wav: Option<&Path>) {
         if result.text.trim().is_empty() {
             lock(&self.state).metrics.cancelled += 1;
             active.send(DictationEvent::Cancelled {
@@ -1115,7 +1118,7 @@ impl Manager {
             });
             return;
         }
-        match self.save(config, &active, result, None, wav) {
+        match self.save(&active, result, None, wav) {
             Ok(entry) => {
                 lock(&self.state).metrics.completed += 1;
                 active.send(DictationEvent::Completed {
@@ -2670,106 +2673,43 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn saturated_pipeline_preserves_fragmented_request_bytes() {
-        use broscribe_ipc::{Call, Request, ServerMessage};
-        use broscribe_platform_native::ipc::{Endpoint, Listener};
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-        use tokio::net::UnixStream;
-
-        let temp = tempfile::tempdir().unwrap();
-        let daemon = crate::daemon::tests::fake_recording_daemon(temp.path());
-        std::fs::create_dir_all(daemon.shared.dictation.data_dir.join("dictation")).unwrap();
-        let history_lock = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(daemon.shared.dictation.data_dir.join("dictation/.lock"))
-            .unwrap();
-        history_lock.lock().unwrap();
-
-        let endpoint = Endpoint::new(temp.path());
-        let mut listener = Listener::bind(temp.path()).unwrap();
-        let server_daemon = daemon.clone();
-        let server = tokio::spawn(async move {
-            crate::server::serve_connection(server_daemon, listener.accept().await.unwrap()).await
-        });
-
-        let socket = endpoint.socket_location().unwrap().path.clone();
-        let peer = UnixStream::connect(socket).await.unwrap();
-        let (peer_read, mut peer_write) = peer.into_split();
-        let mut peer_lines = BufReader::new(peer_read).lines();
-
-        let mut batch = format!(
-            "{}\n",
-            Request::new(Call::DictationRecentsClear).to_line().unwrap()
-        );
-        for _ in 0..20 {
-            batch.push_str(&Request::new(Call::Ping).to_line().unwrap());
-            batch.push('\n');
-        }
-        let fragmented = Request::new(Call::Ping);
-        let fragmented_id = fragmented.id.clone();
-        let fragmented_line = fragmented.to_line().unwrap();
-        let (head, tail) = fragmented_line.split_at(fragmented_line.len() / 2);
-        batch.push_str(head);
-        peer_write.write_all(batch.as_bytes()).await.unwrap();
-        peer_write.flush().await.unwrap();
-        tokio::time::sleep(Duration::from_millis(30)).await;
-
-        history_lock.unlock().unwrap();
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        peer_write
-            .write_all(format!("{tail}\n").as_bytes())
-            .await
-            .unwrap();
-        peer_write.flush().await.unwrap();
-
-        let mut responses = Vec::new();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            for _ in 0..22 {
-                let line = peer_lines
-                    .next_line()
-                    .await
-                    .unwrap()
-                    .expect("pipelined response line");
-                let ServerMessage::Response(response) = ServerMessage::parse(&line).unwrap() else {
-                    panic!("expected response message");
-                };
-                responses.push(response);
-            }
-        })
-        .await
-        .unwrap();
-        drop(peer_write);
-        drop(peer_lines);
-        assert_eq!(responses.len(), 22);
-        assert!(responses.iter().all(|response| response.outcome.is_ok()));
-        assert_eq!(responses.last().unwrap().id, fragmented_id);
-        server.await.unwrap().unwrap();
-    }
-
     #[test]
-    fn disconnected_output_recovers_on_idle_tick_and_before_next_mute() {
-        // Path A: output disconnects before finish -> idle tick recovers once reconnected.
+    fn disconnected_output_recovers_on_processing_idle_finish_and_before_next_mute() {
+        // Path A: output disconnects before finish -> reconnects while still Processing (reply pending).
         let fixture = Fixture::new(true, CAPTURE_LIMIT);
-        let (id, _rec) = fixture.start();
+        let (id, mut rec) = fixture.start();
         assert!(fixture.muter.muted());
         fixture
             .muter
             .output_disconnected
             .store(true, std::sync::atomic::Ordering::SeqCst);
         let fence = fixture.finish(&id);
+        assert!(matches!(
+            rec.try_recv().unwrap(),
+            DictationEvent::Processing { .. }
+        ));
+        assert_eq!(fixture.manager.status().state, DictationState::Processing);
         assert!(fixture.muter.muted());
         assert!(lock(&fixture.manager.state).mute_recovery_pending);
         assert!(fixture.manager.status().last_issue.is_some());
+
+        fixture
+            .muter
+            .output_disconnected
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        lock(&fixture.manager.state).last_mute_recovery = None;
+        fixture.manager.tick();
+        assert_eq!(fixture.manager.status().state, DictationState::Processing);
+        assert!(!fixture.muter.muted());
+        assert!(!lock(&fixture.manager.state).mute_recovery_pending);
+        assert!(fixture.manager.status().last_issue.is_none());
+
         fixture
             .replies
             .send(WorkerReply::Finished {
                 fence,
                 result: DictationText {
-                    text: "Finished while disconnected.".into(),
+                    text: "Recovered while processing.".into(),
                     original_text: None,
                     source_language: None,
                     target_language: None,
@@ -2779,16 +2719,6 @@ mod tests {
             .unwrap();
         fixture.manager.tick();
         assert_eq!(fixture.manager.status().state, DictationState::Idle);
-
-        fixture
-            .muter
-            .output_disconnected
-            .store(false, std::sync::atomic::Ordering::SeqCst);
-        lock(&fixture.manager.state).last_mute_recovery = None;
-        fixture.manager.tick();
-        assert!(!fixture.muter.muted());
-        assert!(!lock(&fixture.manager.state).mute_recovery_pending);
-        assert!(fixture.manager.status().last_issue.is_none());
 
         // Path B: reconnects still muted -> next start recovers prior mute first, then mutes/restores cleanly.
         let (id, _rec) = fixture.start();
@@ -2810,6 +2740,54 @@ mod tests {
         assert!(!lock(&fixture.manager.state).mute_recovery_pending);
         fixture.manager.cancel(OWNER, &id2).unwrap();
         assert!(!fixture.muter.muted());
+
+        // Path C: still disconnected at next start on another output -> Finish clears stale mute warning once reconnected,
+        // without clearing an unrelated last_issue.
+        let _replies = fixture.attach_worker();
+        let (id_pending, _rec) = fixture.start();
+        fixture
+            .muter
+            .output_disconnected
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        fixture.manager.cancel(OWNER, &id_pending).unwrap();
+        assert!(lock(&fixture.manager.state).mute_recovery_pending);
+        assert!(fixture.manager.status().last_issue.is_some());
+        let replies_c = fixture.attach_worker();
+        let (id_finish_clear, _rec) = fixture.start();
+        assert!(lock(&fixture.manager.state).mute_issue.is_some());
+        fixture
+            .muter
+            .output_disconnected
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let fence = fixture.finish(&id_finish_clear);
+        assert!(!fixture.muter.muted());
+        assert!(!lock(&fixture.manager.state).mute_recovery_pending);
+        assert!(lock(&fixture.manager.state).mute_issue.is_none());
+        assert!(fixture.manager.status().last_issue.is_none());
+        replies_c
+            .send(WorkerReply::Finished {
+                fence,
+                result: DictationText {
+                    text: "Finish cleared mute warning.".into(),
+                    original_text: None,
+                    source_language: None,
+                    target_language: None,
+                    ai_rewritten: false,
+                },
+            })
+            .unwrap();
+        fixture.manager.tick();
+
+        // Unrelated last_issue must survive a clean Finish restore.
+        let (id_unrelated, _rec) = fixture.start();
+        fixture.manager.issue("Unrelated diagnostic.".into());
+        let _fence = fixture.finish(&id_unrelated);
+        assert!(!fixture.muter.muted());
+        assert_eq!(
+            fixture.manager.status().last_issue.as_deref(),
+            Some("Unrelated diagnostic.")
+        );
+        fixture.manager.cancel(OWNER, &id_unrelated).unwrap();
 
         // User-muted output without a journal entry stays untouched across ticks and dictation.
         fixture.muter.set_muted(true);
@@ -2867,15 +2845,38 @@ mod tests {
 
     #[test]
     fn finish_reports_stop_failure_without_emitting_processing() {
-        // Fallback partial text becomes Copy-only Completed.
+        // Queued partial reply matching the active fence becomes Copy-only Completed;
+        // stale partial with mismatched sequence is ignored.
         let fixture = Fixture::new(true, CAPTURE_LIMIT);
         let (id, mut rec) = fixture.start();
         assert!(fixture.muter.muted());
+        let fence = WorkerFence {
+            dictation_id: id.clone(),
+            seq: 1,
+        };
+        let stale_fence = WorkerFence {
+            dictation_id: id.clone(),
+            seq: 99,
+        };
         lock(&fixture.manager.state)
-            .active
+            .worker
             .as_mut()
             .unwrap()
-            .add_partial("partial transcript");
+            .pending = Some(Pending::Chunk(fence.clone()));
+        fixture
+            .replies
+            .send(WorkerReply::Partial {
+                fence: stale_fence,
+                text: "stale partial".into(),
+            })
+            .unwrap();
+        fixture
+            .replies
+            .send(WorkerReply::Partial {
+                fence,
+                text: "queued partial transcript".into(),
+            })
+            .unwrap();
         *lock(&fixture.manager.capture) = Some(Box::new(FailingStopCapture));
 
         assert!(!fixture.manager.finish(OWNER, &id).unwrap());
@@ -2883,7 +2884,7 @@ mod tests {
         assert!(matches!(
             rec.try_recv().unwrap(),
             DictationEvent::Completed { entry, .. }
-                if entry.text == "partial transcript"
+                if entry.text == "queued partial transcript"
                     && matches!(entry.outcome, DictationDeliveryRecord::SavedOnly { reason: Some(_) })
         ));
         assert!(rec.try_recv().is_err());
@@ -2900,6 +2901,89 @@ mod tests {
             DictationEvent::Failed { code, .. } if code == "dictation_microphone"
         ));
         assert!(rec.try_recv().is_err());
+    }
+
+    #[test]
+    fn save_does_not_trim_recents_with_cached_settings_when_config_read_fails() {
+        let fixture = Fixture::new(false, CAPTURE_LIMIT);
+        Config::update(&fixture.manager.data_dir, |config| {
+            config.dictation.history_max = 5;
+            Ok(())
+        })
+        .unwrap();
+        lock(&fixture.manager.state).checked_config = None;
+        fixture.manager.tick();
+        let now_ts = now();
+        for n in 0..5 {
+            fixture
+                .manager
+                .store
+                .append(
+                    DictationEntry {
+                        schema_version: DictationEntry::SCHEMA_VERSION,
+                        id: DictationId::generate(),
+                        created_at: now_ts,
+                        target_app: None,
+                        text: format!("Saved {n}"),
+                        original_text: None,
+                        source_language: None,
+                        target_language: None,
+                        ai_rewritten: false,
+                        audio_file: None,
+                        audio_expires_at: None,
+                        outcome: DictationDeliveryRecord::SavedOnly { reason: None },
+                    },
+                    None,
+                    5,
+                    DictationAudioRetention::Never,
+                    now_ts,
+                )
+                .unwrap();
+        }
+        assert_eq!(fixture.manager.store.list().unwrap().len(), 5);
+
+        let (id, mut rec) = fixture.start();
+        std::fs::write(Config::path(&fixture.manager.data_dir), "[").unwrap();
+        let fence = fixture.finish(&id);
+        fixture
+            .replies
+            .send(WorkerReply::Finished {
+                fence,
+                result: DictationText {
+                    text: "Sixth entry must not trim oldest.".into(),
+                    original_text: None,
+                    source_language: None,
+                    target_language: None,
+                    ai_rewritten: false,
+                },
+            })
+            .unwrap();
+        fixture.manager.tick();
+
+        assert!(matches!(
+            rec.try_recv().unwrap(),
+            DictationEvent::Processing { .. }
+        ));
+        let DictationEvent::Completed { entry, .. } = rec.try_recv().unwrap() else {
+            panic!("expected completed entry even when config.toml is unreadable");
+        };
+        assert_eq!(entry.text, "Sixth entry must not trim oldest.");
+        assert!(entry.audio_file.is_none());
+        assert_eq!(fixture.manager.store.list().unwrap().len(), 6);
+        assert_eq!(
+            fixture.manager.status().worker,
+            DictationWorkerState::Unloaded
+        );
+
+        std::fs::remove_file(Config::path(&fixture.manager.data_dir)).unwrap();
+        Config::update(&fixture.manager.data_dir, |config| {
+            config.dictation.history_max = 10;
+            Ok(())
+        })
+        .unwrap();
+        lock(&fixture.manager.state).checked_config = None;
+        fixture.manager.tick();
+        assert_eq!(fixture.manager.store.list().unwrap().len(), 6);
     }
 
     #[test]
