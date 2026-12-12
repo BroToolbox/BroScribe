@@ -172,6 +172,38 @@ fn find_binary_in(
 }
 pub struct WinSystemInfo;
 impl SystemInfo for WinSystemInfo {
+    fn preferred_locales(&self) -> Vec<String> {
+        use windows::{
+            Win32::Globalization::{GetUserPreferredUILanguages, MUI_LANGUAGE_NAME},
+            core::PWSTR,
+        };
+        let mut count = 0u32;
+        let mut len = 0u32;
+        // SAFETY: `None` buffer queries the UTF-16 character length needed.
+        if unsafe { GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &mut count, None, &mut len) }
+            .is_err()
+            || len == 0
+        {
+            return Vec::new();
+        }
+        let mut buf = vec![0u16; len as usize];
+        // SAFETY: `buf` holds `len` UTF-16 code units as queried above.
+        if unsafe {
+            GetUserPreferredUILanguages(
+                MUI_LANGUAGE_NAME,
+                &mut count,
+                Some(PWSTR(buf.as_mut_ptr())),
+                &mut len,
+            )
+        }
+        .is_err()
+        {
+            return Vec::new();
+        }
+        let used = (len as usize).min(buf.len());
+        broscribe_platform::system::parse_windows_mui_languages(&buf[..used])
+    }
+
     fn application_installed(&self, identities: &[String]) -> Option<bool> {
         use windows::{
             Win32::Foundation::ERROR_SUCCESS,

@@ -1386,6 +1386,8 @@ pub(crate) enum SettingsCmd {
     TextSize { value: Option<TextSizeArg> },
     /// Report or set whether BroScribe's windows are light, dark or follow the system (the default).
     Theme { value: Option<ThemeArg> },
+    /// Report or set the app UI language (`system`, `en-US`, `pt-BR` or `fr-FR`).
+    AppLanguage { value: Option<AppLanguageArg> },
     /// Report or set the grouping thresholds for the active speaker model.
     SpeakerGrouping {
         #[command(subcommand)]
@@ -1509,6 +1511,35 @@ impl From<ThemeArg> for broscribe_core::config::ThemeChoice {
             ThemeArg::System => Self::System,
             ThemeArg::Light => Self::Light,
             ThemeArg::Dark => Self::Dark,
+        }
+    }
+}
+
+// Maps to `config::AppLanguage`.
+#[derive(Clone, Copy, Debug, ValueEnum, serde::Deserialize, schemars::JsonSchema)]
+pub(crate) enum AppLanguageArg {
+    /// Follow the operating system's preferred language.
+    #[value(name = "system")]
+    #[serde(rename = "system")]
+    System,
+    #[value(name = "en-US")]
+    #[serde(rename = "en-US")]
+    EnUs,
+    #[value(name = "pt-BR")]
+    #[serde(rename = "pt-BR")]
+    PtBr,
+    #[value(name = "fr-FR")]
+    #[serde(rename = "fr-FR")]
+    FrFr,
+}
+
+impl From<AppLanguageArg> for broscribe_core::config::AppLanguage {
+    fn from(language: AppLanguageArg) -> Self {
+        match language {
+            AppLanguageArg::System => Self::System,
+            AppLanguageArg::EnUs => Self::Fixed(broscribe_core::config::Locale::EnUs),
+            AppLanguageArg::PtBr => Self::Fixed(broscribe_core::config::Locale::PtBr),
+            AppLanguageArg::FrFr => Self::Fixed(broscribe_core::config::Locale::FrFr),
         }
     }
 }

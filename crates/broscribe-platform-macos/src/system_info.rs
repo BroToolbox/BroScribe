@@ -106,6 +106,15 @@ fn sysctl_u64(name: &CStr) -> Option<u64> {
 }
 
 impl SystemInfo for MacSystemInfo {
+    fn preferred_locales(&self) -> Vec<String> {
+        autoreleasepool(|_| {
+            objc2_foundation::NSLocale::preferredLanguages()
+                .iter()
+                .map(|lang| lang.to_string())
+                .collect()
+        })
+    }
+
     fn application_installed(&self, identities: &[String]) -> Option<bool> {
         Some(autoreleasepool(|_| {
             let workspace = objc2_app_kit::NSWorkspace::sharedWorkspace();
@@ -195,6 +204,11 @@ mod tests {
         assert!((1 << 30..=1 << 44).contains(&mem), "{mem}");
         let cores = info.cpu_cores();
         assert!((1..=1024).contains(&cores), "{cores}");
+        let locales = info.preferred_locales();
+        assert!(
+            locales.iter().all(|tag| !tag.trim().is_empty()),
+            "{locales:?}"
+        );
         let dir = tempfile::tempdir().unwrap();
         let free = info.free_disk_bytes(dir.path()).unwrap();
         assert!(free > 0);

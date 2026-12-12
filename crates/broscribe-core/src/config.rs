@@ -275,6 +275,9 @@ pub struct AppConfig {
     /// Exclude Recording controls from supported screen-capture APIs.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub hide_controls_from_screen_sharing: bool,
+    /// App UI language (`system`, `en-US`, `pt-BR`, `fr-FR`). Unset means `system`.
+    #[serde(skip_serializing_if = "AppLanguage::is_system")]
+    pub language: AppLanguage,
 }
 
 impl AppConfig {
@@ -282,6 +285,148 @@ impl AppConfig {
         self.open_at_login.is_none()
             && self.show_status_item.is_none()
             && !self.hide_controls_from_screen_sharing
+            && self.language.is_system()
+    }
+}
+
+/// Supported BroScribe UI locales.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Locale {
+    #[default]
+    EnUs,
+    PtBr,
+    FrFr,
+}
+
+impl Locale {
+    /// Every shipped UI locale, in picker display order.
+    pub const ALL: [Locale; 3] = [Locale::EnUs, Locale::PtBr, Locale::FrFr];
+
+    /// Canonical BCP-47 tag saved to config and emitted on CLI/MCP.
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Self::EnUs => "en-US",
+            Self::PtBr => "pt-BR",
+            Self::FrFr => "fr-FR",
+        }
+    }
+
+    /// Native autonym with region shown in the App language picker.
+    pub const fn autonym(self) -> &'static str {
+        match self {
+            Self::EnUs => "English (United States)",
+            Self::PtBr => "Português (Brasil)",
+            Self::FrFr => "Français (France)",
+        }
+    }
+
+    /// Maps an OS locale tag (BCP-47 or normalized POSIX) to a supported locale:
+    /// checks exact tag first, then primary language subtag.
+    pub fn from_os_tag(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let without_modifier = trimmed.split('@').next().unwrap_or(trimmed);
+        let without_codeset = without_modifier
+            .split('.')
+            .next()
+            .unwrap_or(without_modifier);
+        let normalized = without_codeset.trim().replace('_', "-");
+        if normalized.is_empty()
+            || normalized.eq_ignore_ascii_case("C")
+            || normalized.eq_ignore_ascii_case("POSIX")
+        {
+            return None;
+        }
+        for locale in Self::ALL {
+            if normalized.eq_ignore_ascii_case(locale.tag()) {
+                return Some(locale);
+            }
+        }
+        let primary = normalized.split('-').next().unwrap_or(&normalized);
+        match primary.to_ascii_lowercase().as_str() {
+            "en" => Some(Self::EnUs),
+            "pt" => Some(Self::PtBr),
+            "fr" => Some(Self::FrFr),
+            _ => None,
+        }
+    }
+}
+
+/// Configured `[app] language` preference (`system`, `en-US`, `pt-BR`, `fr-FR`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum AppLanguage {
+    #[default]
+    System,
+    Fixed(Locale),
+    /// Unrecognized tag loaded from config (e.g., from a newer build); resolves to
+    /// `System` while keeping the raw tag untouched if another setting is saved.
+    Unknown(String),
+}
+
+impl AppLanguage {
+    pub const fn is_system(&self) -> bool {
+        matches!(self, Self::System)
+    }
+
+    pub const fn as_canonical_str(&self) -> &'static str {
+        match self {
+            Self::System | Self::Unknown(_) => "system",
+            Self::Fixed(locale) => locale.tag(),
+        }
+    }
+
+    pub fn unknown_stored(&self) -> Option<&str> {
+        match self {
+            Self::Unknown(raw) => Some(raw.as_str()),
+            Self::System | Self::Fixed(_) => None,
+        }
+    }
+
+    /// Resolves this preference against ordered OS preferred locales.
+    pub fn resolve(&self, preferred: &[String]) -> Locale {
+        match self {
+            Self::Fixed(locale) => *locale,
+            Self::System | Self::Unknown(_) => preferred
+                .iter()
+                .find_map(|tag| Locale::from_os_tag(tag))
+                .unwrap_or(Locale::EnUs),
+        }
+    }
+}
+
+impl Serialize for AppLanguage {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        match self {
+            Self::System => serializer.serialize_str("system"),
+            Self::Fixed(locale) => serializer.serialize_str(locale.tag()),
+            Self::Unknown(raw) => serializer.serialize_str(raw),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for AppLanguage {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        match raw.as_str() {
+            "system" => Ok(Self::System),
+            "en-US" => Ok(Self::Fixed(Locale::EnUs)),
+            "pt-BR" => Ok(Self::Fixed(Locale::PtBr)),
+            "fr-FR" => Ok(Self::Fixed(Locale::FrFr)),
+            _ => {
+                tracing::warn!(
+                    language = %raw,
+                    "unrecognized [app] language in config; falling back to system"
+                );
+                Ok(Self::Unknown(raw))
+            }
+        }
     }
 }
 
@@ -2327,5 +2472,78 @@ mod tests {
         updates.feed_url = Some("https://mirror.example/update.json".into());
         assert!(!updates.uses_built_in_source());
         assert!(updates.effective_keys().next().is_none());
+    }
+
+    #[test]
+    fn app_language_defaults_round_trips_and_leniently_preserves_unknown_tags() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut defaults = Config::load(dir.path()).unwrap();
+        assert_eq!(defaults.app.language, AppLanguage::System);
+        assert!(defaults.app.is_unset());
+        defaults.save(dir.path()).unwrap();
+        let saved_text = std::fs::read_to_string(Config::path(dir.path())).unwrap();
+        assert!(!saved_text.contains("[app]"), "{saved_text}");
+
+        for (tag, expected) in [
+            ("system", AppLanguage::System),
+            ("en-US", AppLanguage::Fixed(Locale::EnUs)),
+            ("pt-BR", AppLanguage::Fixed(Locale::PtBr)),
+            ("fr-FR", AppLanguage::Fixed(Locale::FrFr)),
+        ] {
+            defaults.app.language = expected.clone();
+            defaults.save(dir.path()).unwrap();
+            let text = std::fs::read_to_string(Config::path(dir.path())).unwrap();
+            if expected == AppLanguage::System {
+                assert!(!text.contains("language ="), "{text}");
+            } else {
+                assert!(text.contains(&format!("language = \"{tag}\"")), "{text}");
+            }
+            let reloaded = Config::load(dir.path()).unwrap();
+            assert_eq!(reloaded.app.language, expected);
+            defaults = reloaded;
+        }
+
+        // Unrecognized tags load leniently, resolve as System, and stay preserved
+        // verbatim when another setting is updated.
+        std::fs::write(Config::path(dir.path()), "[app]\nlanguage = \"de-DE\"\n").unwrap();
+        let loaded = Config::load(dir.path()).unwrap();
+        assert_eq!(loaded.app.language, AppLanguage::Unknown("de-DE".into()));
+        assert!(!loaded.app.is_unset());
+        assert_eq!(loaded.app.language.as_canonical_str(), "system");
+        assert_eq!(loaded.app.language.unknown_stored(), Some("de-DE"));
+        assert_eq!(
+            loaded
+                .app
+                .language
+                .resolve(&["fr-CA".into(), "en-US".into()]),
+            Locale::FrFr
+        );
+
+        let (updated, _) = Config::update(dir.path(), |cfg| {
+            cfg.appearance.theme = ThemeChoice::Dark;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(updated.app.language, AppLanguage::Unknown("de-DE".into()));
+        let text = std::fs::read_to_string(Config::path(dir.path())).unwrap();
+        assert!(text.contains("language = \"de-DE\""), "{text}");
+    }
+
+    #[test]
+    fn app_language_resolves_os_preference_order() {
+        let sys = AppLanguage::System;
+        let tags = |items: &[&str]| items.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert_eq!(sys.resolve(&tags(&["fr-CA", "en-US"])), Locale::FrFr);
+        assert_eq!(
+            sys.resolve(&tags(&["de-DE", "pt-PT", "en-US"])),
+            Locale::PtBr
+        );
+        assert_eq!(sys.resolve(&tags(&["en_GB.UTF-8"])), Locale::EnUs);
+        assert_eq!(sys.resolve(&[]), Locale::EnUs);
+        assert_eq!(sys.resolve(&tags(&["ja-JP", "C"])), Locale::EnUs);
+        assert_eq!(
+            AppLanguage::Fixed(Locale::PtBr).resolve(&tags(&["fr-FR"])),
+            Locale::PtBr
+        );
     }
 }

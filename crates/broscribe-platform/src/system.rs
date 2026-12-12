@@ -429,6 +429,11 @@ pub trait SystemInfo: Send + Sync {
         None
     }
 
+    /// Preferred UI locale tags in OS preference order (BCP-47, e.g. `["pt-BR", "en-US"]`).
+    fn preferred_locales(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// CPU / chip name, e.g. `Apple M2 Pro`; empty when unknown.
     fn chip(&self) -> String;
     /// Physical memory in bytes; 0 when unknown.
@@ -455,6 +460,79 @@ pub struct ProcessUsage {
 /// Measures the calling process (bench workers report their own peak memory).
 pub trait ResourceUsage: Send + Sync {
     fn self_usage(&self) -> Result<ProcessUsage>;
+}
+
+fn normalize_posix_locale(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_modifier = trimmed.split('@').next().unwrap_or(trimmed);
+    let without_codeset = without_modifier
+        .split('.')
+        .next()
+        .unwrap_or(without_modifier);
+    let normalized = without_codeset.trim().replace('_', "-");
+    (!normalized.is_empty()).then_some(normalized)
+}
+
+fn is_posix_c(locale: &str) -> bool {
+    locale.eq_ignore_ascii_case("C") || locale.eq_ignore_ascii_case("POSIX")
+}
+
+/// Parses POSIX locale variables (`LC_ALL`, `LC_MESSAGES`, `LANG`, `LANGUAGE`)
+/// in GNU gettext preference order, returning normalized BCP-47-like tags.
+pub fn parse_posix_locales(
+    lc_all: Option<&str>,
+    lc_messages: Option<&str>,
+    lang: Option<&str>,
+    language: Option<&str>,
+) -> Vec<String> {
+    let effective = [lc_all, lc_messages, lang]
+        .into_iter()
+        .flatten()
+        .find_map(normalize_posix_locale);
+    if effective.as_deref().is_some_and(is_posix_c) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut push_unique = |tag: String| {
+        if !out
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(&tag))
+        {
+            out.push(tag);
+        }
+    };
+    let mut stopped_at_c = false;
+    if let Some(language_list) = language {
+        for entry in language_list.split(':') {
+            let Some(normalized) = normalize_posix_locale(entry) else {
+                continue;
+            };
+            if is_posix_c(&normalized) {
+                stopped_at_c = true;
+                break;
+            }
+            push_unique(normalized);
+        }
+    }
+    if !stopped_at_c && let Some(effective) = effective {
+        push_unique(effective);
+    }
+    out
+}
+
+/// Parses a double-NUL-terminated `GetUserPreferredUILanguages(MUI_LANGUAGE_NAME)`
+/// UTF-16 buffer into ordered BCP-47 tags.
+pub fn parse_windows_mui_languages(buf: &[u16]) -> Vec<String> {
+    buf.split(|&unit| unit == 0)
+        .take_while(|slice| !slice.is_empty())
+        .filter_map(|slice| {
+            let tag = String::from_utf16_lossy(slice).trim().to_owned();
+            (!tag.is_empty()).then_some(tag)
+        })
+        .collect()
 }
 
 /// Test double for [`ResourceUsage`]: returns a fixed value, or an error
@@ -514,5 +592,61 @@ mod tests {
         ] {
             assert!(check_web_url(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn posix_locale_parser_respects_gettext_precedence() {
+        assert_eq!(
+            parse_posix_locales(
+                Some("fr_CA.UTF-8"),
+                Some("pt_BR.UTF-8"),
+                Some("en_US.UTF-8"),
+                None,
+            ),
+            vec!["fr-CA"]
+        );
+        assert_eq!(
+            parse_posix_locales(
+                Some("C.UTF-8"),
+                Some("pt_BR.UTF-8"),
+                Some("en_US.UTF-8"),
+                Some("fr_FR:en_US"),
+            ),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            parse_posix_locales(None, None, Some("POSIX"), Some("pt_BR"),),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            parse_posix_locales(
+                None,
+                Some("fr_FR@euro"),
+                Some("en_US.UTF-8"),
+                Some("pt_BR.UTF-8:fr_FR:pt-BR"),
+            ),
+            vec!["pt-BR", "fr-FR"]
+        );
+        // A `C` or `POSIX` item inside `LANGUAGE` halts fallback to `LANG`.
+        assert_eq!(
+            parse_posix_locales(None, None, Some("fr_FR.UTF-8"), Some("pt_BR:C:en_US"),),
+            vec!["pt-BR"]
+        );
+        assert_eq!(
+            parse_posix_locales(None, None, None, Some("en_GB.UTF-8::fr_FR")),
+            vec!["en-GB", "fr-FR"]
+        );
+    }
+
+    #[test]
+    fn windows_mui_language_buffer_parses_double_nul_strings() {
+        let mut buf: Vec<u16> = "pt-BR".encode_utf16().collect();
+        buf.push(0);
+        buf.extend("en-US".encode_utf16());
+        buf.push(0);
+        buf.push(0);
+        assert_eq!(parse_windows_mui_languages(&buf), vec!["pt-BR", "en-US"]);
+        assert_eq!(parse_windows_mui_languages(&[0, 0]), Vec::<String>::new());
+        assert_eq!(parse_windows_mui_languages(&[]), Vec::<String>::new());
     }
 }

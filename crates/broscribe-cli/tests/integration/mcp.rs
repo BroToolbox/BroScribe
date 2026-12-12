@@ -2055,6 +2055,7 @@ fn mcp_command_reads_use_cli_rows_and_error_codes() {
                 &["app", "live-identity", "status"],
             ),
             ("get_text_size", empty(), &["settings", "text-size"]),
+            ("get_app_language", empty(), &["settings", "app-language"]),
             ("get_theme", empty(), &["settings", "theme"]),
             (
                 "get_speaker_grouping",
@@ -2351,6 +2352,11 @@ fn mcp_writes_share_cli_validation_and_persist_expected_changes() {
                 "set_text_size",
                 json!({"size":"larger"}),
                 vec!["settings", "text-size", "larger"],
+            ),
+            (
+                "set_app_language",
+                json!({"language":"pt-BR"}),
+                vec!["settings", "app-language", "pt-BR"],
             ),
             (
                 "set_theme",
@@ -4660,6 +4666,62 @@ fn mcp_unconfirm_exact_fenced_retry_resumes_grouped_separation() {
             remaining.iter().all(|e| e.source.speaker_id == Some(s2)),
             "only separated S2's reconciled weak sample may remain: {remaining:?}"
         );
+        client.cancel().await.unwrap();
+    });
+}
+
+#[test]
+fn mcp_app_language_validates_tags_and_reports_unknown_stored() {
+    with_parity_client(|client, root, _| async move {
+        let initial = ok(&client, "get_app_language", json!({})).await;
+        assert_eq!(initial, json!({ "language": "system" }));
+
+        for tag in ["en-US", "pt-BR", "fr-FR", "system"] {
+            let saved = ok(&client, "set_app_language", json!({ "language": tag })).await;
+            assert_eq!(saved, json!({ "language": tag }));
+            let read = ok(&client, "get_app_language", json!({})).await;
+            assert_eq!(read, json!({ "language": tag }));
+        }
+
+        // Strict canonical BCP-47 casing on write: lowercase or unsupported tags are rejected.
+        for bad in ["de-DE", "en-us"] {
+            let args = json!({ "language": bad }).as_object().cloned().unwrap();
+            let err = client
+                .call_tool(
+                    CallToolRequestParams::new("set_app_language".to_owned()).with_arguments(args),
+                )
+                .await;
+            assert!(
+                err.as_ref().is_err() || err.as_ref().is_ok_and(|r| r.is_error == Some(true)),
+                "expected invalid language {bad:?} to be rejected: {err:?}"
+            );
+        }
+
+        // Unrecognized stored tag reports `"system"` plus `"stored"` and stays intact across
+        // unrelated settings writes until `set_app_language` overwrites it.
+        let data = root.join("data");
+        std::fs::write(
+            Config::path(&data),
+            "[mcp]\nenabled = true\n\n[app]\nlanguage = \"de-DE\"\n",
+        )
+        .unwrap();
+        let read_unknown = ok(&client, "get_app_language", json!({})).await;
+        assert_eq!(
+            read_unknown,
+            json!({ "language": "system", "stored": "de-DE" })
+        );
+
+        let _ = ok(&client, "set_theme", json!({ "theme": "dark" })).await;
+        let still_unknown = ok(&client, "get_app_language", json!({})).await;
+        assert_eq!(
+            still_unknown,
+            json!({ "language": "system", "stored": "de-DE" })
+        );
+
+        let overwritten = ok(&client, "set_app_language", json!({ "language": "pt-BR" })).await;
+        assert_eq!(overwritten, json!({ "language": "pt-BR" }));
+        assert!(overwritten.get("stored").is_none());
+
         client.cancel().await.unwrap();
     });
 }

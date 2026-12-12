@@ -21,11 +21,12 @@ use std::path::PathBuf;
 use broscribe_core::{
     MeetingId,
     config::{
-        AppConfig, AppearanceConfig, AudioCheckChoice, AudioConfig, AudioSetupOverride, AutoEnrich,
-        CONFIG_STALE, Config, DetectConfig, EnrichmentConfig, ExportConfig, IdentityCheckConfig,
-        LiveConfig, McpConfig, PanelConfig, Profile, ProviderConfig, ReadingSize, Retention,
-        SetupProgress, SpeakerGrouping, SpeakerGroupingPreset, SpeakerNaming, SpeakerNamingPreset,
-        TemplatesConfig, ThemeChoice, Thresholds, UpdateSettings,
+        AppConfig, AppLanguage, AppearanceConfig, AudioCheckChoice, AudioConfig,
+        AudioSetupOverride, AutoEnrich, CONFIG_STALE, Config, DetectConfig, EnrichmentConfig,
+        ExportConfig, IdentityCheckConfig, LiveConfig, McpConfig, PanelConfig, Profile,
+        ProviderConfig, ReadingSize, Retention, SetupProgress, SpeakerGrouping,
+        SpeakerGroupingPreset, SpeakerNaming, SpeakerNamingPreset, TemplatesConfig, ThemeChoice,
+        Thresholds, UpdateSettings,
     },
     maintenance::{ModeLease, PROFILE_MARKER, profile_id, profile_storage},
     schema::{Handling, Meeting, SCHEMA_VERSION, migrate_meeting},
@@ -247,6 +248,7 @@ fn valid_config_strategy() -> impl Strategy<Value = Config> {
                 open_at_login,
                 show_status_item,
                 hide_controls_from_screen_sharing: hide_controls,
+                language: AppLanguage::System,
             };
             cfg.panel = PanelConfig {
                 compact: panel_compact,

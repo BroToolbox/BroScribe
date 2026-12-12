@@ -906,6 +906,31 @@ impl Server {
     }
 
     #[tool(
+        description = "Set app UI language (`system`, `en-US`, `pt-BR` or `fr-FR`).",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn set_app_language(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(p): Parameters<AppLanguageInput>,
+    ) -> CallToolResult {
+        self.command_write(
+            &ctx,
+            Command::Settings {
+                action: SettingsCmd::AppLanguage {
+                    value: Some(p.language),
+                },
+            },
+            None,
+        )
+        .await
+    }
+
+    #[tool(
         description = "Apply a grouping preset or custom percentages for the active embedding model.",
         annotations(
             read_only_hint = false,

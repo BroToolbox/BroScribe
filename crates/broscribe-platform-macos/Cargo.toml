@@ -37,6 +37,7 @@ objc2-event-kit = { version = "=0.3.2", default-features = false, features = [
 ] }
 objc2-foundation = { workspace = true, features = [
     "NSArray",
+    "NSLocale",
     "NSUserDefaults",
     "NSBundle",
     "NSDate",
