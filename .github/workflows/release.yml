@@ -1142,7 +1142,7 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: macos-arm64-*
-          path: downloads
+          path: downloads/macos-arm64-stage
 
       - name: Download verified Linux packages
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -1154,7 +1154,7 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: windows-x64-*
-          path: downloads
+          path: downloads/windows-x64-stage
 
       - name: Build the combined update manifest
         env:
@@ -1163,9 +1163,39 @@ jobs:
           set -euo pipefail
           shopt -s nullglob
           mkdir -p artifacts
-          for folder in downloads/macos-arm64-* downloads/linux-x86_64 downloads/linux-aarch64 downloads/windows-x64-*; do
+          # actions/download-artifact extracts a single-match pattern directly
+          # into `path` without an artifact-name subdirectory, while multi-match
+          # patterns create `path/<artifact-name>/`. Normalize both layouts.
+          macos_nested=(downloads/macos-arm64-stage/macos-arm64-*)
+          if [[ ${#macos_nested[@]} -gt 0 ]]; then
+            mv "${macos_nested[@]}" artifacts/
+          elif compgen -G 'downloads/macos-arm64-stage/*-macos-arm64-adhoc.zip' >/dev/null; then
+            mv downloads/macos-arm64-stage artifacts/macos-arm64-adhoc
+          elif compgen -G 'downloads/macos-arm64-stage/*-macos-arm64.zip' >/dev/null; then
+            mv downloads/macos-arm64-stage artifacts/macos-arm64-notarized
+          else
+            echo 'Expected a downloaded macOS package archive in downloads/macos-arm64-stage.' >&2
+            exit 1
+          fi
+          for folder in downloads/linux-x86_64 downloads/linux-aarch64; do
             mv "$folder" artifacts/
           done
+          win_nested=(downloads/windows-x64-stage/windows-x64-*)
+          if [[ ${#win_nested[@]} -gt 0 ]]; then
+            mv "${win_nested[@]}" artifacts/
+          else
+            win_prov=(downloads/windows-x64-stage/*.provenance.json)
+            if [[ ${#win_prov[@]} -ne 1 ]]; then
+              echo 'Expected exactly one Windows provenance file in downloads/windows-x64-stage.' >&2
+              exit 1
+            fi
+            win_status="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8")).get("signing", {}).get("status", ""))' "${win_prov[0]}")"
+            if [[ ! "$win_status" =~ ^[a-z0-9-]+$ ]]; then
+              echo "Unexpected Windows provenance signing status: ${win_status}" >&2
+              exit 1
+            fi
+            mv downloads/windows-x64-stage "artifacts/windows-x64-${win_status}"
+          fi
           assets=(artifacts/*/*)
           # Exactly one release's assets by name: four packages with two
           # sidecars each, and the DMG pair only for a notarized macOS build.
@@ -1539,7 +1569,7 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: macos-arm64-*
-          path: downloads
+          path: downloads/macos-arm64-stage
 
       - name: Download verified Linux packages
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -1551,16 +1581,46 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: windows-x64-*
-          path: downloads
+          path: downloads/windows-x64-stage
 
       - name: Build the combined nightly update manifest
         run: |
           set -euo pipefail
           shopt -s nullglob
           mkdir -p artifacts
-          for folder in downloads/macos-arm64-* downloads/linux-x86_64 downloads/linux-aarch64 downloads/windows-x64-*; do
+          # actions/download-artifact extracts a single-match pattern directly
+          # into `path` without an artifact-name subdirectory, while multi-match
+          # patterns create `path/<artifact-name>/`. Normalize both layouts.
+          macos_nested=(downloads/macos-arm64-stage/macos-arm64-*)
+          if [[ ${#macos_nested[@]} -gt 0 ]]; then
+            mv "${macos_nested[@]}" artifacts/
+          elif compgen -G 'downloads/macos-arm64-stage/*-macos-arm64-adhoc.zip' >/dev/null; then
+            mv downloads/macos-arm64-stage artifacts/macos-arm64-adhoc
+          elif compgen -G 'downloads/macos-arm64-stage/*-macos-arm64.zip' >/dev/null; then
+            mv downloads/macos-arm64-stage artifacts/macos-arm64-notarized
+          else
+            echo 'Expected a downloaded macOS package archive in downloads/macos-arm64-stage.' >&2
+            exit 1
+          fi
+          for folder in downloads/linux-x86_64 downloads/linux-aarch64; do
             mv "$folder" artifacts/
           done
+          win_nested=(downloads/windows-x64-stage/windows-x64-*)
+          if [[ ${#win_nested[@]} -gt 0 ]]; then
+            mv "${win_nested[@]}" artifacts/
+          else
+            win_prov=(downloads/windows-x64-stage/*.provenance.json)
+            if [[ ${#win_prov[@]} -ne 1 ]]; then
+              echo 'Expected exactly one Windows provenance file in downloads/windows-x64-stage.' >&2
+              exit 1
+            fi
+            win_status="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8")).get("signing", {}).get("status", ""))' "${win_prov[0]}")"
+            if [[ ! "$win_status" =~ ^[a-z0-9-]+$ ]]; then
+              echo "Unexpected Windows provenance signing status: ${win_status}" >&2
+              exit 1
+            fi
+            mv downloads/windows-x64-stage "artifacts/windows-x64-${win_status}"
+          fi
           # Public nightly pre-releases require a notarized macOS build (never publish ad-hoc previews).
           if [[ -d artifacts/macos-arm64-adhoc || ! -d artifacts/macos-arm64-notarized ]]; then
             echo 'Refusing to publish nightly without a notarized macOS package (macos-arm64-notarized).' >&2
