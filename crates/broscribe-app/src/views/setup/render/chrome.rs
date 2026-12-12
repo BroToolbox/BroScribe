@@ -75,6 +75,7 @@ impl SetupAssistant {
                     cx,
                 )
                 .role(Role::ListItem)
+                .group("setup-step")
                 .flex_none()
                 .aria_selected(step == self.step)
                 .debug_selector(|| format!("setup-step-{}", step.id()))
@@ -114,6 +115,11 @@ impl SetupAssistant {
                                 })
                                 .text_role(TextRole::Caption)
                                 .text_color(kit::row_metadata_colour(step == self.step, cx))
+                                // Muted ink is under 4.5:1 on the row's hover fill.
+                                .group_hover("setup-step", {
+                                    let ink = theme.foreground;
+                                    move |style| style.text_color(ink)
+                                })
                                 .child(self.step_download_percent(step, cx).map_or_else(
                                     || {
                                         if done {
