@@ -471,6 +471,17 @@ fn mute_for_dictation_with(backend: &dyn AudioBackend, path: &Path) -> Result<Mu
     let Some(device) = backend.default_output_device()? else {
         return Ok(MuteOutcome::Unsupported);
     };
+    let mut journal = MarkerJournal::read(path)?.unwrap_or_default();
+    let device_uid = backend.device_uid(device)?;
+    if journal
+        .devices
+        .iter()
+        .any(|entry| entry.device_uid == device_uid)
+    {
+        return Err(Error::AlreadyExists(
+            "a dictation mute crash marker for this output device is awaiting recovery".into(),
+        ));
+    }
     let mute = Control::Mute;
     let muted = backend
         .has_property(device, kAudioDevicePropertyMute)
@@ -490,17 +501,6 @@ fn mute_for_dictation_with(backend: &dyn AudioBackend, path: &Path) -> Result<Mu
         return Ok(MuteOutcome::Unsupported);
     };
 
-    let mut journal = MarkerJournal::read(path)?.unwrap_or_default();
-    let device_uid = backend.device_uid(device)?;
-    if journal
-        .devices
-        .iter()
-        .any(|entry| entry.device_uid == device_uid)
-    {
-        return Err(Error::AlreadyExists(
-            "a dictation mute crash marker for this output device is awaiting recovery".into(),
-        ));
-    }
     if journal.devices.len() >= MAX_JOURNAL_ENTRIES {
         return Err(Error::AlreadyExists(
             "too many pending dictation mute crash markers are awaiting recovery".into(),
@@ -531,13 +531,13 @@ fn mute_for_dictation_with(backend: &dyn AudioBackend, path: &Path) -> Result<Mu
     Ok(MuteOutcome::Muted)
 }
 
-fn recover_with(backend: &dyn AudioBackend, path: &Path) -> Result<bool> {
+fn recover_status_with(backend: &dyn AudioBackend, path: &Path) -> Result<(bool, bool)> {
     let Some(journal) = MarkerJournal::read(path)? else {
-        return Ok(false);
+        return Ok((false, false));
     };
     if journal.devices.is_empty() {
         journal.write(path)?;
-        return Ok(false);
+        return Ok((false, false));
     }
     let mut remaining = Vec::with_capacity(journal.devices.len());
     let mut recovered_any = false;
@@ -576,11 +576,28 @@ fn recover_with(backend: &dyn AudioBackend, path: &Path) -> Result<bool> {
             }
         }
     }
+    let pending = !remaining.is_empty();
     MarkerJournal { devices: remaining }.write(path)?;
     if let Some(err) = first_error {
         return Err(err);
     }
-    Ok(recovered_any)
+    Ok((recovered_any, pending))
+}
+
+fn recover_with(backend: &dyn AudioBackend, path: &Path) -> Result<bool> {
+    recover_status_with(backend, path).map(|(recovered, _)| recovered)
+}
+
+fn restore_with(backend: &dyn AudioBackend, path: &Path) -> Result<()> {
+    let (_, pending) = recover_status_with(backend, path)?;
+    if pending {
+        return Err(Error::Service {
+            code: "dictation_mute_recovery_pending",
+            message: "System audio unmute is still pending until the muted output reconnects."
+                .into(),
+        });
+    }
+    Ok(())
 }
 
 impl SystemAudioMuter for MacSystemAudioMuter {
@@ -590,7 +607,8 @@ impl SystemAudioMuter for MacSystemAudioMuter {
     }
 
     fn restore(&self, path: &Path) -> Result<()> {
-        self.recover_from_crash_marker(path).map(|_| ())
+        let _operation = MUTE_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        restore_with(&CoreAudioBackend, path)
     }
 
     fn recover_from_crash_marker(&self, path: &Path) -> Result<bool> {
@@ -1009,5 +1027,41 @@ mod tests {
         assert!(msg.contains("roll back mute crash marker"), "{msg}");
         assert_eq!(backend.devices.borrow()[&1].muted, Some(false));
         fs::remove_dir(&path).unwrap();
+    }
+
+    #[test]
+    fn reconnected_device_reports_pending_restore_and_cannot_masquerade_as_already_muted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mute.json");
+        let backend = FakeAudioBackend::with_device("bt-headset", Some(false), None);
+
+        assert_eq!(
+            mute_for_dictation_with(&backend, &path).unwrap(),
+            MuteOutcome::Muted
+        );
+        backend.devices.borrow_mut().get_mut(&1).unwrap().connected = false;
+        let err = restore_with(&backend, &path).unwrap_err();
+        assert_eq!(err.code(), "dictation_mute_recovery_pending");
+        assert!(MarkerJournal::read(&path).unwrap().is_some());
+
+        // Reconnect while still muted: must refuse with AlreadyExists until recovered.
+        backend.devices.borrow_mut().get_mut(&1).unwrap().connected = true;
+        assert!(matches!(
+            mute_for_dictation_with(&backend, &path),
+            Err(Error::AlreadyExists(_))
+        ));
+
+        restore_with(&backend, &path).unwrap();
+        assert!(!path.exists());
+        assert_eq!(backend.devices.borrow()[&1].muted, Some(false));
+
+        // Manually muted device without a journal entry stays muted and untouched on restore.
+        backend.devices.borrow_mut().get_mut(&1).unwrap().muted = Some(true);
+        assert_eq!(
+            mute_for_dictation_with(&backend, &path).unwrap(),
+            MuteOutcome::AlreadyMuted
+        );
+        restore_with(&backend, &path).unwrap();
+        assert_eq!(backend.devices.borrow()[&1].muted, Some(true));
     }
 }
