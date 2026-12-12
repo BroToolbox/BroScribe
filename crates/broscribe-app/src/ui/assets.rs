@@ -21,8 +21,9 @@ pub const STATUS_ATTENTION: &str = "brand/status-attention.svg";
 pub const STATUS_PENDING: &str = "brand/status-pending.svg";
 pub const STATUS_PAUSED: &str = "brand/status-paused.svg";
 pub const VISOR_SMILE: &str = "brand/visor-smile.svg";
+pub const VISOR_SMILE_WIDE: &str = "brand/visor-smile-wide.svg";
 
-const BRAND: [(&str, &[u8]); 10] = [
+const BRAND: [(&str, &[u8]); 11] = [
     (
         MASCOT_HERO,
         include_bytes!("../../assets/brand/mascot-hero.svg"),
@@ -60,6 +61,10 @@ const BRAND: [(&str, &[u8]); 10] = [
         VISOR_SMILE,
         include_bytes!("../../assets/brand/visor-smile.svg"),
     ),
+    (
+        VISOR_SMILE_WIDE,
+        include_bytes!("../../assets/brand/visor-smile-wide.svg"),
+    ),
 ];
 
 /// The app's reverse-DNS identity. Linux desktops match a window to its
@@ -67,27 +72,45 @@ const BRAND: [(&str, &[u8]); 10] = [
 /// the Windows notification identity.
 pub const APP_ID: &str = "org.broscribe.BroScribe";
 
-/// The app icon at 128 px, for X11 window managers (GPUI sets a window
+/// The app icons at 128 px, for X11 window managers (GPUI sets a window
 /// icon on X11 only; macOS and Windows take the bundle's and the
 /// executable's icon).
-const WINDOW_ICON: &[u8] = include_bytes!("../../assets/brand/linux/window-icon.png");
+const WINDOW_ICON_LIGHT: &[u8] = include_bytes!("../../assets/brand/linux/window-icon.png");
+const WINDOW_ICON_DARK: &[u8] = include_bytes!("../../assets/brand/linux/window-icon-dark.png");
 
-fn window_icon() -> Option<Arc<image::RgbaImage>> {
-    static ICON: LazyLock<Option<Arc<image::RgbaImage>>> = LazyLock::new(|| {
-        image::load_from_memory_with_format(WINDOW_ICON, image::ImageFormat::Png)
-            .ok()
-            .map(|icon| Arc::new(icon.into_rgba8()))
-    });
-    ICON.clone()
+fn decode_window_icon(bytes: &'static [u8]) -> Option<Arc<image::RgbaImage>> {
+    image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
+        .ok()
+        .map(|icon| Arc::new(icon.into_rgba8()))
 }
 
-/// The options every BroScribe window starts from: its identity and icon.
-pub fn window_options() -> WindowOptions {
+fn window_icon(dark: bool) -> Option<Arc<image::RgbaImage>> {
+    static LIGHT_ICON: LazyLock<Option<Arc<image::RgbaImage>>> =
+        LazyLock::new(|| decode_window_icon(WINDOW_ICON_LIGHT));
+    static DARK_ICON: LazyLock<Option<Arc<image::RgbaImage>>> =
+        LazyLock::new(|| decode_window_icon(WINDOW_ICON_DARK));
+    if dark {
+        DARK_ICON.clone()
+    } else {
+        LIGHT_ICON.clone()
+    }
+}
+
+/// The options every BroScribe window starts from, choosing the theme-matched icon.
+pub fn window_options_for_dark(dark: bool) -> WindowOptions {
     WindowOptions {
         app_id: Some(APP_ID.into()),
-        icon: window_icon(),
+        icon: window_icon(dark),
         ..Default::default()
     }
+}
+
+/// The options every BroScribe window starts from: its identity and theme-matched icon.
+pub fn window_options(cx: &gpui::App) -> WindowOptions {
+    let dark = cx
+        .try_global::<gpui::component::Theme>()
+        .is_some_and(|theme| theme.mode.is_dark());
+    window_options_for_dark(dark)
 }
 
 gpui::assets::icon_assets!(
@@ -173,13 +196,20 @@ mod tests {
 
     #[test]
     fn every_window_carries_the_app_identity_and_icon() {
-        let options = window_options();
-        assert_eq!(options.app_id.as_deref(), Some(APP_ID));
-        let icon = options.icon.expect("the window icon decodes");
-        assert_eq!(icon.dimensions(), (128, 128));
+        let light_options = window_options_for_dark(false);
+        let dark_options = window_options_for_dark(true);
+        assert_eq!(light_options.app_id.as_deref(), Some(APP_ID));
+        assert_eq!(dark_options.app_id.as_deref(), Some(APP_ID));
+        let light = light_options.icon.expect("the light window icon decodes");
+        let dark = dark_options.icon.expect("the dark window icon decodes");
+        assert_eq!(light.dimensions(), (128, 128));
+        assert_eq!(dark.dimensions(), (128, 128));
         // The tile's rounded corner is transparent, its middle opaque.
-        assert_eq!(icon.get_pixel(0, 0)[3], 0);
-        assert_eq!(icon.get_pixel(64, 64)[3], 255);
+        assert_eq!(light.get_pixel(0, 0)[3], 0);
+        assert_eq!(dark.get_pixel(0, 0)[3], 0);
+        assert_eq!(light.get_pixel(64, 64)[3], 255);
+        assert_eq!(dark.get_pixel(64, 64)[3], 255);
+        assert_ne!(light.get_pixel(64, 64), dark.get_pixel(64, 64));
     }
 
     #[test]

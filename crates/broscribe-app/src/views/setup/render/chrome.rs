@@ -78,9 +78,6 @@ impl SetupAssistant {
                 .flex_none()
                 .aria_selected(step == self.step)
                 .debug_selector(|| format!("setup-step-{}", step.id()))
-                .when(step == self.step, |row| {
-                    row.font_weight(FontWeight::SEMIBOLD)
-                })
                 .aria_label(self.step_name(step, cx))
                 .in_set(i, Step::DISPLAYED.len())
                 .min_h(kit::CONTROL_MD)
@@ -116,7 +113,7 @@ impl SetupAssistant {
                                     status.debug_selector(|| "setup-current-step-status".into())
                                 })
                                 .text_role(TextRole::Caption)
-                                .text_color(theme.muted_foreground)
+                                .text_color(kit::row_metadata_colour(step == self.step, cx))
                                 .child(self.step_download_percent(step, cx).map_or_else(
                                     || {
                                         if done {

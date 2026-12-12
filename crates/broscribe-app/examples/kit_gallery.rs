@@ -421,6 +421,73 @@ impl Gallery {
             .into_any_element()
     }
 
+    fn bro_faces(&self, cx: &Context<Self>) -> AnyElement {
+        let faces = [
+            (Face::Logo, "Logo", "App icon · Bro_ (<24px glyph)"),
+            (Face::Ready, "Idle", "Smile"),
+            (Face::Recording, "Recording", "Red dot while capturing"),
+            (Face::Dictating, "Dictating", "Red dot, listening"),
+            (Face::Paused, "Paused", "Flat line"),
+            (Face::Working, "Transcribing", "Bro_ on final pass"),
+            (Face::Saved, "Saved", "Wide smile"),
+            (Face::Failed, "Failed", "Red exclamation mark"),
+            (Face::Sleep, "Disconnected", "Closed eyes"),
+        ];
+        gallery_card("bro-faces", "Bro faces (48 / 24 / 20 px)", cx)
+            .child(
+                flow()
+                    .gap(SPACE_4)
+                    .items_start()
+                    .children(
+                        faces
+                            .into_iter()
+                            .enumerate()
+                            .map(|(index, (face, name, hint))| {
+                                let face_48 = bro_face(face, px(48.), true, cx);
+                                let face_24 = bro_face(face, px(24.), true, cx);
+                                let face_20 = bro_face(face, px(20.), true, cx);
+                                div()
+                                    .id(("bro-face-sample", index))
+                                    .w(rems(6.25))
+                                    .flex_none()
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .gap(SPACE_2)
+                                    .child(face_48)
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(SPACE_1)
+                                            .child(face_24)
+                                            .child(face_20),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .items_center()
+                                            .text_center()
+                                            .child(
+                                                div()
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_role(TextRole::Caption)
+                                                    .child(name),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_role(TextRole::Micro)
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(hint),
+                                            ),
+                                    )
+                            }),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn visors(&self, cx: &Context<Self>) -> AnyElement {
         let faces = [
             Face::Ready,
@@ -536,6 +603,7 @@ impl Render for Gallery {
                             .flex_col()
                             .gap(SPACE_4)
                             .p(SPACE_6)
+                            .child(self.bro_faces(cx))
                             .child(
                                 desk_card("notice-card", cx).child(notice_line(
                                     "gallery-notice",

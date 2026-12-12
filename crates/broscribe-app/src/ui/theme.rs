@@ -240,7 +240,7 @@ fn with_accent(base: &Rc<ThemeConfig>, preferences: DisplayPreferences) -> Rc<Th
     colors.table_active_border = Some(hex(accent.mark));
     // Text selection: the accent at the alpha the violet uses.
     colors.selection =
-        Some(format!("#{:06x}{}", accent.mark, if dark { "47" } else { "3d" }).into());
+        Some(format!("#{:06x}{}", accent.mark, if dark { "40" } else { "29" }).into());
     Rc::new(config)
 }
 
@@ -521,7 +521,7 @@ mod tests {
             // Multicolor: no accent.
             assert!(apply_display_preferences(DisplayPreferences::default(), cx));
             assert_eq!(cx.theme().ring, violet);
-            assert_eq!(super::super::brand::brand(cx).selection_mark, violet);
+            assert_eq!(super::super::brand::brand(cx).selection_mark, violet_button);
         });
     }
 
@@ -682,24 +682,51 @@ mod tests {
             };
 
             // Text on every ground it is set on: the desk (background, title
-            // bar), cards, the sidebar, menus and quiet fills.
-            for text in ["foreground", "muted.foreground"] {
-                for ground in [
-                    "background",
-                    "group_box.background",
-                    "sidebar.background",
-                    "sidebar.accent.background",
-                    "popover.background",
-                    "muted.background",
-                    "title_bar.background",
-                ] {
-                    check(
-                        format!("{text} on {ground}"),
-                        contrast(of(text), of(ground)),
-                        TEXT,
-                    );
-                }
+            // bar), cards, the sidebar, menus and quiet fills. Selected
+            // sidebar rows use `sidebar.accent.foreground` (`selected-foreground`),
+            // not `muted.foreground`.
+            for ground in [
+                "background",
+                "group_box.background",
+                "sidebar.background",
+                "sidebar.accent.background",
+                "popover.background",
+                "muted.background",
+                "title_bar.background",
+            ] {
+                check(
+                    format!("foreground on {ground}"),
+                    contrast(of("foreground"), of(ground)),
+                    TEXT,
+                );
             }
+            for ground in [
+                "background",
+                "group_box.background",
+                "sidebar.background",
+                "popover.background",
+                "muted.background",
+                "title_bar.background",
+            ] {
+                check(
+                    format!("muted.foreground on {ground}"),
+                    contrast(of("muted.foreground"), of(ground)),
+                    TEXT,
+                );
+            }
+            check(
+                "sidebar.accent.foreground on sidebar.accent.background".into(),
+                contrast(
+                    of("sidebar.accent.foreground"),
+                    of("sidebar.accent.background"),
+                ),
+                TEXT,
+            );
+            check(
+                "tab.active.foreground on tab.active.background".into(),
+                contrast(of("tab.active.foreground"), of("tab.active.background")),
+                TEXT,
+            );
             // A selected row: its text, and the violet bar and focused edge
             // that mark it beyond its tint.
             check(

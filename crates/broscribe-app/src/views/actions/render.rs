@@ -182,6 +182,7 @@ impl ActionsView {
                 bar.child(caption_link(
                     "actions-clear",
                     "Clear filters",
+                    false,
                     cx,
                     Self::clear,
                 ))
@@ -209,11 +210,13 @@ impl ActionsView {
                                     "From meeting summaries · {}",
                                     count_words(meetings, "meeting")
                                 ),
+                                false,
                                 cx,
                             ))
                             .child(caption_link(
                                 "actions-source-settings",
                                 "Summary settings",
+                                false,
                                 cx,
                                 Self::summary_settings,
                             )),
@@ -365,6 +368,7 @@ impl ActionsView {
                     .child(metadata(
                         ("action-group-count", index),
                         count.to_string(),
+                        false,
                         cx,
                     ))
                     .into_any_element()
@@ -394,6 +398,7 @@ impl ActionsView {
                     .child(metadata(
                         ("decision-meeting-date", item),
                         local_date(&decision.started_at),
+                        false,
                         cx,
                     ))
                     .into_any_element()
@@ -451,9 +456,9 @@ impl ActionsView {
                 #[cfg(test)]
                 let base = base.test_support();
                 let inset = if matches!(row, Row::Action(_)) {
-                    base.children(self.action_contents(item, pane, cx))
+                    base.children(self.action_contents(item, pane, selected, cx))
                 } else {
-                    base.children(self.decision_contents(item, pane, cx))
+                    base.children(self.decision_contents(item, pane, selected, cx))
                 };
                 div()
                     .when(last, |group| group.pb(kit::SPACE_3))
@@ -646,7 +651,13 @@ impl ActionsView {
             })
     }
 
-    fn action_contents(&self, index: usize, pane: Pane, cx: &Context<Self>) -> [AnyElement; 2] {
+    fn action_contents(
+        &self,
+        index: usize,
+        pane: Pane,
+        selected: bool,
+        cx: &Context<Self>,
+    ) -> [AnyElement; 2] {
         let results = self.results.as_ref().expect("populated rows");
         let item = &results.actions[index];
         let status = status_label(item.status);
@@ -674,7 +685,9 @@ impl ActionsView {
                     .whitespace_normal()
                     .min_w_0()
                     .when(done, |title| {
-                        title.line_through().text_color(cx.theme().muted_foreground)
+                        title
+                            .line_through()
+                            .text_color(kit::row_metadata_colour(selected, cx))
                     }),
             );
         let overdue = data::group(item, results.today) == Group::Overdue;
@@ -691,9 +704,13 @@ impl ActionsView {
         );
         let due_id = ("action-item-due", index);
         let due = if overdue {
-            kit::flag(due_id, FlagKind::Attention, due, cx)
+            kit::selected_flag(due_id, FlagKind::Attention, due, selected, cx).into_any_element()
         } else {
             kit::state_badge(due_id, BadgeTone::Quiet, due, cx)
+                .when(selected, |badge| {
+                    badge.text_color(kit::row_metadata_colour(true, cx))
+                })
+                .into_any_element()
         };
         let facts = div()
             .flex()
@@ -708,6 +725,7 @@ impl ActionsView {
                 item.owner_person_id.as_ref(),
                 item.owner.as_deref(),
                 "No owner",
+                selected,
                 cx,
             ))
             .child(due)
@@ -725,6 +743,7 @@ impl ActionsView {
                 facts.child(metadata(
                     ("action-item-stale", index),
                     "Kept from an earlier summary",
+                    selected,
                     cx,
                 ))
             })
@@ -732,6 +751,7 @@ impl ActionsView {
                 facts.child(metadata(
                     ("action-item-summary-stale", index),
                     "Summary predates transcript changes",
+                    selected,
                     cx,
                 ))
             })
@@ -756,12 +776,19 @@ impl ActionsView {
                 pane,
                 data::meeting_title(item.meeting_title.as_deref()).to_owned(),
                 None,
+                selected,
                 cx,
             ));
         [title.into_any_element(), facts.into_any_element()]
     }
 
-    fn decision_contents(&self, index: usize, pane: Pane, cx: &Context<Self>) -> [AnyElement; 2] {
+    fn decision_contents(
+        &self,
+        index: usize,
+        pane: Pane,
+        selected: bool,
+        cx: &Context<Self>,
+    ) -> [AnyElement; 2] {
         let decision = &self.results.as_ref().expect("populated rows").decisions[index];
         let text = text_line(("decision-text", index), Role::Label, decision.text.clone())
             .text_role(TextRole::Body)
@@ -791,6 +818,7 @@ impl ActionsView {
                 decision.by_person_id.as_ref(),
                 decision.by.as_deref(),
                 "Speaker unknown",
+                selected,
                 cx,
             ))
             .child(metadata(
@@ -800,16 +828,18 @@ impl ActionsView {
                 } else {
                     decision.topics.join(" · ")
                 },
+                selected,
                 cx,
             ))
             .when(decision.enrichment_stale, |facts| {
                 facts.child(metadata(
                     ("decision-stale", index),
                     "Summary predates transcript changes",
+                    selected,
                     cx,
                 ))
             })
-            .child(self.source_link(Row::Decision(index), pane, source, spoken, cx));
+            .child(self.source_link(Row::Decision(index), pane, source, spoken, selected, cx));
         [text.into_any_element(), facts.into_any_element()]
     }
 
@@ -819,6 +849,7 @@ impl ActionsView {
         person: Option<&PersonId>,
         label: Option<&str>,
         missing: &'static str,
+        selected: bool,
         cx: &Context<Self>,
     ) -> AnyElement {
         let catalog = &self.results.as_ref().expect("populated rows").catalog;
@@ -849,7 +880,7 @@ impl ActionsView {
                 .child(div().min_w_0().whitespace_normal().child(name))
                 .into_any_element()
         } else {
-            metadata(id, label.unwrap_or(missing), cx).into_any_element()
+            metadata(id, label.unwrap_or(missing), selected, cx).into_any_element()
         }
     }
 
@@ -859,6 +890,7 @@ impl ActionsView {
         pane: Pane,
         title: String,
         spoken: Option<String>,
+        selected: bool,
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let source = self.row_source(&row).expect("source link is on an item");
@@ -874,7 +906,7 @@ impl ActionsView {
                 data::meeting_title(decision.meeting_title.as_deref())
             )
         });
-        caption_link((label, index), title, cx, move |this, _, cx| {
+        caption_link((label, index), title, selected, cx, move |this, _, cx| {
             this.open_source(source.clone(), pane, cx);
         })
         .when_some(open_name, |link, name| link.accessibility_label(name))
@@ -890,6 +922,7 @@ fn count_words(count: usize, noun: &str) -> String {
 fn caption_link(
     id: impl Into<gpui::ElementId>,
     title: impl Into<gpui::SharedString>,
+    selected: bool,
     cx: &Context<ActionsView>,
     action: impl Fn(&mut ActionsView, &mut Window, &mut Context<ActionsView>) + 'static,
 ) -> crate::ui::kit::Button {
@@ -906,17 +939,18 @@ fn caption_link(
     )
     .min_h(kit::SPACE_4)
     .py(kit::SPACE_HALF)
-    .text_color(cx.theme().muted_foreground)
+    .text_color(kit::row_metadata_colour(selected, cx))
 }
 
 fn metadata(
     id: impl Into<gpui::ElementId>,
     value: impl Into<gpui::SharedString>,
+    selected: bool,
     cx: &gpui::App,
 ) -> gpui::Stateful<gpui::Div> {
     text_line(id, Role::Label, value)
         .text_role(TextRole::Caption)
-        .text_color(cx.theme().muted_foreground)
+        .text_color(kit::row_metadata_colour(selected, cx))
         .whitespace_normal()
         .max_w_full()
 }
