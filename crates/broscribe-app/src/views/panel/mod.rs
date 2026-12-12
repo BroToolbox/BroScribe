@@ -10570,6 +10570,24 @@ mod tests {
             tree.read(tree.find("visor-state")),
             ("Status", "Saved · 2 names to review")
         );
+        harness.act(cx, |view, _, cx| {
+            view.compact = true;
+            cx.notify();
+        });
+        let compact = cx
+            .update_window(harness.window.into(), |_, window, cx| {
+                crate::ui::a11y_tree::draw_and_read(window, cx)
+            })
+            .unwrap();
+        assert_eq!(
+            compact.read(compact.find("visor-state")),
+            ("Status", "Saved · 2 names to review"),
+            "the compact pill says what needs review too"
+        );
+        harness.act(cx, |view, _, cx| {
+            view.compact = false;
+            cx.notify();
+        });
         for (id, words) in [
             ("visor-open", "Open meeting Untitled meeting"),
             ("open-meeting-m-synthetic", "Open meeting Untitled meeting"),

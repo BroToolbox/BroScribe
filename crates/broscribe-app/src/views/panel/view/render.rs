@@ -2735,7 +2735,12 @@ impl RecordingPanel {
                         .into_any_element(),
                     );
                 }
-                (kit::Face::Saved, "Saved".into(), false, action)
+                (
+                    kit::Face::Saved,
+                    saved_words(self.live_reviews(&saved.meeting_id).unwrap_or(0)),
+                    false,
+                    action,
+                )
             } else if let Some(stopped) = stopped {
                 use StoppedRecordingState::*;
                 let (face, words, busy) = match &stopped.state {
