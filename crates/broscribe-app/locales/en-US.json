@@ -727,5 +727,13 @@
   "settings.agent.confirm.stays": "Saved meetings, recordings, and queued jobs.",
   "settings.agent.confirm.caveat": "BroScribe Agent checks for active recording and processing before it stops.",
   "select.search_language_placeholder": "Type a language name or code, such as nl or ja",
-  "select.search_placeholder": "Search…"
+  "select.search_placeholder": "Search…",
+  "record.error.start": "Couldn't start recording.",
+  "record.refusal.disk_low": "The disk is almost full: recording needs {mb} MB free and room for {minutes} minutes. Free some space, then try again.",
+  "record.refusal.busy_setup": "The setup assistant is using the microphone for a test. Finish or cancel the test, then try again.",
+  "record.refusal.busy_agent": "BroScribe Agent is still getting ready. Try again in a moment.",
+  "record.refusal.admission_damaged": "BroScribe can't read its update record, so recording stays off until it's repaired.",
+  "record.refusal.shutting_down": "BroScribe Agent is restarting. Try again in a moment.",
+  "record.refusal.microphone_privacy": "Allow microphone access in Settings › Privacy & security › Microphone, then try again.",
+  "record.refusal.device_failed": "The microphone or audio output didn't start. Check the devices in Recording settings, then try again."
 }

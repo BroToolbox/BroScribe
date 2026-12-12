@@ -571,5 +571,13 @@
   "settings.agent.confirm.stays": "Reuniões salvas, gravações e tarefas na fila.",
   "settings.agent.confirm.caveat": "O BroScribe Agent verifica se há gravação ou processamento ativo antes de parar.",
   "select.search_language_placeholder": "Digite o nome ou código de um idioma, como nl ou ja",
-  "select.search_placeholder": "Pesquisar…"
+  "select.search_placeholder": "Pesquisar…",
+  "record.error.start": "Não foi possível iniciar a gravação.",
+  "record.refusal.disk_low": "O disco está quase cheio: a gravação precisa de {mb} MB livres e espaço para {minutes} minutos. Libere espaço e tente novamente.",
+  "record.refusal.busy_setup": "O assistente de configuração está usando o microfone para um teste. Conclua ou cancele o teste e tente novamente.",
+  "record.refusal.busy_agent": "O BroScribe Agent ainda está se preparando. Tente novamente em instantes.",
+  "record.refusal.admission_damaged": "O BroScribe não consegue ler o registro de atualização, então a gravação fica desativada até que ele seja reparado.",
+  "record.refusal.shutting_down": "O BroScribe Agent está reiniciando. Tente novamente em instantes.",
+  "record.refusal.microphone_privacy": "Permita o acesso ao microfone em Configurações › Privacidade e segurança › Microfone e tente novamente.",
+  "record.refusal.device_failed": "O microfone ou a saída de áudio não iniciou. Verifique os dispositivos nas configurações de Gravação e tente novamente."
 }

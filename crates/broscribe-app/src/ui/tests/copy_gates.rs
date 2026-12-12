@@ -764,6 +764,7 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
     LocalizedScope::WholeFile("views/settings/general.rs"),
     LocalizedScope::WholeFile("views/settings/window.rs"),
     LocalizedScope::WholeFile("ui/record_control.rs"),
+    LocalizedScope::Items("daemon.rs", &["StartRefusal::words_in"]),
     LocalizedScope::Items(
         "ui/chrome.rs",
         &["framed", "framed_panel", "WindowBar::render", "control"],

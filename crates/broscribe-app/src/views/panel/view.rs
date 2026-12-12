@@ -188,6 +188,7 @@ impl RecordingPanel {
             cx.observe_window_activation(window, |this, window, cx| {
                 crate::menu::window_activation_changed(cx);
                 if window.is_window_active() {
+                    crate::ui::reload_config(&this.state, cx);
                     this.daemon.read(cx).refresh_capture_access(cx);
                     this.agent.update(cx, |agent, cx| agent.refresh_service(cx));
                 }

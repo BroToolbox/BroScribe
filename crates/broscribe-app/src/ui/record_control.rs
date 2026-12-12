@@ -77,7 +77,7 @@ enum RecordControlFailure {
 impl RecordControlFailure {
     fn text(&self, locale: Locale) -> String {
         match self {
-            Self::StartRefusal(refusal) => refusal.words.clone(),
+            Self::StartRefusal(refusal) => refusal.words_in(locale),
             Self::Command { kind, cause } => {
                 failure_text(i18n::t_in(locale, kind.key()), cause, "")
             }
@@ -1223,5 +1223,82 @@ mod tests {
             cx.notify();
         });
         inspect(cx, "toolbar-saving-status", "Transcription · 42\u{00a0}%");
+    }
+
+    #[gpui::test]
+    fn record_control_start_refusal_localizes_and_relabels_live(cx: &mut TestAppContext) {
+        struct FailingStart;
+
+        impl Transport for FailingStart {
+            fn subscribe(&self) -> Result<Box<dyn EventStream>, IpcError> {
+                unreachable!("detached fake")
+            }
+
+            fn call(&self, call: Call) -> Result<Value, IpcError> {
+                if matches!(call, Call::RecordStart(_)) {
+                    Err(IpcError::new(IpcError::MICROPHONE_PRIVACY, ""))
+                } else {
+                    Ok(json!({}))
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = cx.new(|cx| {
+            AppState::new(
+                crate::test_support::app_init_fake(
+                    broscribe_platform::resolve_paths(&FakePaths::new(dir.path())).unwrap(),
+                    Config::default(),
+                    Library::open(dir.path().join("library")).unwrap(),
+                    |_, _| Ok(json!({"installed": false})),
+                ),
+                cx,
+            )
+        });
+        let daemon = cx.update(|cx| {
+            let daemon = DaemonClient::detached(Arc::new(FailingStart), cx);
+            daemon.update(cx, |daemon, cx| {
+                daemon.connected = true;
+                cx.notify();
+            });
+            daemon
+        });
+        let agent = cx.new(|cx| AgentStarter::new(state.clone(), daemon.clone(), cx));
+        state.update(cx, |state, cx| {
+            state.attach_daemon(daemon.clone(), cx);
+            state.attach_agent_starter(&agent);
+        });
+        cx.update(gpui::init);
+        let window = cx.add_window(|_, cx| RecordControl::new(state.clone(), cx));
+        let control = window.root(cx).unwrap();
+        let inspect = |cx: &mut TestAppContext, expected_contains: &str| {
+            VisualTestContext::from_window(window.into(), cx).update(|window, cx| {
+                let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                let text = &tree.nodes[tree.find("toolbar-record-status")].name;
+                assert!(text.contains(expected_contains), "{text:?}");
+            });
+        };
+
+        cx.update(|cx| i18n::apply_locale(Locale::FrFr, cx));
+        control.update(cx, |control, cx| {
+            control.request(Call::RecordStart(Default::default()), None, cx);
+        });
+        cx.run_until_parked();
+        inspect(
+            cx,
+            "Impossible de démarrer l’enregistrement. Autorisez l’accès au microphone",
+        );
+
+        cx.update(|cx| i18n::apply_locale(Locale::EnUs, cx));
+        inspect(
+            cx,
+            "Couldn't start recording. Allow microphone access in Settings › Privacy & security › Microphone",
+        );
+
+        cx.update(|cx| i18n::apply_locale(Locale::PtBr, cx));
+        inspect(
+            cx,
+            "Não foi possível iniciar a gravação. Permita o acesso ao microfone",
+        );
     }
 }

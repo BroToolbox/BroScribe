@@ -571,5 +571,13 @@
   "settings.agent.confirm.stays": "Réunions enregistrées, enregistrements et tâches en file d’attente.",
   "settings.agent.confirm.caveat": "BroScribe Agent vérifie qu’aucun enregistrement ni traitement n’est actif avant de s’arrêter.",
   "select.search_language_placeholder": "Saisissez le nom ou le code d’une langue, comme nl ou ja",
-  "select.search_placeholder": "Rechercher…"
+  "select.search_placeholder": "Rechercher…",
+  "record.error.start": "Impossible de démarrer l’enregistrement.",
+  "record.refusal.disk_low": "Le disque est presque plein\u00a0: l’enregistrement nécessite {mb}\u00a0Mo libres et de la place pour {minutes} minutes. Libérez de l’espace, puis réessayez.",
+  "record.refusal.busy_setup": "L’assistant de configuration utilise le microphone pour un test. Terminez ou annulez le test, puis réessayez.",
+  "record.refusal.busy_agent": "BroScribe Agent est encore en cours de préparation. Réessayez dans un instant.",
+  "record.refusal.admission_damaged": "BroScribe ne peut pas lire son registre de mise à jour\u00a0; l’enregistrement reste donc désactivé jusqu’à sa réparation.",
+  "record.refusal.shutting_down": "BroScribe Agent redémarre. Réessayez dans un instant.",
+  "record.refusal.microphone_privacy": "Autorisez l’accès au microphone dans Réglages › Confidentialité et sécurité › Microphone, puis réessayez.",
+  "record.refusal.device_failed": "Le microphone ou la sortie audio n’a pas démarré. Vérifiez les appareils dans les réglages d’Enregistrement, puis réessayez."
 }
