@@ -2396,12 +2396,12 @@ fn mcp_writes_share_cli_validation_and_persist_expected_changes() {
             ),
             (
                 "set_notification_settings",
-                json!({"calendar_lead":"5","sound":false}),
+                json!({"calendar_lead_minutes":5,"sound":false}),
                 vec![
                     "settings",
                     "notifications",
                     "set",
-                    "--calendar-lead",
+                    "--calendar-lead-minutes",
                     "5",
                     "--sound",
                     "false",

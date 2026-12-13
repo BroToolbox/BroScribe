@@ -311,7 +311,7 @@ fn notifications(ctx: &mut Ctx<'_>, action: Option<NotificationsCmd>) -> Result<
         Some(NotificationsCmd::Set(args)) => {
             let NotificationsSetArgs {
                 meeting_started_ask,
-                calendar_lead,
+                calendar_lead_minutes,
                 long_recording_reminder,
                 transcript_ready,
                 summary_ready,
@@ -330,7 +330,7 @@ fn notifications(ctx: &mut Ctx<'_>, action: Option<NotificationsCmd>) -> Result<
                 sound,
                 show_meeting_title,
             ];
-            if calendar_lead.is_none() && switches.iter().all(Option::is_none) {
+            if calendar_lead_minutes.is_none() && switches.iter().all(Option::is_none) {
                 return Err(Error::InvalidInput(
                     "Choose at least one notification setting to change.".into(),
                 ));
@@ -338,7 +338,7 @@ fn notifications(ctx: &mut Ctx<'_>, action: Option<NotificationsCmd>) -> Result<
             Config::update(ctx.data_dir(), |config| {
                 ctx.check_request_cancelled()?;
                 let n = &mut config.notifications;
-                if let Some(lead) = calendar_lead {
+                if let Some(lead) = calendar_lead_minutes {
                     n.set_calendar_lead_minutes(lead.minutes())?;
                 }
                 for (value, slot) in [
@@ -583,16 +583,20 @@ fn speaker_grouping(ctx: &mut Ctx<'_>, preset: Option<SpeakerGroupingCmd>) -> Re
     )
 }
 
-/// Library files by kind, from one walk that never follows links.
+/// Library files by kind, from one walk that never follows links,
+/// symlinks or Windows junctions (no cycles, no other volumes).
 #[derive(Debug, Default, PartialEq, Eq)]
 struct LibraryBreakdown {
     /// Every file under the library root (the pre-breakdown `library_bytes`).
     all_bytes: u64,
     audio_bytes: u64,
-    /// Meeting records, transcripts, notes and the index.
+    /// Meeting records, transcripts and notes inside the meeting folders
+    /// (`YYYY/MM/<meeting>`), and the index.
     transcripts_bytes: u64,
     /// Files of the models folder when it sits inside the library.
     nested_models_bytes: u64,
+    /// The models folder is inside the library: the walk counted it.
+    models_nested: bool,
 }
 
 impl LibraryBreakdown {
@@ -601,8 +605,8 @@ impl LibraryBreakdown {
         self.all_bytes.saturating_sub(self.nested_models_bytes)
     }
 
-    /// What is neither audio nor transcripts; the three always sum to
-    /// [`Self::library_total_bytes`].
+    /// What is neither audio nor transcripts (people records, the queue,
+    /// anything else); the three always sum to [`Self::library_total_bytes`].
     fn other_bytes(&self) -> u64 {
         self.library_total_bytes()
             .saturating_sub(self.audio_bytes)
@@ -616,39 +620,84 @@ const AUDIO_EXTENSIONS: &[&str] = &[
 ];
 const TRANSCRIPT_EXTENSIONS: &[&str] = &["csv", "json", "jsonl", "md", "srt", "txt", "vtt"];
 
+/// Where a folder sits in the library, inherited by everything below it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Area {
+    Root,
+    Index,
+    /// A year folder of meetings (`YYYY/MM/<meeting>`).
+    Meetings,
+    Models,
+    Other,
+}
+
+/// One walk of `root`. A file or folder that disappears during the walk
+/// is skipped; `cancelled` runs once per folder.
 fn library_breakdown(
     root: &std::path::Path,
     models: &std::path::Path,
-) -> std::io::Result<LibraryBreakdown> {
-    let index = root.join(broscribe_core::paths::INDEX_DIR);
+    cancelled: &mut dyn FnMut() -> Result<()>,
+) -> Result<LibraryBreakdown> {
+    // Normalized once; the walk descends from the normalized root, so each
+    // folder compares as is.
+    let root = broscribe_core::fsutil::stable_path(root);
+    let models = broscribe_core::fsutil::stable_path(models);
     let mut out = LibraryBreakdown::default();
-    let mut dirs = vec![(root.to_owned(), false, false)];
-    while let Some((dir, in_index, in_models)) = dirs.pop() {
-        for entry in std::fs::read_dir(&dir)? {
-            let entry = entry?;
-            let kind = entry.file_type()?;
+    let mut dirs = vec![(root.clone(), Area::Root)];
+    while let Some((dir, area)) = dirs.pop() {
+        cancelled()?;
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && dir != root => continue,
+            Err(e) => return Err(Error::io_at(&dir, e)),
+        };
+        for entry in entries {
+            let entry = entry.map_err(|e| Error::io_at(&dir, e))?;
             let path = entry.path();
-            if kind.is_dir() {
-                dirs.push((
-                    path.clone(),
-                    in_index || path == index,
-                    in_models || broscribe_platform::same_path(&path, models),
-                ));
+            // Never traverses a link: lstat on Unix, the entry's own
+            // attributes on Windows.
+            let meta = match entry.metadata() {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(Error::io_at(&path, e)),
+            };
+            if broscribe_platform::release_layout::is_reparse(&meta) {
                 continue;
             }
-            if !kind.is_file() {
+            if meta.is_dir() {
+                let child =
+                    if area == Area::Models || path == models {
+                        out.models_nested = true;
+                        Area::Models
+                    } else if area != Area::Root {
+                        area
+                    } else if entry.file_name() == broscribe_core::paths::INDEX_DIR {
+                        Area::Index
+                    } else if entry.file_name().to_str().is_some_and(|name| {
+                        name.len() == 4 && name.bytes().all(|b| b.is_ascii_digit())
+                    }) {
+                        Area::Meetings
+                    } else {
+                        Area::Other
+                    };
+                dirs.push((path, child));
                 continue;
             }
-            let bytes = entry.metadata()?.len();
+            if !meta.is_file() {
+                continue;
+            }
+            let bytes = meta.len();
             out.all_bytes = out.all_bytes.saturating_add(bytes);
             let extension = path
                 .extension()
                 .and_then(|e| e.to_str())
                 .map(str::to_ascii_lowercase)
                 .unwrap_or_default();
-            let slot = if in_models {
+            let slot = if area == Area::Models {
                 &mut out.nested_models_bytes
-            } else if in_index || TRANSCRIPT_EXTENSIONS.contains(&extension.as_str()) {
+            } else if area == Area::Index
+                || (area == Area::Meetings && TRANSCRIPT_EXTENSIONS.contains(&extension.as_str()))
+            {
                 &mut out.transcripts_bytes
             } else if AUDIO_EXTENSIONS.contains(&extension.as_str()) {
                 &mut out.audio_bytes
@@ -670,12 +719,16 @@ pub(super) fn disk_usage(ctx: &mut Ctx<'_>) -> Result<()> {
     let models = broscribe_models::ModelStore::new(ctx.data_dir())
         .root()
         .to_owned();
-    let breakdown =
-        library_breakdown(&path, &models).map_err(|e| broscribe_core::Error::io_at(&path, e))?;
-    let models_bytes = match broscribe_core::fsutil::directory_bytes(&models) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
-        Err(error) => return Err(broscribe_core::Error::io_at(&models, error)),
+    let breakdown = library_breakdown(&path, &models, &mut || ctx.check_request_cancelled())?;
+    // A models folder inside the library was counted by that walk.
+    let models_bytes = if breakdown.models_nested {
+        breakdown.nested_models_bytes
+    } else {
+        match broscribe_core::fsutil::directory_bytes(&models) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(error) => return Err(broscribe_core::Error::io_at(&models, error)),
+        }
     };
     let system = broscribe_platform_native::NativePlatform::system_info();
     let free_bytes = system.free_disk_bytes(&path)?;
@@ -989,24 +1042,52 @@ mod tests {
         write("2026/03/m-0000aa/meeting.json", 200);
         write("2026/03/m-0000aa/transcript.md", 30);
         write(".index/index.sqlite", 400);
+        // People records are not transcripts.
+        write("people/p-000001/person.md", 50);
+        write("people/p-000001/voiceprints.json", 60);
         write("people/p-000001/sample.bin", 7);
         write("models/synthetic/model.onnx", 5000);
         let models = root.join("models");
-        let breakdown = library_breakdown(&root, &models).unwrap();
-        assert_eq!(breakdown.all_bytes, 6647);
+        let never = &mut || Ok(());
+        let breakdown = library_breakdown(&root, &models, never).unwrap();
+        assert_eq!(breakdown.all_bytes, 6757);
         assert_eq!(breakdown.audio_bytes, 1010);
         assert_eq!(breakdown.transcripts_bytes, 630);
         assert_eq!(breakdown.nested_models_bytes, 5000);
-        assert_eq!(breakdown.library_total_bytes(), 1647);
-        assert_eq!(breakdown.other_bytes(), 7);
+        assert!(breakdown.models_nested);
+        assert_eq!(breakdown.library_total_bytes(), 1757);
+        assert_eq!(breakdown.other_bytes(), 117);
         assert_eq!(
             breakdown.audio_bytes + breakdown.transcripts_bytes + breakdown.other_bytes(),
             breakdown.library_total_bytes()
         );
         // Models elsewhere leave the library's own files whole.
-        let apart = library_breakdown(&root, &dir.path().join("models")).unwrap();
+        let apart = library_breakdown(&root, &dir.path().join("models"), never).unwrap();
         assert_eq!(apart.nested_models_bytes, 0);
-        assert_eq!(apart.other_bytes(), 5007);
+        assert!(!apart.models_nested);
+        assert_eq!(apart.other_bytes(), 5117);
         assert_eq!(broscribe_platform::same_volume(&root, &models), Some(true));
+
+        // A cancelled request stops the walk.
+        let cancelled = library_breakdown(&root, &models, &mut || {
+            Err(Error::InvalidInput("synthetic cancel".into()))
+        });
+        assert!(cancelled.is_err());
+    }
+
+    /// A link back into the library (or anywhere else) is never followed.
+    #[cfg(unix)]
+    #[test]
+    fn library_breakdown_never_follows_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("library");
+        std::fs::create_dir_all(root.join("2026/03")).unwrap();
+        std::fs::write(root.join("2026/03/meeting.json"), [0_u8; 10]).unwrap();
+        std::os::unix::fs::symlink(&root, root.join("2026/loop")).unwrap();
+        std::os::unix::fs::symlink(dir.path(), root.join("elsewhere")).unwrap();
+        let breakdown =
+            library_breakdown(&root, &dir.path().join("models"), &mut || Ok(())).unwrap();
+        assert_eq!(breakdown.all_bytes, 10);
+        assert_eq!(breakdown.transcripts_bytes, 10);
     }
 }

@@ -13,6 +13,7 @@
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
+use broscribe_core::config::NotificationsSettings;
 use broscribe_core::queue::{ENRICH_KIND, JobId, JobState, Queue, TEMPLATE_KIND, template_job_key};
 use broscribe_core::schema::Meeting;
 use broscribe_core::{Error, Library, MeetingId, Result};
@@ -310,9 +311,11 @@ pub fn notification(
     }
 }
 
-/// Where finished generations are announced ([`crate::notify::NotificationHost::post_local`]
-/// in the app; a recorder in tests).
-pub type NotificationSink = Rc<dyn Fn(NotificationRequest, &mut App)>;
+/// Where finished generations are announced
+/// ([`crate::notify::NotificationHost::generation_sink`] in the app; a
+/// recorder in tests). It runs inside an `AppState` update, so it gets the
+/// saved `[notifications]` switches instead of reading `AppState` again.
+pub type NotificationSink = Rc<dyn Fn(NotificationRequest, &NotificationsSettings, &mut App)>;
 
 /// The jobs the user started and not finished yet.
 #[derive(Default)]
@@ -580,7 +583,9 @@ mod tests {
         let posted: Posted = Rc::default();
         app.update(cx, |st, _| {
             let posted = posted.clone();
-            st.set_generation_sink(Rc::new(move |request, _| posted.borrow_mut().push(request)))
+            st.set_generation_sink(Rc::new(move |request, _, _| {
+                posted.borrow_mut().push(request)
+            }))
         });
         let got = run_summary(1, true, &app, &lib, &s, &posted, cx);
         assert_eq!(got.len(), 1, "{got:?}");
@@ -591,6 +596,58 @@ mod tests {
                 "Summary ready"
             )
         );
+    }
+
+    /// The app's own sink posts a finished generation through the
+    /// notification host while `AppState` is mid-update, without reading
+    /// `AppState` again (a nested GPUI borrow panics).
+    #[gpui::test]
+    fn finished_generations_reach_the_notification_host(cx: &mut TestAppContext) {
+        struct NoCalls;
+        impl crate::daemon::Transport for NoCalls {
+            fn subscribe(
+                &self,
+            ) -> std::result::Result<Box<dyn crate::daemon::EventStream>, broscribe_ipc::IpcError>
+            {
+                unreachable!("detached client")
+            }
+            fn call(
+                &self,
+                _: broscribe_ipc::Call,
+            ) -> std::result::Result<serde_json::Value, broscribe_ipc::IpcError> {
+                panic!("a local notice never calls the agent")
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (app, lib, s) =
+            fixtures::state_with_cli(cx, dir.path(), dir.path().join("no-such-cli"));
+        let notifier = broscribe_platform::fakes::FakeNotifier::default();
+        *notifier.delivery.lock().unwrap() =
+            Some(broscribe_platform::system::NotificationDelivery::Delivered);
+        let host = cx.update(|cx| {
+            let daemon = crate::daemon::DaemonClient::detached(std::sync::Arc::new(NoCalls), cx);
+            crate::notify::NotificationHost::attach(
+                daemon,
+                Box::new(notifier.clone()),
+                dir.path().into(),
+                cx,
+            )
+        });
+        host.update(cx, |host, _| host.follow_meeting_focus(&app));
+        app.update(cx, |st, cx| {
+            let mut config = st.config().clone();
+            config.notifications.sound = false;
+            config.notifications.show_meeting_title = false;
+            st.set_config(config, cx);
+            st.attach_notifications(&host);
+            st.set_generation_sink(crate::notify::NotificationHost::generation_sink(&host));
+        });
+        let unused: Posted = Rc::default();
+        assert!(run_summary(1, false, &app, &lib, &s, &unused, cx).is_empty());
+        let posted = notifier.actions.lock().unwrap().clone();
+        assert_eq!(posted.len(), 1, "{posted:?}");
+        assert!(posted[0].id.starts_with("generation-"));
+        assert!(!posted[0].sound, "the switches came with the request");
     }
 
     fn activate(window: WindowHandle<MeetingView>, cx: &mut TestAppContext) {
@@ -609,7 +666,9 @@ mod tests {
         let posted: Posted = Rc::default();
         app.update(cx, |st, _| {
             let posted = posted.clone();
-            st.set_generation_sink(Rc::new(move |request, _| posted.borrow_mut().push(request)))
+            st.set_generation_sink(Rc::new(move |request, _, _| {
+                posted.borrow_mut().push(request)
+            }))
         });
         let id = s.meeting.clone();
         app.update(cx, |st, cx| st.open_meeting(id.clone(), cx));

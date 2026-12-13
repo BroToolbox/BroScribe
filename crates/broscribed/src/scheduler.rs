@@ -1145,8 +1145,7 @@ mod tests {
         );
     }
 
-    /// A merged group is one speaker in the meeting: it counts once, by its
-    /// kept speaker's name, and is dismissed only while all of it is.
+    /// `show_meeting_title` off replaces the title before the notice exists.
     #[test]
     fn hidden_titles_never_reach_the_final_transcript_notice() {
         let meeting = meeting_with(Some("Synthetic secret sync"), &[unnamed]);
@@ -1155,6 +1154,8 @@ mod tests {
         assert!(!format!("{notice:?}").contains("secret"));
     }
 
+    /// A merged group is one speaker in the meeting: it counts once, by its
+    /// kept speaker's name, and is dismissed only while all of it is.
     #[test]
     fn final_transcript_notification_counts_a_merged_group_once() {
         let grouped = |speakers: &[fn(&mut schema::Speaker)]| {

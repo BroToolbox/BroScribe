@@ -17,7 +17,10 @@ use std::time::{Duration, Instant};
 use broscribe_core::calendar::EventRecordingPolicy;
 use broscribe_core::config::{Config, LONG_RECORDING_S, NotificationsSettings};
 use broscribe_integrations::CalendarEvent;
-use broscribe_ipc::{Event, IpcError, NotificationButton, NotificationRequest, RecordStartParams};
+use broscribe_ipc::{
+    Event, IpcError, NotificationButton, NotificationRequest, RecordStartParams, RecordingStatus,
+    SessionStatus,
+};
 use chrono::{DateTime, Local, NaiveDate, TimeDelta, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -40,8 +43,10 @@ const DIGEST_HOUR: u32 = 9;
 /// A digest with nothing to report is checked again after this long.
 const DIGEST_RECHECK: Duration = Duration::from_secs(60 * 60);
 /// The low-disk warning re-arms once free space is this far above the
-/// capture warning threshold (hysteresis against flapping).
+/// capture warning threshold (hysteresis against flapping)...
 const DISK_REARM_BYTES: u64 = 256 * 1024 * 1024;
+/// ...and the journal headroom this far above its warning threshold.
+const DISK_REARM_HEADROOM_S: f64 = 10.0 * 60.0;
 /// Prefix of calendar reminder notification IDs.
 pub const CALENDAR_REMINDER_PREFIX: &str = "calendar-reminder-";
 
@@ -53,12 +58,22 @@ pub(crate) struct Watermarks {
     calendar: BTreeMap<String, DateTime<Utc>>,
     /// Recording sessions that got the long-recording reminder, oldest first.
     long_recording: VecDeque<String>,
-    /// The recording session whose low-disk warning fired and has not
-    /// re-armed.
-    disk_low: Option<String>,
+    /// The low-disk warnings of the latest recording session that had one.
+    disk_low: Option<DiskLow>,
     /// Local dates the digests fired on.
     voices_on: Option<NaiveDate>,
     actions_on: Option<NaiveDate>,
+}
+
+/// A recording session's low-disk crossings: each one is its own
+/// notification ID, so a warning after recovery is never taken for a
+/// replay of the first.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct DiskLow {
+    session: String,
+    crossings: u32,
+    /// The last crossing's warning fired and free space has not recovered.
+    fired: bool,
 }
 
 /// The scheduler's state: persisted watermarks plus in-memory throttles.
@@ -140,8 +155,16 @@ pub(crate) async fn run(s: Arc<Shared>, every: Duration) {
 /// Withdraws calendar reminders that expired or that a recording made moot.
 fn withdraw_stale(s: &Shared, now: DateTime<Utc>) {
     let capturing = s.capturing();
-    let stale = s.retain_calendar_reminders(|reminder| !capturing && now < reminder.expires_at);
-    for id in stale {
+    withdraw(s, |reminder| capturing || now >= reminder.expires_at);
+}
+
+/// Withdraws every waiting calendar reminder: a recording just started.
+pub(crate) fn withdraw_all(s: &Shared) {
+    withdraw(s, |_| true);
+}
+
+fn withdraw(s: &Shared, mut stale: impl FnMut(&CalendarReminder) -> bool) {
+    for id in s.retain_calendar_reminders(|reminder| !stale(reminder)) {
         s.bus.publish(Event::NotificationDismissed { id });
     }
 }
@@ -245,7 +268,19 @@ fn calendar(s: &Shared, settings: &NotificationsSettings, now: DateTime<Utc>) {
             )
         });
         let notice = calendar_notice(&reminder, lead, app_name.as_deref(), settings, now);
-        s.remind_calendar(notice, reminder);
+        let hidden = NotificationsSettings {
+            show_meeting_title: false,
+            ..settings.clone()
+        };
+        let untitled = Some(calendar_notice(
+            &reminder,
+            lead,
+            app_name.as_deref(),
+            &hidden,
+            now,
+        ))
+        .filter(|untitled| *untitled != notice);
+        s.remind_calendar(notice, untitled, reminder);
     }
 }
 
@@ -256,11 +291,30 @@ fn never_records(s: &Shared, due: &Due<'_>) -> bool {
         Ok(Some(EventRecordingPolicy::Never)) | Err(_) => return true,
         Ok(_) => {}
     }
-    due.event.app.as_deref().is_some_and(|app| {
+    app_off(s, due.event.app.as_deref())
+}
+
+/// The meeting app is set to "Don't record".
+fn app_off(s: &Shared, app: Option<&str>) -> bool {
+    app.is_some_and(|app| {
         lock(&s.detector)
             .as_ref()
             .and_then(|detector| detector.configured_policy(app))
             == Some(broscribe_detect::Policy::Off)
+    })
+}
+
+/// The reminder's occurrence as the calendar cache has it now: same
+/// occurrence, same start. A cancelled occurrence has left the cache; a moved
+/// one starts elsewhere.
+fn current_occurrence<'a>(
+    events: &'a [CalendarEvent],
+    reminder: &CalendarReminder,
+) -> Option<&'a CalendarEvent> {
+    events.iter().find(|event| {
+        event.start == reminder.start
+            && event.end > event.start
+            && event.recording_policy_id().as_deref() == Some(reminder.event_id.as_str())
     })
 }
 
@@ -312,9 +366,10 @@ fn calendar_notice(
 
 /// Checks a Record answer to `reminder` again and gives the start it makes.
 /// A reminder of another profile or library, an expired one, one answered
-/// while something records or starts, or one whose occurrence is now "Don't
+/// while something records or starts, one whose occurrence was cancelled or
+/// moved in the calendar cache, or one whose occurrence or app is now "Don't
 /// record" starts nothing. Install and maintenance holds are checked by the
-/// start itself.
+/// start itself. Reads the calendar cache: call it off the async runtime.
 pub(crate) fn admit_reminder_start(
     s: &Shared,
     reminder: &CalendarReminder,
@@ -355,25 +410,45 @@ pub(crate) fn admit_reminder_start(
             ));
         }
     }
+    let read = crate::integrations::cached_calendars(s, false)
+        .map_err(|_| {
+            IpcError::new(
+                "calendar_unavailable",
+                "BroScribe couldn't check this meeting in your calendar. Start the recording yourself.",
+            )
+        })?
+        .0;
+    let Some(event) = current_occurrence(&read.cache.events, reminder) else {
+        return Err(IpcError::new(
+            "event_changed",
+            "This meeting was cancelled or moved. Start the recording yourself.",
+        ));
+    };
+    if app_off(s, event.app.as_deref()) {
+        return Err(IpcError::new(
+            "app_not_recorded",
+            "This meeting's app is set to Don’t record. Start the recording yourself.",
+        ));
+    }
     Ok(RecordStartParams {
         title: reminder.title.clone(),
-        app: reminder.app.clone(),
+        app: event.app.clone(),
         // A calendar title, not one the user typed.
         title_detected: reminder.title.is_some(),
         ..Default::default()
     })
 }
 
-/// The reminder once a recording's time (pauses excluded) passes
+/// The reminder once a running recording's time (pauses excluded) passes
 /// [`LONG_RECORDING_S`], once per recording session.
 fn long_recording(s: &Shared, settings: &NotificationsSettings) {
     if !settings.long_recording_reminder {
         return;
     }
-    let Some((session, elapsed_s)) = s.recording_elapsed() else {
+    let Some((session, status)) = s.recording_status() else {
         return;
     };
-    if elapsed_s < LONG_RECORDING_S {
+    if !long_recording_due(&status) {
         return;
     }
     let mut reminders = lock(&s.reminders);
@@ -387,6 +462,11 @@ fn long_recording(s: &Shared, settings: &NotificationsSettings) {
     reminders.save();
     drop(reminders);
     s.notify(long_recording_notice(&session));
+}
+
+/// A paused recording is not "still recording".
+fn long_recording_due(status: &SessionStatus) -> bool {
+    status.status == RecordingStatus::Recording && status.elapsed_s >= LONG_RECORDING_S
 }
 
 fn long_recording_notice(session: &str) -> NotificationRequest {
@@ -405,31 +485,83 @@ fn long_recording_notice(session: &str) -> NotificationRequest {
 /// The capture engine warned of low disk for `session`: always notifies,
 /// once per crossing; the next one waits until free space recovered
 /// ([`rearm_disk`]) or another recording starts.
-pub(crate) fn disk_low(s: &Shared, session: &str, notice: NotificationRequest) {
+pub(crate) fn disk_low(s: &Shared, session: &str, free_bytes: u64, headroom_s: f64) {
     let mut reminders = lock(&s.reminders);
-    if reminders.marks.disk_low.as_deref() == Some(session) {
-        return;
-    }
-    reminders.marks.disk_low = Some(session.to_owned());
-    reminders.save();
-    drop(reminders);
-    s.notify(notice);
-}
-
-/// Re-arms the low-disk warning once free space is back above the capture
-/// warning threshold plus [`DISK_REARM_BYTES`].
-fn rearm_disk(s: &Shared) {
-    let rearm = broscribe_capture::disk::DiskGuard::default().warn_free_bytes + DISK_REARM_BYTES;
-    let Some((session, _)) = s
-        .recording_disk()
-        .filter(|(_, disk)| disk.level == broscribe_ipc::DiskLevel::Ok && disk.free_bytes >= rearm)
-    else {
+    let Some(crossing) = cross_disk(&mut reminders.marks, session) else {
         return;
     };
+    reminders.save();
+    drop(reminders);
+    s.notify(disk_low_notice(session, crossing, free_bytes, headroom_s));
+}
+
+/// Records a low-disk crossing of `session`; its number, or `None` while
+/// the last one has not re-armed.
+fn cross_disk(marks: &mut Watermarks, session: &str) -> Option<u32> {
+    let crossings = match &marks.disk_low {
+        Some(low) if low.session == session && low.fired => return None,
+        Some(low) if low.session == session => low.crossings + 1,
+        _ => 1,
+    };
+    marks.disk_low = Some(DiskLow {
+        session: session.to_owned(),
+        crossings,
+        fired: true,
+    });
+    Some(crossings)
+}
+
+/// Re-arms the low-disk warning once the recording's disk is back above
+/// the capture guard's warning thresholds plus the hysteresis margins.
+fn rearm_disk(s: &Shared) {
+    let Some((session, disk)) = s.recording_disk() else {
+        return;
+    };
+    if !disk_recovered(&broscribe_capture::disk::DiskGuard::default(), &disk) {
+        return;
+    }
     let mut reminders = lock(&s.reminders);
-    if reminders.marks.disk_low.as_deref() == Some(session.as_str()) {
-        reminders.marks.disk_low = None;
+    if let Some(low) = &mut reminders.marks.disk_low
+        && low.session == session
+        && low.fired
+    {
+        low.fired = false;
         reminders.save();
+    }
+}
+
+/// Free space and journal headroom are both clear of `guard`'s warning
+/// (the guard every capture session checks with) by the re-arm margins, so
+/// a warning raised by either limit re-arms only once that limit recovered.
+fn disk_recovered(
+    guard: &broscribe_capture::disk::DiskGuard,
+    disk: &broscribe_ipc::DiskHealth,
+) -> bool {
+    disk.level == broscribe_ipc::DiskLevel::Ok
+        && disk.free_bytes >= guard.warn_free_bytes.saturating_add(DISK_REARM_BYTES)
+        && disk.headroom_s >= guard.warn_headroom_s + DISK_REARM_HEADROOM_S
+}
+
+/// The low-disk warning; each crossing of a session has its own ID.
+pub(crate) fn disk_low_notice(
+    session: &str,
+    crossing: u32,
+    free_bytes: u64,
+    headroom_s: f64,
+) -> NotificationRequest {
+    NotificationRequest {
+        id: format!("disk-low-{session}-{crossing}"),
+        title: broscribe_platform_native::NativePlatform::notification_title(
+            "Disk Space Is Low",
+            "Disk space is low",
+        ),
+        body: format!(
+            "{} free, {} of recording. Recording stops and is saved before the disk fills.",
+            broscribe_core::display_units::bytes(free_bytes),
+            broscribe_core::display_units::estimate(headroom_s),
+        ),
+        actions: Vec::new(),
+        meeting_id: None,
     }
 }
 
@@ -459,13 +591,13 @@ fn digests(s: &Shared, config: &Config, now: DateTime<Local>) {
         (voices, actions)
     };
     if voices {
-        match broscribe_core::ops::review_count(&s.lib, config) {
+        match broscribe_core::ops::voices_needing_names(&s.lib, config) {
             Ok(0) => {}
             Ok(count) => {
                 mark_digest(s, |marks| marks.voices_on = Some(today));
                 s.notify(voices_notice(today, count));
             }
-            Err(error) => tracing::warn!(code = error.code(), "voices digest: review count"),
+            Err(error) => tracing::warn!(code = error.code(), "voices digest: voices to name"),
         }
     }
     if actions {
@@ -638,6 +770,93 @@ mod tests {
     }
 
     #[test]
+    fn a_second_low_disk_crossing_after_recovery_is_a_new_notification() {
+        let mut marks = Watermarks::default();
+        let first = cross_disk(&mut marks, "s-1").unwrap();
+        assert_eq!(cross_disk(&mut marks, "s-1"), None, "once per crossing");
+        // Free space recovered: the session's mark re-arms.
+        marks.disk_low.as_mut().unwrap().fired = false;
+        let second = cross_disk(&mut marks, "s-1").unwrap();
+        assert_ne!(
+            disk_low_notice("s-1", first, 1, 1.).id,
+            disk_low_notice("s-1", second, 1, 1.).id,
+            "a replayed ID would be dropped as already seen"
+        );
+        // Another recording starts over.
+        assert_eq!(cross_disk(&mut marks, "s-2"), Some(1));
+    }
+
+    #[test]
+    fn low_disk_rearms_only_once_the_limit_that_warned_recovered() {
+        let guard = broscribe_capture::disk::DiskGuard::default();
+        let disk = |free_bytes: u64, headroom_s: f64| broscribe_ipc::DiskHealth {
+            free_bytes,
+            headroom_s,
+            level: broscribe_ipc::DiskLevel::Ok,
+        };
+        let plenty = guard.warn_free_bytes * 4;
+        let ample = guard.warn_headroom_s * 4.;
+        assert!(disk_recovered(&guard, &disk(plenty, ample)));
+        // Just past the bytes threshold, inside the margin.
+        assert!(!disk_recovered(
+            &guard,
+            &disk(guard.warn_free_bytes + 1, ample)
+        ));
+        // Warned by headroom: plenty of bytes but barely past 30 minutes.
+        assert!(!disk_recovered(
+            &guard,
+            &disk(plenty, guard.warn_headroom_s + 1.)
+        ));
+        let mut warning = disk(plenty, ample);
+        warning.level = broscribe_ipc::DiskLevel::Warning;
+        assert!(!disk_recovered(&guard, &warning));
+    }
+
+    #[test]
+    fn a_paused_recording_is_not_still_recording() {
+        let mut status = SessionStatus {
+            status: RecordingStatus::Recording,
+            elapsed_s: LONG_RECORDING_S,
+            language: None,
+            setup: None,
+            participants: Vec::new(),
+            tags: Vec::new(),
+        };
+        assert!(long_recording_due(&status));
+        status.status = RecordingStatus::Paused;
+        assert!(!long_recording_due(&status));
+        status.status = RecordingStatus::Recording;
+        status.elapsed_s = LONG_RECORDING_S - 1.;
+        assert!(!long_recording_due(&status));
+    }
+
+    #[test]
+    fn record_on_a_reminder_needs_the_same_occurrence_still_in_the_calendar() {
+        let start = at(10, 0, 0);
+        let current = event("synthetic-a", start, 30);
+        let reminder = CalendarReminder {
+            data_dir: "data".into(),
+            library: "library".into(),
+            event_id: current.recording_policy_id().unwrap(),
+            title: None,
+            app: Some("zoom".into()),
+            start,
+            expires_at: start + REMINDER_VALID,
+        };
+        assert!(current_occurrence(std::slice::from_ref(&current), &reminder).is_some());
+        // Cancelled: gone from the cache.
+        assert!(current_occurrence(&[], &reminder).is_none());
+        // Moved: same occurrence, another start.
+        let mut moved = current.clone();
+        moved.start += TimeDelta::minutes(30);
+        moved.end += TimeDelta::minutes(30);
+        assert!(current_occurrence(&[moved], &reminder).is_none());
+        // Another occurrence at the same time.
+        let other = event("synthetic-b", start, 30);
+        assert!(current_occurrence(&[other], &reminder).is_none());
+    }
+
+    #[test]
     fn watermarks_survive_a_restart_and_an_unreadable_file_starts_empty() {
         let dir = tempfile::tempdir().unwrap();
         let mut reminders = Reminders::load(dir.path());
@@ -647,7 +866,7 @@ mod tests {
             .calendar
             .insert("synthetic|1|5".into(), at(10, 0, 0));
         reminders.marks.long_recording.push_back("s-1".into());
-        reminders.marks.disk_low = Some("s-1".into());
+        cross_disk(&mut reminders.marks, "s-1");
         reminders.marks.actions_on = NaiveDate::from_ymd_opt(2026, 3, 2);
         reminders.save();
         assert_eq!(Reminders::load(dir.path()).marks, reminders.marks);

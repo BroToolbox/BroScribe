@@ -2669,6 +2669,25 @@ fn r57_remove_data_removes_only_the_selected_profiles_cleanup_receipts() {
 }
 
 #[test]
+fn notification_watermarks_survive_plain_uninstall_and_go_with_remove_data() {
+    let fixture = RemovalFixture::new();
+    let state = fixture.data.join("notification-state.json");
+    let temp = fixture
+        .data
+        .join(".notification-state.json.tmp-42-12abcdef");
+    std::fs::write(&state, br#"{"calendar":{}}"#).unwrap();
+    std::fs::write(&temp, b"{}").unwrap();
+
+    let (code, result) = command(&fixture.deps, &["uninstall", "--yes"]);
+    assert_eq!(code, 0, "{result}");
+    assert!(state.is_file() && temp.is_file(), "{result}");
+
+    let (code, result) = command(&fixture.deps, &["uninstall", "--remove-data", "--yes"]);
+    assert_eq!(code, 0, "{result}");
+    assert!(!state.exists() && !temp.exists(), "{result}");
+}
+
+#[test]
 fn uninstall_requires_both_flags_to_discard_journals_and_keeps_library() {
     let fixture = RemovalFixture::new();
     let journal = broscribe_core::lifecycle::journal_root(&fixture.data).join("s-synthetic");

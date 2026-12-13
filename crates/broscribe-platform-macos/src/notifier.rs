@@ -97,12 +97,13 @@ define_class!(
         fn present(
             &self,
             _: &UNUserNotificationCenter,
-            _: &UNNotification,
+            notification: &UNNotification,
             completion: &DynBlock<dyn Fn(UNNotificationPresentationOptions)>,
         ) {
-            completion
-                .call((UNNotificationPresentationOptions::Banner
-                    | UNNotificationPresentationOptions::List,));
+            // A notification posted with a sound plays it in the
+            // foreground too; a silent one stays silent.
+            let sound = notification.request().content().sound().is_some();
+            completion.call((presentation(sound),));
         }
         #[unsafe(method(userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:))]
         fn respond(
@@ -111,7 +112,9 @@ define_class!(
             response: &UNNotificationResponse,
             completion: &DynBlock<dyn Fn()>,
         ) {
-            let id = response.notification().request().identifier().to_string();
+            let request = response.notification().request();
+            let id = request.identifier().to_string();
+            let category = request.content().categoryIdentifier().to_string();
             let identifier = response.actionIdentifier().to_string();
             // SAFETY: these constants are provided by the linked framework.
             let (default, dismiss) = unsafe {
@@ -120,7 +123,7 @@ define_class!(
                     UNNotificationDismissActionIdentifier.to_string(),
                 )
             };
-            let action = reported_action(&identifier, &default, &dismiss);
+            let action = reported_action(&identifier, &category, &default, &dismiss);
             let callback = self
                 .ivars()
                 .callbacks
@@ -195,15 +198,38 @@ fn is_open_action_id(identifier: &str) -> bool {
         })
 }
 
-/// The action a response reports, from its native action identifier and
-/// Notification Center's identifiers for a body click (`default`) and a
-/// dismissal (`dismiss`). A body click and every `open` button report
-/// `open`, a dismissal `ignore`; Record and Ignore report themselves.
-fn reported_action(identifier: &str, default: &str, dismiss: &str) -> String {
+/// How a notification shows while the app is in front: a banner and a
+/// row in Notification Center, with its sound when it was posted with one.
+fn presentation(sound: bool) -> UNNotificationPresentationOptions {
+    let shown = UNNotificationPresentationOptions::Banner | UNNotificationPresentationOptions::List;
+    if sound {
+        shown | UNNotificationPresentationOptions::Sound
+    } else {
+        shown
+    }
+}
+
+/// The action a response reports, from its native action identifier, the
+/// notification's category identifier and Notification Center's
+/// identifiers for a body click (`default`) and a dismissal (`dismiss`). A
+/// body click and every `open` button report `open`; a dismissal reports
+/// `dismiss` for a calendar reminder and `ignore` otherwise; every other
+/// button reports its action.
+fn reported_action(identifier: &str, category: &str, default: &str, dismiss: &str) -> String {
     if identifier == default || is_open_action_id(identifier) {
         "open".into()
     } else if identifier == dismiss {
-        "ignore".into()
+        if category == Category::CalendarReminder.identifier() {
+            "dismiss".into()
+        } else {
+            "ignore".into()
+        }
+    } else if let Some(action) = Category::CalendarReminder
+        .buttons()
+        .into_iter()
+        .find(|button| button.id == identifier)
+    {
+        action.action.into()
     } else {
         identifier.into()
     }
@@ -216,6 +242,9 @@ enum Category {
     /// Record and Ignore, for a detected meeting; dismissing it is
     /// reported as Ignore.
     Record,
+    /// Record and Dismiss, for a calendar meeting about to start; never a
+    /// detection ask. Dismissing it is reported as Dismiss.
+    CalendarReminder,
     /// One `open` button with this title.
     Open(String),
     Notice(NotificationPreview),
@@ -236,8 +265,14 @@ struct Button {
 
 impl Category {
     fn of(actions: &[NotificationActionSpec], preview: NotificationPreview) -> Self {
-        if actions.iter().any(|action| action.id == "record") {
-            return Self::Record;
+        let has = |id: &str| actions.iter().any(|action| action.id == id);
+        if has("record") {
+            // Only Record with Ignore is a detection ask.
+            return if has("dismiss") && !has("ignore") {
+                Self::CalendarReminder
+            } else {
+                Self::Record
+            };
         }
         match actions.iter().find(|action| action.id == "open") {
             Some(action) if !action.label.trim().is_empty() => {
@@ -251,6 +286,7 @@ impl Category {
     fn preview(&self) -> &'static str {
         match self {
             Self::Record | Self::Notice(NotificationPreview::Detection) => "Meeting detected",
+            Self::CalendarReminder => "Meeting starting",
             Self::Notice(NotificationPreview::Recording) => "Recording update",
             Self::Notice(NotificationPreview::Meeting) => "Meeting update",
             Self::Open(_) | Self::Notice(NotificationPreview::App) => "BroScribe update",
@@ -263,6 +299,7 @@ impl Category {
     fn identifier(&self) -> String {
         match self {
             Self::Record => "broscribe-record".into(),
+            Self::CalendarReminder => "broscribe-calendar-reminder".into(),
             Self::Open(label) if label == OPEN => "broscribe-open".into(),
             Self::Open(label) => format!("broscribe-open-{}", hex(label)),
             Self::Notice(preview) => match preview {
@@ -291,6 +328,22 @@ impl Category {
                     foreground: false,
                 },
             ],
+            // Native ids unique among all categories; each reports the
+            // action the agent answers.
+            Self::CalendarReminder => vec![
+                Button {
+                    id: "calendar-record".into(),
+                    action: "record",
+                    title: "Record".into(),
+                    foreground: false,
+                },
+                Button {
+                    id: "calendar-dismiss".into(),
+                    action: "dismiss",
+                    title: "Dismiss".into(),
+                    foreground: false,
+                },
+            ],
             Self::Open(label) => vec![Button {
                 id: open_action_id(label),
                 action: "open",
@@ -301,9 +354,10 @@ impl Category {
         }
     }
 
-    /// Dismissing the notification is reported (as `ignore`).
+    /// Dismissing the notification is reported (`ignore` for an ask,
+    /// `dismiss` for a calendar reminder).
     fn reports_dismiss(&self) -> bool {
-        matches!(self, Self::Record)
+        matches!(self, Self::Record | Self::CalendarReminder)
     }
 }
 
@@ -322,7 +376,8 @@ static CATEGORIES: LazyLock<Mutex<BTreeSet<Category>>> = LazyLock::new(|| {
     .into_iter()
     .map(Category::Notice);
     Mutex::new(
-        std::iter::once(Category::Record)
+        [Category::Record, Category::CalendarReminder]
+            .into_iter()
             .chain(known)
             .chain(notices)
             .collect(),
@@ -640,7 +695,7 @@ mod tests {
                 UNNotificationDismissActionIdentifier.to_string(),
             )
         };
-        reported_action(identifier, &default, &dismiss)
+        reported_action(identifier, "broscribe-record", &default, &dismiss)
     }
 
     /// WRT-06: the button shows the label the request gives, as on Windows
@@ -681,6 +736,7 @@ mod tests {
     fn hidden_previews_use_generic_text_and_actionless_categories_have_no_open_button() {
         for (category, expected) in [
             (Category::Record, "Meeting detected"),
+            (Category::CalendarReminder, "Meeting starting"),
             (
                 Category::Notice(NotificationPreview::Recording),
                 "Recording update",
@@ -730,6 +786,66 @@ mod tests {
                     },
                 ]
             );
+        }
+    }
+
+    /// A calendar reminder's Record and Dismiss are their own category,
+    /// never the detection ask's: its buttons report `record` and
+    /// `dismiss`, and so does swiping it away.
+    #[test]
+    fn a_calendar_reminder_has_record_and_dismiss_and_never_ignore() {
+        let reminder = Category::of(
+            &[action("record", "Record"), action("dismiss", "Dismiss")],
+            NotificationPreview::App,
+        );
+        assert_eq!(reminder, Category::CalendarReminder);
+        assert_ne!(reminder.identifier(), Category::Record.identifier());
+        assert!(reminder.reports_dismiss());
+        let buttons = reminder.buttons();
+        assert_eq!(
+            buttons
+                .iter()
+                .map(|button| (button.title.as_str(), button.action))
+                .collect::<Vec<_>>(),
+            [("Record", "record"), ("Dismiss", "dismiss")]
+        );
+        // SAFETY: these constants are provided by the linked framework.
+        let (default, dismiss) = unsafe {
+            (
+                UNNotificationDefaultActionIdentifier.to_string(),
+                UNNotificationDismissActionIdentifier.to_string(),
+            )
+        };
+        let category = reminder.identifier();
+        for button in &buttons {
+            assert_eq!(
+                reported_action(&button.id, &category, &default, &dismiss),
+                button.action
+            );
+        }
+        assert_eq!(
+            reported_action(&dismiss, &category, &default, &dismiss),
+            "dismiss"
+        );
+        // Both are registered from the start, with unique native ids.
+        let registered = register(&reminder);
+        assert!(registered.contains(&Category::Record));
+        let mut ids = BTreeSet::new();
+        for category in &registered {
+            for button in category.buttons() {
+                assert!(ids.insert(button.id.clone()), "{button:?} shares its id");
+            }
+        }
+    }
+
+    #[test]
+    fn foreground_notifications_play_their_sound_only_when_posted_with_one() {
+        assert!(presentation(true).contains(UNNotificationPresentationOptions::Sound));
+        assert!(!presentation(false).contains(UNNotificationPresentationOptions::Sound));
+        for sound in [true, false] {
+            assert!(presentation(sound).contains(
+                UNNotificationPresentationOptions::Banner | UNNotificationPresentationOptions::List
+            ));
         }
     }
 

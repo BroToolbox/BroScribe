@@ -735,10 +735,7 @@ fn launched(
     // Finished generations the user started are announced locally.
     state.update(cx, |state, _| {
         state.attach_notifications(&notifications);
-        let notifications = notifications.clone();
-        state.set_generation_sink(Rc::new(move |request, cx| {
-            notifications.update(cx, |host, cx| host.post_local(request, cx))
-        }))
+        state.set_generation_sink(NotificationHost::generation_sink(&notifications))
     });
     // Installation checks and socket IO never block GPUI.
     let data_dir = state.read(cx).paths().data_dir.clone();

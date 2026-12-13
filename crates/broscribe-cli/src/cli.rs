@@ -1461,9 +1461,10 @@ pub(crate) struct NotificationsSetArgs {
     /// A meeting app on "Ask first" started a call (off: the prompt stays in the app).
     #[arg(long, value_name = "BOOL", action = clap::ArgAction::Set)]
     pub(crate) meeting_started_ask: Option<bool>,
-    /// Remind before calendar meetings, with a Record button.
+    /// Remind before calendar meetings, with a Record button: 0, 1 or 5
+    /// minutes, or off (the value `get_notification_settings` reports).
     #[arg(long, value_enum, value_name = "MINUTES")]
-    pub(crate) calendar_lead: Option<CalendarLeadArg>,
+    pub(crate) calendar_lead_minutes: Option<CalendarLeadArg>,
     /// A recording passed 2 hours.
     #[arg(long, value_name = "BOOL", action = clap::ArgAction::Set)]
     pub(crate) long_recording_reminder: Option<bool>,
@@ -1487,25 +1488,54 @@ pub(crate) struct NotificationsSetArgs {
     pub(crate) show_meeting_title: Option<bool>,
 }
 
-/// `[notifications] calendar_lead_minutes`.
-#[derive(
-    Clone, Copy, Debug, PartialEq, Eq, ValueEnum, serde::Deserialize, schemars::JsonSchema,
-)]
+/// `[notifications] calendar_lead_minutes`: in JSON the number of minutes
+/// or `"off"`, as the settings report it (the digits as a string too).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub(crate) enum CalendarLeadArg {
     /// No calendar reminder.
     #[value(name = "off")]
-    #[serde(rename = "off")]
     Off,
     /// At the start time.
     #[value(name = "0")]
-    #[serde(rename = "0")]
     AtStart,
     #[value(name = "1")]
-    #[serde(rename = "1")]
     One,
     #[value(name = "5")]
-    #[serde(rename = "5")]
     Five,
+}
+
+impl<'de> Deserialize<'de> for CalendarLeadArg {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Minutes(i64),
+            Word(String),
+        }
+        let word = match Raw::deserialize(d)? {
+            Raw::Minutes(minutes) => minutes.to_string(),
+            Raw::Word(word) => word,
+        };
+        Self::from_str(&word, false).map_err(|_| {
+            serde::de::Error::custom(format!(
+                "calendar_lead_minutes must be 0, 1, 5 or \"off\", not {word:?}"
+            ))
+        })
+    }
+}
+
+impl schemars::JsonSchema for CalendarLeadArg {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "CalendarLeadMinutes".into()
+    }
+
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({ "enum": [0, 1, 5, "off"] })
+    }
 }
 
 impl CalendarLeadArg {
@@ -3505,6 +3535,36 @@ pub(crate) struct CalendarRemovalSpec {
 #[cfg(test)]
 mod recording_args_tests {
     use super::*;
+
+    /// What `get_notification_settings` reports is what
+    /// `set_notification_settings` takes back, key for key and value for
+    /// value; only the always-on low-disk warning has no switch.
+    #[test]
+    fn notification_settings_round_trip_from_their_report() {
+        let mut settings = broscribe_core::config::NotificationsSettings::default();
+        for (lead, arg) in [
+            (Some(0), CalendarLeadArg::AtStart),
+            (Some(1), CalendarLeadArg::One),
+            (Some(5), CalendarLeadArg::Five),
+            (None, CalendarLeadArg::Off),
+        ] {
+            settings.set_calendar_lead_minutes(lead).unwrap();
+            let report = serde_json::to_value(&settings).unwrap();
+            let args: NotificationsSetArgs = serde_json::from_value(report).unwrap();
+            assert_eq!(args.calendar_lead_minutes, Some(arg));
+            assert_eq!(arg.minutes(), lead);
+            assert_eq!(args.sound, Some(settings.sound));
+        }
+        let lead = |value: serde_json::Value| serde_json::from_value::<CalendarLeadArg>(value);
+        assert_eq!(lead(serde_json::json!("5")).unwrap(), CalendarLeadArg::Five);
+        for refused in [
+            serde_json::json!(2),
+            serde_json::json!("soon"),
+            serde_json::json!(-1),
+        ] {
+            assert!(lead(refused.clone()).is_err(), "{refused}");
+        }
+    }
 
     #[test]
     fn parity_setup_batch_flags_require_a_download_and_example_is_read_only() {

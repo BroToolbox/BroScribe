@@ -293,7 +293,7 @@ fn notification_and_calendar_settings_round_trip_with_json() {
             "settings",
             "notifications",
             "set",
-            "--calendar-lead",
+            "--calendar-lead-minutes",
             "off",
             "--sound",
             "false",
@@ -313,12 +313,24 @@ fn notification_and_calendar_settings_round_trip_with_json() {
     assert_eq!(shown, saved);
     let (_, lead, _) = command(
         &deps,
-        &["settings", "notifications", "set", "--calendar-lead", "5"],
+        &[
+            "settings",
+            "notifications",
+            "set",
+            "--calendar-lead-minutes",
+            "5",
+        ],
     );
     assert_eq!(lead["calendar_lead_minutes"], 5);
     for refused in [
         &["settings", "notifications", "set"][..],
-        &["settings", "notifications", "set", "--calendar-lead", "2"],
+        &[
+            "settings",
+            "notifications",
+            "set",
+            "--calendar-lead-minutes",
+            "2",
+        ],
     ] {
         assert_ne!(command(&deps, refused).0, 0, "{refused:?}");
     }

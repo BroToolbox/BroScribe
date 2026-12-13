@@ -3499,6 +3499,14 @@ fn review_decision_count(
     merge_pending: bool,
     live_review_meetings: usize,
 ) -> usize {
+    naming_count(queue)
+        + identity_check_groups
+        + if merge_pending { 1 } else { duplicates }
+        + live_review_meetings
+}
+
+/// Actionable unnamed voices in `queue`, a recurring voice counted once.
+fn naming_count(queue: &ReviewQueue) -> usize {
     let folded: HashSet<_> = queue
         .groups
         .as_deref()
@@ -3512,18 +3520,14 @@ fn review_decision_count(
                 .map(IdentityOccurrence::key)
         })
         .collect();
-    let naming = queue
+    queue
         .entries
         .iter()
         .filter(|entry| {
             entry.is_actionable()
                 && !folded.contains(&(&entry.item.meeting_id, entry.item.speaker_id))
         })
-        .count();
-    naming
-        + identity_check_groups
-        + if merge_pending { 1 } else { duplicates }
-        + live_review_meetings
+        .count()
 }
 
 /// The Review surfaces and their shared count use the same snapshot. A
@@ -3660,6 +3664,31 @@ pub fn review_count(lib: &Library, config: &Config) -> Result<usize> {
                     })
                     .count(),
         ))
+    })
+}
+
+/// Voices waiting for a name in Review: actionable unnamed speakers, a
+/// recurring voice once. Identity checks, duplicate people, a pending merge
+/// and live reviews are not voices to name and are left out.
+pub fn voices_needing_names(lib: &Library, config: &Config) -> Result<usize> {
+    let unindexed = || match configured_review_queue(lib, config) {
+        Ok(queue) => Ok(naming_count(&queue)),
+        Err(Error::NotFound(_)) if !Index::path(lib.root()).exists() => Ok(0),
+        Err(error) => Err(error),
+    };
+    let index = match Index::open_readonly(lib.root()) {
+        Ok(index) => index,
+        Err(Error::NotFound(_)) if !Index::path(lib.root()).exists() => return unindexed(),
+        Err(error) => return Err(error),
+    };
+    index.read_snapshot(|| {
+        if !index.review_evidence_ready()? {
+            return unindexed();
+        }
+        let pending = Index::pending_review_meetings(lib.root())?;
+        let mut files = ReviewFiles::new(lib);
+        let queue = indexed_review_queue(lib, &index, config, false, &pending, &mut files)?;
+        Ok(naming_count(&queue))
     })
 }
 

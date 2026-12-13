@@ -729,6 +729,7 @@ fn short_review_classifies_before_grouping_and_counts_each_actionable_voice_once
     );
     assert_eq!(review_decision_count(&queue, 0, 0, false, 0), 5);
     assert_eq!(review_count(&lib, &config).unwrap(), 5);
+    assert_eq!(voices_needing_names(&lib, &config).unwrap(), 5);
     config.set_review_min_speech_s(3.01).unwrap();
     let queue = configured_review_queue(&lib, &config).unwrap();
     assert_eq!(queue.entries.iter().filter(|row| row.too_short).count(), 4);

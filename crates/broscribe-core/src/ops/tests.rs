@@ -459,6 +459,9 @@ fn review_checks_replace_pending_reassignments_and_reanalysis_with_canonical_evi
         work.identity_checks.unwrap()
     };
     assert_eq!(detail().alerts[0].decision.person_id, ana);
+    // An identity check is a Review decision, not a voice to name.
+    assert!(review_count(&lib, &config).unwrap() > 0);
+    assert_eq!(voices_needing_names(&lib, &config).unwrap(), 0);
 
     let mut reassigned = a;
     reassigned.speakers[0].person_id = Some(bia.clone());

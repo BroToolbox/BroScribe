@@ -493,6 +493,7 @@ impl NotificationHost {
                 cx,
             );
             let body = crate::i18n::t(crate::i18n::Key::NotifyUpdateAvailableBody, cx).into();
+            let settings = self.settings(cx);
             let delivery = self.submit(
                 NotificationRequest {
                     id: id.clone(),
@@ -501,6 +502,7 @@ impl NotificationHost {
                     actions: Vec::new(),
                     meeting_id: None,
                 },
+                &settings,
                 cx,
             );
             if delivery == NotificationDelivery::Delivered {
@@ -633,19 +635,42 @@ impl NotificationHost {
     }
 
     fn post_new(&mut self, request: NotificationRequest, cx: &mut Context<Self>) {
-        self.submit(request, cx);
+        let settings = self.settings(cx);
+        self.submit(request, &settings, cx);
     }
 
     /// A new generation for the same meeting and target replaces the previous
     /// result under its stable native ID.
     pub fn post_local(&mut self, request: NotificationRequest, cx: &mut Context<Self>) {
-        self.state.local.insert(request.id.clone());
         if request.id.starts_with("generation-") {
-            self.state.dismissed.remove(&request.id);
-            self.post_new(request, cx);
+            let settings = self.settings(cx);
+            self.post_generation(request, &settings, cx);
         } else {
+            self.state.local.insert(request.id.clone());
             self.post(request, cx);
         }
+    }
+
+    /// Posts a finished generation with the `[notifications]` switches it
+    /// was decided under; never reads `AppState`, which is mid-update when
+    /// the generation watcher calls it.
+    fn post_generation(
+        &mut self,
+        request: NotificationRequest,
+        settings: &NotificationsSettings,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.local.insert(request.id.clone());
+        self.state.dismissed.remove(&request.id);
+        self.submit(request, settings, cx);
+    }
+
+    /// The generation watcher's sink: posts through this host.
+    pub fn generation_sink(host: &Entity<Self>) -> crate::generation::NotificationSink {
+        let host = host.clone();
+        std::rc::Rc::new(move |request, settings, cx| {
+            host.update(cx, |host, cx| host.post_generation(request, settings, cx));
+        })
     }
 
     /// Reports a stale command when neither window can show the refusal.
@@ -780,9 +805,9 @@ impl NotificationHost {
     fn submit(
         &mut self,
         request: NotificationRequest,
+        settings: &NotificationsSettings,
         cx: &mut Context<Self>,
     ) -> NotificationDelivery {
-        let settings = self.settings(cx);
         self.delivery_serial += 1;
         let serial = self.delivery_serial;
         self.deliveries.insert(

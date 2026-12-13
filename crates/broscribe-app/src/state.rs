@@ -1099,7 +1099,7 @@ impl AppState {
     // ---- generations the user started ----
 
     /// Where finished generations are announced (the app wires
-    /// [`crate::notify::NotificationHost::post_local`]).
+    /// [`crate::notify::NotificationHost::generation_sink`]).
     pub fn set_generation_sink(&mut self, sink: NotificationSink) {
         self.generation.set_sink(sink);
     }
@@ -1361,7 +1361,7 @@ impl AppState {
             if self.meeting_in_view(&watched.meeting_id, cx) {
                 continue;
             }
-            let settings = &self.config.notifications;
+            let settings = self.config.notifications.clone();
             // "Summary ready" off silences results, never failures.
             if matches!(outcome, Outcome::Ready) && !settings.summary_ready {
                 continue;
@@ -1370,6 +1370,7 @@ impl AppState {
                 let show_title = settings.show_meeting_title;
                 sink(
                     notification(&watched, title.as_deref(), &outcome, show_title),
+                    &settings,
                     cx,
                 );
             }

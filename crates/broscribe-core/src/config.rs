@@ -638,14 +638,6 @@ impl NotificationsSettings {
         self.calendar_lead_minutes = minutes;
         Ok(())
     }
-
-    /// `title`, or a neutral word when titles are hidden or it is empty.
-    pub fn meeting_title<'a>(&self, title: Option<&'a str>) -> &'a str {
-        match title.map(str::trim).filter(|title| !title.is_empty()) {
-            Some(title) if self.show_meeting_title => title,
-            _ => "Untitled meeting",
-        }
-    }
 }
 
 fn validate_lead(minutes: Option<u8>) -> std::result::Result<(), String> {
@@ -1590,6 +1582,8 @@ impl Config {
                 Error::InvalidInput(format!("{}: [identity.{model:?}] {e}", path.display()))
             })?;
         }
+        validate_lead(self.notifications.calendar_lead_minutes)
+            .map_err(|e| Error::InvalidInput(format!("{}: [notifications] {e}", path.display())))?;
         Ok(())
     }
 
@@ -2762,10 +2756,6 @@ mod notification_tests {
         assert_eq!(loaded.notifications, saved.notifications);
         assert_eq!(loaded.notifications.calendar_lead_minutes, None);
         assert!(!loaded.calendar.invitees_for_suggestions());
-        assert_eq!(
-            loaded.notifications.meeting_title(Some("Synthetic sync")),
-            "Untitled meeting"
-        );
 
         let mut settings = NotificationsSettings::default();
         for minutes in [0, 1, 5] {
@@ -2773,6 +2763,20 @@ mod notification_tests {
         }
         assert!(settings.set_calendar_lead_minutes(Some(2)).is_err());
         assert_eq!(settings.calendar_lead_minutes, Some(5));
+        // A bad lead set on the field directly is never saved.
+        let before = std::fs::read_to_string(Config::path(dir.path())).unwrap();
+        let refused = Config::update(dir.path(), |cfg| {
+            cfg.notifications.calendar_lead_minutes = Some(3);
+            Ok(())
+        });
+        assert!(
+            matches!(refused, Err(Error::InvalidInput(_))),
+            "{refused:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(Config::path(dir.path())).unwrap(),
+            before
+        );
         for bad in [
             "calendar_lead_minutes = 3",
             "calendar_lead_minutes = \"soon\"",
