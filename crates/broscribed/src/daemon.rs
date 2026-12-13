@@ -13663,18 +13663,22 @@ pub(crate) mod tests {
             })
             .collect();
         SET_STOPPED_VISITS.set(0);
+        #[cfg(debug_assertions)]
         broscribe_core::library::reset_read_counters();
         assert!(set_stopped_states(&d.shared, &states, u64::MAX));
         assert_eq!(SET_STOPPED_VISITS.get(), n);
+        #[cfg(debug_assertions)]
         assert!(broscribe_core::library::scan_meeting_folders_count() <= 1);
 
         // Verify refresh_stopped_inner removes all 200 completed entries in strictly linear O(N) visits (snapshot + retain_mut = 2*N).
         REFRESH_STOPPED_VISITS.set(0);
+        #[cfg(debug_assertions)]
         broscribe_core::library::reset_read_counters();
         let outcome = refresh_stopped_inner(&d.shared);
         assert!(outcome.changed);
         assert_eq!(REFRESH_STOPPED_VISITS.get(), 2 * n);
         assert!(lock(&d.shared.stopped).entries.is_empty());
+        #[cfg(debug_assertions)]
         assert!(broscribe_core::library::scan_meeting_folders_count() <= 1);
         d.finish().await;
     }
@@ -13737,6 +13741,7 @@ pub(crate) mod tests {
         d.finish().await;
     }
 
+    #[cfg(debug_assertions)]
     #[tokio::test]
     async fn p3a_legacy_adoption_post_rename_dir_sync_error_blocks_install_and_recovers() {
         let dir = tempfile::tempdir().unwrap();

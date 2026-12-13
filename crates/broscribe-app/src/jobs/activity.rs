@@ -208,11 +208,28 @@ struct PublishedReadiness {
     session_meetings: HashMap<String, MeetingId>,
 }
 
+const OPEN_CANONICAL_RETRY_INITIAL: Duration = Duration::from_millis(250);
+const OPEN_CANONICAL_RETRY_MAX: Duration = Duration::from_secs(10);
+
+fn open_canonical_retry_delay(attempts: u32) -> Duration {
+    let shift = attempts.saturating_sub(1).min(6);
+    OPEN_CANONICAL_RETRY_INITIAL
+        .saturating_mul(1u32 << shift)
+        .min(OPEN_CANONICAL_RETRY_MAX)
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 enum OpenCanonical {
     #[default]
     Pending,
-    Resolved(Option<PathBuf>),
+    /// Open-library root could not be canonicalized on the last attempt;
+    /// keep daemon authority unresolved (no grants) and retry off-UI with
+    /// capped exponential backoff.
+    Retry {
+        attempts: u32,
+        next_retry_at: Option<std::time::Instant>,
+    },
+    Resolved(PathBuf),
 }
 
 /// Off-UI canonical library comparison cached across daemon state events.
@@ -788,7 +805,6 @@ impl ActivityFeed {
         cx: &mut Context<Self>,
     ) {
         self.open_canonical_gen = self.open_canonical_gen.wrapping_add(1);
-        let open_gen = self.open_canonical_gen;
         self.reported_authority_gen = self.reported_authority_gen.wrapping_add(1);
         self.open_canonical = OpenCanonical::Pending;
         self.authority = CachedLibraryAuthority::Unresolved;
@@ -797,23 +813,7 @@ impl ActivityFeed {
         self.daemon_activity = None;
         self.set_recording_sessions(None, &library, cx);
 
-        let root = library.root().to_path_buf();
-        let lib_for_open = library.clone();
-        self.open_canonical_task = Some(cx.spawn(async move |this, cx| {
-            let canonical = cx
-                .background_executor()
-                .spawn(async move { root.canonicalize().ok() })
-                .await;
-            let _ = this.update(cx, |feed, cx| {
-                if feed.open_canonical_gen != open_gen {
-                    return;
-                }
-                feed.open_canonical = OpenCanonical::Resolved(canonical);
-                if let Some(pending) = feed.pending_daemon_state.take() {
-                    feed.resolve_daemon_authority(pending, &lib_for_open, cx);
-                }
-            });
-        }));
+        self.start_open_canonical_lookup(library.clone(), 0, None, cx);
 
         self.daemon_subscription =
             Some(cx.subscribe(daemon, move |feed, _, event, cx| match event {
@@ -845,11 +845,79 @@ impl ActivityFeed {
             }));
     }
 
+    fn start_open_canonical_lookup(
+        &mut self,
+        library: Library,
+        attempts: u32,
+        delay: Option<Duration>,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_canonical_gen = self.open_canonical_gen.wrapping_add(1);
+        let open_gen = self.open_canonical_gen;
+        let root = library.root().to_path_buf();
+        self.open_canonical_task = Some(cx.spawn(async move |this, cx| {
+            if let Some(delay) = delay
+                && !delay.is_zero()
+            {
+                cx.background_executor().timer(delay).await;
+            }
+            let canonical = cx
+                .background_executor()
+                .spawn(async move { root.canonicalize().ok() })
+                .await;
+            let _ = this.update(cx, |feed, cx| {
+                if feed.open_canonical_gen != open_gen {
+                    return;
+                }
+                feed.open_canonical_task = None;
+                match canonical {
+                    Some(path) => {
+                        feed.open_canonical = OpenCanonical::Resolved(path);
+                        if let Some(pending) = feed.pending_daemon_state.take() {
+                            feed.resolve_daemon_authority(pending, &library, cx);
+                        }
+                    }
+                    None => {
+                        let next_attempts = attempts.saturating_add(1);
+                        let backoff = open_canonical_retry_delay(next_attempts);
+                        feed.open_canonical = OpenCanonical::Retry {
+                            attempts: next_attempts,
+                            next_retry_at: Some(std::time::Instant::now() + backoff),
+                        };
+                        feed.authority = CachedLibraryAuthority::Unresolved;
+                        let had_daemon = feed.daemon_activity.take().is_some();
+                        if feed.recording_sessions.is_some() {
+                            feed.set_recording_sessions(None, &library, cx);
+                        } else if had_daemon {
+                            feed.publish(cx);
+                        }
+                        if feed.pending_daemon_state.is_some() {
+                            feed.start_open_canonical_lookup(
+                                library,
+                                next_attempts,
+                                Some(backoff),
+                                cx,
+                            );
+                        }
+                    }
+                }
+            });
+        }));
+    }
+
     fn invalidate_reported_authority(&mut self, library: &Library, cx: &mut Context<Self>) {
         self.reported_authority_gen = self.reported_authority_gen.wrapping_add(1);
         self.authority = CachedLibraryAuthority::Unresolved;
         self.pending_daemon_state = None;
         self.authority_task = None;
+        if matches!(self.open_canonical, OpenCanonical::Retry { .. }) {
+            self.open_canonical_gen = self.open_canonical_gen.wrapping_add(1);
+            self.open_canonical_task = None;
+            self.open_canonical = OpenCanonical::Retry {
+                attempts: 0,
+                next_retry_at: None,
+            };
+        }
         let had_daemon = self.daemon_activity.take().is_some();
         let had_sessions = self.recording_sessions.is_some();
         if had_sessions {
@@ -901,10 +969,19 @@ impl ActivityFeed {
             OpenCanonical::Pending => {
                 self.pending_daemon_state = Some(pending);
             }
-            OpenCanonical::Resolved(None) => {
-                self.resolve_authority_sync(pending, false, library, cx);
+            OpenCanonical::Retry {
+                attempts,
+                next_retry_at,
+            } => {
+                let attempts = *attempts;
+                let delay = next_retry_at
+                    .and_then(|at| at.checked_duration_since(std::time::Instant::now()));
+                self.pending_daemon_state = Some(pending);
+                if self.open_canonical_task.is_none() {
+                    self.start_open_canonical_lookup(library.clone(), attempts, delay, cx);
+                }
             }
-            OpenCanonical::Resolved(Some(open_canon)) => {
+            OpenCanonical::Resolved(open_canon) => {
                 let open_canon = open_canon.clone();
                 let reported_path = Path::new(&pending.library);
                 if !reported_path.is_absolute()
@@ -2377,6 +2454,116 @@ mod tests {
             assert!(
                 feed.daemon_activity().is_some(),
                 "newer synchronous canonical authority must survive older async canonicalize"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn p3a_open_canonical_retries_after_io_failure_and_disconnect_reset(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::state::{AppState, AppStateInit};
+        use broscribe_core::config::Config;
+        use broscribe_core::maintenance::ModeLease;
+        use broscribe_ipc::Event;
+        use broscribe_platform::ResolvedPaths;
+        use gpui::AppContext as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let lib_dir = dir.path().join("lib");
+        let lib = Library::open(&lib_dir).unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let paths = ResolvedPaths {
+            data_dir: data_dir.clone(),
+            cache_dir: dir.path().join("cache"),
+            default_library_dir: lib_dir.clone(),
+            data_dir_overridden: true,
+            data_dir_from_env: None,
+            library_from_env: None,
+        };
+        let init = AppStateInit::new(
+            paths,
+            Config::default(),
+            lib.clone(),
+            PathBuf::from("/bin/true"),
+            Arc::new(ModeLease::acquire(&data_dir, ModeLease::DEFAULT_WAIT).unwrap()),
+        )
+        .unwrap();
+        let state = cx.new(|cx| AppState::new(init, cx));
+        let feed = state.read_with(cx, |s, _| s.activity().clone());
+        let daemon = cx.update(|cx| {
+            DaemonClient::detached(
+                Arc::new(crate::daemon::SocketTransport::new(data_dir.clone())),
+                cx,
+            )
+        });
+
+        let make_state = |reported: &Path| -> broscribe_ipc::DaemonState {
+            serde_json::from_value(serde_json::json!({
+                "pid": 1,
+                "version": "synthetic",
+                "protocol": broscribe_ipc::PROTOCOL_VERSION,
+                "library": reported,
+                "recording": null,
+                "jobs": { "running": null, "waiting": 0, "deferred": 0 },
+                "preview": { "state": "off" },
+            }))
+            .unwrap()
+        };
+
+        // 1. Make the library root temporarily inaccessible during initial canonicalization.
+        std::fs::remove_dir_all(&lib_dir).unwrap();
+        feed.update(cx, |feed, cx| {
+            feed.observe_daemon(&daemon, lib.clone(), cx);
+        });
+        cx.run_until_parked();
+
+        // While inaccessible, State events keep daemon authority withheld (no Retry/Discard grants).
+        daemon.update(cx, |d, cx| {
+            d.received(Event::State(Box::new(make_state(&lib_dir))), cx);
+        });
+        cx.run_until_parked();
+        feed.read_with(cx, |feed, _| {
+            assert!(
+                feed.daemon_activity().is_none(),
+                "authority must remain withheld while open library cannot be canonicalized"
+            );
+        });
+
+        // Restore access and advance past backoff -> retry succeeds and authorizes the buffered state.
+        std::fs::create_dir_all(&lib_dir).unwrap();
+        cx.background_executor
+            .advance_clock(OPEN_CANONICAL_RETRY_INITIAL);
+        cx.run_until_parked();
+        feed.read_with(cx, |feed, _| {
+            assert!(
+                feed.daemon_activity().is_some(),
+                "open-library canonicalization retry must authorize daemon once access returns"
+            );
+        });
+
+        // 2. Disconnect resets retry backoff so a fresh State after reconnect retries immediately.
+        std::fs::remove_dir_all(&lib_dir).unwrap();
+        feed.update(cx, |feed, cx| {
+            feed.observe_daemon(&daemon, lib.clone(), cx);
+        });
+        cx.run_until_parked();
+        daemon.update(cx, |d, cx| {
+            d.received(Event::State(Box::new(make_state(&lib_dir))), cx);
+            cx.emit(DaemonEvent::Disconnected);
+        });
+        cx.run_until_parked();
+
+        std::fs::create_dir_all(&lib_dir).unwrap();
+        daemon.update(cx, |d, cx| {
+            d.received(Event::State(Box::new(make_state(&lib_dir))), cx);
+        });
+        cx.run_until_parked();
+        feed.read_with(cx, |feed, _| {
+            assert!(
+                feed.daemon_activity().is_some(),
+                "disconnect reset must allow immediate open-library canonicalization on reconnect"
             );
         });
     }
