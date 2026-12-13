@@ -1588,7 +1588,7 @@ impl MainWindow {
         let (mode, _) = self.resolved_sidebar_mode();
         let mut areas = Vec::new();
         let toolbar_has_controls = self.shows_navigation()
-            || self.host != HostPlatform::MacOs
+            || !crate::menu::has_global_menu_bar(self.host)
             || self.recording_control.read(cx).has_identify_controls();
         if toolbar_has_controls {
             areas.push((
@@ -1677,6 +1677,9 @@ impl MainWindow {
             Route::Today | Route::Actions => {
                 areas.push((2, self.content_focus.clone(), None));
             }
+        }
+        if areas.is_empty() {
+            return;
         }
         let next = if closed_overlay && was_sidebar {
             if backwards {
@@ -7405,6 +7408,72 @@ mod tests {
             agent.0.lock().unwrap().as_slice(),
             [Call::RecordStop { session_id }] if session_id == "synthetic-next"
         ));
+
+        daemon.update(visual, |daemon, cx| {
+            let recording = daemon.panel.recording.as_mut().unwrap();
+            recording.status = broscribe_ipc::RecordingStatus::Recording;
+            recording.auto_stop = Some(broscribe_ipc::AutoStopStatus {
+                enabled: true,
+                app: None,
+                generation: 1,
+                reader_available: false,
+                pending: Some(broscribe_ipc::AutoStopPending {
+                    reason: broscribe_ipc::AutoStopReason::MicReleasedTimeout,
+                    remaining_s: 5,
+                }),
+                candidates: vec![],
+            });
+            cx.notify();
+        });
+        let standard = visual.update(|window, _| window.rem_size());
+        let data_dir = state.read_with(visual, |state, _| state.paths().data_dir.clone());
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let (saved, ()) = broscribe_core::config::Config::update(&data_dir, |config| {
+            config.appearance.reading_size = broscribe_core::config::ReadingSize::Largest;
+            Ok(())
+        })
+        .unwrap();
+        state.update(visual, |state, cx| state.set_config(saved, cx));
+        visual.simulate_resize(size(px(600.), px(900.)));
+        visual.run_until_parked();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(visual.update(|window, _| window.rem_size()), standard * 2.);
+        let strip = visual.debug_bounds("identify-toolbar").unwrap();
+        let heading = visual.debug_bounds("identify-title").unwrap();
+        assert!(
+            strip.right() <= px(600.),
+            "identify-toolbar overflowed 600px width: {strip:?}"
+        );
+        assert!(strip.bottom() <= heading.top());
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("identify-record-saving-status")),
+                ("Label", "Saving in 5 s")
+            );
+            let controls = gpui::base::test_support::snapshots(window);
+            for id in [
+                "identify-record-active",
+                "identify-record-pause",
+                "identify-record-stop",
+                "identify-record-saving",
+                "toolbar-more",
+            ] {
+                let control = controls
+                    .iter()
+                    .find(|node| {
+                        node.path()
+                            .last()
+                            .is_some_and(|part| part.to_string() == id)
+                    })
+                    .unwrap_or_else(|| panic!("missing {id}"));
+                let bounds = control.bounds();
+                assert!(
+                    strip.contains(&bounds.origin) && strip.contains(&bounds.bottom_right()),
+                    "{id}: {bounds:?} outside {strip:?}"
+                );
+            }
+        });
     }
 
     #[gpui::test]

@@ -1198,12 +1198,12 @@ impl Render for SidebarRecordSlot {
                     Key::RecordShowControlsSuffix,
                     &[("status", &saving.visible)],
                 ))
-                .child(
+                .child(tabular(
                     text_line("sidebar-record-saving-status", Role::Label, saving.visible)
                         .min_w_0()
                         .whitespace_normal()
                         .text_left(),
-                );
+                ));
             slot = slot.child(open_controls(saving_button));
         } else if style == SidebarSlotStyle::Rail
             && let Some(seconds) = control
@@ -1406,11 +1406,11 @@ impl Render for LiveRecordControls {
                         Key::RecordShowControlsSuffix,
                         &[("status", &saving.visible)],
                     ))
-                    .child(text_line(
+                    .child(tabular(text_line(
                         "live-record-saving-status",
                         Role::Label,
                         saving.visible,
-                    )),
+                    ))),
             ));
         }
         layout
@@ -1418,7 +1418,7 @@ impl Render for LiveRecordControls {
 }
 
 /// Compact session-bound capture controls shown inside `identify_toolbar`
-/// whenever capture is active.
+/// whenever capture is active or a recording is saving.
 pub struct IdentifyRecordControls {
     control: Entity<RecordControl>,
     clock: Entity<CaptureClock>,
@@ -1450,7 +1450,8 @@ impl Render for IdentifyRecordControls {
             .flex_wrap()
             .items_center()
             .gap(kit::SPACE_1)
-            .flex_none();
+            .min_w_0()
+            .max_w_full();
         if control.snapshot.connected
             && let Some((session, status)) = &control.snapshot.active
         {
@@ -1477,7 +1478,8 @@ impl Render for IdentifyRecordControls {
                     .flex_wrap()
                     .items_center()
                     .gap(kit::SPACE_1)
-                    .flex_none()
+                    .min_w_0()
+                    .max_w_full()
                     .child(open_controls(
                         Button::new("identify-record-active")
                             .ghost()
@@ -1527,11 +1529,11 @@ impl Render for IdentifyRecordControls {
                         Key::RecordShowControlsSuffix,
                         &[("status", &saving.visible)],
                     ))
-                    .child(text_line(
+                    .child(tabular(text_line(
                         "identify-record-saving-status",
                         Role::Label,
                         saving.visible,
-                    )),
+                    ))),
             ));
         }
         layout
