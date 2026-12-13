@@ -6612,6 +6612,14 @@ pub(crate) mod tests {
             Box::new(broscribe_platform::fakes::FakeWindowInspector::default()),
             Box::new(broscribe_detect::FakeClock::default()),
         );
+        // Discord defaults to `auto`; ask about it explicitly in this fixture.
+        let events = detector.set_policies(
+            [("discord".to_owned(), broscribe_detect::Policy::Ask)]
+                .into_iter()
+                .collect(),
+            None,
+        );
+        assert!(events.is_empty(), "{events:?}");
         detector.poll().unwrap();
         assert_eq!(
             detector.state("teams"),
@@ -6721,7 +6729,7 @@ pub(crate) mod tests {
         d.auto_record(detected(), AutoStart::Detected).await;
         write_config(
             tmp.path(),
-            &format!("[detect.policies]\nteams = \"{teams}\"\n"),
+            &format!("[detect.policies]\ndiscord = \"ask\"\nteams = \"{teams}\"\n"),
         );
         d.handle(Request::new(Call::DetectReload))
             .await

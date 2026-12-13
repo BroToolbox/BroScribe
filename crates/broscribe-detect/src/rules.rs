@@ -382,6 +382,22 @@ mod tests {
     }
 
     #[test]
+    fn builtin_meeting_apps_default_to_auto() {
+        let rules = DetectRules::builtin().unwrap();
+        for app in rules.apps() {
+            assert_eq!(app.policy, Policy::Auto, "{}", app.id);
+        }
+        assert_eq!(rules.app("discord").unwrap().policy, Policy::Auto);
+        for id in ["meet", "slack"] {
+            assert_eq!(
+                rules.app(id).unwrap().policy_without_titles,
+                Some(Policy::Ask),
+                "{id}"
+            );
+        }
+    }
+
+    #[test]
     fn native_microphone_identities_resolve_to_meeting_apps() {
         let rules = DetectRules::builtin().unwrap();
         for (identity, expected) in [
