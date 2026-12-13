@@ -1937,6 +1937,73 @@ mod cases {
             baseline,
             "daemon stopped-recording fraction ticks must cause ZERO Today repaints"
         );
+
+        // 3. Clicking Retry on a queue-only Failed recording (absent from
+        //    daemon.panel.stopped) dispatches Call::RecordRetry cleanly!
+        activity.update(visual, |feed, cx| {
+            feed.set_local_items(
+                "p3c-today-reconciled",
+                vec![ActivityItem {
+                    id: "record-final:s-queue-failed".into(),
+                    kind: ActivityKind::Transcription,
+                    label: "Transcribing".into(),
+                    meeting: None,
+                    target: Some("Queue-only failed call".into()),
+                    state: ActivityState::Failed,
+                    confirmation: None,
+                    progress: ActivityProgress {
+                        fraction: None,
+                        words: "Couldn't transcribe.".into(),
+                    },
+                    started_at: now.fixed_offset(),
+                    failure_attempt: Some("queue:1".into()),
+                    needs_model: false,
+                    holds_only_copy: false,
+                    actions: vec![broscribe_core::activity::ActivityAction::cli(
+                        broscribe_core::activity::ActivityVerb::Retry,
+                        ["record", "retry", "--session", "s-queue-failed"],
+                    )],
+                    expires_at: None,
+                    related_meetings: vec![],
+                    import_path: None,
+                    session_id: Some("s-queue-failed".into()),
+                    missing_model_id: None,
+                    copy_meta: Some(ActivityCopyMeta {
+                        job_kind: Some(RECORD_FINAL_KIND.into()),
+                        ..Default::default()
+                    }),
+                }],
+                cx,
+            );
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            tree.find("today-saving-visor-s-queue-failed");
+            assert_eq!(
+                tree.read(tree.find("today-retry-s-queue-failed")),
+                ("Button", "Retry")
+            );
+        });
+        view.update(visual, |view, cx| {
+            view.recording_command("s-queue-failed".into(), RecordingCommand::Retry, cx);
+        });
+        visual.run_until_parked();
+        let retried: Vec<String> = agent
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|call| match call {
+                Call::RecordRetry { session_id, .. } => Some(session_id.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            retried,
+            vec!["s-queue-failed"],
+            "queue-only failed Retry must dispatch Call::RecordRetry"
+        );
     }
 
     #[gpui::test]
@@ -2032,7 +2099,7 @@ mod cases {
 
             // Mount a brand-new TodayView and let ONLY Today's index read run
             // while queue_snapshot_state remains Unloaded.
-            let (_view, visual) = cx.add_window_view(|window, cx| {
+            let (view, visual) = cx.add_window_view(|window, cx| {
                 let mut view = TodayView::new(state.clone(), cx);
                 view.set_active(true, window, cx);
                 view
@@ -2043,10 +2110,25 @@ mod cases {
                 crate::jobs::activity::QueueSnapshotState::Unloaded,
                 "queue must still be Unloaded during first-frame cold-start check"
             );
+            assert!(
+                view.read_with(visual, |v, _| {
+                    v.rows.as_ref().is_some_and(|rows| {
+                        rows.recent.iter().any(|r| r.hit.meeting_id == meeting_id)
+                    })
+                }),
+                "Today's index read must have loaded the Recent meeting before asserting"
+            );
             // Inspect the VERY FIRST rendered frame after Today's index read finishes:
-            // Recent shows the meeting, and Needs you MUST NOT flash a stale red card!
+            // Recent positively shows "Cold start meeting", and Needs you MUST NOT
+            // flash a stale red card!
             visual.update(|window, cx| {
                 let tree = a11y_tree::draw_and_read(window, cx);
+                assert!(
+                    tree.nodes
+                        .iter()
+                        .any(|n| n.name.contains("Cold start meeting")),
+                    "positive check: Recent meeting must be rendered on the first cold-start frame"
+                );
                 assert!(
                     tree.all(&format!("today-failed-open-{meeting_id}"))
                         .is_empty(),

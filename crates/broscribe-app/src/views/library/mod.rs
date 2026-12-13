@@ -5047,4 +5047,45 @@ mod tests {
             assert_eq!(v.list_focus(cx), v.view_focus);
         });
     }
+
+    #[gpui::test]
+    fn p3c_meetings_waiting_list_tab_reveals_controls(cx: &mut gpui::TestAppContext) {
+        use broscribe_ipc::{StoppedRecording, StoppedRecordingState};
+        use std::sync::Arc;
+
+        let (dir, _lib, state, _, _, _) = setup_library_test(cx, &["Synthetic workshop"]);
+        let daemon = cx.update(|cx| {
+            crate::daemon::DaemonClient::detached(
+                Arc::new(crate::daemon::SocketTransport::new(
+                    dir.path().to_path_buf(),
+                )),
+                cx,
+            )
+        });
+        state.update(cx, |state, cx| state.attach_daemon(daemon.clone(), cx));
+        daemon.update(cx, |daemon, _| {
+            daemon.connected = true;
+            daemon.panel.stopped = (0..8)
+                .map(|i| StoppedRecording {
+                    session_id: format!("s-backlog-{i}"),
+                    title: Some(format!("Waiting call {i}")),
+                    tags: vec![],
+                    stopped_at: chrono::Utc::now(),
+                    stop_reason: Some("disk_low".into()),
+                    frozen_journal_folder: None,
+                    state: StoppedRecordingState::Queued { ahead: i },
+                })
+                .collect();
+        });
+        let (_view, visual) = crate::ui::kit::root_window(cx, 900., 560., |window, cx| {
+            cx.new(|cx| LibraryView::new(state.clone(), window, cx))
+        });
+        visual.run_until_parked();
+        crate::ui::kit::assert_tab_region_at_both_sizes(
+            visual,
+            "Waiting",
+            "library-waiting-list",
+            &["Recording controls"],
+        );
+    }
 }

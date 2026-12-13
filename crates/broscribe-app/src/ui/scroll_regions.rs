@@ -73,6 +73,7 @@ const REGIONS: &[(&str, &str, &str, Cover)] = &[
     ("views/library/render.rs", "render", "library", Tab("r13_meetings_tokens_and_imports_tab_reveal_their_controls")),
     ("views/library/render.rs", "render", "library-empty-scroll", Tab("r13_meetings_empty_page_and_rows_keep_tab_focus_visible")),
     ("views/library/render.rs", "render", "library-filter-tokens", Tab("r13_meetings_tokens_and_imports_tab_reveal_their_controls")),
+    ("views/library/render.rs", "waiting_section", "library-waiting-list", Tab("p3c_meetings_waiting_list_tab_reveals_controls")),
     ("views/meeting/about.rs", "about_card", "enrichment-content", Tab("about_tab_reveals_controls_inside_a_summary_taller_than_the_viewport")),
     ("views/meeting/mod.rs", "present_export_from", "export-dialog-body", Tab("r13_meeting_dialogs_and_popovers_tab_reveal_their_controls")),
     ("views/meeting/mod.rs", "new", "meeting-recording-retention-panel", Tab("recording_keep_menu_and_popover_round_trip_with_undo_and_retention")),

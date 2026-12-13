@@ -1585,14 +1585,14 @@ impl LibraryView {
         let stopped_early_label = i18n::t_in(locale, Key::LibraryWaitingStoppedEarly);
         let aria = i18n::t_in(locale, Key::LibraryWaitingAria);
 
-        let mut list = div()
+        let mut list = kit::scroll_y("library-waiting-list")
             .flex()
             .flex_col()
+            .max_h(rems(14.))
             .border_1()
             .border_color(theme.border)
             .rounded(kit::RADIUS_INSET)
-            .bg(theme.background)
-            .overflow_hidden();
+            .bg(theme.background);
 
         for (index, row) in visible.iter().enumerate() {
             let warning = waiting_stop_warning(row);

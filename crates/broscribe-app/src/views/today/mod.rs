@@ -123,7 +123,7 @@ impl Capture {
                             conflict_paths,
                         } => (
                             Phase::Retrying,
-                            "Retrying".into(),
+                            i18n::t_in(locale, Key::RecordSavingRetryingEllipsis).to_owned(),
                             cause.clone(),
                             conflict_paths.clone(),
                         ),
@@ -140,15 +140,9 @@ impl Capture {
                             ..
                         } => {
                             let status = if *save_failed {
-                                if *retryable {
-                                    broscribe_ipc::recording_words::RECORDING_SAVE_FAILED.into()
-                                } else {
-                                    "Couldn’t save recording".into()
-                                }
-                            } else if *retryable {
-                                i18n::t_in(locale, Key::RecordSavingCouldntTranscribe).to_owned()
+                                i18n::t_in(locale, Key::RecordSavingFailed).to_owned()
                             } else {
-                                "Couldn’t save recording".into()
+                                i18n::t_in(locale, Key::RecordSavingCouldntTranscribe).to_owned()
                             };
                             (
                                 Phase::Failed { retry: *retryable },
@@ -230,7 +224,9 @@ impl Capture {
                             ),
                         };
                     let status = match phase {
-                        Phase::Retrying => "Retrying".into(),
+                        Phase::Retrying => {
+                            i18n::t_in(locale, Key::RecordSavingRetryingEllipsis).to_owned()
+                        }
                         Phase::Transcribing => {
                             i18n::t_in(locale, Key::RecordSavingTranscribingEllipsis).to_owned()
                         }
@@ -243,7 +239,9 @@ impl Capture {
                             capture_active,
                             locale,
                         ),
-                        Phase::Failed { retry: false } => "Couldn’t save recording".into(),
+                        Phase::Failed { retry: false } => {
+                            i18n::t_in(locale, Key::RecordSavingFailed).to_owned()
+                        }
                         _ => panel::stopped_summary_in(
                             &recording.state,
                             job_running,
@@ -896,13 +894,21 @@ impl TodayView {
                 panel::auto_stop_call(&id, stop, false, None)
             }
             RecordingCommand::Retry => {
+                // Action-time authorization always re-verifies freshly via
+                // `confirms_recording_library` (whereas display-time uses the
+                // off-UI cached `feed.daemon_activity().is_some()`), then
+                // validates against the freshly reconciled pending recordings
+                // so queue-only Retry buttons work identically to daemon rows.
                 let authorized =
                     confirms_recording_library(daemon, self.state.read(cx).library().root());
+                let snapshot =
+                    crate::views::activity::today_activity_snapshot(self.state.read(cx), cx);
+                let pending = authorized.then_some(snapshot.pending_recordings.as_slice());
                 let capture = Capture::read(
                     daemon,
                     &AgentStartStatus::Idle,
                     authorized,
-                    None,
+                    pending,
                     self.local_worker_job_running,
                     crate::i18n::locale(cx),
                 );
@@ -954,6 +960,8 @@ impl TodayView {
         let Some(daemon) = self.daemon.as_ref().map(|daemon| daemon.read(cx)) else {
             return;
         };
+        // Action-time guard re-verifies freshly via `confirms_recording_library`
+        // (same-turn library changes reject immediately before a redraw).
         let authorized = confirms_recording_library(daemon, self.state.read(cx).library().root());
         let capture = Capture::read(
             daemon,

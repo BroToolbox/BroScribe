@@ -1175,16 +1175,18 @@ impl RecordingPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
+        let locale = crate::i18n::locale(cx);
         let issues: Vec<_> = self
             .model(cx)
             .journal_issues
             .iter()
             .filter_map(|issue| {
-                let words = journal_library_issue(&issue.code)?;
+                journal_library_issue(&issue.code)?;
+                let unknown = issue.code == JOURNAL_LIBRARY_UNKNOWN;
                 Some((
                     issue.session_id.clone(),
-                    issue.code == JOURNAL_LIBRARY_UNKNOWN,
-                    words,
+                    unknown,
+                    library_blocked_text_in(unknown, locale),
                 ))
             })
             .collect();
