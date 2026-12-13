@@ -9,3 +9,23 @@ replacement = "whisper-small"
 id = "nemo-titanet-small"
 role = "speaker_embedding"
 replacement = "nemo-titanet-large"
+
+[[retired_model]]
+id = "potion-multilingual-128m"
+role = "text_embedding"
+replacement = "multilingual-e5-small"
+
+[[retired_model]]
+id = "potion-base-8m"
+role = "text_embedding"
+replacement = "multilingual-e5-small"
+
+[[retired_model]]
+id = "potion-retrieval-32m"
+role = "text_embedding"
+replacement = "multilingual-e5-small"
+
+[[retired_model]]
+id = "blink-multilingual-64m-int8"
+role = "text_embedding"
+replacement = "multilingual-e5-small"

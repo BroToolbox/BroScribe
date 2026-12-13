@@ -825,7 +825,13 @@ fn emit_person_edit(ctx: &mut Ctx<'_>, outcome: &ops::PersonEditOutcome, undo: b
     })
 }
 
+const REBUILD_STOP_NOTICE: &str = "Stopping search indexing before the next batch: \
+    the rebuilt index and completed batches are kept. Press Ctrl-C again to quit at once.";
+
 pub(super) fn rebuild(ctx: &mut Ctx<'_>, dry_run: bool, expect_search: Option<&str>) -> Result<()> {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     let config = ctx.config()?;
     let lib = ctx.library_existing(&config)?;
     if dry_run {
@@ -844,22 +850,41 @@ pub(super) fn rebuild(ctx: &mut Ctx<'_>, dry_run: bool, expect_search: Option<&s
             writeln!(out, "Dry run: no index rebuilt.")
         });
     }
+    let cancel = match &ctx.request_cancel {
+        Some(cancel) => Arc::clone(cancel),
+        None => {
+            let cancel = Arc::new(AtomicBool::new(false));
+            super::enrich::watch_interrupts(
+                Arc::clone(&cancel),
+                REBUILD_STOP_NOTICE,
+                ctx.background_notes(),
+            );
+            cancel
+        }
+    };
     let mut model_error = None;
-    let outcome = broscribe_pipeline::vectors::rebuild_index_checked(&lib, || {
-        ctx.check_request_cancelled()?;
-        let config = ctx.config()?;
-        let bound =
-            broscribe_pipeline::vectors::admit_search(&config, ctx.data_dir(), expect_search)?;
-        let model = broscribe_pipeline::vectors::text_model(
-            &config,
-            ctx.data_dir(),
-            ctx.deps.secrets.as_ref(),
-            &ctx.deps.execution,
-        )
-        .map_err(|error| model_error = Some(error))
-        .ok();
-        Ok((model, bound))
-    })?;
+    let outcome =
+        broscribe_pipeline::vectors::rebuild_index_checked(&lib, Some(cancel.as_ref()), || {
+            ctx.check_request_cancelled()?;
+            if cancel.load(Ordering::SeqCst) {
+                return Err(Error::Service {
+                    code: "interrupted",
+                    message: "search indexing was interrupted before rebuilding the index".into(),
+                });
+            }
+            let config = ctx.config()?;
+            let bound =
+                broscribe_pipeline::vectors::admit_search(&config, ctx.data_dir(), expect_search)?;
+            let model = broscribe_pipeline::vectors::text_model(
+                &config,
+                ctx.data_dir(),
+                ctx.deps.secrets.as_ref(),
+                &ctx.deps.execution,
+            )
+            .map_err(|error| model_error = Some(error))
+            .ok();
+            Ok((model, bound))
+        })?;
     if let Some(error) = model_error {
         ctx.note(format!("note: no search vectors: {error}"));
     }

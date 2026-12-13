@@ -62,17 +62,6 @@ preference = [
   "OFL-1.1",
 ]
 
-# Reviewed licence for a crate that declares only `license-file`. Pinned to the
-# crate version and the SHA-256 of that file, so any change fails until it is
-# reviewed again.
-[[override]]
-name = "model2vec-rs"
-version = "0.4.0"
-license = "MIT"
-file = "LICENSE"
-sha256 = "6869ad291a9df9866448579b7157bf337373a21ced5b4b315e68b2924aff2ab9"
-evidence = "Crate manifest has license-file = \"LICENSE\" and no SPDX licence; the shipped LICENSE is the MIT License text (Copyright (c) 2025 The Minish Lab)."
-
 # Licence texts a crate does not ship, each reviewed from the crate's upstream
 # repository at the locked version (commit from the package's
 # .cargo_vcs_info.json) and pinned by SHA-256. Where upstream publishes no

@@ -640,7 +640,7 @@ fn role_runtimes(role: Role) -> &'static [&'static str] {
         Role::Asr => &[crate::sherpa::RUNTIME, crate::whisper::RUNTIME],
         Role::Vad => &[crate::sherpa::RUNTIME, BUILTIN_RUNTIME],
         Role::Live | Role::Diarization | Role::SpeakerEmbedding => &[crate::sherpa::RUNTIME],
-        Role::TextEmbedding => &[crate::text_embedding::MODEL2VEC_RUNTIME],
+        Role::TextEmbedding => &[crate::text_embedding::RTEN_RUNTIME],
         Role::Ocr => &[OCRS_RUNTIME],
         Role::Joint | Role::Aec | Role::Llm => &[],
     }
@@ -755,7 +755,7 @@ mod tests {
         assert!(r.get("nemo-titanet-small").is_none());
         assert!(r.get("whisper-base").is_none());
         assert!(r.profile("whisper-base").is_err());
-        assert_eq!(r.with_role(Role::SpeakerEmbedding).count(), 2);
+        assert_eq!(r.with_role(Role::SpeakerEmbedding).count(), 3);
         assert_eq!(r.require("nope").unwrap_err().code(), "model_missing");
     }
 
@@ -1330,6 +1330,71 @@ live_model = "parakeet-tdt-0.6b-v3"
         .unwrap();
         assert_eq!(
             Registry::load(dir.path()).unwrap_err().code(),
+            "invalid_input"
+        );
+    }
+
+    #[test]
+    fn rten_text_embeddings_and_campplus_and_retired_model2vec_migrations() {
+        let r = Registry::builtin().unwrap();
+        for retired in [
+            "potion-multilingual-128m",
+            "potion-base-8m",
+            "potion-retrieval-32m",
+            "blink-multilingual-64m-int8",
+        ] {
+            assert!(r.get(retired).is_none(), "{retired} should be retired");
+            let mut old = Profile {
+                text_embedding: retired.into(),
+                ..Profile::default()
+            };
+            let migrated = r.migrate_profile(&mut old);
+            assert_eq!(
+                migrated,
+                [ModelMigration {
+                    role: "text_embedding".into(),
+                    from: retired.into(),
+                    to: "multilingual-e5-small".into(),
+                }]
+            );
+            assert_eq!(old.text_embedding, "multilingual-e5-small");
+        }
+
+        let e5 = r
+            .require_as("multilingual-e5-small", Role::TextEmbedding)
+            .unwrap();
+        assert_eq!(e5.runtime, "rten");
+        assert_eq!(e5.license, "MIT");
+        assert!(e5.license_verified);
+
+        let bge = r.require_as("bge-m3", Role::TextEmbedding).unwrap();
+        assert_eq!(bge.runtime, "rten");
+        assert_eq!(bge.license, "MIT");
+        assert!(bge.license_verified);
+        assert!(bge.files.iter().any(|f| f.file_name() == "model.onnx_data"));
+
+        let campplus = r
+            .require_as("3dspeaker-campplus-en", Role::SpeakerEmbedding)
+            .unwrap();
+        assert_eq!(campplus.runtime, "onnx");
+        assert_eq!(campplus.license, "Apache-2.0");
+        assert!(campplus.license_verified);
+        assert_eq!(campplus.languages, ["en"]);
+        assert_eq!(
+            campplus.param_f64("clustering_threshold").unwrap(),
+            Some(0.7)
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(USER_REGISTRY_FILE),
+            "[[provider]]\nid = \"off\"\nname = \"Bad\"\nvendor = \"V\"\nruntime = \"openai-compatible-http\"\npurpose = \"text_embedding\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            crate::llm::registry::ProviderRegistry::load(dir.path())
+                .unwrap_err()
+                .code(),
             "invalid_input"
         );
     }

@@ -29,7 +29,9 @@ pub use registry::{
 };
 pub use sherpa::SherpaProvider;
 pub use store::{Health, ModelStore, OrphanedModel, VerifiedMarker};
-pub use text_embedding::{FakeTextEmbedder, HttpEmbedder, Model2VecEmbedder, TextEmbedder};
+pub use text_embedding::{
+    FakeTextEmbedder, HttpEmbedder, RTEN_RUNTIME, RtenTextEmbedder, TextEmbedder,
+};
 pub use webrtc_vad::WebRtcVad;
 pub use whisper::WhisperAsr;
 

@@ -3558,6 +3558,8 @@ impl SettingsView {
                 || self.models.list.model_name(&id),
                 |provider| provider.name.clone(),
             );
+        let is_search_off =
+            role == "text_embedding" && broscribe_core::config::is_text_embedding_off(&id);
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
@@ -3573,11 +3575,16 @@ impl SettingsView {
                 let message = match result {
                     Ok(v) => {
                         this.models.doctor = None;
-                        let mut text = format!(
-                            "{name} is now used for {}.",
-                            role_label(&role).to_lowercase()
-                        );
-                        if v["installed"].as_bool() == Some(false) {
+                        let mut text = if is_search_off {
+                            "Search by meaning is turned off. Keyword search still works."
+                                .to_owned()
+                        } else {
+                            format!(
+                                "{name} is now used for {}.",
+                                role_label(&role).to_lowercase()
+                            )
+                        };
+                        if !is_search_off && v["installed"].as_bool() == Some(false) {
                             text.push_str(" It is not downloaded yet.");
                         }
                         if v["live_model"]["platform_supported"].as_bool() == Some(false) {
@@ -3597,7 +3604,11 @@ impl SettingsView {
                         Ok(text)
                     }
                     Err(e) => Err(failure_text(
-                        &format!("Couldn't switch to {name}."),
+                        &if is_search_off {
+                            "Couldn't turn off search by meaning.".to_owned()
+                        } else {
+                            format!("Couldn't switch to {name}.")
+                        },
                         &e.user_text(),
                         "",
                     )),
@@ -6568,14 +6579,169 @@ mod tests {
     }
 
     #[gpui::test]
+    fn search_picker_can_turn_off_semantic_search_and_reopens_as_off(cx: &mut TestAppContext) {
+        use super::providers::tests::{args_log, synthetic_providers_cli};
+        use crate::ui::kit::dialog_gate::{click, draw};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let paths = resolve_paths(&FakePaths::new(root)).unwrap();
+        let cli = synthetic_providers_cli(root, &paths.data_dir);
+        let mut off_cfg = Config::default();
+        off_cfg.profile.text_embedding.clear();
+        off_cfg.save(&root.join("staged-selection")).unwrap();
+
+        let open_search = |view: &Entity<SettingsView>, visual: &mut gpui::VisualTestContext| {
+            visual.update(|window, cx| {
+                view.update(cx, |view, cx| {
+                    view.set_page(SettingsPage::Search, window, cx)
+                });
+            });
+            visual.run_until_parked();
+            draw(visual);
+        };
+        let (_, view, visual) = settings_root_window_with(cx, root, Config::default(), cli.clone());
+        open_search(&view, visual);
+
+        click(visual, "settings-search-picker", Role::ComboBox);
+        visual.simulate_input("Off");
+        visual.simulate_keystrokes("enter");
+        visual.run_until_parked();
+
+        let local_token = broscribe_core::config::SearchDestination::local()
+            .preview()
+            .unwrap()
+            .token;
+        assert!(args_log(root).contains(&format!(
+            "models use text_embedding off --require-installed --expect-search {local_token}"
+        )));
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("text_embedding-model-result-off")),
+                (
+                    "Status",
+                    "Search by meaning is turned off. Keyword search still works."
+                )
+            );
+        });
+
+        visual.update(|window, _| window.remove_window());
+        let saved = Config::load(&paths.data_dir).unwrap();
+        assert_eq!(saved.profile.text_embedding, "");
+        let (_, reopened, visual) = settings_root_window_with(cx, root, saved, cli);
+        open_search(&reopened, visual);
+        visual.update(|window, _cx| {
+            let picker = gpui::base::test_support::snapshots(window)
+                .into_iter()
+                .find(|node| node.role() == Some(Role::ComboBox))
+                .unwrap();
+            assert_eq!(picker.value(), Some("Off"));
+        });
+    }
+
+    #[gpui::test]
+    fn search_picker_excludes_providers_sharing_retired_model_ids(cx: &mut TestAppContext) {
+        use super::providers::tests::{args_log, synthetic_providers_cli};
+        use crate::ui::kit::dialog_gate::{click, draw};
+        use broscribe_core::config::ProviderConfig;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let paths = resolve_paths(&FakePaths::new(root)).unwrap();
+        let cli = synthetic_providers_cli(root, &paths.data_dir);
+        std::fs::write(
+            root.join("providers.json"),
+            serde_json::json!({"providers": [
+                {"id": "embed", "name": "Synthetic Embeddings",
+                 "runtime": "openai-compatible-http", "purpose": "text_embedding",
+                 "enabled": true, "origin": "https://embedding.example.test",
+                 "consent_text": "Embedding terms.", "has_key": false},
+                {"id": "potion-multilingual-128m", "name": "Retired Conflict Search",
+                 "runtime": "openai-compatible-http", "purpose": "text_embedding",
+                 "enabled": true, "origin": "https://conflict.example.test",
+                 "consent_text": "Conflict terms.", "has_key": false}
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut cfg = Config::default();
+        cfg.providers.insert(
+            "embed".into(),
+            ProviderConfig {
+                enabled: true,
+                consented_at: Some("2026-11-14T00:00:00Z".parse().unwrap()),
+                model: Some("synthetic-text".into()),
+                base_url: Some("https://embedding.example.test/v1".into()),
+            },
+        );
+        cfg.providers.insert(
+            "potion-multilingual-128m".into(),
+            ProviderConfig {
+                enabled: true,
+                consented_at: Some("2026-11-14T00:00:00Z".parse().unwrap()),
+                model: Some("conflict-text".into()),
+                base_url: Some("https://conflict.example.test/v1".into()),
+            },
+        );
+
+        let (_, view, visual) = settings_root_window_with(cx, root, cfg, cli);
+        visual.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.set_page(SettingsPage::Search, window, cx)
+            });
+        });
+        visual.run_until_parked();
+        draw(visual);
+
+        click(visual, "settings-search-picker", Role::ComboBox);
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            let picker_items: Vec<&str> = tree
+                .nodes
+                .iter()
+                .filter(|node| node.role == "ListItem")
+                .map(|node| node.name.as_str())
+                .collect();
+            assert!(
+                picker_items
+                    .iter()
+                    .any(|name| name.contains("Synthetic Embeddings")),
+                "expected normal search provider in picker: {picker_items:?}"
+            );
+            assert!(
+                !picker_items
+                    .iter()
+                    .any(|name| name.contains("Retired Conflict Search")),
+                "retired-ID provider must be excluded from search picker: {picker_items:?}"
+            );
+        });
+        visual.simulate_input("Retired Conflict Search");
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert!(
+                tree.nodes
+                    .iter()
+                    .any(|node| node.role == "List"
+                        && node.name == "Search by meaning, no matches"),
+                "filtering by retired provider name should match nothing"
+            );
+        });
+        visual.simulate_keystrokes("enter");
+        visual.run_until_parked();
+        assert!(!args_log(root).contains("potion-multilingual-128m"));
+    }
+
+    #[gpui::test]
     fn switching_to_a_search_server_replaces_the_earlier_result(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let (_, settings) = settings_window(cx, dir.path(), Arc::new(FakeMicCapture::new(16_000)));
         settings
             .update(cx, |this, _, cx| {
                 this.models.outcomes.insert(
-                    ("text_embedding".into(), "potion-base-8m".into()),
-                    outcome(Ok("Potion Base 8M is now used for search.".into())),
+                    ("text_embedding".into(), "bge-m3".into()),
+                    outcome(Ok("BGE-M3 is now used for search.".into())),
                 );
                 this.use_model(
                     "text_embedding".into(),

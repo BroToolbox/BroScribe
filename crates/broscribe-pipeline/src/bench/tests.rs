@@ -323,7 +323,7 @@ fn candidate_specs_replace_models_by_role() {
         )
         .is_err()
     );
-    assert!(candidate_profile("potion-multilingual-128m", &active, &registry).is_err());
+    assert!(candidate_profile("multilingual-e5-small", &active, &registry).is_err());
     assert!(candidate_profile("no-such-model", &active, &registry).is_err());
 }
 
