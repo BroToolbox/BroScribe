@@ -787,8 +787,8 @@ impl ReviewView {
         let lib = state.library().clone();
         let data_dir = state.paths().data_dir.clone();
         let task = cx.background_executor().spawn(async move {
-            let result =
-                Config::load(&data_dir).and_then(|config| receipt.replay(&lib, &config, redo));
+            let result = Config::load_effective(&data_dir)
+                .and_then(|(config, _)| receipt.replay(&lib, &config, redo));
             (receipt, result)
         });
         cx.spawn(async move |view, cx| {

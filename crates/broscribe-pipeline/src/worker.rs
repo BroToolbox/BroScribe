@@ -1727,7 +1727,8 @@ fn confirm_job(
     let inp = ConfirmInput::from_json(job)?;
     let live: LiveConfirmationFence = input(job)?;
     // The active model as configured now, not when the worker started.
-    let active = broscribe_core::config::Config::load(data_dir)?
+    let active = broscribe_core::config::Config::load_effective(data_dir)?
+        .0
         .profile
         .speaker_embedding;
     if let Some(reason) = confirm_stale_reason(env.lib, &inp, &active)? {
@@ -1766,7 +1767,8 @@ fn confirm_job(
     // The active model may have changed while the samples were embedded:
     // revalidate against the configuration as it is now, under the lock.
     lease.commit(env.lib, JobState::Done, |tx, _| {
-        let active = broscribe_core::config::Config::load(data_dir)?
+        let active = broscribe_core::config::Config::load_effective(data_dir)?
+            .0
             .profile
             .speaker_embedding;
         commit_confirmation(tx, &inp, &active, &namespace, &samples, &live, &publication)
@@ -1778,7 +1780,8 @@ fn line_confirmation_meeting(
     data_dir: &Path,
     inp: &LineConfirmationInput,
 ) -> Result<Option<Meeting>> {
-    let active = broscribe_core::config::Config::load(data_dir)?
+    let active = broscribe_core::config::Config::load_effective(data_dir)?
+        .0
         .profile
         .speaker_embedding;
     // A profile that cannot be looked at is an error, never "forgotten".
@@ -1880,7 +1883,8 @@ fn centroids_meeting(
     data_dir: &Path,
     inp: &SpeakerCentroidsInput,
 ) -> Result<Option<Meeting>> {
-    let active = broscribe_core::config::Config::load(data_dir)?
+    let active = broscribe_core::config::Config::load_effective(data_dir)?
+        .0
         .profile
         .speaker_embedding;
     if inp.model != active {
@@ -3569,6 +3573,9 @@ mod tests {
             fn load_vad(&self, model_id: &str) -> Result<Box<dyn broscribe_models::Vad + Send>> {
                 FakeModelProvider::default().load_vad(model_id)
             }
+            fn load_asr(&self, model_id: &str) -> Result<Box<dyn broscribe_models::Asr + Send>> {
+                FakeModelProvider::default().load_asr(model_id)
+            }
             fn load_embedder(
                 &self,
                 model_id: &str,
@@ -5061,6 +5068,10 @@ mod follow_up_tests {
                 FakeModelProvider::default().load_vad(id)
             }
 
+            fn load_asr(&self, id: &str) -> Result<Box<dyn broscribe_models::Asr + Send>> {
+                FakeModelProvider::default().load_asr(id)
+            }
+
             fn load_embedder(
                 &self,
                 id: &str,
@@ -5579,6 +5590,9 @@ mod follow_up_tests {
             Err(Error::Inference("synthetic models are missing".into()))
         }
         fn load_vad(&self, _: &str) -> Result<Box<dyn broscribe_models::Vad + Send>> {
+            Err(Error::Inference("synthetic models are missing".into()))
+        }
+        fn load_asr(&self, _: &str) -> Result<Box<dyn broscribe_models::Asr + Send>> {
             Err(Error::Inference("synthetic models are missing".into()))
         }
         fn load_embedder(

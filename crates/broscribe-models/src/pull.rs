@@ -1125,6 +1125,11 @@ mod tests {
             accepts_hotwords: false,
             params: toml::Table::new(),
             live_model: None,
+            runtime_label: None,
+            accuracy: None,
+            speed: None,
+            language_scores: std::collections::BTreeMap::new(),
+            score_proxy_note: None,
         }
     }
 

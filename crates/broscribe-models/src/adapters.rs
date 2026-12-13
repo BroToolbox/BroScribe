@@ -97,6 +97,10 @@ pub trait ModelProvider: Send + Sync {
     /// readiness check).
     fn load_vad(&self, model_id: &str) -> Result<Box<dyn Vad + Send>>;
 
+    /// Loads only one ASR model, for isolated speech-model checks without
+    /// requiring VAD, diarization or speaker-embedding downloads.
+    fn load_asr(&self, model_id: &str) -> Result<Box<dyn Asr + Send>>;
+
     /// Loads only one speaker-embedding model, for commands that embed audio
     /// without transcribing or diarizing it (e.g. re-embedding after a switch).
     fn load_embedder(&self, model_id: &str) -> Result<Box<dyn SpeakerEmbedder + Send>>;

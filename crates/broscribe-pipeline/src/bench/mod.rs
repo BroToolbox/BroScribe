@@ -749,6 +749,7 @@ fn store_calibration(
     let (config, thresholds) = Config::update(data_dir, |config| {
         Ok(config.set_calibrated_thresholds(model, thresholds))
     })?;
+    let config = config.into_effective(data_dir);
     out.written = true;
     out.thresholds = Some(thresholds);
     if let Some(report) = out.report.as_object_mut() {

@@ -739,9 +739,11 @@ pub(crate) enum ModelState {
 
 fn profile_models(data_dir: &Path, profile: &Profile) -> Result<ProfileModels> {
     let registry = Registry::load(data_dir)?;
+    let mut effective = profile.clone();
+    registry.migrate_profile(&mut effective);
     let store = ModelStore::new(data_dir);
     let mut roles = Vec::new();
-    for (entry, entry_roles) in super::models::profile_models(&registry, profile)? {
+    for (entry, entry_roles) in super::models::profile_models(&registry, &effective)? {
         let state = match store.doctor(entry, false) {
             Ok(Health::Installed) => ModelState::Installed,
             Ok(Health::Missing) => ModelState::Missing,

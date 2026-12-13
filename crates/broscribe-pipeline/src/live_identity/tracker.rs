@@ -95,7 +95,7 @@ impl EvidenceSource for LibraryEvidence {
     fn current(&mut self) -> Result<Arc<Evidence>> {
         let fingerprint = evidence_fingerprint(&self.lib)?;
         let config = match &self.data_dir {
-            Some(dir) => Some(Config::load(dir)?),
+            Some(dir) => Some(Config::load_effective(dir)?.0),
             None => None,
         };
         let thresholds = config.as_ref().and_then(|c| c.thresholds(&self.model));

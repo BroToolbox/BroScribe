@@ -154,13 +154,13 @@ impl ReviewView {
         let data_dir = state.paths().data_dir.clone();
         let task = cx.background_executor().spawn(async move {
             let result = library.write(|tx| {
-                let config = Config::load(&data_dir)?;
+                let config = Config::load_effective(&data_dir)?.0;
                 ops::dismiss_short_reviews(tx, &config, &preview)
             });
             match result {
                 Ok((outcome, receipt)) => Ok(ShortDismissal::Applied(outcome, receipt)),
                 Err(error) if error.code() == broscribe_core::confirmation::CHANGED_CODE => {
-                    let config = Config::load(&data_dir)?;
+                    let config = Config::load_effective(&data_dir)?.0;
                     Ok(ShortDismissal::Changed(ops::preview_short_reviews(
                         &library, &config,
                     )?))

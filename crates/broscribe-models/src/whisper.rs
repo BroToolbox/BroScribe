@@ -583,5 +583,29 @@ mod tests {
             assert!(asr.prompt.is_empty());
             assert!(asr.transcribe(&[]).unwrap().tokens.is_empty());
         }
+
+        #[test]
+        #[ignore = "needs downloaded models"]
+        fn whisper_large_v3_transcribes_sample_clip() {
+            let data_dir = data_dir();
+            let registry = Registry::builtin().unwrap();
+            let entry = registry.get("whisper-large-v3").unwrap();
+            let opts = PullOptions::from_env(false);
+            let execution = crate::ExecutionContext::new(
+                broscribe_platform_native::NativePlatform::process_tree_control(),
+                broscribe_platform_native::NativePlatform::trust_store(),
+            );
+            pull(entry, &data_dir, &opts, &mut |_, _| {}, &execution).unwrap();
+            assert_eq!(
+                ModelStore::new(&data_dir).doctor(entry, true).unwrap(),
+                crate::Health::Installed
+            );
+
+            let p = SherpaProvider::new(registry, &data_dir);
+            let asr = crate::ModelProvider::load_asr(&p, "whisper-large-v3").unwrap();
+            let audio = crate::sample_clip_5s_pcm16k();
+            let out = asr.transcribe_with(&audio, Some("en")).unwrap();
+            check(&out, audio.len() as f32 / SAMPLE_RATE as f32);
+        }
     }
 }

@@ -497,7 +497,7 @@ mod tests {
         })
         .unwrap();
 
-        let mut small = ToneEmbedder::new("nemo-titanet-small", 8);
+        let mut small = ToneEmbedder::new("wespeaker-resnet34-lm", 8);
         small.max_samples = Some(2 * 16_000);
         let r = reembed(&lib, &chain, &small).unwrap();
         assert_eq!(r.speakers_recomputed, 1);
@@ -505,7 +505,7 @@ mod tests {
         let after = lib.load_meeting(&m.id).unwrap();
         assert_eq!(
             after.speaker(s1).unwrap().centroid.as_ref().unwrap().model,
-            "nemo-titanet-small"
+            "wespeaker-resnet34-lm"
         );
         assert!(after.speaker(s2).unwrap().centroid.is_none());
         let vps = lib.load_voiceprints(&ana.id).unwrap();
@@ -513,7 +513,7 @@ mod tests {
         let new = vps
             .embeddings
             .iter()
-            .find(|e| e.model == "nemo-titanet-small")
+            .find(|e| e.model == "wespeaker-resnet34-lm")
             .unwrap();
         assert_eq!((new.source.start, new.source.end), (0.5, 3.5));
         assert_eq!(new.dim, 8);
@@ -608,7 +608,7 @@ mod tests {
         .unwrap();
 
         let embedder = Hooked {
-            inner: ToneEmbedder::new("nemo-titanet-small", 8),
+            inner: ToneEmbedder::new("wespeaker-resnet34-lm", 8),
             hook: std::cell::Cell::new(Some(Box::new(|| {
                 // The user corrects the print away after the snapshot.
                 lib.write(|tx| {
@@ -671,7 +671,7 @@ mod tests {
             })
             .unwrap();
         let embedder = Hooked {
-            inner: ToneEmbedder::new("nemo-titanet-small", 8),
+            inner: ToneEmbedder::new("wespeaker-resnet34-lm", 8),
             hook: std::cell::Cell::new(Some(Box::new(|| {
                 // A reanalysis publishes another speaker numbering.
                 fx.lib

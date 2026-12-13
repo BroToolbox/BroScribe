@@ -1,0 +1,11 @@
+# Retired built-in models migrated in memory unless restored in <data_dir>/models.toml.
+# Validated against built-in registry.toml by broscribe-models::Registry::builtin().
+[[retired_model]]
+id = "whisper-base"
+role = "asr"
+replacement = "whisper-small"
+
+[[retired_model]]
+id = "nemo-titanet-small"
+role = "speaker_embedding"
+replacement = "nemo-titanet-large"

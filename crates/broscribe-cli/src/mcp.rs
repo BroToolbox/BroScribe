@@ -2955,7 +2955,7 @@ fn transcript_uri(id: &MeetingId) -> String {
 /// The current config, or `mcp_disabled` unless `[mcp] enabled = true`. Read
 /// for every request, so turning MCP off stops a running server's access.
 pub(crate) fn enabled_config(data_dir: &Path) -> Result<Config> {
-    let config = Config::load(data_dir)?;
+    let config = Config::load_effective(data_dir)?.0;
     if config.mcp_enabled() {
         Ok(config)
     } else {
@@ -4468,10 +4468,11 @@ mod tests {
             // Measured after compaction (preserving additionalProperties: false and ID source hints):
             // 86,311 B before adding edit_transcript_text, split_transcript_line and their
             // edit_meeting_session variants; ~89,700 B with those two tools included;
-            // 90,379 B tools/list (91,007 B handshake) after adding get_app_language and set_app_language.
+            // 90,379 B tools/list (91,007 B handshake) after adding get_app_language and set_app_language;
+            // 92,552 B after adding try_setup's asr_only.
             assert!(
-                tools_bytes <= 92_500,
-                "tools/list grew to {tools_bytes} B (budget <= 92,500 B; baseline 120,665 B)"
+                tools_bytes <= 93_000,
+                "tools/list grew to {tools_bytes} B (budget <= 93,000 B; baseline 120,665 B)"
             );
             assert!(
                 handshake_bytes <= 93_500,
