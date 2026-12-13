@@ -13,11 +13,14 @@
 //! list before changing them (see [`crate::index::Index::repair_pending`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ffi::OsString;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
+
+use crate::error::{StoredError, clone_lookup_error};
 
 use crate::index::IndexItem;
 use crate::lock::{LibraryLock, LockGuard};
@@ -37,13 +40,46 @@ thread_local! {
     /// Test hook: the next [`WriteTx::save_meeting`] on this thread stops
     /// right after writing `meeting.json`, as a crash there would.
     pub(crate) static FAIL_AFTER_MEETING_JSON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static MEETING_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PERSON_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-#[cfg(test)]
-pub(crate) fn meeting_reads() -> usize {
+#[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
+thread_local! {
+    static MEETING_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SCAN_MEETING_FOLDERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static MONTH_LISTINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[doc(hidden)]
+#[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
+pub fn meeting_reads() -> usize {
     MEETING_READS.get()
+}
+
+#[doc(hidden)]
+#[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
+pub fn scan_meeting_folders_count() -> usize {
+    SCAN_MEETING_FOLDERS.get()
+}
+
+#[doc(hidden)]
+#[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
+pub fn month_listings_count() -> usize {
+    MONTH_LISTINGS.get()
+}
+
+#[doc(hidden)]
+#[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
+pub fn reset_read_counters() {
+    MEETING_READS.set(0);
+    SCAN_MEETING_FOLDERS.set(0);
+    MONTH_LISTINGS.set(0);
+}
+
+#[doc(hidden)]
+#[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
+pub(crate) fn note_month_listing() {
+    MONTH_LISTINGS.set(MONTH_LISTINGS.get() + 1);
 }
 
 #[cfg(test)]
@@ -488,6 +524,8 @@ impl Library {
 
     /// Keep readable branches available for scoped lookups and retention.
     pub fn scan_meeting_folders(&self, skipped: &mut Vec<Error>) -> Result<Vec<PathBuf>> {
+        #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
+        SCAN_MEETING_FOLDERS.set(SCAN_MEETING_FOLDERS.get() + 1);
         let mut out = Vec::new();
         for year in subdirs(&self.root)? {
             if !is_digits(&year, 4) {
@@ -504,6 +542,8 @@ impl Library {
                 if !is_digits(&month, 2) {
                     continue;
                 }
+                #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
+                note_month_listing();
                 match subdirs(&month) {
                     Ok(dirs) => out.extend(dirs),
                     Err(error) => skipped.push(error),
@@ -600,7 +640,7 @@ impl Library {
     /// an invariant (a hand-edited file) are ignored with a review note,
     /// never an error (`ops::sanitize_overlay`).
     pub fn load_meeting_at(&self, dir: &Path) -> Result<Meeting> {
-        #[cfg(test)]
+        #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
         MEETING_READS.set(MEETING_READS.get() + 1);
         let mut meeting =
             schema::migrate_meeting(fsutil::read_json(&dir.join(paths::MEETING_JSON))?)?;
@@ -625,6 +665,76 @@ impl Library {
         Ok(MeetingLookup {
             lib: self,
             dirs: dirs_by_hex(self.scan_meeting_folders(skipped)?),
+        })
+    }
+
+    /// Scans the meeting tree once into a lookup that serves accessible
+    /// meetings in O(1) while preserving inspection errors for inaccessible
+    /// year/month branches and retaining each scanned month's entry names.
+    pub fn meeting_lookup_tolerant(&self) -> Result<TolerantMeetingLookup<'_>> {
+        #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
+        SCAN_MEETING_FOLDERS.set(SCAN_MEETING_FOLDERS.get() + 1);
+        let mut dirs = Vec::new();
+        let mut skipped_error: Option<StoredError> = None;
+        let mut year_errors: HashMap<String, StoredError> = HashMap::new();
+        let mut month_entries: HashMap<
+            (String, String),
+            std::result::Result<Vec<OsString>, StoredError>,
+        > = HashMap::new();
+
+        for year in subdirs(&self.root)? {
+            if !is_digits(&year, 4) {
+                continue;
+            }
+            let year_name = year
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let months = match subdirs(&year) {
+                Ok(months) => months,
+                Err(error) => {
+                    let stored = clone_lookup_error(&error);
+                    if skipped_error.is_none() {
+                        skipped_error = Some(stored.clone());
+                    }
+                    year_errors.insert(year_name, stored);
+                    continue;
+                }
+            };
+            for month in months {
+                if !is_digits(&month, 2) {
+                    continue;
+                }
+                let month_name = month
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
+                note_month_listing();
+                match read_month_dir(&month) {
+                    Ok((child_dirs, names)) => {
+                        dirs.extend(child_dirs);
+                        month_entries.insert((year_name.clone(), month_name), Ok(names));
+                    }
+                    Err(error) => {
+                        let stored = clone_lookup_error(&error);
+                        if skipped_error.is_none() {
+                            skipped_error = Some(stored.clone());
+                        }
+                        month_entries.insert((year_name.clone(), month_name), Err(stored));
+                    }
+                }
+            }
+        }
+        dirs.sort();
+        Ok(TolerantMeetingLookup {
+            lookup: MeetingLookup {
+                lib: self,
+                dirs: dirs_by_hex(dirs),
+            },
+            skipped_error,
+            year_errors,
+            month_entries,
         })
     }
 
@@ -919,6 +1029,122 @@ impl MeetingLookup<'_> {
             }
         }
         Err(Error::NotFound(format!("meeting {id}")))
+    }
+}
+
+/// Cached outcome of loading one candidate meeting folder within a single
+/// batched read operation.
+pub(crate) enum CachedCandidate {
+    Absent,
+    Loaded(Box<Meeting>),
+    LoadError(StoredError),
+}
+
+/// Per-batch cache of candidate meeting folders so mixed journal-less and
+/// journal-backed lookups never call [`Library::load_meeting_at`] more than
+/// once per folder.
+#[derive(Default)]
+pub struct MeetingCandidateCache {
+    pub(crate) entries: HashMap<PathBuf, CachedCandidate>,
+}
+
+impl MeetingCandidateCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+/// Tolerant meeting-folder lookup built in one scan of the meeting tree
+/// ([`Library::meeting_lookup_tolerant`]). Accessible meetings resolve in O(1);
+/// unresolved IDs surface the preserved inspection error when any year or month
+/// branch could not be scanned, and scanned month entry listings are retained
+/// for batched session-meeting lookups.
+pub struct TolerantMeetingLookup<'a> {
+    lookup: MeetingLookup<'a>,
+    skipped_error: Option<StoredError>,
+    year_errors: HashMap<String, StoredError>,
+    month_entries: HashMap<(String, String), std::result::Result<Vec<OsString>, StoredError>>,
+}
+
+impl TolerantMeetingLookup<'_> {
+    /// Resolves `id` to `(folder, meeting)` in O(1) folder lookup, returning
+    /// the preserved scan error when no accessible candidate matched and a
+    /// branch was skipped during scanning.
+    pub fn find(&self, id: &MeetingId) -> Result<(PathBuf, Meeting)> {
+        match self.lookup.find(id) {
+            Ok(found) => Ok(found),
+            Err(Error::NotFound(msg)) => match &self.skipped_error {
+                Some(error) => Err(error.to_error()),
+                None => Err(Error::NotFound(msg)),
+            },
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Loads `id` from this lookup.
+    pub fn load(&self, id: &MeetingId) -> Result<Meeting> {
+        Ok(self.find(id)?.1)
+    }
+
+    /// Returns the verified folder path for `id`.
+    pub fn dir(&self, id: &MeetingId) -> Result<PathBuf> {
+        Ok(self.find(id)?.0)
+    }
+
+    /// Loads `id` through `cache`, reading each candidate folder's
+    /// `meeting.json` at most once across the entire batch.
+    pub fn load_cached(
+        &self,
+        id: &MeetingId,
+        cache: &mut MeetingCandidateCache,
+    ) -> Result<Meeting> {
+        for dir in self.lookup.candidate_dirs(id) {
+            if !cache.entries.contains_key(dir) {
+                let outcome = match canonical_file_present(&dir.join(paths::MEETING_JSON)) {
+                    Ok(false) => CachedCandidate::Absent,
+                    Err(error) => CachedCandidate::LoadError(clone_lookup_error(&error)),
+                    Ok(true) => match self.lookup.lib.load_meeting_at(dir) {
+                        Ok(meeting) => CachedCandidate::Loaded(Box::new(meeting)),
+                        Err(error) => CachedCandidate::LoadError(clone_lookup_error(&error)),
+                    },
+                };
+                cache.entries.insert(dir.to_owned(), outcome);
+            }
+            match cache.entries.get(dir) {
+                Some(CachedCandidate::Absent) => {}
+                Some(CachedCandidate::Loaded(meeting)) if meeting.id == *id => {
+                    return Ok((**meeting).clone());
+                }
+                Some(CachedCandidate::Loaded(_)) => {}
+                Some(CachedCandidate::LoadError(error)) => return Err(error.to_error()),
+                None => {}
+            }
+        }
+        match &self.skipped_error {
+            Some(error) => Err(error.to_error()),
+            None => Err(Error::NotFound(format!("meeting {id}"))),
+        }
+    }
+
+    /// Returns the sorted valid-UTF-8 entry names of `YYYY/MM` from the
+    /// initial scan, or the preserved year/month inspection error if that
+    /// branch could not be listed.
+    pub(crate) fn month_names(&self, year: &str, month: &str) -> Result<Vec<String>> {
+        if let Some(error) = self.year_errors.get(year) {
+            return Err(error.to_error());
+        }
+        match self.month_entries.get(&(year.to_owned(), month.to_owned())) {
+            Some(Ok(names)) => {
+                let mut out: Vec<String> = names
+                    .iter()
+                    .filter_map(|name| name.to_str().map(str::to_owned))
+                    .collect();
+                out.sort();
+                Ok(out)
+            }
+            Some(Err(error)) => Err(error.to_error()),
+            None => Ok(Vec::new()),
+        }
     }
 }
 
@@ -1752,6 +1978,36 @@ pub(crate) fn publish_kept_templates(lib: &Library, kept: &[crate::cleanup::Left
             "could not publish the kept template files receipt"
         );
     }
+}
+
+/// Reads a `YYYY/MM` month folder once, returning both its non-hidden child
+/// directories (for [`MeetingLookup`]) and all entry names (for batched
+/// session-meeting lookups).
+fn read_month_dir(dir: &Path) -> Result<(Vec<PathBuf>, Vec<OsString>)> {
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok((Vec::new(), Vec::new())),
+        Err(e) => return Err(Error::io_at(dir, e)),
+    };
+    let mut dirs = Vec::new();
+    let mut names = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| Error::io_at(dir, e))?;
+        let name = entry.file_name();
+        names.push(name.clone());
+        if name.to_string_lossy().starts_with('.') {
+            continue;
+        }
+        if entry
+            .file_type()
+            .map_err(|e| Error::io_at(&entry.path(), e))?
+            .is_dir()
+        {
+            dirs.push(entry.path());
+        }
+    }
+    names.sort();
+    Ok((dirs, names))
 }
 
 /// Child folders of `dir`, skipping hidden ones; empty if `dir` is missing.

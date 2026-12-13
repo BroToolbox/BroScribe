@@ -75,7 +75,7 @@ pub fn write_atomic_with_mode(path: &Path, bytes: &[u8], mode: Option<u32>) -> R
 
 /// Replaces `path` with `bytes`, setting `*published = true` once the new
 /// file is in place (before the durability folder sync runs).
-pub(crate) fn write_atomic_tracked(path: &Path, bytes: &[u8], published: &mut bool) -> Result<()> {
+pub fn write_atomic_tracked(path: &Path, bytes: &[u8], published: &mut bool) -> Result<()> {
     replace(path, bytes, None, true, Some(published), || Ok(true))
 }
 
@@ -107,10 +107,18 @@ pub(crate) fn write_atomic_volatile(path: &Path, bytes: &[u8]) -> Result<()> {
     replace(path, bytes, None, false, None, || Ok(true))
 }
 
-#[cfg(test)]
+#[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
 thread_local! {
     pub(crate) static FAIL_DIR_SYNC_FOR: std::cell::Cell<Option<&'static str>> =
         const { std::cell::Cell::new(None) };
+}
+
+/// Test hook: fail the next post-rename directory sync for `file_name` on the
+/// current thread (only active in tests / debug `test-no-fsync` builds).
+#[doc(hidden)]
+#[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
+pub fn fail_next_dir_sync_for(file_name: Option<&'static str>) {
+    FAIL_DIR_SYNC_FOR.set(file_name);
 }
 
 fn replace(
@@ -181,7 +189,7 @@ fn replace(
         *flag = true;
     }
     if durable {
-        #[cfg(test)]
+        #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
         if FAIL_DIR_SYNC_FOR
             .get()
             .is_some_and(|want| path.file_name().and_then(|n| n.to_str()) == Some(want))
@@ -652,5 +660,20 @@ mod tests {
             sweep_orphan_temps(&dir.path().join("missing"), &probe, Duration::ZERO).unwrap(),
             0
         );
+    }
+
+    #[test]
+    fn write_atomic_tracked_marks_published_before_directory_sync_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("manifest.json");
+        fs::write(&target, b"old").unwrap();
+        fail_next_dir_sync_for(Some("manifest.json"));
+        let mut published = false;
+        let err = write_atomic_tracked(&target, b"new", &mut published).unwrap_err();
+        assert!(
+            published,
+            "rename already succeeded before dir sync failed: {err}"
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"new");
     }
 }

@@ -55,7 +55,7 @@ pub(super) fn run(ctx: &mut Ctx<'_>, watch: bool) -> Result<()> {
 
 fn snapshot(lib: &Library, probe: &dyn ProcessProbe, data_dir: &Path) -> Result<ActivitySnapshot> {
     let mut sessions: Option<Option<HashMap<String, RecordingSessionLookup>>> = None;
-    activity::snapshot_with_recording_sessions(lib, probe, now(), |session| {
+    let mut snap = activity::snapshot_with_recording_sessions(lib, probe, now(), |session| {
         let fetched = sessions.get_or_insert_with(|| {
             let state = super::daemon::optional_call(data_dir, Call::Status)
                 .ok()
@@ -71,7 +71,58 @@ fn snapshot(lib: &Library, probe: &dyn ProcessProbe, data_dir: &Path) -> Result<
                 .cloned()
                 .unwrap_or(RecordingSessionLookup::Gone),
         }
-    })
+    })?;
+    enrich_missing_model_names(&mut snap, data_dir);
+    Ok(snap)
+}
+
+fn enrich_missing_model_names(snap: &mut ActivitySnapshot, data_dir: &Path) {
+    if !snap
+        .items
+        .iter()
+        .any(|item| item.missing_model_id.is_some())
+    {
+        return;
+    }
+    let Ok(registry) = broscribe_models::Registry::load(data_dir)
+        .or_else(|_| broscribe_models::Registry::builtin())
+    else {
+        return;
+    };
+    const GENERIC_CAUSES: [&str; 4] = [
+        "A speech model it needs isn't installed.",
+        "A speaker model it needs isn't installed.",
+        "A search model it needs isn't installed.",
+        "A required helper model isn't installed.",
+    ];
+    for item in &mut snap.items {
+        let Some(model_id) = item.missing_model_id.as_deref() else {
+            continue;
+        };
+        let Some(entry) = registry.models.iter().find(|m| m.id == model_id) else {
+            continue;
+        };
+        let Some(display_name) = entry
+            .display_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        else {
+            continue;
+        };
+        let specific = format!("{display_name} isn't installed.");
+        for generic in GENERIC_CAUSES {
+            if let Some(rest) = item.progress.words.strip_prefix(generic) {
+                item.progress.words = format!("{specific}{rest}");
+                if let Some(details) = snap.job_details.get_mut(&item.id) {
+                    let old_line = format!("Cause: {generic}");
+                    let new_line = format!("Cause: {specific}");
+                    details.text = details.text.replacen(&old_line, &new_line, 1);
+                }
+                break;
+            }
+        }
+    }
 }
 
 fn watch_items(
@@ -95,31 +146,37 @@ fn watch_items(
         .map(|dir| watcher.watch(dir, Box::new(changed)))
         .transpose()?;
     let library_fp = super::library_fingerprint(lib.root());
-    let mut shown = None;
+    let mut shown: Option<String> = None;
     loop {
         let ActivitySnapshot {
             items,
             next_lease_check,
             ..
         } = read()?;
-        if shown.as_ref() != Some(&items) {
-            let written = if json {
-                writeln!(out, "{}", json!({ "items": items }))
-            } else {
-                write_items(out, &items, &BTreeMap::new(), cli, &library_fp)
-            };
+        let rendered = if json {
+            serde_json::to_string(&json!({ "items": items }))
+                .map(|line| format!("{line}\n"))
+                .map_err(|e| Error::Internal(format!("serializing activity: {e}")))?
+        } else {
+            let mut buf = Vec::new();
+            write_items(&mut buf, &items, &BTreeMap::new(), cli, &library_fp)
+                .map_err(|e| Error::io("formatting activity", e))?;
+            String::from_utf8_lossy(&buf).into_owned()
+        };
+        if shown.as_deref() != Some(rendered.as_str()) {
+            let written = out.write_all(rendered.as_bytes());
             match written.and_then(|()| out.flush()) {
                 Ok(()) => {}
                 Err(e) if e.kind() == io::ErrorKind::BrokenPipe => return Ok(()),
                 Err(e) => return Err(Error::io("writing activity", e)),
             }
+            shown = Some(rendered);
         }
         let expiry = items
             .iter()
             .filter_map(|item| item.expires_at)
             .chain(next_lease_check)
             .min();
-        shown = Some(items);
         // A completion or a worker lease can expire with no further writes.
         let wake = if let Some(at) = expiry {
             let wait = at.signed_duration_since(now()).to_std().unwrap_or_default();
@@ -408,5 +465,121 @@ mod tests {
         assert_eq!(report.deleted.len(), 1);
         assert!(!path.exists());
         assert_eq!(verbs(), [ActivityVerb::Open, ActivityVerb::Dismiss]);
+    }
+
+    #[test]
+    fn p3a_watch_json_dedup_ignores_non_serialized_copy_meta_changes() {
+        use broscribe_core::activity::{
+            ActivityCopyMeta, ActivityItem, ActivityKind, ActivityProgress, ActivityState,
+        };
+
+        let mut first = ActivityItem {
+            id: "j-001".into(),
+            kind: ActivityKind::Import,
+            label: "Importing synthetic.wav".into(),
+            meeting: None,
+            target: None,
+            state: ActivityState::Queued,
+            confirmation: None,
+            progress: ActivityProgress {
+                fraction: None,
+                words: "Waiting · 1 job ahead".into(),
+            },
+            started_at: now(),
+            failure_attempt: None,
+            needs_model: false,
+            holds_only_copy: false,
+            actions: Vec::new(),
+            expires_at: None,
+            related_meetings: Vec::new(),
+            import_path: None,
+            session_id: None,
+            missing_model_id: None,
+            copy_meta: Some(ActivityCopyMeta {
+                local_runnable_rank: Some(1),
+                ..Default::default()
+            }),
+        };
+        let rendered_1 = serde_json::to_string(&serde_json::json!({ "items": [&first] })).unwrap();
+        // Changing #[serde(skip)] copy_meta mutates PartialEq but NOT JSON output.
+        first.copy_meta.as_mut().unwrap().local_runnable_rank = Some(0);
+        let rendered_2 = serde_json::to_string(&serde_json::json!({ "items": [&first] })).unwrap();
+        assert_eq!(rendered_1, rendered_2);
+    }
+
+    #[test]
+    fn p3a_enrich_missing_model_names_substitutes_known_registry_display_name() {
+        use broscribe_core::activity::{
+            ActivityItem, ActivityKind, ActivityProgress, ActivitySnapshot, ActivityState,
+            JobFailureDetails,
+        };
+
+        let registry = broscribe_models::Registry::builtin().unwrap();
+        let entry = registry
+            .models
+            .iter()
+            .find(|m| {
+                m.display_name
+                    .as_deref()
+                    .is_some_and(|n| !n.trim().is_empty())
+            })
+            .expect("builtin registry has a model with display_name");
+        let display_name = entry.display_name.as_deref().unwrap().trim();
+
+        let mut snap = ActivitySnapshot {
+            items: vec![ActivityItem {
+                id: "j-model".into(),
+                kind: ActivityKind::Transcription,
+                label: "Transcription failed".into(),
+                meeting: None,
+                target: None,
+                state: ActivityState::Failed,
+                confirmation: None,
+                progress: ActivityProgress {
+                    fraction: None,
+                    words: "A speech model it needs isn't installed.".into(),
+                },
+                started_at: now(),
+                failure_attempt: Some("queue:1".into()),
+                needs_model: true,
+                holds_only_copy: false,
+                actions: Vec::new(),
+                expires_at: None,
+                related_meetings: Vec::new(),
+                import_path: None,
+                session_id: None,
+                missing_model_id: Some(entry.id.clone()),
+                copy_meta: None,
+            }],
+            next_lease_check: None,
+            cleanup_details: Default::default(),
+            generation_failures: Default::default(),
+            job_details: [(
+                "j-model".into(),
+                JobFailureDetails {
+                    text: "Job: j-model\nCause: A speech model it needs isn't installed.".into(),
+                    discard_name: None,
+                    frozen_journal_folder: None,
+                },
+            )]
+            .into_iter()
+            .collect(),
+            suppressed_failures: Default::default(),
+            suppressed_import_paths: Default::default(),
+            queue_unreadable: false,
+            unreadable_job_ids: Default::default(),
+            session_meetings: Default::default(),
+        };
+        let temp_data = tempfile::tempdir().unwrap();
+        enrich_missing_model_names(&mut snap, temp_data.path());
+        assert_eq!(
+            snap.items[0].progress.words,
+            format!("{display_name} isn't installed.")
+        );
+        assert!(
+            snap.job_details["j-model"]
+                .text
+                .contains(&format!("Cause: {display_name} isn't installed."))
+        );
     }
 }

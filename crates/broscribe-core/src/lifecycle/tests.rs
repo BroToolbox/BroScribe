@@ -2221,6 +2221,7 @@ fn other_core_cleanup_paths_ask_only_through_the_cleanup_helpers() {
             &[
                 "pub fn recorded_meeting_id(",
                 "pub fn fail_exhausted(",
+                "pub fn fail_exhausted_jobs(",
                 "pub fn is_exhausted(",
                 "pub fn folder_keeps_only_copy(",
                 "pub fn folder_in_use(",

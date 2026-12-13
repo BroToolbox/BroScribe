@@ -14,10 +14,44 @@
 //! records what is left as pending. The target is reported `deleted` only
 //! when nothing listed remains.
 
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::io::{ErrorKind, Read as _, Seek, Write as _};
 use std::path::{Component, Path, PathBuf};
+
+#[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
+thread_local! {
+    static READ_PENDING_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static WRITE_PENDING_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CLEAR_PENDING_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[doc(hidden)]
+#[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
+pub fn read_pending_count() -> usize {
+    READ_PENDING_COUNT.get()
+}
+
+#[doc(hidden)]
+#[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
+pub fn write_pending_count() -> usize {
+    WRITE_PENDING_COUNT.get()
+}
+
+#[doc(hidden)]
+#[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
+pub fn clear_pending_visits_count() -> usize {
+    CLEAR_PENDING_VISITS.get()
+}
+
+#[doc(hidden)]
+#[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
+pub fn reset_pending_counters() {
+    READ_PENDING_COUNT.set(0);
+    WRITE_PENDING_COUNT.set(0);
+    CLEAR_PENDING_VISITS.set(0);
+}
 
 use chrono::{DateTime, FixedOffset};
 use serde::{Deserialize, Serialize};
@@ -2895,6 +2929,33 @@ pub(crate) fn discard_status(
     Ok((pending, dismissed))
 }
 
+/// Grouped per-session discard status from one read of `pending.json`:
+/// `(has_active_request, dismissed_digests)`.
+pub(crate) type SessionDiscardStatus = (bool, Vec<Option<crate::lifecycle::DiscardDigest>>);
+pub(crate) type DiscardStatusMap = HashMap<String, SessionDiscardStatus>;
+
+/// Reads `pending.json` once and groups matching session discard statuses by
+/// session ID for batched callers ([`crate::lifecycle::DiscardStatusBatch`]).
+pub(crate) fn discard_status_map(root: &Path, journal: &Path) -> Result<DiscardStatusMap> {
+    let lib = crate::Library::for_cleanup_journal(root, journal);
+    let mut out: DiscardStatusMap = HashMap::new();
+    for entry in read_pending(root)? {
+        let Target::Session(session) = &entry.target else {
+            continue;
+        };
+        if !entry.matches_discard_profile(&lib, journal) {
+            continue;
+        }
+        let status = out.entry(session.clone()).or_default();
+        if entry.dismissed_at.is_none() {
+            status.0 = true;
+        } else {
+            status.1.push(entry.identity.discard_digest);
+        }
+    }
+    Ok(out)
+}
+
 type DiscardDismissals = Vec<Option<crate::lifecycle::DiscardDigest>>;
 
 fn discard_receipt_path(
@@ -3031,6 +3092,8 @@ pub(crate) fn dismissed_at(
 }
 
 fn read_pending(root: &Path) -> Result<Vec<PendingEntry>> {
+    #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
+    READ_PENDING_COUNT.set(READ_PENDING_COUNT.get() + 1);
     let path = root.join(PENDING_FILE);
     if super::present(&path)? && !super::regular_file(&path)? {
         return Err(Error::Service {
@@ -3103,14 +3166,60 @@ pub fn put_pending(tx: &WriteTx<'_>, entry: &PendingEntry) -> Result<PendingEntr
     store_pending(tx, entry, false, false)
 }
 
-fn store_pending(
-    tx: &WriteTx<'_>,
-    entry: &PendingEntry,
-    rewrite: bool,
-    rollback_untouched: bool,
-) -> Result<PendingEntry> {
+/// Records all `entries` in a single read and at most one write of
+/// `pending.json`, replacing each target's earlier active entry in O(P + B).
+///
+/// The all-or-nothing guarantee applies strictly to pending-list publication:
+/// for any item with [`Doubt::RestoreLedger`], `ledger::require_repair` writes
+/// its durable repair marker beforehand as in [`put_pending`].
+pub fn put_pending_batch(tx: &WriteTx<'_>, entries: &[PendingEntry]) -> Result<Vec<PendingEntry>> {
+    if entries.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut list = read_pending(tx.root())?;
-    let mut entry = entry.clone();
+    let mut active_idx: HashMap<Target, usize> = HashMap::new();
+    for (idx, existing) in list.iter().enumerate() {
+        if existing.dismissed_at.is_none() {
+            active_idx.insert(existing.target.clone(), idx);
+        }
+    }
+    let mut results = Vec::with_capacity(entries.len());
+    let mut dirty = false;
+    for raw in entries {
+        let mut entry = normalize_pending_entry(tx, raw)?;
+        if let Some(&idx) = active_idx.get(&entry.target) {
+            let old = &list[idx];
+            old.check_profile(tx.library())?;
+            entry.untouched &= old.untouched;
+            if entry.identity.discard_digest.is_none() {
+                entry.identity.discard_digest = old.identity.discard_digest;
+            }
+            if entry.capture_files.is_none() && entry.discard_digest() == old.discard_digest() {
+                entry.capture_files.clone_from(&old.capture_files);
+            }
+            if pending_entry_unchanged(old, &entry) {
+                results.push(old.clone());
+                continue;
+            }
+            list[idx] = entry.clone();
+            dirty = true;
+            results.push(entry);
+        } else {
+            let idx = list.len();
+            active_idx.insert(entry.target.clone(), idx);
+            list.push(entry.clone());
+            dirty = true;
+            results.push(entry);
+        }
+    }
+    if dirty {
+        write_pending(tx.root(), list)?;
+    }
+    Ok(results)
+}
+
+fn normalize_pending_entry(tx: &WriteTx<'_>, raw: &PendingEntry) -> Result<PendingEntry> {
+    let mut entry = raw.clone();
     // The ledger's repair outlives this request (ledger::repair_file).
     let mut has_ledger_repair = false;
     for item in entry
@@ -3137,6 +3246,29 @@ fn store_pending(
             .ok()
             .flatten();
     }
+    Ok(entry)
+}
+
+fn pending_entry_unchanged(old: &PendingEntry, entry: &PendingEntry) -> bool {
+    old.items == entry.items
+        && old.title == entry.title
+        && old.untouched == entry.untouched
+        && old.delete_now == entry.delete_now
+        && old.preview_only == entry.preview_only
+        && old.advice == entry.advice
+        && old.capture_files == entry.capture_files
+        && old.profile == entry.profile
+        && old.identity == entry.identity
+}
+
+fn store_pending(
+    tx: &WriteTx<'_>,
+    entry: &PendingEntry,
+    rewrite: bool,
+    rollback_untouched: bool,
+) -> Result<PendingEntry> {
+    let mut list = read_pending(tx.root())?;
+    let mut entry = normalize_pending_entry(tx, entry)?;
     if let Some(old) = list
         .iter()
         .filter(|old| old.dismissed_at.is_none())
@@ -3152,17 +3284,7 @@ fn store_pending(
         if entry.capture_files.is_none() && entry.discard_digest() == old.discard_digest() {
             entry.capture_files.clone_from(&old.capture_files);
         }
-        if !rewrite
-            && old.items == entry.items
-            && old.title == entry.title
-            && old.untouched == entry.untouched
-            && old.delete_now == entry.delete_now
-            && old.preview_only == entry.preview_only
-            && old.advice == entry.advice
-            && old.capture_files == entry.capture_files
-            && old.profile == entry.profile
-            && old.identity == entry.identity
-        {
+        if !rewrite && pending_entry_unchanged(old, &entry) {
             return Ok(old.clone());
         }
     }
@@ -3175,13 +3297,25 @@ fn store_pending(
 /// Takes the current profile's finished entries off the list.
 pub fn clear_pending(tx: &WriteTx<'_>, targets: &[Target]) -> Result<()> {
     let mut list = read_pending(tx.root())?;
+    let target_set: HashSet<&Target> = targets.iter().collect();
     let before = list.len();
-    let scrub_title = list.iter().any(|entry| {
-        entry.dismissed_at.is_some() && entry.title.is_some() && targets.contains(&entry.target)
-    });
+    let mut scrub_title = false;
+    for entry in &list {
+        #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
+        CLEAR_PENDING_VISITS.set(CLEAR_PENDING_VISITS.get() + 1);
+        if entry.dismissed_at.is_some()
+            && entry.title.is_some()
+            && target_set.contains(&entry.target)
+        {
+            scrub_title = true;
+            break;
+        }
+    }
     list.retain(|e| {
+        #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
+        CLEAR_PENDING_VISITS.set(CLEAR_PENDING_VISITS.get() + 1);
         e.dismissed_at.is_some()
-            || !targets.contains(&e.target)
+            || !target_set.contains(&e.target)
             || e.check_profile(tx.library()).is_err()
     });
     if list.len() == before && !scrub_title {
@@ -3277,6 +3411,8 @@ pub fn dismiss(tx: &WriteTx<'_>, entry: &PendingEntry) -> Result<()> {
 }
 
 fn write_pending(root: &Path, mut list: Vec<PendingEntry>) -> Result<()> {
+    #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
+    WRITE_PENDING_COUNT.set(WRITE_PENDING_COUNT.get() + 1);
     for entry in &mut list {
         if entry.dismissed_at.is_some() {
             entry.title = None;
