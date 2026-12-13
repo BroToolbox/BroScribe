@@ -1116,7 +1116,7 @@ pub(crate) fn cleanup_feedback_in(
         }
         Some("deleted") => (
             kit::StatusKind::Done,
-            crate::views::removal_result::LeftInPlace::read(value).map_or_else(
+            crate::views::removal_result::LeftInPlace::read_in(value, locale).map_or_else(
                 || {
                     value["message"]
                         .as_str()
@@ -1133,7 +1133,7 @@ pub(crate) fn cleanup_feedback_in(
         ),
         Some("kept") => (
             kit::StatusKind::Done,
-            crate::views::removal_result::LeftInPlace::read(value).map_or_else(
+            crate::views::removal_result::LeftInPlace::read_in(value, locale).map_or_else(
                 || {
                     value["message"]
                         .as_str()
@@ -1298,5 +1298,72 @@ mod tests {
             .unwrap();
         assert_eq!(replacement, id);
         assert!(saved_instructions(&library, id.as_str(), original.created_at).is_err());
+    }
+
+    #[test]
+    fn p3b_cleanup_feedback_in_localizes_deleted_and_kept_left_in_place_outcomes() {
+        let deleted = json!({
+            "state": "deleted",
+            "left_in_place": [
+                { "path": "/synthetic/meeting/notes.wav", "reason": "unlisted" }
+            ]
+        });
+        assert_eq!(
+            cleanup_feedback_in(&deleted, Locale::EnUs),
+            (
+                kit::StatusKind::Done,
+                "Removal complete. These items were left in place. “notes.wav” (BroScribe has no record of creating it here).".into(),
+            )
+        );
+        assert_eq!(
+            cleanup_feedback_in(&deleted, Locale::PtBr),
+            (
+                kit::StatusKind::Done,
+                "Remoção concluída. Estes itens foram mantidos no lugar. “notes.wav” (o BroScribe não tem registro de ter criado isto aqui).".into(),
+            )
+        );
+        assert_eq!(
+            cleanup_feedback_in(&deleted, Locale::FrFr),
+            (
+                kit::StatusKind::Done,
+                "Suppression terminée. Ces éléments ont été laissés en place. «\u{00a0}notes.wav\u{00a0}» (BroScribe n’a aucune trace de sa création ici).".into(),
+            )
+        );
+
+        // Custom CLI diagnostic message on deleted outcome is preserved alongside localized left_in_place.
+        let deleted_custom = json!({
+            "state": "deleted",
+            "message": "Custom diagnostic note.",
+            "left_in_place": [
+                { "path": "/synthetic/meeting/extra.wav", "reason": "changed" }
+            ]
+        });
+        let (_, fr_custom) = cleanup_feedback_in(&deleted_custom, Locale::FrFr);
+        assert!(
+            fr_custom.starts_with("Custom diagnostic note. Ces éléments ont été laissés en place.")
+        );
+        assert!(fr_custom.contains("extra.wav"));
+
+        // Kept outcome with legacy audio localizes across EN / PT-BR / FR-FR.
+        let kept_legacy = json!({
+            "state": "kept",
+            "left_in_place": [
+                { "path": "/synthetic/meeting/recording.wav", "reason": "legacy_audio" }
+            ]
+        });
+        assert_eq!(
+            cleanup_feedback_in(&kept_legacy, Locale::EnUs).1,
+            broscribe_core::cleanup::LEGACY_AUDIO_LEFT_MESSAGE
+        );
+        assert!(
+            cleanup_feedback_in(&kept_legacy, Locale::PtBr)
+                .1
+                .starts_with("Esta gravação foi criada por uma versão anterior do BroScribe")
+        );
+        assert!(
+            cleanup_feedback_in(&kept_legacy, Locale::FrFr)
+                .1
+                .starts_with("Cet enregistrement a été créé par une ancienne version de BroScribe")
+        );
     }
 }

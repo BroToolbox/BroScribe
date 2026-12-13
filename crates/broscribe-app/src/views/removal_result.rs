@@ -1,9 +1,10 @@
 use std::path::{Path, PathBuf};
 
-use broscribe_core::cleanup::{LEGACY_AUDIO_LEFT_MESSAGE, Left, LeftItem};
+use broscribe_core::cleanup::{Left, LeftItem};
 use gpui::{ClipboardItem, Context, ElementId, IntoElement};
 use serde_json::Value;
 
+use crate::i18n::{self, Key, Locale};
 use crate::ui::kit;
 
 #[derive(Clone, Debug)]
@@ -15,18 +16,27 @@ pub(crate) struct LeftInPlace {
 
 impl LeftInPlace {
     pub(crate) fn read(report: &Value) -> Option<Self> {
-        Self::read_with_tense(report, false, false)
+        Self::read_with_tense(report, false, false, Locale::EnUs)
+    }
+
+    pub(crate) fn read_in(report: &Value, locale: Locale) -> Option<Self> {
+        Self::read_with_tense(report, false, false, locale)
     }
 
     pub(crate) fn preview(report: &Value) -> Option<Self> {
-        Self::read_with_tense(report, true, false)
+        Self::read_with_tense(report, true, false, Locale::EnUs)
     }
 
     pub(crate) fn recording_preview(report: &Value, audio_stays: bool) -> Option<Self> {
-        Self::read_with_tense(report, true, audio_stays)
+        Self::read_with_tense(report, true, audio_stays, Locale::EnUs)
     }
 
-    fn read_with_tense(report: &Value, preview: bool, audio_stays: bool) -> Option<Self> {
+    fn read_with_tense(
+        report: &Value,
+        preview: bool,
+        audio_stays: bool,
+        locale: Locale,
+    ) -> Option<Self> {
         let items: Vec<LeftItem> =
             serde_json::from_value(report.get("left_in_place")?.clone()).ok()?;
         if items.is_empty() {
@@ -57,16 +67,33 @@ impl LeftInPlace {
             .filter(|item| item.reason != Left::LegacyJob)
             .map(|item| {
                 let name = item.path.file_name().unwrap_or_default().to_string_lossy();
-                if let Some(copy) = playback_copy_label(&item.path) {
-                    format!("{copy} ({})", item.reason.words())
+                let reason = left_reason_in(&item.reason, locale);
+                if let Some(copy) = playback_copy_label_in(&item.path, locale) {
+                    i18n::fmt_in(
+                        locale,
+                        Key::ActivityLeftItemPlayback,
+                        &[("copy", copy), ("reason", reason)],
+                    )
                 } else if item.reason == Left::NotEmpty {
-                    format!("meeting folder “{name}” ({})", item.reason.words())
+                    i18n::fmt_in(
+                        locale,
+                        Key::ActivityLeftItemMeetingFolder,
+                        &[("name", name.as_ref()), ("reason", reason)],
+                    )
                 } else if item.reason == Left::LegacyStagedAudio {
-                    format!("staged audio file “{name}” from an older job")
+                    i18n::fmt_in(
+                        locale,
+                        Key::ActivityLeftItemStagedAudio,
+                        &[("name", name.as_ref())],
+                    )
                 } else if item.reason == Left::LegacyJournal {
-                    "capture journal from an older version of BroScribe".into()
+                    i18n::t_in(locale, Key::ActivityLeftItemLegacyJournal).to_owned()
                 } else {
-                    format!("“{name}” ({})", item.reason.words())
+                    i18n::fmt_in(
+                        locale,
+                        Key::ActivityLeftItemGeneric,
+                        &[("name", name.as_ref()), ("reason", reason)],
+                    )
                 }
             })
             .collect::<Vec<_>>()
@@ -74,11 +101,11 @@ impl LeftInPlace {
         if let Some(first) = names.get_mut(..1) {
             first.make_ascii_uppercase();
         }
-        let verb = if preview { "will be" } else { "were" };
         let words = if has_legacy_audio {
             if preview {
-                "This recording was created by an older version of BroScribe, so it will be left in place. Delete it yourself if you no longer need it.".into()
+                i18n::t_in(locale, Key::ActivityLeftLegacyPreview).to_owned()
             } else {
+                let legacy = i18n::t_in(locale, Key::ActivityFeedbackLegacyLeftInPlace);
                 let other_items = items.iter().any(|item| {
                     !matches!(
                         item.reason,
@@ -86,9 +113,13 @@ impl LeftInPlace {
                     )
                 });
                 if other_items {
-                    format!("{LEGACY_AUDIO_LEFT_MESSAGE} Other items were also left in place.")
+                    i18n::fmt_in(
+                        locale,
+                        Key::ActivityLeftLegacyWithOthers,
+                        &[("legacy", legacy)],
+                    )
                 } else {
-                    LEGACY_AUDIO_LEFT_MESSAGE.into()
+                    legacy.to_owned()
                 }
             }
         } else {
@@ -96,16 +127,25 @@ impl LeftInPlace {
                 [item]
                     if audio_stays
                         && item.reason == Left::Changed
-                        && playback_copy_label(&item.path).is_none() =>
+                        && playback_copy_label_in(&item.path, locale).is_none() =>
                 {
                     let name = item.path.file_name().unwrap_or_default().to_string_lossy();
-                    format!(
-                        "The recording file “{name}” will stay in place because it {}.",
-                        item.reason.words()
+                    let reason = left_reason_in(&item.reason, locale);
+                    i18n::fmt_in(
+                        locale,
+                        Key::ActivityLeftRecordingStaysChanged,
+                        &[("name", name.as_ref()), ("reason", reason)],
                     )
                 }
                 _ if names.is_empty() => String::new(),
-                _ => format!("These items {verb} left in place. {names}."),
+                _ => {
+                    let key = if preview {
+                        Key::ActivityLeftItemsWillBe
+                    } else {
+                        Key::ActivityLeftItemsWere
+                    };
+                    i18n::fmt_in(locale, key, &[("names", &names)])
+                }
             }
         };
         Some(Self {
@@ -116,6 +156,27 @@ impl LeftInPlace {
             folder,
         })
     }
+}
+
+fn left_reason_in(reason: &Left, locale: Locale) -> &'static str {
+    let key = match reason {
+        Left::Changed => Key::ActivityLeftReasonChanged,
+        Left::UnverifiedChunk => Key::ActivityLeftReasonUnverifiedChunk,
+        Left::Unlisted => Key::ActivityLeftReasonUnlisted,
+        Left::UnverifiedStaging => Key::ActivityLeftReasonUnverifiedStaging,
+        Left::Original => Key::ActivityLeftReasonOriginal,
+        Left::Shared => Key::ActivityLeftReasonShared,
+        Left::LegacyAudio => Key::ActivityLeftReasonLegacyAudio,
+        Left::LegacyJob => Key::ActivityLeftReasonLegacyJob,
+        Left::LegacyStagedAudio => Key::ActivityLeftReasonLegacyStagedAudio,
+        Left::LegacyJournal => Key::ActivityLeftReasonLegacyJournal,
+        Left::UnreadableLedger => Key::ActivityLeftReasonUnreadableLedger,
+        Left::LegacyPlayback => Key::ActivityLeftReasonLegacyPlayback,
+        Left::OtherProfile => Key::ActivityLeftReasonOtherProfile,
+        Left::NotEmpty => Key::ActivityLeftReasonNotEmpty,
+        Left::Unreadable => Key::ActivityLeftReasonUnreadable,
+    };
+    i18n::t_in(locale, key)
 }
 
 pub(crate) fn legacy_folder(items: &[LeftItem]) -> Option<PathBuf> {
@@ -140,17 +201,17 @@ pub(crate) fn legacy_folder(items: &[LeftItem]) -> Option<PathBuf> {
         })
 }
 
-fn playback_copy_label(path: &Path) -> Option<&'static str> {
+fn playback_copy_label_in(path: &Path, locale: Locale) -> Option<&'static str> {
     if path.parent()?.file_name()? != broscribe_core::retention::PLAYBACK_CACHE_DIR
         || path.extension()? != "wav"
     {
         return None;
     }
     if broscribe_core::ops::legacy_playback_cache_sha(path.file_name()?.to_str()?).is_some() {
-        return Some("an older playback copy of this meeting");
+        return Some(i18n::t_in(locale, Key::ActivityLeftPlaybackCopyOlder));
     }
     broscribe_core::ops::is_readable_playback_cache_name(path.file_name()?.to_str()?)
-        .then_some("the playback copy")
+        .then_some(i18n::t_in(locale, Key::ActivityLeftPlaybackCopyCurrent))
 }
 
 pub(crate) fn copy_details<V: 'static>(
@@ -186,7 +247,10 @@ mod tests {
             ]
         });
         let result = LeftInPlace::read(&report).expect("legacy left_in_place");
-        assert_eq!(result.words, LEGACY_AUDIO_LEFT_MESSAGE);
+        assert_eq!(
+            result.words,
+            broscribe_core::cleanup::LEGACY_AUDIO_LEFT_MESSAGE
+        );
         assert!(!result.words.contains("/synthetic/"), "{}", result.words);
         assert_eq!(
             result.folder.as_deref(),
