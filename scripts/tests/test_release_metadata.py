@@ -305,6 +305,22 @@ class ManifestTests(unittest.TestCase):
         with self.assertRaisesRegex(metadata.MetadataError, "symlink"):
             metadata.load_localized_release_notes(symlink_dir)
 
+        # Existing symlinked release-notes root fails closed everywhere.
+        root_link = self.root / "release-notes-root-link"
+        root_link.symlink_to(self.root / "release-notes-real")
+        with self.assertRaisesRegex(metadata.MetadataError, "symlink"):
+            metadata.validate_release_notes_root(root_link)
+        with self.assertRaisesRegex(metadata.MetadataError, "symlink"):
+            metadata.load_localized_release_notes(root_link / "0.2.0")
+
+        # Dangling symlinked release-notes root fails closed even without --require-version.
+        dangling_root = self.root / "release-notes-dangling-root"
+        dangling_root.symlink_to(self.root / "does-not-exist")
+        with self.assertRaisesRegex(metadata.MetadataError, "symlink"):
+            metadata.validate_release_notes_root(dangling_root)
+        with self.assertRaisesRegex(metadata.MetadataError, "symlink"):
+            metadata.load_localized_release_notes(dangling_root / "0.2.0")
+
         # --require-version fails if the version directory or root is missing.
         with self.assertRaisesRegex(metadata.MetadataError, "missing required"):
             metadata.validate_release_notes_root(self.root / "no-such-root", require_version="0.7.0")

@@ -788,6 +788,34 @@ class AutomationWorkflowInvariantsTests(unittest.TestCase):
             self.assertIn("truncated", capped)
             self.assertFalse(capped.rstrip().endswith("### Added"))
 
+    def test_apply_release_plan_rejects_symlinked_release_notes_root(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo = tmp_path / "repo"
+            repo.mkdir()
+            outside = tmp_path / "outside"
+            outside.mkdir()
+            _init_synthetic_repo(repo, version="0.4.0")
+            (repo / "crates" / "broscribe-core" / "lib.rs").write_text("pub fn z() {}\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "feat(app): add symlink root test")
+
+            plan = prepare.build_release_plan(repo, bump="minor", release_date="2026-12-13")
+            cargo_before = (repo / "Cargo.toml").read_text(encoding="utf-8")
+
+            notes_root = repo / "release-notes"
+            notes_root.symlink_to(outside)
+            with self.assertRaisesRegex(ValueError, "symlink"):
+                prepare.apply_release_plan(repo, plan)
+            self.assertEqual((repo / "Cargo.toml").read_text(encoding="utf-8"), cargo_before)
+            self.assertEqual(list(outside.iterdir()), [])
+
+            notes_root.unlink()
+            notes_root.symlink_to(tmp_path / "missing-outside")
+            with self.assertRaisesRegex(ValueError, "symlink"):
+                prepare.apply_release_plan(repo, plan)
+            self.assertEqual((repo / "Cargo.toml").read_text(encoding="utf-8"), cargo_before)
+
 
 if __name__ == "__main__":
     unittest.main()

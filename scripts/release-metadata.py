@@ -434,7 +434,7 @@ def load_localized_release_notes(
 ) -> tuple[dict[str, dict], str]:
     """Validate `en.md`, `pt-BR.md`, and `fr.md` inside `notes_dir` and return
     `(release_notes_i18n, english_body)`."""
-    if notes_dir.is_symlink() or not notes_dir.is_dir():
+    if notes_dir.parent.is_symlink() or notes_dir.is_symlink() or not notes_dir.is_dir():
         raise MetadataError(f"localized release notes directory does not exist or is a symlink: {notes_dir}")
     expected_names = {f"{locale}.md" for locale in RELEASE_NOTE_LOCALES}
     actual_names = {p.name for p in notes_dir.iterdir() if not p.name.startswith(".")}
@@ -503,11 +503,13 @@ def validate_release_notes_root(root: Path, *, require_version: str | None = Non
     """Validate every `<version>` directory under `root` (e.g. `release-notes/`)."""
     if require_version is not None and not RELEASE_VERSION.fullmatch(require_version):
         raise MetadataError(f"required release-notes version {require_version!r} is not MAJOR.MINOR.PATCH")
+    if root.is_symlink():
+        raise MetadataError(f"{root} is a symlink")
     if not root.exists():
         if require_version is not None:
             raise MetadataError(f"missing required localized release notes directory: {root / require_version}")
         return []
-    if root.is_symlink() or not root.is_dir():
+    if not root.is_dir():
         raise MetadataError(f"{root} is not a directory")
     validated: list[str] = []
     for entry in sorted(root.iterdir()):

@@ -1086,6 +1086,10 @@ def apply_release_plan(repo: Path, plan: ReleasePlan, *, verify_cargo: bool = Fa
         plan.next_version,
     )
     metadata = _release_metadata()
+    if notes_root.is_symlink():
+        raise ValueError(f"Release notes root directory must not be a symlink: {notes_root}")
+    if notes_root.exists() and not notes_root.is_dir():
+        raise ValueError(f"Expected a directory at {notes_root}")
     if notes_dir.is_symlink():
         raise ValueError(f"Release notes directory must not be a symlink: {notes_dir}")
     scaffold_notes = scaffold_localized_release_notes(plan)
@@ -1102,7 +1106,7 @@ def apply_release_plan(repo: Path, plan: ReleasePlan, *, verify_cargo: bool = Fa
                 metadata.parse_localized_release_note(
                     existing_text,
                     label=f"{plan.next_version}/{locale}.md",
-                    allow_untranslated=True,
+                    allow_untranslated=(locale != "en"),
                 )
             except metadata.MetadataError as err:
                 raise ValueError(f"Existing localized release notes file is invalid: {err}") from None
