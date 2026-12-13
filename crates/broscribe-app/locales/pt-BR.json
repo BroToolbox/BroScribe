@@ -642,10 +642,7 @@
     "one": "{n} na fila",
     "other": "{n} na fila"
   },
-  "activity.summary.done_today": {
-    "one": "{n} concluída hoje",
-    "other": "{n} concluídas hoje"
-  },
+  "activity.group.heading_a11y": "{title} {count}",
   "activity.badge.failed": "Falhou",
   "activity.badge.attention": "Precisa de atenção",
   "activity.badge.confirm": "Confirmação necessária",
@@ -689,5 +686,27 @@
   "activity.announcement.failed_plain_detail": "{label}. {detail}",
   "activity.announcement.running_detail": "{label} · {detail}",
   "activity.feedback.dialog_blocked": "Feche a janela aberta e tente novamente.",
-  "activity.feedback.recording_changed": "Esta gravação mudou enquanto a confirmação estava aberta."
+  "activity.feedback.recording_changed": "Esta gravação mudou enquanto a confirmação estava aberta.",
+  "activity.feedback.dismissed_kept": "Dispensado da Atividade. A gravação continua guardada.",
+  "activity.feedback.dismiss_failed": "Não foi possível dispensar a tarefa com falha.",
+  "activity.feedback.already_saved": "Esta gravação já foi salva como reunião.",
+  "activity.feedback.discarded_pending": "Gravação descartada. Os arquivos estão sendo removidos em segundo plano.",
+  "activity.feedback.discarded": "Gravação descartada.",
+  "activity.state.recording": "Gravando",
+  "activity.state.recording_paused": "Gravação pausada",
+  "activity.state.worker_starting": "Iniciando tarefas em segundo plano…",
+  "activity.state.model_not_installed": "{name} não está instalado.",
+  "activity.progress.complete": "{percent} concluído",
+  "activity.progress.words_complete": "{words} · {percent} concluído",
+  "activity.import.manifest_queued": "As reuniões do manifesto estão na fila.",
+  "activity.import.progress": "Importando {position} de {total} · {file}",
+  "activity.discard.title_plain": "Descartar esta gravação?",
+  "activity.discard.title_named": "Descartar “{name}”?",
+  "activity.discard.confirm": "Descartar gravação",
+  "activity.discard.warning": "Não dá para desfazer.",
+  "activity.discard.item_audio": "O áudio",
+  "activity.discard.item_transcript": "A transcrição ao vivo e qualquer rascunho de transcrição",
+  "activity.discard.item_samples": "Amostras de voz desta gravação",
+  "activity.discard.item_people": "Pessoas que você confirmou como participantes, incluindo as adicionadas pelo nome",
+  "activity.discard.item_frozen_audio": "O áudio antigo permanece no disco em {folder}."
 }

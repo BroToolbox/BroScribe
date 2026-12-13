@@ -12125,6 +12125,10 @@ mod tests {
                 )
             );
             assert!(tree.all("activity-counts").is_empty());
+            assert!(
+                tree.all("activity-empty").is_empty(),
+                "Restarting banner suppresses the calm empty state"
+            );
         });
         assert!(job_button(visual, "Diagnostics").is_some());
         assert!(job_button(visual, "Copy details").is_some());
@@ -17481,7 +17485,8 @@ fn late() -> String { format!(\"{error}\") }\n";
 
         let dir = tempfile::tempdir().unwrap();
         let state = shell_state(cx, dir.path());
-        let (_, visual) = split_shell(&state, cx);
+        let (_, visual) = super::u56_tests::root_shell(&state, cx);
+        visual.simulate_resize(size(px(1200.), px(800.)));
         let opened_controls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let opened_clone = opened_controls.clone();
         let _event_sub = visual.update(|_, cx| {
@@ -17528,7 +17533,7 @@ fn late() -> String { format!(\"{error}\") }\n";
                         kind: ActivityKind::Transcription,
                         label: "Synthetic standup".into(),
                         meeting: None,
-                        target: None,
+                        target: Some("Synthetic standup".into()),
                         state: ActivityState::Running,
                         confirmation: None,
                         progress: ActivityProgress {
@@ -17569,7 +17574,37 @@ fn late() -> String { format!(\"{error}\") }\n";
                         import_path: None,
                         session_id: None,
                         missing_model_id: None,
-                        copy_meta: None,
+                        copy_meta: Some(broscribe_core::activity::ActivityCopyMeta {
+                            local_runnable_rank: Some(0),
+                            ..Default::default()
+                        }),
+                    },
+                    ActivityItem {
+                        id: "p3b-queued-ahead".into(),
+                        kind: ActivityKind::Summary,
+                        label: "Summarizing backlog".into(),
+                        meeting: None,
+                        target: None,
+                        state: ActivityState::Queued,
+                        confirmation: None,
+                        progress: ActivityProgress {
+                            fraction: None,
+                            words: "Queued".into(),
+                        },
+                        started_at: start,
+                        failure_attempt: None,
+                        needs_model: false,
+                        holds_only_copy: false,
+                        actions: Vec::new(),
+                        expires_at: None,
+                        related_meetings: Vec::new(),
+                        import_path: None,
+                        session_id: None,
+                        missing_model_id: None,
+                        copy_meta: Some(broscribe_core::activity::ActivityCopyMeta {
+                            local_runnable_rank: Some(2),
+                            ..Default::default()
+                        }),
                     },
                     ActivityItem {
                         id: "p3b-done-default-ts".into(),
@@ -17580,7 +17615,7 @@ fn late() -> String { format!(\"{error}\") }\n";
                         state: ActivityState::DoneRecently,
                         confirmation: None,
                         progress: ActivityProgress {
-                            fraction: None,
+                            fraction: Some(1.0),
                             words: "Transcribed".into(),
                         },
                         started_at: zero_time,
@@ -17604,7 +17639,7 @@ fn late() -> String { format!(\"{error}\") }\n";
             let tree = a11y_tree::draw_and_read(window, cx);
             assert_eq!(
                 tree.read(tree.find("activity-counts")),
-                ("Label", "1 needs you · 1 in progress · 1 queued")
+                ("Label", "1 needs you · 1 in progress · 2 queued")
             );
             assert_eq!(
                 tree.read(tree.find("activity-group-needs-you-title")),
@@ -17616,24 +17651,50 @@ fn late() -> String { format!(\"{error}\") }\n";
             );
             assert_eq!(
                 tree.read(tree.find("activity-group-queued-title")),
-                ("Heading", "Queued 1")
+                ("Heading", "Queued 2")
             );
             assert_eq!(
                 tree.read(tree.find("activity-group-done-today-title")),
                 ("Heading", "Done today 1")
             );
-            // Queued item behind no running queue job (only live capture) shows "Starts next"
-            // or generic queued when tasks_ahead is None; verify no crash and active recording Open button.
-            let done_row = tree.find("activity-job-p3b-done-default-ts");
-            let done_texts: Vec<_> = tree
-                .subtree(done_row)
-                .into_iter()
-                .map(|i| tree.read(i).1)
-                .collect();
-            let zero_formatted = crate::ui::format::local_time_in(i18n::Locale::EnUs, &zero_time);
+            // Active recording suppresses redundant target equal to label and omits timestamp.
+            let rec_row = tree.find("activity-job-daemon-recording:s-live-1");
             assert!(
-                done_texts.iter().all(|t| *t != zero_formatted),
-                "DateTime::default() timestamp must be suppressed: {done_texts:?}"
+                tree.subtree(rec_row).into_iter().all(|i| !matches!(
+                    tree.nodes[i].element_id.as_deref(),
+                    Some("job-target" | "job-time")
+                )),
+                "Running recording row must not duplicate title or render a timestamp"
+            );
+            // Queued rows render localized tasks_ahead subtitles and show timestamps.
+            let q_next = tree.find("activity-job-p3b-queued-next");
+            assert!(
+                tree.subtree(q_next)
+                    .into_iter()
+                    .any(|i| tree.read(i) == ("Label", "Starts next")),
+                "rank-0 queued item renders Starts next"
+            );
+            assert!(
+                tree.subtree(q_next)
+                    .into_iter()
+                    .any(|i| tree.nodes[i].element_id.as_deref() == Some("job-time")),
+                "Queued row renders its timestamp"
+            );
+            let q_ahead = tree.find("activity-job-p3b-queued-ahead");
+            assert!(
+                tree.subtree(q_ahead)
+                    .into_iter()
+                    .any(|i| tree.read(i) == ("Label", "Starts when 2 tasks finish")),
+                "rank-2 queued item renders Starts when 2 tasks finish"
+            );
+            // Done today row suppresses DateTime::default() timestamp AND renders NO 100% progress bar.
+            let done_row = tree.find("activity-job-p3b-done-default-ts");
+            assert!(
+                tree.subtree(done_row).into_iter().all(|i| !matches!(
+                    tree.nodes[i].element_id.as_deref(),
+                    Some("job-time" | "job-progress")
+                )),
+                "DoneRecently row must suppress DateTime::default() and omit job-progress bar"
             );
         });
 
@@ -17646,7 +17707,7 @@ fn late() -> String { format!(\"{error}\") }\n";
             1
         );
 
-        // Live locale switch updates group headers and counts to French.
+        // Live locale switch updates group headers, counts, and queued subtitles to French.
         visual.update(|_, cx| {
             i18n::apply_locale(i18n::Locale::FrFr, cx);
         });
@@ -17655,7 +17716,7 @@ fn late() -> String { format!(\"{error}\") }\n";
             let tree = a11y_tree::draw_and_read(window, cx);
             assert_eq!(
                 tree.read(tree.find("activity-counts")),
-                ("Label", "1 vous attend · 1 en cours · 1 en file")
+                ("Label", "1 vous attend · 1 en cours · 2 en file")
             );
             assert_eq!(
                 tree.read(tree.find("activity-group-needs-you-title")),
@@ -17665,7 +17726,102 @@ fn late() -> String { format!(\"{error}\") }\n";
                 tree.read(tree.find("activity-group-done-today-title")),
                 ("Heading", "Terminées aujourd’hui 1")
             );
+            let q_next = tree.find("activity-job-p3b-queued-next");
+            assert!(
+                tree.subtree(q_next)
+                    .into_iter()
+                    .any(|i| tree.read(i) == ("Label", "Démarre ensuite"))
+            );
+            let q_ahead = tree.find("activity-job-p3b-queued-ahead");
+            assert!(
+                tree.subtree(q_ahead)
+                    .into_iter()
+                    .any(|i| tree.read(i) == ("Label", "Démarre après 2 tâches"))
+            );
         });
+
+        // Destructive recording discard confirmation localizes in French (Astra R1 H1).
+        let lib_root = state
+            .read_with(visual, |state, _| state.library().root().to_path_buf())
+            .canonicalize()
+            .unwrap();
+        let data_dir = state.read_with(visual, |state, _| state.paths().data_dir.clone());
+        let daemon = visual.update(|_, cx| {
+            crate::daemon::DaemonClient::detached(
+                std::sync::Arc::new(crate::daemon::SocketTransport::new(data_dir)),
+                cx,
+            )
+        });
+        state.update(visual, |state, cx| state.attach_daemon(daemon.clone(), cx));
+        let daemon_state: broscribe_ipc::DaemonState = serde_json::from_value(serde_json::json!({
+            "pid": 123,
+            "version": "synthetic",
+            "protocol": broscribe_ipc::PROTOCOL_VERSION,
+            "library": lib_root,
+            "recording": null,
+            "jobs": { "running": null, "waiting": 0, "deferred": 0 },
+            "preview": { "state": "off" }
+        }))
+        .unwrap();
+        daemon.update(visual, |daemon, cx| {
+            daemon.received(broscribe_ipc::Event::State(Box::new(daemon_state)), cx);
+        });
+        state.update(visual, |state, cx| state.refresh_activity(cx));
+        visual.run_until_parked();
+        feed.update(visual, |feed, cx| {
+            feed.set_local_items(
+                "p3b-groups",
+                vec![ActivityItem {
+                    id: "p3b-discard-fr".into(),
+                    kind: ActivityKind::Transcription,
+                    label: "Failed save".into(),
+                    meeting: None,
+                    target: Some("Synthetic standup".into()),
+                    state: ActivityState::Failed,
+                    confirmation: None,
+                    progress: ActivityProgress {
+                        fraction: None,
+                        words: "Failed".into(),
+                    },
+                    started_at: start,
+                    failure_attempt: Some("a1".into()),
+                    needs_model: false,
+                    holds_only_copy: true,
+                    actions: vec![ActivityAction::cli(
+                        ActivityVerb::Discard,
+                        ["record", "discard", "--session", "s-fr"],
+                    )],
+                    expires_at: None,
+                    related_meetings: Vec::new(),
+                    import_path: None,
+                    session_id: Some("s-fr".into()),
+                    missing_model_id: None,
+                    copy_meta: None,
+                }],
+                cx,
+            );
+        });
+        visual.run_until_parked();
+        kit::dialog_gate::click(visual, "job-discard-recording", Role::Button);
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("activity-discard-title")).1,
+                "Supprimer «\u{00a0}Synthetic standup\u{00a0}»\u{00a0}?"
+            );
+            assert_eq!(
+                tree.read(tree.find("activity-discard-confirm")).1,
+                "Supprimer l’enregistrement"
+            );
+            assert_eq!(
+                tree.read(tree.find("activity-discard-warning")).1,
+                "Cette action est irréversible."
+            );
+            assert_eq!(tree.read(tree.find("activity-discard-audio")).1, "L’audio");
+        });
+        kit::dialog_gate::click(visual, "activity-discard-cancel", Role::Button);
+        visual.run_until_parked();
 
         // Emptying a group omits its band header.
         feed.update(visual, |feed, cx| {

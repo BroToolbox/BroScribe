@@ -642,10 +642,7 @@
     "one": "{n} en file",
     "other": "{n} en file"
   },
-  "activity.summary.done_today": {
-    "one": "{n} terminée aujourd’hui",
-    "other": "{n} terminées aujourd’hui"
-  },
+  "activity.group.heading_a11y": "{title} {count}",
   "activity.badge.failed": "Échec",
   "activity.badge.attention": "Attention requise",
   "activity.badge.confirm": "Confirmation requise",
@@ -689,5 +686,27 @@
   "activity.announcement.failed_plain_detail": "{label}. {detail}",
   "activity.announcement.running_detail": "{label} · {detail}",
   "activity.feedback.dialog_blocked": "Fermez la boîte de dialogue ouverte, puis réessayez.",
-  "activity.feedback.recording_changed": "Cet enregistrement a changé pendant que la confirmation était ouverte."
+  "activity.feedback.recording_changed": "Cet enregistrement a changé pendant que la confirmation était ouverte.",
+  "activity.feedback.dismissed_kept": "Retiré de l’Activité. L’enregistrement est conservé.",
+  "activity.feedback.dismiss_failed": "Impossible de retirer la tâche en échec.",
+  "activity.feedback.already_saved": "Cet enregistrement a déjà été enregistré comme réunion.",
+  "activity.feedback.discarded_pending": "Enregistrement supprimé. Ses fichiers sont supprimés en arrière-plan.",
+  "activity.feedback.discarded": "Enregistrement supprimé.",
+  "activity.state.recording": "Enregistrement",
+  "activity.state.recording_paused": "Enregistrement en pause",
+  "activity.state.worker_starting": "Démarrage des tâches en arrière-plan…",
+  "activity.state.model_not_installed": "{name} n’est pas installé.",
+  "activity.progress.complete": "{percent} terminé",
+  "activity.progress.words_complete": "{words} · {percent} terminé",
+  "activity.import.manifest_queued": "Les réunions du manifeste sont en file d’attente.",
+  "activity.import.progress": "Importation {position} sur {total} · {file}",
+  "activity.discard.title_plain": "Supprimer cet enregistrement\u00a0?",
+  "activity.discard.title_named": "Supprimer «\u00a0{name}\u00a0»\u00a0?",
+  "activity.discard.confirm": "Supprimer l’enregistrement",
+  "activity.discard.warning": "Cette action est irréversible.",
+  "activity.discard.item_audio": "L’audio",
+  "activity.discard.item_transcript": "La transcription en direct et tout brouillon de transcription",
+  "activity.discard.item_samples": "Les échantillons vocaux de cet enregistrement",
+  "activity.discard.item_people": "Les personnes confirmées comme participantes, y compris celles ajoutées par leur nom",
+  "activity.discard.item_frozen_audio": "L’ancien audio reste sur le disque dans {folder}."
 }

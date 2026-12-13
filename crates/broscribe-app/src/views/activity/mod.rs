@@ -352,7 +352,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[gpui::test]
-    fn p3a_model_display_names_revision_notifies_toolbar_and_stale_dismiss_rejected(
+    fn p3a_model_display_names_revision_notifies_controller_and_stale_dismiss_rejected(
         cx: &mut gpui::TestAppContext,
     ) {
         let dir = tempfile::tempdir().unwrap();
@@ -421,7 +421,7 @@ mod tests {
         cx.run_until_parked();
         let before = notifies.load(Ordering::Acquire);
 
-        // Updating model display names bumps revision and MUST notify ActivityToolbar
+        // Updating model display names bumps revision and MUST notify ActivityController
         // even though JobEvents did not change.
         state.update(cx, |s, cx| {
             s.set_model_display_name_for_tests("whisper-large-v3", "Whisper Large v3", cx);
@@ -429,7 +429,7 @@ mod tests {
         cx.run_until_parked();
         assert!(
             notifies.load(Ordering::Acquire) > before,
-            "ActivityToolbar must repaint when ModelDisplayNames resolves"
+            "ActivityController must repaint when ModelDisplayNames resolves"
         );
         cx.update(|cx| {
             let rows = model::rows(controller.read(cx), cx);
@@ -559,12 +559,12 @@ mod tests {
             kind: ActivityKind::Transcription,
             label: "Transcription failed".into(),
             meeting: None,
-            target: None,
+            target: Some("Weekly sync".into()),
             state: ActivityState::Failed,
             confirmation: None,
             progress: ActivityProgress {
                 fraction: None,
-                words: "Failed".into(),
+                words: "A speech model it needs isn't installed.".into(),
             },
             started_at: broscribe_core::schema::now(),
             failure_attempt: Some("attempt:1".into()),
@@ -578,6 +578,30 @@ mod tests {
             missing_model_id: Some("whisper-large-v3".into()),
             copy_meta: None,
         };
+        let worker_starting_item = ActivityItem {
+            id: model::WORKER_STARTING_ROW.into(),
+            kind: ActivityKind::Other,
+            label: i18n::t_in(i18n::Locale::EnUs, i18n::Key::ActivityStateWorkerStarting).into(),
+            meeting: None,
+            target: None,
+            state: ActivityState::Running,
+            confirmation: None,
+            progress: ActivityProgress {
+                fraction: None,
+                words: String::new(),
+            },
+            started_at: broscribe_core::schema::now(),
+            failure_attempt: None,
+            needs_model: false,
+            holds_only_copy: false,
+            actions: Vec::new(),
+            expires_at: None,
+            related_meetings: Vec::new(),
+            import_path: None,
+            session_id: None,
+            missing_model_id: None,
+            copy_meta: None,
+        };
 
         feed.update(cx, |feed, cx| {
             feed.set_local_items(
@@ -585,6 +609,7 @@ mod tests {
                 vec![
                     running_item(0.2, "20% downloaded"),
                     missing_model_item.clone(),
+                    worker_starting_item.clone(),
                 ],
                 cx,
             );
@@ -600,6 +625,7 @@ mod tests {
                 vec![
                     running_item(0.8, "80% downloaded"),
                     missing_model_item.clone(),
+                    worker_starting_item.clone(),
                 ],
                 cx,
             );
@@ -611,7 +637,8 @@ mod tests {
             "progress ticks must not re-announce"
         );
 
-        // Lazy ModelDisplayNames resolution must NOT re-notify ActivityAnnouncements.
+        // Lazy ModelDisplayNames resolution updates visible failure text WITHOUT
+        // re-notifying ActivityAnnouncements.
         state.update(cx, |s, cx| {
             s.set_model_display_name_for_tests("whisper-large-v3", "Whisper Large v3", cx);
         });
@@ -621,21 +648,47 @@ mod tests {
             after_initial,
             "lazy model display name resolution must not re-announce"
         );
+        cx.update(|cx| {
+            let rows = model::rows(controller.read(cx), cx);
+            let row = rows
+                .iter()
+                .find(|r| r.item.id == "j-missing-model")
+                .unwrap();
+            assert_eq!(row.item.progress.words, "Whisper Large v3 isn't installed.");
+        });
 
-        // Cached keys stay locale-independent and format into any locale on render.
+        // Cached keys stay locale-independent and produce genuinely locale-specific
+        // formatting across EN / PT-BR / FR-FR (both framing and app-authored copy).
         announcements.read_with(cx, |ann, _| {
-            assert_eq!(ann.last.len(), 2);
+            assert_eq!(ann.last.len(), 3);
             let (_, _, failed_key) = ann
                 .last
                 .iter()
                 .find(|(id, _, _)| id == "j-missing-model")
                 .unwrap();
-            let en = render::format_announcement(failed_key, i18n::Locale::EnUs);
-            let pt = render::format_announcement(failed_key, i18n::Locale::PtBr);
-            let fr = render::format_announcement(failed_key, i18n::Locale::FrFr);
-            assert_eq!(en, "Transcription failed.");
-            assert_eq!(pt, "Transcription failed.");
-            assert_eq!(fr, "Transcription failed.");
+            let en_failed = render::format_announcement(failed_key, i18n::Locale::EnUs);
+            let fr_failed = render::format_announcement(failed_key, i18n::Locale::FrFr);
+            assert_eq!(
+                en_failed,
+                "Transcription failed: Weekly sync. A speech model it needs isn't installed."
+            );
+            assert_eq!(
+                fr_failed,
+                "Transcription failed\u{00a0}: Weekly sync. A speech model it needs isn't installed."
+            );
+            assert_ne!(en_failed, fr_failed);
+
+            let (_, _, starting_key) = ann
+                .last
+                .iter()
+                .find(|(id, _, _)| id == model::WORKER_STARTING_ROW)
+                .unwrap();
+            let en_start = render::format_announcement(starting_key, i18n::Locale::EnUs);
+            let pt_start = render::format_announcement(starting_key, i18n::Locale::PtBr);
+            let fr_start = render::format_announcement(starting_key, i18n::Locale::FrFr);
+            assert_eq!(en_start, "Starting background jobs…");
+            assert_eq!(pt_start, "Iniciando tarefas em segundo plano…");
+            assert_eq!(fr_start, "Démarrage des tâches en arrière-plan…");
         });
     }
 }

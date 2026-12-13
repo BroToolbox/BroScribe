@@ -1,11 +1,15 @@
 //! User-facing Activity rows and transient worker observations.
 
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 use gpui::App;
 
 use crate::generation::{generation_cause, generation_recovery};
-use crate::jobs::activity::{DaemonActivitySnapshot, StoppedSessionPhase, StoppedSessionSnapshot};
+use crate::i18n::{self, Key, Locale};
+use crate::jobs::activity::{
+    ActivityFeed, DaemonActivitySnapshot, StoppedSessionPhase, StoppedSessionSnapshot,
+};
 use crate::jobs::{
     FailedJob, JobSource, WorkerNotice, WorkerState, core_user_text, failure_text, stored_error,
 };
@@ -361,8 +365,36 @@ pub(super) fn is_self_contained_failure_words(label: &str, detail: &str) -> bool
 }
 
 pub(super) fn is_generic_queued_words(words: &str) -> bool {
-    words.is_empty() || words.starts_with("Waiting") || words.starts_with("Queued")
+    matches!(words, "" | "Queued" | "Waiting" | "Waiting to save")
+        || words.starts_with("Queued · ")
+        || words.starts_with("Waiting · ")
 }
+
+/// Shared non-empty folder lookup used by both `render.rs` (button visibility)
+/// and `actions.rs` (`Operation::ShowFolder`) so they never disagree.
+pub(super) fn reveal_folder_path(feed: &ActivityFeed, item: &ActivityItem) -> Option<PathBuf> {
+    feed.cleanup_folder(&item.id)
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            feed.job_failure_details(&item.id)
+                .and_then(|d| d.frozen_journal_folder.as_deref())
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+        })
+        .or_else(|| {
+            let sid = item.session_id.as_deref()?;
+            feed.daemon_activity()?.stopped.iter().find_map(|s| {
+                (s.session_id == sid)
+                    .then_some(s.frozen_journal_folder.as_deref())
+                    .flatten()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(Path::to_path_buf)
+            })
+        })
+}
+
+pub(super) const WORKER_STARTING_ROW: &str = "worker-starting";
 
 pub(super) fn group_band_id(group: ActivityGroup) -> &'static str {
     match group {
@@ -702,7 +734,7 @@ fn daemon_stopped_fallback_item(stopped: &StoppedSessionSnapshot) -> ActivityIte
     }
 }
 
-fn enrich_missing_model_words(state: &AppState, item: &mut ActivityItem) {
+fn enrich_missing_model_words(state: &AppState, item: &mut ActivityItem, locale: Locale) {
     let Some(model_id) = item.missing_model_id.as_deref() else {
         return;
     };
@@ -715,7 +747,11 @@ fn enrich_missing_model_words(state: &AppState, item: &mut ActivityItem) {
         "A search model it needs isn't installed.",
         "A required helper model isn't installed.",
     ];
-    let specific = format!("{display_name} isn't installed.");
+    let specific = i18n::fmt_in(
+        locale,
+        Key::ActivityStateModelNotInstalled,
+        &[("name", display_name)],
+    );
     for generic in GENERIC_CAUSES {
         if item.progress.words.contains(generic) {
             item.progress.words = item.progress.words.replacen(generic, &specific, 1);
@@ -724,7 +760,46 @@ fn enrich_missing_model_words(state: &AppState, item: &mut ActivityItem) {
     }
 }
 
+fn format_running_progress_words(words: &str, percent: Option<String>, locale: Locale) -> String {
+    match (words.is_empty(), percent) {
+        (true, None) => i18n::t_in(locale, Key::ActivityBadgeInProgress).to_owned(),
+        (false, None) => words.to_owned(),
+        (true, Some(percent)) => i18n::fmt_in(
+            locale,
+            Key::ActivityProgressComplete,
+            &[("percent", &percent)],
+        ),
+        (false, Some(percent)) => i18n::fmt_in(
+            locale,
+            Key::ActivityProgressWordsComplete,
+            &[("words", words), ("percent", &percent)],
+        ),
+    }
+}
+
+fn format_import_detail(
+    position: usize,
+    total: usize,
+    path: &Path,
+    is_manifest: bool,
+    locale: Locale,
+) -> String {
+    if is_manifest {
+        i18n::t_in(locale, Key::ActivityImportManifestQueued).to_owned()
+    } else {
+        let position = position.to_string();
+        let total = total.to_string();
+        let file = file_label(path);
+        i18n::fmt_in(
+            locale,
+            Key::ActivityImportProgress,
+            &[("position", &position), ("total", &total), ("file", &file)],
+        )
+    }
+}
+
 fn visible_items(state: &AppState, events: &JobEvents, cx: &App) -> Vec<ActivityItem> {
+    let locale = i18n::locale(cx);
     let feed = state.activity().read(cx);
     let daemon = feed.daemon_activity();
     let mut items = feed.items().to_vec();
@@ -850,16 +925,16 @@ fn visible_items(state: &AppState, events: &JobEvents, cx: &App) -> Vec<Activity
         if let Some(active) = &daemon.active {
             let title = recording_display_title(active.title.as_deref());
             let words = if active.paused {
-                "Recording paused"
+                i18n::t_in(locale, Key::ActivityStateRecordingPaused)
             } else {
-                "Recording"
+                i18n::t_in(locale, Key::ActivityStateRecording)
             };
             items.push(ActivityItem {
                 id: format!("daemon-recording:{}", active.session_id),
                 kind: ActivityKind::Transcription,
                 label: title,
                 meeting: None,
-                target: active.title.clone(),
+                target: None,
                 state: ActivityState::Running,
                 confirmation: None,
                 progress: ActivityProgress {
@@ -1018,15 +1093,11 @@ fn visible_items(state: &AppState, events: &JobEvents, cx: &App) -> Vec<Activity
         }
         if !keep_report {
             let words = if job.counting { "" } else { job.words.as_str() };
-            item.progress.words = match (
-                words.is_empty(),
+            item.progress.words = format_running_progress_words(
+                words,
                 item.progress.fraction.and_then(format::progress_percent),
-            ) {
-                (true, None) => "In progress".into(),
-                (false, None) => words.to_owned(),
-                (true, Some(fraction)) => format!("{fraction} complete"),
-                (false, Some(fraction)) => format!("{words} · {fraction} complete"),
-            };
+                locale,
+            );
         }
         if item.meeting.is_none()
             && let Some(meeting) = &job.meeting
@@ -1044,8 +1115,8 @@ fn visible_items(state: &AppState, events: &JobEvents, cx: &App) -> Vec<Activity
             .any(|item| item.state == ActivityState::Running)
     {
         items.push(transient(
-            "worker-starting".into(),
-            "Starting background jobs…".into(),
+            WORKER_STARTING_ROW.into(),
+            i18n::t_in(locale, Key::ActivityStateWorkerStarting).into(),
             ActivityState::Running,
             None,
         ));
@@ -1081,6 +1152,7 @@ pub(super) fn rows_from(
     events: &JobEvents,
     cx: &App,
 ) -> Vec<Row> {
+    let locale = i18n::locale(cx);
     let feed = state.activity().read(cx);
     let daemon = feed.daemon_activity();
     let mut items = visible_items(state, events, cx);
@@ -1157,7 +1229,7 @@ pub(super) fn rows_from(
             // Capture pre-enrichment failure words so lazy ModelDisplayNames
             // resolution updates visible copy without re-announcing Role::Alert.
             let announcement_failure_words = item.progress.words.clone();
-            enrich_missing_model_words(state, &mut item);
+            enrich_missing_model_words(state, &mut item, locale);
             let import = if let Some(id) = item
                 .id
                 .strip_prefix("import-sheet:")
@@ -1173,14 +1245,13 @@ pub(super) fn rows_from(
                 && import.is_some_and(|import| import.id == run.id)
                 && item.state == ActivityState::Running
             {
-                Some(if run.is_manifest() {
-                    "The manifest’s meetings are queued.".into()
-                } else {
-                    format!(
-                        "Importing {position} of {total} · {}",
-                        file_label(&run.path)
-                    )
-                })
+                Some(format_import_detail(
+                    position,
+                    total,
+                    &run.path,
+                    run.is_manifest(),
+                    locale,
+                ))
             } else {
                 item.import_path.as_deref().map(file_label).filter(|file| {
                     !item.label.contains(file) && !item.progress.words.contains(file)
@@ -1237,6 +1308,34 @@ pub fn summary(state: &AppState, cx: &App) -> ActivitySummary {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn p3b_is_generic_queued_words_keeps_informative_subtitles() {
+        for generic in [
+            "",
+            "Queued",
+            "Waiting",
+            "Waiting to save",
+            "Queued · 2 jobs ahead",
+            "Waiting · 1 task ahead",
+        ] {
+            assert!(
+                is_generic_queued_words(generic),
+                "expected generic: {generic}"
+            );
+        }
+        for informative in [
+            "Queued. 1 meeting waits until its other jobs finish.",
+            "Waiting to retry",
+            "Waiting for the previous worker to release the job",
+            "Retrying (attempt 2)",
+        ] {
+            assert!(
+                !is_generic_queued_words(informative),
+                "must preserve informative subtitle: {informative}"
+            );
+        }
+    }
 
     #[test]
     fn older_recordings_notice_cannot_be_dismissed_as_a_job_failure() {

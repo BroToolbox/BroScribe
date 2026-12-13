@@ -1,7 +1,5 @@
 //! D31 Activity page layout, SHL-F85 worker banner, accessible announcements and row actions.
 
-use std::path::Path;
-
 use broscribe_core::activity::{
     ActivityConfirmation, ActivityItem, ActivityKind, ActivityState, ActivityVerb,
 };
@@ -96,6 +94,24 @@ pub(super) enum AnnouncementKind {
     Status,
 }
 
+/// Locale-independent text cached in [`AnnouncementKey`]. App-authored copy
+/// uses [`Self::Static`] so live locale switches re-translate it immediately;
+/// core/daemon/user-supplied text uses [`Self::Raw`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum AnnouncementText {
+    Static(Key),
+    Raw(String),
+}
+
+impl AnnouncementText {
+    fn resolve(&self, locale: Locale) -> &str {
+        match self {
+            Self::Static(key) => i18n::t_in(locale, *key),
+            Self::Raw(text) => text.as_str(),
+        }
+    }
+}
+
 /// Locale-independent announcement key cached by [`super::ActivityAnnouncements`].
 /// Progress percentage ticks and lazy `ModelDisplayNames` resolution leave this
 /// key unchanged so they never re-announce.
@@ -111,7 +127,7 @@ pub(super) enum AnnouncementKey {
         label: String,
     },
     Running {
-        label: String,
+        label: AnnouncementText,
         detail: Option<String>,
     },
     Confirmation {
@@ -150,13 +166,20 @@ pub(super) fn announcement_key(row: &Row) -> Option<(String, AnnouncementKind, A
                 label: item.label.clone(),
             },
         ),
-        ActivityState::Running => (
-            AnnouncementKind::Status,
-            AnnouncementKey::Running {
-                label: item.label.clone(),
-                detail: row.announcement_detail.clone(),
-            },
-        ),
+        ActivityState::Running => {
+            let label = if item.id == model::WORKER_STARTING_ROW {
+                AnnouncementText::Static(Key::ActivityStateWorkerStarting)
+            } else {
+                AnnouncementText::Raw(item.label.clone())
+            };
+            (
+                AnnouncementKind::Status,
+                AnnouncementKey::Running {
+                    label,
+                    detail: row.announcement_detail.clone(),
+                },
+            )
+        }
         ActivityState::Queued if is_confirmation(item) => (
             AnnouncementKind::Status,
             AnnouncementKey::Confirmation {
@@ -205,14 +228,17 @@ pub(super) fn format_announcement(key: &AnnouncementKey, locale: Locale) -> Stri
             }
         }
         AnnouncementKey::DoneWithProblems { label } => label.clone(),
-        AnnouncementKey::Running { label, detail } => match detail.as_deref() {
-            Some(detail) if !detail.is_empty() => i18n::fmt_in(
-                locale,
-                Key::ActivityAnnouncementRunningDetail,
-                &[("label", label), ("detail", detail)],
-            ),
-            _ => label.clone(),
-        },
+        AnnouncementKey::Running { label, detail } => {
+            let label = label.resolve(locale);
+            match detail.as_deref() {
+                Some(detail) if !detail.is_empty() => i18n::fmt_in(
+                    locale,
+                    Key::ActivityAnnouncementRunningDetail,
+                    &[("label", label), ("detail", detail)],
+                ),
+                _ => label.to_owned(),
+            }
+        }
         AnnouncementKey::Confirmation {
             label,
             subject,
@@ -291,10 +317,11 @@ pub(super) fn render_page(
 ) -> AnyElement {
     let locale = i18n::locale(cx);
     let worker = &view.state.read(cx).jobs().worker;
+    let worker_notice = WorkerNotice::from_worker_state(worker);
     let summary = ActivitySummary::from_items(rows.iter().map(|r| &r.item), worker);
     let counts = summary_text_in(summary, locale);
 
-    let body = build_page_body(view, rows, summary, counts, locale, cx);
+    let body = build_page_body(view, rows, worker_notice, summary, counts, locale, cx);
     let scroll = view.page_scroll.clone();
     div()
         .size_full()
@@ -323,6 +350,7 @@ pub(super) fn render_page(
 fn build_page_body(
     view: &ActivityController,
     rows: &[Row],
+    worker_notice: Option<WorkerNotice>,
     summary: ActivitySummary,
     counts: String,
     locale: Locale,
@@ -396,7 +424,11 @@ fn build_page_body(
     }
 
     // SHL-F85: `Restarting` renders above groups on Activity ONLY (static Attention, no spinner, uncounted).
-    if let Some(notice @ WorkerNotice::Restarting { .. }) = view.events.worker_notice.as_ref() {
+    let restarting_notice = match worker_notice.as_ref() {
+        Some(notice @ WorkerNotice::Restarting { .. }) => Some(notice),
+        _ => None,
+    };
+    if let Some(notice) = restarting_notice {
         container = container.child(
             div()
                 .px(kit::SPACE_6)
@@ -406,13 +438,17 @@ fn build_page_body(
         );
     }
 
-    let unavailable_notice = match view.events.worker_notice.as_ref() {
+    let unavailable_notice = match worker_notice.as_ref() {
         Some(notice @ WorkerNotice::Unavailable { .. }) => Some(notice),
         _ => None,
     };
 
     if rows.is_empty() && unavailable_notice.is_none() {
-        return container.child(render_empty_state(locale, cx));
+        // Don't show "Nothing running right now" right underneath a worker restart notice.
+        if restarting_notice.is_none() {
+            return container.child(render_empty_state(locale, cx));
+        }
+        return container;
     }
 
     // Partition rows into the 4 D31 priority groups.
@@ -440,15 +476,29 @@ fn build_page_body(
 
     if !needs_you.is_empty() || unavailable_notice.is_some() {
         let count = summary.needs_you_count;
-        groups = groups.child(group_band_header(
-            ActivityGroup::NeedsYou,
-            i18n::t_in(locale, Key::ActivityGroupNeedsYou),
-            count,
-            cx,
-        ));
+        let title = i18n::t_in(locale, Key::ActivityGroupNeedsYou);
+        let heading_a11y = group_heading_a11y(title, count, locale);
+        let mut group_el = div()
+            .id("activity-group-needs-you-section")
+            .role(Role::Group)
+            .aria_label(heading_a11y.clone())
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .child(group_band_header(
+                ActivityGroup::NeedsYou,
+                title,
+                count,
+                heading_a11y,
+                cx,
+            ));
         if let Some(notice) = unavailable_notice {
-            groups = groups.child(
+            group_el = group_el.child(
                 div()
+                    .id("activity-worker-unavailable")
+                    .role(Role::ListItem)
+                    .aria_label(title)
                     .px(kit::SPACE_6)
                     .py(kit::SPACE_3)
                     .child(render_worker_banner(view, notice, locale, cx)),
@@ -456,7 +506,7 @@ fn build_page_body(
         }
         let divided_first = unavailable_notice.is_some();
         for (idx, row) in needs_you.iter().enumerate() {
-            groups = groups.child(kit::focus_target(job_row(
+            group_el = group_el.child(kit::focus_target(job_row(
                 view,
                 row,
                 divided_first || idx != 0,
@@ -464,6 +514,7 @@ fn build_page_body(
                 cx,
             )));
         }
+        groups = groups.child(group_el);
     }
 
     for (group, heading_key, group_rows) in [
@@ -482,24 +533,42 @@ fn build_page_body(
         if group_rows.is_empty() {
             continue;
         }
-        groups = groups.child(group_band_header(
-            group,
-            i18n::t_in(locale, heading_key),
-            group_rows.len(),
-            cx,
-        ));
+        let id = model::group_band_id(group);
+        let title = i18n::t_in(locale, heading_key);
+        let count = group_rows.len();
+        let heading_a11y = group_heading_a11y(title, count, locale);
+        let mut group_el = div()
+            .id(format!("{id}-section"))
+            .role(Role::Group)
+            .aria_label(heading_a11y.clone())
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .child(group_band_header(group, title, count, heading_a11y, cx));
         for (idx, row) in group_rows.iter().enumerate() {
-            groups = groups.child(kit::focus_target(job_row(view, row, idx != 0, locale, cx)));
+            group_el = group_el.child(kit::focus_target(job_row(view, row, idx != 0, locale, cx)));
         }
+        groups = groups.child(group_el);
     }
 
     container.child(groups)
+}
+
+fn group_heading_a11y(title: &'static str, count: usize, locale: Locale) -> String {
+    let count = count.to_string();
+    i18n::fmt_in(
+        locale,
+        Key::ActivityGroupHeadingA11y,
+        &[("title", title), ("count", &count)],
+    )
 }
 
 fn group_band_header(
     group: ActivityGroup,
     title: &'static str,
     count: usize,
+    heading_a11y: String,
     cx: &App,
 ) -> impl IntoElement {
     let id = model::group_band_id(group);
@@ -522,7 +591,7 @@ fn group_band_header(
                 .id(format!("{id}-title"))
                 .role(Role::Heading)
                 .aria_level(2)
-                .aria_label(format!("{title} {count}"))
+                .aria_label(heading_a11y)
                 .text_role(TextRole::Caption)
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.foreground)
@@ -758,8 +827,11 @@ fn job_row(
     let row_id = item.id.clone();
     let actions = buttons(view, row, command, locale, cx);
     let badge = row_status_badge(item, locale);
-    let time_text = (item.started_at != DateTime::<FixedOffset>::default())
-        .then(|| format::local_time_in(locale, &item.started_at));
+    // D31: right-aligned timestamps appear on Needs you, Queued, and Done today
+    // rows only (never on In progress rows, and never for sentinel default timestamps).
+    let time_text = (item.state != ActivityState::Running
+        && item.started_at != DateTime::<FixedOffset>::default())
+    .then(|| format::local_time_in(locale, &item.started_at));
     let progress_words = queued_subtitle(row, locale);
     let progress_aria = i18n::fmt_in(locale, Key::ActivityProgressAria, &[("title", &title)]);
 
@@ -802,11 +874,10 @@ fn job_row(
         )
         .when_some(time_text, |line, time| {
             line.child(
-                tabular(div())
+                tabular(text_line("job-time", Role::Label, time))
                     .flex_none()
                     .text_role(TextRole::Caption)
-                    .text_color(cx.theme().muted_foreground)
-                    .child(time),
+                    .text_color(cx.theme().muted_foreground),
             )
         });
 
@@ -826,14 +897,17 @@ fn job_row(
             )
         })
         .when(item.meeting.is_none(), |col| {
-            col.when_some(item.target.as_ref(), |col, target| {
-                col.child(
-                    text_line("job-target", Role::Label, target.clone())
-                        .text_role(TextRole::Caption)
-                        .whitespace_normal()
-                        .text_color(cx.theme().muted_foreground),
-                )
-            })
+            col.when_some(
+                item.target.as_ref().filter(|t| t.as_str() != item.label),
+                |col, target| {
+                    col.child(
+                        text_line("job-target", Role::Label, target.clone())
+                            .text_role(TextRole::Caption)
+                            .whitespace_normal()
+                            .text_color(cx.theme().muted_foreground),
+                    )
+                },
+            )
         })
         .when_some(row.detail.as_ref(), |col, detail| {
             col.child(
@@ -851,13 +925,20 @@ fn job_row(
                     .text_color(cx.theme().muted_foreground),
             )
         })
-        .when(!failed, |col| {
+        .when(item.state == ActivityState::Running, |col| {
             col.when_some(
                 item.progress.fraction.filter(|f| f.is_finite()),
                 |col, fraction| {
-                    col.child(div().w_full().max_w(rems(22.5)).pt(kit::SPACE_HALF).child(
-                        kit::progress("job-progress", progress_aria, fraction.clamp(0., 1.) as f32),
-                    ))
+                    col.child(
+                        div().w_full().max_w(rems(22.5)).pt(kit::SPACE_HALF).child(
+                            kit::progress(
+                                "job-progress",
+                                progress_aria,
+                                fraction.clamp(0., 1.) as f32,
+                            )
+                            .max_w(rems(22.5)),
+                        ),
+                    )
                 },
             )
         })
@@ -915,26 +996,7 @@ fn job_row(
 
 fn has_reveal_folder(view: &ActivityController, item: &ActivityItem, cx: &App) -> bool {
     let feed = view.state.read(cx).activity().read(cx);
-    if feed.cleanup_folder(&item.id).is_some() {
-        return true;
-    }
-    if feed
-        .job_failure_details(&item.id)
-        .and_then(|d| d.frozen_journal_folder.as_deref())
-        .is_some_and(|p: &Path| !p.as_os_str().is_empty())
-    {
-        return true;
-    }
-    if let Some(sid) = item.session_id.as_deref()
-        && let Some(daemon) = feed.daemon_activity()
-        && daemon
-            .stopped
-            .iter()
-            .any(|s| s.session_id == sid && s.frozen_journal_folder.is_some())
-    {
-        return true;
-    }
-    false
+    model::reveal_folder_path(feed, item).is_some()
 }
 
 fn buttons(
@@ -1255,38 +1317,42 @@ fn row_button(
                 ("target", &meeting.title),
             ],
         ),
-        None => item.target.as_deref().map_or_else(
-            || {
-                item.import_path.as_deref().map_or_else(
-                    || {
-                        i18n::fmt_in(
-                            locale,
-                            Key::ActivityActionA11yWithItem,
-                            &[("action", &label), ("item", &item.label)],
-                        )
-                    },
-                    |path| {
-                        let file = crate::views::import_sheet::file_label(path);
-                        i18n::fmt_in(
-                            locale,
-                            Key::ActivityActionA11yWithFile,
-                            &[("action", &label), ("file", &file)],
-                        )
-                    },
-                )
-            },
-            |target| {
-                i18n::fmt_in(
-                    locale,
-                    Key::ActivityActionA11yWithTarget,
-                    &[
-                        ("action", &label),
-                        ("item", &item.label),
-                        ("target", target),
-                    ],
-                )
-            },
-        ),
+        None => item
+            .target
+            .as_deref()
+            .filter(|target| *target != item.label)
+            .map_or_else(
+                || {
+                    item.import_path.as_deref().map_or_else(
+                        || {
+                            i18n::fmt_in(
+                                locale,
+                                Key::ActivityActionA11yWithItem,
+                                &[("action", &label), ("item", &item.label)],
+                            )
+                        },
+                        |path| {
+                            let file = crate::views::import_sheet::file_label(path);
+                            i18n::fmt_in(
+                                locale,
+                                Key::ActivityActionA11yWithFile,
+                                &[("action", &label), ("file", &file)],
+                            )
+                        },
+                    )
+                },
+                |target| {
+                    i18n::fmt_in(
+                        locale,
+                        Key::ActivityActionA11yWithTarget,
+                        &[
+                            ("action", &label),
+                            ("item", &item.label),
+                            ("target", target),
+                        ],
+                    )
+                },
+            ),
     });
 
     let btn = kit::button(

@@ -798,10 +798,7 @@
     "one": "{n} queued",
     "other": "{n} queued"
   },
-  "activity.summary.done_today": {
-    "one": "{n} done today",
-    "other": "{n} done today"
-  },
+  "activity.group.heading_a11y": "{title} {count}",
   "activity.badge.failed": "Failed",
   "activity.badge.attention": "Needs attention",
   "activity.badge.confirm": "Needs confirmation",
@@ -845,5 +842,27 @@
   "activity.announcement.failed_plain_detail": "{label}. {detail}",
   "activity.announcement.running_detail": "{label} · {detail}",
   "activity.feedback.dialog_blocked": "Close the open dialog, then try again.",
-  "activity.feedback.recording_changed": "This recording changed while the confirmation was open."
+  "activity.feedback.recording_changed": "This recording changed while the confirmation was open.",
+  "activity.feedback.dismissed_kept": "Dismissed from Activity. The recording is still kept.",
+  "activity.feedback.dismiss_failed": "Couldn't dismiss the failed job.",
+  "activity.feedback.already_saved": "This recording was already saved as a meeting.",
+  "activity.feedback.discarded_pending": "Recording discarded. Its files are being removed in the background.",
+  "activity.feedback.discarded": "Recording discarded.",
+  "activity.state.recording": "Recording",
+  "activity.state.recording_paused": "Recording paused",
+  "activity.state.worker_starting": "Starting background jobs…",
+  "activity.state.model_not_installed": "{name} isn't installed.",
+  "activity.progress.complete": "{percent} complete",
+  "activity.progress.words_complete": "{words} · {percent} complete",
+  "activity.import.manifest_queued": "The manifest’s meetings are queued.",
+  "activity.import.progress": "Importing {position} of {total} · {file}",
+  "activity.discard.title_plain": "Discard this recording?",
+  "activity.discard.title_named": "Discard “{name}”?",
+  "activity.discard.confirm": "Discard recording",
+  "activity.discard.warning": "This cannot be undone.",
+  "activity.discard.item_audio": "The audio",
+  "activity.discard.item_transcript": "The live transcript and any draft transcript",
+  "activity.discard.item_samples": "Voice samples from this recording",
+  "activity.discard.item_people": "People you confirmed as participants, including ones added by name",
+  "activity.discard.item_frozen_audio": "The old audio stays on disk in {folder}."
 }

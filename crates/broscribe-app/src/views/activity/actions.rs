@@ -109,20 +109,7 @@ pub(super) fn activate(
         Operation::ShowFolder => {
             let folder = {
                 let feed = view.state.read(cx).activity().read(cx);
-                feed.cleanup_folder(job_id)
-                    .map(std::path::Path::to_path_buf)
-                    .or_else(|| {
-                        feed.job_failure_details(job_id)
-                            .and_then(|d| d.frozen_journal_folder.clone())
-                    })
-                    .or_else(|| {
-                        let sid = item.session_id.as_deref()?;
-                        feed.daemon_activity()?
-                            .stopped
-                            .iter()
-                            .find(|s| s.session_id == sid)
-                            .and_then(|s| s.frozen_journal_folder.clone())
-                    })
+                model::reveal_folder_path(feed, item)
             };
             if let Some(folder) = folder {
                 if job_id == broscribe_core::ledger::older::ROW {
@@ -585,7 +572,9 @@ fn run_cli(
                 // A pending removal's Try again ran the operation itself:
                 // say how it ended, from its result.
                 Ok(value) if removal_request || dismissing_receipt => cleanup_feedback(&value),
-                Ok(value) if discarding_recording => discard_recording_feedback(&value),
+                Ok(value) if discarding_recording => {
+                    discard_recording_feedback(&value, i18n::locale(cx))
+                }
                 Ok(_) if verb == ActivityVerb::Retry => {
                     (kit::StatusKind::Done, "Retry requested.".into())
                 }
@@ -683,7 +672,7 @@ fn dismiss_queue_job(
                     if kept_recording_notice {
                         view.feedback = Some((
                             kit::StatusKind::Done,
-                            "Dismissed from Activity. The recording is still kept.".into(),
+                            i18n::t(Key::ActivityFeedbackDismissedKept, cx).into(),
                         ));
                     }
                     focus_after_action(view, visit, window, cx);
@@ -695,7 +684,7 @@ fn dismiss_queue_job(
                     view.feedback = Some((
                         kit::StatusKind::Failed,
                         failure_text(
-                            "Couldn't dismiss the failed job.",
+                            i18n::t(Key::ActivityFeedbackDismissFailed, cx),
                             &core_user_text(error),
                             "",
                         ),
@@ -711,24 +700,56 @@ fn dismiss_queue_job(
     .detach();
 }
 
-fn discard_recording_feedback(value: &serde_json::Value) -> (kit::StatusKind, String) {
-    match value["status"].as_str() {
-        Some("already_saved") => (
+enum DiscardOutcome<'a> {
+    AlreadySaved,
+    LeftInPlace(Option<&'a str>),
+    PendingCleanup,
+    Discarded,
+}
+
+impl<'a> DiscardOutcome<'a> {
+    fn from_value(value: &'a serde_json::Value) -> Self {
+        match value["status"].as_str() {
+            Some("already_saved") => Self::AlreadySaved,
+            Some("left_in_place") => Self::LeftInPlace(value["message"].as_str()),
+            _ if value["cleanup"] == "pending" => Self::PendingCleanup,
+            _ => Self::Discarded,
+        }
+    }
+}
+
+const ACTIVITY_DISCARD_IDS: crate::views::panel::DiscardItemIds =
+    crate::views::panel::DiscardItemIds {
+        audio: "activity-discard-audio",
+        transcript: "activity-discard-transcript",
+        samples: "activity-discard-samples",
+        people: "activity-discard-people",
+        frozen: "activity-discard-frozen-audio",
+    };
+
+fn discard_recording_feedback(
+    value: &serde_json::Value,
+    locale: Locale,
+) -> (kit::StatusKind, String) {
+    match DiscardOutcome::from_value(value) {
+        DiscardOutcome::AlreadySaved => (
             kit::StatusKind::Done,
-            "This recording was already saved as a meeting.".into(),
+            i18n::t_in(locale, Key::ActivityFeedbackAlreadySaved).into(),
         ),
-        Some("left_in_place") => (
+        DiscardOutcome::LeftInPlace(message) => (
             kit::StatusKind::Done,
-            value["message"]
-                .as_str()
+            message
                 .unwrap_or(broscribe_core::cleanup::LEGACY_AUDIO_LEFT_MESSAGE)
                 .into(),
         ),
-        _ if value["cleanup"] == "pending" => (
+        DiscardOutcome::PendingCleanup => (
             kit::StatusKind::Done,
-            "Recording discarded. Its files are being removed in the background.".into(),
+            i18n::t_in(locale, Key::ActivityFeedbackDiscardedPending).into(),
         ),
-        _ => (kit::StatusKind::Done, "Recording discarded.".into()),
+        DiscardOutcome::Discarded => (
+            kit::StatusKind::Done,
+            i18n::t_in(locale, Key::ActivityFeedbackDiscarded).into(),
+        ),
     }
 }
 
@@ -743,12 +764,13 @@ fn confirm_recording_discard(
     if dialog_is_open(window, cx) {
         return false;
     }
+    let locale = i18n::locale(cx);
     let title = name
         .map(str::trim)
         .filter(|name| !name.is_empty())
         .map_or_else(
-            || "Discard this recording?".into(),
-            |name| format!("Discard “{name}”?"),
+            || i18n::t_in(locale, Key::ActivityDiscardTitlePlain).to_owned(),
+            |name| i18n::fmt_in(locale, Key::ActivityDiscardTitleNamed, &[("name", name)]),
         );
     let opener = window.focused(cx).unwrap_or_else(|| cx.focus_handle());
     let mut spec = kit::ConfirmSpec::new(
@@ -756,21 +778,16 @@ fn confirm_recording_discard(
         "activity-discard-body",
         "activity-discard-footer",
         "activity-discard-cancel",
-        kit::confirm_line("activity-discard-confirm", DISCARD_RECORDING),
+        kit::confirm_line(
+            "activity-discard-confirm",
+            i18n::t_in(locale, Key::ActivityDiscardConfirm),
+        ),
     );
     spec.warning = Some(kit::confirm_line(
         "activity-discard-warning",
-        "This cannot be undone.",
+        i18n::t_in(locale, Key::ActivityDiscardWarning),
     ));
-    crate::views::panel::populate_discard_items(
-        &mut spec,
-        frozen,
-        "activity-discard-audio",
-        "activity-discard-transcript",
-        "activity-discard-samples",
-        "activity-discard-people",
-        "activity-discard-frozen-audio",
-    );
+    crate::views::panel::populate_discard_items(&mut spec, frozen, locale, ACTIVITY_DISCARD_IDS);
     kit::confirm_dialog(
         opener,
         window,
@@ -787,8 +804,6 @@ fn confirm_recording_discard(
     );
     true
 }
-
-const DISCARD_RECORDING: &str = "Discard recording";
 
 pub(crate) struct DiscardReview {
     target: Target,
@@ -871,6 +886,8 @@ pub(crate) enum CleanupDismissKind {
     Foreign,
     Legacy,
 }
+
+const DISCARD_RECORDING: &str = "Discard recording";
 
 impl CleanupDismissKind {
     pub(crate) fn label_in(self, locale: Locale) -> &'static str {

@@ -119,7 +119,7 @@ use crate::views::person_picker::{PersonChoice, PersonPicker, PersonPickerEvent}
 pub mod dock;
 mod dock_view;
 mod view;
-pub(crate) use view::populate_discard_items;
+pub(crate) use view::{DiscardItemIds, populate_discard_items};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum PreviewLine {

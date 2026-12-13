@@ -953,8 +953,17 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
     LocalizedScope::WholeFile("views/activity/render.rs"),
     LocalizedScope::Items(
         "views/activity/actions.rs",
-        &["CleanupDismissKind::label_in"],
+        &[
+            "CleanupDismissKind::label_in",
+            "confirm_recording_discard",
+            "discard_recording_feedback",
+        ],
     ),
+    LocalizedScope::Items(
+        "views/activity/model.rs",
+        &["format_running_progress_words", "format_import_detail"],
+    ),
+    LocalizedScope::Items("views/panel/view.rs", &["populate_discard_items"]),
 ];
 
 #[test]
