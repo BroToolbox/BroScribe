@@ -3,8 +3,8 @@ use crate::daemon::{Shared, lock};
 use broscribe_core::{
     Result, ops,
     queue::{
-        Job, JobId, JobState, MAX_ATTEMPTS, Queue, RECORD_FINAL_KIND, RECORD_PROVISIONAL_KIND,
-        StoppedRelease,
+        DEFAULT_RETRY_BACKOFF, Job, JobId, JobState, MAX_ATTEMPTS, Queue, QueueSnapshot,
+        RECORD_FINAL_KIND, RECORD_PROVISIONAL_KIND, StoppedRelease, default_retry_delay,
     },
     schema,
 };
@@ -13,12 +13,13 @@ use chrono::{DateTime, FixedOffset};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::path::Path;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::BufReader;
 
 /// The longest retry delay, however many attempts were spent.
-const MAX_RETRY_DELAY: Duration = Duration::from_secs(3600);
+const MAX_RETRY_DELAY: Duration = broscribe_core::queue::MAX_RETRY_DELAY;
 
 /// The error of a job given up at the daemon's own attempt limit.
 const EXHAUSTED: &str = "worker exhausted its attempts";
@@ -34,10 +35,165 @@ fn waiting_until(s: &Shared, id: &JobId, now: Instant) -> Option<Instant> {
 
 /// The delay before a job that spent `attempts` runs again.
 fn retry_delay(s: &Shared, attempts: u32) -> Duration {
+    if s.cfg.retry_backoff == DEFAULT_RETRY_BACKOFF {
+        return default_retry_delay(attempts);
+    }
     if attempts == 0 {
         Duration::ZERO
     } else {
         crate::live::backoff(s.cfg.retry_backoff, MAX_RETRY_DELAY, attempts)
+    }
+}
+
+/// Shared runnable-rank table over one queue snapshot: assigns each currently
+/// runnable job (excluding live-held, backoff/`not_before`, `s.waiting`,
+/// exhausted/attempt-limit, and the currently reserved worker `running_job_id`)
+/// its 0-based runnable position in scheduler order.
+struct RunnableRanks {
+    ranks: HashMap<JobId, usize>,
+    total_runnable: usize,
+    next_waiting_in: Option<Duration>,
+}
+
+fn compute_runnable_ranks(
+    s: &Shared,
+    snap: &QueueSnapshot,
+    runnable: &HashSet<&JobId>,
+    exhausted: &HashSet<JobId>,
+    running_job_id: Option<&str>,
+    now: Instant,
+) -> RunnableRanks {
+    let waiting_map = lock(&s.waiting).clone();
+    let mut ranks = HashMap::new();
+    let mut next_waiting_in: Option<Duration> = None;
+    for j in &snap.jobs {
+        if !runnable.contains(&j.id)
+            || exhausted.contains(&j.id)
+            || j.attempts >= s.cfg.max_attempts
+            || running_job_id == Some(j.id.as_str())
+        {
+            continue;
+        }
+        if let Some(&until) = waiting_map.get(&j.id)
+            && now < until
+        {
+            let left = until.saturating_duration_since(now);
+            next_waiting_in = Some(next_waiting_in.map_or(left, |w| w.min(left)));
+            continue;
+        }
+        let rank = ranks.len();
+        ranks.insert(j.id.clone(), rank);
+    }
+    let total_runnable = ranks.len();
+    RunnableRanks {
+        ranks,
+        total_runnable,
+        next_waiting_in,
+    }
+}
+
+/// Single-pass classifier mapping local final recording jobs to their
+/// [`StoppedRecordingState`], shared by [`next`], [`rerank_queued_stopped`],
+/// and recovery reconciliation so all daemon views agree.
+pub(crate) struct StoppedJobClassifier<'a> {
+    s: &'a Shared,
+    queue: &'a Queue,
+    at: DateTime<FixedOffset>,
+    runnable: HashSet<JobId>,
+    ranks: HashMap<JobId, usize>,
+    total_runnable: usize,
+    exhausted: HashSet<JobId>,
+    running: Option<JobProgress>,
+    given_up: u32,
+}
+
+impl<'a> StoppedJobClassifier<'a> {
+    /// Builds a read-only classifier from an existing queue snapshot (no writes
+    /// to `.queue` or `s.waiting`).
+    pub(crate) fn new_readonly(s: &'a Shared, queue: &'a Queue, snap: &QueueSnapshot) -> Self {
+        let probe = s.probe.as_ref();
+        let delay = |attempts| retry_delay(s, attempts);
+        let pending = snap.pending_work(probe, &delay);
+        let runnable_refs: HashSet<&JobId> = pending.runnable.iter().collect();
+        let exhausted = HashSet::new();
+        let running = lock(&s.jobs).running.clone();
+        let now = Instant::now();
+        let computed = compute_runnable_ranks(
+            s,
+            snap,
+            &runnable_refs,
+            &exhausted,
+            running.as_ref().map(|r| r.job_id.as_str()),
+            now,
+        );
+        Self {
+            s,
+            queue,
+            at: snap.at(),
+            runnable: pending.runnable.into_iter().collect(),
+            ranks: computed.ranks,
+            total_runnable: computed.total_runnable,
+            exhausted,
+            running,
+            given_up: s.cfg.max_attempts.min(MAX_ATTEMPTS),
+        }
+    }
+
+    pub(crate) fn classify(&self, j: &Job) -> Option<StoppedRecordingState> {
+        if j.kind != RECORD_FINAL_KIND || crate::daemon::final_job_is_finished(j) {
+            return None;
+        }
+        let probe = self.s.probe.as_ref();
+        let state = if self.queue.is_held(j, probe)
+            || self
+                .running
+                .as_ref()
+                .is_some_and(|r| r.job_id == j.id.as_str())
+        {
+            StoppedRecordingState::Running {
+                fraction: self
+                    .running
+                    .as_ref()
+                    .filter(|r| r.job_id == j.id.as_str())
+                    .and_then(|r| r.fraction),
+            }
+        } else if self.exhausted.contains(&j.id) {
+            StoppedRecordingState::Failed {
+                error: Some(EXHAUSTED.into()),
+            }
+        } else if j.keeps_file()
+            || (j.state == JobState::Failed && (j.attempts >= self.given_up || j.is_interactive()))
+        {
+            StoppedRecordingState::Failed {
+                error: j.error.clone(),
+            }
+        } else if j.state == JobState::Failed {
+            let left = if self.runnable.contains(&j.id) {
+                Duration::ZERO
+            } else {
+                let age = self
+                    .at
+                    .signed_duration_since(j.updated_at)
+                    .to_std()
+                    .unwrap_or_default();
+                retry_delay(self.s, j.attempts).saturating_sub(age)
+            };
+            StoppedRecordingState::Retrying {
+                attempts: j.attempts,
+                retry_in_s: left.as_secs() + u64::from(left.subsec_nanos() > 0),
+                error: j.error.clone(),
+            }
+        } else {
+            let queued_ahead = self
+                .ranks
+                .get(&j.id)
+                .copied()
+                .unwrap_or(self.total_runnable);
+            StoppedRecordingState::Queued {
+                ahead: queued_ahead + usize::from(self.running.is_some()),
+            }
+        };
+        Some(state)
     }
 }
 
@@ -69,6 +225,9 @@ struct Scan {
     wake_in: Option<Duration>,
     /// Every final recording job not done, by session.
     stopped: HashMap<String, StoppedRecordingState>,
+    /// `Shared.retry_gen` observed before the final queue snapshot, fencing
+    /// stale scans from overwriting a concurrent `retry_recording`.
+    retry_gen: u64,
 }
 
 /// One snapshot of the queue: the next job, the counts, the next deadline
@@ -83,12 +242,14 @@ fn next(s: &Shared) -> Result<Scan> {
         snap.jobs.retain(|job| s.lib.can_run_job(job));
         Ok(snap)
     };
+    let mut retry_gen = s.retry_gen.load(Ordering::Acquire);
     let mut snap = local_snapshot()?;
     let mut pending = snap.pending_work(probe, &delay);
     if !pending.exhausted.is_empty() {
         // Crashed holders whose run was the last attempt: failed for good,
         // then read again so every state below sees it.
         s.lib.write(|tx| queue.fail_exhausted(tx, probe))?;
+        retry_gen = s.retry_gen.load(Ordering::Acquire);
         snap = local_snapshot()?;
         pending = snap.pending_work(probe, &delay);
     }
@@ -99,6 +260,7 @@ fn next(s: &Shared) -> Result<Scan> {
     lock(&s.waiting).retain(|_, until| now < *until);
     let mut scan = Scan {
         wake_in: pending.wake_at.map(|t| until(at, t)),
+        retry_gen,
         ..Scan::default()
     };
     let mut exhausted = HashSet::new();
@@ -139,58 +301,103 @@ fn next(s: &Shared) -> Result<Scan> {
             scan.job = Some(j.clone());
         }
     }
-    let ranks = snap.ranks();
     let running = lock(&s.jobs).running.clone();
-    let given_up = s.cfg.max_attempts.min(MAX_ATTEMPTS);
+    let computed = compute_runnable_ranks(
+        s,
+        &snap,
+        &runnable,
+        &exhausted,
+        running.as_ref().map(|r| r.job_id.as_str()),
+        now,
+    );
+    let classifier = StoppedJobClassifier {
+        s,
+        queue: &queue,
+        at,
+        runnable: pending.runnable.iter().cloned().collect(),
+        ranks: computed.ranks,
+        total_runnable: computed.total_runnable,
+        exhausted,
+        running,
+        given_up: s.cfg.max_attempts.min(MAX_ATTEMPTS),
+    };
     for j in &snap.jobs {
-        if j.kind != RECORD_FINAL_KIND || j.state == JobState::Done {
+        if j.kind != RECORD_FINAL_KIND || crate::daemon::final_job_is_finished(j) {
             continue;
         }
         let Some(session) = local_session_of(s, j) else {
             continue;
         };
-        // A candidate has not started. In particular, a library-switch
-        // hold can still refuse its reservation; progress marks it running.
-        let state = if queue.is_held(j, probe) {
-            StoppedRecordingState::Running {
-                fraction: running
-                    .as_ref()
-                    .filter(|r| r.job_id == j.id.as_str())
-                    .and_then(|r| r.fraction),
-            }
-        } else if exhausted.contains(&j.id) {
-            StoppedRecordingState::Failed {
-                error: Some(EXHAUSTED.into()),
-            }
-        } else if j.keeps_file()
-            || (j.state == JobState::Failed && (j.attempts >= given_up || j.is_interactive()))
-        {
-            StoppedRecordingState::Failed {
-                error: j.error.clone(),
-            }
-        } else if j.state == JobState::Failed {
-            let left = if runnable.contains(&j.id) {
-                Duration::ZERO
-            } else {
-                let age = at
-                    .signed_duration_since(j.updated_at)
-                    .to_std()
-                    .unwrap_or_default();
-                retry_delay(s, j.attempts).saturating_sub(age)
-            };
-            StoppedRecordingState::Retrying {
-                attempts: j.attempts,
-                retry_in_s: left.as_secs() + u64::from(left.subsec_nanos() > 0),
-                error: j.error.clone(),
-            }
-        } else {
-            StoppedRecordingState::Queued {
-                ahead: ranks.get(&j.id).copied().unwrap_or(0),
-            }
-        };
-        scan.stopped.insert(session.to_owned(), state);
+        if let Some(state) = classifier.classify(j) {
+            scan.stopped.insert(session.to_owned(), state);
+        }
     }
     Ok(scan)
+}
+
+/// Read-only rank recalculation for queued stopped recordings while a worker
+/// runs or after queue/lifecycle mutations. Never creates `.queue`. Returns
+/// `(stopped_changed, next_rank_wake_in)`.
+pub(crate) fn rerank_queued_stopped(s: &Shared) -> (bool, Option<Duration>) {
+    let queue = match Queue::open_existing(s.lib.root()) {
+        Ok(Some(queue)) => queue,
+        Ok(None) | Err(_) => return (false, None),
+    };
+    let rerank_gen = s.rerank_gen.fetch_add(1, Ordering::AcqRel) + 1;
+    let scan_retry_gen = s.retry_gen.load(Ordering::Acquire);
+    let Ok(mut snap) = queue.snapshot() else {
+        return (false, None);
+    };
+    snap.jobs.retain(|job| s.lib.can_run_job(job));
+    let probe = s.probe.as_ref();
+    let delay = |attempts| retry_delay(s, attempts);
+    let pending = snap.pending_work(probe, &delay);
+    let at = snap.at();
+    let runnable_refs: HashSet<&JobId> = pending.runnable.iter().collect();
+    let exhausted = HashSet::new();
+    let running = lock(&s.jobs).running.clone();
+    let now = Instant::now();
+    let computed = compute_runnable_ranks(
+        s,
+        &snap,
+        &runnable_refs,
+        &exhausted,
+        running.as_ref().map(|r| r.job_id.as_str()),
+        now,
+    );
+    let next_due = pending.next_due_at.map(|due| until(at, due));
+    let next_wake = match (next_due, computed.next_waiting_in) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    let classifier = StoppedJobClassifier {
+        s,
+        queue: &queue,
+        at,
+        runnable: pending.runnable.into_iter().collect(),
+        ranks: computed.ranks,
+        total_runnable: computed.total_runnable,
+        exhausted,
+        running,
+        given_up: s.cfg.max_attempts.min(MAX_ATTEMPTS),
+    };
+    let mut ranks = HashMap::new();
+    for j in &snap.jobs {
+        if j.kind != RECORD_FINAL_KIND || crate::daemon::final_job_is_finished(j) {
+            continue;
+        }
+        let Some(session) = local_session_of(s, j) else {
+            continue;
+        };
+        if let Some(StoppedRecordingState::Queued { ahead }) = classifier.classify(j) {
+            ranks.insert(session.to_owned(), ahead);
+        }
+    }
+    let (changed, _applied) =
+        crate::daemon::update_queued_stopped_ranks(s, rerank_gen, scan_retry_gen, &ranks);
+    (changed, next_wake)
 }
 
 /// Applies a scan's counts and stopped states; whether anything changed.
@@ -202,8 +409,8 @@ fn apply(s: &Shared, scan: &Scan) -> bool {
         state.deferred = scan.deferred;
         changed
     };
-    let restored = crate::daemon::restore_final_verifications(s, &scan.stopped);
-    let stopped_changed = crate::daemon::set_stopped_states(s, &scan.stopped);
+    let restored = crate::daemon::restore_final_verifications(s, &scan.stopped, scan.retry_gen);
+    let stopped_changed = crate::daemon::set_stopped_states(s, &scan.stopped, scan.retry_gen);
     jobs_changed || restored || stopped_changed
 }
 
@@ -290,7 +497,7 @@ fn progress(
             session.to_owned(),
             StoppedRecordingState::Running { fraction },
         )]);
-        crate::daemon::set_stopped_states(s, &states);
+        crate::daemon::set_stopped_states(s, &states, u64::MAX);
     }
     s.bus.publish(Event::JobProgress(event));
 }
@@ -328,11 +535,30 @@ enum Exit {
     },
 }
 
+async fn sleep_or_pending(wake: Option<Duration>) {
+    match wake {
+        Some(delay) => tokio::time::sleep(delay.max(Duration::from_millis(50))).await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
+enum WaitOutcome {
+    Exited(bool),
+    Shutdown,
+}
+
 async fn run_job(s: &Arc<Shared>, job: Job) -> bool {
     let started = job_progress(&job, "started", Some(0.0), None);
     if !s.reserve_job(started) {
         return false;
     }
+    let mut next_rank_wake = tokio::task::spawn_blocking({
+        let s = s.clone();
+        move || rerank_queued_stopped(&s).1
+    })
+    .await
+    .ok()
+    .flatten();
     progress(s, &job, "started", Some(0.0), None, None);
     s.publish_state();
     let id = job.id.to_string();
@@ -386,9 +612,38 @@ async fn run_job(s: &Arc<Shared>, job: Job) -> bool {
                     );
                 }
             });
-            let exit = tokio::select! {
-                st = child.wait() => Exit::Exited(st.is_ok_and(|st| st.success())),
-                () = s.shutdown.wait() => {
+            let outcome = {
+                let mut child_wait = std::pin::pin!(child.wait());
+                loop {
+                    tokio::select! {
+                        st = &mut child_wait => {
+                            break WaitOutcome::Exited(st.is_ok_and(|st| st.success()));
+                        }
+                        () = s.shutdown.wait() => break WaitOutcome::Shutdown,
+                        () = s.rank_wake.notified() => {
+                            let s3 = s.clone();
+                            if let Ok((changed, wake)) = tokio::task::spawn_blocking(move || rerank_queued_stopped(&s3)).await {
+                                next_rank_wake = wake;
+                                if changed {
+                                    s.publish_state();
+                                }
+                            }
+                        }
+                        () = sleep_or_pending(next_rank_wake) => {
+                            let s3 = s.clone();
+                            if let Ok((changed, wake)) = tokio::task::spawn_blocking(move || rerank_queued_stopped(&s3)).await {
+                                next_rank_wake = wake;
+                                if changed {
+                                    s.publish_state();
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+            let exit = match outcome {
+                WaitOutcome::Exited(success) => Exit::Exited(success),
+                WaitOutcome::Shutdown => {
                     // Read while the child is alive, so its PID is nobody
                     // else's and the token names exactly its claim.
                     let token = match pid {
@@ -1658,5 +1913,123 @@ mod tests {
         let scan_b = next(&daemon_b.shared).unwrap();
         assert_eq!(scan_b.job.map(|j| j.id), Some(id_b));
         assert_eq!((scan_b.waiting, scan_b.deferred), (1, 0));
+    }
+
+    #[tokio::test]
+    async fn p3a_rerank_queued_stopped_respects_rerank_gen_retry_gen_and_revoked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = daemon(tmp.path());
+        let queue = Queue::open(d.shared.lib.root()).unwrap();
+        let s1 = "s-rerank-1";
+        let s2 = "s-rerank-2";
+        let s_revoked = "s-revoked";
+        let jroot = d.shared.cfg.journal_root();
+        let j1 = d
+            .shared
+            .lib
+            .write(|tx| {
+                queue.enqueue(
+                    tx,
+                    RECORD_FINAL_KIND,
+                    s1,
+                    serde_json::json!({ "session_id": s1, "journal_dir": jroot.join(s1) }),
+                )
+            })
+            .unwrap();
+        let _j2 = d
+            .shared
+            .lib
+            .write(|tx| {
+                queue.enqueue(
+                    tx,
+                    RECORD_FINAL_KIND,
+                    s2,
+                    serde_json::json!({ "session_id": s2, "journal_dir": jroot.join(s2) }),
+                )
+            })
+            .unwrap();
+        let j_rev = d
+            .shared
+            .lib
+            .write(|tx| {
+                queue.enqueue(
+                    tx,
+                    RECORD_FINAL_KIND,
+                    s_revoked,
+                    serde_json::json!({ "session_id": s_revoked, "journal_dir": jroot.join(s_revoked) }),
+                )
+            })
+            .unwrap();
+        // Mark s_revoked as REVOKED (terminal finished).
+        let probe = d.shared.probe.as_ref();
+        let lease = queue.claim(&d.shared.lib, &j_rev, probe).unwrap().unwrap();
+        lease
+            .fail_terminal(&d.shared.lib, broscribe_core::queue::REVOKED)
+            .unwrap();
+        lease.release(&d.shared.lib).unwrap();
+
+        // Populate s.stopped with s1 (Queued), s2 (Queued), and s_revoked (Queued).
+        {
+            let mut store = lock(d.shared.test_stopped());
+            for sid in [s1, s2, s_revoked] {
+                store.entries.push(broscribe_ipc::StoppedRecording {
+                    session_id: sid.into(),
+                    title: None,
+                    tags: Vec::new(),
+                    stopped_at: chrono::Utc::now(),
+                    stop_reason: None,
+                    frozen_journal_folder: None,
+                    state: StoppedRecordingState::Queued { ahead: 99 },
+                });
+            }
+        }
+
+        // Simulate j1 reserved/running in daemon worker: s2 should see ahead == 1
+        // (waiting behind running j1), and s_revoked is excluded as finished.
+        {
+            let mut jobs = lock(&d.shared.jobs);
+            jobs.running = Some(JobProgress {
+                job_id: j1.to_string(),
+                kind: RECORD_FINAL_KIND.into(),
+                phase: "started".into(),
+                meeting_id: None,
+                fraction: None,
+                failure_attempt: None,
+                message: None,
+            });
+        }
+        let (changed, _) = rerank_queued_stopped(&d.shared);
+        assert!(changed);
+        {
+            let store = lock(d.shared.test_stopped());
+            let e2 = store.entries.iter().find(|e| e.session_id == s2).unwrap();
+            assert_eq!(e2.state, StoppedRecordingState::Queued { ahead: 1 });
+        }
+
+        // Out-of-order older rerank_gen is rejected.
+        let mut stale_ranks = HashMap::new();
+        stale_ranks.insert(s2.to_owned(), 42);
+        let (changed, applied) =
+            crate::daemon::update_queued_stopped_ranks(&d.shared, 0, u64::MAX, &stale_ranks);
+        assert!(!changed && !applied);
+
+        // Session with newer session_retry_gen > scan_retry_gen is fenced out.
+        let newer_gen = d.shared.rerank_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        {
+            let mut store = lock(d.shared.test_stopped());
+            store.session_retry_gen.insert(s2.to_owned(), 10);
+        }
+        let (changed, applied) =
+            crate::daemon::update_queued_stopped_ranks(&d.shared, newer_gen, 5, &stale_ranks);
+        assert!(!changed && applied);
+        {
+            let store = lock(d.shared.test_stopped());
+            let e2 = store.entries.iter().find(|e| e.session_id == s2).unwrap();
+            assert_eq!(e2.state, StoppedRecordingState::Queued { ahead: 1 });
+        }
+
+        // Ordinary scheduler::next excludes REVOKED final job from scan.stopped.
+        let scan = next(&d.shared).unwrap();
+        assert!(!scan.stopped.contains_key(s_revoked));
     }
 }
