@@ -3,62 +3,127 @@
 //! `mcp enable|disable|status` (the `[mcp] enabled` gate plus registration
 //! with detected agent CLIs through their own `mcp add` / `mcp remove`).
 //!
-//! The link exists only on Unix: elsewhere its state is `unsupported` and
-//! install/uninstall report it skipped. Ownership rules: the link is ours
-//! only when it is a symlink whose target, canonicalized, is this CLI or a
-//! `broscribe` inside
-//! `…/BroScribe.app/Contents/MacOS/`; a skill is ours only when its
-//! `SKILL.md` carries [`MARKER`] on a line of its own. Anything else is
-//! reported and never touched. Vendor commands run with a cleared,
-//! allow-listed environment, a temporary working folder and a timeout; argv
-//! holds only BroScribe's name and this CLI's path.
+//! Agents come from `assets/agents.toml`. The skill's canonical copy is
+//! `~/.agents/skills/broscribe`; every other agent's skill folder is a
+//! directory link to it ([`DirLink`]: a symlink, or an NTFS junction on
+//! Windows), or a marked copy where no link can be made.
+//!
+//! The `~/.local/bin` link exists only on Unix: elsewhere its state is
+//! `unsupported` and install/uninstall report it skipped. Ownership rules:
+//! the link is ours only when it is a symlink whose target, canonicalized,
+//! is this CLI or a `broscribe` inside `…/BroScribe.app/Contents/MacOS/`; a
+//! skill folder is ours only when it is a real folder whose `SKILL.md`
+//! carries [`MARKER`] on a line of its own, or a directory link to the
+//! canonical folder. Anything else is reported and never followed, changed
+//! or removed. Vendor commands run with a cleared, allow-listed
+//! environment, a temporary working folder and a timeout; argv holds only
+//! BroScribe's name and this CLI's path.
 
 use std::ffi::OsStr;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use broscribe_core::config::Config;
+use broscribe_core::lock::AgentsLock;
 use broscribe_core::{Error, Result};
 use broscribe_models::ExecutionContext;
 use broscribe_models::llm::detect::agent_child_path;
 use broscribe_models::llm::process::{RunSpec, Sandbox, child_env, run};
 use broscribe_platform::about::LocationNote;
+use broscribe_platform::links::{FILE_LINKS, set_unix_mode, symlink_file};
+use broscribe_platform::{DirEntryKind, DirLink};
 use serde_json::{Value, json};
 
 use crate::{AgentEnv, Ctx};
 
-/// Agent CLIs BroScribe registers with, in report order.
-const AGENT_NAMES: [&str; 3] = ["claude", "codex", "gemini"];
 /// The line that marks a `SKILL.md` as written by BroScribe.
 pub(crate) const MARKER: &str = "<!-- broscribe-skill: managed -->";
 const SKILL_TEMPLATE: &str = include_str!("../../assets/skill/SKILL.md");
+const AGENTS_TOML: &str = include_str!("../../assets/agents.toml");
+/// The canonical skill folder, relative to the home folder.
+const CANONICAL_SKILL: &str = ".agents/skills/broscribe";
 /// Time allowed for one vendor `mcp add` / `mcp remove`.
 const VENDOR_TIMEOUT: Duration = Duration::from_secs(60);
 /// Longest vendor message kept in a result.
 const MESSAGE_MAX: usize = 300;
 
-/// A detected agent CLI.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Registry {
+    agent: Vec<AgentSpec>,
+}
+
+/// One `[[agent]]` of `assets/agents.toml`.
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AgentSpec {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub binaries: Vec<String>,
+    #[serde(default)]
+    pub dirs: Vec<String>,
+    /// Global skill folder, relative to the home folder.
+    pub skill: String,
+    /// `mcp add` argv after the binary; `{cli}` is this CLI's path.
+    pub mcp_add: Option<Vec<String>>,
+    pub mcp_remove: Option<Vec<String>>,
+}
+
+/// The agents BroScribe knows, in report order.
+pub(crate) fn registry() -> &'static [AgentSpec] {
+    static REGISTRY: OnceLock<Vec<AgentSpec>> = OnceLock::new();
+    REGISTRY.get_or_init(|| {
+        // Embedded and checked by `the_agent_registry_is_valid`.
+        toml::from_str::<Registry>(AGENTS_TOML)
+            .map(|r| r.agent)
+            .unwrap_or_default()
+    })
+}
+
+/// A relative path from `agents.toml` (`/`-separated) under `home`.
+fn under(home: &Path, rel: &str) -> PathBuf {
+    rel.split('/')
+        .fold(home.to_path_buf(), |p, part| p.join(part))
+}
+
+/// A detected agent: its executable, or else the folder that shows it.
 struct Agent {
-    name: &'static str,
+    spec: &'static AgentSpec,
+    binary: Option<PathBuf>,
     path: PathBuf,
 }
 
 fn detect(env: &AgentEnv) -> Vec<Agent> {
-    AGENT_NAMES
-        .into_iter()
-        .filter_map(|name| {
-            Some(Agent {
-                name,
-                path: env.search.find(name)?,
-            })
+    registry()
+        .iter()
+        .filter_map(|spec| {
+            let binary = spec.binaries.iter().find_map(|b| env.search.find(b));
+            let path = binary.clone().or_else(|| {
+                let home = env.home.as_deref()?;
+                spec.dirs
+                    .iter()
+                    .map(|d| under(home, d))
+                    .find(|d| d.is_dir())
+            })?;
+            Some(Agent { spec, binary, path })
         })
+        .collect()
+}
+
+/// Detected agent CLIs BroScribe registers MCP with.
+fn mcp_agents(env: &AgentEnv) -> Vec<Agent> {
+    detect(env)
+        .into_iter()
+        .filter(|a| a.binary.is_some() && a.spec.mcp_add.is_some())
         .collect()
 }
 
 fn agents_json(agents: &[Agent]) -> Value {
     agents
         .iter()
-        .map(|a| json!({ "name": a.name, "path": text(&a.path) }))
+        .map(|a| json!({ "name": a.spec.id, "display_name": a.spec.name, "path": text(&a.path) }))
         .collect()
 }
 
@@ -147,7 +212,7 @@ fn is_bundled_cli(path: &Path) -> bool {
 }
 
 fn link_state(link: &Path, cli: &Path) -> LinkState {
-    if !cfg!(unix) {
+    if !FILE_LINKS {
         return LinkState::Unsupported;
     }
     match std::fs::symlink_metadata(link) {
@@ -165,23 +230,10 @@ fn link_state(link: &Path, cli: &Path) -> LinkState {
     }
 }
 
-#[cfg(unix)]
-fn symlink(target: &Path, link: &Path) -> std::io::Result<()> {
-    std::os::unix::fs::symlink(target, link)
-}
-
-#[cfg(not(unix))]
-fn symlink(_target: &Path, _link: &Path) -> std::io::Result<()> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "linking the CLI needs a Unix system",
-    ))
-}
-
 /// Creates the link, or points our existing link at this CLI (atomically,
 /// through a temporary link renamed over it); skipped off Unix.
 fn install_link(link: &Path, cli: &Path) -> Result<ItemOutcome> {
-    if !cfg!(unix) {
+    if !FILE_LINKS {
         return Ok(ItemOutcome::Unsupported);
     }
     if !cli.is_file() {
@@ -201,7 +253,7 @@ fn install_link(link: &Path, cli: &Path) -> Result<ItemOutcome> {
         LinkState::Missing => {
             let dir = link.parent().unwrap_or(Path::new("."));
             std::fs::create_dir_all(dir).map_err(|e| Error::io_at(dir, e))?;
-            symlink(cli, link).map_err(|e| Error::io_at(link, e))
+            symlink_file(cli, link).map_err(|e| Error::io_at(link, e))
         }
     }
     .map(|()| ItemOutcome::Done)
@@ -226,7 +278,7 @@ fn replace_link(
     candidates: impl IntoIterator<Item = PathBuf>,
 ) -> Result<()> {
     for tmp in candidates {
-        match symlink(cli, &tmp) {
+        match symlink_file(cli, &tmp) {
             Ok(()) => {
                 return std::fs::rename(&tmp, link).map_err(|e| {
                     let _ = std::fs::remove_file(&tmp);
@@ -245,7 +297,7 @@ fn replace_link(
 
 /// Removes our link; skipped off Unix.
 fn uninstall_link(link: &Path, cli: &Path) -> Result<ItemOutcome> {
-    if !cfg!(unix) {
+    if !FILE_LINKS {
         return Ok(ItemOutcome::Unsupported);
     }
     if link_state(link, cli) == LinkState::Ours {
@@ -276,6 +328,27 @@ impl SkillState {
 
     fn ours(self) -> bool {
         matches!(self, Self::Current | Self::Outdated)
+    }
+}
+
+/// How an agent's skill folder holds the skill (`skills[].layout`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Layout {
+    /// The canonical folder itself.
+    Canonical,
+    /// A directory link to the canonical folder.
+    Link,
+    /// A marked copy (no link could be made, or files the user added).
+    Copy,
+}
+
+impl Layout {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Canonical => "canonical",
+            Self::Link => "link",
+            Self::Copy => "copy",
+        }
     }
 }
 
@@ -322,17 +395,38 @@ pub(crate) fn render_skill(cli: &Path) -> String {
     SKILL_TEMPLATE.replace("{{cli}}", &shell_quote(&cli.to_string_lossy()))
 }
 
-/// Skill folders: `~/.agents/skills/broscribe` always (Codex and the Agent
-/// Skills standard); `~/.claude/skills/broscribe` when Claude Code is
-/// detected or a skill is already there.
-fn skill_targets(home: &Path, agents: &[Agent]) -> Vec<(&'static str, PathBuf)> {
-    let mut targets = vec![(
-        "agents",
-        home.join(".agents").join("skills").join("broscribe"),
-    )];
-    let claude = home.join(".claude").join("skills").join("broscribe");
-    if agents.iter().any(|a| a.name == "claude") || std::fs::symlink_metadata(&claude).is_ok() {
-        targets.push(("claude", claude));
+/// A skill folder: the canonical one (`target` `agents`) or an agent's.
+struct SkillTarget {
+    target: &'static str,
+    dir: PathBuf,
+    canonical: bool,
+}
+
+/// The canonical folder first, then every agent's own skill folder when
+/// the agent is detected or something is already there (so a skill left by
+/// an agent removed since is still reported and removed). Agents sharing
+/// the canonical folder add nothing: by name (Codex), or because their
+/// skills folder already is the canonical one through a link.
+fn skill_targets(home: &Path, links: &dyn DirLink, agents: &[Agent]) -> Vec<SkillTarget> {
+    let canonical = under(home, CANONICAL_SKILL);
+    let mut targets = vec![SkillTarget {
+        target: "agents",
+        dir: canonical.clone(),
+        canonical: true,
+    }];
+    for spec in registry() {
+        let dir = under(home, &spec.skill);
+        if targets.iter().any(|t| t.dir == dir) || shares_canonical_folder(&dir, &canonical) {
+            continue;
+        }
+        let present = !matches!(links.inspect(&dir), Ok(DirEntryKind::Missing));
+        if present || agents.iter().any(|a| a.spec.id == spec.id) {
+            targets.push(SkillTarget {
+                target: &spec.id,
+                dir,
+                canonical: false,
+            });
+        }
     }
     targets
 }
@@ -341,12 +435,8 @@ fn has_marker(text: &str) -> bool {
     text.lines().any(|l| l.trim() == MARKER)
 }
 
-fn skill_state(dir: &Path, rendered: &str) -> SkillState {
-    match std::fs::symlink_metadata(dir) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return SkillState::Missing,
-        Ok(m) if m.is_dir() => {}
-        _ => return SkillState::Foreign,
-    }
+/// The state of a real skill folder at `dir`.
+fn folder_state(dir: &Path, rendered: &str) -> SkillState {
     let file = dir.join("SKILL.md");
     match std::fs::symlink_metadata(&file) {
         Ok(m) if m.is_file() => match std::fs::read_to_string(&file) {
@@ -366,43 +456,200 @@ fn skill_state(dir: &Path, rendered: &str) -> SkillState {
     }
 }
 
-#[cfg(unix)]
-fn set_mode(path: &Path, mode: u32) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
-        .map_err(|e| Error::io_at(path, e))
+/// Whether `a` and `b` resolve to the same existing folder.
+fn same_folder(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
 }
 
-#[cfg(not(unix))]
-fn set_mode(_path: &Path, _mode: u32) -> Result<()> {
-    Ok(())
+/// Whether the agent skill folder `dir` sits in the canonical skills folder
+/// itself (its parent links there, as when `~/.claude/skills` is a link to
+/// `~/.agents/skills`): `dir` then is the canonical folder, never to be
+/// migrated, linked or removed as the agent's.
+fn shares_canonical_folder(dir: &Path, canonical: &Path) -> bool {
+    match (dir.parent(), canonical.parent()) {
+        (Some(a), Some(b)) => same_folder(a, b),
+        _ => false,
+    }
 }
 
-fn install_skill(dir: &Path, rendered: &str) -> Result<()> {
-    match skill_state(dir, rendered) {
-        SkillState::Foreign => Err(Error::AlreadyExists(format!(
-            "{} holds a skill BroScribe did not write; left alone",
-            dir.display()
-        ))),
-        SkillState::Current => Ok(()),
-        SkillState::Missing | SkillState::Outdated => {
-            std::fs::create_dir_all(dir).map_err(|e| Error::io_at(dir, e))?;
-            set_mode(dir, 0o755)?;
-            let file = dir.join("SKILL.md");
-            broscribe_core::fsutil::write_atomic(&file, rendered.as_bytes())?;
-            set_mode(&file, 0o644)
+/// Whether the link at `link`, recorded as pointing at `target`, points at
+/// the canonical folder (compared without following the link itself). The
+/// recorded path must name the canonical folder exactly, or resolve on disk
+/// to the same folder; `..` is never collapsed by text, since it may climb
+/// out of a linked folder somewhere else. A dangling link matches only
+/// when it records the canonical path itself.
+fn links_to(link: &Path, target: &Path, canonical: &Path) -> bool {
+    let target = match link.parent() {
+        Some(parent) if target.is_relative() => parent.join(target),
+        _ => target.to_path_buf(),
+    };
+    let exact = !target
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+        && (target == canonical || broscribe_platform::same_path(&target, canonical));
+    exact || same_folder(&target, canonical)
+}
+
+/// A skill folder's state and, when it is ours, its layout.
+fn skill_state(
+    links: &dyn DirLink,
+    t: &SkillTarget,
+    canonical: &Path,
+    rendered: &str,
+) -> (SkillState, Option<Layout>) {
+    let state = match links.inspect(&t.dir) {
+        Ok(DirEntryKind::Missing) => return (SkillState::Missing, None),
+        Ok(DirEntryKind::Link { target })
+            if !t.canonical && links_to(&t.dir, &target, canonical) =>
+        {
+            // The link is ours; what it shows is the canonical folder's.
+            let shown = match links.inspect(canonical) {
+                Ok(DirEntryKind::Directory) => folder_state(canonical, rendered),
+                _ => SkillState::Foreign,
+            };
+            let state = if shown == SkillState::Current {
+                SkillState::Current
+            } else {
+                SkillState::Outdated
+            };
+            return (state, Some(Layout::Link));
+        }
+        Ok(DirEntryKind::Directory) => folder_state(&t.dir, rendered),
+        _ => SkillState::Foreign,
+    };
+    let layout = if t.canonical {
+        Layout::Canonical
+    } else {
+        Layout::Copy
+    };
+    (state, state.ours().then_some(layout))
+}
+
+/// Writes the marked copy into the real folder `dir`.
+fn write_skill(dir: &Path, rendered: &str) -> Result<()> {
+    std::fs::create_dir_all(dir).map_err(|e| Error::io_at(dir, e))?;
+    set_unix_mode(dir, 0o755)?;
+    let file = dir.join("SKILL.md");
+    broscribe_core::fsutil::write_atomic(&file, rendered.as_bytes())?;
+    set_unix_mode(&file, 0o644)
+}
+
+/// Whether `SKILL.md` is the only entry of the folder `dir`; `false` when
+/// any entry cannot be read.
+fn only_skill_file(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|entries| {
+        entries
+            .map(|e| e.map(|e| e.file_name()))
+            .collect::<std::io::Result<Vec<_>>>()
+            .is_ok_and(|names| names == [OsStr::new("SKILL.md")])
+    })
+}
+
+/// Replaces our copy alone in `dir` with a link to `canonical`. The copy is
+/// first renamed aside (a free hidden name beside it), so it comes back
+/// whole when no link can be made; `Ok(false)` then, and the copy stays.
+fn copy_to_link(links: &dyn DirLink, dir: &Path, canonical: &Path) -> Result<bool> {
+    let Some(aside) = temp_link_names(dir).find(|p| p.symlink_metadata().is_err()) else {
+        return Ok(false);
+    };
+    if std::fs::rename(dir, &aside).is_err() {
+        return Ok(false);
+    }
+    if links.create_dir_link(dir, canonical).is_err() {
+        std::fs::rename(&aside, dir).map_err(|e| Error::io_at(dir, e))?;
+        return Ok(false);
+    }
+    let file = aside.join("SKILL.md");
+    std::fs::remove_file(&file).map_err(|e| Error::io_at(&file, e))?;
+    let _ = std::fs::remove_dir(&aside);
+    Ok(true)
+}
+
+/// Links `dir` to the canonical folder, or writes a marked copy there when
+/// no link can be made. `dir` is missing or an empty real folder.
+fn link_or_copy(
+    links: &dyn DirLink,
+    dir: &Path,
+    canonical: Option<&Path>,
+    rendered: &str,
+) -> Result<()> {
+    let _ = std::fs::remove_dir(dir);
+    if let Some(canonical) = canonical {
+        if let Some(parent) = dir.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| Error::io_at(parent, e))?;
+        }
+        if links.create_dir_link(dir, canonical).is_ok() {
+            return Ok(());
         }
     }
+    write_skill(dir, rendered)
 }
 
-fn uninstall_skill(dir: &Path, rendered: &str) -> Result<()> {
-    if skill_state(dir, rendered).ours() {
-        let file = dir.join("SKILL.md");
-        std::fs::remove_file(&file).map_err(|e| Error::io_at(&file, e))?;
-        // Only an empty folder goes; anything the user added stays.
-        let _ = std::fs::remove_dir(dir);
+/// Installs the skill at `t`. `canonical` is the canonical folder when it
+/// holds our current skill: only then are other folders linked to it.
+fn install_skill(
+    links: &dyn DirLink,
+    t: &SkillTarget,
+    canonical: Option<&Path>,
+    canonical_dir: &Path,
+    rendered: &str,
+) -> Result<()> {
+    // Already the canonical folder, through a linked skills folder.
+    if !t.canonical && shares_canonical_folder(&t.dir, canonical_dir) {
+        return Ok(());
     }
-    Ok(())
+    let (state, layout) = skill_state(links, t, canonical_dir, rendered);
+    match (state, layout) {
+        (SkillState::Foreign, _) => Err(Error::AlreadyExists(format!(
+            "{} holds a skill BroScribe did not write; left alone",
+            t.dir.display()
+        ))),
+        // The link is right; the canonical folder is installed on its own.
+        (_, Some(Layout::Link)) => Ok(()),
+        (_, _) if t.canonical => match state {
+            SkillState::Current => Ok(()),
+            _ => write_skill(&t.dir, rendered),
+        },
+        (SkillState::Missing, _) => link_or_copy(links, &t.dir, canonical, rendered),
+        // Our copy alone in its folder (a legacy install, or a copy made
+        // when linking failed) becomes a link; where none can be made it
+        // stays and is brought up to date below.
+        _ if let Some(canonical) = canonical
+            && only_skill_file(&t.dir)
+            && copy_to_link(links, &t.dir, canonical)? =>
+        {
+            Ok(())
+        }
+        // Files the user added stay; only our `SKILL.md` is brought up to date.
+        (SkillState::Current, _) => Ok(()),
+        _ => write_skill(&t.dir, rendered),
+    }
+}
+
+fn uninstall_skill(
+    links: &dyn DirLink,
+    t: &SkillTarget,
+    canonical_dir: &Path,
+    rendered: &str,
+) -> Result<()> {
+    if !t.canonical && shares_canonical_folder(&t.dir, canonical_dir) {
+        return Ok(());
+    }
+    match skill_state(links, t, canonical_dir, rendered) {
+        // Only the link itself; never what it points at.
+        (_, Some(Layout::Link)) => links.remove_dir_link(&t.dir),
+        (state, _) if state.ours() => {
+            let file = t.dir.join("SKILL.md");
+            std::fs::remove_file(&file).map_err(|e| Error::io_at(&file, e))?;
+            // Only an empty folder goes; anything the user added stays.
+            let _ = std::fs::remove_dir(&t.dir);
+            Ok(())
+        }
+        _ => Ok(()),
+    }
 }
 
 // ---- agents commands ----
@@ -413,16 +660,20 @@ fn status_value(ctx: &Ctx<'_>) -> Result<Value> {
     let agents = detect(env);
     let link = link_path(home);
     let rendered = render_skill(&env.cli);
-    let skills: Vec<Value> = skill_targets(home, &agents)
+    let canonical = under(home, CANONICAL_SKILL);
+    let skills: Vec<Value> = skill_targets(home, env.links.as_ref(), &agents)
         .into_iter()
-        .map(|(target, dir)| {
+        .map(|t| {
+            let (state, layout) = skill_state(env.links.as_ref(), &t, &canonical, &rendered);
             json!({
-                "target": target,
-                "path": text(&dir.join("SKILL.md")),
-                "state": skill_state(&dir, &rendered).as_str(),
+                "target": t.target,
+                "path": text(&t.dir.join("SKILL.md")),
+                "state": state.as_str(),
+                "layout": layout.map(Layout::as_str),
             })
         })
         .collect();
+    let config = ctx.config()?;
     Ok(json!({
         "cli": {
             "path": text(&env.cli),
@@ -430,8 +681,9 @@ fn status_value(ctx: &Ctx<'_>) -> Result<Value> {
         },
         "agents": agents_json(&agents),
         "skills": skills,
+        "skill_enabled": config.agents.skill_enabled(),
         "mcp": {
-            "enabled": ctx.config()?.mcp_enabled(),
+            "enabled": config.mcp_enabled(),
             "last": load_last(ctx.data_dir(), &ctx.background_notes())?,
         },
     }))
@@ -451,15 +703,26 @@ fn write_status(out: &mut dyn std::io::Write, status: &Value) -> std::io::Result
             text(&link["state"])
         )?;
     }
+    if status["skill_enabled"] == false {
+        writeln!(out, "Skill: turned off")?;
+    }
     for s in status["skills"].as_array().into_iter().flatten() {
-        writeln!(out, "Skill {}: {}", text(&s["path"]), text(&s["state"]))?;
+        match s["layout"].as_str() {
+            Some(layout @ ("link" | "copy")) => writeln!(
+                out,
+                "Skill {}: {} ({layout})",
+                text(&s["path"]),
+                text(&s["state"])
+            )?,
+            _ => writeln!(out, "Skill {}: {}", text(&s["path"]), text(&s["state"]))?,
+        }
     }
     let agents = status["agents"]
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or_default();
     if agents.is_empty() {
-        writeln!(out, "No agent CLI found (claude, codex, gemini).")?;
+        writeln!(out, "No AI agent found.")?;
     }
     for a in agents {
         writeln!(out, "Agent {}: {}", text(&a["name"]), text(&a["path"]))?;
@@ -500,54 +763,119 @@ fn check_location(env: &AgentEnv) -> Result<()> {
     }
 }
 
-pub(super) fn change_agent_tools(env: &AgentEnv, install: bool) -> Result<Vec<Value>> {
+/// Installs (`install`) or removes the link and every skill folder; one
+/// result row per item. Install checks this CLI's location first, then
+/// makes the link, the canonical folder and the agents' folders. Removal
+/// covers every agent in the registry, detected or not, in reverse: the
+/// agents' links and copies, then the canonical folder, then the link.
+fn change(env: &AgentEnv, install: bool) -> Result<Vec<Value>> {
     let home = home(env)?;
     if install {
         check_location(env)?;
     }
+    let links = env.links.as_ref();
     let agents = detect(env);
     let rendered = render_skill(&env.cli);
     let link = link_path(home);
+    let canonical_dir = under(home, CANONICAL_SKILL);
     let mut results = Vec::new();
-    let r = if install {
-        install_link(&link, &env.cli)
-    } else {
-        uninstall_link(&link, &env.cli)
-    };
-    results.push(item_row("link", &link, r));
-    for (target, dir) in skill_targets(home, &agents) {
+    if install {
+        results.push(item_row("link", &link, install_link(&link, &env.cli)));
+    }
+    let mut targets = skill_targets(home, links, &agents);
+    if !install {
+        // The canonical folder goes last, after every link to it.
+        targets.rotate_left(1);
+    }
+    let mut canonical = None;
+    for t in targets {
         let r = if install {
-            install_skill(&dir, &rendered)
+            let r = install_skill(links, &t, canonical, &canonical_dir, &rendered);
+            if t.canonical && r.is_ok() {
+                canonical = Some(canonical_dir.as_path());
+            }
+            r
         } else {
-            uninstall_skill(&dir, &rendered)
+            uninstall_skill(links, &t, &canonical_dir, &rendered)
         };
         let r = r.map(|()| ItemOutcome::Done);
         results.push(item_row(
-            &format!("skill:{target}"),
-            &dir.join("SKILL.md"),
+            &format!("skill:{}", t.target),
+            &t.dir.join("SKILL.md"),
             r,
         ));
+    }
+    if !install {
+        results.push(item_row("link", &link, uninstall_link(&link, &env.cli)));
     }
     Ok(results)
 }
 
+pub(super) fn change_agent_tools(env: &AgentEnv, install: bool) -> Result<Vec<Value>> {
+    change(env, install)
+}
+
 pub(super) fn unregister_all(deps: &crate::Deps) -> Vec<(String, std::result::Result<(), String>)> {
-    detect(&deps.agents)
+    mcp_agents(&deps.agents)
         .iter()
         .map(|agent| {
             (
-                agent.name.to_owned(),
+                agent.spec.id.clone(),
                 unregister(&deps.agents, &deps.execution, agent),
             )
         })
         .collect()
 }
 
-/// `agents install` (`install`) or `agents uninstall`: one result per item;
-/// an item's failure is reported beside the others, never aborting them.
-/// Install first checks this CLI's location ([`check_location`]).
-pub(super) fn install(ctx: &mut Ctx<'_>, install: bool) -> Result<()> {
-    let results = change_agent_tools(&ctx.deps.agents, install)?;
+/// What an `agents` command changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Change {
+    /// `agents install`: saves `[agents] skill_enabled = true`.
+    Install,
+    /// `agents uninstall`: saves `[agents] skill_enabled = false`.
+    Uninstall,
+    /// `agents refresh` (the app at start): the link and the skill, unless
+    /// turned off; saves nothing.
+    Refresh,
+}
+
+/// `agents install|uninstall|refresh`: one result per item; an item's
+/// failure is reported beside the others, never aborting them. Install and
+/// refresh first check this CLI's location ([`check_location`]). Each runs
+/// under [`AgentsLock`], and refresh rereads `[agents] skill_enabled` under
+/// it, so it never undoes an opt-out saved meanwhile.
+pub(super) fn install(ctx: &mut Ctx<'_>, change_kind: Change) -> Result<()> {
+    let install = change_kind != Change::Uninstall;
+    if install {
+        check_location(&ctx.deps.agents)?;
+    }
+    let data_dir = ctx.data_dir().to_path_buf();
+    let _lock = AgentsLock::acquire(&data_dir, AgentsLock::WAIT)?;
+    // A failure to save `[agents] skill_enabled` is an item of its own: an
+    // uninstall that could not save the opt-out must not read as clean,
+    // since the app's refresh would install the skill again.
+    let mut setting = None;
+    if change_kind == Change::Refresh {
+        if !Config::load(&data_dir)?.agents.skill_enabled() {
+            let value = json!({ "results": [], "skipped": "disabled" });
+            return ctx.emit(value, |out| {
+                writeln!(out, "The BroScribe skill is turned off.")
+            });
+        }
+    } else {
+        if let Err(e) = Config::update(&data_dir, |c| {
+            c.agents.skill_enabled = Some(install);
+            Ok(())
+        }) {
+            setting = Some(item_row(
+                "setting:skill_enabled",
+                &data_dir.join("config.toml"),
+                Err(e),
+            ));
+        }
+    }
+    let mut results = change(&ctx.deps.agents, install)?;
+    results.extend(setting);
     // The items above already changed the disk: a status that cannot be
     // read (an unreadable config or registration record) is reported beside
     // them, never in their place.
@@ -572,30 +900,15 @@ pub(super) fn install(ctx: &mut Ctx<'_>, install: bool) -> Result<()> {
 
 // ---- MCP registration ----
 
-fn add_args(agent: &str, cli: &str) -> Vec<String> {
-    let args: &[&str] = match agent {
-        "claude" => &[
-            "mcp",
-            "add",
-            "--scope",
-            "user",
-            "broscribe",
-            "--",
-            cli,
-            "mcp",
-        ],
-        "codex" => &["mcp", "add", "broscribe", "--", cli, "mcp"],
-        _ => &["mcp", "add", "--scope", "user", "broscribe", cli, "mcp"],
-    };
-    args.iter().map(|s| (*s).to_owned()).collect()
+/// The agent's `mcp add` argv with this CLI's path (`agents.toml`).
+fn add_args(spec: &AgentSpec, cli: &str) -> Vec<String> {
+    let args = spec.mcp_add.as_deref().unwrap_or_default();
+    args.iter().map(|a| a.replace("{cli}", cli)).collect()
 }
 
-fn remove_args(agent: &str) -> Vec<String> {
-    let args: &[&str] = match agent {
-        "codex" => &["mcp", "remove", "broscribe"],
-        _ => &["mcp", "remove", "--scope", "user", "broscribe"],
-    };
-    args.iter().map(|s| (*s).to_owned()).collect()
+/// The agent's `mcp remove` argv (`agents.toml`).
+fn remove_args(spec: &AgentSpec) -> Vec<String> {
+    spec.mcp_remove.clone().unwrap_or_default()
 }
 
 /// A failed vendor command: its first output line (stderr first), capped.
@@ -675,12 +988,13 @@ fn register(
         .cli
         .to_str()
         .ok_or_else(|| format!("this CLI's path is not UTF-8: {}", env.cli.display()))?;
-    let add = add_args(agent.name, cli);
-    match vendor(env, execution, &agent.path, &add) {
+    let program = agent.binary.as_deref().unwrap_or(&agent.path);
+    let add = add_args(agent.spec, cli);
+    match vendor(env, execution, program, &add) {
         Ok(()) => Ok(()),
         Err(f) if f.output.contains("already exists") => {
-            vendor(env, execution, &agent.path, &remove_args(agent.name)).map_err(|f| f.message)?;
-            vendor(env, execution, &agent.path, &add).map_err(|f| f.message)
+            vendor(env, execution, program, &remove_args(agent.spec)).map_err(|f| f.message)?;
+            vendor(env, execution, program, &add).map_err(|f| f.message)
         }
         Err(f) => Err(f.message),
     }
@@ -692,7 +1006,8 @@ fn unregister(
     execution: &ExecutionContext,
     agent: &Agent,
 ) -> std::result::Result<(), String> {
-    match vendor(env, execution, &agent.path, &remove_args(agent.name)) {
+    let program = agent.binary.as_deref().unwrap_or(&agent.path);
+    match vendor(env, execution, program, &remove_args(agent.spec)) {
         Ok(()) => Ok(()),
         Err(f)
             if ["not found", "does not exist", "no mcp server"]
@@ -796,7 +1111,7 @@ pub(super) fn mcp_switch(ctx: &mut Ctx<'_>, enable: bool) -> Result<()> {
     let enabled = config.mcp_enabled();
     let deps = ctx.deps;
     let env = &deps.agents;
-    let results: Vec<RegistrationResult> = detect(env)
+    let results: Vec<RegistrationResult> = mcp_agents(env)
         .iter()
         .map(|agent| {
             let r = if enable {
@@ -805,7 +1120,7 @@ pub(super) fn mcp_switch(ctx: &mut Ctx<'_>, enable: bool) -> Result<()> {
                 unregister(env, &deps.execution, agent)
             };
             RegistrationResult {
-                name: agent.name.to_owned(),
+                name: agent.spec.id.clone(),
                 ok: r.is_ok(),
                 error: r.err(),
             }
@@ -831,7 +1146,7 @@ pub(super) fn mcp_switch(ctx: &mut Ctx<'_>, enable: bool) -> Result<()> {
             if enabled { "allowed" } else { "off" }
         )?;
         if results.is_empty() {
-            writeln!(out, "No agent CLI found (claude, codex, gemini).")?;
+            writeln!(out, "No agent CLI found.")?;
         }
         let verb = if enable { "registered" } else { "unregistered" };
         for r in results {
@@ -848,7 +1163,7 @@ pub(super) fn mcp_switch(ctx: &mut Ctx<'_>, enable: bool) -> Result<()> {
 /// result. Registration in each agent's own config is not read back.
 pub(super) fn mcp_status(ctx: &mut Ctx<'_>) -> Result<()> {
     let enabled = ctx.config()?.mcp_enabled();
-    let agents = detect(&ctx.deps.agents);
+    let agents = mcp_agents(&ctx.deps.agents);
     let last = load_last(ctx.data_dir(), &ctx.background_notes())?;
     let value = json!({ "enabled": enabled, "agents": agents_json(&agents), "last": last });
     ctx.emit(value, |out| {
@@ -858,7 +1173,7 @@ pub(super) fn mcp_status(ctx: &mut Ctx<'_>) -> Result<()> {
             if enabled { "allowed" } else { "off" }
         )?;
         for a in &agents {
-            writeln!(out, "Agent {}: {}", a.name, a.path.display())?;
+            writeln!(out, "Agent {}: {}", a.spec.id, a.path.display())?;
         }
         write_last(out, last.as_ref())
     })
@@ -1007,9 +1322,11 @@ mod tests {
 
     /// Off Unix the link is neither read nor made: status says so and
     /// install/uninstall skip it, even beside a real file at its path.
-    #[cfg(not(unix))]
     #[test]
     fn the_link_is_unsupported_off_unix() {
+        if FILE_LINKS {
+            return;
+        }
         let tmp = tempfile::tempdir().unwrap();
         let cli = tmp.path().join("broscribe.exe");
         std::fs::write(&cli, b"").unwrap();
@@ -1027,20 +1344,22 @@ mod tests {
         assert_eq!(std::fs::read(&link).unwrap(), b"someone else's");
     }
 
-    #[cfg(unix)]
     #[test]
     fn replacing_the_link_never_touches_taken_temporary_names() {
+        if !FILE_LINKS {
+            return;
+        }
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
         let (old, cli) = (dir.join("old-cli"), dir.join("new-cli"));
         std::fs::write(&old, b"").unwrap();
         std::fs::write(&cli, b"").unwrap();
         let link = dir.join("broscribe");
-        std::os::unix::fs::symlink(&old, &link).unwrap();
+        symlink_file(&old, &link).unwrap();
         // Someone else's file and dangling symlink under the first names.
         let taken = [dir.join("t0"), dir.join("t1")];
         std::fs::write(&taken[0], b"keep me").unwrap();
-        std::os::unix::fs::symlink(dir.join("nowhere"), &taken[1]).unwrap();
+        symlink_file(&dir.join("nowhere"), &taken[1]).unwrap();
         let free = dir.join("t2");
         let candidates = || taken.iter().cloned().chain([free.clone()]);
 
@@ -1068,10 +1387,8 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn last_registration_round_trips_privately() {
-        use std::os::unix::fs::PermissionsExt as _;
         let tmp = tempfile::tempdir().unwrap();
         let data = tmp.path().join("data");
         assert!(
@@ -1090,8 +1407,9 @@ mod tests {
         };
         save_last(&data, &last).unwrap();
         let path = data.join(LAST_FILE);
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
+        if FILE_LINKS {
+            assert_eq!(broscribe_platform::links::unix_mode(&path), Some(0o600));
+        }
         let back = load_last(&data, &crate::BackgroundNotes::new())
             .unwrap()
             .unwrap();
@@ -1113,29 +1431,372 @@ mod tests {
         );
     }
 
+    fn spec(id: &str) -> &'static AgentSpec {
+        registry().iter().find(|s| s.id == id).unwrap()
+    }
+
+    #[test]
+    fn the_agent_registry_is_valid() {
+        let parsed: Registry = toml::from_str(AGENTS_TOML).unwrap();
+        assert_eq!(parsed.agent.len(), registry().len());
+        let ids: Vec<&str> = registry().iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "claude", "codex", "gemini", "agy", "cursor", "copilot", "opencode", "windsurf"
+            ]
+        );
+        for s in registry() {
+            assert!(!s.name.is_empty(), "{}", s.id);
+            assert!(
+                !s.binaries.is_empty() || !s.dirs.is_empty(),
+                "{}: no way to detect it",
+                s.id
+            );
+            assert!(s.skill.ends_with("/skills/broscribe"), "{}", s.id);
+            assert!(
+                !s.skill.starts_with('/') && !s.skill.contains(".."),
+                "{}",
+                s.id
+            );
+            assert_eq!(s.mcp_add.is_some(), s.mcp_remove.is_some(), "{}", s.id);
+            if let Some(add) = &s.mcp_add {
+                assert_eq!(add.iter().filter(|a| *a == "{cli}").count(), 1, "{}", s.id);
+                assert!(!s.binaries.is_empty(), "{}: MCP needs a binary", s.id);
+            }
+        }
+        assert_eq!(spec("codex").skill, CANONICAL_SKILL);
+        assert_eq!(spec("agy").name, "Antigravity CLI");
+        assert_eq!(spec("agy").skill, ".gemini/config/skills/broscribe");
+    }
+
     #[test]
     fn vendor_argv() {
         let cli = "/x/broscribe";
         assert_eq!(
-            add_args("claude", cli).join(" "),
+            add_args(spec("claude"), cli).join(" "),
             "mcp add --scope user broscribe -- /x/broscribe mcp"
         );
         assert_eq!(
-            add_args("codex", cli).join(" "),
+            add_args(spec("codex"), cli).join(" "),
             "mcp add broscribe -- /x/broscribe mcp"
         );
         assert_eq!(
-            add_args("gemini", cli).join(" "),
+            add_args(spec("gemini"), cli).join(" "),
             "mcp add --scope user broscribe /x/broscribe mcp"
         );
+        // agy 1.5.8 has no `--scope`.
         assert_eq!(
-            remove_args("claude").join(" "),
+            add_args(spec("agy"), cli).join(" "),
+            "mcp add broscribe -- /x/broscribe mcp"
+        );
+        assert_eq!(
+            remove_args(spec("claude")).join(" "),
             "mcp remove --scope user broscribe"
         );
-        assert_eq!(remove_args("codex").join(" "), "mcp remove broscribe");
+        assert_eq!(remove_args(spec("codex")).join(" "), "mcp remove broscribe");
         assert_eq!(
-            remove_args("gemini").join(" "),
+            remove_args(spec("gemini")).join(" "),
             "mcp remove --scope user broscribe"
         );
+        assert_eq!(remove_args(spec("agy")).join(" "), "mcp remove broscribe");
+        assert!(add_args(spec("cursor"), cli).is_empty());
+    }
+
+    /// A home with the canonical skill installed, for the fake-link tests.
+    struct Skills {
+        _tmp: tempfile::TempDir,
+        home: PathBuf,
+        rendered: String,
+    }
+
+    impl Skills {
+        fn new() -> Self {
+            let tmp = tempfile::tempdir().unwrap();
+            let home = tmp.path().join("home");
+            let rendered = render_skill(Path::new("/synthetic/bin/broscribe"));
+            write_skill(&under(&home, CANONICAL_SKILL), &rendered).unwrap();
+            Self {
+                _tmp: tmp,
+                home,
+                rendered,
+            }
+        }
+
+        fn canonical(&self) -> PathBuf {
+            under(&self.home, CANONICAL_SKILL)
+        }
+
+        fn claude(&self) -> SkillTarget {
+            SkillTarget {
+                target: "claude",
+                dir: under(&self.home, ".claude/skills/broscribe"),
+                canonical: false,
+            }
+        }
+
+        fn state(&self, links: &dyn DirLink, t: &SkillTarget) -> (SkillState, Option<Layout>) {
+            skill_state(links, t, &self.canonical(), &self.rendered)
+        }
+
+        fn install(&self, links: &dyn DirLink, t: &SkillTarget) -> Result<()> {
+            let canonical = self.canonical();
+            install_skill(links, t, Some(&canonical), &canonical, &self.rendered)
+        }
+
+        fn uninstall(&self, links: &dyn DirLink, t: &SkillTarget) -> Result<()> {
+            uninstall_skill(links, t, &self.canonical(), &self.rendered)
+        }
+    }
+
+    #[test]
+    fn agent_skill_folders_link_to_the_canonical_copy() {
+        let s = Skills::new();
+        let links = broscribe_platform::fakes::FakeDirLink::default();
+        let t = s.claude();
+        assert_eq!(s.state(&links, &t), (SkillState::Missing, None));
+        s.install(&links, &t).unwrap();
+        assert_eq!(links.links().get(&t.dir), Some(&s.canonical()));
+        assert_eq!(
+            s.state(&links, &t),
+            (SkillState::Current, Some(Layout::Link))
+        );
+        s.install(&links, &t).unwrap();
+        s.uninstall(&links, &t).unwrap();
+        assert!(links.links().is_empty());
+        // Only the link went; the canonical copy is untouched.
+        assert_eq!(
+            std::fs::read_to_string(s.canonical().join("SKILL.md")).unwrap(),
+            s.rendered
+        );
+    }
+
+    #[test]
+    fn a_legacy_copy_becomes_a_link_unless_the_user_added_files() {
+        let s = Skills::new();
+        let links = broscribe_platform::fakes::FakeDirLink::default();
+        let t = s.claude();
+        write_skill(&t.dir, &format!("---\n{MARKER}\nold\n")).unwrap();
+        assert_eq!(
+            s.state(&links, &t),
+            (SkillState::Outdated, Some(Layout::Copy))
+        );
+        s.install(&links, &t).unwrap();
+        assert!(!t.dir.exists(), "the copy's folder was replaced");
+        assert_eq!(links.links().get(&t.dir), Some(&s.canonical()));
+        assert_eq!(siblings(&t.dir), Vec::<String>::new(), "nothing left aside");
+
+        // A copy beside a file the user added stays a copy, brought up to date.
+        let s = Skills::new();
+        let links = broscribe_platform::fakes::FakeDirLink::default();
+        let t = s.claude();
+        write_skill(&t.dir, &format!("---\n{MARKER}\nold\n")).unwrap();
+        std::fs::write(t.dir.join("notes.md"), b"mine").unwrap();
+        s.install(&links, &t).unwrap();
+        assert!(links.links().is_empty());
+        assert_eq!(
+            std::fs::read_to_string(t.dir.join("SKILL.md")).unwrap(),
+            s.rendered
+        );
+        s.uninstall(&links, &t).unwrap();
+        assert!(!t.dir.join("SKILL.md").exists());
+        assert_eq!(std::fs::read(t.dir.join("notes.md")).unwrap(), b"mine");
+    }
+
+    #[test]
+    fn a_failed_link_falls_back_to_a_marked_copy() {
+        let s = Skills::new();
+        let links = broscribe_platform::fakes::FakeDirLink::failing();
+        let t = s.claude();
+        s.install(&links, &t).unwrap();
+        assert_eq!(
+            s.state(&links, &t),
+            (SkillState::Current, Some(Layout::Copy))
+        );
+        // A new CLI path re-renders the copy.
+        let moved = render_skill(Path::new("/synthetic/moved/broscribe"));
+        assert_eq!(
+            skill_state(&links, &t, &s.canonical(), &moved).0,
+            SkillState::Outdated
+        );
+        let canonical = s.canonical();
+        install_skill(&links, &t, Some(&canonical), &canonical, &moved).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(t.dir.join("SKILL.md")).unwrap(),
+            moved
+        );
+        s.uninstall(&links, &t).unwrap();
+        assert!(!t.dir.exists());
+    }
+
+    #[test]
+    fn foreign_links_and_folders_are_never_followed_or_removed() {
+        let s = Skills::new();
+        let t = s.claude();
+        let elsewhere = s.home.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join("SKILL.md"), MARKER).unwrap();
+        let links = broscribe_platform::fakes::FakeDirLink::default().with_link(&t.dir, &elsewhere);
+        assert_eq!(s.state(&links, &t), (SkillState::Foreign, None));
+        assert_eq!(s.install(&links, &t).unwrap_err().code(), "already_exists");
+        s.uninstall(&links, &t).unwrap();
+        assert_eq!(links.links().get(&t.dir), Some(&elsewhere));
+        assert!(elsewhere.join("SKILL.md").exists());
+
+        // A relative link to the canonical folder is ours.
+        std::fs::create_dir_all(t.dir.parent().unwrap()).unwrap();
+        let links = broscribe_platform::fakes::FakeDirLink::default()
+            .with_link(&t.dir, "../../.agents/skills/broscribe");
+        assert_eq!(s.state(&links, &t).1, Some(Layout::Link));
+
+        // A link at the canonical path is not ours.
+        let canonical = SkillTarget {
+            target: "agents",
+            dir: s.home.join("other-canonical"),
+            canonical: true,
+        };
+        let links = broscribe_platform::fakes::FakeDirLink::default()
+            .with_link(&canonical.dir, s.canonical());
+        assert_eq!(s.state(&links, &canonical), (SkillState::Foreign, None));
+    }
+
+    /// The names beside `dir` in its parent folder, `dir` itself left out.
+    fn siblings(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| Some(OsStr::new(n)) != dir.file_name())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_copy_that_cannot_become_a_link_stays_in_place() {
+        let s = Skills::new();
+        let links = broscribe_platform::fakes::FakeDirLink::failing();
+        let t = s.claude();
+        write_skill(&t.dir, &format!("---\n{MARKER}\nold\n")).unwrap();
+        s.install(&links, &t).unwrap();
+        assert_eq!(
+            s.state(&links, &t),
+            (SkillState::Current, Some(Layout::Copy))
+        );
+        assert_eq!(
+            std::fs::read_to_string(t.dir.join("SKILL.md")).unwrap(),
+            s.rendered
+        );
+        assert_eq!(siblings(&t.dir), Vec::<String>::new(), "nothing left aside");
+        // A current copy stays as it is.
+        s.install(&links, &t).unwrap();
+        assert_eq!(
+            s.state(&links, &t),
+            (SkillState::Current, Some(Layout::Copy))
+        );
+        assert_eq!(siblings(&t.dir), Vec::<String>::new());
+    }
+
+    #[test]
+    fn only_skill_file_needs_every_entry_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(!only_skill_file(tmp.path()));
+        std::fs::write(tmp.path().join("SKILL.md"), b"x").unwrap();
+        assert!(only_skill_file(tmp.path()));
+        std::fs::write(tmp.path().join("notes.md"), b"x").unwrap();
+        assert!(!only_skill_file(tmp.path()));
+        assert!(!only_skill_file(&tmp.path().join("missing")));
+    }
+
+    #[test]
+    fn a_link_reports_the_canonical_folder_state() {
+        let s = Skills::new();
+        let t = s.claude();
+        let links =
+            broscribe_platform::fakes::FakeDirLink::default().with_link(&t.dir, s.canonical());
+        assert_eq!(
+            s.state(&links, &t),
+            (SkillState::Current, Some(Layout::Link))
+        );
+        let file = s.canonical().join("SKILL.md");
+        std::fs::write(&file, format!("{MARKER}\nold\n")).unwrap();
+        assert_eq!(
+            s.state(&links, &t),
+            (SkillState::Outdated, Some(Layout::Link))
+        );
+        std::fs::write(&file, b"someone else's").unwrap();
+        assert_eq!(
+            s.state(&links, &t),
+            (SkillState::Outdated, Some(Layout::Link))
+        );
+        std::fs::remove_file(&file).unwrap();
+        std::fs::remove_dir(s.canonical()).unwrap();
+        assert_eq!(
+            s.state(&links, &t),
+            (SkillState::Outdated, Some(Layout::Link))
+        );
+        // Install leaves the link as it is; uninstall removes only it.
+        let canonical = s.canonical();
+        install_skill(&links, &t, None, &canonical, &s.rendered).unwrap();
+        assert_eq!(links.links().get(&t.dir), Some(&canonical));
+        s.uninstall(&links, &t).unwrap();
+        assert!(links.links().is_empty());
+    }
+
+    /// `~/.claude/skills` linked to `~/.agents/skills`: Claude Code's skill
+    /// folder is the canonical one, never migrated, linked or removed.
+    #[cfg(unix)]
+    #[test]
+    fn an_agent_skills_folder_linked_to_the_canonical_one_is_left_alone() {
+        let s = Skills::new();
+        let t = s.claude();
+        let skills = t.dir.parent().unwrap();
+        std::fs::create_dir_all(skills.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(s.canonical().parent().unwrap(), skills).unwrap();
+        let links = broscribe_platform::fakes::FakeDirLink::default();
+        assert!(shares_canonical_folder(&t.dir, &s.canonical()));
+        let targets: Vec<&str> = skill_targets(&s.home, &links, &[])
+            .iter()
+            .map(|t| t.target)
+            .collect();
+        assert_eq!(targets, ["agents"]);
+        s.install(&links, &t).unwrap();
+        s.uninstall(&links, &t).unwrap();
+        assert!(links.links().is_empty());
+        assert_eq!(
+            std::fs::read_to_string(s.canonical().join("SKILL.md")).unwrap(),
+            s.rendered
+        );
+        assert!(s.canonical().is_dir());
+    }
+
+    /// A relative link whose `..` climbs out of a linked folder lands
+    /// elsewhere on disk, even though its text collapses to the canonical
+    /// path: it is foreign and uninstall leaves it.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_climbing_out_of_a_linked_folder_is_foreign() {
+        let s = Skills::new();
+        let t = s.claude();
+        let elsewhere = s.home.join("elsewhere");
+        std::fs::create_dir_all(elsewhere.join("a/b")).unwrap();
+        write_skill(&elsewhere.join("a/.agents/skills/broscribe"), &s.rendered).unwrap();
+        let skills = t.dir.parent().unwrap();
+        std::fs::create_dir_all(skills.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(elsewhere.join("a/b"), skills).unwrap();
+        let recorded = Path::new("../../.agents/skills/broscribe");
+        let links = broscribe_platform::fakes::FakeDirLink::default().with_link(&t.dir, recorded);
+        assert!(!links_to(&t.dir, recorded, &s.canonical()));
+        assert_eq!(s.state(&links, &t), (SkillState::Foreign, None));
+        s.uninstall(&links, &t).unwrap();
+        assert_eq!(
+            links.links().get(&t.dir).map(PathBuf::as_path),
+            Some(recorded)
+        );
+
+        // The same text as a dangling link is not trusted either.
+        let dangling = s.home.join(".gemini/skills/broscribe");
+        assert!(!links_to(&dangling, recorded, &s.canonical()));
+        // A dangling link recording the canonical path itself is ours.
+        assert!(links_to(&dangling, &s.canonical(), &s.canonical()));
     }
 }

@@ -13,6 +13,7 @@
 //! Mounting: `cx.new(|_| AgentsView::new(state))`, then
 //! [`AgentsView::reload`] whenever it is shown.
 
+use std::borrow::Cow;
 use std::ffi::OsString;
 
 use crate::ui::kit::Button;
@@ -36,7 +37,10 @@ use crate::views::settings::{args, muted, reload_config, row};
 /// An agent CLI `agents status` detected.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DetectedAgent {
+    /// The registry id (`claude`, `agy`).
     pub name: String,
+    /// What people call it (`display_name`; else the registry's, else the id).
+    pub display_name: String,
     pub path: String,
 }
 
@@ -152,8 +156,13 @@ pub fn parse_status(v: &Value) -> Option<AgentsStatus> {
         agents: list("agents")
             .iter()
             .filter_map(|a| {
+                let name = a["name"].as_str()?.to_owned();
                 Some(DetectedAgent {
-                    name: a["name"].as_str()?.to_owned(),
+                    display_name: a["display_name"]
+                        .as_str()
+                        .filter(|d| !d.trim().is_empty())
+                        .map_or_else(|| tool_name(&name).into_owned(), str::to_owned),
+                    name,
                     path: text(&a["path"]),
                 })
             })
@@ -240,30 +249,61 @@ pub fn shell_quote(s: &str) -> String {
     }
 }
 
-fn item_label(item: &str) -> &str {
+/// An `agents install|uninstall` item (`link`, `skill:<target>`,
+/// `setting:skill_enabled`) as people read it.
+fn item_label(item: &str) -> Cow<'static, str> {
     match item {
-        "link" => "Terminal command",
-        "skill:agents" => "BroScribe skill",
-        "skill:claude" => "Claude Code skill",
-        other => other,
+        "link" => "Terminal command".into(),
+        "skill:agents" => "BroScribe skill".into(),
+        "setting:skill_enabled" => "the saved skill setting".into(),
+        other => match other.strip_prefix("skill:") {
+            Some(id) => format!("{} skill", tool_name(id)).into(),
+            None => other.to_owned().into(),
+        },
     }
 }
 
-fn skill_label(target: &str) -> &str {
+/// A skill folder (`agents` or an agent id) as people read it.
+fn skill_label(target: &str) -> Cow<'static, str> {
     match target {
-        "agents" => "BroScribe skill",
-        "claude" => "Skill for Claude Code",
-        other => other,
+        "agents" => "BroScribe skill".into(),
+        id => format!("Skill for {}", tool_name(id)).into(),
     }
 }
 
-fn tool_name(id: &str) -> &str {
-    match id {
-        "claude" => "Claude Code",
-        "codex" => "Codex",
-        "gemini" => "Gemini CLI",
-        other => other,
+/// BroScribe's agent registry, the one the CLI embeds.
+const AGENTS_TOML: &str = include_str!("../../../../broscribe-cli/assets/agents.toml");
+
+/// The `name` of the `[[agent]]` whose `id` is `id` in [`AGENTS_TOML`]
+/// (each `id = "…"` line comes before its `name = "…"` line).
+fn registry_name(id: &str) -> Option<&'static str> {
+    let quoted = |line: &'static str, key: &str| {
+        line.strip_prefix(key)?
+            .trim_start()
+            .strip_prefix('=')?
+            .trim()
+            .strip_prefix('"')?
+            .strip_suffix('"')
+    };
+    let mut current = None;
+    for line in AGENTS_TOML.lines().map(str::trim) {
+        if line == "[[agent]]" {
+            current = None;
+        } else if let Some(found) = quoted(line, "id") {
+            current = Some(found);
+        } else if let Some(name) = quoted(line, "name")
+            && current == Some(id)
+        {
+            return Some(name);
+        }
     }
+    None
+}
+
+/// An agent id's display name from BroScribe's agent registry; the id
+/// itself when the registry does not know it.
+fn tool_name(id: &str) -> Cow<'static, str> {
+    registry_name(id).map_or_else(|| id.to_owned().into(), Cow::Borrowed)
 }
 
 fn item_state(state: &str) -> (StatusKind, &'static str) {
@@ -568,12 +608,11 @@ impl AgentsView {
 
     fn installed_items(&self, s: &AgentsStatus, cx: &App) -> gpui::Div {
         let installed_tools = if s.agents.is_empty() {
-            "No AI tools installed. Install Claude Code or Codex, then open this section again."
-                .into()
+            "No AI tools found. Install one, then open this section again.".into()
         } else {
             s.agents
                 .iter()
-                .map(|agent| tool_name(&agent.name))
+                .map(|agent| agent.display_name.as_str())
                 .collect::<Vec<_>>()
                 .join(", ")
         };
@@ -593,7 +632,7 @@ impl AgentsView {
             .children(s.skills.iter().enumerate().map(|(i, skill)| {
                 installed_item(
                     i + 1,
-                    skill_label(&skill.target),
+                    &skill_label(&skill.target),
                     &skill.state,
                     &skill.path,
                     cx,
@@ -635,14 +674,22 @@ impl AgentsView {
                             && self.foreign_item(&item.item))
                 })
                 .map(|i| match (&i.error, &i.skipped) {
-                    (Some(cause), _) => (
-                        true,
-                        failure_text(
-                            &format!("Couldn't change {}.", item_label(&i.item)),
-                            &sentence(cause),
-                            "",
-                        ),
-                    ),
+                    (Some(cause), _) => {
+                        let detail = i.error_code.as_deref().map_or_else(
+                            || sentence(cause),
+                            |code| {
+                                sentence(&crate::jobs::CliError::answered(code, cause).user_text())
+                            },
+                        );
+                        (
+                            true,
+                            failure_text(
+                                &format!("Couldn't change {}.", item_label(&i.item)),
+                                &detail,
+                                "",
+                            ),
+                        )
+                    }
                     (None, Some(_)) => (
                         false,
                         format!("{}: not available on this system", item_label(&i.item)),
@@ -1104,6 +1151,49 @@ pub(crate) mod tests {
                 cx,
             )
         })
+    }
+
+    #[test]
+    fn agents_read_by_their_display_names() {
+        let s = parse_status(&serde_json::json!({
+            "cli": {"path": "/x/broscribe", "link": {"path": "/l", "state": "ours"}},
+            "agents": [
+                {"name": "agy", "display_name": "Antigravity CLI", "path": "/b/agy"},
+                {"name": "cursor", "path": "/h/.cursor"},
+                {"name": "newcomer", "display_name": "", "path": "/b/newcomer"}
+            ],
+            "mcp": {"enabled": false}
+        }))
+        .unwrap();
+        let names: Vec<&str> = s.agents.iter().map(|a| a.display_name.as_str()).collect();
+        assert_eq!(names, ["Antigravity CLI", "Cursor", "newcomer"]);
+        // Every registry agent has its name, never its id.
+        for (id, name) in [
+            ("claude", "Claude Code"),
+            ("codex", "Codex"),
+            ("gemini", "Gemini CLI"),
+            ("agy", "Antigravity CLI"),
+            ("cursor", "Cursor"),
+            ("copilot", "GitHub Copilot"),
+            ("opencode", "OpenCode"),
+            ("windsurf", "Windsurf"),
+        ] {
+            assert_eq!(tool_name(id), name);
+        }
+        let ids = AGENTS_TOML
+            .lines()
+            .filter(|l| l.trim() == "[[agent]]")
+            .count();
+        assert_eq!(ids, 8, "a new registry agent needs a line above");
+        assert_eq!(skill_label("agy"), "Skill for Antigravity CLI");
+        assert_eq!(skill_label("agents"), "BroScribe skill");
+        assert_eq!(item_label("skill:copilot"), "GitHub Copilot skill");
+        assert_eq!(item_label("skill:agents"), "BroScribe skill");
+        assert_eq!(item_label("link"), "Terminal command");
+        assert_eq!(
+            item_label("setting:skill_enabled"),
+            "the saved skill setting"
+        );
     }
 
     #[test]
@@ -1583,6 +1673,43 @@ pub(crate) mod tests {
             assert!(has_ok(&items, "/synthetic/home/.agents/skills/broscribe"));
             assert!(!this.can_uninstall());
             assert_eq!(this.install_label(), "Install skill");
+        });
+    }
+
+    #[gpui::test]
+    fn skill_setting_failure_maps_unreadable_config_to_user_text(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (view, cx) = agents_window(cx, dir.path());
+        let reply = dir.path().join("uninstall.json");
+        let mut result: Value = serde_json::from_slice(&std::fs::read(&reply).unwrap()).unwrap();
+        result["results"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "item": "setting:skill_enabled",
+                "path": "/tmp/synthetic-secret/config.toml",
+                "ok": false,
+                "error_code": "invalid_input",
+                "error": "/tmp/synthetic-secret/config.toml: TOML parse error at line 1",
+                "skipped": null
+            }));
+        std::fs::write(reply, result.to_string()).unwrap();
+        view.update(cx, |this, cx| this.install(cx));
+        cx.run_until_parked();
+        view.update(cx, |this, cx| this.uninstall(cx));
+        cx.run_until_parked();
+        view.read_with(cx, |this, _| {
+            let items = this.item_lines();
+            let (_, line) = items
+                .iter()
+                .find(|(err, line)| *err && line.contains("the saved skill setting"))
+                .expect("mapped setting error row");
+            assert!(
+                line.contains(crate::jobs::SETTINGS_FILE_UNREADABLE),
+                "{line}"
+            );
+            assert!(!line.contains("synthetic-secret"), "{line}");
+            assert!(!line.contains("TOML parse error"), "{line}");
         });
     }
 }

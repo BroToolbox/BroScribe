@@ -431,8 +431,9 @@ pub(crate) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<()> {
         },
         Command::Agents { action } => match action {
             AgentsCmd::Status => agents::status(ctx),
-            AgentsCmd::Install => agents::install(ctx, true),
-            AgentsCmd::Uninstall => agents::install(ctx, false),
+            AgentsCmd::Install => agents::install(ctx, agents::Change::Install),
+            AgentsCmd::Uninstall => agents::install(ctx, agents::Change::Uninstall),
+            AgentsCmd::Refresh => agents::install(ctx, agents::Change::Refresh),
         },
         Command::App { action } => match action {
             AppCmd::Show => {

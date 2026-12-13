@@ -1,0 +1,79 @@
+# AI agents BroScribe gives its skill to (design §11), in report order.
+#
+# id          stable name in JSON (`skills[].target`, `skill:<id>` items)
+# name        display name
+# binaries    executables found on the agent search path
+# dirs        folders under the home folder that show the agent is installed
+# skill       its global skill folder, relative to the home folder; the
+#             canonical copy is `.agents/skills/broscribe`, every other folder
+#             links to it (symlink, or an NTFS junction on Windows) and holds
+#             a marked copy only where a link cannot be made
+# mcp_add     `mcp add` argv after the binary; `{cli}` is this CLI's path
+# mcp_remove  `mcp remove` argv after the binary
+#
+# Skill folders follow the Skills CLI agent table (vercel-labs/skills,
+# docs/agents.md); `agy` argv checked against agy 1.5.8.
+
+[[agent]]
+id = "claude"
+name = "Claude Code"
+binaries = ["claude"]
+dirs = [".claude"]
+skill = ".claude/skills/broscribe"
+mcp_add = ["mcp", "add", "--scope", "user", "broscribe", "--", "{cli}", "mcp"]
+mcp_remove = ["mcp", "remove", "--scope", "user", "broscribe"]
+
+[[agent]]
+id = "codex"
+name = "Codex"
+binaries = ["codex"]
+dirs = [".codex"]
+skill = ".agents/skills/broscribe"
+mcp_add = ["mcp", "add", "broscribe", "--", "{cli}", "mcp"]
+mcp_remove = ["mcp", "remove", "broscribe"]
+
+[[agent]]
+id = "gemini"
+name = "Gemini CLI"
+binaries = ["gemini"]
+dirs = []
+skill = ".gemini/skills/broscribe"
+mcp_add = ["mcp", "add", "--scope", "user", "broscribe", "{cli}", "mcp"]
+mcp_remove = ["mcp", "remove", "--scope", "user", "broscribe"]
+
+[[agent]]
+id = "agy"
+name = "Antigravity CLI"
+binaries = ["agy"]
+dirs = [".gemini/antigravity-cli"]
+skill = ".gemini/config/skills/broscribe"
+mcp_add = ["mcp", "add", "broscribe", "--", "{cli}", "mcp"]
+mcp_remove = ["mcp", "remove", "broscribe"]
+
+[[agent]]
+id = "cursor"
+name = "Cursor"
+binaries = []
+dirs = [".cursor"]
+skill = ".cursor/skills/broscribe"
+
+[[agent]]
+id = "copilot"
+name = "GitHub Copilot"
+binaries = ["copilot"]
+dirs = [".copilot"]
+skill = ".copilot/skills/broscribe"
+
+[[agent]]
+id = "opencode"
+name = "OpenCode"
+binaries = ["opencode"]
+dirs = [".config/opencode"]
+skill = ".config/opencode/skills/broscribe"
+
+[[agent]]
+id = "windsurf"
+name = "Windsurf"
+binaries = []
+dirs = [".codeium/windsurf"]
+skill = ".codeium/windsurf/skills/broscribe"

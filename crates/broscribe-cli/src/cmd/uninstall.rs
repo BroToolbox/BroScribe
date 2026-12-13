@@ -1729,6 +1729,7 @@ fn clean_profile_receipts(profile: &Profile, apply: bool, report: &mut Report) -
 const DATA_RUNTIME: &[&str] = &[
     "run",
     "config.lock",
+    "agents.lock",
     "daemon-start.lock",
     "update-runner",
     "app-backups",
@@ -2258,6 +2259,7 @@ fn apply(
                 Some(&profile.data),
                 Config::update(&profile.data, |config| {
                     config.mcp.enabled = Some(false);
+                    config.agents.skill_enabled = Some(false);
                     Ok(())
                 })
                 .map(|_| true),

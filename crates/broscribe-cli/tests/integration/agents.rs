@@ -117,6 +117,8 @@ impl Fixture {
                 // An installed build: no location note.
                 about: about(Vec::new()),
                 uninstall: Arc::new(broscribe_platform::uninstall::FakeDesktopUninstall::default()),
+                // Real symlinks in the temporary home.
+                links: broscribe_platform_native::NativePlatform::dir_link(),
             },
             // The fake agent CLIs run through synthetic process-tree
             // control; no trust roots, so nothing reaches HTTPS.
@@ -293,7 +295,8 @@ fn install_and_uninstall_link_and_skills() {
     assert_eq!(mode(f.skill("agents").parent().unwrap()), 0o755);
 
     // Installing again changes nothing; an outdated skill of ours is
-    // rewritten.
+    // rewritten. Claude Code's link shows the canonical copy, so it reads
+    // outdated too.
     std::fs::write(
         f.skill("agents"),
         format!("---\nname: broscribe\n---\n{MARKER}\nold\n"),
@@ -301,7 +304,7 @@ fn install_and_uninstall_link_and_skills() {
     .unwrap();
     assert_eq!(
         skill_states(&f.json(&["agents", "status"])),
-        [pair("agents", "outdated"), pair("claude", "current")]
+        [pair("agents", "outdated"), pair("claude", "outdated")]
     );
     let again = f.json(&["agents", "install"]);
     assert!(results(&again).iter().all(|(_, ok)| *ok));
@@ -687,4 +690,202 @@ fn an_unsuitable_location_registers_nothing() {
     assert_eq!(std::fs::read_link(f.link()).unwrap(), f.cli());
     assert_eq!(f.json(&["mcp", "enable"])["agents"][0]["ok"], true);
     assert!(!f.root.join("library").exists());
+}
+
+/// Agent skill folders are symlinks to the canonical copy; a legacy marked
+/// copy alone in its folder becomes one, and uninstall removes the skills
+/// of every agent in the registry, detected or not, and only the links.
+#[test]
+fn agent_skill_folders_link_to_the_canonical_copy() {
+    let f = Fixture::new(&[("claude", "exit 0"), ("agy", "exit 0")]);
+    let canonical = f.home().join(".agents/skills/broscribe");
+    // A legacy copy for Claude Code, and a skill left by Gemini CLI, which
+    // is not detected: no `gemini` on the search path, and the registry
+    // gives it no folder to detect it by.
+    let claude = f.home().join(".claude/skills/broscribe");
+    std::fs::create_dir_all(&claude).unwrap();
+    std::fs::write(claude.join("SKILL.md"), format!("---\n{MARKER}\nold\n")).unwrap();
+    let gemini = f.home().join(".gemini/skills/broscribe");
+    std::fs::create_dir_all(gemini.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&canonical, &gemini).unwrap();
+    let status = f.json(&["agents", "status"]);
+    let detected: Vec<&str> = status["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(detected, ["claude", "agy"]);
+
+    let installed = f.json(&["agents", "install"]);
+    assert!(results(&installed).iter().all(|(_, ok)| *ok), "{installed}");
+    let agy = f.home().join(".gemini/config/skills/broscribe");
+    for dir in [&claude, &agy, &gemini] {
+        assert_eq!(std::fs::read_link(dir).unwrap(), canonical, "{dir:?}");
+    }
+    let layouts: Vec<(String, String)> = installed["status"]["skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| {
+            (
+                s["target"].as_str().unwrap().to_owned(),
+                s["layout"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        layouts,
+        [
+            pair("agents", "canonical"),
+            pair("claude", "link"),
+            pair("gemini", "link"),
+            pair("agy", "link"),
+        ]
+    );
+    assert_eq!(installed["status"]["skill_enabled"], true);
+
+    let removed = f.json(&["agents", "uninstall"]);
+    assert!(results(&removed).iter().all(|(_, ok)| *ok), "{removed}");
+    // Every link before the canonical folder they point at, then the link.
+    let items: Vec<String> = results(&removed).into_iter().map(|(i, _)| i).collect();
+    assert_eq!(
+        items,
+        [
+            "skill:claude",
+            "skill:gemini",
+            "skill:agy",
+            "skill:agents",
+            "link"
+        ]
+    );
+    for dir in [&claude, &agy, &gemini, &canonical] {
+        assert!(dir.symlink_metadata().is_err(), "{dir:?}");
+    }
+    assert_eq!(removed["status"]["skill_enabled"], false);
+}
+
+/// A link to somewhere else and a folder with files the user added are
+/// never followed or removed: the link is foreign, the user's file stays.
+#[test]
+fn foreign_skill_links_and_user_files_stay() {
+    let f = Fixture::new(&[("claude", "exit 0")]);
+    let elsewhere = f.root.join("my-skill");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::fs::write(elsewhere.join("SKILL.md"), format!("{MARKER}\n")).unwrap();
+    let claude = f.home().join(".claude/skills/broscribe");
+    std::fs::create_dir_all(claude.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &claude).unwrap();
+    let opencode = f.home().join(".config/opencode/skills/broscribe");
+    std::fs::create_dir_all(&opencode).unwrap();
+    std::fs::write(opencode.join("SKILL.md"), format!("{MARKER}\nold\n")).unwrap();
+    std::fs::write(opencode.join("notes.md"), b"mine").unwrap();
+
+    let installed = f.json(&["agents", "install"]);
+    assert_eq!(
+        skill_states(&installed["status"]),
+        [
+            pair("agents", "current"),
+            pair("claude", "foreign"),
+            pair("opencode", "current"),
+        ]
+    );
+    assert_eq!(std::fs::read_link(&claude).unwrap(), elsewhere);
+    assert!(
+        !opencode
+            .symlink_metadata()
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+
+    f.json(&["agents", "uninstall"]);
+    assert_eq!(std::fs::read_link(&claude).unwrap(), elsewhere);
+    assert!(elsewhere.join("SKILL.md").exists());
+    assert!(!opencode.join("SKILL.md").exists());
+    assert_eq!(std::fs::read(opencode.join("notes.md")).unwrap(), b"mine");
+}
+
+/// `agents refresh` (the app at start) brings the skill and the
+/// `~/.local/bin/broscribe` link up to date and never undoes `agents
+/// uninstall`.
+#[test]
+fn refresh_respects_the_opt_out() {
+    let f = Fixture::new(&[("claude", "exit 0")]);
+    let refreshed = f.json(&["agents", "refresh"]);
+    assert_eq!(
+        results(&refreshed),
+        [
+            ("link".to_owned(), true),
+            ("skill:agents".to_owned(), true),
+            ("skill:claude".to_owned(), true),
+        ]
+    );
+    assert_eq!(std::fs::read_link(f.link()).unwrap(), f.cli());
+    assert!(f.skill("agents").exists());
+    let config = broscribe_core::config::Config::load(&f.deps.paths.data_dir()).unwrap();
+    assert_eq!(config.agents.skill_enabled, None, "refresh saves nothing");
+
+    f.json(&["agents", "uninstall"]);
+    let skipped = f.json(&["agents", "refresh"]);
+    assert_eq!(skipped["skipped"], "disabled");
+    assert_eq!(skipped["results"], json!([]));
+    assert!(
+        f.link().symlink_metadata().is_err(),
+        "the link stays removed"
+    );
+    assert!(!f.skill("agents").exists());
+    assert!(
+        f.home()
+            .join(".claude/skills/broscribe")
+            .symlink_metadata()
+            .is_err()
+    );
+
+    f.json(&["agents", "install"]);
+    assert!(f.skill("agents").exists());
+}
+
+/// An opt-out that cannot be saved is reported as a failed item, never as a
+/// clean uninstall the app's refresh would quietly undo.
+#[test]
+fn an_unsaved_opt_out_is_a_failed_item() {
+    let f = Fixture::new(&[("claude", "exit 0")]);
+    f.json(&["agents", "install"]);
+    // A folder where `config.toml` belongs: nothing can save to it.
+    let data = f.deps.paths.data_dir();
+    std::fs::remove_file(data.join("config.toml")).unwrap();
+    std::fs::create_dir(data.join("config.toml")).unwrap();
+    let removed = f.json(&["agents", "uninstall"]);
+    let rows = results(&removed);
+    assert_eq!(
+        rows.last().unwrap(),
+        &("setting:skill_enabled".to_owned(), false),
+        "{removed}"
+    );
+    assert!(
+        rows[..rows.len() - 1].iter().all(|(_, ok)| *ok),
+        "{removed}"
+    );
+    assert!(!f.skill("agents").exists());
+}
+
+#[test]
+fn mcp_registers_with_antigravity_without_a_scope() {
+    let f = Fixture::new(&[("agy", STATEFUL)]);
+    let cli = f.cli();
+    let on = f.json(&["mcp", "enable"]);
+    assert_eq!(
+        on["agents"],
+        json!([{ "name": "agy", "ok": true, "error": null }])
+    );
+    let off = f.json(&["mcp", "disable"]);
+    assert_eq!(off["agents"][0]["ok"], true);
+    assert_eq!(
+        f.log("agy"),
+        [
+            format!("mcp add broscribe -- {} mcp", cli.display()),
+            "mcp remove broscribe".to_owned(),
+        ]
+    );
 }

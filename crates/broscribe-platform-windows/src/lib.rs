@@ -1,12 +1,13 @@
 //! Native Windows edges. GPUI remains the only owner of the UI message pump.
 //!
 //! Everything here is Windows-only except the pure policy modules
-//! (`secret_chunks`, `process_tree`, `pipe_naming`, `install_location`),
-//! which build and are unit-tested on every OS.
+//! (`secret_chunks`, `process_tree`, `pipe_naming`, `install_location`,
+//! `mount_point`), which build and are unit-tested on every OS.
 #![cfg_attr(not(target_os = "windows"), allow(dead_code))]
 
 mod about;
 mod install_location;
+mod mount_point;
 mod pipe_naming;
 mod process_tree;
 mod secret_chunks;
@@ -35,6 +36,8 @@ mod ipc;
 mod job;
 #[cfg(target_os = "windows")]
 mod jump_list;
+#[cfg(target_os = "windows")]
+mod junction;
 #[cfg(target_os = "windows")]
 mod media;
 #[cfg(target_os = "windows")]
@@ -74,6 +77,7 @@ mod windows_only {
     };
     pub use crate::job::WinProcessTreeControl;
     pub use crate::jump_list::WinJumpList;
+    pub use crate::junction::WinDirLink;
     pub use crate::media::WinMediaDecoder;
     pub use crate::native::system_directory;
     pub use crate::native::{

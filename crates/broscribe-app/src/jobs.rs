@@ -2282,7 +2282,7 @@ fn receive_output(
 /// (`broscribe-cli` `cli.rs`): the only words of argv the log may name.
 const OPERATIONS: &[(&str, &[&str])] = &[
     ("actions", &["set-status"]),
-    ("agents", &["status", "install", "uninstall"]),
+    ("agents", &["status", "install", "uninstall", "refresh"]),
     (
         "app",
         &[

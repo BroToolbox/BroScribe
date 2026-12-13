@@ -111,6 +111,9 @@ pub struct AgentEnv {
     /// and MCP registration. Tests inject their own installation facts.
     pub about: std::sync::Arc<dyn broscribe_platform::about::PlatformAboutReader>,
     pub uninstall: std::sync::Arc<dyn broscribe_platform::uninstall::DesktopUninstall>,
+    /// Directory links of agent skill folders (symlinks; junctions on
+    /// Windows).
+    pub links: std::sync::Arc<dyn broscribe_platform::DirLink>,
 }
 
 impl AgentEnv {
@@ -127,6 +130,7 @@ impl AgentEnv {
             search: SearchPaths::from_env(),
             vars: std::env::vars_os().collect(),
             uninstall: std::sync::Arc::new(broscribe_platform_native::uninstall::NativeUninstall),
+            links: broscribe_platform_native::NativePlatform::dir_link(),
             about: broscribe_platform_native::NativePlatform::about_reader(env!(
                 "CARGO_PKG_VERSION"
             )),
@@ -148,6 +152,7 @@ impl AgentEnv {
             uninstall: std::sync::Arc::new(
                 broscribe_platform::uninstall::FakeDesktopUninstall::default(),
             ),
+            links: std::sync::Arc::new(broscribe_platform::fakes::FakeDirLink::default()),
             about: std::sync::Arc::new(FakeAboutReader::new(collect_about(
                 env!("CARGO_PKG_VERSION"),
                 InspectedInstallation {
