@@ -405,7 +405,8 @@ struct SkillTarget {
 /// The canonical folder first, then every agent's own skill folder when
 /// the agent is detected or something is already there (so a skill left by
 /// an agent removed since is still reported and removed). Agents sharing
-/// the canonical folder (Codex) add nothing.
+/// the canonical folder add nothing: by name (Codex), or because their
+/// skills folder already is the canonical one through a link.
 fn skill_targets(home: &Path, links: &dyn DirLink, agents: &[Agent]) -> Vec<SkillTarget> {
     let canonical = under(home, CANONICAL_SKILL);
     let mut targets = vec![SkillTarget {
@@ -415,7 +416,7 @@ fn skill_targets(home: &Path, links: &dyn DirLink, agents: &[Agent]) -> Vec<Skil
     }];
     for spec in registry() {
         let dir = under(home, &spec.skill);
-        if targets.iter().any(|t| t.dir == dir) {
+        if targets.iter().any(|t| t.dir == dir) || shares_canonical_folder(&dir, &canonical) {
             continue;
         }
         let present = !matches!(links.inspect(&dir), Ok(DirEntryKind::Missing));
@@ -455,29 +456,41 @@ fn folder_state(dir: &Path, rendered: &str) -> SkillState {
     }
 }
 
-/// `path` with `.` and `..` resolved lexically.
-fn lexical(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for part in path.components() {
-        match part {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            part => out.push(part),
-        }
+/// Whether `a` and `b` resolve to the same existing folder.
+fn same_folder(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
     }
-    out
+}
+
+/// Whether the agent skill folder `dir` sits in the canonical skills folder
+/// itself (its parent links there, as when `~/.claude/skills` is a link to
+/// `~/.agents/skills`): `dir` then is the canonical folder, never to be
+/// migrated, linked or removed as the agent's.
+fn shares_canonical_folder(dir: &Path, canonical: &Path) -> bool {
+    match (dir.parent(), canonical.parent()) {
+        (Some(a), Some(b)) => same_folder(a, b),
+        _ => false,
+    }
 }
 
 /// Whether the link at `link`, recorded as pointing at `target`, points at
-/// the canonical folder (compared without following the link itself).
+/// the canonical folder (compared without following the link itself). The
+/// recorded path must name the canonical folder exactly, or resolve on disk
+/// to the same folder; `..` is never collapsed by text, since it may climb
+/// out of a linked folder somewhere else. A dangling link matches only
+/// when it records the canonical path itself.
 fn links_to(link: &Path, target: &Path, canonical: &Path) -> bool {
     let target = match link.parent() {
-        Some(parent) if target.is_relative() => lexical(&parent.join(target)),
-        _ => lexical(target),
+        Some(parent) if target.is_relative() => parent.join(target),
+        _ => target.to_path_buf(),
     };
-    target == canonical || broscribe_platform::same_path(&target, canonical)
+    let exact = !target
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+        && (target == canonical || broscribe_platform::same_path(&target, canonical));
+    exact || same_folder(&target, canonical)
 }
 
 /// A skill folder's state and, when it is ours, its layout.
@@ -492,7 +505,17 @@ fn skill_state(
         Ok(DirEntryKind::Link { target })
             if !t.canonical && links_to(&t.dir, &target, canonical) =>
         {
-            return (SkillState::Current, Some(Layout::Link));
+            // The link is ours; what it shows is the canonical folder's.
+            let shown = match links.inspect(canonical) {
+                Ok(DirEntryKind::Directory) => folder_state(canonical, rendered),
+                _ => SkillState::Foreign,
+            };
+            let state = if shown == SkillState::Current {
+                SkillState::Current
+            } else {
+                SkillState::Outdated
+            };
+            return (state, Some(Layout::Link));
         }
         Ok(DirEntryKind::Directory) => folder_state(&t.dir, rendered),
         _ => SkillState::Foreign,
@@ -514,12 +537,35 @@ fn write_skill(dir: &Path, rendered: &str) -> Result<()> {
     set_unix_mode(&file, 0o644)
 }
 
-/// Whether `SKILL.md` is the only entry of the folder `dir`.
+/// Whether `SKILL.md` is the only entry of the folder `dir`; `false` when
+/// any entry cannot be read.
 fn only_skill_file(dir: &Path) -> bool {
     std::fs::read_dir(dir).is_ok_and(|entries| {
-        let names: Vec<_> = entries.flatten().map(|e| e.file_name()).collect();
-        names == [OsStr::new("SKILL.md")]
+        entries
+            .map(|e| e.map(|e| e.file_name()))
+            .collect::<std::io::Result<Vec<_>>>()
+            .is_ok_and(|names| names == [OsStr::new("SKILL.md")])
     })
+}
+
+/// Replaces our copy alone in `dir` with a link to `canonical`. The copy is
+/// first renamed aside (a free hidden name beside it), so it comes back
+/// whole when no link can be made; `Ok(false)` then, and the copy stays.
+fn copy_to_link(links: &dyn DirLink, dir: &Path, canonical: &Path) -> Result<bool> {
+    let Some(aside) = temp_link_names(dir).find(|p| p.symlink_metadata().is_err()) else {
+        return Ok(false);
+    };
+    if std::fs::rename(dir, &aside).is_err() {
+        return Ok(false);
+    }
+    if links.create_dir_link(dir, canonical).is_err() {
+        std::fs::rename(&aside, dir).map_err(|e| Error::io_at(dir, e))?;
+        return Ok(false);
+    }
+    let file = aside.join("SKILL.md");
+    std::fs::remove_file(&file).map_err(|e| Error::io_at(&file, e))?;
+    let _ = std::fs::remove_dir(&aside);
+    Ok(true)
 }
 
 /// Links `dir` to the canonical folder, or writes a marked copy there when
@@ -551,24 +597,31 @@ fn install_skill(
     canonical_dir: &Path,
     rendered: &str,
 ) -> Result<()> {
+    // Already the canonical folder, through a linked skills folder.
+    if !t.canonical && shares_canonical_folder(&t.dir, canonical_dir) {
+        return Ok(());
+    }
     let (state, layout) = skill_state(links, t, canonical_dir, rendered);
     match (state, layout) {
         (SkillState::Foreign, _) => Err(Error::AlreadyExists(format!(
             "{} holds a skill BroScribe did not write; left alone",
             t.dir.display()
         ))),
-        (SkillState::Current, Some(Layout::Link)) => Ok(()),
+        // The link is right; the canonical folder is installed on its own.
+        (_, Some(Layout::Link)) => Ok(()),
         (_, _) if t.canonical => match state {
             SkillState::Current => Ok(()),
             _ => write_skill(&t.dir, rendered),
         },
         (SkillState::Missing, _) => link_or_copy(links, &t.dir, canonical, rendered),
         // Our copy alone in its folder (a legacy install, or a copy made
-        // when linking failed) becomes a link.
-        _ if canonical.is_some() && only_skill_file(&t.dir) => {
-            let file = t.dir.join("SKILL.md");
-            std::fs::remove_file(&file).map_err(|e| Error::io_at(&file, e))?;
-            link_or_copy(links, &t.dir, canonical, rendered)
+        // when linking failed) becomes a link; where none can be made it
+        // stays and is brought up to date below.
+        _ if let Some(canonical) = canonical
+            && only_skill_file(&t.dir)
+            && copy_to_link(links, &t.dir, canonical)? =>
+        {
+            Ok(())
         }
         // Files the user added stay; only our `SKILL.md` is brought up to date.
         (SkillState::Current, _) => Ok(()),
@@ -582,6 +635,9 @@ fn uninstall_skill(
     canonical_dir: &Path,
     rendered: &str,
 ) -> Result<()> {
+    if !t.canonical && shares_canonical_folder(&t.dir, canonical_dir) {
+        return Ok(());
+    }
     match skill_state(links, t, canonical_dir, rendered) {
         // Only the link itself; never what it points at.
         (_, Some(Layout::Link)) => links.remove_dir_link(&t.dir),
@@ -708,10 +764,11 @@ fn check_location(env: &AgentEnv) -> Result<()> {
 }
 
 /// Installs (`install`) or removes the link and every skill folder; one
-/// result row per item. Install checks this CLI's location first and leaves
-/// the link alone when `with_link` is false. Removal covers every agent in
-/// the registry, detected or not.
-fn change(env: &AgentEnv, install: bool, with_link: bool) -> Result<Vec<Value>> {
+/// result row per item. Install checks this CLI's location first, then
+/// makes the link, the canonical folder and the agents' folders. Removal
+/// covers every agent in the registry, detected or not, in reverse: the
+/// agents' links and copies, then the canonical folder, then the link.
+fn change(env: &AgentEnv, install: bool) -> Result<Vec<Value>> {
     let home = home(env)?;
     if install {
         check_location(env)?;
@@ -722,16 +779,16 @@ fn change(env: &AgentEnv, install: bool, with_link: bool) -> Result<Vec<Value>> 
     let link = link_path(home);
     let canonical_dir = under(home, CANONICAL_SKILL);
     let mut results = Vec::new();
-    if with_link {
-        let r = if install {
-            install_link(&link, &env.cli)
-        } else {
-            uninstall_link(&link, &env.cli)
-        };
-        results.push(item_row("link", &link, r));
+    if install {
+        results.push(item_row("link", &link, install_link(&link, &env.cli)));
+    }
+    let mut targets = skill_targets(home, links, &agents);
+    if !install {
+        // The canonical folder goes last, after every link to it.
+        targets.rotate_left(1);
     }
     let mut canonical = None;
-    for t in skill_targets(home, links, &agents) {
+    for t in targets {
         let r = if install {
             let r = install_skill(links, &t, canonical, &canonical_dir, &rendered);
             if t.canonical && r.is_ok() {
@@ -748,11 +805,14 @@ fn change(env: &AgentEnv, install: bool, with_link: bool) -> Result<Vec<Value>> 
             r,
         ));
     }
+    if !install {
+        results.push(item_row("link", &link, uninstall_link(&link, &env.cli)));
+    }
     Ok(results)
 }
 
 pub(super) fn change_agent_tools(env: &AgentEnv, install: bool) -> Result<Vec<Value>> {
-    change(env, install, true)
+    change(env, install)
 }
 
 pub(super) fn unregister_all(deps: &crate::Deps) -> Vec<(String, std::result::Result<(), String>)> {
@@ -774,8 +834,8 @@ pub(super) enum Change {
     Install,
     /// `agents uninstall`: saves `[agents] skill_enabled = false`.
     Uninstall,
-    /// `agents refresh` (the app at start): the skill only, unless turned
-    /// off; saves nothing.
+    /// `agents refresh` (the app at start): the link and the skill, unless
+    /// turned off; saves nothing.
     Refresh,
 }
 
@@ -791,6 +851,10 @@ pub(super) fn install(ctx: &mut Ctx<'_>, change_kind: Change) -> Result<()> {
     }
     let data_dir = ctx.data_dir().to_path_buf();
     let _lock = AgentsLock::acquire(&data_dir, AgentsLock::WAIT)?;
+    // A failure to save `[agents] skill_enabled` is an item of its own: an
+    // uninstall that could not save the opt-out must not read as clean,
+    // since the app's refresh would install the skill again.
+    let mut setting = None;
     if change_kind == Change::Refresh {
         if !Config::load(&data_dir)?.agents.skill_enabled() {
             let value = json!({ "results": [], "skipped": "disabled" });
@@ -798,13 +862,20 @@ pub(super) fn install(ctx: &mut Ctx<'_>, change_kind: Change) -> Result<()> {
                 writeln!(out, "The BroScribe skill is turned off.")
             });
         }
-    } else if let Err(e) = Config::update(&data_dir, |c| {
-        c.agents.skill_enabled = Some(install);
-        Ok(())
-    }) {
-        ctx.note(format!("warning: the skill setting was not saved: {e}"));
+    } else {
+        if let Err(e) = Config::update(&data_dir, |c| {
+            c.agents.skill_enabled = Some(install);
+            Ok(())
+        }) {
+            setting = Some(item_row(
+                "setting:skill_enabled",
+                &data_dir.join("config.toml"),
+                Err(e),
+            ));
+        }
     }
-    let results = change(&ctx.deps.agents, install, change_kind != Change::Refresh)?;
+    let mut results = change(&ctx.deps.agents, install)?;
+    results.extend(setting);
     // The items above already changed the disk: a status that cannot be
     // read (an unreadable config or registration record) is reported beside
     // them, never in their place.
@@ -1513,6 +1584,7 @@ mod tests {
         s.install(&links, &t).unwrap();
         assert!(!t.dir.exists(), "the copy's folder was replaced");
         assert_eq!(links.links().get(&t.dir), Some(&s.canonical()));
+        assert_eq!(siblings(&t.dir), Vec::<String>::new(), "nothing left aside");
 
         // A copy beside a file the user added stays a copy, brought up to date.
         let s = Skills::new();
@@ -1572,6 +1644,7 @@ mod tests {
         assert!(elsewhere.join("SKILL.md").exists());
 
         // A relative link to the canonical folder is ours.
+        std::fs::create_dir_all(t.dir.parent().unwrap()).unwrap();
         let links = broscribe_platform::fakes::FakeDirLink::default()
             .with_link(&t.dir, "../../.agents/skills/broscribe");
         assert_eq!(s.state(&links, &t).1, Some(Layout::Link));
@@ -1585,5 +1658,145 @@ mod tests {
         let links = broscribe_platform::fakes::FakeDirLink::default()
             .with_link(&canonical.dir, s.canonical());
         assert_eq!(s.state(&links, &canonical), (SkillState::Foreign, None));
+    }
+
+    /// The names beside `dir` in its parent folder, `dir` itself left out.
+    fn siblings(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| Some(OsStr::new(n)) != dir.file_name())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_copy_that_cannot_become_a_link_stays_in_place() {
+        let s = Skills::new();
+        let links = broscribe_platform::fakes::FakeDirLink::failing();
+        let t = s.claude();
+        write_skill(&t.dir, &format!("---\n{MARKER}\nold\n")).unwrap();
+        s.install(&links, &t).unwrap();
+        assert_eq!(
+            s.state(&links, &t),
+            (SkillState::Current, Some(Layout::Copy))
+        );
+        assert_eq!(
+            std::fs::read_to_string(t.dir.join("SKILL.md")).unwrap(),
+            s.rendered
+        );
+        assert_eq!(siblings(&t.dir), Vec::<String>::new(), "nothing left aside");
+        // A current copy stays as it is.
+        s.install(&links, &t).unwrap();
+        assert_eq!(
+            s.state(&links, &t),
+            (SkillState::Current, Some(Layout::Copy))
+        );
+        assert_eq!(siblings(&t.dir), Vec::<String>::new());
+    }
+
+    #[test]
+    fn only_skill_file_needs_every_entry_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(!only_skill_file(tmp.path()));
+        std::fs::write(tmp.path().join("SKILL.md"), b"x").unwrap();
+        assert!(only_skill_file(tmp.path()));
+        std::fs::write(tmp.path().join("notes.md"), b"x").unwrap();
+        assert!(!only_skill_file(tmp.path()));
+        assert!(!only_skill_file(&tmp.path().join("missing")));
+    }
+
+    #[test]
+    fn a_link_reports_the_canonical_folder_state() {
+        let s = Skills::new();
+        let t = s.claude();
+        let links =
+            broscribe_platform::fakes::FakeDirLink::default().with_link(&t.dir, s.canonical());
+        assert_eq!(
+            s.state(&links, &t),
+            (SkillState::Current, Some(Layout::Link))
+        );
+        let file = s.canonical().join("SKILL.md");
+        std::fs::write(&file, format!("{MARKER}\nold\n")).unwrap();
+        assert_eq!(
+            s.state(&links, &t),
+            (SkillState::Outdated, Some(Layout::Link))
+        );
+        std::fs::write(&file, b"someone else's").unwrap();
+        assert_eq!(
+            s.state(&links, &t),
+            (SkillState::Outdated, Some(Layout::Link))
+        );
+        std::fs::remove_file(&file).unwrap();
+        std::fs::remove_dir(s.canonical()).unwrap();
+        assert_eq!(
+            s.state(&links, &t),
+            (SkillState::Outdated, Some(Layout::Link))
+        );
+        // Install leaves the link as it is; uninstall removes only it.
+        let canonical = s.canonical();
+        install_skill(&links, &t, None, &canonical, &s.rendered).unwrap();
+        assert_eq!(links.links().get(&t.dir), Some(&canonical));
+        s.uninstall(&links, &t).unwrap();
+        assert!(links.links().is_empty());
+    }
+
+    /// `~/.claude/skills` linked to `~/.agents/skills`: Claude Code's skill
+    /// folder is the canonical one, never migrated, linked or removed.
+    #[cfg(unix)]
+    #[test]
+    fn an_agent_skills_folder_linked_to_the_canonical_one_is_left_alone() {
+        let s = Skills::new();
+        let t = s.claude();
+        let skills = t.dir.parent().unwrap();
+        std::fs::create_dir_all(skills.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(s.canonical().parent().unwrap(), skills).unwrap();
+        let links = broscribe_platform::fakes::FakeDirLink::default();
+        assert!(shares_canonical_folder(&t.dir, &s.canonical()));
+        let targets: Vec<&str> = skill_targets(&s.home, &links, &[])
+            .iter()
+            .map(|t| t.target)
+            .collect();
+        assert_eq!(targets, ["agents"]);
+        s.install(&links, &t).unwrap();
+        s.uninstall(&links, &t).unwrap();
+        assert!(links.links().is_empty());
+        assert_eq!(
+            std::fs::read_to_string(s.canonical().join("SKILL.md")).unwrap(),
+            s.rendered
+        );
+        assert!(s.canonical().is_dir());
+    }
+
+    /// A relative link whose `..` climbs out of a linked folder lands
+    /// elsewhere on disk, even though its text collapses to the canonical
+    /// path: it is foreign and uninstall leaves it.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_climbing_out_of_a_linked_folder_is_foreign() {
+        let s = Skills::new();
+        let t = s.claude();
+        let elsewhere = s.home.join("elsewhere");
+        std::fs::create_dir_all(elsewhere.join("a/b")).unwrap();
+        write_skill(&elsewhere.join("a/.agents/skills/broscribe"), &s.rendered).unwrap();
+        let skills = t.dir.parent().unwrap();
+        std::fs::create_dir_all(skills.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(elsewhere.join("a/b"), skills).unwrap();
+        let recorded = Path::new("../../.agents/skills/broscribe");
+        let links = broscribe_platform::fakes::FakeDirLink::default().with_link(&t.dir, recorded);
+        assert!(!links_to(&t.dir, recorded, &s.canonical()));
+        assert_eq!(s.state(&links, &t), (SkillState::Foreign, None));
+        s.uninstall(&links, &t).unwrap();
+        assert_eq!(
+            links.links().get(&t.dir).map(PathBuf::as_path),
+            Some(recorded)
+        );
+
+        // The same text as a dangling link is not trusted either.
+        let dangling = s.home.join(".gemini/skills/broscribe");
+        assert!(!links_to(&dangling, recorded, &s.canonical()));
+        // A dangling link recording the canonical path itself is ours.
+        assert!(links_to(&dangling, &s.canonical(), &s.canonical()));
     }
 }

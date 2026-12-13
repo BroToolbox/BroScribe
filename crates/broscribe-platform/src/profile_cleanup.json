@@ -10,6 +10,7 @@
       "config.toml",
       "libraries.json",
       "config.lock",
+      "agents.lock",
       "daemon-start.lock",
       "ui-state.json",
       "detect.toml",

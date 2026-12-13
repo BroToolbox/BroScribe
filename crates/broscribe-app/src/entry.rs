@@ -645,8 +645,9 @@ fn restorable_section(section: ui_state::Section) -> ui_state::Section {
     }
 }
 
-/// First runs and upgrades keep BroScribe's agent skill current (`agents
-/// refresh`, design §11) off the UI loop. Only an installed build on the
+/// First runs and upgrades keep BroScribe's agent skill and the
+/// `~/.local/bin/broscribe` link current (`agents refresh`, design §11) off
+/// the UI loop. Only an installed build on the
 /// native default profile does it, so a development build or an isolated
 /// profile (`BROSCRIBE_DATA_DIR`, test and screenshot harnesses) never
 /// writes the user's global skill folders. `[agents] skill_enabled = false`

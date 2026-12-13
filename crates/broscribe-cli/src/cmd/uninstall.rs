@@ -1729,6 +1729,7 @@ fn clean_profile_receipts(profile: &Profile, apply: bool, report: &mut Report) -
 const DATA_RUNTIME: &[&str] = &[
     "run",
     "config.lock",
+    "agents.lock",
     "daemon-start.lock",
     "update-runner",
     "app-backups",
