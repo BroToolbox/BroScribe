@@ -461,6 +461,11 @@ fn use_text_embedding(
                 "text_embedding {id} is neither a registry model nor a provider"
             )));
         };
+        if broscribe_core::config::is_retired_model("text_embedding", id) {
+            return Err(Error::InvalidInput(format!(
+                "provider {id} conflicts with a retired built-in text_embedding model ID; rename the provider in models.toml"
+            )));
+        }
         if entry.purpose != ProviderPurpose::TextEmbedding {
             return Err(Error::InvalidInput(format!(
                 "provider {id} is not a text-embedding provider"

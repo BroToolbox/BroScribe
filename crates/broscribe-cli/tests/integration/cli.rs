@@ -12511,4 +12511,41 @@ fn models_use_text_embedding_off_and_retired_potion_migration_work() {
     assert_eq!(removed["removed"], true);
     assert_eq!(removed["orphan"], true);
     assert!(!old_dir.exists());
+
+    // A custom provider sharing a retired text_embedding ID is rejected before
+    // saving so config.toml cannot persist an immediately-migrated provider ID.
+    let before = Config::load(&f.data_dir()).unwrap().profile.text_embedding;
+    std::fs::write(
+        f.data_dir().join("models.toml"),
+        r#"
+[[provider]]
+id = "potion-multilingual-128m"
+name = "Retired ID Provider"
+vendor = "Synthetic"
+purpose = "text_embedding"
+runtime = "openai-compatible-http"
+endpoint = "embeddings"
+"#,
+    )
+    .unwrap();
+    let (code, out, _) = f.run(&[
+        "--json",
+        "models",
+        "use",
+        "text_embedding",
+        "potion-multilingual-128m",
+    ]);
+    assert_eq!(code, 1, "{out}");
+    let err: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(err["error"]["code"], "invalid_input", "{err}");
+    assert!(
+        err["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("retired")),
+        "{err}"
+    );
+    assert_eq!(
+        Config::load(&f.data_dir()).unwrap().profile.text_embedding,
+        before
+    );
 }

@@ -2827,6 +2827,32 @@ endpoint = "embeddings"
             Config::load(data_dir).unwrap().profile.text_embedding,
             "potion-multilingual-128m"
         );
+
+        // Leading/trailing whitespace around a retired ID must still migrate
+        // and resolve locally instead of matching the shadowing HTTP provider.
+        Config::update(data_dir, |c| {
+            c.profile.text_embedding = " potion-multilingual-128m ".into();
+            Ok(())
+        })
+        .unwrap();
+        let (effective, _) = Config::load_effective(data_dir).unwrap();
+        assert!(
+            crate::vectors::search_destination(&effective, data_dir)
+                .unwrap()
+                .preview()
+                .unwrap()
+                .label
+                .is_none()
+        );
+        fx.lib
+            .write(|tx| broscribe_core::queue::request_vectors(tx, &out.meeting_id, None))
+            .unwrap();
+        let (summary, events) = run(&fx, &cache);
+        assert_eq!((summary.done, summary.failed), (1, 0), "{events:?}");
+        assert_eq!(
+            Config::load(data_dir).unwrap().profile.text_embedding,
+            " potion-multilingual-128m "
+        );
     }
 
     #[test]

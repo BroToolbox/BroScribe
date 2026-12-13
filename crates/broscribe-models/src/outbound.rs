@@ -162,7 +162,7 @@ impl OutboundProvider {
         job: Option<JobApproval<'_>>,
     ) -> Result<()> {
         let registry = ProviderRegistry::load(&self.data_dir)?;
-        let current = Config::load(&self.data_dir)?;
+        let (current, _) = Config::load_effective(&self.data_dir)?;
         if !self.grant.matches(&current) || registry.get(&self.entry.id) != Some(&self.entry) {
             return Err(denied("provider consent or destination changed"));
         }

@@ -6641,6 +6641,99 @@ mod tests {
     }
 
     #[gpui::test]
+    fn search_picker_excludes_providers_sharing_retired_model_ids(cx: &mut TestAppContext) {
+        use super::providers::tests::{args_log, synthetic_providers_cli};
+        use crate::ui::kit::dialog_gate::{click, draw};
+        use broscribe_core::config::ProviderConfig;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let paths = resolve_paths(&FakePaths::new(root)).unwrap();
+        let cli = synthetic_providers_cli(root, &paths.data_dir);
+        std::fs::write(
+            root.join("providers.json"),
+            serde_json::json!({"providers": [
+                {"id": "embed", "name": "Synthetic Embeddings",
+                 "runtime": "openai-compatible-http", "purpose": "text_embedding",
+                 "enabled": true, "origin": "https://embedding.example.test",
+                 "consent_text": "Embedding terms.", "has_key": false},
+                {"id": "potion-multilingual-128m", "name": "Retired Conflict Search",
+                 "runtime": "openai-compatible-http", "purpose": "text_embedding",
+                 "enabled": true, "origin": "https://conflict.example.test",
+                 "consent_text": "Conflict terms.", "has_key": false}
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut cfg = Config::default();
+        cfg.providers.insert(
+            "embed".into(),
+            ProviderConfig {
+                enabled: true,
+                consented_at: Some("2026-11-14T00:00:00Z".parse().unwrap()),
+                model: Some("synthetic-text".into()),
+                base_url: Some("https://embedding.example.test/v1".into()),
+            },
+        );
+        cfg.providers.insert(
+            "potion-multilingual-128m".into(),
+            ProviderConfig {
+                enabled: true,
+                consented_at: Some("2026-11-14T00:00:00Z".parse().unwrap()),
+                model: Some("conflict-text".into()),
+                base_url: Some("https://conflict.example.test/v1".into()),
+            },
+        );
+
+        let (_, view, visual) = settings_root_window_with(cx, root, cfg, cli);
+        visual.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.set_page(SettingsPage::Search, window, cx)
+            });
+        });
+        visual.run_until_parked();
+        draw(visual);
+
+        click(visual, "settings-search-picker", Role::ComboBox);
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            let picker_items: Vec<&str> = tree
+                .nodes
+                .iter()
+                .filter(|node| node.role == "ListItem")
+                .map(|node| node.name.as_str())
+                .collect();
+            assert!(
+                picker_items
+                    .iter()
+                    .any(|name| name.contains("Synthetic Embeddings")),
+                "expected normal search provider in picker: {picker_items:?}"
+            );
+            assert!(
+                !picker_items
+                    .iter()
+                    .any(|name| name.contains("Retired Conflict Search")),
+                "retired-ID provider must be excluded from search picker: {picker_items:?}"
+            );
+        });
+        visual.simulate_input("Retired Conflict Search");
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert!(
+                tree.nodes
+                    .iter()
+                    .any(|node| node.role == "List"
+                        && node.name == "Search by meaning, no matches"),
+                "filtering by retired provider name should match nothing"
+            );
+        });
+        visual.simulate_keystrokes("enter");
+        visual.run_until_parked();
+        assert!(!args_log(root).contains("potion-multilingual-128m"));
+    }
+
+    #[gpui::test]
     fn switching_to_a_search_server_replaces_the_earlier_result(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let (_, settings) = settings_window(cx, dir.path(), Arc::new(FakeMicCapture::new(16_000)));

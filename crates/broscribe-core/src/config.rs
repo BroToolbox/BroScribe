@@ -1513,6 +1513,14 @@ fn profile_slot_mut<'a>(profile: &'a mut Profile, role: &str) -> Option<&'a mut 
     }
 }
 
+/// Whether `id` matches a retired built-in model ID for `role`.
+pub fn is_retired_model(role: &str, id: &str) -> bool {
+    let id = id.trim();
+    retired_models()
+        .iter()
+        .any(|retired| retired.role == role && retired.id == id)
+}
+
 /// Migrates any retired built-in model IDs referenced by `profile` in memory
 /// whenever `has_model(id)` is `false`.
 pub fn migrate_profile(
@@ -1525,7 +1533,7 @@ pub fn migrate_profile(
             continue;
         }
         if let Some(slot) = profile_slot_mut(profile, &retired.role)
-            && *slot == retired.id
+            && slot.trim() == retired.id
         {
             *slot = retired.replacement.clone();
             migrations.push(ModelMigration {
@@ -2853,6 +2861,31 @@ mod tests {
         updates.feed_url = Some("https://mirror.example/update.json".into());
         assert!(!updates.uses_built_in_source());
         assert!(updates.effective_keys().next().is_none());
+    }
+
+    #[test]
+    fn migrate_profile_trims_whitespace_around_retired_ids() {
+        assert!(is_retired_model(
+            "text_embedding",
+            " potion-multilingual-128m "
+        ));
+        assert!(!is_retired_model("asr", "potion-multilingual-128m"));
+        assert!(!is_retired_model("text_embedding", "multilingual-e5-small"));
+
+        let mut profile = Profile {
+            text_embedding: " potion-multilingual-128m ".into(),
+            ..Profile::default()
+        };
+        let migrations = migrate_profile(&mut profile, |_| false);
+        assert_eq!(profile.text_embedding, "multilingual-e5-small");
+        assert_eq!(
+            migrations,
+            vec![ModelMigration {
+                role: "text_embedding".into(),
+                from: "potion-multilingual-128m".into(),
+                to: "multilingual-e5-small".into(),
+            }]
+        );
     }
 
     #[test]

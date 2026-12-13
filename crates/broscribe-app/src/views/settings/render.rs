@@ -1904,6 +1904,7 @@ impl SettingsView {
         let mut remote_active = false;
         for row in providers.rows().filter(|row| row.http) {
             if local.iter().any(|local| local.id == row.id)
+                || broscribe_core::config::is_retired_model("text_embedding", &row.id)
                 || !super::providers::http_configured(config.provider(&row.id))
             {
                 continue;
