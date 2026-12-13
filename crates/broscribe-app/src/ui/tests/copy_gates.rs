@@ -945,10 +945,17 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
         "views/settings/update.rs",
         &["UpdateView::available_banner", "UpdateBanner::render"],
     ),
-    LocalizedScope::Items("views/panel/mod.rs", &["disk_alert_text_in"]),
+    LocalizedScope::Items(
+        "views/panel/mod.rs",
+        &["disk_alert_text_in", "stopped_summary_in"],
+    ),
     LocalizedScope::Items(
         "views/library/render.rs",
-        &["LibraryView::import_split_button"],
+        &[
+            "LibraryView::import_split_button",
+            "LibraryView::waiting_section",
+            "waiting_phase_badge_and_status",
+        ],
     ),
     LocalizedScope::WholeFile("views/activity/render.rs"),
     LocalizedScope::Items(

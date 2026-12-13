@@ -1275,4 +1275,489 @@ mod cases {
             assert_eq!(state.route(), &Route::Meeting { id });
         });
     }
+
+    #[gpui::test]
+    fn p3c_today_library_blocked_combined_and_standalone_across_authority_states(
+        cx: &mut TestAppContext,
+    ) {
+        use broscribe_ipc::recording_words::{JOURNAL_LIBRARY_MISMATCH, JOURNAL_LIBRARY_UNKNOWN};
+        use broscribe_ipc::{DaemonState, JournalIssue, StoppedRecording, StoppedRecordingState};
+
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let state = state(cx, dir.path());
+        let now = Utc::now();
+        let agent = Arc::new(TestAgent {
+            agenda: UpcomingCalendar {
+                read_at: now,
+                sources: vec![],
+                events: vec![],
+            },
+            calls: Mutex::default(),
+        });
+        let daemon = cx.update(|cx| DaemonClient::detached(agent.clone(), cx));
+        state.update(cx, |state, cx| state.attach_daemon(daemon.clone(), cx));
+        daemon.update(cx, |daemon, _| {
+            daemon.connected = true;
+        });
+        let (_view, visual) = cx.add_window_view(|window, cx| {
+            let mut view = TodayView::new(state.clone(), cx);
+            view.set_active(true, window, cx);
+            view
+        });
+
+        let make_report = |library_root: &std::path::Path| -> DaemonState {
+            serde_json::from_value(json!({
+                "pid": 123,
+                "version": "synthetic",
+                "protocol": broscribe_ipc::PROTOCOL_VERSION,
+                "library": library_root.canonicalize().unwrap(),
+                "recording": null,
+                "jobs": { "running": null, "waiting": 0, "deferred": 0 },
+                "preview": { "state": "off" }
+            }))
+            .unwrap()
+        };
+        let open_root = state.read_with(visual, |state, _| state.library().root().to_path_buf());
+
+        for (code, expected_detail) in [
+            (
+                JOURNAL_LIBRARY_UNKNOWN,
+                "before BroScribe tracked its library",
+            ),
+            (JOURNAL_LIBRARY_MISMATCH, "another library"),
+        ] {
+            for standalone in [false, true] {
+                let mut report = make_report(&open_root);
+                report.journal_issues.push(JournalIssue {
+                    session_id: "s-tier-b".into(),
+                    code: code.into(),
+                    corrupt: false,
+                });
+                if !standalone {
+                    report.stopped.push(StoppedRecording {
+                        session_id: "s-tier-b".into(),
+                        title: Some("Combined blocked meeting".into()),
+                        tags: vec![],
+                        stopped_at: now,
+                        stop_reason: None,
+                        frozen_journal_folder: None,
+                        state: StoppedRecordingState::Retrying {
+                            attempts: 0,
+                            retry_in_s: 30,
+                            error: Some(code.into()),
+                        },
+                    });
+                }
+
+                // 1. Authorized open library: shows Needs attention, detail (no auto-retry),
+                //    and Recording controls button.
+                daemon.update(visual, |daemon, cx| {
+                    daemon.received(Event::State(Box::new(report.clone())), cx);
+                });
+                visual.run_until_parked();
+                visual.update(|window, cx| {
+                    let tree = a11y_tree::draw_and_read(window, cx);
+                    let (_, text) = tree.read(tree.find("today-saving-visor-s-tier-b"));
+                    assert!(text.contains("Needs attention"), "{text}");
+                    assert!(!text.contains("Retrying"), "{text}");
+                    assert!(text.contains(expected_detail), "{text}");
+                    assert!(!text.contains("tries again automatically"), "{text}");
+                    if standalone {
+                        assert!(text.contains("Untitled meeting"), "{text}");
+                    } else {
+                        assert!(text.contains("Combined blocked meeting"), "{text}");
+                    }
+                    assert_eq!(
+                        tree.read(tree.find("today-controls-s-tier-b")),
+                        ("Button", "Recording controls")
+                    );
+                });
+
+                // 2. Lagged state: visor remains readable, Recording controls button disappears.
+                daemon.update(visual, |daemon, cx| {
+                    daemon.received(Event::Lagged { dropped: 1 }, cx);
+                });
+                visual.run_until_parked();
+                visual.update(|window, cx| {
+                    let tree = a11y_tree::draw_and_read(window, cx);
+                    let (_, text) = tree.read(tree.find("today-saving-visor-s-tier-b"));
+                    assert!(text.contains("Needs attention"), "{text}");
+                    assert!(tree.all("today-controls-s-tier-b").is_empty());
+                });
+
+                // 3. Foreign library: visor remains readable, Recording controls button absent.
+                let mut foreign = make_report(other.path());
+                foreign.journal_issues = report.journal_issues;
+                foreign.stopped = report.stopped;
+                daemon.update(visual, |daemon, cx| {
+                    daemon.received(Event::State(Box::new(foreign)), cx);
+                });
+                visual.run_until_parked();
+                visual.update(|window, cx| {
+                    let tree = a11y_tree::draw_and_read(window, cx);
+                    let (_, text) = tree.read(tree.find("today-saving-visor-s-tier-b"));
+                    assert!(text.contains("Needs attention"), "{text}");
+                    assert!(tree.all("today-controls-s-tier-b").is_empty());
+                });
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn p3c_today_cold_start_and_authoritative_overrides_suppress_stale_failed_cards(
+        cx: &mut TestAppContext,
+    ) {
+        use broscribe_core::activity::{
+            ActivityCopyMeta, ActivityItem, ActivityKind, ActivityMeeting, ActivityProgress,
+            ActivityState, FINAL_SAVE_FAILED,
+        };
+        use broscribe_core::queue::{JobId, RECORD_FINAL_KIND, REPROCESS_KIND};
+        use broscribe_core::schema::{Meeting, ProcessingStatus, Source};
+        use broscribe_ipc::recording_words::JOURNAL_LIBRARY_UNKNOWN;
+        use broscribe_ipc::{DaemonState, JournalIssue, StoppedRecording, StoppedRecordingState};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open(dir.path().join("library")).unwrap();
+        let now = Utc::now();
+        let session = "sess-override-1";
+        let mut meeting = Meeting::new(MeetingId::random(), Source::Recording, now.fixed_offset());
+        meeting.title = Some("Recorded workshop".into());
+        meeting.source_id = Some(format!("recording:{session}"));
+        meeting.processing.status = ProcessingStatus::Failed;
+        let meeting_id = meeting.id.clone();
+        broscribe_core::ops::with_index(&lib, |tx, index| {
+            tx.create_meeting_dir(&meeting)?;
+            tx.save_meeting(&meeting)?;
+            index.upsert_meeting(tx, &meeting)
+        })
+        .unwrap();
+
+        let state = state(cx, dir.path());
+        let agent = Arc::new(TestAgent {
+            agenda: UpcomingCalendar {
+                read_at: now,
+                sources: vec![],
+                events: vec![],
+            },
+            calls: Mutex::default(),
+        });
+        let daemon = cx.update(|cx| DaemonClient::detached(agent.clone(), cx));
+        state.update(cx, |state, cx| state.attach_daemon(daemon.clone(), cx));
+        daemon.update(cx, |daemon, _| {
+            daemon.connected = true;
+        });
+
+        let (view, visual) = cx.add_window_view(|window, cx| {
+            let mut view = TodayView::new(state.clone(), cx);
+            view.set_active(true, window, cx);
+            view
+        });
+        visual.run_until_parked();
+
+        // Sanity: without any override, indexed recent_failed renders today-failed-open-{id}.
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            tree.find(&format!("today-failed-open-{meeting_id}"));
+        });
+
+        let activity = state.read_with(visual, |state, _| state.activity().clone());
+        let final_job_id = JobId::for_key(RECORD_FINAL_KIND, session).to_string();
+
+        // 1. ALL THREE authoritative overrides (LibraryBlocked, Tier C auto-recovering,
+        //    Discarding) suppress stale failed cards BOTH on cold start (Unloaded queue,
+        //    only indexed recent_failed with recording_session) AND with an undismissed
+        //    or durably-dismissed RECORD_FINAL_KIND queue failure.
+        let open_root = state.read_with(visual, |state, _| {
+            state.library().root().canonicalize().unwrap()
+        });
+        let base_report = || -> DaemonState {
+            serde_json::from_value(json!({
+                "pid": 123,
+                "version": "synthetic",
+                "protocol": broscribe_ipc::PROTOCOL_VERSION,
+                "library": open_root,
+                "recording": null,
+                "jobs": { "running": null, "waiting": 0, "deferred": 0 },
+                "preview": { "state": "off" }
+            }))
+            .unwrap()
+        };
+        let make_override_state = |kind: &str| {
+            let mut report = base_report();
+            match kind {
+                "library_blocked" => {
+                    report.journal_issues.push(JournalIssue {
+                        session_id: session.into(),
+                        code: JOURNAL_LIBRARY_UNKNOWN.into(),
+                        corrupt: false,
+                    });
+                }
+                "tier_c" => {
+                    report.stopped.push(StoppedRecording {
+                        session_id: session.into(),
+                        title: Some("Recorded workshop".into()),
+                        tags: vec![],
+                        stopped_at: now,
+                        stop_reason: None,
+                        frozen_journal_folder: None,
+                        state: StoppedRecordingState::Retrying {
+                            attempts: 1,
+                            retry_in_s: 30,
+                            error: Some("io".into()),
+                        },
+                    });
+                }
+                "discarding" => {
+                    report.stopped.push(StoppedRecording {
+                        session_id: session.into(),
+                        title: Some("Recorded workshop".into()),
+                        tags: vec![],
+                        stopped_at: now,
+                        stop_reason: None,
+                        frozen_journal_folder: None,
+                        state: StoppedRecordingState::Discarding {
+                            inspection_error: None,
+                        },
+                    });
+                }
+                _ => unreachable!(),
+            }
+            report
+        };
+
+        let make_failed_final_item = || ActivityItem {
+            id: final_job_id.clone(),
+            kind: ActivityKind::Transcription,
+            label: FINAL_SAVE_FAILED.into(),
+            meeting: Some(ActivityMeeting {
+                id: meeting_id.clone(),
+                title: "Recorded workshop".into(),
+            }),
+            target: None,
+            state: ActivityState::Failed,
+            confirmation: None,
+            progress: ActivityProgress {
+                fraction: None,
+                words: String::new(),
+            },
+            failure_attempt: Some("queue:3".into()),
+            needs_model: false,
+            holds_only_copy: false,
+            started_at: now.fixed_offset(),
+            actions: vec![],
+            expires_at: None,
+            related_meetings: vec![],
+            import_path: None,
+            session_id: Some(session.into()),
+            missing_model_id: None,
+            copy_meta: Some(ActivityCopyMeta {
+                job_kind: Some(RECORD_FINAL_KIND.into()),
+                ..Default::default()
+            }),
+        };
+
+        for override_kind in ["library_blocked", "tier_c", "discarding"] {
+            // Cold-start (queue Unloaded): recent_failed suppressed by recording_session.
+            activity.update(visual, |feed, cx| {
+                feed.set_local_items("test-final", vec![], cx);
+                feed.set_queue_snapshot_state_for_tests(
+                    crate::jobs::activity::QueueSnapshotState::Unloaded,
+                    cx,
+                );
+            });
+            daemon.update(visual, |daemon, cx| {
+                daemon.received(
+                    Event::State(Box::new(make_override_state(override_kind))),
+                    cx,
+                );
+            });
+            visual.run_until_parked();
+            visual.update(|window, cx| {
+                let tree = a11y_tree::draw_and_read(window, cx);
+                assert!(
+                    tree.all(&format!("today-failed-open-{meeting_id}"))
+                        .is_empty(),
+                    "cold-start {override_kind} must suppress indexed recent_failed"
+                );
+            });
+
+            // With undismissed queue RECORD_FINAL_KIND failure: still suppressed.
+            activity.update(visual, |feed, cx| {
+                feed.set_local_items("test-final", vec![make_failed_final_item()], cx);
+            });
+            visual.run_until_parked();
+            visual.update(|window, cx| {
+                let tree = a11y_tree::draw_and_read(window, cx);
+                assert!(
+                    tree.all(&format!("today-failed-open-{meeting_id}"))
+                        .is_empty(),
+                    "undismissed {override_kind} must suppress failed final card"
+                );
+            });
+
+            // With previously durably-dismissed failure (omitted from queue items):
+            // still suppressed both before and after queue refresh.
+            state.update(visual, |state, cx| {
+                state.dismiss_job_failure(final_job_id.clone(), "queue:3".into(), cx);
+            });
+            activity.update(visual, |feed, cx| {
+                feed.set_local_items("test-final", vec![], cx);
+            });
+            visual.run_until_parked();
+            visual.update(|window, cx| {
+                let tree = a11y_tree::draw_and_read(window, cx);
+                assert!(
+                    tree.all(&format!("today-failed-open-{meeting_id}"))
+                        .is_empty(),
+                    "durably-dismissed {override_kind} must suppress failed final card"
+                );
+            });
+
+            // 2. Same-meeting independent non-recording REPROCESS_KIND failure MUST
+            //    remain visible during the override!
+            let reprocess_failed = ActivityItem {
+                id: format!("reprocess:{meeting_id}"),
+                kind: ActivityKind::Transcription,
+                label: "Transcribing".into(),
+                meeting: Some(ActivityMeeting {
+                    id: meeting_id.clone(),
+                    title: "Recorded workshop".into(),
+                }),
+                target: None,
+                state: ActivityState::Failed,
+                confirmation: None,
+                progress: ActivityProgress {
+                    fraction: None,
+                    words: String::new(),
+                },
+                failure_attempt: Some("reprocess:1".into()),
+                needs_model: false,
+                holds_only_copy: false,
+                started_at: now.fixed_offset(),
+                actions: vec![],
+                expires_at: None,
+                related_meetings: vec![],
+                import_path: None,
+                session_id: None,
+                missing_model_id: None,
+                copy_meta: Some(ActivityCopyMeta {
+                    job_kind: Some(REPROCESS_KIND.into()),
+                    ..Default::default()
+                }),
+            };
+            activity.update(visual, |feed, cx| {
+                feed.set_local_items("test-reprocess", vec![reprocess_failed], cx);
+            });
+            visual.run_until_parked();
+            visual.update(|window, cx| {
+                let tree = a11y_tree::draw_and_read(window, cx);
+                tree.find(&format!("today-failed-open-{meeting_id}"));
+            });
+            activity.update(visual, |feed, cx| {
+                feed.set_local_items("test-reprocess", vec![], cx);
+                feed.set_local_items("test-final", vec![], cx);
+            });
+        }
+
+        // 3. Done final save does NOT hide an indexed recent_failed card.
+        let mut done_report = base_report();
+        done_report.saved.push(broscribe_ipc::SavedRecording {
+            session_id: session.into(),
+            meeting_id: meeting_id.to_string(),
+            title: Some("Recorded workshop".into()),
+            saved_at: now,
+        });
+        daemon.update(visual, |daemon, cx| {
+            daemon.received(Event::State(Box::new(done_report)), cx);
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            tree.find(&format!("today-failed-open-{meeting_id}"));
+        });
+
+        // 4. Indexed recent_failed entering & leaving queued/running REPROCESS_KIND
+        //    without a library revision updates Today, with ZERO progress-only repaints.
+        let notify_count = Arc::new(AtomicUsize::new(0));
+        let counter = notify_count.clone();
+        let _sub = visual.update(|_, cx| {
+            cx.observe(&view, move |_, _| {
+                counter.fetch_add(1, Ordering::SeqCst);
+            })
+        });
+        let make_reprocess = |state: ActivityState, fraction: Option<f64>| ActivityItem {
+            id: format!("reprocess:{meeting_id}"),
+            kind: ActivityKind::Transcription,
+            label: "Transcribing".into(),
+            meeting: Some(ActivityMeeting {
+                id: meeting_id.clone(),
+                title: "Recorded workshop".into(),
+            }),
+            target: None,
+            state,
+            confirmation: None,
+            progress: ActivityProgress {
+                fraction,
+                words: String::new(),
+            },
+            failure_attempt: None,
+            needs_model: false,
+            holds_only_copy: false,
+            started_at: now.fixed_offset(),
+            actions: vec![],
+            expires_at: None,
+            related_meetings: vec![],
+            import_path: None,
+            session_id: None,
+            missing_model_id: None,
+            copy_meta: Some(ActivityCopyMeta {
+                job_kind: Some(REPROCESS_KIND.into()),
+                ..Default::default()
+            }),
+        };
+        activity.update(visual, |feed, cx| {
+            feed.set_local_items(
+                "test-reprocess",
+                vec![make_reprocess(ActivityState::Running, Some(0.1))],
+                cx,
+            );
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            assert!(
+                tree.all(&format!("today-failed-open-{meeting_id}"))
+                    .is_empty(),
+                "active REPROCESS_KIND must hide indexed recent_failed"
+            );
+        });
+        let after_enter = notify_count.load(Ordering::SeqCst);
+        for pct in [0.25, 0.5, 0.75, 0.95] {
+            activity.update(visual, |feed, cx| {
+                feed.set_local_items(
+                    "test-reprocess",
+                    vec![make_reprocess(ActivityState::Running, Some(pct))],
+                    cx,
+                );
+            });
+            visual.run_until_parked();
+        }
+        assert_eq!(
+            notify_count.load(Ordering::SeqCst),
+            after_enter,
+            "progress-only fraction updates must cause ZERO Today repaints"
+        );
+        activity.update(visual, |feed, cx| {
+            feed.set_local_items("test-reprocess", vec![], cx);
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            tree.find(&format!("today-failed-open-{meeting_id}"));
+        });
+    }
 }

@@ -22,6 +22,10 @@ pub(crate) use actions::{
     cleanup_result_details, confirm_cleanup_dismissal, dismissal_details, dismissal_title,
 };
 pub use model::{ActivityGroup, ActivitySummary, effective_core_ranks, summary};
+pub(crate) use model::{
+    PendingPhase, PendingRecordingRow, TodayActivitySnapshot, pending_recordings,
+    stopped_tasks_ahead, today_activity_snapshot,
+};
 #[cfg(test)]
 pub(crate) use model::{failed_job_text, job_label};
 #[cfg(test)]

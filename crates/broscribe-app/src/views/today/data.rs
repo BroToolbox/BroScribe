@@ -48,6 +48,7 @@ impl IndexProblem {
 pub(super) struct Recent {
     pub hit: MeetingHit,
     pub preview: Option<(bool, String)>,
+    pub recording_session: Option<String>,
 }
 
 pub(super) struct ReviewNeed {
@@ -106,8 +107,13 @@ impl LibraryRows {
         let people = PeopleLookup::new(lib.list_people().unwrap_or_default());
         let recent = hits
             .into_iter()
-            .map(|hit| Recent {
-                preview: lib.load_meeting(&hit.meeting_id).ok().and_then(|meeting| {
+            .map(|hit| {
+                let loaded = lib.load_meeting(&hit.meeting_id).ok();
+                let recording_session = loaded
+                    .as_ref()
+                    .and_then(broscribe_core::lifecycle::recording_session)
+                    .map(str::to_owned);
+                let preview = loaded.and_then(|meeting| {
                     let summary = meeting.enrichment.as_ref().and_then(|enrichment| {
                         let first = enrichment
                             .summary
@@ -127,8 +133,12 @@ impl LibraryRows {
                             .find(|line| !line.text.trim().is_empty())
                             .map(|line| (false, preview(&line.text)))
                     })
-                }),
-                hit,
+                });
+                Recent {
+                    hit,
+                    preview,
+                    recording_session,
+                }
             })
             .collect();
         let actions = read_actions(lib, &index);

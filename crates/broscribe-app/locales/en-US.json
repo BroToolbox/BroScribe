@@ -256,8 +256,12 @@
   "record.disk.low": "Disk space is too low: the recording is stopping and saving what it has.",
   "record.saving.queued": "Queued",
   "record.saving.transcribing": "Transcribing",
+  "record.saving.transcribing_ellipsis": "Transcribing…",
   "record.saving.transcribing_percent": "Transcribing · {percent}",
   "record.saving.retrying": "Waiting to finish saving",
+  "record.saving.retrying_ellipsis": "Retrying…",
+  "record.saving.couldnt_transcribe": "Couldn't transcribe",
+  "record.saving.discarding_ellipsis": "Discarding…",
   "record.saving.failed": "Couldn't save recording",
   "record.saving.automatic": "Saving automatically",
   "record.saving.in_duration": "Saving in {duration}",
@@ -931,5 +935,12 @@
   "activity.discard.item_transcript": "The live transcript and any draft transcript",
   "activity.discard.item_samples": "Voice samples from this recording",
   "activity.discard.item_people": "People you confirmed as participants, including ones added by name",
-  "activity.discard.item_frozen_audio": "The old audio stays on disk in {folder}."
+  "activity.discard.item_frozen_audio": "The old audio stays on disk in {folder}.",
+  "library.waiting.heading": "Waiting",
+  "library.waiting.see_activity": "See activity",
+  "library.waiting.stopped_early": "Stopped early",
+  "library.waiting.controls": "Recording controls",
+  "library.waiting.open_meeting": "Open meeting",
+  "library.waiting.load_more": "Load more",
+  "library.waiting.aria": "Recordings waiting to finish"
 }

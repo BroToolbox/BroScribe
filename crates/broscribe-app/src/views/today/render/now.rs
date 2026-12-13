@@ -190,6 +190,22 @@ impl TodayView {
                 SavingPhase::Queued => (Face::Waiting, None),
                 SavingPhase::Transcribing => (Face::Working, None),
                 SavingPhase::Retrying => (Face::Attention, None),
+                SavingPhase::LibraryBlocked { .. } if self.capture.saved_session_actions => (
+                    Face::Attention,
+                    Some(
+                        visor_action(
+                            format!("today-controls-{id}"),
+                            "Recording controls",
+                            false,
+                            cx,
+                            |_, window, cx| {
+                                window.dispatch_action(Box::new(ShowRecordingControls), cx)
+                            },
+                        )
+                        .into_any_element(),
+                    ),
+                ),
+                SavingPhase::LibraryBlocked { .. } => (Face::Attention, None),
                 SavingPhase::Failed { retry: true } if self.capture.saved_session_actions => (
                     Face::Failed,
                     Some(self.recording_button(

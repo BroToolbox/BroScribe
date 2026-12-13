@@ -245,8 +245,12 @@
   "record.disk.low": "Espace disque trop faible\u00a0: l’enregistrement s’arrête et sauvegarde ce qui a été capturé.",
   "record.saving.queued": "En file d’attente",
   "record.saving.transcribing": "Transcription",
+  "record.saving.transcribing_ellipsis": "Transcription…",
   "record.saving.transcribing_percent": "Transcription · {percent}",
   "record.saving.retrying": "En attente de fin d’enregistrement",
+  "record.saving.retrying_ellipsis": "Nouvelle tentative…",
+  "record.saving.couldnt_transcribe": "Impossible de transcrire",
+  "record.saving.discarding_ellipsis": "Suppression…",
   "record.saving.failed": "Impossible d’enregistrer la capture",
   "record.saving.automatic": "Sauvegarde automatique",
   "record.saving.in_duration": "Sauvegarde dans {duration}",
@@ -775,5 +779,12 @@
   "activity.discard.item_transcript": "La transcription en direct et tout brouillon de transcription",
   "activity.discard.item_samples": "Les échantillons vocaux de cet enregistrement",
   "activity.discard.item_people": "Les personnes confirmées comme participantes, y compris celles ajoutées par leur nom",
-  "activity.discard.item_frozen_audio": "L’ancien audio reste sur le disque dans {folder}."
+  "activity.discard.item_frozen_audio": "L’ancien audio reste sur le disque dans {folder}.",
+  "library.waiting.heading": "En attente",
+  "library.waiting.see_activity": "Voir l’activité",
+  "library.waiting.stopped_early": "Arrêté prématurément",
+  "library.waiting.controls": "Contrôles d’enregistrement",
+  "library.waiting.open_meeting": "Ouvrir la réunion",
+  "library.waiting.load_more": "Charger plus",
+  "library.waiting.aria": "Enregistrements en attente de finalisation"
 }

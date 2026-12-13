@@ -65,14 +65,22 @@ enum SavingPhase {
     Queued,
     Transcribing,
     Retrying,
+    LibraryBlocked { unknown: bool },
     Failed { retry: bool },
     Saved,
 }
 
 impl Capture {
-    fn read(daemon: &DaemonClient, agent: &AgentStartStatus, library: &Path) -> Self {
+    fn read(
+        daemon: &DaemonClient,
+        agent: &AgentStartStatus,
+        authorized: bool,
+        local_worker_job_running: bool,
+        locale: crate::i18n::Locale,
+    ) -> Self {
         use SavingPhase as Phase;
         use broscribe_ipc::StoppedRecordingState;
+        use broscribe_ipc::recording_words::{JOURNAL_LIBRARY_UNKNOWN, journal_library_issue};
 
         let model = &daemon.panel;
         let live = model.recording.as_ref().map(|recording| Live {
@@ -81,16 +89,19 @@ impl Capture {
             status: recording.status,
             auto_stop: recording.auto_stop.clone(),
         });
-        let issues_by_session: std::collections::HashMap<&str, &broscribe_ipc::JournalIssue> =
-            model
-                .journal_issues
-                .iter()
-                .map(|issue| (issue.session_id.as_str(), issue))
-                .collect();
-        let saving: Vec<_> = model
+        let issues_by_session: HashMap<&str, &broscribe_ipc::JournalIssue> = model
+            .journal_issues
+            .iter()
+            .map(|issue| (issue.session_id.as_str(), issue))
+            .collect();
+        let job_running = model.job_running || (authorized && local_worker_job_running);
+        let capture_active = model.recording.is_some();
+        let mut covered_sessions: HashSet<&str> = HashSet::new();
+        let mut saving: Vec<_> = model
             .stopped
             .iter()
             .filter_map(|recording| {
+                covered_sessions.insert(recording.session_id.as_str());
                 let issue = issues_by_session
                     .get(recording.session_id.as_str())
                     .copied();
@@ -106,6 +117,9 @@ impl Capture {
                                 panel::SaveFailure::Automatic { .. } => Phase::Retrying,
                                 panel::SaveFailure::Manual => Phase::Failed { retry: true },
                                 panel::SaveFailure::Repair => Phase::Failed { retry: false },
+                                panel::SaveFailure::LibraryBlocked { unknown } => {
+                                    Phase::LibraryBlocked { unknown }
+                                }
                             };
                             (
                                 phase,
@@ -117,6 +131,11 @@ impl Capture {
                             match recording.state {
                                 StoppedRecordingState::Queued { .. } => Phase::Queued,
                                 StoppedRecordingState::Running { .. } => Phase::Transcribing,
+                                StoppedRecordingState::Retrying {
+                                    attempts: 0,
+                                    error: None,
+                                    ..
+                                } => Phase::Queued,
                                 _ => return None,
                             },
                             None,
@@ -125,9 +144,23 @@ impl Capture {
                     };
                 let status = match phase {
                     Phase::Retrying => "Retrying".into(),
-                    Phase::Failed { retry: true } => panel::stopped_summary(&recording.state),
+                    Phase::LibraryBlocked { .. } => {
+                        crate::i18n::t_in(locale, crate::i18n::Key::ActivityBadgeAttention)
+                            .to_owned()
+                    }
+                    Phase::Failed { retry: true } => panel::stopped_summary_in(
+                        &recording.state,
+                        job_running,
+                        capture_active,
+                        locale,
+                    ),
                     Phase::Failed { retry: false } => "Couldn’t save recording".into(),
-                    _ => panel::stopped_summary(&recording.state),
+                    _ => panel::stopped_summary_in(
+                        &recording.state,
+                        job_running,
+                        capture_active,
+                        locale,
+                    ),
                 };
                 Some(Saving {
                     id: recording.session_id.clone(),
@@ -139,27 +172,61 @@ impl Capture {
                     meeting: None,
                 })
             })
-            .chain(model.saved.iter().filter_map(|recording| {
-                let meeting = broscribe_core::MeetingId::parse(&recording.meeting_id).ok()?;
-                let age = chrono::Utc::now().signed_duration_since(recording.saved_at);
-                if age >= broscribe_core::activity::RECENT_FOR {
-                    return None;
-                }
-                Some(Saving {
-                    id: recording.session_id.clone(),
-                    title: meeting_title(recording.title.as_deref()).into(),
-                    phase: Phase::Saved,
-                    status: "Saved".into(),
-                    detail: None,
-                    conflict_paths: None,
-                    meeting: Some(meeting),
-                })
-            }))
             .collect();
-        let saved_session_actions = saving
+        let saved_sessions: HashSet<&str> = model
+            .saved
             .iter()
-            .any(|row| matches!(row.phase, Phase::Failed { retry: true } | Phase::Saved))
-            && confirms_recording_library(daemon, library);
+            .map(|recording| recording.session_id.as_str())
+            .collect();
+        // Standalone Tier B journal_issues (not already listed in stopped/saved).
+        for issue in &model.journal_issues {
+            if issue.corrupt
+                || covered_sessions.contains(issue.session_id.as_str())
+                || saved_sessions.contains(issue.session_id.as_str())
+                || journal_library_issue(&issue.code).is_none()
+            {
+                continue;
+            }
+            let unknown = issue.code == JOURNAL_LIBRARY_UNKNOWN;
+            saving.push(Saving {
+                id: issue.session_id.clone(),
+                title: meeting_title(None).into(),
+                phase: Phase::LibraryBlocked { unknown },
+                status: crate::i18n::t_in(locale, crate::i18n::Key::ActivityBadgeAttention)
+                    .to_owned(),
+                detail: Some(panel::save_failure_text(
+                    panel::SaveFailure::LibraryBlocked { unknown },
+                    None,
+                )),
+                conflict_paths: None,
+                meeting: None,
+            });
+        }
+        saving.extend(model.saved.iter().filter_map(|recording| {
+            let meeting = broscribe_core::MeetingId::parse(&recording.meeting_id).ok()?;
+            let age = chrono::Utc::now().signed_duration_since(recording.saved_at);
+            if age >= broscribe_core::activity::RECENT_FOR {
+                return None;
+            }
+            Some(Saving {
+                id: recording.session_id.clone(),
+                title: meeting_title(recording.title.as_deref()).into(),
+                phase: Phase::Saved,
+                status: "Saved".into(),
+                detail: None,
+                conflict_paths: None,
+                meeting: Some(meeting),
+            })
+        }));
+        let saved_session_actions = authorized
+            && daemon.connected
+            && daemon.panel.missed_updates.is_none()
+            && saving.iter().any(|row| {
+                matches!(
+                    row.phase,
+                    Phase::Failed { retry: true } | Phase::Saved | Phase::LibraryBlocked { .. }
+                )
+            });
         Self {
             connected: daemon.connected,
             start_pending: daemon.record_start_pending(),
@@ -238,6 +305,8 @@ pub(crate) struct TodayView {
     notifications: Option<Entity<NotificationHost>>,
     updates: Entity<UpdateNotices>,
     capture: Capture,
+    today_activity: crate::views::activity::TodayActivitySnapshot,
+    local_worker_job_running: bool,
     update: UpdateMenu,
     review_count: Option<usize>,
     review_error: Option<String>,
@@ -272,21 +341,27 @@ impl TodayView {
         let agent = state.read(cx).agent_starter();
         let notifications = state.read(cx).notifications();
         let updates = UpdateNotices::global(cx);
+        let today_activity = crate::views::activity::today_activity_snapshot(state.read(cx), cx);
+        let local_worker_job_running = Self::local_worker_running(state.read(cx));
         let mut subscriptions = vec![
             cx.observe(&activity, |view: &mut Self, _, cx| {
-                if view.active {
-                    cx.notify();
-                }
+                view.sync_activity(cx);
             }),
-            cx.observe(&state, |view: &mut Self, _, cx| view.sync_library(cx)),
+            cx.observe(&state, |view: &mut Self, _, cx| {
+                view.sync_local_worker(cx);
+                view.sync_activity(cx);
+                view.sync_library(cx);
+            }),
             cx.observe(&updates, |view: &mut Self, _, cx| view.sync_capture(cx)),
         ];
         if let Some(daemon) = &daemon {
-            subscriptions.push(cx.observe(daemon, |view: &mut Self, _, cx| view.sync_capture(cx)));
+            subscriptions.push(cx.observe(daemon, |view: &mut Self, _, cx| {
+                view.sync_activity(cx);
+            }));
             // A state that changes only the reported library doesn't change the panel.
             subscriptions.push(cx.subscribe(daemon, |view: &mut Self, _, event, cx| {
                 if matches!(event, DaemonEvent::Received(Event::State(_))) {
-                    view.sync_capture(cx);
+                    view.sync_activity(cx);
                 }
             }));
         }
@@ -309,6 +384,8 @@ impl TodayView {
             notifications,
             updates,
             capture: Capture::default(),
+            today_activity,
+            local_worker_job_running,
             update: UpdateMenu::default(),
             review_count: None,
             review_error: None,
@@ -357,6 +434,8 @@ impl TodayView {
             self.calendar_read = None;
             return;
         }
+        self.sync_local_worker(cx);
+        self.sync_activity(cx);
         self.sync_library(cx);
         self.sync_capture(cx);
         self.sync_grace(cx);
@@ -419,6 +498,33 @@ impl TodayView {
         ))
     }
 
+    fn local_worker_running(state: &AppState) -> bool {
+        state
+            .jobs()
+            .active
+            .iter()
+            .any(|job| job.source == crate::jobs::JobSource::LocalWorker)
+    }
+
+    fn sync_local_worker(&mut self, cx: &mut Context<Self>) {
+        let running = Self::local_worker_running(self.state.read(cx));
+        if self.local_worker_job_running != running {
+            self.local_worker_job_running = running;
+            self.sync_capture(cx);
+        }
+    }
+
+    fn sync_activity(&mut self, cx: &mut Context<Self>) {
+        let next = crate::views::activity::today_activity_snapshot(self.state.read(cx), cx);
+        if next != self.today_activity {
+            self.today_activity = next;
+            if self.active {
+                cx.notify();
+            }
+        }
+        self.sync_capture(cx);
+    }
+
     fn sync_capture(&mut self, cx: &mut Context<Self>) {
         if !self.active {
             return;
@@ -427,11 +533,25 @@ impl TodayView {
             .agent
             .as_ref()
             .map_or(&AgentStartStatus::Idle, |agent| agent.read(cx).status());
+        let authorized = self
+            .state
+            .read(cx)
+            .activity()
+            .read(cx)
+            .daemon_activity()
+            .is_some();
+        let locale = crate::i18n::locale(cx);
         let capture = self
             .daemon
             .as_ref()
             .map_or_else(Capture::default, |daemon| {
-                Capture::read(daemon.read(cx), agent, self.state.read(cx).library().root())
+                Capture::read(
+                    daemon.read(cx),
+                    agent,
+                    authorized,
+                    self.local_worker_job_running,
+                    locale,
+                )
             });
         let reconnected = capture.connected && !self.capture.connected;
         if !capture.connected && self.capture.connected {
@@ -686,10 +806,14 @@ impl TodayView {
                 panel::auto_stop_call(&id, stop, false, None)
             }
             RecordingCommand::Retry => {
+                let authorized =
+                    confirms_recording_library(daemon, self.state.read(cx).library().root());
                 let capture = Capture::read(
                     daemon,
                     &AgentStartStatus::Idle,
-                    self.state.read(cx).library().root(),
+                    authorized,
+                    self.local_worker_job_running,
+                    crate::i18n::locale(cx),
                 );
                 if !capture.saved_session_actions
                     || !capture.saving.iter().any(|row| {
@@ -739,10 +863,13 @@ impl TodayView {
         let Some(daemon) = self.daemon.as_ref().map(|daemon| daemon.read(cx)) else {
             return;
         };
+        let authorized = confirms_recording_library(daemon, self.state.read(cx).library().root());
         let capture = Capture::read(
             daemon,
             &AgentStartStatus::Idle,
-            self.state.read(cx).library().root(),
+            authorized,
+            self.local_worker_job_running,
+            crate::i18n::locale(cx),
         );
         if capture.saved_session_actions
             && capture

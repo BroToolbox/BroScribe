@@ -230,12 +230,22 @@ impl RecordingPanel {
                 }
             }),
             cx.observe_in(&state, window, |this, _, window, cx| {
-                let config = this.state.read(cx).config();
+                let state = this.state.read(cx);
+                let config = state.config();
                 let reminder = config.consent_reminder;
                 let excluded = config.app.hide_controls_from_screen_sharing;
+                let local_job_running = Self::local_worker_running(state);
                 this.sync_live_reviews(cx);
+                let mut notify = false;
                 if this.consent_reminder != reminder {
                     this.consent_reminder = reminder;
+                    notify = true;
+                }
+                if this.local_worker_job_running != local_job_running {
+                    this.local_worker_job_running = local_job_running;
+                    notify = true;
+                }
+                if notify {
                     cx.notify();
                 }
                 if this.exclusion_setting != excluded {
@@ -284,6 +294,7 @@ impl RecordingPanel {
             let meters = daemon.read(cx).meters().clone();
             cx.new(|cx| CompactLiveMeters::new(meters, cx))
         };
+        let local_worker_job_running = Self::local_worker_running(state.read(cx));
         let mut this = Self {
             tab: RecordingPanelTab::default(),
             compact: false,
@@ -339,6 +350,7 @@ impl RecordingPanel {
             delete: None,
             library_match: None,
             library_match_revision: 0,
+            local_worker_job_running,
             live_naming: None,
             dock_target: dock::DockTarget::SpeakingNow,
             dock_order: (None, Vec::new()),
@@ -411,6 +423,29 @@ impl RecordingPanel {
         this.daemon_changed(window, cx);
         this.sync_transcript(cx);
         this
+    }
+
+    fn local_worker_running(state: &AppState) -> bool {
+        state
+            .jobs()
+            .active
+            .iter()
+            .any(|job| job.source == crate::jobs::JobSource::LocalWorker)
+    }
+
+    pub(super) fn any_job_running(&self, cx: &App) -> bool {
+        if self.model(cx).job_running {
+            return true;
+        }
+        let same_library = self.library_match.is_some()
+            || self
+                .state
+                .read(cx)
+                .activity()
+                .read(cx)
+                .daemon_activity()
+                .is_some();
+        same_library && self.local_worker_job_running
     }
 
     pub(super) fn model<'a>(&self, cx: &'a App) -> &'a PanelModel {
@@ -1857,17 +1892,22 @@ impl RecordingPanel {
         );
     }
 
-    fn can_resolve_journal(&self, session: &str, cx: &App) -> bool {
+    pub(super) fn can_resolve_journal_issue(&self, session: &str, cx: &App) -> bool {
         let model = self.model(cx);
         let daemon = self.daemon.read(cx);
         daemon.connected
             && daemon.reported_library().is_some()
             && model.active_session().is_none()
-            && model
+            && !self.pending(Control::ResolveJournal, Some(session))
+    }
+
+    fn can_resolve_journal(&self, session: &str, cx: &App) -> bool {
+        self.can_resolve_journal_issue(session, cx)
+            && self
+                .model(cx)
                 .journal_issues
                 .iter()
                 .any(|issue| issue.session_id == session && issue.code == JOURNAL_LIBRARY_UNKNOWN)
-            && !self.pending(Control::ResolveJournal, Some(session))
     }
 
     fn present_journal_resolution(
@@ -2857,13 +2897,29 @@ impl RecordingPanel {
             return false;
         }
         let model = &daemon.panel;
-        model.recording.as_ref().is_some_and(|r| {
+        if model.recording.as_ref().is_some_and(|r| {
             r.status == RecordingStatus::Recording
                 || r.auto_stop.as_ref().is_some_and(|a| a.pending.is_some())
-        }) || model
-            .stopped
-            .iter()
-            .any(|s| matches!(s.state, StoppedRecordingState::Retrying { .. }))
+        }) {
+            return true;
+        }
+        let issues_by_session: std::collections::HashMap<&str, &broscribe_ipc::JournalIssue> =
+            model
+                .journal_issues
+                .iter()
+                .map(|issue| (issue.session_id.as_str(), issue))
+                .collect();
+        model.stopped.iter().any(|s| {
+            matches!(s.state, StoppedRecordingState::Retrying { .. })
+                && !is_recovery_placeholder(&s.state)
+                && !matches!(
+                    save_failure(
+                        &s.state,
+                        issues_by_session.get(s.session_id.as_str()).copied()
+                    ),
+                    Some(SaveFailure::LibraryBlocked { .. } | SaveFailure::Repair)
+                )
+        })
     }
 
     /// Starts the once-a-second redraw when something counts, and stops it
