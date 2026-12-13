@@ -112,12 +112,10 @@ fn enrich_missing_model_names(snap: &mut ActivitySnapshot, data_dir: &Path) {
         };
         let specific = format!("{display_name} isn't installed.");
         for generic in GENERIC_CAUSES {
-            if let Some(rest) = item.progress.words.strip_prefix(generic) {
-                item.progress.words = format!("{specific}{rest}");
+            if item.progress.words.contains(generic) {
+                item.progress.words = item.progress.words.replacen(generic, &specific, 1);
                 if let Some(details) = snap.job_details.get_mut(&item.id) {
-                    let old_line = format!("Cause: {generic}");
-                    let new_line = format!("Cause: {specific}");
-                    details.text = details.text.replacen(&old_line, &new_line, 1);
+                    details.text = details.text.replacen(generic, &specific, 1);
                 }
                 break;
             }
@@ -470,41 +468,133 @@ mod tests {
     #[test]
     fn p3a_watch_json_dedup_ignores_non_serialized_copy_meta_changes() {
         use broscribe_core::activity::{
-            ActivityCopyMeta, ActivityItem, ActivityKind, ActivityProgress, ActivityState,
+            ActivityCopyMeta, ActivityItem, ActivityKind, ActivityProgress, ActivitySnapshot,
+            ActivityState,
+        };
+        use std::cell::Cell;
+
+        let temp = tempfile::tempdir().unwrap();
+        let lib = Library::open(temp.path()).unwrap();
+        let watcher = FakeLibraryWatcher::default();
+
+        let fixed_now = now();
+        let make_snap = |rank: usize, state: ActivityState, words: &str| ActivitySnapshot {
+            items: vec![ActivityItem {
+                id: "j-001".into(),
+                kind: ActivityKind::Import,
+                label: "Importing synthetic.wav".into(),
+                meeting: None,
+                target: None,
+                state,
+                confirmation: None,
+                progress: ActivityProgress {
+                    fraction: None,
+                    words: words.into(),
+                },
+                started_at: fixed_now,
+                failure_attempt: None,
+                needs_model: false,
+                holds_only_copy: false,
+                actions: Vec::new(),
+                expires_at: None,
+                related_meetings: Vec::new(),
+                import_path: None,
+                session_id: None,
+                missing_model_id: None,
+                copy_meta: Some(ActivityCopyMeta {
+                    local_runnable_rank: Some(rank),
+                    ..Default::default()
+                }),
+            }],
+            next_lease_check: None,
+            cleanup_details: Default::default(),
+            generation_failures: Default::default(),
+            job_details: Default::default(),
+            suppressed_failures: Default::default(),
+            suppressed_import_paths: Default::default(),
+            queue_unreadable: false,
+            unreadable_job_ids: Default::default(),
+            session_meetings: Default::default(),
         };
 
-        let mut first = ActivityItem {
-            id: "j-001".into(),
-            kind: ActivityKind::Import,
-            label: "Importing synthetic.wav".into(),
-            meeting: None,
-            target: None,
-            state: ActivityState::Queued,
-            confirmation: None,
-            progress: ActivityProgress {
-                fraction: None,
-                words: "Waiting · 1 job ahead".into(),
-            },
-            started_at: now(),
-            failure_attempt: None,
-            needs_model: false,
-            holds_only_copy: false,
-            actions: Vec::new(),
-            expires_at: None,
-            related_meetings: Vec::new(),
-            import_path: None,
-            session_id: None,
-            missing_model_id: None,
-            copy_meta: Some(ActivityCopyMeta {
-                local_runnable_rank: Some(1),
-                ..Default::default()
-            }),
+        struct Driver<'a> {
+            lib: &'a Library,
+            watcher: &'a FakeLibraryWatcher,
+            bytes: Vec<u8>,
+            flushes: usize,
+        }
+        impl Write for Driver<'_> {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.bytes.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.flushes += 1;
+                if self.flushes == 1 {
+                    // Trigger two sequential refreshes:
+                    // - call 2 changes ONLY #[serde(skip)] copy_meta (must be deduped)
+                    // - call 3 changes state to Running (must emit line 2)
+                    assert_eq!(
+                        self.watcher
+                            .trigger(self.lib.root(), vec![self.lib.root().join(".queue")]),
+                        1
+                    );
+                    Ok(())
+                } else {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "reader closed",
+                    ))
+                }
+            }
+        }
+
+        let reads = Cell::new(0usize);
+        let mut out = Driver {
+            lib: &lib,
+            watcher: &watcher,
+            bytes: Vec::new(),
+            flushes: 0,
         };
-        let rendered_1 = serde_json::to_string(&serde_json::json!({ "items": [&first] })).unwrap();
-        // Changing #[serde(skip)] copy_meta mutates PartialEq but NOT JSON output.
-        first.copy_meta.as_mut().unwrap().local_runnable_rank = Some(0);
-        let rendered_2 = serde_json::to_string(&serde_json::json!({ "items": [&first] })).unwrap();
-        assert_eq!(rendered_1, rendered_2);
+        watch_items(
+            &lib,
+            &watcher,
+            || {
+                let n = reads.get() + 1;
+                reads.set(n);
+                match n {
+                    1 => Ok(make_snap(2, ActivityState::Queued, "Waiting")),
+                    2 => {
+                        // Only non-serialized copy_meta changed; schedule a third
+                        // wakeup so watch_items observes the real change next.
+                        assert_eq!(
+                            watcher.trigger(lib.root(), vec![lib.root().join(".queue")]),
+                            1
+                        );
+                        Ok(make_snap(0, ActivityState::Queued, "Waiting"))
+                    }
+                    _ => Ok(make_snap(0, ActivityState::Running, "Importing")),
+                }
+            },
+            true,
+            &mut out,
+            "broscribe",
+        )
+        .unwrap();
+
+        let lines: Vec<serde_json::Value> = String::from_utf8(out.bytes)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(reads.get(), 3, "all three snapshots must be evaluated");
+        assert_eq!(
+            lines.len(),
+            2,
+            "copy_meta-only change must NOT emit a duplicate JSON line"
+        );
+        assert_eq!(lines[0]["items"][0]["state"], "queued");
+        assert_eq!(lines[1]["items"][0]["state"], "running");
     }
 
     #[test]
@@ -527,30 +617,57 @@ mod tests {
         let display_name = entry.display_name.as_deref().unwrap().trim();
 
         let mut snap = ActivitySnapshot {
-            items: vec![ActivityItem {
-                id: "j-model".into(),
-                kind: ActivityKind::Transcription,
-                label: "Transcription failed".into(),
-                meeting: None,
-                target: None,
-                state: ActivityState::Failed,
-                confirmation: None,
-                progress: ActivityProgress {
-                    fraction: None,
-                    words: "A speech model it needs isn't installed.".into(),
+            items: vec![
+                ActivityItem {
+                    id: "j-model".into(),
+                    kind: ActivityKind::Transcription,
+                    label: "Transcription failed".into(),
+                    meeting: None,
+                    target: None,
+                    state: ActivityState::Failed,
+                    confirmation: None,
+                    progress: ActivityProgress {
+                        fraction: None,
+                        words: "A speech model it needs isn't installed.".into(),
+                    },
+                    started_at: now(),
+                    failure_attempt: Some("queue:1".into()),
+                    needs_model: true,
+                    holds_only_copy: false,
+                    actions: Vec::new(),
+                    expires_at: None,
+                    related_meetings: Vec::new(),
+                    import_path: None,
+                    session_id: None,
+                    missing_model_id: Some(entry.id.clone()),
+                    copy_meta: None,
                 },
-                started_at: now(),
-                failure_attempt: Some("queue:1".into()),
-                needs_model: true,
-                holds_only_copy: false,
-                actions: Vec::new(),
-                expires_at: None,
-                related_meetings: Vec::new(),
-                import_path: None,
-                session_id: None,
-                missing_model_id: Some(entry.id.clone()),
-                copy_meta: None,
-            }],
+                ActivityItem {
+                    id: "j-model-prefixed".into(),
+                    kind: ActivityKind::Transcription,
+                    label: "Saving".into(),
+                    meeting: None,
+                    target: None,
+                    state: ActivityState::Queued,
+                    confirmation: None,
+                    progress: ActivityProgress {
+                        fraction: None,
+                        words: "Retrying (attempt 2) · A speech model it needs isn't installed."
+                            .into(),
+                    },
+                    started_at: now(),
+                    failure_attempt: None,
+                    needs_model: true,
+                    holds_only_copy: false,
+                    actions: Vec::new(),
+                    expires_at: None,
+                    related_meetings: Vec::new(),
+                    import_path: None,
+                    session_id: None,
+                    missing_model_id: Some(entry.id.clone()),
+                    copy_meta: None,
+                },
+            ],
             next_lease_check: None,
             cleanup_details: Default::default(),
             generation_failures: Default::default(),
@@ -575,6 +692,10 @@ mod tests {
         assert_eq!(
             snap.items[0].progress.words,
             format!("{display_name} isn't installed.")
+        );
+        assert_eq!(
+            snap.items[1].progress.words,
+            format!("Retrying (attempt 2) · {display_name} isn't installed.")
         );
         assert!(
             snap.job_details["j-model"]

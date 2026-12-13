@@ -596,13 +596,6 @@ impl JobsStatus {
         }
     }
 
-    pub fn clear_retired_failures(&mut self) {
-        self.retired_failure_attempts.clear();
-        self.retired_attempt_order.clear();
-        self.retired_untokened_failures.clear();
-        self.retired_untokened_order.clear();
-    }
-
     fn is_retired_untokened_failure(
         &self,
         job_id: &str,
@@ -726,11 +719,26 @@ impl JobsStatus {
                     .kind
                     .as_deref()
                     .or_else(|| previous.as_ref().and_then(|p| p.kind.as_deref()));
+                let done_meeting = ev
+                    .meeting_id
+                    .as_ref()
+                    .or_else(|| previous.as_ref().and_then(|p| p.meeting_id.as_ref()));
                 self.recent_failures.retain(|f| {
-                    f.job_id != job_id
-                        && !(done_kind == Some(broscribe_core::queue::RECORD_FINAL_KIND)
-                            && f.kind.as_deref()
-                                == Some(broscribe_core::queue::RECORD_PROVISIONAL_KIND))
+                    if f.source != source {
+                        return true;
+                    }
+                    if f.job_id == job_id {
+                        return false;
+                    }
+                    if done_kind == Some(broscribe_core::queue::RECORD_FINAL_KIND)
+                        && f.kind.as_deref() == Some(broscribe_core::queue::RECORD_PROVISIONAL_KIND)
+                        && (done_meeting.is_none()
+                            || f.meeting_id.is_none()
+                            || done_meeting == f.meeting_id.as_ref())
+                    {
+                        return false;
+                    }
+                    true
                 });
                 ApplyOutcome::Changed
             }
@@ -4517,5 +4525,144 @@ exit 3
             .await
             .unwrap();
         assert_eq!(result["received"], "synthetic-secret");
+    }
+
+    #[test]
+    fn p3a_job_done_scopes_failure_cleanup_by_source_and_meeting() {
+        let mut status = JobsStatus::default();
+        let m1 = broscribe_core::MeetingId::parse("m-001001").unwrap();
+        let m2 = broscribe_core::MeetingId::parse("m-001002").unwrap();
+
+        // LocalWorker failure on j-shared and provisional failures on m1 and m2.
+        status.apply(
+            ProgressEvent {
+                event: ProgressEventKind::JobFailed,
+                job_id: Some("j-shared".into()),
+                kind: Some("enrich".into()),
+                meeting_id: Some(m1.clone()),
+                failure_attempt: Some("queue:1".into()),
+                fraction: None,
+                message: Some("local error".into()),
+            },
+            JobSource::LocalWorker,
+        );
+        status.apply(
+            ProgressEvent {
+                event: ProgressEventKind::JobFailed,
+                job_id: Some("j-prov-m1".into()),
+                kind: Some(broscribe_core::queue::RECORD_PROVISIONAL_KIND.into()),
+                meeting_id: Some(m1.clone()),
+                failure_attempt: Some("queue:1".into()),
+                fraction: None,
+                message: Some("draft 1 failed".into()),
+            },
+            JobSource::Daemon,
+        );
+        status.apply(
+            ProgressEvent {
+                event: ProgressEventKind::JobFailed,
+                job_id: Some("j-prov-m2".into()),
+                kind: Some(broscribe_core::queue::RECORD_PROVISIONAL_KIND.into()),
+                meeting_id: Some(m2.clone()),
+                failure_attempt: Some("queue:1".into()),
+                fraction: None,
+                message: Some("draft 2 failed".into()),
+            },
+            JobSource::Daemon,
+        );
+
+        // Daemon JobDone for j-shared must NOT clear LocalWorker failure on j-shared.
+        status.apply(
+            ProgressEvent {
+                event: ProgressEventKind::JobDone,
+                job_id: Some("j-shared".into()),
+                kind: Some("enrich".into()),
+                meeting_id: Some(m1.clone()),
+                failure_attempt: None,
+                fraction: Some(1.0),
+                message: None,
+            },
+            JobSource::Daemon,
+        );
+        assert!(
+            status
+                .recent_failures
+                .iter()
+                .any(|f| f.job_id == "j-shared" && f.source == JobSource::LocalWorker)
+        );
+
+        // Daemon RECORD_FINAL_KIND JobDone for m1 clears j-prov-m1 but preserves j-prov-m2!
+        status.apply(
+            ProgressEvent {
+                event: ProgressEventKind::JobDone,
+                job_id: Some("j-final-m1".into()),
+                kind: Some(broscribe_core::queue::RECORD_FINAL_KIND.into()),
+                meeting_id: Some(m1),
+                failure_attempt: None,
+                fraction: Some(1.0),
+                message: None,
+            },
+            JobSource::Daemon,
+        );
+        assert!(
+            !status
+                .recent_failures
+                .iter()
+                .any(|f| f.job_id == "j-prov-m1")
+        );
+        assert!(
+            status
+                .recent_failures
+                .iter()
+                .any(|f| f.job_id == "j-prov-m2")
+        );
+    }
+
+    #[test]
+    fn p3a_untokened_replay_returns_reconcile_only_and_preserves_newer_active_job() {
+        let mut status = JobsStatus::default();
+        // Retire an untokened failure signature for j-retry.
+        status.retire_untokened_failure(
+            "j-retry",
+            Some("enrich".into()),
+            Some("transient".into()),
+            None,
+        );
+        // Newer attempt is running in active.
+        assert_eq!(
+            status.apply(
+                ProgressEvent {
+                    event: ProgressEventKind::JobStarted,
+                    job_id: Some("j-retry".into()),
+                    kind: Some("enrich".into()),
+                    meeting_id: None,
+                    failure_attempt: None,
+                    fraction: Some(0.25),
+                    message: Some("running attempt 2".into()),
+                },
+                JobSource::Daemon,
+            ),
+            ApplyOutcome::Changed
+        );
+        // Late untokened replay matching the retired signature returns ReconcileOnly,
+        // does NOT remove the newer active job, and does NOT push to recent_failures.
+        assert_eq!(
+            status.apply(
+                ProgressEvent {
+                    event: ProgressEventKind::JobFailed,
+                    job_id: Some("j-retry".into()),
+                    kind: Some("enrich".into()),
+                    meeting_id: None,
+                    failure_attempt: None,
+                    fraction: None,
+                    message: Some("transient".into()),
+                },
+                JobSource::Daemon,
+            ),
+            ApplyOutcome::ReconcileOnly
+        );
+        assert_eq!(status.active.len(), 1);
+        assert_eq!(status.active[0].job_id, "j-retry");
+        assert!(status.recent_failures.is_empty());
     }
 }

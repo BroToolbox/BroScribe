@@ -340,6 +340,7 @@ impl CommandReceipt {
 
 pub struct ActivityFeed {
     queue: Vec<ActivityItem>,
+    queue_ids: HashSet<String>,
     cleanup_details: HashMap<String, CleanupDetails>,
     extra_cleanup_details: HashMap<String, String>,
     extra_cleanup_folders: HashMap<String, PathBuf>,
@@ -392,6 +393,7 @@ impl ActivityFeed {
     pub(crate) fn new(failure_seq: Arc<AtomicU64>) -> Self {
         Self {
             queue: Vec::new(),
+            queue_ids: HashSet::new(),
             cleanup_details: HashMap::new(),
             extra_cleanup_details: HashMap::new(),
             extra_cleanup_folders: HashMap::new(),
@@ -511,7 +513,7 @@ impl ActivityFeed {
     }
 
     pub(crate) fn is_queue_item(&self, id: &str) -> bool {
-        self.queue.iter().any(|item| item.id == id)
+        self.queue_ids.contains(id)
     }
 
     pub(crate) fn job_failure_details(&self, id: &str) -> Option<&JobFailureDetails> {
@@ -852,6 +854,23 @@ impl ActivityFeed {
         }
     }
 
+    fn resolve_authority_sync(
+        &mut self,
+        pending: PendingDaemonState,
+        matches_open: bool,
+        library: &Library,
+        cx: &mut Context<Self>,
+    ) {
+        self.reported_authority_gen = self.reported_authority_gen.wrapping_add(1);
+        self.authority_task = None;
+        self.pending_daemon_state = None;
+        self.authority = CachedLibraryAuthority::Resolved {
+            reported: pending.library.clone(),
+            matches_open,
+        };
+        self.apply_authorized_daemon_state(pending, matches_open, library, cx);
+    }
+
     fn resolve_daemon_authority(
         &mut self,
         pending: PendingDaemonState,
@@ -865,6 +884,11 @@ impl ActivityFeed {
             && reported == &pending.library
         {
             let matches_open = *matches_open;
+            if self.authority_task.is_some() || self.pending_daemon_state.is_some() {
+                self.reported_authority_gen = self.reported_authority_gen.wrapping_add(1);
+                self.authority_task = None;
+                self.pending_daemon_state = None;
+            }
             self.apply_authorized_daemon_state(pending, matches_open, library, cx);
             return;
         }
@@ -873,11 +897,7 @@ impl ActivityFeed {
                 self.pending_daemon_state = Some(pending);
             }
             OpenCanonical::Resolved(None) => {
-                self.authority = CachedLibraryAuthority::Resolved {
-                    reported: pending.library.clone(),
-                    matches_open: false,
-                };
-                self.apply_authorized_daemon_state(pending, false, library, cx);
+                self.resolve_authority_sync(pending, false, library, cx);
             }
             OpenCanonical::Resolved(Some(open_canon)) => {
                 let open_canon = open_canon.clone();
@@ -885,20 +905,12 @@ impl ActivityFeed {
                 if !reported_path.is_absolute()
                     || pending.library.contains(char::REPLACEMENT_CHARACTER)
                 {
-                    self.authority = CachedLibraryAuthority::Resolved {
-                        reported: pending.library.clone(),
-                        matches_open: false,
-                    };
-                    self.apply_authorized_daemon_state(pending, false, library, cx);
+                    self.resolve_authority_sync(pending, false, library, cx);
                     return;
                 }
                 if reported_path == open_canon.as_path() {
                     // Fast path: zero async hop, zero UI-thread filesystem I/O (K36).
-                    self.authority = CachedLibraryAuthority::Resolved {
-                        reported: pending.library.clone(),
-                        matches_open: true,
-                    };
-                    self.apply_authorized_daemon_state(pending, true, library, cx);
+                    self.resolve_authority_sync(pending, true, library, cx);
                     return;
                 }
                 self.reported_authority_gen = self.reported_authority_gen.wrapping_add(1);
@@ -1372,6 +1384,7 @@ impl ActivityFeed {
                     .or_insert_with(|| folder.clone());
             }
         }
+        self.queue_ids = self.queue.iter().map(|item| item.id.clone()).collect();
         let mut rows: Vec<_> = self
             .queue
             .iter()
@@ -2256,5 +2269,259 @@ mod tests {
             s.refresh_all(cx);
         });
         cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn p3a_authority_sync_fast_path_cancels_stale_async_canonicalization(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::state::{AppState, AppStateInit};
+        use broscribe_core::config::Config;
+        use broscribe_core::maintenance::ModeLease;
+        use broscribe_ipc::Event;
+        use broscribe_platform::ResolvedPaths;
+        use gpui::AppContext as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let lib_dir = dir.path().join("lib");
+        let foreign_dir = dir.path().join("other-lib");
+        std::fs::create_dir_all(&foreign_dir).unwrap();
+        let lib = Library::open(&lib_dir).unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let paths = ResolvedPaths {
+            data_dir: data_dir.clone(),
+            cache_dir: dir.path().join("cache"),
+            default_library_dir: lib_dir.clone(),
+            data_dir_overridden: true,
+            data_dir_from_env: None,
+            library_from_env: None,
+        };
+        let init = AppStateInit::new(
+            paths,
+            Config::default(),
+            lib.clone(),
+            PathBuf::from("/bin/true"),
+            Arc::new(ModeLease::acquire(&data_dir, ModeLease::DEFAULT_WAIT).unwrap()),
+        )
+        .unwrap();
+        let state = cx.new(|cx| AppState::new(init, cx));
+        let feed = state.read_with(cx, |s, _| s.activity().clone());
+        let daemon = cx.update(|cx| {
+            DaemonClient::detached(
+                Arc::new(crate::daemon::SocketTransport::new(data_dir.clone())),
+                cx,
+            )
+        });
+        feed.update(cx, |feed, cx| {
+            feed.observe_daemon(&daemon, lib.clone(), cx);
+        });
+        cx.run_until_parked();
+
+        let open_canon = lib.root().canonicalize().unwrap();
+        let make_state = |reported: &Path| -> broscribe_ipc::DaemonState {
+            serde_json::from_value(serde_json::json!({
+                "pid": 1,
+                "version": "synthetic",
+                "protocol": broscribe_ipc::PROTOCOL_VERSION,
+                "library": reported,
+                "recording": null,
+                "jobs": { "running": null, "waiting": 0, "deferred": 0 },
+                "preview": { "state": "off" },
+            }))
+            .unwrap()
+        };
+
+        // First: trigger async canonicalization path with a non-matching foreign path.
+        daemon.update(cx, |d, cx| {
+            d.received(Event::State(Box::new(make_state(&foreign_dir))), cx);
+        });
+        // Immediately before background canonicalize completes, deliver a newer snapshot
+        // matching open_canon synchronously via the fast path.
+        daemon.update(cx, |d, cx| {
+            d.received(Event::State(Box::new(make_state(&open_canon))), cx);
+        });
+        cx.run_until_parked();
+
+        // The older async canonicalization must NOT overwrite the newer fast-path authority.
+        feed.read_with(cx, |feed, _| {
+            assert!(
+                feed.daemon_activity().is_some(),
+                "newer synchronous canonical authority must survive older async canonicalize"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn p3a_reconcile_branch1_preserves_untokened_and_in_flight_seq_fence(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::jobs::{JobSource, ProgressEvent, ProgressEventKind};
+        use crate::state::{AppState, AppStateInit};
+        use broscribe_core::activity::{
+            ActivityItem, ActivityKind, ActivityProgress, ActivitySnapshot, ActivityState,
+        };
+        use broscribe_core::config::Config;
+        use broscribe_core::maintenance::ModeLease;
+        use broscribe_platform::ResolvedPaths;
+        use gpui::AppContext as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open(dir.path().join("lib")).unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let paths = ResolvedPaths {
+            data_dir: data_dir.clone(),
+            cache_dir: dir.path().join("cache"),
+            default_library_dir: dir.path().join("lib"),
+            data_dir_overridden: true,
+            data_dir_from_env: None,
+            library_from_env: None,
+        };
+        let init = AppStateInit::new(
+            paths,
+            Config::default(),
+            lib,
+            PathBuf::from("/bin/true"),
+            Arc::new(ModeLease::acquire(&data_dir, ModeLease::DEFAULT_WAIT).unwrap()),
+        )
+        .unwrap();
+        let state = cx.new(|cx| AppState::new(init, cx));
+
+        state.update(cx, |s, _| {
+            // 1. Untokened failure arrives and is recorded in recent_failures.
+            s.jobs_mut().apply(
+                ProgressEvent {
+                    event: ProgressEventKind::JobFailed,
+                    job_id: Some("j-branch1".into()),
+                    kind: Some("enrich".into()),
+                    meeting_id: None,
+                    failure_attempt: None,
+                    fraction: None,
+                    message: Some("transient".into()),
+                },
+                JobSource::LocalWorker,
+            );
+            let read_start_seq = s.jobs().latest_failure_seq();
+
+            // 2. A newer tokenized failure for another job arrives AFTER read_start_seq
+            // (in-flight during snapshot read).
+            s.jobs_mut().apply(
+                ProgressEvent {
+                    event: ProgressEventKind::JobFailed,
+                    job_id: Some("j-inflight".into()),
+                    kind: Some("enrich".into()),
+                    meeting_id: None,
+                    failure_attempt: Some("queue:9".into()),
+                    fraction: None,
+                    message: Some("newer failure".into()),
+                },
+                JobSource::LocalWorker,
+            );
+
+            // Snapshot shows j-branch1 as Failed(queue:1) and j-inflight as Queued (stale).
+            let snap = ActivitySnapshot {
+                items: vec![
+                    ActivityItem {
+                        id: "j-branch1".into(),
+                        kind: ActivityKind::Summary,
+                        label: "Summary failed".into(),
+                        meeting: None,
+                        target: None,
+                        state: ActivityState::Failed,
+                        confirmation: None,
+                        progress: ActivityProgress {
+                            fraction: None,
+                            words: "Failed".into(),
+                        },
+                        started_at: broscribe_core::schema::now(),
+                        failure_attempt: Some("queue:1".into()),
+                        needs_model: false,
+                        holds_only_copy: false,
+                        actions: Vec::new(),
+                        expires_at: None,
+                        related_meetings: Vec::new(),
+                        import_path: None,
+                        session_id: None,
+                        missing_model_id: None,
+                        copy_meta: None,
+                    },
+                    ActivityItem {
+                        id: "j-inflight".into(),
+                        kind: ActivityKind::Summary,
+                        label: "Summarizing".into(),
+                        meeting: None,
+                        target: None,
+                        state: ActivityState::Queued,
+                        confirmation: None,
+                        progress: ActivityProgress {
+                            fraction: None,
+                            words: "Waiting".into(),
+                        },
+                        started_at: broscribe_core::schema::now(),
+                        failure_attempt: None,
+                        needs_model: false,
+                        holds_only_copy: false,
+                        actions: Vec::new(),
+                        expires_at: None,
+                        related_meetings: Vec::new(),
+                        import_path: None,
+                        session_id: None,
+                        missing_model_id: None,
+                        copy_meta: None,
+                    },
+                ],
+                next_lease_check: None,
+                cleanup_details: Default::default(),
+                generation_failures: Default::default(),
+                job_details: Default::default(),
+                suppressed_failures: Default::default(),
+                suppressed_import_paths: Default::default(),
+                queue_unreadable: false,
+                unreadable_job_ids: Default::default(),
+                session_meetings: Default::default(),
+            };
+
+            s.reconcile_queue_snapshot(
+                &snap,
+                &HashMap::new(),
+                &HashMap::new(),
+                &HashMap::new(),
+                read_start_seq,
+            );
+
+            // Opus L1: Branch 1 (Failed) must NOT re-retire the untokened failure in the same pass!
+            // Clearing recent_failures lets us verify directly that retired_untokened_failures
+            // does NOT reject a subsequent identical untokened failure with ReconcileOnly.
+            s.jobs_mut()
+                .recent_failures
+                .retain(|f| f.job_id != "j-branch1");
+            assert_eq!(
+                s.jobs_mut().apply(
+                    ProgressEvent {
+                        event: ProgressEventKind::JobFailed,
+                        job_id: Some("j-branch1".into()),
+                        kind: Some("enrich".into()),
+                        meeting_id: None,
+                        failure_attempt: None,
+                        fraction: None,
+                        message: Some("transient".into()),
+                    },
+                    JobSource::LocalWorker,
+                ),
+                crate::jobs::ApplyOutcome::Changed,
+                "untokened failure must not be re-retired while Branch 1 sees Failed"
+            );
+
+            // In-flight seq fence: j-inflight arrived AFTER read_start_seq, so stale Queued
+            // snapshot must NOT retire or remove queue:9!
+            assert!(
+                !s.jobs().is_retired_failure_attempt("j-inflight", "queue:9"),
+                "in-flight failure newer than read_start_seq must not be retired"
+            );
+            assert!(s.jobs().recent_failures.iter().any(
+                |f| f.job_id == "j-inflight" && f.failure_attempt.as_deref() == Some("queue:9")
+            ));
+        });
     }
 }

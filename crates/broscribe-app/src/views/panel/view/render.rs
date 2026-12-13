@@ -761,15 +761,18 @@ impl RecordingPanel {
                 .into_any_element(),
             ];
         }
+        let issues_by_session: std::collections::HashMap<&str, &broscribe_ipc::JournalIssue> =
+            model
+                .journal_issues
+                .iter()
+                .map(|issue| (issue.session_id.as_str(), issue))
+                .collect();
         model
             .stopped
             .iter()
             .map(|entry| {
                 let session = entry.session_id.clone();
-                let issue = model
-                    .journal_issues
-                    .iter()
-                    .find(|issue| issue.session_id == session);
+                let issue = issues_by_session.get(session.as_str()).copied();
                 let failure = save_failure(&entry.state, issue);
                 let (face, words) = self.saving_phase(entry, cx);
                 let actions = failure

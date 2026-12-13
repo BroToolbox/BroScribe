@@ -1374,10 +1374,8 @@ pub fn session_meetings_batch(
             let mut damaged_for_session: HashMap<String, StoredError> = HashMap::new();
             let mut ambiguous_damaged: Option<StoredError> = None;
 
-            for name in &names {
-                if !name.starts_with(&minute) {
-                    continue;
-                }
+            let start = names.partition_point(|n| n.as_str() < minute.as_str());
+            for name in names[start..].iter().take_while(|n| n.starts_with(&minute)) {
                 let dir = month_dir.join(name);
                 let meeting_json = dir.join(crate::paths::MEETING_JSON);
                 match cleanup::present(&meeting_json) {

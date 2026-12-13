@@ -420,6 +420,7 @@ struct ModelDisplayNames {
     failed_order: std::collections::VecDeque<String>,
     loading: bool,
     generation: u64,
+    revision: u64,
 }
 
 impl ModelDisplayNames {
@@ -438,6 +439,9 @@ impl ModelDisplayNames {
 
     fn invalidate(&mut self) {
         self.generation = self.generation.wrapping_add(1);
+        if !self.names.is_empty() {
+            self.revision = self.revision.wrapping_add(1);
+        }
         self.names.clear();
         self.failed.clear();
         self.failed_order.clear();
@@ -858,6 +862,7 @@ impl AppState {
         changed
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn retire_superseded_failure_history(
         &mut self,
         job_id: &str,
@@ -866,6 +871,7 @@ impl AppState {
         pending_dismiss_attempt: Option<&str>,
         keep_attempt: Option<&str>,
         max_retire_seq: Option<u64>,
+        retire_untokened: bool,
     ) -> bool {
         let mut tokens_to_retire: Vec<String> = Vec::new();
         if let Some(dismissed) = self.dismissed_job_failures.get(job_id) {
@@ -905,7 +911,13 @@ impl AppState {
                 return true;
             }
             if f.untokened {
-                retired_untokened.push((f.kind.clone(), f.message.clone(), f.meeting_id.clone()));
+                if retire_untokened {
+                    retired_untokened.push((
+                        f.kind.clone(),
+                        f.message.clone(),
+                        f.meeting_id.clone(),
+                    ));
+                }
             } else if let Some(att) = f.failure_attempt.as_ref() {
                 retired_tokens.push(att.clone());
             }
@@ -977,6 +989,7 @@ impl AppState {
                         pending_dis,
                         None,
                         Some(read_start_seq),
+                        true,
                     );
                     if self.dismissed_job_failures.remove(&job_id).is_some() {
                         changed = true;
@@ -1006,6 +1019,7 @@ impl AppState {
                             || self.jobs.recent_failures.iter().any(|f| {
                                 f.job_id == job_id
                                     && f.seq <= read_start_seq
+                                    && !f.untokened
                                     && f.failure_attempt.as_deref() != new_attempt
                             });
                     if has_superseded {
@@ -1016,6 +1030,7 @@ impl AppState {
                             pending_dis,
                             new_attempt,
                             Some(read_start_seq),
+                            false,
                         );
                         if let Some(dismissed) = self.dismissed_job_failures.get_mut(&job_id) {
                             let before = dismissed.len();
@@ -1059,6 +1074,7 @@ impl AppState {
                                 pending_dis,
                                 Some(sup_tok),
                                 Some(read_start_seq),
+                                true,
                             );
                         }
                         if let Some(dismissed) = self.dismissed_job_failures.get_mut(&job_id) {
@@ -1098,6 +1114,29 @@ impl AppState {
             .map(String::as_str)
     }
 
+    pub(crate) fn model_display_names_revision(&self) -> u64 {
+        self.model_display_names.revision
+    }
+
+    #[cfg(test)]
+    pub(crate) fn jobs_mut(&mut self) -> &mut crate::jobs::JobsStatus {
+        &mut self.jobs
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_model_display_name_for_tests(
+        &mut self,
+        model_id: &str,
+        display_name: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.model_display_names
+            .names
+            .insert(model_id.to_owned(), display_name.to_owned());
+        self.model_display_names.revision = self.model_display_names.revision.wrapping_add(1);
+        cx.notify();
+    }
+
     pub(crate) fn ensure_model_display_name(&mut self, model_id: &str, cx: &mut Context<Self>) {
         if self.model_display_names.names.contains_key(model_id)
             || self.model_display_names.failed.contains(model_id)
@@ -1123,6 +1162,7 @@ impl AppState {
                 match reply {
                     Ok(value) => {
                         let list = crate::views::settings::parse_models_list(&value);
+                        let mut updated = false;
                         for row in list.rows {
                             if let Some(name) = row
                                 .display_name
@@ -1130,16 +1170,23 @@ impl AppState {
                                 .map(str::trim)
                                 .filter(|n| !n.is_empty())
                             {
-                                state
+                                let prev = state
                                     .model_display_names
                                     .names
                                     .insert(row.id, name.to_owned());
+                                if prev.as_deref() != Some(name) {
+                                    updated = true;
+                                }
                             }
                         }
                         if !state.model_display_names.names.contains_key(&requested) {
                             state.model_display_names.record_failed(requested);
                         }
-                        cx.notify();
+                        if updated {
+                            state.model_display_names.revision =
+                                state.model_display_names.revision.wrapping_add(1);
+                            cx.notify();
+                        }
                     }
                     Err(_) => {
                         state.model_display_names.record_failed(requested);

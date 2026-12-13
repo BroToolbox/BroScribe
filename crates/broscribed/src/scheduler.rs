@@ -107,6 +107,27 @@ pub(crate) struct StoppedJobClassifier<'a> {
     given_up: u32,
 }
 
+/// Collects job IDs that cannot run in a read-only snapshot because they are
+/// already exhausted at `MAX_ATTEMPTS` (`pending.exhausted`) or at the
+/// daemon-configured `max_attempts` cap without yet being persisted `Failed`.
+fn readonly_exhausted_ids(
+    s: &Shared,
+    snap: &QueueSnapshot,
+    pending: &broscribe_core::queue::PendingWork,
+    runnable_refs: &HashSet<&JobId>,
+) -> HashSet<JobId> {
+    let mut exhausted: HashSet<JobId> = pending.exhausted.iter().cloned().collect();
+    for j in &snap.jobs {
+        if runnable_refs.contains(&j.id)
+            && j.attempts >= s.cfg.max_attempts
+            && j.state != JobState::Failed
+        {
+            exhausted.insert(j.id.clone());
+        }
+    }
+    exhausted
+}
+
 impl<'a> StoppedJobClassifier<'a> {
     /// Builds a read-only classifier from an existing queue snapshot (no writes
     /// to `.queue` or `s.waiting`).
@@ -115,7 +136,7 @@ impl<'a> StoppedJobClassifier<'a> {
         let delay = |attempts| retry_delay(s, attempts);
         let pending = snap.pending_work(probe, &delay);
         let runnable_refs: HashSet<&JobId> = pending.runnable.iter().collect();
-        let exhausted = HashSet::new();
+        let exhausted = readonly_exhausted_ids(s, snap, &pending, &runnable_refs);
         let running = lock(&s.jobs).running.clone();
         let now = Instant::now();
         let computed = compute_runnable_ranks(
@@ -354,7 +375,7 @@ pub(crate) fn rerank_queued_stopped(s: &Shared) -> (bool, Option<Duration>) {
     let pending = snap.pending_work(probe, &delay);
     let at = snap.at();
     let runnable_refs: HashSet<&JobId> = pending.runnable.iter().collect();
-    let exhausted = HashSet::new();
+    let exhausted = readonly_exhausted_ids(s, &snap, &pending, &runnable_refs);
     let running = lock(&s.jobs).running.clone();
     let now = Instant::now();
     let computed = compute_runnable_ranks(
@@ -2031,5 +2052,65 @@ mod tests {
         // Ordinary scheduler::next excludes REVOKED final job from scan.stopped.
         let scan = next(&d.shared).unwrap();
         assert!(!scan.stopped.contains_key(s_revoked));
+    }
+
+    #[tokio::test]
+    async fn p3a_readonly_classifier_marks_crashed_exhausted_running_job_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = daemon(dir.path());
+        let queue = Queue::open(d.shared.lib.root()).unwrap();
+        let session = "s-crashed-exhausted";
+        let jdir = d.shared.cfg.journal_root().join(session);
+        std::fs::create_dir_all(&jdir).unwrap();
+        let job_id = d
+            .shared
+            .lib
+            .write(|tx| {
+                queue.enqueue(
+                    tx,
+                    RECORD_FINAL_KIND,
+                    session,
+                    serde_json::json!({ "session_id": session, "journal_dir": jdir }),
+                )
+            })
+            .unwrap();
+        // Exhaust all attempts using a dead PID probe so the job stays Running on disk
+        // with a dead holder at MAX_ATTEMPTS (before scheduler::next writes fail_exhausted).
+        let dead_probe = broscribe_platform::fakes::FakeProcessProbe::new(999_999);
+        for attempt in 1..=MAX_ATTEMPTS {
+            let lease = queue
+                .claim(&d.shared.lib, &job_id, &dead_probe)
+                .unwrap()
+                .unwrap();
+            if attempt < MAX_ATTEMPTS {
+                lease.fail(&d.shared.lib, "transient").unwrap();
+                lease.release(&d.shared.lib).unwrap();
+                // Backdate updated_at so the next attempt can claim immediately.
+                let mut job = queue.get(&job_id).unwrap();
+                job.updated_at -= chrono::TimeDelta::hours(1);
+                let job_path = d
+                    .shared
+                    .lib
+                    .root()
+                    .join(".queue")
+                    .join(job_id.as_str())
+                    .join("job.json");
+                std::fs::write(&job_path, serde_json::to_vec(&job).unwrap()).unwrap();
+            } else {
+                // Simulate a hard crash without releasing the lease.
+                std::mem::forget(lease);
+            }
+        }
+        // d.shared.probe uses PID 1 (different from dead_probe's 999_999, which is not alive).
+        let snap = queue.snapshot().unwrap();
+        let job = queue.get(&job_id).unwrap();
+        assert_eq!(job.state, JobState::Running);
+        let classifier = StoppedJobClassifier::new_readonly(&d.shared, &queue, &snap);
+        assert_eq!(
+            classifier.classify(&job),
+            Some(StoppedRecordingState::Failed {
+                error: Some(EXHAUSTED.into()),
+            })
+        );
     }
 }

@@ -3587,6 +3587,7 @@ fn refresh_stopped_locked(s: &Shared, journal_ops: &MutexGuard<'_, ()>) -> Refre
         if discarding {
             let dir = root.join(&id);
             if meeting.is_none() && !journal_gone(&dir) && !retained_saved(&dir) {
+                // Required by `cleanup::unchecked_inspections` audit.
                 #[allow(clippy::single_match)]
                 match journal::load_manifest(&dir) {
                     Ok(manifest) => match journal::check_library(&manifest, s.lib.root()) {
@@ -3594,6 +3595,7 @@ fn refresh_stopped_locked(s: &Shared, journal_ops: &MutexGuard<'_, ()>) -> Refre
                             if matches!(discards_after.discard_requested(&id), Ok(false)) {
                                 let mut row = stopped_journal(s, &dir, &manifest, false);
                                 let job_id = JobId::for_key(RECORD_FINAL_KIND, &id);
+                                // Required by `cleanup::unchecked_inspections` audit.
                                 #[allow(clippy::redundant_pattern_matching)]
                                 let has_job = match &queue_after {
                                     Ok(Some(queue)) => match queue.get(&job_id) {
@@ -5467,9 +5469,8 @@ fn sweep_orphans_locked(
     if !pending_uncertain.is_empty() {
         let mut queue_res: Option<broscribe_core::Result<Option<Queue>>> = None;
         let mut tolerant_lookup: Option<broscribe_core::Result<TolerantMeetingLookup<'_>>> = None;
-        let mut classifier_slot: Option<Option<(Queue, scheduler::StoppedJobClassifier<'_>)>> =
-            None;
-        let _ = &mut classifier_slot;
+        let mut to_classify: Vec<(String, (u64, u64), Job, broscribe_core::schema::Meeting)> =
+            Vec::new();
         for (id, gens) in pending_uncertain {
             if failed_release_sessions.contains(&id) {
                 uncertain_actions.insert(id, (gens, UncertainAction::Release));
@@ -5565,30 +5566,34 @@ fn sweep_orphans_locked(
                             uncertain_actions.insert(id, (gens, UncertainAction::Release));
                         }
                         Ok(Some(meeting)) => {
-                            let snap = match queue.snapshot() {
-                                Ok(mut snap) => {
-                                    snap.jobs.retain(|j| s.lib.can_run_job(j));
-                                    snap
-                                }
-                                Err(_) => {
-                                    had_uncertain_read_error = true;
-                                    continue;
-                                }
-                            };
-                            let classifier =
-                                scheduler::StoppedJobClassifier::new_readonly(s, queue, &snap);
-                            let Some(state) = classifier.classify(&job) else {
-                                uncertain_actions.insert(id, (gens, UncertainAction::Release));
-                                continue;
-                            };
-                            let is_failed = matches!(state, StoppedRecordingState::Failed { .. });
-                            let row = verification_stopped(&job, meeting, state);
-                            uncertain_actions.insert(
-                                id,
-                                (gens, UncertainAction::ToVerification(row, is_failed)),
-                            );
+                            to_classify.push((id, gens, job, meeting));
                         }
                     }
+                }
+            }
+        }
+        // Build at most ONE queue snapshot and ONE StoppedJobClassifier for all
+        // uncertain sessions promoted to verification in this sweep.
+        if !to_classify.is_empty()
+            && let Some(Ok(Some(queue))) = queue_res.as_ref()
+        {
+            match queue.snapshot() {
+                Ok(mut snap) => {
+                    snap.jobs.retain(|j| s.lib.can_run_job(j));
+                    let classifier = scheduler::StoppedJobClassifier::new_readonly(s, queue, &snap);
+                    for (id, gens, job, meeting) in to_classify {
+                        let Some(state) = classifier.classify(&job) else {
+                            uncertain_actions.insert(id, (gens, UncertainAction::Release));
+                            continue;
+                        };
+                        let is_failed = matches!(state, StoppedRecordingState::Failed { .. });
+                        let row = verification_stopped(&job, meeting, state);
+                        uncertain_actions
+                            .insert(id, (gens, UncertainAction::ToVerification(row, is_failed)));
+                    }
+                }
+                Err(_) => {
+                    had_uncertain_read_error = true;
                 }
             }
         }
@@ -13894,6 +13899,134 @@ pub(crate) mod tests {
                 && !i.corrupt
                 && i.code == broscribe_capture::journal::LIBRARY_UNKNOWN
         }));
+        d.finish().await;
+    }
+
+    #[tokio::test]
+    async fn p3a_uncertain_adoption_outcomes_b_c1_c3_and_concurrent_notify_lock_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = daemon(dir.path(), Arc::new(Engine::default()));
+        let queue = Queue::open(d.shared.lib.root()).unwrap();
+        let probe = d.shared.probe.as_ref();
+
+        let make_placeholder = |sid: &str| StoppedRecording {
+            session_id: sid.into(),
+            title: None,
+            tags: Vec::new(),
+            stopped_at: chrono::Utc::now(),
+            stop_reason: None,
+            frozen_journal_folder: None,
+            state: StoppedRecordingState::Retrying {
+                attempts: 0,
+                retry_in_s: 30,
+                error: None,
+            },
+        };
+
+        // Outcome B: discard intent present -> transitions uncertain placeholder to Discarding.
+        let s_b = "s-uncertain-b";
+        let jdir_b = create_unbound_legacy_journal(&d.shared.cfg.journal_root(), s_b);
+        lifecycle::write_discard_intent(&d.shared.cfg.journal_root(), s_b).unwrap();
+        assert!(jdir_b.is_dir());
+
+        // Outcome C1: journal manifest gone + no final job -> Release.
+        let s_c1 = "s-uncertain-c1";
+
+        // Outcome C3c: journal manifest gone + REVOKED final job -> Release.
+        let s_c3_revoked = "s-uncertain-c3-revoked";
+        let jdir_rev = d.shared.cfg.journal_root().join(s_c3_revoked);
+        let j_rev = d
+            .shared
+            .lib
+            .write(|tx| {
+                queue.enqueue(
+                    tx,
+                    RECORD_FINAL_KIND,
+                    s_c3_revoked,
+                    serde_json::json!({ "session_id": s_c3_revoked, "journal_dir": jdir_rev }),
+                )
+            })
+            .unwrap();
+        let lease = queue.claim(&d.shared.lib, &j_rev, probe).unwrap().unwrap();
+        lease
+            .fail_terminal(&d.shared.lib, broscribe_core::queue::REVOKED)
+            .unwrap();
+        lease.release(&d.shared.lib).unwrap();
+
+        {
+            let mut store = lock(&d.shared.stopped);
+            for sid in [s_b, s_c1, s_c3_revoked] {
+                store.entries.push(make_placeholder(sid));
+                store.session_retry_gen.insert(sid.into(), 1);
+                store.uncertain_adoptions.insert(sid.into(), (1, 0));
+            }
+        }
+
+        let swept = sweep_orphans_inner(&d.shared).unwrap().unwrap();
+        assert!(swept.stopped_changed);
+        {
+            let store = lock(&d.shared.stopped);
+            assert!(
+                !store.uncertain_adoptions.contains_key(s_b)
+                    && store
+                        .entries
+                        .iter()
+                        .any(|e| e.session_id == s_b && !e.state.is_pending_save()),
+                "Outcome B must transition uncertain adoption to Discarding"
+            );
+            assert!(
+                !store.uncertain_adoptions.contains_key(s_c1)
+                    && !store.entries.iter().any(|e| e.session_id == s_c1),
+                "Outcome C1 must release missing manifest with no job"
+            );
+            assert!(
+                !store.uncertain_adoptions.contains_key(s_c3_revoked)
+                    && !store.entries.iter().any(|e| e.session_id == s_c3_revoked),
+                "Outcome C3c must release journal-less REVOKED final job"
+            );
+        }
+
+        // Concurrent Shared::notify(failed-*) + recording_saved_as exercises the
+        // documented lock order (s.pending -> s.stopped -> s.saved) without deadlock.
+        let shared_a = Arc::clone(&d.shared);
+        let shared_b = Arc::clone(&d.shared);
+        let t1 = tokio::spawn(async move {
+            for i in 0..40 {
+                shared_a.notify(NotificationRequest {
+                    id: format!("failed-synthetic-{i}"),
+                    title: "Synthetic failure".into(),
+                    body: "Test".into(),
+                    actions: Vec::new(),
+                    meeting_id: None,
+                });
+                tokio::task::yield_now().await;
+            }
+        });
+        let t2 = tokio::spawn(async move {
+            for i in 0..40 {
+                let sid = format!("s-concurrent-{i}");
+                {
+                    let mut store = lock(&shared_b.stopped);
+                    store.entries.push(StoppedRecording {
+                        session_id: sid.clone(),
+                        title: None,
+                        tags: Vec::new(),
+                        stopped_at: chrono::Utc::now(),
+                        stop_reason: None,
+                        frozen_journal_folder: None,
+                        state: StoppedRecordingState::Queued { ahead: 0 },
+                    });
+                }
+                recording_saved_as(
+                    &shared_b,
+                    &sid,
+                    Some((format!("m-20260415-{i:04}-aaaa"), Some("Synthetic".into()))),
+                );
+                tokio::task::yield_now().await;
+            }
+        });
+        t1.await.unwrap();
+        t2.await.unwrap();
         d.finish().await;
     }
 }
