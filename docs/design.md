@@ -367,6 +367,49 @@ dot. `ActivityAnnouncements` caches locale-independent `AnnouncementKey` values
 progress ticks and lazy `ModelDisplayNames` resolution never re-announce while
 live locale switches re-format announcement framing and app-authored copy in
 the active language.
+Today, Meetings, and Recording controls share this Activity feed through E12
+readers without progress-tick churn:
+- **`PendingRecordingRow` & Meetings (`Waiting`):** `views/library` observes
+  `ActivityFeed` via a progress-free `WaitingSnapshot` (value-compared without
+  `fraction`, K42). `NowRow` is restricted to active `Recording`/`Paused`
+  sessions, while pending stopped recordings — including interrupted stops
+  (`LIB-F09`, which remain visible even under active filters) — render in a
+  non-virtualized `Waiting` group above the meetings body with a localized
+  `"See activity"` link to `Route::Activity`. Waiting-only views omit the empty
+  focusable `ListBox` and `"0 meetings"` summary while preserving `"Load more"`
+  when another page exists and handing keyboard focus cleanly from a vanished
+  `NowRow` to `Waiting`. Provisional drafts matching active or visible `Waiting`
+  sessions are deduplicated in one forward pass (`provisional_session_id`),
+  while already-published meetings (`provisional_session_id == None`, such as
+  meetings awaiting final verification) stay separately visible and openable.
+- **Today (`TodayActivitySnapshot` & Tier B `LibraryBlocked`):** Today uses
+  `ActivityFeed`'s off-UI `CachedLibraryAuthority` for display-time
+  authorization (retaining fresh action-time verification on Retry/Open),
+  carries `Recent.recording_session` from its existing meeting load (zero extra
+  I/O), and observes a progress-free `TodayActivitySnapshot` so cold-start
+  authoritative overrides (`LibraryBlocked`, Tier C auto-recovering,
+  `Discarding`, `!recording_remains` discard receipts) suppress stale indexed
+  `recent_failed` cards without hiding independent non-recording `REPROCESS_KIND`
+  failures on the same meeting or `Done` saves (trade-off: while a recording is
+  in Tier B/Tier C/`Discarding`, its indexed `recent_failed` row stays hidden on
+  Today until recovery resolves or fails). Both authorized and unauthorized
+  read-only fallback paths project combined and standalone Tier B
+  `journal_issues` as `Face::Attention` / `"Needs attention"` without automatic
+  retry wording, offering Recording controls only when authorized.
+- **Recording controls & daemon handover notes:** `SaveFailure::LibraryBlocked`
+  is checked before `Automatic` across Panel and Today (`save_failure`,
+  `save_failure_text`, visors, `stopped_rows`, `saving_stack`, and `needs_tick`
+  returning `false` for both Tier B and pre-enqueue recovery placeholders).
+  `PanelModel.job_running` combines with `RecordingPanel`'s local-worker
+  observer (`local_worker_job_running`, gated on matching library) via shared
+  `stopped_tasks_ahead` / `stopped_summary_in`. During legacy-journal adoption,
+  an unconfirmed post-write failure holds a queued/saving recovery placeholder
+  until an authoritative sweep resolves ownership; `refresh_stopped_locked`
+  holds `s.journal_ops` across saved-meeting disk reads so concurrent
+  `ResolveJournal`/`discard_cleanup` waits for one refresh pass without
+  blocking capture; `queue_recovered` restarts `REVOKED` final jobs when
+  `!publication_blocked`. CLI/MCP `CLI-F04` Tier B follow-up stays tracked
+  separately so existing CLI/MCP JSON schemas remain unchanged.
 For upcoming events, request `Call::CalendarUpcoming` through
 `DaemonClient::request` and read the resulting `UpcomingCalendar` snapshot,
 including its effective policy labels. Meeting, Review and recording use
