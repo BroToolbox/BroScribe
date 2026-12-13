@@ -2073,6 +2073,8 @@ mod tests {
             "\"meeting-id\"",
         ];
         const ALLOWED: &[(&str, &str)] = &[
+            // Recents writes profile-local files under its own lock.
+            ("broscribe-core/src/dictation.rs", "fn write_private("),
             (
                 "broscribe-core/src/cleanup.rs",
                 "pub fn write_journal_metadata_checked(",

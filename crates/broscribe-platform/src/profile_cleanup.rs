@@ -1203,6 +1203,29 @@ mod tests {
     }
 
     #[test]
+    fn uninstall_removes_dictation_recents_and_only_owned_audio() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("dictation/audio")).unwrap();
+        let owned = [
+            "dictation/.lock",
+            "dictation/recents.json",
+            "dictation/.recents.json.tmp-42-12abcdef",
+            "dictation/audio/d-0123456789abcdef.wav",
+            "dictation/audio/.d-0123456789abcdef.wav.tmp-42-12abcdef",
+        ];
+        for path in owned {
+            std::fs::write(root.path().join(path), b"synthetic data").unwrap();
+        }
+        let kept = root.path().join("dictation/audio/d-1123456789ABCDEF.wav");
+        std::fs::write(&kept, b"other file").unwrap();
+
+        let cleanup = clean(root.path(), "data", true, &[], false).unwrap();
+        assert_eq!(cleanup.kept, std::slice::from_ref(&kept));
+        assert!(owned.iter().all(|path| !root.path().join(path).exists()));
+        assert_eq!(std::fs::read(kept).unwrap(), b"other file");
+    }
+
+    #[test]
     fn r55_uninstall_removes_cleanup_receipts_and_atomic_temps() {
         use broscribe_core::activity::CleanupReceipt;
 
@@ -1467,6 +1490,12 @@ mod parity {
             }
         }
         for (shape, name, kind, expected) in [
+            (
+                "data",
+                "dictation/audio/d-1123456789ABCDEF.wav",
+                "file",
+                false,
+            ),
             ("data", ".broscribe-profile-location", "file", true),
             ("data", &orphan(".broscribe-profile-location"), "file", true),
             ("data", "journal/.profiles", "dir", true),
