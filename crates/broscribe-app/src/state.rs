@@ -8,7 +8,7 @@
 //! request (generation counters); UI and platform updates stay on the main
 //! thread. Views observe the entity and repaint only when it notifies.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -37,8 +37,9 @@ use crate::generation::{
 };
 use crate::jobs::activity::{ActivityFeed, ActivityProvider};
 use crate::jobs::{
-    self, CRASH_RESTART_DELAY, ChildKind, CliError, CliRunner, DEFERRED_WAKEUP_MIN, JobsStatus,
-    MAX_CONSECUTIVE_CRASHES, WorkerBatch, WorkerControl, WorkerMsg, WorkerState,
+    self, ApplyOutcome, CRASH_RESTART_DELAY, ChildKind, CliError, CliRunner, DEFERRED_WAKEUP_MIN,
+    JobSource, JobsStatus, MAX_CONSECUTIVE_CRASHES, WorkerBatch, WorkerControl, WorkerMsg,
+    WorkerState,
 };
 use crate::learning::{Recheck, read_recheck};
 use crate::views::generate::{
@@ -407,6 +408,48 @@ impl AppStateInit {
     }
 }
 
+const MODEL_DISPLAY_FAILED_MAX: usize = 64;
+
+/// Off-UI cache of model ID -> `display_name` from `broscribe models list --json`.
+/// Triggered lazily when a visible Activity row has `missing_model_id.is_some()`,
+/// with a bounded failure cache so render never retries on failure (K43).
+#[derive(Default)]
+struct ModelDisplayNames {
+    names: HashMap<String, String>,
+    failed: HashSet<String>,
+    failed_order: std::collections::VecDeque<String>,
+    last_download_states: Vec<(String, broscribe_core::activity::ActivityState)>,
+    loading: bool,
+    generation: u64,
+    revision: u64,
+}
+
+impl ModelDisplayNames {
+    fn record_failed(&mut self, id: String) {
+        if self.failed.contains(&id) {
+            return;
+        }
+        if self.failed.len() >= MODEL_DISPLAY_FAILED_MAX
+            && let Some(oldest) = self.failed_order.pop_front()
+        {
+            self.failed.remove(&oldest);
+        }
+        self.failed_order.push_back(id.clone());
+        self.failed.insert(id);
+    }
+
+    fn invalidate(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        if !self.names.is_empty() {
+            self.revision = self.revision.wrapping_add(1);
+        }
+        self.names.clear();
+        self.failed.clear();
+        self.failed_order.clear();
+        self.loading = false;
+    }
+}
+
 pub struct AppState {
     paths: ResolvedPaths,
     config: Config,
@@ -431,7 +474,9 @@ pub struct AppState {
     people_revision: u64,
     jobs: JobsStatus,
     job_meeting_titles: HashMap<MeetingId, Option<String>>,
-    dismissed_job_failures: std::collections::HashMap<String, std::collections::HashSet<String>>,
+    dismissed_job_failures: HashMap<String, HashSet<String>>,
+    dismissed_failure_watermark: HashMap<String, u64>,
+    model_display_names: ModelDisplayNames,
     worker: WorkerControl,
     /// Set while a job waits for its `not_before` and this app's worker
     /// runs the queue (no agent).
@@ -480,10 +525,21 @@ impl EventEmitter<AppEvent> for AppState {}
 impl AppState {
     pub fn new(init: AppStateInit, cx: &mut Context<Self>) -> Self {
         let (tx, rx) = jobs::worker_channel();
-        let activity = cx.new(|_| ActivityFeed::default());
+        let failure_seq = Arc::new(AtomicU64::new(0));
+        let activity = cx.new(|_| ActivityFeed::new(failure_seq.clone()));
+        let weak_state = cx.weak_entity();
+        activity.update(cx, |feed, _| feed.attach_state(weak_state));
         let model_downloads = cx.new(|_| crate::views::setup::ModelDownloads::default());
         cx.observe(&model_downloads, |state, downloads, cx| {
             let items = downloads.read(cx).activity_items();
+            let download_states: Vec<(String, broscribe_core::activity::ActivityState)> = items
+                .iter()
+                .map(|item| (item.id.clone(), item.state))
+                .collect();
+            if download_states != state.model_display_names.last_download_states {
+                state.model_display_names.last_download_states = download_states;
+                state.invalidate_model_display_names();
+            }
             state
                 .activity
                 .update(cx, |feed, cx| feed.set_local_items("setup", items, cx));
@@ -511,9 +567,11 @@ impl AppState {
             index_upgrade: IndexUpgrade::default(),
             meetings_revision: 0,
             people_revision: 0,
-            jobs: JobsStatus::default(),
+            jobs: JobsStatus::with_failure_seq(failure_seq),
             job_meeting_titles: HashMap::new(),
             dismissed_job_failures: Default::default(),
+            dismissed_failure_watermark: Default::default(),
+            model_display_names: ModelDisplayNames::default(),
             worker: WorkerControl::new(init.cli.clone(), tx),
             deferred_wakeup: None,
             clock: Rc::new(broscribe_core::schema::now),
@@ -714,14 +772,26 @@ impl AppState {
             .and_then(|title| title.as_deref())
     }
 
-    pub(crate) fn shown_job_failure(&self) -> Option<&jobs::FailedJob> {
-        let mut seen = std::collections::HashSet::new();
+    pub(crate) fn shown_job_failure(&self, include_daemon: bool) -> Option<&jobs::FailedJob> {
+        let mut seen = HashSet::new();
         self.jobs.recent_failures.iter().rev().find(|job| {
-            seen.insert(job.job_id.as_str())
-                && job
-                    .failure_attempt
-                    .as_deref()
-                    .is_some_and(|attempt| !self.job_failure_dismissed(&job.job_id, attempt))
+            if job.source == JobSource::Daemon && !include_daemon {
+                return false;
+            }
+            if !seen.insert(job.job_id.as_str()) {
+                return false;
+            }
+            if job.untokened
+                && self
+                    .dismissed_failure_watermark
+                    .get(&job.job_id)
+                    .is_some_and(|&wm| job.seq <= wm)
+            {
+                return false;
+            }
+            job.failure_attempt
+                .as_deref()
+                .is_some_and(|attempt| !self.job_failure_dismissed(&job.job_id, attempt))
         })
     }
 
@@ -731,19 +801,462 @@ impl AppState {
             .is_some_and(|dismissed| dismissed.contains(attempt))
     }
 
+    pub(crate) fn has_dismissed_job_failure(&self, id: &str) -> bool {
+        self.dismissed_job_failures
+            .get(id)
+            .is_some_and(|dismissed| !dismissed.is_empty())
+    }
+
     pub(crate) fn dismiss_job_failure(
         &mut self,
         id: String,
         attempt: String,
         cx: &mut Context<Self>,
     ) {
-        if self
+        if self.jobs.is_retired_failure_attempt(&id, &attempt) {
+            return;
+        }
+        let inserted = self
             .dismissed_job_failures
-            .entry(id)
+            .entry(id.clone())
             .or_default()
-            .insert(attempt)
+            .insert(attempt);
+        let latest = self.jobs.latest_failure_seq();
+        let wm_entry = self.dismissed_failure_watermark.entry(id).or_insert(0);
+        let wm_advanced = latest > *wm_entry;
+        if wm_advanced {
+            *wm_entry = latest;
+        }
+        if inserted || wm_advanced {
+            self.activity.update(cx, |feed, cx| {
+                feed.invalidate_in_flight();
+                cx.notify();
+            });
+            cx.notify();
+        }
+    }
+
+    /// Discards any in-flight Activity queue snapshot and starts a fresh read.
+    pub(crate) fn invalidate_activity_refresh(&self, cx: &mut App) {
+        let library = self.library.clone();
+        self.activity
+            .update(cx, |feed, cx| feed.invalidate_and_refresh(&library, cx));
+    }
+
+    /// Case (a) untokened-only retry retirement: called strictly when zero
+    /// durable tokens exist across all 4 live stores (`feed.queue`,
+    /// `feed.pending_dismiss_attempt`, `feed.suppressed_failures`,
+    /// `state.dismissed_job_failures`). Never touches `self.activity` or
+    /// `retired_failure_attempts`.
+    pub(crate) fn apply_case_a_untokened_retry(&mut self, job_id: &str) -> bool {
+        if self.has_dismissed_job_failure(job_id) {
+            return false;
+        }
+        let cutoff_seq = self.jobs.latest_failure_seq();
+        let mut removed = Vec::new();
+        self.jobs.recent_failures.retain(|f| {
+            if f.job_id == job_id && f.untokened && f.seq <= cutoff_seq {
+                removed.push((f.kind.clone(), f.message.clone(), f.meeting_id.clone()));
+                false
+            } else {
+                true
+            }
+        });
+        let changed = !removed.is_empty();
+        for (kind, message, meeting_id) in removed {
+            self.jobs
+                .retire_untokened_failure(job_id, kind, message, meeting_id);
+        }
+        changed
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn retire_superseded_failure_history(
+        &mut self,
+        job_id: &str,
+        feed_suppressed: Option<&str>,
+        cached_queue_attempt: Option<&str>,
+        pending_dismiss_attempt: Option<&str>,
+        keep_attempt: Option<&str>,
+        max_retire_seq: Option<u64>,
+        retire_untokened: bool,
+    ) -> bool {
+        let mut tokens_to_retire: Vec<String> = Vec::new();
+        if let Some(dismissed) = self.dismissed_job_failures.get(job_id) {
+            for tok in dismissed {
+                if Some(tok.as_str()) != keep_attempt {
+                    tokens_to_retire.push(tok.clone());
+                }
+            }
+        }
+        for tok in [
+            feed_suppressed,
+            cached_queue_attempt,
+            pending_dismiss_attempt,
+        ]
+        .into_iter()
+        .flatten()
         {
-            self.activity.update(cx, |_, cx| cx.notify());
+            if Some(tok) != keep_attempt {
+                tokens_to_retire.push(tok.to_owned());
+            }
+        }
+        for tok in tokens_to_retire {
+            self.jobs.retire_failure_attempt(job_id, &tok);
+        }
+        let mut retired_tokens: Vec<String> = Vec::new();
+        let mut retired_untokened: Vec<(Option<String>, Option<String>, Option<MeetingId>)> =
+            Vec::new();
+        let before = self.jobs.recent_failures.len();
+        self.jobs.recent_failures.retain(|f| {
+            if f.job_id != job_id {
+                return true;
+            }
+            if max_retire_seq.is_some_and(|max| f.seq > max) {
+                return true;
+            }
+            if f.failure_attempt.as_deref() == keep_attempt && keep_attempt.is_some() {
+                return true;
+            }
+            if f.untokened {
+                if retire_untokened {
+                    retired_untokened.push((
+                        f.kind.clone(),
+                        f.message.clone(),
+                        f.meeting_id.clone(),
+                    ));
+                }
+            } else if let Some(att) = f.failure_attempt.as_ref() {
+                retired_tokens.push(att.clone());
+            }
+            false
+        });
+        for tok in retired_tokens {
+            self.jobs.retire_failure_attempt(job_id, &tok);
+        }
+        for (kind, message, meeting_id) in retired_untokened {
+            self.jobs
+                .retire_untokened_failure(job_id, kind, message, meeting_id);
+        }
+        self.jobs.recent_failures.len() != before
+    }
+
+    /// Case (b) disk-authoritative queue snapshot reconciliation.
+    /// Mutates ONLY `AppState` fields (never calls `cx.notify()`, never touches
+    /// `self.activity`); returns whether visible state changed so the caller
+    /// notifies after updating `ActivityFeed`.
+    pub(crate) fn reconcile_queue_snapshot(
+        &mut self,
+        snapshot: &broscribe_core::activity::ActivitySnapshot,
+        prior_queue_failed: &HashMap<String, Option<String>>,
+        pending_dismiss_attempts: &HashMap<String, String>,
+        prior_suppressed: &HashMap<String, Option<String>>,
+        read_start_seq: u64,
+    ) -> bool {
+        use broscribe_core::activity::ActivityState;
+
+        if snapshot.queue_unreadable {
+            return false;
+        }
+        let items_by_id: HashMap<&str, &broscribe_core::activity::ActivityItem> = snapshot
+            .items
+            .iter()
+            .map(|item| (item.id.as_str(), item))
+            .collect();
+        let mut candidates: HashSet<String> = HashSet::new();
+        candidates.extend(prior_queue_failed.keys().cloned());
+        candidates.extend(pending_dismiss_attempts.keys().cloned());
+        candidates.extend(prior_suppressed.keys().cloned());
+        candidates.extend(self.dismissed_job_failures.keys().cloned());
+        candidates.extend(self.jobs.recent_failures.iter().map(|f| f.job_id.clone()));
+        candidates.extend(
+            snapshot
+                .items
+                .iter()
+                .filter(|item| item.state == ActivityState::Failed)
+                .map(|item| item.id.clone()),
+        );
+        candidates.extend(snapshot.suppressed_failures.keys().cloned());
+
+        let mut changed = false;
+        for job_id in candidates {
+            if snapshot.unreadable_job_ids.contains(&job_id) {
+                continue;
+            }
+            let feed_sup = prior_suppressed.get(&job_id).and_then(|o| o.as_deref());
+            let cached_q = prior_queue_failed.get(&job_id).and_then(|o| o.as_deref());
+            let pending_dis = pending_dismiss_attempts.get(&job_id).map(String::as_str);
+
+            if let Some(item) = items_by_id.get(job_id.as_str()) {
+                // Branch 1: `snapshot.items` explicitly contains `job_id`.
+                if item.state != ActivityState::Failed {
+                    changed |= self.retire_superseded_failure_history(
+                        &job_id,
+                        feed_sup,
+                        cached_q,
+                        pending_dis,
+                        None,
+                        Some(read_start_seq),
+                        true,
+                    );
+                    if self.dismissed_job_failures.remove(&job_id).is_some() {
+                        changed = true;
+                    }
+                    if self.dismissed_failure_watermark.remove(&job_id).is_some() {
+                        changed = true;
+                    }
+                } else {
+                    self.jobs.clear_retired_untokened(&job_id);
+                    let new_attempt = item.failure_attempt.as_deref();
+                    let snap_sup_same = |tok: &str| {
+                        snapshot
+                            .suppressed_failures
+                            .get(&job_id)
+                            .and_then(|o| o.as_deref())
+                            == Some(tok)
+                    };
+                    let has_superseded =
+                        self.dismissed_job_failures.get(&job_id).is_some_and(|set| {
+                            set.iter()
+                                .any(|t| Some(t.as_str()) != new_attempt && !snap_sup_same(t))
+                        }) || feed_sup.is_some_and(|t| Some(t) != new_attempt && !snap_sup_same(t))
+                            || cached_q
+                                .is_some_and(|t| Some(t) != new_attempt && !snap_sup_same(t))
+                            || pending_dis
+                                .is_some_and(|t| Some(t) != new_attempt && !snap_sup_same(t))
+                            || self.jobs.recent_failures.iter().any(|f| {
+                                f.job_id == job_id
+                                    && f.seq <= read_start_seq
+                                    && !f.untokened
+                                    && f.failure_attempt.as_deref() != new_attempt
+                            });
+                    if has_superseded {
+                        changed |= self.retire_superseded_failure_history(
+                            &job_id,
+                            feed_sup,
+                            cached_q,
+                            pending_dis,
+                            new_attempt,
+                            Some(read_start_seq),
+                            false,
+                        );
+                        if let Some(dismissed) = self.dismissed_job_failures.get_mut(&job_id) {
+                            let before = dismissed.len();
+                            dismissed.retain(|t| Some(t.as_str()) == new_attempt);
+                            if dismissed.len() != before {
+                                changed = true;
+                            }
+                            if dismissed.is_empty() {
+                                self.dismissed_job_failures.remove(&job_id);
+                            }
+                        }
+                        if !new_attempt.is_some_and(|att| self.job_failure_dismissed(&job_id, att))
+                            && self.dismissed_failure_watermark.remove(&job_id).is_some()
+                        {
+                            changed = true;
+                        }
+                    }
+                }
+            } else if let Some(sup_opt) = snapshot.suppressed_failures.get(&job_id) {
+                // Branch 2: `snapshot.suppressed_failures` explicitly contains `job_id`.
+                if let Some(sup_tok) = sup_opt.as_deref() {
+                    if !self.jobs.is_retired_failure_attempt(&job_id, sup_tok) {
+                        let has_older = self
+                            .dismissed_job_failures
+                            .get(&job_id)
+                            .is_some_and(|set| set.iter().any(|t| t != sup_tok))
+                            || feed_sup.is_some_and(|t| t != sup_tok)
+                            || cached_q.is_some_and(|t| t != sup_tok)
+                            || pending_dis.is_some_and(|t| t != sup_tok)
+                            || self.jobs.recent_failures.iter().any(|f| {
+                                f.job_id == job_id
+                                    && f.seq <= read_start_seq
+                                    && (f.untokened
+                                        || f.failure_attempt.as_deref() != Some(sup_tok))
+                            });
+                        if has_older {
+                            changed |= self.retire_superseded_failure_history(
+                                &job_id,
+                                feed_sup,
+                                cached_q,
+                                pending_dis,
+                                Some(sup_tok),
+                                Some(read_start_seq),
+                                true,
+                            );
+                        }
+                        if let Some(dismissed) = self.dismissed_job_failures.get_mut(&job_id) {
+                            let before = dismissed.len();
+                            dismissed.retain(|t| t == sup_tok);
+                            if dismissed.len() != before {
+                                changed = true;
+                            }
+                            if dismissed.is_empty() {
+                                self.dismissed_job_failures.remove(&job_id);
+                            }
+                        }
+                        let latest = self.jobs.latest_failure_seq();
+                        let wm = self.dismissed_failure_watermark.entry(job_id).or_insert(0);
+                        if latest > *wm {
+                            *wm = latest;
+                            changed = true;
+                        }
+                    }
+                } else {
+                    let latest = self.jobs.latest_failure_seq();
+                    let wm = self.dismissed_failure_watermark.entry(job_id).or_insert(0);
+                    if latest > *wm {
+                        *wm = latest;
+                        changed = true;
+                    }
+                }
+            } else {
+                // Branch 3: `job_id` is absent from both `snapshot.items` and
+                // `snapshot.suppressed_failures` in a readable queue snapshot
+                // (e.g. a superseded provisional draft deleted by
+                // `remove_superseded_provisional` or a pruned dismissed job).
+                // Clear failure history bounded by `read_start_seq` only when
+                // we have positive evidence the job existed on disk before or
+                // is a `RECORD_PROVISIONAL_KIND` failure (whose folder lives in
+                // `.queue` until removed).
+                let disappeared_from_disk = prior_suppressed.contains_key(&job_id)
+                    || prior_queue_failed.contains_key(&job_id)
+                    || self.jobs.recent_failures.iter().any(|f| {
+                        f.job_id == job_id
+                            && f.seq <= read_start_seq
+                            && f.kind.as_deref()
+                                == Some(broscribe_core::queue::RECORD_PROVISIONAL_KIND)
+                    });
+                if disappeared_from_disk {
+                    changed |= self.retire_superseded_failure_history(
+                        &job_id,
+                        feed_sup,
+                        cached_q,
+                        pending_dis,
+                        None,
+                        Some(read_start_seq),
+                        true,
+                    );
+                    if self.dismissed_job_failures.remove(&job_id).is_some() {
+                        changed = true;
+                    }
+                    if self.dismissed_failure_watermark.remove(&job_id).is_some() {
+                        changed = true;
+                    }
+                }
+            }
+        }
+        changed
+    }
+
+    pub(crate) fn model_display_name(&self, model_id: &str) -> Option<&str> {
+        self.model_display_names
+            .names
+            .get(model_id)
+            .map(String::as_str)
+    }
+
+    pub(crate) fn model_display_names_revision(&self) -> u64 {
+        self.model_display_names.revision
+    }
+
+    #[cfg(test)]
+    pub(crate) fn jobs_mut(&mut self) -> &mut crate::jobs::JobsStatus {
+        &mut self.jobs
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_model_display_name_for_tests(
+        &mut self,
+        model_id: &str,
+        display_name: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.model_display_names
+            .names
+            .insert(model_id.to_owned(), display_name.to_owned());
+        self.model_display_names.revision = self.model_display_names.revision.wrapping_add(1);
+        cx.notify();
+    }
+
+    pub(crate) fn ensure_model_display_name(&mut self, model_id: &str, cx: &mut Context<Self>) {
+        if self.model_display_names.names.contains_key(model_id)
+            || self.model_display_names.failed.contains(model_id)
+            || self.model_display_names.loading
+        {
+            return;
+        }
+        self.model_display_names.loading = true;
+        let gen_id = self.model_display_names.generation;
+        let requested = model_id.to_owned();
+        let task = self.run_cli(
+            crate::views::settings::args(["models", "list"]),
+            ChildKind::Command,
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            let reply = task.await;
+            let _ = this.update(cx, |state, cx| {
+                if state.model_display_names.generation != gen_id {
+                    return;
+                }
+                state.model_display_names.loading = false;
+                match reply {
+                    Ok(value) => {
+                        let list = crate::views::settings::parse_models_list(&value);
+                        let mut updated = false;
+                        for row in list.rows {
+                            if let Some(name) = row
+                                .display_name
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|n| !n.is_empty())
+                            {
+                                let prev = state
+                                    .model_display_names
+                                    .names
+                                    .insert(row.id, name.to_owned());
+                                if prev.as_deref() != Some(name) {
+                                    updated = true;
+                                }
+                            }
+                        }
+                        if !state.model_display_names.names.contains_key(&requested) {
+                            state.model_display_names.record_failed(requested);
+                        }
+                        if updated {
+                            state.model_display_names.revision =
+                                state.model_display_names.revision.wrapping_add(1);
+                            cx.notify();
+                        }
+                    }
+                    Err(_) => {
+                        state.model_display_names.record_failed(requested);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn invalidate_model_display_names(&mut self) {
+        self.model_display_names.invalidate();
+    }
+
+    /// Clears daemon-sourced active jobs and recent failures (e.g. on
+    /// disconnect or daemon library change) while preserving local-worker state
+    /// and retired-attempt history.
+    pub fn daemon_disconnected(&mut self, cx: &mut Context<Self>) {
+        if self.jobs.clear_daemon_all() {
+            cx.notify();
+        }
+    }
+
+    /// Clears daemon-sourced active jobs (e.g. on `Event::Lagged` or a state
+    /// snapshot reporting `jobs.running == None`) while preserving local-worker
+    /// jobs and failure history.
+    pub fn daemon_clear_active(&mut self, cx: &mut Context<Self>) {
+        if self.jobs.clear_daemon_active() {
             cx.notify();
         }
     }
@@ -1051,8 +1564,13 @@ impl AppState {
         cx: &mut Context<Self>,
     ) {
         use crate::jobs::{ProgressEvent, ProgressEventKind};
-        let changed = if progress.phase == "waiting" {
-            self.jobs.left_waiting(&progress.job_id)
+        let is_failed = matches!(progress.phase.as_str(), "failed" | "crashed" | "gave_up");
+        let outcome = if progress.phase == "waiting" {
+            if self.jobs.left_waiting(&progress.job_id, JobSource::Daemon) {
+                ApplyOutcome::Changed
+            } else {
+                ApplyOutcome::Ignored
+            }
         } else {
             let event = match progress.phase.as_str() {
                 "started" => ProgressEventKind::JobStarted,
@@ -1060,18 +1578,21 @@ impl AppState {
                 "failed" | "crashed" | "gave_up" => ProgressEventKind::JobFailed,
                 _ => ProgressEventKind::Progress,
             };
-            self.jobs.apply(ProgressEvent {
-                event,
-                job_id: Some(progress.job_id.clone()),
-                kind: Some(progress.kind.clone()),
-                meeting_id: progress
-                    .meeting_id
-                    .clone()
-                    .or_else(|| self.generation.meeting_for(&progress.job_id).cloned()),
-                fraction: progress.fraction,
-                failure_attempt: progress.failure_attempt.clone(),
-                message: progress.message.clone(),
-            })
+            self.jobs.apply(
+                ProgressEvent {
+                    event,
+                    job_id: Some(progress.job_id.clone()),
+                    kind: Some(progress.kind.clone()),
+                    meeting_id: progress
+                        .meeting_id
+                        .clone()
+                        .or_else(|| self.generation.meeting_for(&progress.job_id).cloned()),
+                    fraction: progress.fraction,
+                    failure_attempt: progress.failure_attempt.clone(),
+                    message: progress.message.clone(),
+                },
+                JobSource::Daemon,
+            )
         };
         // State snapshots repeat the running job's last event: only a new
         // one means another committed write.
@@ -1088,11 +1609,21 @@ impl AppState {
             self.recheck.seen_event = Some(seen);
             self.recheck_committed(cx);
         }
-        if changed {
-            self.refresh_activity(cx);
-            self.resolve_job_meetings(cx);
-            self.check_generations(cx);
-            cx.notify();
+        match outcome {
+            ApplyOutcome::Changed => {
+                if is_failed {
+                    self.invalidate_activity_refresh(cx);
+                } else {
+                    self.refresh_activity(cx);
+                }
+                self.resolve_job_meetings(cx);
+                self.check_generations(cx);
+                cx.notify();
+            }
+            ApplyOutcome::ReconcileOnly => {
+                self.refresh_activity(cx);
+            }
+            ApplyOutcome::Ignored => {}
         }
     }
 
@@ -1857,6 +2388,10 @@ impl AppState {
     /// The watcher keeps Library and People current while the window is in
     /// the background. Fall back to a read on activation if it failed to start.
     pub(crate) fn window_activated(&mut self, cx: &mut Context<Self>) {
+        // Republish synchronously first so calendar-day "Done today" expiries
+        // clear immediately on wake/activation even before the watcher check.
+        self.activity.update(cx, |feed, cx| feed.publish(cx));
+        self.invalidate_model_display_names();
         if self.watch.is_none() {
             self.refresh_all(cx);
         } else {
@@ -1938,11 +2473,13 @@ impl AppState {
                 let start = std::mem::take(&mut state.worker.start_after_check);
                 match pending {
                     Ok(check) => {
-                        if !check.crashed.is_empty() {
+                        let mut recorded_crashed = false;
+                        for failed in check.crashed {
                             // No worker reports these: show them as failed.
-                            for failed in check.crashed {
-                                state.jobs.record_failure(failed);
-                            }
+                            recorded_crashed |= state.jobs.record_exhausted_failure(failed);
+                        }
+                        if recorded_crashed {
+                            state.invalidate_activity_refresh(cx);
                             state.resolve_job_meetings(cx);
                             cx.notify();
                         }
@@ -2037,6 +2574,8 @@ impl AppState {
         let mut finished = false;
         let mut recheck_progress = false;
         let mut changed = false;
+        let mut failed_changed = false;
+        let mut reconcile_only = false;
         for msg in batch.into_msgs() {
             match msg {
                 WorkerMsg::Progress(mut ev) => {
@@ -2049,14 +2588,23 @@ impl AppState {
                     }
                     recheck_progress |= ev.kind.as_deref() == Some(REIDENTIFY_KIND)
                         && ev.event != crate::jobs::ProgressEventKind::JobStarted;
-                    changed |= self.jobs.apply(ev);
+                    let is_failed = ev.event == crate::jobs::ProgressEventKind::JobFailed;
+                    match self.jobs.apply(ev, JobSource::LocalWorker) {
+                        ApplyOutcome::Changed => {
+                            changed = true;
+                            failed_changed |= is_failed;
+                        }
+                        ApplyOutcome::ReconcileOnly => {
+                            reconcile_only = true;
+                        }
+                        ApplyOutcome::Ignored => {}
+                    }
                 }
                 WorkerMsg::Finished => {
                     changed |=
-                        !self.jobs.active.is_empty() || self.jobs.worker != WorkerState::Idle;
+                        self.jobs.clear_local_active() || self.jobs.worker != WorkerState::Idle;
                     self.worker.exited();
                     self.worker.crashes = 0;
-                    self.jobs.active.clear();
                     self.jobs.worker = WorkerState::Idle;
                     check_again = self.worker.take_rerun();
                     finished = true;
@@ -2065,7 +2613,7 @@ impl AppState {
                     changed = true;
                     self.worker.exited();
                     self.worker.take_rerun();
-                    self.jobs.active.clear();
+                    self.jobs.clear_local_active();
                     self.worker.crashes += 1;
                     let crashes = self.worker.crashes;
                     tracing::warn!(crashes, "queue worker crashed");
@@ -2083,6 +2631,7 @@ impl AppState {
                 WorkerMsg::SpawnFailed(failure) => {
                     self.worker.exited();
                     self.worker.take_rerun();
+                    changed |= self.jobs.clear_local_active();
                     tracing::error!(kind = ?failure.kind, "cannot start the queue worker");
                     let worker = WorkerState::Unavailable {
                         detail: failure.to_string(),
@@ -2118,9 +2667,15 @@ impl AppState {
         }
         self.check_generations(cx);
         if changed {
-            self.refresh_activity(cx);
+            if failed_changed {
+                self.invalidate_activity_refresh(cx);
+            } else {
+                self.refresh_activity(cx);
+            }
             self.resolve_job_meetings(cx);
             cx.notify();
+        } else if reconcile_only {
+            self.refresh_activity(cx);
         }
     }
 

@@ -93,6 +93,7 @@ pub(super) fn cancel_generation(ctx: &mut Ctx<'_>, id: &JobId, run: Option<Strin
             .ok_or_else(|| Error::InvalidInput("This job has no generation run token".into()))?,
     };
     lib.write(|tx| queue.cancel_generation(tx, id, &run))?;
+    let _ = crate::mcp::kick_library_agent(ctx.data_dir(), lib.root());
     ctx.emit(
         json!({ "job_id": id, "run": run, "cancelled": true }),
         |out| writeln!(out, "Cancelled generation {id}."),

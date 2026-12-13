@@ -833,6 +833,9 @@ mod cases {
                         expires_at: None,
                         related_meetings: vec![],
                         import_path: None,
+                        session_id: None,
+                        missing_model_id: None,
+                        copy_meta: None,
                     }],
                     cx,
                 );
@@ -1223,6 +1226,9 @@ mod cases {
                     expires_at: None,
                     related_meetings: vec![],
                     import_path: None,
+                    session_id: None,
+                    missing_model_id: None,
+                    copy_meta: None,
                 }],
                 cx,
             );

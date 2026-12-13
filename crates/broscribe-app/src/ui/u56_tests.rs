@@ -46,6 +46,13 @@ pub(crate) fn root_shell<'a>(
 }
 
 fn job(state: &Entity<AppState>, vcx: &mut VisualTestContext, id: &str) {
+    let feed = state.read_with(vcx, |state, _| state.activity().clone());
+    feed.update(vcx, |feed, cx| {
+        feed.authorize_daemon_for_tests(
+            crate::jobs::activity::DaemonActivitySnapshot::default(),
+            cx,
+        );
+    });
     state.update(vcx, |state, cx| {
         state.daemon_progress(
             &broscribe_ipc::JobProgress {

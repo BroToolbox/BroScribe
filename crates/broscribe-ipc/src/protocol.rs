@@ -1411,7 +1411,12 @@ impl DaemonState {
                 RecordingSessionLookup::Unavailable,
             );
         }
+        let mut issues_by_session =
+            std::collections::HashMap::with_capacity(self.journal_issues.len());
         for issue in &self.journal_issues {
+            issues_by_session
+                .entry(issue.session_id.as_str())
+                .or_insert(issue);
             out.insert(
                 issue.session_id.clone(),
                 RecordingSessionLookup::Stopped(RecordingSessionState {
@@ -1425,10 +1430,9 @@ impl DaemonState {
             );
         }
         for recording in &self.stopped {
-            let issue = self
-                .journal_issues
-                .iter()
-                .find(|issue| issue.session_id == recording.session_id);
+            let issue = issues_by_session
+                .get(recording.session_id.as_str())
+                .copied();
             let lookup = match recording.state {
                 StoppedRecordingState::Failed { .. } => {
                     RecordingSessionLookup::Stopped(RecordingSessionState {

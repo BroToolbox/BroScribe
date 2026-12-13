@@ -81,6 +81,24 @@ pub const JOB_JSON: &str = "job.json";
 /// job once per phase.
 pub const MAX_ATTEMPTS: u32 = 3;
 
+/// Default first retry delay of a failed job, doubled per attempt spent.
+pub const DEFAULT_RETRY_BACKOFF: Duration = Duration::from_secs(10);
+/// Longest retry delay of a failed job.
+pub const MAX_RETRY_DELAY: Duration = Duration::from_secs(3600);
+
+/// Default delay before a job that spent `attempts` runs again: none for a
+/// fresh job, then [`DEFAULT_RETRY_BACKOFF`] doubled per further attempt, at
+/// most [`MAX_RETRY_DELAY`].
+pub fn default_retry_delay(attempts: u32) -> Duration {
+    if attempts == 0 {
+        return Duration::ZERO;
+    }
+    let factor = 1u32 << attempts.saturating_sub(1).min(16);
+    DEFAULT_RETRY_BACKOFF
+        .saturating_mul(factor)
+        .min(MAX_RETRY_DELAY)
+}
+
 /// How long a move whose files could not be checked waits before an
 /// automatic run takes it again ([`LeaseHandle::defer_move_recovery`]): the
 /// blocked check spends no attempt, so without a deadline a scheduler would
@@ -540,6 +558,12 @@ impl QueueSnapshot {
         self.at
     }
 
+    /// Returns a copy of this snapshot evaluated at `at`.
+    pub fn with_at(mut self, at: DateTime<FixedOffset>) -> Self {
+        self.at = at;
+        self
+    }
+
     /// Whether a scheduler would still take `job`: claimable
     /// ([`Job::is_claimable`]) and not held by a fresh lease.
     pub fn is_waiting(&self, job: &Job) -> bool {
@@ -608,7 +632,10 @@ impl QueueSnapshot {
             }
             match job.due_at(self.at, retry_delay) {
                 Some(due) if due <= self.at => out.runnable.push(job.id.clone()),
-                Some(due) => out.wake_at = Some(out.wake_at.map_or(due, |w| w.min(due))),
+                Some(due) => {
+                    out.wake_at = Some(out.wake_at.map_or(due, |w| w.min(due)));
+                    out.next_due_at = Some(out.next_due_at.map_or(due, |d| d.min(due)));
+                }
                 None => {}
             }
         }
@@ -622,8 +649,12 @@ pub struct PendingWork {
     /// Jobs a worker may take now, in scheduler order.
     pub runnable: Vec<JobId>,
     /// When the earliest job waiting for its `not_before` or its retry
-    /// delay becomes due; `None` when none waits.
+    /// delay becomes due (or a live lease needs a recheck); `None` when none waits.
     pub wake_at: Option<DateTime<FixedOffset>>,
+    /// Earliest future `not_before` or retry-delay deadline among jobs without
+    /// a live lease holder (excludes live-holder lease rechecks); `None` when
+    /// no non-held job is waiting on a future deadline.
+    pub next_due_at: Option<DateTime<FixedOffset>>,
     /// `running` or `analyzed` jobs whose crashed holder used their last
     /// attempt, or interactive ones whose holder went away
     /// ([`Queue::is_exhausted`]); no claim runs them again.
@@ -1591,6 +1622,22 @@ impl Queue {
         tx: &mut WriteTx<'_>,
         probe: &dyn ProcessProbe,
     ) -> Result<Vec<JobId>> {
+        Ok(self
+            .fail_exhausted_jobs(tx, probe)?
+            .into_iter()
+            .map(|job| job.id)
+            .collect())
+    }
+
+    /// Marks every exhausted job (see [`Self::is_exhausted`]) `failed` under
+    /// the queue lock and returns the freshly updated [`Job`] records sorted
+    /// by ID so callers retain exact durable failure identities without a
+    /// post-lock re-read.
+    pub fn fail_exhausted_jobs(
+        &self,
+        tx: &mut WriteTx<'_>,
+        probe: &dyn ProcessProbe,
+    ) -> Result<Vec<Job>> {
         let _q = self.lock(QueueLock::DEFAULT_WAIT)?;
         let at = self.lease_now();
         let mut failed = Vec::new();
@@ -1601,10 +1648,10 @@ impl Queue {
             let holder = self.holder(&job, probe, at);
             if exhausted(&job, holder) {
                 self.fail_crashed(&mut job, holder, at)?;
-                failed.push(job.id);
+                failed.push(job);
             }
         }
-        failed.sort();
+        failed.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(failed)
     }
 

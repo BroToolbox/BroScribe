@@ -160,6 +160,30 @@ impl TodayView {
         }
 
         let activity = self.state.read(cx).activity().read(cx).items();
+        let mut published_titles_by_session: std::collections::HashMap<&str, &str> =
+            std::collections::HashMap::new();
+        if self.capture.saved_session_actions {
+            for item in activity {
+                if item.kind != ActivityKind::Transcription || item.state != ActivityState::Failed {
+                    continue;
+                }
+                let Some(meeting) = item.meeting.as_ref() else {
+                    continue;
+                };
+                for action in &item.actions {
+                    if action.verb == ActivityVerb::Retry
+                        && let Some([record, retry, flag, session]) = action.command.as_deref()
+                        && record == "record"
+                        && retry == "retry"
+                        && flag == "--session"
+                    {
+                        published_titles_by_session
+                            .entry(session.as_str())
+                            .or_insert(meeting.title.as_str());
+                    }
+                }
+            }
+        }
         for saving in &self.capture.saving {
             let id = saving.id.clone();
             let (face, action) = match saving.phase {
@@ -196,20 +220,7 @@ impl TodayView {
             };
             let published_title = (self.capture.saved_session_actions
                 && matches!(saving.phase, SavingPhase::Failed { retry: true }))
-            .then(|| {
-                activity.iter().find_map(|item| {
-                    let meeting = item.meeting.as_ref()?;
-                    (item.kind == ActivityKind::Transcription
-                        && item.state == ActivityState::Failed
-                        && item.actions.iter().any(|action| {
-                            action.verb == ActivityVerb::Retry
-                                && action.command.as_deref().is_some_and(|command| {
-                                    command == ["record", "retry", "--session", id.as_str()]
-                                })
-                        }))
-                    .then_some(meeting.title.as_str())
-                })
-            })
+            .then(|| published_titles_by_session.get(id.as_str()).copied())
             .flatten();
             let title = published_title.unwrap_or(&saving.title);
             let detail = saving

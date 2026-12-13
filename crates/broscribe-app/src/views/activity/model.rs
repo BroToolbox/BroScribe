@@ -1,21 +1,134 @@
 //! User-facing Activity rows and transient worker observations.
 
+use std::collections::{HashMap, HashSet};
+
 use gpui::App;
 
 use crate::generation::{generation_cause, generation_recovery};
-use crate::jobs::{FailedJob, WorkerState, core_user_text, failure_text, stored_error};
+use crate::jobs::activity::{DaemonActivitySnapshot, StoppedSessionPhase, StoppedSessionSnapshot};
+use crate::jobs::{FailedJob, JobSource, WorkerState, core_user_text, failure_text, stored_error};
 use crate::state::AppState;
 use crate::ui::format;
 use crate::views::import_sheet::{ImportRuns, file_label};
 use broscribe_core::MeetingId;
 use broscribe_core::activity::{
-    self, ActivityAction, ActivityItem, ActivityKind, ActivityMeeting, ActivityProgress,
-    ActivityState, ActivityVerb, UNREADABLE_QUEUE_ROW,
+    self, ActivityAction, ActivityCopyMeta, ActivityItem, ActivityKind, ActivityMeeting,
+    ActivityProgress, ActivityState, ActivityVerb, UNREADABLE_QUEUE_ROW,
 };
 use broscribe_core::learning::REIDENTIFY_KIND;
-use broscribe_core::queue::{ENRICH_KIND, TEMPLATE_KIND, kind_label};
+use broscribe_core::queue::{ENRICH_KIND, JobId, RECORD_FINAL_KIND, TEMPLATE_KIND, kind_label};
+use broscribe_ipc::protocol::JournalIssue;
+use broscribe_ipc::recording_words;
 
 use super::ActivityToolbar;
+
+/// Priority-ordered Activity sections matching D31 (`Needs you`, `In progress`,
+/// `Queued`, `Done today`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ActivityGroup {
+    NeedsYou,
+    InProgress,
+    Queued,
+    DoneToday,
+}
+
+impl ActivityGroup {
+    pub(crate) fn of(item: &ActivityItem) -> Self {
+        match item.state {
+            ActivityState::Failed | ActivityState::DoneWithProblems => Self::NeedsYou,
+            ActivityState::Queued if item.confirmation.is_some() => Self::NeedsYou,
+            ActivityState::Running => Self::InProgress,
+            ActivityState::Queued => Self::Queued,
+            ActivityState::DoneRecently | ActivityState::Stopped => Self::DoneToday,
+        }
+    }
+}
+
+/// Summary counts across Activity groups + SHL-F85 `WorkerState::Unavailable`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ActivitySummary {
+    pub needs_you_count: usize,
+    pub failure_count: usize,
+    pub in_progress_count: usize,
+    pub queued_count: usize,
+    pub done_today_count: usize,
+}
+
+impl ActivitySummary {
+    pub(crate) fn from_items(items: &[ActivityItem], worker: &WorkerState) -> Self {
+        let mut out = Self::default();
+        if matches!(worker, WorkerState::Unavailable { .. }) {
+            out.needs_you_count += 1;
+            out.failure_count += 1;
+        }
+        for item in items {
+            match ActivityGroup::of(item) {
+                ActivityGroup::NeedsYou => {
+                    out.needs_you_count += 1;
+                    if item.state == ActivityState::Failed
+                        && !super::render::foreign_removal_needs_attention(item)
+                    {
+                        out.failure_count += 1;
+                    }
+                }
+                ActivityGroup::InProgress => out.in_progress_count += 1,
+                ActivityGroup::Queued => out.queued_count += 1,
+                ActivityGroup::DoneToday => out.done_today_count += 1,
+            }
+        }
+        out
+    }
+}
+
+/// Effective runnable queue position for a non-daemon-ranked queued item,
+/// adjusting for jobs already running (`excluded_running_ranks` /
+/// `excluded_provisional_running_ranks`, both sorted ascending) without
+/// double-counting or undercounting. During active capture (`capturing == true`),
+/// provisional drafts run ahead of ordinary jobs and use `local_provisional_rank`.
+pub fn effective_core_ranks(
+    meta: &ActivityCopyMeta,
+    capturing: bool,
+    excluded_running_ranks: &[usize],
+    excluded_provisional_running_ranks: &[usize],
+    any_running: bool,
+) -> Option<usize> {
+    let (rank, excluded) = if capturing && let Some(rank) = meta.local_provisional_rank {
+        (rank, excluded_provisional_running_ranks)
+    } else {
+        (
+            meta.local_runnable_rank.or(meta.local_provisional_rank)?,
+            excluded_running_ranks,
+        )
+    };
+    let excluded_before = excluded.partition_point(|&r| r < rank);
+    Some(rank.saturating_sub(excluded_before) + usize::from(any_running))
+}
+
+/// Scheduler-faithful count of tasks ahead of a queued `item`.
+pub(crate) fn tasks_ahead(
+    item: &ActivityItem,
+    daemon_queued_ahead: &HashMap<&str, usize>,
+    capturing: bool,
+    excluded_running_ranks: &[usize],
+    excluded_provisional_running_ranks: &[usize],
+    any_running: bool,
+) -> Option<usize> {
+    if item.state != ActivityState::Queued {
+        return None;
+    }
+    if let Some(session_id) = item.session_id.as_deref()
+        && let Some(&ahead) = daemon_queued_ahead.get(session_id)
+    {
+        return Some(ahead);
+    }
+    effective_core_ranks(
+        item.copy_meta.as_ref()?,
+        capturing,
+        excluded_running_ranks,
+        excluded_provisional_running_ranks,
+        any_running,
+    )
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct JobEvents {
@@ -25,33 +138,51 @@ pub(super) struct JobEvents {
 }
 
 impl JobEvents {
-    pub(super) fn of(state: &AppState) -> Self {
+    pub(super) fn of(state: &AppState, include_daemon: bool) -> Self {
         Self {
-            running_jobs: running_jobs(state),
+            running_jobs: running_jobs(state, include_daemon),
             worker_starting: state.jobs().worker == WorkerState::Running
-                && state.jobs().active.is_empty(),
-            job_failure: state.shown_job_failure().map(|failed| JobFailureLine {
-                job_id: failed.job_id.clone(),
-                attempt: failed.failure_attempt.clone(),
-                label: {
-                    let kind = failed
-                        .kind
+                && !state
+                    .jobs()
+                    .active
+                    .iter()
+                    .any(|j| j.source == JobSource::LocalWorker),
+            job_failure: state
+                .shown_job_failure(include_daemon)
+                .map(|failed| JobFailureLine {
+                    job_id: failed.job_id.clone(),
+                    attempt: failed.failure_attempt.clone(),
+                    label: {
+                        let kind = failed
+                            .kind
+                            .as_deref()
+                            .map_or(ActivityKind::Other, ActivityKind::for_job);
+                        let base = job_label(state, &failed.job_id, failed.kind.as_deref());
+                        match failed.kind.as_deref() {
+                            Some(job_kind) => kind.failed_label_for_job(job_kind, &base),
+                            None => kind.failed_label(&base),
+                        }
+                    },
+                    meeting: job_meeting(state, failed.meeting_id.as_ref()),
+                    text: failed_job_text(state, failed),
+                    needs_model: matches!(
+                        failed.message.as_deref().and_then(stored_error),
+                        Some(broscribe_core::Error::ModelMissing(_))
+                    ),
+                    missing_model_id: failed
+                        .message
                         .as_deref()
-                        .map_or(ActivityKind::Other, ActivityKind::for_job);
-                    let base = job_label(state, &failed.job_id, failed.kind.as_deref());
-                    match failed.kind.as_deref() {
-                        Some(job_kind) => kind.failed_label_for_job(job_kind, &base),
-                        None => kind.failed_label(&base),
-                    }
-                },
-                meeting: job_meeting(state, failed.meeting_id.as_ref()),
-                text: failed_job_text(state, failed),
-                needs_model: matches!(
-                    failed.message.as_deref().and_then(stored_error),
-                    Some(broscribe_core::Error::ModelMissing(_))
-                ),
-            }),
+                        .and_then(activity::model_missing_id)
+                        .map(str::to_owned),
+                    source: failed.source,
+                }),
         }
+    }
+
+    pub(super) fn job_failure_missing_model_id(&self) -> Option<&str> {
+        self.job_failure
+            .as_ref()
+            .and_then(|f| f.missing_model_id.as_deref())
     }
 }
 
@@ -75,6 +206,8 @@ struct JobFailureLine {
     meeting: Option<ActivityMeeting>,
     text: String,
     needs_model: bool,
+    missing_model_id: Option<String>,
+    source: JobSource,
 }
 
 /// What Activity calls a job of `kind`: the core's label, naming the
@@ -144,11 +277,15 @@ fn job_meeting(state: &AppState, id: Option<&MeetingId>) -> Option<ActivityMeeti
     })
 }
 
-fn running_jobs(state: &AppState) -> Vec<JobLine> {
+fn running_jobs(state: &AppState, include_daemon: bool) -> Vec<JobLine> {
+    let mut seen = HashSet::new();
     state
         .jobs()
         .active
         .iter()
+        .filter(|job| {
+            (include_daemon || job.source != JobSource::Daemon) && seen.insert(&job.job_id)
+        })
         .map(|job| JobLine {
             id: job.job_id.clone(),
             label: job_label(state, &job.job_id, job.kind.as_deref()),
@@ -170,6 +307,8 @@ pub(super) struct Row {
     pub(super) open_models: bool,
     pub(super) from_queue: bool,
     pub(super) has_durable_dismiss: bool,
+    #[allow(dead_code)] // Consumed by P3-B queued-row subtitles.
+    pub(super) tasks_ahead: Option<usize>,
 }
 
 impl Row {
@@ -180,8 +319,18 @@ impl Row {
                 && self.item.state == ActivityState::Failed)
     }
 
+    pub(super) fn daemon_managed_non_dismissible(&self) -> bool {
+        self.item
+            .copy_meta
+            .as_ref()
+            .is_some_and(|meta| meta.daemon_managed_non_dismissible)
+    }
+
     pub(super) fn dismissible(&self) -> bool {
-        !self.has_durable_dismiss && !self.item.holds_only_copy && dismissible(&self.item)
+        !self.daemon_managed_non_dismissible()
+            && !self.has_durable_dismiss
+            && !self.item.holds_only_copy
+            && dismissible(&self.item)
     }
 
     pub(super) fn failure_attempt(&self) -> String {
@@ -193,8 +342,13 @@ impl Row {
 pub(super) const CLEANUP_ROW: &str = "cleanup-";
 
 fn dismissible(item: &ActivityItem) -> bool {
-    // Cleanup rows and the older-recording notice follow their persisted state.
-    !item.id.starts_with(CLEANUP_ROW)
+    // Cleanup rows, daemon-managed issues/blocked discards, and the older-recording
+    // notice follow their persisted/daemon state and cannot be dismissed locally.
+    !item
+        .copy_meta
+        .as_ref()
+        .is_some_and(|meta| meta.daemon_managed_non_dismissible)
+        && !item.id.starts_with(CLEANUP_ROW)
         && item.id != activity::SCHEDULED_STORAGE_ROW
         && item.id != broscribe_core::ledger::older::ROW
         && item.id != UNREADABLE_QUEUE_ROW
@@ -240,26 +394,543 @@ fn transient(
         expires_at: None,
         related_meetings: Vec::new(),
         import_path: None,
+        session_id: None,
+        missing_model_id: None,
+        copy_meta: None,
+    }
+}
+
+fn recording_display_title(title: Option<&str>) -> String {
+    title
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| recording_words::UNTITLED_MEETING.to_owned())
+}
+
+fn apply_journal_issue_overlay(
+    item: &mut ActivityItem,
+    issue: &JournalIssue,
+    stopped: Option<&StoppedSessionSnapshot>,
+) {
+    let meta = item.copy_meta.get_or_insert_with(ActivityCopyMeta::default);
+    meta.daemon_managed_non_dismissible = true;
+    item.expires_at = None;
+    // Strip durable Dismiss from daemon-managed rows so neither UI buttons nor
+    // stale Operation::Item(Dismiss) callbacks can dismiss them.
+    item.actions.retain(|a| a.verb != ActivityVerb::Dismiss);
+
+    if issue.corrupt {
+        // Tier A: corrupt journal -> Failed in NeedsYou, no Retry, keep Discard
+        // ONLY if existing capability checks already granted it.
+        item.state = ActivityState::Failed;
+        item.actions.retain(|a| a.verb != ActivityVerb::Retry);
+        item.progress.fraction = None;
+        item.progress.words = "Recording couldn't be recovered automatically.".into();
+    } else if let Some(words) = recording_words::journal_library_issue(&issue.code) {
+        // Tier B: LibraryBlocked -> DoneWithProblems (attention, excluded from
+        // failure_count), checked BEFORE automatic retrying.
+        item.state = ActivityState::DoneWithProblems;
+        item.actions
+            .retain(|a| !matches!(a.verb, ActivityVerb::Retry | ActivityVerb::Discard));
+        item.progress.fraction = None;
+        item.progress.words = words.to_owned();
+    } else {
+        // Tier C: transient I/O issue auto-retried by sweep_orphans -> Queued.
+        item.state = ActivityState::Queued;
+        item.actions
+            .retain(|a| !matches!(a.verb, ActivityVerb::Retry | ActivityVerb::Discard));
+        item.progress.fraction = None;
+        item.progress.words = "BroScribe tries again automatically".into();
+    }
+    if item.label.is_empty()
+        && let Some(stopped) = stopped
+    {
+        item.label = recording_display_title(stopped.title.as_deref());
+    }
+}
+
+fn daemon_discarding_item(
+    stopped: &StoppedSessionSnapshot,
+    inspection_error: Option<&str>,
+) -> ActivityItem {
+    let title = recording_display_title(stopped.title.as_deref());
+    let (state, label, words) = match inspection_error {
+        None => (
+            ActivityState::Running,
+            format!("Discarding · {title}"),
+            "Discarding recording…".into(),
+        ),
+        Some(err) => (
+            ActivityState::DoneWithProblems,
+            format!("Discard needs attention · {title}"),
+            crate::jobs::refusal_text(err),
+        ),
+    };
+    ActivityItem {
+        id: format!("daemon-discard:{}", stopped.session_id),
+        kind: ActivityKind::Other,
+        label,
+        meeting: None,
+        target: stopped.title.clone(),
+        state,
+        confirmation: None,
+        progress: ActivityProgress {
+            fraction: None,
+            words,
+        },
+        started_at: stopped.stopped_at.fixed_offset(),
+        failure_attempt: None,
+        needs_model: false,
+        holds_only_copy: false,
+        actions: Vec::new(),
+        expires_at: None,
+        related_meetings: Vec::new(),
+        import_path: None,
+        session_id: Some(stopped.session_id.clone()),
+        missing_model_id: None,
+        copy_meta: Some(ActivityCopyMeta {
+            daemon_managed_non_dismissible: true,
+            ..Default::default()
+        }),
+    }
+}
+
+fn daemon_stopped_fallback_item(stopped: &StoppedSessionSnapshot) -> ActivityItem {
+    let title = recording_display_title(stopped.title.as_deref());
+    let final_job_id = JobId::for_key(RECORD_FINAL_KIND, &stopped.session_id).to_string();
+    let (state, label, words, needs_model, missing_model_id) = match &stopped.phase {
+        StoppedSessionPhase::Queued { ahead } => {
+            let words = if *ahead == 0 {
+                "Waiting to save".into()
+            } else if *ahead == 1 {
+                "Waiting · 1 task ahead".into()
+            } else {
+                format!("Waiting · {ahead} tasks ahead")
+            };
+            (
+                ActivityState::Queued,
+                format!("Saving · {title}"),
+                words,
+                false,
+                None,
+            )
+        }
+        StoppedSessionPhase::Running => (
+            ActivityState::Running,
+            format!("Saving · {title}"),
+            "Saving recording…".into(),
+            false,
+            None,
+        ),
+        StoppedSessionPhase::Retrying { attempts, error } => {
+            if stopped.phase.is_recovery_placeholder() {
+                // Recovery placeholder (`attempts == 0 && error == None`) maps
+                // to queued/saving presentation, never "Retrying".
+                (
+                    ActivityState::Queued,
+                    format!("Saving · {title}"),
+                    "Waiting to save".into(),
+                    false,
+                    None,
+                )
+            } else {
+                let cause = stopped
+                    .conflict_paths
+                    .as_deref()
+                    .map(|paths| {
+                        let folders = paths
+                            .lines()
+                            .map(|p| format!("“{p}”"))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        format!(
+                            "A meeting folder already uses this recording's ID. Move {folders} out of the library, then try saving again."
+                        )
+                    })
+                    .or_else(|| {
+                        recording_words::transcription_cause(error.as_deref()).map(str::to_owned)
+                    });
+                let words = match cause {
+                    Some(c) => format!("Retrying (attempt {attempts}) · {c}"),
+                    None => format!("Retrying (attempt {attempts})"),
+                };
+                (
+                    ActivityState::Queued,
+                    format!("Saving · {title}"),
+                    words,
+                    activity::error_needs_model(error.as_deref()),
+                    error
+                        .as_deref()
+                        .and_then(activity::model_missing_id)
+                        .map(str::to_owned),
+                )
+            }
+        }
+        StoppedSessionPhase::Failed { error } => {
+            let cause = stopped
+                .conflict_paths
+                .as_deref()
+                .map(|paths| {
+                    let folders = paths
+                        .lines()
+                        .map(|p| format!("“{p}”"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!(
+                        "A meeting folder already uses this recording's ID. Move {folders} out of the library, then try saving again."
+                    )
+                })
+                .or_else(|| {
+                    recording_words::transcription_cause(error.as_deref()).map(str::to_owned)
+                })
+                .unwrap_or_else(|| "Couldn't save the recording.".into());
+            (
+                ActivityState::Failed,
+                format!("Couldn't save · {title}"),
+                cause,
+                activity::error_needs_model(error.as_deref()),
+                error
+                    .as_deref()
+                    .and_then(activity::model_missing_id)
+                    .map(str::to_owned),
+            )
+        }
+        StoppedSessionPhase::Discarding { inspection_error } => {
+            return daemon_discarding_item(stopped, inspection_error.as_deref());
+        }
+    };
+    ActivityItem {
+        id: final_job_id,
+        kind: ActivityKind::Transcription,
+        label,
+        meeting: None,
+        target: stopped.title.clone(),
+        state,
+        confirmation: None,
+        progress: ActivityProgress {
+            fraction: None,
+            words,
+        },
+        started_at: stopped.stopped_at.fixed_offset(),
+        failure_attempt: None,
+        needs_model,
+        holds_only_copy: false,
+        actions: Vec::new(),
+        expires_at: None,
+        related_meetings: Vec::new(),
+        import_path: None,
+        session_id: Some(stopped.session_id.clone()),
+        missing_model_id,
+        copy_meta: Some(ActivityCopyMeta {
+            daemon_managed_non_dismissible: true,
+            ..ActivityCopyMeta::default()
+        }),
+    }
+}
+
+fn enrich_missing_model_words(state: &AppState, item: &mut ActivityItem) {
+    let Some(model_id) = item.missing_model_id.as_deref() else {
+        return;
+    };
+    let Some(display_name) = state.model_display_name(model_id) else {
+        return;
+    };
+    const GENERIC_CAUSES: [&str; 4] = [
+        "A speech model it needs isn't installed.",
+        "A speaker model it needs isn't installed.",
+        "A search model it needs isn't installed.",
+        "A required helper model isn't installed.",
+    ];
+    let specific = format!("{display_name} isn't installed.");
+    for generic in GENERIC_CAUSES {
+        if item.progress.words.contains(generic) {
+            item.progress.words = item.progress.words.replacen(generic, &specific, 1);
+            break;
+        }
     }
 }
 
 fn visible_items(state: &AppState, events: &JobEvents, cx: &App) -> Vec<ActivityItem> {
     let feed = state.activity().read(cx);
+    let daemon = feed.daemon_activity();
     let mut items = feed.items().to_vec();
+
+    // Pre-index daemon collections once in O(D).
+    let mut daemon_issues: HashMap<&str, &JournalIssue> = HashMap::new();
+    let mut daemon_stopped: HashMap<&str, &StoppedSessionSnapshot> = HashMap::new();
+    let mut daemon_discarding: HashMap<&str, Option<&str>> = HashMap::new();
+    if let Some(daemon) = daemon {
+        for issue in &daemon.journal_issues {
+            daemon_issues.insert(issue.session_id.as_str(), issue);
+        }
+        for stopped in &daemon.stopped {
+            daemon_stopped.insert(stopped.session_id.as_str(), stopped);
+            if let StoppedSessionPhase::Discarding { inspection_error } = &stopped.phase {
+                daemon_discarding.insert(stopped.session_id.as_str(), inspection_error.as_deref());
+            }
+        }
+    }
+
+    // Pre-index Tier 1 session winners in O(N).
+    let mut has_cleanup_session: HashSet<String> = HashSet::new();
+    let mut blocking_discard_receipts: HashSet<String> = HashSet::new();
+    for item in &items {
+        if item.id.starts_with("cleanup-session:") {
+            if let Some(session) = &item.session_id {
+                has_cleanup_session.insert(session.clone());
+            }
+        } else if item.id.starts_with("discard-result:")
+            && !item
+                .copy_meta
+                .as_ref()
+                .is_some_and(|meta| meta.recording_remains)
+            && let Some(session) = &item.session_id
+        {
+            blocking_discard_receipts.insert(session.clone());
+        }
+    }
+
+    // Pass 1: 7-tier per-session_id reconciliation for existing feed items.
+    // `reconciled_final_job_ids` records `JobId::for_key(RECORD_FINAL_KIND, sid)`
+    // for every session already resolved or excluded by Tiers 1–4 / 7 so
+    // transient `events.running_jobs` and `events.job_failure` cannot resurrect
+    // duplicate rows alongside `cleanup-session:`, `discard-result:`,
+    // `daemon-discard:`, `daemon-issue:`, or a `saved_sessions` completion fence.
+    let mut covered_sessions: HashSet<String> = HashSet::new();
+    let mut reconciled_final_job_ids: HashSet<String> = HashSet::new();
+    items.retain_mut(|item| {
+        if item.id.starts_with("cleanup-session:") {
+            if let Some(session) = &item.session_id {
+                covered_sessions.insert(session.clone());
+                reconciled_final_job_ids
+                    .insert(JobId::for_key(RECORD_FINAL_KIND, session).to_string());
+            }
+            return true;
+        }
+        if item.id.starts_with("discard-result:") {
+            if !item
+                .copy_meta
+                .as_ref()
+                .is_some_and(|meta| meta.recording_remains)
+                && let Some(session) = &item.session_id
+            {
+                covered_sessions.insert(session.clone());
+                reconciled_final_job_ids
+                    .insert(JobId::for_key(RECORD_FINAL_KIND, session).to_string());
+            }
+            return true;
+        }
+        let Some(session_id) = item.session_id.clone() else {
+            return true;
+        };
+        // Tier 1: cleanup-session or !recording_remains discard-result wins.
+        if has_cleanup_session.contains(&session_id)
+            || blocking_discard_receipts.contains(&session_id)
+        {
+            reconciled_final_job_ids
+                .insert(JobId::for_key(RECORD_FINAL_KIND, &session_id).to_string());
+            return false;
+        }
+        // Tier 2: authoritative daemon Discarding wins over stale queue final rows.
+        if daemon_discarding.contains_key(session_id.as_str()) {
+            reconciled_final_job_ids
+                .insert(JobId::for_key(RECORD_FINAL_KIND, &session_id).to_string());
+            return false;
+        }
+        // Tier 3: authoritative unresolved journal_issue overlays this row
+        // (including terminal DoneRecently/Stopped final jobs).
+        if let Some(issue) = daemon_issues.get(session_id.as_str()) {
+            apply_journal_issue_overlay(
+                item,
+                issue,
+                daemon_stopped.get(session_id.as_str()).copied(),
+            );
+            reconciled_final_job_ids
+                .insert(JobId::for_key(RECORD_FINAL_KIND, &session_id).to_string());
+            covered_sessions.insert(session_id);
+            return true;
+        }
+        // Tier 4: timestamp-guarded daemon saved_sessions completion fence.
+        if matches!(item.state, ActivityState::Queued | ActivityState::Running)
+            && let Some(daemon) = daemon
+            && let Some(saved) = daemon.saved_sessions.get(&session_id)
+            && item
+                .copy_meta
+                .as_ref()
+                .and_then(|m| m.updated_at)
+                .is_some_and(|updated| updated.to_utc() <= saved.saved_at)
+        {
+            reconciled_final_job_ids
+                .insert(JobId::for_key(RECORD_FINAL_KIND, &session_id).to_string());
+            covered_sessions.insert(session_id);
+            return false;
+        }
+        // Tiers 5 & 6: surviving non-terminal or terminal queue RECORD_FINAL_KIND row.
+        covered_sessions.insert(session_id);
+        true
+    });
+
+    // Pass 2: emit daemon-authoritative rows for sessions not yet covered.
+    if let Some(daemon) = daemon {
+        // Active live recording (coexists with RECORD_PROVISIONAL_KIND drafts).
+        if let Some(active) = &daemon.active {
+            let title = recording_display_title(active.title.as_deref());
+            let words = if active.paused {
+                "Recording paused"
+            } else {
+                "Recording"
+            };
+            items.push(ActivityItem {
+                id: format!("daemon-recording:{}", active.session_id),
+                kind: ActivityKind::Transcription,
+                label: title,
+                meeting: None,
+                target: active.title.clone(),
+                state: ActivityState::Running,
+                confirmation: None,
+                progress: ActivityProgress {
+                    fraction: None,
+                    words: words.into(),
+                },
+                started_at: active.started_at,
+                failure_attempt: None,
+                needs_model: false,
+                holds_only_copy: false,
+                actions: Vec::new(),
+                expires_at: None,
+                related_meetings: Vec::new(),
+                import_path: None,
+                session_id: Some(active.session_id.clone()),
+                missing_model_id: None,
+                copy_meta: Some(ActivityCopyMeta {
+                    daemon_managed_non_dismissible: true,
+                    ..Default::default()
+                }),
+            });
+        }
+        // Tier 2: authoritative daemon Discarding rows.
+        for stopped in &daemon.stopped {
+            let StoppedSessionPhase::Discarding { inspection_error } = &stopped.phase else {
+                continue;
+            };
+            if covered_sessions.contains(&stopped.session_id) {
+                continue;
+            }
+            reconciled_final_job_ids
+                .insert(JobId::for_key(RECORD_FINAL_KIND, &stopped.session_id).to_string());
+            covered_sessions.insert(stopped.session_id.clone());
+            items.push(daemon_discarding_item(stopped, inspection_error.as_deref()));
+        }
+        // Tier 3: standalone unresolved journal_issues (NOT gated by cold-start
+        // Unloaded/unreadable-queue failure suppression).
+        for issue in &daemon.journal_issues {
+            if covered_sessions.contains(&issue.session_id) {
+                continue;
+            }
+            reconciled_final_job_ids
+                .insert(JobId::for_key(RECORD_FINAL_KIND, &issue.session_id).to_string());
+            covered_sessions.insert(issue.session_id.clone());
+            let stopped = daemon_stopped.get(issue.session_id.as_str()).copied();
+            let title = recording_display_title(stopped.and_then(|s| s.title.as_deref()));
+            let mut item = ActivityItem {
+                id: format!("daemon-issue:{}", issue.session_id),
+                kind: ActivityKind::Transcription,
+                label: title,
+                meeting: None,
+                target: stopped.and_then(|s| s.title.clone()),
+                state: ActivityState::Failed,
+                confirmation: None,
+                progress: ActivityProgress {
+                    fraction: None,
+                    words: String::new(),
+                },
+                started_at: stopped
+                    .map(|s| s.stopped_at.fixed_offset())
+                    .unwrap_or_else(broscribe_core::schema::now),
+                failure_attempt: None,
+                needs_model: false,
+                holds_only_copy: false,
+                actions: Vec::new(),
+                expires_at: None,
+                related_meetings: Vec::new(),
+                import_path: None,
+                session_id: Some(issue.session_id.clone()),
+                missing_model_id: None,
+                copy_meta: Some(ActivityCopyMeta {
+                    daemon_managed_non_dismissible: true,
+                    ..Default::default()
+                }),
+            };
+            apply_journal_issue_overlay(&mut item, issue, stopped);
+            items.push(item);
+        }
+        // Tier 7: daemon-only stopped fallback.
+        for stopped in &daemon.stopped {
+            if covered_sessions.contains(&stopped.session_id) {
+                continue;
+            }
+            if daemon.saved_sessions.contains_key(&stopped.session_id) {
+                reconciled_final_job_ids
+                    .insert(JobId::for_key(RECORD_FINAL_KIND, &stopped.session_id).to_string());
+                continue;
+            }
+            if matches!(stopped.phase, StoppedSessionPhase::Failed { .. }) {
+                let final_job_id =
+                    JobId::for_key(RECORD_FINAL_KIND, &stopped.session_id).to_string();
+                if !feed.can_project_daemon_failure(&final_job_id)
+                    || feed.is_suppressed_failure(&final_job_id, None)
+                    || state.has_dismissed_job_failure(&final_job_id)
+                {
+                    reconciled_final_job_ids.insert(final_job_id);
+                    continue;
+                }
+            }
+            covered_sessions.insert(stopped.session_id.clone());
+            items.push(daemon_stopped_fallback_item(stopped));
+        }
+        for saved_session_id in daemon.saved_sessions.keys() {
+            if !covered_sessions.contains(saved_session_id) {
+                reconciled_final_job_ids
+                    .insert(JobId::for_key(RECORD_FINAL_KIND, saved_session_id).to_string());
+            }
+        }
+    }
+
+    // Index items by id for O(1) running-job overlay and failure check.
+    let mut by_id: HashMap<String, usize> = items
+        .iter()
+        .enumerate()
+        .map(|(i, item)| (item.id.clone(), i))
+        .collect();
+
     for job in &events.running_jobs {
-        let item = match items.iter_mut().find(|item| item.id == job.id) {
-            Some(item) if matches!(item.state, ActivityState::Running | ActivityState::Queued) => {
-                item
+        let item = match by_id.get(&job.id).copied() {
+            Some(idx)
+                if matches!(
+                    items[idx].state,
+                    ActivityState::Running | ActivityState::Queued
+                ) && !items[idx]
+                    .copy_meta
+                    .as_ref()
+                    .is_some_and(|meta| meta.daemon_managed_non_dismissible) =>
+            {
+                &mut items[idx]
             }
             Some(_) => continue,
             None => {
+                if reconciled_final_job_ids.contains(&job.id) {
+                    continue;
+                }
+                let idx = items.len();
+                by_id.insert(job.id.clone(), idx);
                 items.push(transient(
                     job.id.clone(),
                     job.label.clone(),
                     ActivityState::Running,
                     job.meeting.clone(),
                 ));
-                items.last_mut().expect("the transient item was just added")
+                &mut items[idx]
             }
         };
         // An event can arrive before the fresh queue snapshot. Use its
@@ -307,7 +978,9 @@ fn visible_items(state: &AppState, events: &JobEvents, cx: &App) -> Vec<Activity
         ));
     }
     if let Some(failure) = &events.job_failure
-        && !items.iter().any(|item| item.id == failure.job_id)
+        && !by_id.contains_key(&failure.job_id)
+        && !reconciled_final_job_ids.contains(&failure.job_id)
+        && (failure.source != JobSource::Daemon || feed.can_project_daemon_failure(&failure.job_id))
         && !feed.is_suppressed_failure(&failure.job_id, failure.attempt.as_deref())
     {
         let mut item = transient(
@@ -317,6 +990,8 @@ fn visible_items(state: &AppState, events: &JobEvents, cx: &App) -> Vec<Activity
             failure.meeting.clone(),
         );
         item.failure_attempt.clone_from(&failure.attempt);
+        item.needs_model = failure.needs_model;
+        item.missing_model_id.clone_from(&failure.missing_model_id);
         items.push(item);
     }
     items.retain(|item| {
@@ -324,6 +999,9 @@ fn visible_items(state: &AppState, events: &JobEvents, cx: &App) -> Vec<Activity
             || item.holds_only_copy
             || !state.job_failure_dismissed(&item.id, &failure_attempt(item))
     });
+    for item in &mut items {
+        enrich_missing_model_words(state, item);
+    }
     items
 }
 
@@ -334,8 +1012,62 @@ pub(super) fn rows_from(
     cx: &App,
 ) -> Vec<Row> {
     let feed = state.activity().read(cx);
+    let daemon = feed.daemon_activity();
     let mut items = visible_items(state, events, cx);
     activity::sort(&mut items);
+    let running_by_id: HashMap<&str, &JobLine> = events
+        .running_jobs
+        .iter()
+        .map(|job| (job.id.as_str(), job))
+        .collect();
+    let capturing = daemon.is_some_and(|d| d.active.is_some());
+    let daemon_queued_ahead: HashMap<&str, usize> = daemon
+        .map(|d| {
+            d.stopped
+                .iter()
+                .filter_map(|s| match s.phase {
+                    StoppedSessionPhase::Queued { ahead } => Some((s.session_id.as_str(), ahead)),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let any_running = daemon.is_some_and(DaemonActivitySnapshot::any_job_running)
+        || items.iter().any(|item| {
+            item.state == ActivityState::Running
+                && (item
+                    .copy_meta
+                    .as_ref()
+                    .is_some_and(|meta| meta.job_kind.is_some())
+                    || running_by_id.contains_key(item.id.as_str()))
+        });
+    let mut excluded_running_ranks: Vec<usize> = Vec::new();
+    let mut excluded_provisional_running_ranks: Vec<usize> = Vec::new();
+    for item in &items {
+        let is_running_job = running_by_id.contains_key(item.id.as_str())
+            || daemon
+                .and_then(|d| d.running_job_id.as_deref())
+                .is_some_and(|id| id == item.id);
+        if !is_running_job {
+            continue;
+        }
+        if let Some(meta) = item.copy_meta.as_ref() {
+            if let Some(rank) = meta.local_runnable_rank {
+                excluded_running_ranks.push(rank);
+            }
+            if let Some(rank) = meta.local_provisional_rank {
+                excluded_provisional_running_ranks.push(rank);
+            }
+        }
+    }
+    excluded_running_ranks.sort_unstable();
+    excluded_provisional_running_ranks.sort_unstable();
+    let mut imports_by_id: HashMap<u64, _> = HashMap::new();
+    let mut imports_by_path: HashMap<&std::path::Path, _> = HashMap::new();
+    for run in imports.summary_runs() {
+        imports_by_id.insert(run.id, run);
+        imports_by_path.entry(run.path.as_path()).or_insert(run);
+    }
     items
         .into_iter()
         .map(|mut item| {
@@ -351,18 +1083,18 @@ pub(super) fn rows_from(
                     || matches!(item.kind, ActivityKind::Summary | ActivityKind::Template))
             {
                 item.progress.words.clone_from(&failure.text);
+                enrich_missing_model_words(state, &mut item);
             }
-            let mut summary_runs = imports.summary_runs();
             let import = if let Some(id) = item
                 .id
                 .strip_prefix("import-sheet:")
                 .and_then(|id| id.parse::<u64>().ok())
             {
-                summary_runs.find(|run| run.id == id)
+                imports_by_id.get(&id).copied()
             } else {
                 item.import_path
-                    .as_ref()
-                    .and_then(|path| summary_runs.find(|run| &run.path == path))
+                    .as_deref()
+                    .and_then(|path| imports_by_path.get(path).copied())
             };
             let detail = if let Some((position, total, run)) = imports.progress()
                 && import.is_some_and(|import| import.id == run.id)
@@ -381,20 +1113,30 @@ pub(super) fn rows_from(
                     !item.label.contains(file) && !item.progress.words.contains(file)
                 })
             };
-            let announcement = events
-                .running_jobs
-                .iter()
-                .find(|job| job.id == item.id)
+            let announcement = running_by_id
+                .get(item.id.as_str())
                 .filter(|job| !job.counting && !job.words.is_empty())
                 .map_or_else(
                     || item.label.clone(),
                     |job| format!("{} · {}", item.label, job.words),
                 );
             let from_queue = feed.is_queue_item(&item.id);
-            let has_durable_dismiss = item
-                .actions
-                .iter()
-                .any(|action| action.verb == ActivityVerb::Dismiss);
+            let has_durable_dismiss = !item
+                .copy_meta
+                .as_ref()
+                .is_some_and(|m| m.daemon_managed_non_dismissible)
+                && item
+                    .actions
+                    .iter()
+                    .any(|action| action.verb == ActivityVerb::Dismiss);
+            let ahead = tasks_ahead(
+                &item,
+                &daemon_queued_ahead,
+                capturing,
+                &excluded_running_ranks,
+                &excluded_provisional_running_ranks,
+                any_running,
+            );
             Row {
                 cleanup_target_name: feed.cleanup_target_name(&item.id).map(str::to_owned),
                 item,
@@ -404,6 +1146,7 @@ pub(super) fn rows_from(
                 open_models: failure.is_some_and(|failure| failure.needs_model),
                 from_queue,
                 has_durable_dismiss,
+                tasks_ahead: ahead,
             }
         })
         .collect()
@@ -413,8 +1156,16 @@ pub(super) fn rows(view: &ActivityToolbar, cx: &App) -> Vec<Row> {
     rows_from(view.state.read(cx), view.imports.read(cx), &view.events, cx)
 }
 
+pub fn summary(state: &AppState, cx: &App) -> ActivitySummary {
+    let include_daemon = state.activity().read(cx).daemon_activity().is_some();
+    let events = JobEvents::of(state, include_daemon);
+    let items = visible_items(state, &events, cx);
+    ActivitySummary::from_items(&items, &state.jobs().worker)
+}
+
 pub(crate) fn counts_for(state: &AppState, cx: &App) -> super::ActivityCounts {
-    let events = JobEvents::of(state);
+    let include_daemon = state.activity().read(cx).daemon_activity().is_some();
+    let events = JobEvents::of(state, include_daemon);
     let items = visible_items(state, &events, cx);
     super::ActivityCounts::from_items(&items)
 }
@@ -438,5 +1189,606 @@ mod tests {
             ..prompt
         };
         assert!(dismissible(&failed_job));
+    }
+
+    #[test]
+    fn p3a_activity_group_summary_and_tasks_ahead_rules() {
+        use crate::jobs::activity::{StoppedSessionPhase, StoppedSessionSnapshot};
+
+        let mut queued = transient("j-q".into(), "Queued".into(), ActivityState::Queued, None);
+        queued.copy_meta = Some(ActivityCopyMeta {
+            local_runnable_rank: Some(2),
+            ..Default::default()
+        });
+        assert_eq!(ActivityGroup::of(&queued), ActivityGroup::Queued);
+
+        // No running job -> tasks_ahead == local_runnable_rank (2).
+        let empty_daemon: HashMap<&str, usize> = HashMap::new();
+        assert_eq!(
+            tasks_ahead(&queued, &empty_daemon, false, &[], &[], false),
+            Some(2)
+        );
+        // Running job already excluded from runnable ranks -> 2 + 1 = 3 (no undercounting).
+        assert_eq!(
+            tasks_ahead(&queued, &empty_daemon, false, &[], &[], true),
+            Some(3)
+        );
+        // Running job was still at runnable rank 0 -> (2 - 1) + 1 = 2 (no double-counting).
+        assert_eq!(
+            tasks_ahead(&queued, &empty_daemon, false, &[0], &[], true),
+            Some(2)
+        );
+
+        // During active capture, provisional draft uses local_provisional_rank (0)
+        // instead of general local_runnable_rank (4).
+        let mut provisional =
+            transient("j-prov".into(), "Draft".into(), ActivityState::Queued, None);
+        provisional.copy_meta = Some(ActivityCopyMeta {
+            job_kind: Some(broscribe_core::queue::RECORD_PROVISIONAL_KIND.into()),
+            local_runnable_rank: Some(4),
+            local_provisional_rank: Some(0),
+            ..Default::default()
+        });
+        assert_eq!(
+            tasks_ahead(&provisional, &empty_daemon, false, &[], &[], false),
+            Some(4)
+        );
+        assert_eq!(
+            tasks_ahead(&provisional, &empty_daemon, true, &[], &[], false),
+            Some(0)
+        );
+        assert_eq!(
+            tasks_ahead(&provisional, &empty_daemon, true, &[], &[], true),
+            Some(1)
+        );
+
+        // Authoritative daemon Queued { ahead } overrides core rank.
+        let mut daemon_q = queued.clone();
+        daemon_q.session_id = Some("s-1".into());
+        let daemon_ahead: HashMap<&str, usize> = [("s-1", 5)].into_iter().collect();
+        assert_eq!(
+            tasks_ahead(&daemon_q, &daemon_ahead, false, &[0], &[], true),
+            Some(5)
+        );
+
+        // Recovery placeholder Retrying { attempts: 0, error: None } projects as
+        // Queued / "Waiting to save", never "Retrying".
+        let placeholder = StoppedSessionSnapshot {
+            session_id: "s-placeholder".into(),
+            title: Some("Synthetic meeting".into()),
+            phase: StoppedSessionPhase::Retrying {
+                attempts: 0,
+                error: None,
+            },
+            stopped_at: chrono::Utc::now(),
+            stop_reason: None,
+            conflict_paths: None,
+            frozen_journal_folder: None,
+        };
+        let projected = daemon_stopped_fallback_item(&placeholder);
+        assert_eq!(projected.state, ActivityState::Queued);
+        assert!(!projected.progress.words.contains("Retrying"));
+
+        // ActivitySummary counts Unavailable once in needs_you_count & failure_count,
+        // while Restarting is uncounted.
+        let failed = transient("j-f".into(), "Failed".into(), ActivityState::Failed, None);
+        let attention = transient(
+            "j-a".into(),
+            "Attention".into(),
+            ActivityState::DoneWithProblems,
+            None,
+        );
+        let done = transient(
+            "j-d".into(),
+            "Done".into(),
+            ActivityState::DoneRecently,
+            None,
+        );
+        let items = [queued, failed, attention, done];
+
+        let restarting =
+            ActivitySummary::from_items(&items, &WorkerState::Restarting { crashes: 1 });
+        assert_eq!(restarting.needs_you_count, 2);
+        assert_eq!(restarting.failure_count, 1);
+        assert_eq!(restarting.queued_count, 1);
+        assert_eq!(restarting.done_today_count, 1);
+
+        let unavailable = ActivitySummary::from_items(
+            &items,
+            &WorkerState::Unavailable {
+                detail: "synthetic".into(),
+                crashes: Some(3),
+            },
+        );
+        assert_eq!(unavailable.needs_you_count, 3);
+        assert_eq!(unavailable.failure_count, 2);
+    }
+
+    #[test]
+    fn p3a_journal_issue_overlay_strips_dismiss_and_enforces_three_tiers() {
+        let mut base = transient(
+            "j-final".into(),
+            "Failed".into(),
+            ActivityState::Failed,
+            None,
+        );
+        base.actions = vec![
+            ActivityAction::app(ActivityVerb::Retry),
+            ActivityAction::app(ActivityVerb::Discard),
+            ActivityAction::app(ActivityVerb::Dismiss),
+        ];
+
+        // Tier A (corrupt): Failed, strips Retry & Dismiss, preserves granted Discard, non-dismissible.
+        let mut tier_a = base.clone();
+        apply_journal_issue_overlay(
+            &mut tier_a,
+            &JournalIssue {
+                session_id: "s-a".into(),
+                code: "corrupt".into(),
+                corrupt: true,
+            },
+            None,
+        );
+        assert_eq!(tier_a.state, ActivityState::Failed);
+        assert!(!dismissible(&tier_a));
+        assert!(
+            !tier_a
+                .actions
+                .iter()
+                .any(|a| a.verb == ActivityVerb::Dismiss)
+        );
+        assert!(!tier_a.actions.iter().any(|a| a.verb == ActivityVerb::Retry));
+        assert!(
+            tier_a
+                .actions
+                .iter()
+                .any(|a| a.verb == ActivityVerb::Discard)
+        );
+
+        // Tier B (LibraryBlocked): DoneWithProblems (attention), strips Dismiss/Retry/Discard.
+        let mut tier_b = base.clone();
+        apply_journal_issue_overlay(
+            &mut tier_b,
+            &JournalIssue {
+                session_id: "s-b".into(),
+                code: broscribe_ipc::recording_words::JOURNAL_LIBRARY_UNKNOWN.into(),
+                corrupt: false,
+            },
+            None,
+        );
+        assert_eq!(tier_b.state, ActivityState::DoneWithProblems);
+        assert!(!dismissible(&tier_b));
+        assert!(tier_b.actions.is_empty());
+
+        // Tier C (transient auto-retry): Queued, non-dismissible.
+        let mut tier_c = base;
+        apply_journal_issue_overlay(
+            &mut tier_c,
+            &JournalIssue {
+                session_id: "s-c".into(),
+                code: "io".into(),
+                corrupt: false,
+            },
+            None,
+        );
+        assert_eq!(tier_c.state, ActivityState::Queued);
+        assert!(!dismissible(&tier_c));
+        assert!(tier_c.actions.is_empty());
+    }
+
+    #[gpui::test]
+    fn p3a_seven_tier_reconciliation_handles_receipts_issues_saved_fence_and_discarding(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::jobs::activity::{
+            DaemonActivitySnapshot, QueueSnapshotState, SavedSessionSnapshot, StoppedSessionPhase,
+            StoppedSessionSnapshot,
+        };
+        use crate::state::{AppState, AppStateInit};
+        use broscribe_core::config::Config;
+        use broscribe_core::maintenance::ModeLease;
+        use broscribe_platform::ResolvedPaths;
+        use gpui::AppContext as _;
+        use std::path::PathBuf;
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let lib = broscribe_core::Library::open(dir.path().join("lib")).unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let paths = ResolvedPaths {
+            data_dir: data_dir.clone(),
+            cache_dir: dir.path().join("cache"),
+            default_library_dir: dir.path().join("lib"),
+            data_dir_overridden: true,
+            data_dir_from_env: None,
+            library_from_env: None,
+        };
+        let init = AppStateInit::new(
+            paths,
+            Config::default(),
+            lib,
+            PathBuf::from("/bin/true"),
+            Arc::new(ModeLease::acquire(&data_dir, ModeLease::DEFAULT_WAIT).unwrap()),
+        )
+        .unwrap();
+        let state = cx.new(|cx| AppState::new(init, cx));
+        let feed = state.read_with(cx, |s, _| s.activity().clone());
+
+        let t0 = broscribe_core::schema::now();
+        let t_earlier = t0 - chrono::Duration::seconds(30);
+        let t_later = t0 + chrono::Duration::seconds(30);
+
+        // Build feed items covering:
+        // 1. s-remains: discard-result with recording_remains == true + failed queue row (both survive!).
+        // 2. s-dismissed-overlay: durable Failed queue row ALREADY dismissed locally, overlaid by Tier B issue -> must remain visible & non-dismissible!
+        // 3. s-saved-old: Queued row with updated_at <= saved_at -> suppressed by Tier 4 fence.
+        // 4. s-saved-new: Queued row with updated_at > saved_at -> NOT suppressed (restart_finished).
+        // 5. s-discarding: cached Failed row superseded by Tier 2 daemon Discarding { Some("io") } even though previously dismissed!
+        let mut remains_receipt = transient(
+            "discard-result:s-remains".into(),
+            "Recording left in place · S".into(),
+            ActivityState::DoneRecently,
+            None,
+        );
+        remains_receipt.session_id = Some("s-remains".into());
+        remains_receipt.copy_meta = Some(ActivityCopyMeta {
+            recording_remains: true,
+            ..Default::default()
+        });
+
+        let mut remains_failed = transient(
+            "j-remains".into(),
+            "Couldn't save".into(),
+            ActivityState::Failed,
+            None,
+        );
+        remains_failed.session_id = Some("s-remains".into());
+        remains_failed.failure_attempt = Some("queue:1".into());
+
+        let mut overlaid = transient(
+            "j-overlaid".into(),
+            "Couldn't save".into(),
+            ActivityState::Failed,
+            None,
+        );
+        overlaid.session_id = Some("s-overlaid".into());
+        overlaid.failure_attempt = Some("queue:3".into());
+        overlaid.actions = vec![ActivityAction::app(ActivityVerb::Dismiss)];
+
+        let mut saved_old = transient(
+            "j-saved-old".into(),
+            "Saving old".into(),
+            ActivityState::Queued,
+            None,
+        );
+        saved_old.session_id = Some("s-saved-old".into());
+        saved_old.copy_meta = Some(ActivityCopyMeta {
+            updated_at: Some(t_earlier),
+            ..Default::default()
+        });
+
+        let mut saved_new = transient(
+            "j-saved-new".into(),
+            "Saving restarted".into(),
+            ActivityState::Queued,
+            None,
+        );
+        saved_new.session_id = Some("s-saved-new".into());
+        saved_new.copy_meta = Some(ActivityCopyMeta {
+            updated_at: Some(t_later),
+            ..Default::default()
+        });
+
+        let mut discarding_cached = transient(
+            "j-discarding".into(),
+            "Couldn't save".into(),
+            ActivityState::Failed,
+            None,
+        );
+        discarding_cached.session_id = Some("s-discarding".into());
+        discarding_cached.failure_attempt = Some("queue:2".into());
+        discarding_cached.actions = vec![ActivityAction::app(ActivityVerb::Dismiss)];
+
+        // Pre-dismiss both j-overlaid and j-discarding locally.
+        state.update(cx, |s, cx| {
+            s.dismiss_job_failure("j-overlaid".into(), "queue:3".into(), cx);
+            s.dismiss_job_failure("j-discarding".into(), "queue:2".into(), cx);
+        });
+
+        feed.update(cx, |feed, cx| {
+            feed.set_local_items(
+                "test-7tier",
+                vec![
+                    remains_receipt,
+                    remains_failed,
+                    overlaid,
+                    saved_old,
+                    saved_new,
+                    discarding_cached,
+                ],
+                cx,
+            );
+            feed.set_queue_snapshot_state_for_tests(
+                QueueSnapshotState::Loaded {
+                    queue_unreadable: false,
+                    unreadable_job_ids: HashSet::new(),
+                },
+                cx,
+            );
+            feed.authorize_daemon_for_tests(
+                DaemonActivitySnapshot {
+                    active: None,
+                    stopped: vec![StoppedSessionSnapshot {
+                        session_id: "s-discarding".into(),
+                        title: Some("Blocked discard".into()),
+                        phase: StoppedSessionPhase::Discarding {
+                            inspection_error: Some("io".into()),
+                        },
+                        stopped_at: t0.to_utc(),
+                        stop_reason: None,
+                        conflict_paths: None,
+                        frozen_journal_folder: None,
+                    }],
+                    saved_sessions: [
+                        (
+                            "s-saved-old".into(),
+                            SavedSessionSnapshot {
+                                meeting_id: "m-000001".into(),
+                                title: None,
+                                saved_at: t0.to_utc(),
+                            },
+                        ),
+                        (
+                            "s-saved-new".into(),
+                            SavedSessionSnapshot {
+                                meeting_id: "m-000002".into(),
+                                title: None,
+                                saved_at: t0.to_utc(),
+                            },
+                        ),
+                    ]
+                    .into_iter()
+                    .collect(),
+                    journal_issues: vec![JournalIssue {
+                        session_id: "s-overlaid".into(),
+                        code: recording_words::JOURNAL_LIBRARY_UNKNOWN.into(),
+                        corrupt: false,
+                    }],
+                    running_job_id: None,
+                },
+                cx,
+            );
+        });
+
+        cx.update(|cx| {
+            let app = state.read(cx);
+            let events = JobEvents::of(app, true);
+            let items = visible_items(app, &events, cx);
+            let ids: HashSet<&str> = items.iter().map(|i| i.id.as_str()).collect();
+            // (a) recording_remains receipt AND recovered failure both survive.
+            assert!(ids.contains("discard-result:s-remains"));
+            assert!(ids.contains("j-remains"));
+            // (b) previously dismissed row overlaid by Tier B issue stays visible & non-dismissible.
+            let overlaid_row = items.iter().find(|i| i.id == "j-overlaid").unwrap();
+            assert_eq!(overlaid_row.state, ActivityState::DoneWithProblems);
+            assert!(!dismissible(overlaid_row));
+            assert!(
+                !overlaid_row
+                    .actions
+                    .iter()
+                    .any(|a| a.verb == ActivityVerb::Dismiss)
+            );
+            // (d) saved fence suppresses updated_at <= saved_at, keeps updated_at > saved_at.
+            assert!(!ids.contains("j-saved-old"));
+            assert!(ids.contains("j-saved-new"));
+            // (e) blocked daemon Discarding replaces previously dismissed cached Failed row.
+            assert!(!ids.contains("j-discarding"));
+            let disc_row = items
+                .iter()
+                .find(|i| i.id == "daemon-discard:s-discarding")
+                .unwrap();
+            assert_eq!(disc_row.state, ActivityState::DoneWithProblems);
+            assert!(!dismissible(disc_row));
+
+            // Summary parity matches visible items!
+            let sum = summary(app, cx);
+            // NeedsYou: j-remains (Failed), j-overlaid (DoneWithProblems), daemon-discard:s-discarding (DoneWithProblems).
+            assert_eq!(sum.needs_you_count, 3);
+            assert_eq!(sum.failure_count, 1);
+            assert_eq!(sum.queued_count, 1);
+            assert_eq!(sum.done_today_count, 1);
+        });
+    }
+
+    #[gpui::test]
+    fn p3a_transient_events_respect_seven_tier_and_any_running_excludes_capture_and_discard(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::jobs::activity::{
+            ActiveRecordingSnapshot, DaemonActivitySnapshot, QueueSnapshotState,
+            SavedSessionSnapshot, StoppedSessionPhase, StoppedSessionSnapshot,
+        };
+        use crate::jobs::{JobSource, ProgressEvent, ProgressEventKind};
+        use crate::state::{AppState, AppStateInit};
+        use broscribe_core::config::Config;
+        use broscribe_core::maintenance::ModeLease;
+        use broscribe_platform::ResolvedPaths;
+        use gpui::AppContext as _;
+        use std::path::PathBuf;
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let lib = broscribe_core::Library::open(dir.path().join("lib")).unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let paths = ResolvedPaths {
+            data_dir: data_dir.clone(),
+            cache_dir: dir.path().join("cache"),
+            default_library_dir: dir.path().join("lib"),
+            data_dir_overridden: true,
+            data_dir_from_env: None,
+            library_from_env: None,
+        };
+        let init = AppStateInit::new(
+            paths,
+            Config::default(),
+            lib,
+            PathBuf::from("/bin/true"),
+            Arc::new(ModeLease::acquire(&data_dir, ModeLease::DEFAULT_WAIT).unwrap()),
+        )
+        .unwrap();
+        let state = cx.new(|cx| AppState::new(init, cx));
+        let feed = state.read_with(cx, |s, _| s.activity().clone());
+        let imports = cx.new(|_| ImportRuns::default());
+
+        let t0 = broscribe_core::schema::now();
+        let s_disc = "s-disc-transient";
+        let s_tier_c = "s-tier-c-transient";
+        let s_saved = "s-saved-transient";
+        let j_disc = JobId::for_key(RECORD_FINAL_KIND, s_disc).to_string();
+        let j_tier_c = JobId::for_key(RECORD_FINAL_KIND, s_tier_c).to_string();
+        let j_saved = JobId::for_key(RECORD_FINAL_KIND, s_saved).to_string();
+
+        let mut tier_c_row = transient(
+            j_tier_c.clone(),
+            "Saving".into(),
+            ActivityState::Queued,
+            None,
+        );
+        tier_c_row.session_id = Some(s_tier_c.into());
+
+        let mut queued_summary = transient(
+            "j-summary-0".into(),
+            "Summarizing".into(),
+            ActivityState::Queued,
+            None,
+        );
+        queued_summary.copy_meta = Some(ActivityCopyMeta {
+            job_kind: Some("enrich".into()),
+            local_runnable_rank: Some(0),
+            ..Default::default()
+        });
+
+        feed.update(cx, |feed, cx| {
+            feed.set_local_items("test-transient", vec![tier_c_row, queued_summary], cx);
+            feed.set_queue_snapshot_state_for_tests(
+                QueueSnapshotState::Loaded {
+                    queue_unreadable: false,
+                    unreadable_job_ids: HashSet::new(),
+                },
+                cx,
+            );
+            feed.authorize_daemon_for_tests(
+                DaemonActivitySnapshot {
+                    active: Some(ActiveRecordingSnapshot {
+                        session_id: "s-live".into(),
+                        title: Some("Live call".into()),
+                        started_at: t0,
+                        paused: false,
+                    }),
+                    stopped: vec![StoppedSessionSnapshot {
+                        session_id: s_disc.into(),
+                        title: Some("Discarding call".into()),
+                        phase: StoppedSessionPhase::Discarding {
+                            inspection_error: None,
+                        },
+                        stopped_at: t0.to_utc(),
+                        stop_reason: None,
+                        conflict_paths: None,
+                        frozen_journal_folder: None,
+                    }],
+                    saved_sessions: [(
+                        s_saved.into(),
+                        SavedSessionSnapshot {
+                            meeting_id: "m-20260415-1000-aaaa".into(),
+                            title: None,
+                            saved_at: t0.to_utc(),
+                        },
+                    )]
+                    .into_iter()
+                    .collect(),
+                    journal_issues: vec![JournalIssue {
+                        session_id: s_tier_c.into(),
+                        code: "io".into(),
+                        corrupt: false,
+                    }],
+                    running_job_id: None,
+                },
+                cx,
+            );
+        });
+
+        // First: verify with ZERO worker jobs running (only live capture + daemon discard),
+        // queued summary at rank 0 has tasks_ahead == Some(0), NOT Some(1)!
+        cx.update(|cx| {
+            let app = state.read(cx);
+            let events = JobEvents::of(app, true);
+            let projected = rows_from(app, imports.read(cx), &events, cx);
+            let sum_row = projected
+                .iter()
+                .find(|r| r.item.id == "j-summary-0")
+                .unwrap();
+            assert_eq!(
+                sum_row.tasks_ahead,
+                Some(0),
+                "live recording and daemon discard must not inflate any_running / tasks_ahead"
+            );
+        });
+
+        // Second: inject transient running_jobs for s_disc, s_tier_c, and s_saved, plus
+        // a transient job_failure for s_disc. None may duplicate reconciled sessions or
+        // overwrite Tier C recovery back into Running!
+        state.update(cx, |s, _| {
+            for jid in [&j_disc, &j_tier_c, &j_saved] {
+                s.jobs_mut().apply(
+                    ProgressEvent {
+                        event: ProgressEventKind::JobStarted,
+                        job_id: Some(jid.clone()),
+                        kind: Some(RECORD_FINAL_KIND.into()),
+                        meeting_id: None,
+                        failure_attempt: None,
+                        fraction: Some(0.5),
+                        message: Some("Transcribing".into()),
+                    },
+                    JobSource::Daemon,
+                );
+            }
+            s.jobs_mut().apply(
+                ProgressEvent {
+                    event: ProgressEventKind::JobFailed,
+                    job_id: Some(j_disc.clone()),
+                    kind: Some(RECORD_FINAL_KIND.into()),
+                    meeting_id: None,
+                    failure_attempt: Some("queue:1".into()),
+                    fraction: None,
+                    message: Some("stale failure".into()),
+                },
+                JobSource::Daemon,
+            );
+        });
+
+        cx.update(|cx| {
+            let app = state.read(cx);
+            let events = JobEvents::of(app, true);
+            let items = visible_items(app, &events, cx);
+            let ids: HashSet<&str> = items.iter().map(|i| i.id.as_str()).collect();
+            assert!(ids.contains("daemon-discard:s-disc-transient"));
+            assert!(
+                !ids.contains(j_disc.as_str()),
+                "transient progress/failure must not duplicate Tier 2 daemon-discard row"
+            );
+            assert!(
+                !ids.contains(j_saved.as_str()),
+                "transient progress must not duplicate Tier 4 saved_sessions row"
+            );
+            let tier_c = items.iter().find(|i| i.id == j_tier_c).unwrap();
+            assert_eq!(
+                tier_c.state,
+                ActivityState::Queued,
+                "transient progress must not overwrite Tier C automatic-recovery row back to Running"
+            );
+            assert_eq!(tier_c.progress.words, "BroScribe tries again automatically");
+        });
     }
 }

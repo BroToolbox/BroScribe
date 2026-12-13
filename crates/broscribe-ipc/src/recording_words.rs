@@ -21,6 +21,15 @@ pub fn recording_save_conflict(error: Option<&str>) -> Option<&'static str> {
         .find(|cause| error.starts_with(cause))
 }
 
+/// Extracts newline-separated conflicting folder paths appended after
+/// [`RECORDING_FOLDER_CONFLICT`], when present and non-empty.
+pub fn conflicting_folders(error: Option<&str>) -> Option<&str> {
+    let (_, paths) = error?
+        .strip_prefix(RECORDING_FOLDER_CONFLICT)?
+        .split_once('\n')?;
+    (!paths.trim().is_empty()).then_some(paths)
+}
+
 /// Guidance for recording journals kept outside the open library's queue.
 pub fn journal_library_issue(code: &str) -> Option<&'static str> {
     match code {
@@ -70,34 +79,12 @@ pub fn stop_reason_text(reason: &str) -> &'static str {
 /// Known final-job causes, with any filenames or pipeline messages removed.
 pub fn transcription_cause(error: Option<&str>) -> Option<&'static str> {
     let error = error?.trim();
-    let code = match error.split_once(':').map(|(prefix, _)| prefix) {
-        Some("model missing") => "model_missing",
-        Some("schema error") => "schema",
-        Some("decode error") => "decode",
-        Some("inference error") => "inference",
-        Some("library busy") => "library_busy",
-        Some("lease lost") => "lease_lost",
-        Some("not found") => "not_found",
-        _ => error,
-    };
-    Some(match code {
-        "model_missing" => "A model it needs isn't installed.",
-        "io" => "BroScribe couldn't read or write a file.",
-        "schema" | "decode" => "Its saved data couldn't be read.",
-        "inference" => "A model on this computer couldn't finish.",
-        "library_busy" | "busy" => "BroScribe is busy with the library.",
-        "lease_lost" => "Another BroScribe process took over this work.",
-        "not_found" => "Part of the recording is missing.",
-        "worker crashed" | "worker exited without completing the job" => {
-            "The background worker stopped unexpectedly."
-        }
-        "worker exhausted its attempts" => "Every attempt stopped unexpectedly.",
-        _ => {
-            return recording_save_conflict(Some(error)).or_else(|| {
-                broscribe_core::activity::final_save_recovery(Some(error)).map(|(_, cause)| cause)
-            });
-        }
-    })
+    broscribe_core::activity::failed_job_cause(
+        broscribe_core::queue::RECORD_FINAL_KIND,
+        Some(error),
+    )
+    .or_else(|| recording_save_conflict(Some(error)))
+    .or_else(|| broscribe_core::activity::final_save_recovery(Some(error)).map(|(_, cause)| cause))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -292,5 +279,22 @@ mod tests {
             let stored = format!("{guidance} The recording audio was kept.\n/synthetic/private");
             assert_eq!(transcription_cause(Some(&stored)), Some(guidance));
         }
+        assert_eq!(
+            transcription_cause(Some(
+                "loading the models failed: model missing: parakeet-tdt"
+            )),
+            Some("A speech model it needs isn't installed.")
+        );
+        assert_eq!(
+            transcription_cause(Some("inference error: runtime failed")),
+            Some("A speech model on this computer couldn't finish.")
+        );
+        let conflict =
+            format!("{RECORDING_FOLDER_CONFLICT}\n2026/01/conflict-a\n2026/01/conflict-b");
+        assert_eq!(
+            conflicting_folders(Some(&conflict)),
+            Some("2026/01/conflict-a\n2026/01/conflict-b")
+        );
+        assert_eq!(conflicting_folders(Some(RECORDING_FOLDER_CONFLICT)), None);
     }
 }

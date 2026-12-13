@@ -1874,6 +1874,7 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<CancelGenerationParams>,
     ) -> CallToolResult {
+        let data_dir = self.data_dir.clone();
         reply(
             self.gated_write(&ctx, move |lib, _, cancel| {
                 use broscribe_core::queue::{JobId, Queue};
@@ -1882,6 +1883,7 @@ impl Server {
                     || cancel.check(),
                     |tx| Queue::open(tx.root())?.cancel_generation(tx, &id, &p.run),
                 )?;
+                let _ = kick_library_agent(&data_dir, lib.root());
                 Ok(json!({ "job_id": id, "run": p.run, "cancelled": true }))
             })
             .await,

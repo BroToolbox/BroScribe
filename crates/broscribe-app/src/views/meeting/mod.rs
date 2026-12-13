@@ -6673,6 +6673,9 @@ mod tests {
                 meeting_id: None,
                 failure_attempt: None,
                 message: Some(stored.into()),
+                source: crate::jobs::JobSource::LocalWorker,
+                seq: 0,
+                untokened: true,
             });
             assert_eq!(cache_job_failure(&jobs, &job).as_deref(), Some(words));
         }

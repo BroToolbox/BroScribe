@@ -2221,6 +2221,7 @@ fn other_core_cleanup_paths_ask_only_through_the_cleanup_helpers() {
             &[
                 "pub fn recorded_meeting_id(",
                 "pub fn fail_exhausted(",
+                "pub fn fail_exhausted_jobs(",
                 "pub fn is_exhausted(",
                 "pub fn folder_keeps_only_copy(",
                 "pub fn folder_in_use(",
@@ -5676,4 +5677,146 @@ fn r58_diagnostics_distinguish_retained_legacy_audio_from_unpublished_meetings()
             .unpublished_meetings,
         vec![unfinished]
     );
+}
+
+#[test]
+fn p3a_session_meetings_batch_mixed_journal_and_damaged_candidates_with_counters() {
+    use chrono::TimeZone as _;
+
+    let fx = Fx::new();
+    let started_ok = chrono::Utc
+        .with_ymd_and_hms(2026, 4, 15, 10, 30, 0)
+        .unwrap();
+    let started_damaged = chrono::Utc
+        .with_ymd_and_hms(2026, 4, 15, 10, 31, 0)
+        .unwrap();
+    let session_ok = "s-20260415-103000-aaaa";
+    let session_damaged = "s-20260415-103100-bbbb";
+    let session_gone = "s-20260415-103000-cccc";
+
+    // Write valid journal manifests for session_ok (10:30) and session_damaged (10:31)
+    // in the same month so partition_point + take_while isolates the damaged minute.
+    let lib_canon = fx.lib.root().canonicalize().unwrap();
+    for (sid, started) in [(session_ok, started_ok), (session_damaged, started_damaged)] {
+        let jdir = fx.journal_root().join(sid);
+        fs::create_dir_all(&jdir).unwrap();
+        let manifest = serde_json::json!({
+            "version": 1,
+            "session_id": sid,
+            "started_at": started.to_rfc3339(),
+            "meta": {
+                "library_root": lib_canon,
+            },
+        });
+        fs::write(
+            jdir.join("session.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+    }
+
+    // Create a valid meeting linked to session_ok in minute 10:30.
+    let mut m_ok = meeting("m-009901", Handling::Copy, "audio.m4a");
+    m_ok.started_at = started_ok.fixed_offset();
+    m_ok.source = crate::schema::Source::Recording;
+    m_ok.source_id = Some(format!("recording:{session_ok}"));
+    fx.save(&m_ok);
+
+    // Create a damaged meeting folder in minute 10:31 of the same month.
+    let month_dir = fx.lib.root().join("2026").join("04");
+    let damaged_dir = month_dir.join("2026-04-15-1031-damaged");
+    fs::create_dir_all(&damaged_dir).unwrap();
+    fs::write(damaged_dir.join("meeting.json"), b"{ not valid json").unwrap();
+
+    // Create a journal-less published meeting for session_gone via session ledger
+    // in the same month so the library has 1 month directory total and
+    // month_listings_count() <= 1 proves TolerantMeetingLookup is reused!
+    let mut m_gone = meeting("m-009902", Handling::Copy, "audio.m4a");
+    m_gone.started_at = started_ok.fixed_offset();
+    m_gone.source = crate::schema::Source::Recording;
+    m_gone.source_id = Some(format!("recording:{session_gone}"));
+    m_gone.processing.status = crate::schema::ProcessingStatus::Done;
+    fx.save(&m_gone);
+    let gone_dir = fx.journal_root().join(session_gone);
+    let q = Queue::open(fx.lib.root()).unwrap();
+    let id = fx
+        .lib
+        .write(|tx| {
+            q.enqueue(
+                tx,
+                crate::queue::RECORD_FINAL_KIND,
+                session_gone,
+                serde_json::json!({
+                    "session_id": session_gone,
+                    "journal_dir": gone_dir,
+                }),
+            )
+        })
+        .unwrap();
+    fs::write(
+        fx.lib
+            .root()
+            .join(".queue")
+            .join(id.as_str())
+            .join(RECORD_MEETING_ID_FILE),
+        m_gone.id.as_str(),
+    )
+    .unwrap();
+
+    crate::library::reset_read_counters();
+    let batch = session_meetings_batch(
+        &fx.lib,
+        &fx.journal_root(),
+        &[
+            session_ok.to_owned(),
+            session_damaged.to_owned(),
+            session_gone.to_owned(),
+        ],
+    );
+    assert!(
+        crate::library::scan_meeting_folders_count() <= 1,
+        "session_meetings_batch must scan meeting folders at most once"
+    );
+    assert!(
+        crate::library::month_listings_count() <= 1,
+        "month listing must happen at most once per month"
+    );
+    // session_ok finds its valid meeting even alongside a damaged sibling in the same minute.
+    let ok_res = batch.get(session_ok).unwrap().as_ref().unwrap();
+    assert_eq!(ok_res.len(), 1);
+    assert_eq!(ok_res[0].id, m_ok.id);
+    // session_damaged has no readable match and sees the damaged sibling error.
+    assert!(batch.get(session_damaged).unwrap().is_err());
+    // session_gone (journal manifest absent) resolves through the final job's recorded meeting.
+    let gone_res = batch.get(session_gone).unwrap().as_ref().unwrap();
+    assert_eq!(gone_res.len(), 1);
+    assert_eq!(gone_res[0].id, m_gone.id);
+}
+
+#[cfg(unix)]
+#[test]
+fn p3a_tolerant_meeting_lookup_isolates_inaccessible_branch() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let fx = Fx::new();
+    let m_good = meeting("m-009910", Handling::Copy, "audio.m4a");
+    fx.save(&m_good);
+
+    let blocked_month = fx.lib.root().join("2025").join("11");
+    fs::create_dir_all(&blocked_month).unwrap();
+    fs::set_permissions(&blocked_month, fs::Permissions::from_mode(0o000)).unwrap();
+
+    let lookup = fx.lib.meeting_lookup_tolerant().unwrap();
+    // Accessible meeting still resolves cleanly.
+    assert_eq!(lookup.find(&m_good.id).unwrap().1.id, m_good.id);
+    // Inaccessible month preserves its error (when not running as root).
+    let blocked_res = lookup.month_names("2025", "11");
+    // Restore permissions before asserting so tempdir cleanup always succeeds.
+    fs::set_permissions(&blocked_month, fs::Permissions::from_mode(0o755)).unwrap();
+    if unsafe { libc::geteuid() } != 0 {
+        assert!(
+            blocked_res.is_err(),
+            "inaccessible month branch should preserve its read error"
+        );
+    }
 }

@@ -3,18 +3,21 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
-use chrono::{DateTime, FixedOffset, TimeDelta};
+use chrono::{DateTime, FixedOffset, Local, TimeDelta, TimeZone};
 use serde::{Deserialize, Serialize};
 
 use crate::cleanup::Holder;
 use crate::learning::{REIDENTIFY_KIND, ReidentifyInput};
+use crate::library::TolerantMeetingLookup;
+#[cfg(test)]
 use crate::lifecycle::RECORD_MEETING_ID_FILE;
-use crate::ops::recording_available;
+use crate::ops::recording_available_in;
 use crate::process::ProcessProbe;
 use crate::queue::{
-    CONFIRM_KIND, ENRICH_KIND, GENERATION_CANCELLED, IMPORT_KIND, Job, JobState, MANIFEST_KIND,
-    MAX_ATTEMPTS, PLAYBACK_KIND, Queue, QueueSnapshot, RECORD_FINAL_KIND, RECORD_PROVISIONAL_KIND,
-    REPROCESS_KIND, REVOKED, TEMPLATE_KIND, VECTORS_KIND, kind_label,
+    CONFIRM_KIND, ENRICH_KIND, GENERATION_CANCELLED, IMPORT_KIND, Job, JobId, JobState,
+    MANIFEST_KIND, MAX_ATTEMPTS, PLAYBACK_KIND, Queue, QueueSnapshot, RECORD_FINAL_KIND,
+    RECORD_PROVISIONAL_KIND, REPROCESS_KIND, REVOKED, TEMPLATE_KIND, VECTORS_KIND,
+    default_retry_delay, kind_label,
 };
 use crate::schema::{Meeting, ProcessingStatus};
 use crate::{Library, MeetingId, Result};
@@ -22,6 +25,36 @@ use crate::{Library, MeetingId, Result};
 pub const SCHEDULED_STORAGE_ROW: &str = "scheduled-storage";
 pub const RECENT_FOR: TimeDelta = TimeDelta::minutes(10);
 pub const DISCARD_NEEDS_CONFIRMATION: &str = "Discard needs confirmation";
+
+/// Local calendar-day "Done today" retention boundary anchored strictly to
+/// `completed_at`'s local date: keeps a user-visible completion until at least
+/// `completed_at + RECENT_FOR` and until the earliest representable local
+/// midnight on the following calendar day (DST-safe).
+pub fn done_today_expiry_in<Tz: TimeZone>(
+    completed_at: DateTime<FixedOffset>,
+    tz: &Tz,
+) -> DateTime<FixedOffset> {
+    let min_expiry = completed_at + RECENT_FOR;
+    let completed_local = completed_at.with_timezone(tz);
+    let next_midnight = completed_local
+        .date_naive()
+        .succ_opt()
+        .and_then(|next_day| {
+            let midnight = next_day.and_hms_opt(0, 0, 0)?;
+            (0..=1440).find_map(|minute| {
+                let candidate = midnight.checked_add_signed(TimeDelta::minutes(minute))?;
+                tz.from_local_datetime(&candidate)
+                    .earliest()
+                    .map(|dt| dt.fixed_offset())
+            })
+        });
+    next_midnight.map_or(min_expiry, |midnight| min_expiry.max(midnight))
+}
+
+/// [`done_today_expiry_in`] using the system [`Local`] time zone.
+pub fn done_today_expiry(completed_at: DateTime<FixedOffset>) -> DateTime<FixedOffset> {
+    done_today_expiry_in(completed_at, &Local)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -203,6 +236,29 @@ impl ActivityAction {
     }
 }
 
+/// Internal UI-only metadata attached to an [`ActivityItem`] for local
+/// reconciliation, rank calculation and copy localization; never serialized
+/// into CLI or MCP JSON payloads.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ActivityCopyMeta {
+    /// Underlying queue job kind (e.g. `record-final`, `reprocess`).
+    pub job_kind: Option<String>,
+    /// Concise plain-English cause sentence when present.
+    pub cause: Option<String>,
+    /// Underlying queue job `updated_at` timestamp (for daemon completion fences).
+    pub updated_at: Option<DateTime<FixedOffset>>,
+    /// 0-based runnable position among all local runnable jobs (scheduler order).
+    pub local_runnable_rank: Option<usize>,
+    /// 0-based runnable position among local runnable provisional draft jobs.
+    pub local_provisional_rank: Option<usize>,
+    /// For `discard-result:<session>` receipts: whether the recording stayed in
+    /// place (Keep recording / partial discard) so recovered work still projects.
+    pub recording_remains: bool,
+    /// Set on rows overlaid by an unresolved daemon journal issue or blocked
+    /// discard so projection, rendering and dispatch never offer or accept Dismiss.
+    pub daemon_managed_non_dismissible: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ActivityItem {
     pub id: String,
@@ -239,6 +295,16 @@ pub struct ActivityItem {
     /// Used only in the app to recognise imports already visible in the queue.
     #[serde(skip)]
     pub import_path: Option<PathBuf>,
+    /// Recording session ID for final recording rows, session cleanup rows,
+    /// discard receipts and daemon-derived recording rows (never serialized).
+    #[serde(skip)]
+    pub session_id: Option<String>,
+    /// Validated missing model ID extracted from the stored error (never serialized).
+    #[serde(skip)]
+    pub missing_model_id: Option<String>,
+    /// Internal copy/reconciliation metadata (never serialized).
+    #[serde(skip)]
+    pub copy_meta: Option<ActivityCopyMeta>,
 }
 
 pub fn sort(items: &mut [ActivityItem]) {
@@ -315,6 +381,36 @@ pub fn error_needs_model(error: Option<&str>) -> bool {
     error.starts_with("model missing:") || error == "model_missing"
 }
 
+/// Extracts a validated registry model ID from a stored `model missing: ...`
+/// error string, rejecting file paths, placeholders and invalid characters.
+pub fn model_missing_id(stored: &str) -> Option<&str> {
+    let error = unwrap_stored_error(stored);
+    let rest = error.strip_prefix("model missing:")?.trim_start();
+    if rest.starts_with('/') || rest.starts_with('\\') {
+        return None;
+    }
+    // Reject Windows drive paths such as `c:\...` or `c:/...`.
+    if rest.as_bytes().get(1) == Some(&b':') && matches!(rest.as_bytes().get(2), Some(b'\\' | b'/'))
+    {
+        return None;
+    }
+    let rest = rest.strip_prefix("model ").unwrap_or(rest).trim_start();
+    let token = rest
+        .split(|c: char| c.is_whitespace() || c == ':')
+        .next()
+        .unwrap_or("");
+    if token.is_empty()
+        || token == "."
+        || token == ".."
+        || !token.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+        })
+    {
+        return None;
+    }
+    Some(token)
+}
+
 /// Plain, path-free cause for a failed queue job's stored error.
 pub fn failed_job_cause(kind: &str, error: Option<&str>) -> Option<&'static str> {
     const RECORDING_FOLDER_CONFLICT: &str = "A meeting folder already uses this recording's ID. Move the conflicting folder out of the library, then try saving again.";
@@ -358,16 +454,38 @@ pub fn failed_job_cause(kind: &str, error: Option<&str>) -> Option<&'static str>
         kind,
         RECORD_FINAL_KIND | RECORD_PROVISIONAL_KIND | REPROCESS_KIND
     );
+    let speech = matches!(
+        kind,
+        RECORD_FINAL_KIND | RECORD_PROVISIONAL_KIND | REPROCESS_KIND | IMPORT_KIND | MANIFEST_KIND
+    );
+    let speaker = matches!(kind, REIDENTIFY_KIND | CONFIRM_KIND);
+    let search = kind == VECTORS_KIND;
     let prefix = error
         .split_once(':')
         .map(|(prefix, _)| prefix)
         .unwrap_or(error);
     match prefix {
-        "model missing" | "model_missing" => Some("A model it needs isn't installed."),
+        "model missing" | "model_missing" => Some(if speech {
+            "A speech model it needs isn't installed."
+        } else if speaker {
+            "A speaker model it needs isn't installed."
+        } else if search {
+            "A search model it needs isn't installed."
+        } else {
+            "A required helper model isn't installed."
+        }),
         "schema error" | "decode error" | "schema" | "decode" => {
             Some("Its saved data couldn't be read.")
         }
-        "inference error" | "inference" => Some("A model on this computer couldn't finish."),
+        "inference error" | "inference" => Some(if speech {
+            "A speech model on this computer couldn't finish."
+        } else if speaker {
+            "A speaker model on this computer couldn't finish."
+        } else if search {
+            "A search model on this computer couldn't finish."
+        } else {
+            "A helper model on this computer couldn't finish."
+        }),
         "library busy" | "library_busy" | "busy" => Some("BroScribe is busy with the library."),
         "lease lost" | "lease_lost" => Some("Another BroScribe process took over this work."),
         "daemon unavailable" => Some("BroScribe Agent isn't running."),
@@ -449,10 +567,11 @@ fn state(job: &Job, held: bool) -> ActivityState {
     }
 }
 
-fn retry(
-    lib: &Library,
+fn retry<'a>(
+    lib: &'a Library,
     job: &Job,
     meeting: Option<&Meeting>,
+    meetings_lookup: &mut Option<Option<TolerantMeetingLookup<'a>>>,
     state: ActivityState,
     recording_session: Option<&RecordingSessionState>,
 ) -> Option<ActivityAction> {
@@ -471,7 +590,10 @@ fn retry(
             vec!["record", "retry", "--session", session]
         }
         PLAYBACK_KIND => {
-            meeting.filter(|meeting| recording_available(lib, meeting))?;
+            let lookup = meetings_lookup
+                .get_or_insert_with(|| lib.meeting_lookup_tolerant().ok())
+                .as_ref()?;
+            meeting.filter(|meeting| recording_available_in(lookup, meeting))?;
             vec!["queue", "retry-playback", job.id.as_str()]
         }
         REPROCESS_KIND => {
@@ -524,6 +646,15 @@ pub struct ActivitySnapshot {
     /// Source paths of durably dismissed failed import jobs and their start
     /// times, so local import-sheet rows for the same failed run stay hidden.
     pub suppressed_import_paths: HashMap<PathBuf, DateTime<FixedOffset>>,
+    /// Whether reading the job queue itself failed (`Err`, distinct from an
+    /// absent `.queue` directory which leaves this `false`).
+    pub queue_unreadable: bool,
+    /// Job IDs whose individual `job.json` could not be read (`QueueSnapshot.invalid`).
+    pub unreadable_job_ids: HashSet<String>,
+    /// Recording session -> meeting ID links observed on local non-revoked
+    /// recording jobs (including durably dismissed or expired rows), so Today
+    /// can suppress stale failed cards without re-scanning meeting folders.
+    pub session_meetings: HashMap<String, MeetingId>,
 }
 
 pub const UNREADABLE_CLEANUP_LIST_ROW: &str = "cleanup-list-unreadable";
@@ -823,7 +954,7 @@ impl CleanupReceipt {
         let started_at = record.at;
         let problem =
             matches!(self, Self::ScheduledStorage) && (interrupted || !record.details.is_empty());
-        let expires_at = (!problem).then_some(started_at + RECENT_FOR);
+        let expires_at = (!problem).then(|| done_today_expiry(started_at));
         if expires_at.is_some_and(|expires_at| expires_at <= at) {
             return;
         }
@@ -883,6 +1014,9 @@ impl CleanupReceipt {
             expires_at,
             related_meetings: Vec::new(),
             import_path: None,
+            session_id: None,
+            missing_model_id: None,
+            copy_meta: None,
         });
     }
 }
@@ -927,15 +1061,22 @@ pub fn snapshot_with_recording_sessions(
     at: DateTime<FixedOffset>,
     recording_session: impl FnMut(&str) -> RecordingSessionLookup,
 ) -> Result<ActivitySnapshot> {
+    let mut meetings_lookup: Option<Option<TolerantMeetingLookup<'_>>> = None;
     let queue = Queue::open_existing(lib.root()).and_then(|queue| {
         queue
             .map(|queue| queue.snapshot().map(|snapshot| (queue, snapshot)))
             .transpose()
     });
     let mut activity = match queue {
-        Ok(Some((queue, snapshot))) => {
-            queue_activity(lib, &queue, snapshot, probe, at, recording_session)
-        }
+        Ok(Some((queue, snapshot))) => queue_activity(
+            lib,
+            &queue,
+            snapshot,
+            probe,
+            at,
+            &mut meetings_lookup,
+            recording_session,
+        ),
         Ok(None) => ActivitySnapshot::default(),
         Err(error) => {
             tracing::warn!(code = error.code(), "the job queue could not be read");
@@ -960,7 +1101,11 @@ pub fn snapshot_with_recording_sessions(
                     expires_at: None,
                     related_meetings: Vec::new(),
                     import_path: None,
+                    session_id: None,
+                    missing_model_id: None,
+                    copy_meta: None,
                 }],
+                queue_unreadable: true,
                 ..ActivitySnapshot::default()
             }
         }
@@ -978,6 +1123,7 @@ pub fn snapshot_with_recording_sessions(
     pending_removals(
         lib,
         probe,
+        &mut meetings_lookup,
         &mut activity.items,
         &mut activity.cleanup_details,
     );
@@ -1002,6 +1148,9 @@ pub fn snapshot_with_recording_sessions(
             expires_at: None,
             related_meetings: Vec::new(),
             import_path: None,
+            session_id: None,
+            missing_model_id: None,
+            copy_meta: None,
         });
     }
     if let Some(copied_at) = lib.profile_copied_at()
@@ -1029,6 +1178,9 @@ pub fn snapshot_with_recording_sessions(
             expires_at: Some(expires_at),
             related_meetings: Vec::new(),
             import_path: None,
+            session_id: None,
+            missing_model_id: None,
+            copy_meta: None,
         });
     }
     sort(&mut activity.items);
@@ -1067,6 +1219,9 @@ fn older_storage(lib: &Library, snapshot: &mut ActivitySnapshot) -> Result<()> {
         expires_at: None,
         related_meetings: Vec::new(),
         import_path: None,
+        session_id: None,
+        missing_model_id: None,
+        copy_meta: None,
     });
     snapshot.cleanup_details.insert(
         older::ROW.into(),
@@ -1184,15 +1339,40 @@ fn job_failure_details(
     }
 }
 
-fn queue_activity(
-    lib: &Library,
+fn queue_activity<'a>(
+    lib: &'a Library,
     queue: &Queue,
     snapshot: QueueSnapshot,
     probe: &dyn ProcessProbe,
     at: DateTime<FixedOffset>,
+    lookup: &mut Option<Option<TolerantMeetingLookup<'a>>>,
     mut recording_session: impl FnMut(&str) -> RecordingSessionLookup,
 ) -> ActivitySnapshot {
     let ranks = snapshot.ranks();
+    let unreadable_job_ids: HashSet<String> = snapshot
+        .invalid
+        .iter()
+        .map(|inv| inv.id.to_string())
+        .collect();
+    let mut local_snap = snapshot.clone().with_at(at);
+    local_snap.jobs.retain(|job| lib.can_run_job(job));
+    let local_pending = local_snap.pending_work(probe, &default_retry_delay);
+    let mut local_runnable_ranks: HashMap<JobId, usize> =
+        HashMap::with_capacity(local_pending.runnable.len());
+    let mut local_provisional_ranks: HashMap<JobId, usize> = HashMap::new();
+    let job_kinds_by_id: HashMap<&JobId, &str> = local_snap
+        .jobs
+        .iter()
+        .map(|job| (&job.id, job.kind.as_str()))
+        .collect();
+    let mut provisional_seen = 0usize;
+    for (rank, job_id) in local_pending.runnable.iter().enumerate() {
+        local_runnable_ranks.insert(job_id.clone(), rank);
+        if job_kinds_by_id.get(job_id).copied() == Some(RECORD_PROVISIONAL_KIND) {
+            local_provisional_ranks.insert(job_id.clone(), provisional_seen);
+            provisional_seen += 1;
+        }
+    }
     let stale_after = TimeDelta::from_std(queue.stale_after()).unwrap_or(TimeDelta::MAX);
     // Sessions that already have a non-revoked final recording job supersede
     // any failed mid-recording draft (`record-provisional`) jobs.
@@ -1203,15 +1383,42 @@ fn queue_activity(
         .filter_map(recording_session_id)
         .map(str::to_owned)
         .collect();
-    let mut next_lease_check = None;
-    let mut lookup = None;
+    let mut next_lease_check = local_pending.next_due_at;
     let mut meetings = HashMap::new();
     let mut items = Vec::new();
     let mut generation_failures = HashMap::new();
     let mut job_details = HashMap::new();
     let mut suppressed_failures = HashMap::new();
     let mut suppressed_import_paths: HashMap<PathBuf, DateTime<FixedOffset>> = HashMap::new();
+    let mut session_meetings: HashMap<String, MeetingId> = HashMap::new();
+    let mut session_meetings_from_final: HashSet<String> = HashSet::new();
     for job in snapshot.jobs {
+        let local = lib.can_run_job(&job);
+        let session_id = recording_session_id(&job).map(str::to_owned);
+        let is_recording = matches!(
+            job.kind.as_str(),
+            RECORD_FINAL_KIND | RECORD_PROVISIONAL_KIND
+        );
+        let can_contribute_session_link =
+            local && is_recording && job.error.as_deref() != Some(REVOKED) && session_id.is_some();
+        let mut meeting_id = job.meeting_id();
+        let mut sidecar_checked = false;
+        if meeting_id.is_none() && can_contribute_session_link {
+            sidecar_checked = true;
+            meeting_id = queue.recorded_meeting_id(&job.id).ok().flatten();
+        }
+        if can_contribute_session_link
+            && let (Some(session), Some(mid)) = (session_id.as_deref(), meeting_id.as_ref())
+        {
+            if job.kind == RECORD_FINAL_KIND {
+                session_meetings.insert(session.to_owned(), mid.clone());
+                session_meetings_from_final.insert(session.to_owned());
+            } else if !session_meetings_from_final.contains(session) {
+                session_meetings
+                    .entry(session.to_owned())
+                    .or_insert_with(|| mid.clone());
+            }
+        }
         let holder = queue.holder(&job, probe, at);
         let held = holder.running();
         let state = state(&job, held);
@@ -1228,13 +1435,22 @@ fn queue_activity(
             }
             continue;
         }
+        let recent_only = matches!(
+            job.kind.as_str(),
+            VECTORS_KIND | CONFIRM_KIND | RECORD_PROVISIONAL_KIND
+        );
         let expires_at = matches!(state, ActivityState::Stopped | ActivityState::DoneRecently)
-            .then(|| job.updated_at.checked_add_signed(RECENT_FOR))
+            .then(|| {
+                if recent_only {
+                    job.updated_at.checked_add_signed(RECENT_FOR)
+                } else {
+                    Some(done_today_expiry(job.updated_at))
+                }
+            })
             .flatten();
         if expires_at.is_some_and(|expires| expires <= at) {
             continue;
         }
-        let session_id = recording_session_id(&job).map(str::to_owned);
         let holds_only_copy = state == ActivityState::Failed && queue.holds_only_copy(&job);
         if job.kind == RECORD_PROVISIONAL_KIND
             && state == ActivityState::Failed
@@ -1253,22 +1469,15 @@ fn queue_activity(
         {
             next_lease_check = Some(next_lease_check.map_or(check, |next| check.min(next)));
         }
-        let meeting_id = job.meeting_id().or_else(|| {
-            if !matches!(
-                job.kind.as_str(),
-                RECORD_FINAL_KIND | RECORD_PROVISIONAL_KIND
-            ) {
-                return None;
-            }
-            let path = queue.job_dir(&job.id).join(RECORD_MEETING_ID_FILE);
-            MeetingId::parse(std::fs::read_to_string(path).ok()?.trim()).ok()
-        });
+        if meeting_id.is_none() && is_recording && !sidecar_checked {
+            meeting_id = queue.recorded_meeting_id(&job.id).ok().flatten();
+        }
         let meeting = meeting_id.as_ref().and_then(|id| {
             meetings
                 .entry(id.clone())
                 .or_insert_with(|| {
                     lookup
-                        .get_or_insert_with(|| lib.meeting_lookup().ok())
+                        .get_or_insert_with(|| lib.meeting_lookup_tolerant().ok())
                         .as_ref()
                         .and_then(|lookup| lookup.load(id).ok())
                 })
@@ -1314,7 +1523,6 @@ fn queue_activity(
             None
         };
         let mut actions = Vec::new();
-        let local = lib.can_run_job(&job);
         if local
             && matches!(state, ActivityState::Queued | ActivityState::Running)
             && matches!(job.kind.as_str(), ENRICH_KIND | TEMPLATE_KIND)
@@ -1330,7 +1538,9 @@ fn queue_activity(
                 ["queue", "cancel", job.id.as_str(), "--run", run],
             ));
         }
-        if !held && let Some(action) = retry(lib, &job, meeting, state, session_info.as_ref()) {
+        if !held
+            && let Some(action) = retry(lib, &job, meeting, lookup, state, session_info.as_ref())
+        {
             actions.push(action);
         }
         if let Some(meeting) = meeting {
@@ -1458,6 +1668,29 @@ fn queue_activity(
             generation_failures.insert(job.id.to_string(), error.clone());
         }
         let needs_model = state == ActivityState::Failed && error_needs_model(job.error.as_deref());
+        let missing_model_id = if needs_model {
+            job.error
+                .as_deref()
+                .and_then(model_missing_id)
+                .map(str::to_owned)
+        } else {
+            None
+        };
+        let cause = (state == ActivityState::Failed)
+            .then(|| {
+                if let Some((_, recovery)) = final_save {
+                    recovery.to_owned()
+                } else if let Some(issue) = session_info.as_ref().and_then(journal_issue_cause) {
+                    issue.to_owned()
+                } else {
+                    failed_job_cause(&job.kind, job.error.as_deref())
+                        .map(str::to_owned)
+                        .unwrap_or_default()
+                }
+            })
+            .filter(|c| !c.is_empty());
+        let local_runnable_rank = local_runnable_ranks.get(&job.id).copied();
+        let local_provisional_rank = local_provisional_ranks.get(&job.id).copied();
         if state == ActivityState::Failed {
             let discard_name = meeting
                 .and_then(|m| m.title.clone())
@@ -1530,6 +1763,19 @@ fn queue_activity(
                 r.meetings.into_iter().map(|m| m.meeting_id).collect()
             }),
             import_path,
+            session_id: (job.kind == RECORD_FINAL_KIND)
+                .then_some(session_id)
+                .flatten(),
+            missing_model_id,
+            copy_meta: Some(ActivityCopyMeta {
+                job_kind: Some(job.kind),
+                cause,
+                updated_at: Some(job.updated_at),
+                local_runnable_rank,
+                local_provisional_rank,
+                recording_remains: false,
+                daemon_managed_non_dismissible: false,
+            }),
         });
     }
     ActivitySnapshot {
@@ -1539,6 +1785,9 @@ fn queue_activity(
         job_details,
         suppressed_failures,
         suppressed_import_paths,
+        queue_unreadable: false,
+        unreadable_job_ids,
+        session_meetings,
         ..ActivitySnapshot::default()
     }
 }
@@ -1548,9 +1797,10 @@ fn queue_activity(
 /// in plain words and Try again (`cleanup retry <target>`). The row goes
 /// when the operation finishes or the pending entry is dismissed. Its
 /// actions carry the entry receipt. Copy details shows the items and paths.
-fn pending_removals(
-    lib: &Library,
+fn pending_removals<'a>(
+    lib: &'a Library,
     probe: &dyn ProcessProbe,
+    lookup: &mut Option<Option<TolerantMeetingLookup<'a>>>,
     items: &mut Vec<ActivityItem>,
     details: &mut HashMap<String, CleanupDetails>,
 ) {
@@ -1600,6 +1850,9 @@ fn pending_removals(
                 expires_at: None,
                 related_meetings: Vec::new(),
                 import_path: None,
+                session_id: None,
+                missing_model_id: None,
+                copy_meta: None,
             });
             return;
         }
@@ -1608,12 +1861,21 @@ fn pending_removals(
         let mut entry = request.clone().for_profile(lib);
         crate::lifecycle::check_legacy_holders(probe, &mut entry);
         let id = format!("cleanup-{}", entry.target.key());
+        let session_id = match &entry.target {
+            crate::cleanup::Target::Session(session) => Some(session.clone()),
+            _ => None,
+        };
         let owns = entry.check_profile(lib).is_ok();
         let saved = entry
             .target
             .meeting()
             .filter(|_| entry.title.is_none())
-            .and_then(|id| lib.load_meeting(id).ok());
+            .and_then(|id| {
+                lookup
+                    .get_or_insert_with(|| lib.meeting_lookup_tolerant().ok())
+                    .as_ref()
+                    .and_then(|meetings| meetings.load(id).ok())
+            });
         let meeting_loaded = saved.is_some();
         let meeting = entry.target.meeting().map(|meeting_id| {
             let title = entry
@@ -1693,7 +1955,11 @@ fn pending_removals(
             None => words,
         };
         if let Some(meeting) = &meeting
-            && (meeting_loaded || lib.meeting_exists(&meeting.id).unwrap_or(false))
+            && (meeting_loaded
+                || lookup
+                    .get_or_insert_with(|| lib.meeting_lookup_tolerant().ok())
+                    .as_ref()
+                    .is_some_and(|meetings| meetings.dir(&meeting.id).is_ok()))
         {
             actions.push(ActivityAction::cli(
                 ActivityVerb::Open,
@@ -1705,8 +1971,11 @@ fn pending_removals(
                 .existing_legacy_capture_folder()
                 .map(std::path::Path::to_path_buf)
                 .or_else(|| {
-                    lib.meeting_dir(entry.ledger_repair_meeting_in(lib.root())?)
-                        .ok()
+                    let meeting_id = entry.ledger_repair_meeting_in(lib.root())?;
+                    lookup
+                        .get_or_insert_with(|| lib.meeting_lookup_tolerant().ok())
+                        .as_ref()
+                        .and_then(|meetings| meetings.dir(meeting_id).ok())
                 })
         } else {
             None
@@ -1752,6 +2021,9 @@ fn pending_removals(
             expires_at: None,
             related_meetings: Vec::new(),
             import_path: None,
+            session_id,
+            missing_model_id: None,
+            copy_meta: None,
         });
     }
 }
@@ -2120,7 +2392,7 @@ mod tests {
             .unwrap();
         final_lease.release(&lib).unwrap();
 
-        let after = snapshot(&lib, &probe, now() + RECENT_FOR).unwrap();
+        let after = snapshot(&lib, &probe, done_today_expiry(now())).unwrap();
         assert!(
             after.items.is_empty(),
             "superseded failed provisional must not linger: {:?}",
@@ -2165,7 +2437,7 @@ mod tests {
         );
         assert_eq!(
             snap.items[0].progress.words,
-            "A model it needs isn't installed. The original recording capture is no longer available to retry."
+            "A speech model it needs isn't installed. The original recording capture is no longer available to retry."
         );
         let attempt = snap.items[0].failure_attempt.clone().unwrap();
 
@@ -2367,7 +2639,7 @@ mod tests {
                 IMPORT_KIND,
                 Some("loading the models failed: model missing: /synthetic/private/model")
             ),
-            Some("A model it needs isn't installed.")
+            Some("A speech model it needs isn't installed.")
         );
     }
 
@@ -2627,7 +2899,7 @@ mod tests {
         let wire = serde_json::to_string(&items).unwrap();
         assert!(!wire.contains("invented/private"));
 
-        let later = snapshot(&lib, &Probe(false), now() + RECENT_FOR)
+        let later = snapshot(&lib, &Probe(false), done_today_expiry(now()))
             .unwrap()
             .items;
         assert_eq!(later.len(), jobs.len() - 2, "finished activity expires");
@@ -2988,4 +3260,244 @@ fn cleanup_rows_emit_structured_confirmations_only_when_owned() {
         .unwrap();
     assert_eq!(foreign_rec.confirmation, None);
     assert_eq!(foreign_rec.state, ActivityState::Failed);
+}
+
+#[test]
+fn p3a_model_missing_id_covers_all_seven_raise_sites_and_rejects_paths() {
+    // All 6 shapes across the 7 raise sites (sherpa.rs:80,85,324,355,
+    // text_embedding.rs:148,154, registry.rs:297), wrapped and unwrapped.
+    assert_eq!(
+        model_missing_id("model missing: parakeet-tdt-0.6b-v3: not installed"),
+        Some("parakeet-tdt-0.6b-v3")
+    );
+    assert_eq!(
+        model_missing_id(
+            "loading the models failed: model missing: parakeet-tdt-0.6b-v3: missing encoder.onnx"
+        ),
+        Some("parakeet-tdt-0.6b-v3")
+    );
+    assert_eq!(
+        model_missing_id("model missing: model whisper-large-v3 is not installed"),
+        Some("whisper-large-v3")
+    );
+    assert_eq!(
+        model_missing_id("model missing: wespeaker-en-voxceleb-resnet34 is not installed"),
+        Some("wespeaker-en-voxceleb-resnet34")
+    );
+    assert_eq!(
+        model_missing_id("model missing: potion-multilingual-128m: missing tokenizer.json"),
+        Some("potion-multilingual-128m")
+    );
+    assert_eq!(
+        model_missing_id("model missing: model silero_vad_v5 missing files"),
+        Some("silero_vad_v5")
+    );
+    // Folder paths (e.g. sherpa.rs:355 raw path) and invalid tokens must return None.
+    assert_eq!(
+        model_missing_id("model missing: /synthetic/private/parakeet-tdt"),
+        None
+    );
+    assert_eq!(
+        model_missing_id(r"model missing: \synthetic\private\parakeet-tdt"),
+        None
+    );
+    assert_eq!(model_missing_id("model missing: <id>"), None);
+    assert_eq!(model_missing_id("model missing: ."), None);
+    assert_eq!(model_missing_id("model missing: .."), None);
+    assert_eq!(model_missing_id("model missing: UpperCase"), None);
+    assert_eq!(model_missing_id("inference error: parakeet-tdt"), None);
+}
+
+#[test]
+fn p3a_done_today_expiry_is_calendar_day_anchored_and_dst_safe() {
+    use chrono::FixedOffset as Tz;
+
+    let tz = Tz::east_opt(0).unwrap();
+    // Yesterday 14:00 -> expires at today 00:00 (gone at today 09:00).
+    let yesterday_14 = DateTime::parse_from_rfc3339("2026-11-10T14:00:00+00:00").unwrap();
+    let today_00 = DateTime::parse_from_rfc3339("2026-11-11T00:00:00+00:00").unwrap();
+    let today_09 = DateTime::parse_from_rfc3339("2026-11-11T09:00:00+00:00").unwrap();
+    let exp_y = done_today_expiry_in(yesterday_14, &tz);
+    assert_eq!(exp_y, today_00);
+    assert!(exp_y <= today_09);
+
+    // 23:55 -> max(23:55 + RECENT_FOR, 00:00 next day) = 00:05 next day.
+    let late = DateTime::parse_from_rfc3339("2026-11-10T23:55:00+00:00").unwrap();
+    let exp_late = done_today_expiry_in(late, &tz);
+    assert_eq!(exp_late, late + RECENT_FOR);
+    assert!(exp_late > today_00);
+
+    // Non-UTC timezone offset (-03:00): 22:00 UTC is 19:00 local, so expires at
+    // next local midnight = 03:00 UTC next day.
+    let brt = Tz::west_opt(3 * 3600).unwrap();
+    let at_utc = DateTime::parse_from_rfc3339("2026-11-10T22:00:00+00:00").unwrap();
+    let exp_brt = done_today_expiry_in(at_utc, &brt);
+    assert_eq!(
+        exp_brt,
+        DateTime::parse_from_rfc3339("2026-11-11T00:00:00-03:00").unwrap()
+    );
+}
+
+#[test]
+fn p3a_snapshot_and_cleanup_batch_operations_are_o1_scans_and_linear_visits() {
+    use crate::cleanup::{self, PendingEntry, Target};
+    use crate::library;
+    use crate::queue::{MAX_ATTEMPTS, PLAYBACK_KIND};
+    use crate::schema::{Handling, Meeting, Recording, RecordingSource, RecordingState, Source};
+
+    struct DeadProbe;
+    impl ProcessProbe for DeadProbe {
+        fn is_alive(&self, _pid: u32) -> bool {
+            false
+        }
+        fn current_pid(&self) -> u32 {
+            1
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path()).unwrap();
+    let queue = Queue::open(lib.root()).unwrap();
+    let probe = DeadProbe;
+
+    // Create 60 meetings with relative/absolute/multi-source playback failures +
+    // 60 title-less pending meeting removals to verify <= 1 meeting-folder scan.
+    let mut targets = Vec::new();
+    let mut entries = Vec::new();
+    for i in 0..60u32 {
+        let id = MeetingId::parse(&format!("m-{i:06x}")).unwrap();
+        let mut meeting = Meeting::new(id.clone(), Source::Import, crate::schema::now());
+        meeting.title = Some(format!("Synthetic meeting {i}"));
+        let rel_path = PathBuf::from("recording.wav");
+        let abs_file = dir.path().join(format!("abs-{i}.wav"));
+        if i % 3 == 1 {
+            std::fs::write(&abs_file, b"audio").unwrap();
+        }
+        let multi_file = dir.path().join(format!("multi-{i}.wav"));
+        if i % 3 == 2 {
+            std::fs::write(&multi_file, b"audio").unwrap();
+        }
+        meeting.recording = Some(Recording {
+            state: RecordingState::Available,
+            handling: if i % 3 == 0 {
+                Handling::Copy
+            } else {
+                Handling::Reference
+            },
+            path: if i % 3 == 1 {
+                abs_file
+            } else {
+                rel_path.clone()
+            },
+            original_path: None,
+            sha256: format!("{i:064x}"),
+            bytes: 5,
+            source_sha256: None,
+            sources: if i % 3 == 2 {
+                vec![RecordingSource {
+                    path: multi_file,
+                    track_index: 0,
+                    offset_s: 0.0,
+                    sha256: format!("{i:064x}"),
+                }]
+            } else {
+                Vec::new()
+            },
+            retention_override: None,
+            delete_after: None,
+        });
+        let mdir = lib
+            .write(|tx| {
+                let d = tx.create_meeting_dir(&meeting)?;
+                tx.save_meeting(&meeting)?;
+                Ok(d)
+            })
+            .unwrap();
+        if i % 3 == 0 {
+            std::fs::write(mdir.join("recording.wav"), b"audio").unwrap();
+        }
+        let job_id = lib
+            .write(|tx| {
+                queue.enqueue(
+                    tx,
+                    PLAYBACK_KIND,
+                    &format!("{id}:{i:064x}"),
+                    serde_json::json!({ "meeting_id": id.as_str(), "sha256": format!("{i:064x}") }),
+                )
+            })
+            .unwrap();
+        for _ in 0..MAX_ATTEMPTS {
+            let lease = queue.claim(&lib, &job_id, &probe).unwrap().unwrap();
+            lease.fail(&lib, "decode error: synthetic").unwrap();
+            lease.release(&lib).unwrap();
+        }
+
+        let target = Target::Meeting(id);
+        targets.push(target.clone());
+        entries.push(PendingEntry {
+            target,
+            title: None,
+            items: Vec::new(),
+            advice: "Retry deletion.".into(),
+            at: crate::schema::now(),
+            profile: None,
+            origin_profile: None,
+            dismissed_at: None,
+            identity: Default::default(),
+            capture_files: None,
+            delete_now: false,
+            untouched: true,
+            preview_only: false,
+        });
+    }
+
+    cleanup::reset_pending_counters();
+    lib.write(|tx| cleanup::put_pending_batch(tx, &entries))
+        .unwrap();
+    assert_eq!(cleanup::read_pending_count(), 1);
+    assert_eq!(cleanup::write_pending_count(), 1);
+
+    library::reset_read_counters();
+    let snap = snapshot(&lib, &probe, crate::schema::now()).unwrap();
+    assert!(
+        library::scan_meeting_folders_count() <= 1,
+        "expected <= 1 scan_meeting_folders per Activity snapshot, got {}",
+        library::scan_meeting_folders_count()
+    );
+    // Verify relative, absolute, and multi-source playback failures all keep Retry.
+    let playback_retries = snap
+        .items
+        .iter()
+        .filter(|i| {
+            i.kind == ActivityKind::PlaybackPreparation
+                && i.actions.iter().any(|a| a.verb == ActivityVerb::Retry)
+        })
+        .count();
+    assert_eq!(playback_retries, 60);
+
+    // Verify O(P + R) clear_pending visits.
+    cleanup::reset_pending_counters();
+    lib.write(|tx| cleanup::clear_pending(tx, &targets))
+        .unwrap();
+    assert!(
+        cleanup::clear_pending_visits_count() <= targets.len() * 2,
+        "expected linear clear_pending visits, got {}",
+        cleanup::clear_pending_visits_count()
+    );
+}
+
+#[test]
+fn p3a_discard_status_batch_unreadable_pending_falls_back_conservatively() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path()).unwrap();
+    let journal_root = dir.path().join("journals");
+    std::fs::create_dir_all(&journal_root).unwrap();
+    // Corrupt .cleanup-pending.json so read_pending fails.
+    std::fs::write(lib.root().join(crate::cleanup::PENDING_FILE), b"{ corrupt").unwrap();
+
+    let batch = crate::lifecycle::DiscardStatusBatch::load(lib.root(), &journal_root);
+    assert!(batch.discard_requested("s-unknown").is_err());
+    // Without a physical discard intent, discard_fenced preserves the
+    // discard_from_status(..., false, Vec::new()) fallback (false).
+    assert!(!batch.discard_fenced("s-unknown"));
 }

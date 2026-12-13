@@ -4800,6 +4800,30 @@ pub fn recording_available(lib: &Library, meeting: &Meeting) -> bool {
     })
 }
 
+/// [`recording_available`] using a pre-scanned [`crate::library::TolerantMeetingLookup`]
+/// so relative recording paths do not re-scan meeting folders per row.
+pub fn recording_available_in(
+    meetings: &crate::library::TolerantMeetingLookup<'_>,
+    meeting: &Meeting,
+) -> bool {
+    meeting.recording.as_ref().is_some_and(|recording| {
+        recording.state == RecordingState::Available
+            && if recording.sources.is_empty() {
+                let path = if recording.path.is_absolute() {
+                    Some(recording.path.clone())
+                } else {
+                    meetings
+                        .dir(&meeting.id)
+                        .ok()
+                        .map(|dir| dir.join(&recording.path))
+                };
+                path.is_some_and(|path| path.is_file())
+            } else {
+                recording.sources.iter().all(|source| source.path.is_file())
+            }
+    })
+}
+
 pub fn recording_path(lib: &Library, meeting: &Meeting) -> Result<Option<PathBuf>> {
     match meeting
         .recording

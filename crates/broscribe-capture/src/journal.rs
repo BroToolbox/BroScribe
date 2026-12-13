@@ -487,6 +487,19 @@ pub fn write_manifest(dir: &Path, manifest: &SessionManifest) -> Result<()> {
     write_manifest_bytes(dir, manifest).map(|_| ())
 }
 
+/// [`write_manifest`], setting `*published = true` once the new `session.json`
+/// rename has completed (before the parent directory sync runs).
+pub fn write_manifest_tracked(
+    dir: &Path,
+    manifest: &SessionManifest,
+    published: &mut bool,
+) -> Result<()> {
+    let path = dir.join(MANIFEST_FILE);
+    let bytes = serde_json::to_vec(manifest)
+        .map_err(|e| Error::Internal(format!("serializing {}: {e}", path.display())))?;
+    broscribe_core::fsutil::write_atomic_tracked(&path, &bytes, published)
+}
+
 /// [`write_manifest`], returning the bytes written.
 fn write_manifest_bytes(dir: &Path, manifest: &SessionManifest) -> Result<u64> {
     let path = dir.join(MANIFEST_FILE);

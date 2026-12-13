@@ -105,7 +105,7 @@ pub(super) fn announcement_rows(rows: &[Row]) -> Vec<(String, AnnouncementKind, 
     rows.iter().filter_map(announcement_row).collect()
 }
 
-fn foreign_removal_needs_attention(item: &ActivityItem) -> bool {
+pub(super) fn foreign_removal_needs_attention(item: &ActivityItem) -> bool {
     item.state == ActivityState::Failed
         && item
             .actions
@@ -535,22 +535,24 @@ fn buttons(
             cx,
         ));
     }
-    if let Some(action) = durable_dismiss {
-        actions.push(row_button(
-            RowButtonKind::Dismiss,
-            row,
-            Operation::Item(action.clone()),
-            command.is_none(),
-            cx,
-        ));
-    } else if row.dismissible() {
-        actions.push(row_button(
-            RowButtonKind::Dismiss,
-            row,
-            Operation::Dismiss(row.failure_attempt()),
-            command != Some(CommandStatus::Sending),
-            cx,
-        ));
+    if !row.daemon_managed_non_dismissible() {
+        if let Some(action) = durable_dismiss {
+            actions.push(row_button(
+                RowButtonKind::Dismiss,
+                row,
+                Operation::Item(action.clone()),
+                command.is_none(),
+                cx,
+            ));
+        } else if row.dismissible() {
+            actions.push(row_button(
+                RowButtonKind::Dismiss,
+                row,
+                Operation::Dismiss(row.failure_attempt()),
+                command != Some(CommandStatus::Sending),
+                cx,
+            ));
+        }
     }
     actions
 }
@@ -711,6 +713,9 @@ mod tests {
             expires_at: None,
             related_meetings: Vec::new(),
             import_path: None,
+            session_id: None,
+            missing_model_id: None,
+            copy_meta: None,
         }
     }
 
@@ -759,6 +764,9 @@ mod tests {
                 expires_at: None,
                 related_meetings: Vec::new(),
                 import_path: None,
+                session_id: None,
+                missing_model_id: None,
+                copy_meta: None,
             },
             show_import: false,
             open_models: false,
@@ -767,6 +775,7 @@ mod tests {
             cleanup_target_name: None,
             from_queue: false,
             has_durable_dismiss: false,
+            tasks_ahead: None,
         };
         let foreign_action = ActivityAction {
             verb: ActivityVerb::Cancel,

@@ -169,12 +169,18 @@ pub use removal::{
     LeftItem, MEETING_LEDGER_ADVICE, OTHER_PROFILE, OpenPlaybackCache, PENDING, PENDING_FILE,
     PendingEntry, PendingItem, PreparedFile, RECORDING_LEDGER_ADVICE, RESTORE_LEDGER_ADVICE,
     Removal, Removed, StoreRoot, Target, clear_pending, dismiss, dismiss_foreign, file_identity,
-    pending_entries, pending_entry, put_pending, remove, remove_reporting_progress,
+    pending_entries, pending_entry, put_pending, put_pending_batch, remove,
+    remove_reporting_progress,
 };
 pub(crate) use removal::{
-    discard_dismissals, discard_status, dismissed_at, dismissed_legacy_meetings,
-    preserve_discard_history, remove_prepared, retire_manually_removed,
+    DiscardStatusMap, discard_dismissals, discard_status, discard_status_map, dismissed_at,
+    dismissed_legacy_meetings, preserve_discard_history, remove_prepared, retire_manually_removed,
     retire_unidentified_discard,
+};
+#[doc(hidden)]
+#[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
+pub use removal::{
+    clear_pending_visits_count, read_pending_count, reset_pending_counters, write_pending_count,
 };
 #[cfg(test)]
 pub(crate) use removal::{hash_reads, reset_hash_reads};
@@ -1184,25 +1190,57 @@ pub fn readable_meeting_owner(meeting: &Meeting, session: &str) -> Ownership {
     )
 }
 
-/// [`meeting_owner`] for a `meeting.json` that does not read as a meeting:
-/// only its complete top-level `source` and `source_id`
-/// ([`top_level_strings`]) count.
-pub fn damaged_meeting_owner(bytes: &[u8], session: &str) -> Ownership {
+/// Session-independent ownership classification of a damaged `meeting.json`
+/// extracted once from its raw bytes so batched lookups never re-parse bytes
+/// per session while preserving exact [`damaged_meeting_owner`] semantics.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DamagedMeetingOwner {
+    /// Proven to belong to a non-recording import.
+    Other,
+    /// Proven to name one specific recording session (and thus another session
+    /// for every other ID).
+    Session(String),
+    /// Provenance unknown; may belong to any recording session.
+    Unknown,
+}
+
+/// Parses a damaged `meeting.json`'s top-level `source` and `source_id` once.
+pub(crate) fn damaged_meeting_owner_fields(bytes: &[u8]) -> DamagedMeetingOwner {
     let fields = top_level_strings(bytes);
     let field = |name: &str| {
         let mut values = fields.iter().filter(|(key, _)| key == name);
         let value = values.next()?.1.as_str();
         values.all(|(_, other)| other == value).then_some(value)
     };
-    meeting_owner(
-        match field("source") {
-            Some("recording") => Some(true),
-            Some("import") => Some(false),
-            _ => None,
-        },
-        field("source_id"),
-        session,
-    )
+    let recording = match field("source") {
+        Some("recording") => Some(true),
+        Some("import") => Some(false),
+        _ => None,
+    };
+    if recording == Some(false) {
+        return DamagedMeetingOwner::Other;
+    }
+    let recorded = field("source_id")
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.strip_prefix("recording:"))
+        .filter(|s| crate::lifecycle::is_session_id(s));
+    match recorded {
+        Some(session) => DamagedMeetingOwner::Session(session.to_owned()),
+        None => DamagedMeetingOwner::Unknown,
+    }
+}
+
+/// [`meeting_owner`] for a `meeting.json` that does not read as a meeting:
+/// only its complete top-level `source` and `source_id`
+/// ([`top_level_strings`]) count.
+pub fn damaged_meeting_owner(bytes: &[u8], session: &str) -> Ownership {
+    match damaged_meeting_owner_fields(bytes) {
+        DamagedMeetingOwner::Other => Ownership::from_evidence(false, true),
+        DamagedMeetingOwner::Session(ref owner) => {
+            Ownership::from_evidence(owner == session, owner != session)
+        }
+        DamagedMeetingOwner::Unknown => Ownership::from_evidence(false, false),
+    }
 }
 
 /// Whether, and how, whoever held a job may still write into its folder at

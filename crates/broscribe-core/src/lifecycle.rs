@@ -30,7 +30,7 @@
 //! helpers, and anything that could not be looked at or proven is a doubt
 //! of the removal, never "absent" (`lifecycle/tests.rs` checks this file).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
@@ -39,9 +39,13 @@ use std::time::Duration;
 use chrono::{DateTime, FixedOffset};
 use serde::{Deserialize, Serialize};
 
-use crate::cleanup::{self, Doubt, PendingEntry, Removal, Removed, Target, remove_file};
+use crate::cleanup::{
+    self, DamagedMeetingOwner, Doubt, PendingEntry, Removal, Removed, Target, remove_file,
+};
+use crate::error::{StoredError, clone_lookup_error};
 use crate::index::Index;
 use crate::ledger::{self, Ledger, Mark, Owner, Scope, Stores, Taken};
+use crate::library::{CachedCandidate, MeetingCandidateCache, TolerantMeetingLookup};
 use crate::process::ProcessProbe;
 use crate::queue::{JobId, Queue};
 use crate::retention::PLAYBACK_CACHE_DIR;
@@ -1042,6 +1046,151 @@ pub fn publication_blocked(library_root: &Path, journal_dir: &Path, session_id: 
     intent || !manifest
 }
 
+/// Tri-state result of checking whether a session journal may be queued or
+/// published ([`DiscardStatusBatch::classify_publication`]).
+#[derive(Debug)]
+pub enum PublicationCheck {
+    /// No discard fence is active and the session manifest is present.
+    Allowed,
+    /// Proven blocked by an active discard fence or an absent/non-file manifest.
+    Blocked,
+    /// Transient or permission error inspecting local discard evidence or the
+    /// manifest; callers must neither publish nor treat the session as gone.
+    Uncertain(Error),
+}
+
+/// Batched discard-status snapshot that reads `pending.json` once for a whole
+/// library/journal sweep while preserving exact per-session local fence and
+/// unreadable-list fallback semantics.
+pub struct DiscardStatusBatch {
+    library_root: PathBuf,
+    journal_root: PathBuf,
+    statuses: std::result::Result<cleanup::DiscardStatusMap, StoredError>,
+}
+
+impl DiscardStatusBatch {
+    /// Loads `pending.json` once for `(library_root, journal_root)`.
+    pub fn load(library_root: &Path, journal_root: &Path) -> Self {
+        let statuses = match cleanup::discard_status_map(library_root, journal_root) {
+            Ok(map) => Ok(map),
+            Err(error) => Err(clone_lookup_error(&error)),
+        };
+        Self {
+            library_root: library_root.to_owned(),
+            journal_root: journal_root.to_owned(),
+            statuses,
+        }
+    }
+
+    /// Batched equivalent of [`discard_requested`].
+    pub fn discard_requested(&self, session: &str) -> Result<bool> {
+        let map = match &self.statuses {
+            Ok(map) => map,
+            Err(error) => return Err(error.to_error()),
+        };
+        let (pending, dismissed) = match map.get(session) {
+            Some((pending, dismissed)) => (*pending, dismissed.clone()),
+            None => (false, Vec::new()),
+        };
+        discard_from_status(
+            &self.library_root,
+            &self.journal_root,
+            session,
+            pending,
+            dismissed,
+        )
+    }
+
+    /// Batched equivalent of [`discard_fenced`], preserving its exact local
+    /// discard-evidence fallback when `pending.json` could not be read.
+    pub fn discard_fenced(&self, session: &str) -> bool {
+        let result = match &self.statuses {
+            Ok(map) => {
+                let (pending, dismissed) = match map.get(session) {
+                    Some((pending, dismissed)) => (*pending, dismissed.clone()),
+                    None => (false, Vec::new()),
+                };
+                discard_from_status(
+                    &self.library_root,
+                    &self.journal_root,
+                    session,
+                    pending,
+                    dismissed,
+                )
+            }
+            Err(_) => discard_from_status(
+                &self.library_root,
+                &self.journal_root,
+                session,
+                false,
+                Vec::new(),
+            ),
+        };
+        result.unwrap_or(true)
+    }
+
+    /// Classifies whether `journal_dir` for `session_id` may be queued or
+    /// published, distinguishing proven blocks from transient inspection errors.
+    pub fn classify_publication(&self, journal_dir: &Path, session_id: &str) -> PublicationCheck {
+        let discard_result = if journal_dir.parent() == Some(self.journal_root.as_path()) {
+            match &self.statuses {
+                Ok(map) => {
+                    let (pending, dismissed) = match map.get(session_id) {
+                        Some((pending, dismissed)) => (*pending, dismissed.clone()),
+                        None => (false, Vec::new()),
+                    };
+                    discard_from_status(
+                        &self.library_root,
+                        &self.journal_root,
+                        session_id,
+                        pending,
+                        dismissed,
+                    )
+                }
+                Err(_) => discard_from_status(
+                    &self.library_root,
+                    &self.journal_root,
+                    session_id,
+                    false,
+                    Vec::new(),
+                ),
+            }
+        } else if let Some(root) = journal_dir.parent() {
+            match cleanup::discard_status(&self.library_root, session_id, root) {
+                Ok((pending, dismissed)) => {
+                    discard_from_status(&self.library_root, root, session_id, pending, dismissed)
+                }
+                Err(_) => {
+                    discard_from_status(&self.library_root, root, session_id, false, Vec::new())
+                }
+            }
+        } else {
+            Ok(false)
+        };
+        match discard_result {
+            Ok(true) => return PublicationCheck::Blocked,
+            Err(error) => return PublicationCheck::Uncertain(error),
+            Ok(false) => {}
+        }
+        let path = journal_dir.join(SESSION_MANIFEST);
+        match fs::metadata(&path) {
+            // inspected: metadata already read
+            Ok(meta) if meta.is_file() => PublicationCheck::Allowed,
+            Ok(_) => PublicationCheck::Blocked,
+            Err(error) if error.kind() == ErrorKind::NotFound => PublicationCheck::Blocked,
+            Err(error) => PublicationCheck::Uncertain(Error::io_at(&path, error)),
+        }
+    }
+
+    /// Batched equivalent of [`publication_blocked`].
+    pub fn publication_blocked(&self, journal_dir: &Path, session_id: &str) -> bool {
+        !matches!(
+            self.classify_publication(journal_dir, session_id),
+            PublicationCheck::Allowed
+        )
+    }
+}
+
 /// [`publication_blocked`] as the `recording_discarded` error.
 pub fn check_publication(library_root: &Path, journal_dir: &Path, session_id: &str) -> Result<()> {
     if publication_blocked(library_root, journal_dir, session_id) {
@@ -1092,6 +1241,226 @@ pub fn session_meetings(
     Ok(out)
 }
 
+/// Batched equivalent of [`session_meetings`] across `sessions`: opens the
+/// queue and scans the meeting tree at most once for journal-less sessions,
+/// lists each calendar month at most once (reusing [`TolerantMeetingLookup`]
+/// month listings in mixed batches), reads each candidate folder at most once
+/// via a shared [`MeetingCandidateCache`], and parses damaged `meeting.json`
+/// ownership fields once per candidate folder.
+pub fn session_meetings_batch(
+    lib: &Library,
+    journal_root: &Path,
+    sessions: &[String],
+) -> HashMap<String, Result<Vec<Meeting>>> {
+    let mut out: HashMap<String, Result<Vec<Meeting>>> = HashMap::with_capacity(sessions.len());
+    if sessions.is_empty() {
+        return out;
+    }
+
+    let mut journal_less: Vec<(String, PathBuf)> = Vec::new();
+    let mut journal_backed: Vec<(String, DateTime<chrono::Utc>)> = Vec::new();
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+
+    for session_id in sessions {
+        if !seen.insert(session_id.as_str()) {
+            continue;
+        }
+        let journal = match session_dir(journal_root, session_id) {
+            Ok(dir) => dir,
+            Err(error) => {
+                out.insert(session_id.clone(), Err(error));
+                continue;
+            }
+        };
+        match journal_manifest_present(&journal) {
+            Ok(false) => journal_less.push((session_id.clone(), journal)),
+            Ok(true) => match library_journal_start(lib.root(), &journal, session_id) {
+                Ok(Some(started)) => journal_backed.push((session_id.clone(), started)),
+                Ok(None) => {
+                    out.insert(session_id.clone(), Ok(Vec::new()));
+                }
+                Err(error) => {
+                    out.insert(session_id.clone(), Err(error));
+                }
+            },
+            Err(error) => {
+                out.insert(session_id.clone(), Err(error));
+            }
+        }
+    }
+
+    let mut candidate_cache = MeetingCandidateCache::new();
+    let mut tolerant_lookup: Option<TolerantMeetingLookup<'_>> = None;
+
+    if !journal_less.is_empty() {
+        match Queue::open_existing(lib.root()) {
+            Ok(Some(queue)) => match lib.meeting_lookup_tolerant() {
+                Ok(lookup) => {
+                    for (session_id, journal) in &journal_less {
+                        let res = published_session_meeting_cached(
+                            lib,
+                            &queue,
+                            &lookup,
+                            journal,
+                            session_id,
+                            &mut candidate_cache,
+                        )
+                        .map(|found| found.into_iter().collect());
+                        out.insert(session_id.clone(), res);
+                    }
+                    tolerant_lookup = Some(lookup);
+                }
+                Err(error) => {
+                    let stored = clone_lookup_error(&error);
+                    for (session_id, _) in &journal_less {
+                        out.insert(session_id.clone(), Err(stored.to_error()));
+                    }
+                }
+            },
+            Ok(None) => {
+                for (session_id, _) in &journal_less {
+                    out.insert(session_id.clone(), Ok(Vec::new()));
+                }
+            }
+            Err(error) => {
+                let stored = clone_lookup_error(&error);
+                for (session_id, _) in &journal_less {
+                    out.insert(session_id.clone(), Err(stored.to_error()));
+                }
+            }
+        }
+    }
+
+    if journal_backed.is_empty() {
+        return out;
+    }
+
+    type MinuteBuckets = BTreeMap<String, Vec<(String, DateTime<chrono::Utc>)>>;
+    let mut by_month: BTreeMap<(String, String), MinuteBuckets> = BTreeMap::new();
+    for (session_id, started) in journal_backed {
+        let year = started.format("%Y").to_string();
+        let month = started.format("%m").to_string();
+        let minute = start_minute(&started);
+        by_month
+            .entry((year, month))
+            .or_default()
+            .entry(minute)
+            .or_default()
+            .push((session_id, started));
+    }
+
+    for ((year, month), minutes) in by_month {
+        let month_dir = lib.root().join(&year).join(&month);
+        let names = match &tolerant_lookup {
+            Some(lookup) => lookup.month_names(&year, &month),
+            None => file_names(&month_dir),
+        };
+        let names = match names {
+            Ok(names) => names,
+            Err(error) => {
+                let stored = clone_lookup_error(&error);
+                for bucket in minutes.into_values() {
+                    for (session_id, _) in bucket {
+                        out.insert(session_id, Err(stored.to_error()));
+                    }
+                }
+                continue;
+            }
+        };
+
+        for (minute, bucket) in minutes {
+            let mut readable_by_key: HashMap<(String, DateTime<chrono::Utc>), Vec<Meeting>> =
+                HashMap::new();
+            let mut damaged_for_session: HashMap<String, StoredError> = HashMap::new();
+            let mut ambiguous_damaged: Option<StoredError> = None;
+
+            let start = names.partition_point(|n| n.as_str() < minute.as_str());
+            for name in names[start..].iter().take_while(|n| n.starts_with(&minute)) {
+                let dir = month_dir.join(name);
+                let meeting_json = dir.join(crate::paths::MEETING_JSON);
+                match cleanup::present(&meeting_json) {
+                    Ok(false) => continue,
+                    Ok(true) => {}
+                    Err(error) => {
+                        let stored = clone_lookup_error(&error);
+                        if ambiguous_damaged.is_none() {
+                            ambiguous_damaged = Some(stored);
+                        }
+                        continue;
+                    }
+                }
+
+                if matches!(
+                    candidate_cache.entries.get(&dir),
+                    None | Some(CachedCandidate::NotRegularFile)
+                ) {
+                    let loaded = match lib.load_meeting_at(&dir) {
+                        Ok(meeting) => CachedCandidate::Loaded(Box::new(meeting)),
+                        Err(error) => CachedCandidate::LoadError(clone_lookup_error(&error)),
+                    };
+                    candidate_cache.entries.insert(dir.clone(), loaded);
+                }
+
+                match candidate_cache.entries.get(&dir) {
+                    Some(CachedCandidate::Loaded(meeting)) => {
+                        if let Some(owner_session) = recording_session(meeting) {
+                            let list = readable_by_key
+                                .entry((owner_session.to_owned(), meeting.started_at.to_utc()))
+                                .or_default();
+                            if !list.iter().any(|existing| existing.id == meeting.id) {
+                                list.push((**meeting).clone());
+                            }
+                        }
+                    }
+                    Some(CachedCandidate::Absent | CachedCandidate::NotRegularFile) | None => {}
+                    Some(CachedCandidate::LoadError(stored_err)) => {
+                        match cleanup::read_if_present(&meeting_json) {
+                            Ok(None) => {}
+                            Ok(Some(bytes)) => {
+                                match cleanup::damaged_meeting_owner_fields(&bytes) {
+                                    DamagedMeetingOwner::Other => {}
+                                    DamagedMeetingOwner::Session(owner_session) => {
+                                        damaged_for_session
+                                            .entry(owner_session)
+                                            .or_insert_with(|| stored_err.clone());
+                                    }
+                                    DamagedMeetingOwner::Unknown => {
+                                        if ambiguous_damaged.is_none() {
+                                            ambiguous_damaged = Some(stored_err.clone());
+                                        }
+                                    }
+                                }
+                            }
+                            Err(_) => {
+                                if ambiguous_damaged.is_none() {
+                                    ambiguous_damaged = Some(stored_err.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            for (session_id, started) in bucket {
+                if let Some(error) = damaged_for_session.get(&session_id) {
+                    out.insert(session_id, Err(error.to_error()));
+                } else if let Some(error) = &ambiguous_damaged {
+                    out.insert(session_id, Err(error.to_error()));
+                } else {
+                    #[allow(clippy::manual_unwrap_or_default)]
+                    let found = match readable_by_key.remove(&(session_id.clone(), started)) {
+                        Some(found) => found,
+                        None => Vec::new(),
+                    };
+                    out.insert(session_id, Ok(found));
+                }
+            }
+        }
+    }
+
+    out
+}
+
 /// The saved meeting explicitly bound to this journal by the final job.
 /// The caller holds the library write lock.
 pub fn published_session_meeting(
@@ -1112,6 +1481,61 @@ pub fn published_session_meeting(
         return Ok(None);
     };
     match lib.load_meeting(&id) {
+        Ok(meeting) => Ok((recording_session(&meeting) == Some(session_id)
+            && meeting.processing.status == ProcessingStatus::Done)
+            .then_some(meeting)),
+        Err(Error::NotFound(_)) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Batched equivalent of [`published_session_meeting`] reusing an already-opened
+/// [`Queue`] and [`TolerantMeetingLookup`].
+pub fn published_session_meeting_in(
+    lib: &Library,
+    queue: &Queue,
+    meetings: &TolerantMeetingLookup<'_>,
+    journal: &Path,
+    session_id: &str,
+) -> Result<Option<Meeting>> {
+    let final_job = JobId::for_key(crate::queue::RECORD_FINAL_KIND, session_id);
+    match queue.get(&final_job) {
+        Ok(job) if lib.matches_recording_job_journal(&job, session_id, journal) => {}
+        Ok(_) | Err(Error::NotFound(_)) => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let Some(id) = queue.recorded_meeting_id(&final_job)? else {
+        return Ok(None);
+    };
+    match meetings.load(&id) {
+        Ok(meeting) => Ok((recording_session(&meeting) == Some(session_id)
+            && meeting.processing.status == ProcessingStatus::Done)
+            .then_some(meeting)),
+        Err(Error::NotFound(_)) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// [`published_session_meeting_in`] backed by a shared [`MeetingCandidateCache`]
+/// so candidate folders are read at most once across mixed batches.
+pub fn published_session_meeting_cached(
+    lib: &Library,
+    queue: &Queue,
+    meetings: &TolerantMeetingLookup<'_>,
+    journal: &Path,
+    session_id: &str,
+    cache: &mut MeetingCandidateCache,
+) -> Result<Option<Meeting>> {
+    let final_job = JobId::for_key(crate::queue::RECORD_FINAL_KIND, session_id);
+    match queue.get(&final_job) {
+        Ok(job) if lib.matches_recording_job_journal(&job, session_id, journal) => {}
+        Ok(_) | Err(Error::NotFound(_)) => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let Some(id) = queue.recorded_meeting_id(&final_job)? else {
+        return Ok(None);
+    };
+    match meetings.load_cached(&id, cache) {
         Ok(meeting) => Ok((recording_session(&meeting) == Some(session_id)
             && meeting.processing.status == ProcessingStatus::Done)
             .then_some(meeting)),
@@ -3912,6 +4336,8 @@ fn deletion_stage(lib: &Library, id: &MeetingId) -> Result<DeletionStage> {
 /// The entry names of `dir` that are valid UTF-8, sorted; none when it is
 /// missing.
 fn file_names(dir: &Path) -> Result<Vec<String>> {
+    #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
+    crate::library::note_month_listing();
     let mut names = Vec::new();
     for entry in cleanup::entries(dir)? {
         // inspected: BroScribe never writes a name that is not UTF-8
