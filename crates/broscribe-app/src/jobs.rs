@@ -732,9 +732,9 @@ impl JobsStatus {
                     }
                     if done_kind == Some(broscribe_core::queue::RECORD_FINAL_KIND)
                         && f.kind.as_deref() == Some(broscribe_core::queue::RECORD_PROVISIONAL_KIND)
-                        && (done_meeting.is_none()
-                            || f.meeting_id.is_none()
-                            || done_meeting == f.meeting_id.as_ref())
+                        && let (Some(done_id), Some(failed_id)) =
+                            (done_meeting, f.meeting_id.as_ref())
+                        && done_id == failed_id
                     {
                         return false;
                     }
@@ -4609,6 +4609,40 @@ exit 3
                 .recent_failures
                 .iter()
                 .any(|f| f.job_id == "j-prov-m1")
+        );
+        // Daemon RECORD_FINAL_KIND JobDone with no meeting_id must NOT clear
+        // unrelated provisional failures (session identity is unproven without
+        // disk reconciliation; recording jobs have meeting_id == None).
+        status.apply(
+            ProgressEvent {
+                event: ProgressEventKind::JobFailed,
+                job_id: Some("j-prov-no-meeting".into()),
+                kind: Some(broscribe_core::queue::RECORD_PROVISIONAL_KIND.into()),
+                meeting_id: None,
+                failure_attempt: Some("queue:1".into()),
+                fraction: None,
+                message: Some("other session draft failed".into()),
+            },
+            JobSource::Daemon,
+        );
+        status.apply(
+            ProgressEvent {
+                event: ProgressEventKind::JobDone,
+                job_id: Some("j-final-other".into()),
+                kind: Some(broscribe_core::queue::RECORD_FINAL_KIND.into()),
+                meeting_id: None,
+                failure_attempt: None,
+                fraction: Some(1.0),
+                message: None,
+            },
+            JobSource::Daemon,
+        );
+        assert!(
+            status
+                .recent_failures
+                .iter()
+                .any(|f| f.job_id == "j-prov-no-meeting"),
+            "JobDone with no meeting_id must preserve unrelated provisional failures"
         );
         assert!(
             status

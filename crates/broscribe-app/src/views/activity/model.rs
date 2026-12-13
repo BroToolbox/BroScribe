@@ -82,9 +82,9 @@ impl ActivitySummary {
 
 /// Effective runnable queue position for a non-daemon-ranked queued item,
 /// adjusting for jobs already running (`excluded_running_ranks` /
-/// `excluded_provisional_running_ranks`) without double-counting or
-/// undercounting. During active capture (`capturing == true`), provisional
-/// drafts run ahead of ordinary jobs and use `local_provisional_rank`.
+/// `excluded_provisional_running_ranks`, both sorted ascending) without
+/// double-counting or undercounting. During active capture (`capturing == true`),
+/// provisional drafts run ahead of ordinary jobs and use `local_provisional_rank`.
 pub fn effective_core_ranks(
     meta: &ActivityCopyMeta,
     capturing: bool,
@@ -100,7 +100,7 @@ pub fn effective_core_ranks(
             excluded_running_ranks,
         )
     };
-    let excluded_before = excluded.iter().filter(|&&r| r < rank).count();
+    let excluded_before = excluded.partition_point(|&r| r < rank);
     Some(rank.saturating_sub(excluded_before) + usize::from(any_running))
 }
 
@@ -1025,14 +1025,14 @@ pub(super) fn rows_from(
                 .collect()
         })
         .unwrap_or_default();
-    let any_running = !events.running_jobs.is_empty()
-        || daemon.is_some_and(DaemonActivitySnapshot::any_job_running)
+    let any_running = daemon.is_some_and(DaemonActivitySnapshot::any_job_running)
         || items.iter().any(|item| {
             item.state == ActivityState::Running
-                && item
+                && (item
                     .copy_meta
                     .as_ref()
                     .is_some_and(|meta| meta.job_kind.is_some())
+                    || running_by_id.contains_key(item.id.as_str()))
         });
     let mut excluded_running_ranks: Vec<usize> = Vec::new();
     let mut excluded_provisional_running_ranks: Vec<usize> = Vec::new();
@@ -1053,6 +1053,8 @@ pub(super) fn rows_from(
             }
         }
     }
+    excluded_running_ranks.sort_unstable();
+    excluded_provisional_running_ranks.sort_unstable();
     let mut imports_by_id: HashMap<u64, _> = HashMap::new();
     let mut imports_by_path: HashMap<&std::path::Path, _> = HashMap::new();
     for run in imports.summary_runs() {

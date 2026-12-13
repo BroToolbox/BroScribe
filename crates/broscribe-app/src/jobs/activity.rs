@@ -516,6 +516,11 @@ impl ActivityFeed {
         self.queue_ids.contains(id)
     }
 
+    fn set_queue(&mut self, queue: Vec<ActivityItem>) {
+        self.queue_ids = queue.iter().map(|item| item.id.clone()).collect();
+        self.queue = queue;
+    }
+
     pub(crate) fn job_failure_details(&self, id: &str) -> Option<&JobFailureDetails> {
         self.job_details.get(id)
     }
@@ -913,6 +918,18 @@ impl ActivityFeed {
                     self.resolve_authority_sync(pending, true, library, cx);
                     return;
                 }
+                if self.authority_task.is_some()
+                    && self
+                        .pending_daemon_state
+                        .as_ref()
+                        .is_some_and(|p| p.library == pending.library)
+                {
+                    // Reuse the in-flight canonicalization for the same path
+                    // while refreshing the buffered snapshot so rapid daemon
+                    // updates cannot starve resolution.
+                    self.pending_daemon_state = Some(pending);
+                    return;
+                }
                 self.reported_authority_gen = self.reported_authority_gen.wrapping_add(1);
                 let auth_gen = self.reported_authority_gen;
                 self.authority = CachedLibraryAuthority::Unresolved;
@@ -938,6 +955,7 @@ impl ActivityFeed {
                         if feed.reported_authority_gen != auth_gen {
                             return;
                         }
+                        feed.authority_task = None;
                         if feed
                             .pending_daemon_state
                             .as_ref()
@@ -1260,7 +1278,7 @@ impl ActivityFeed {
                                         .get(id.as_str())
                                         .is_some_and(|item| receipt.matches(item))
                             });
-                            feed.queue = snapshot.items;
+                            feed.set_queue(snapshot.items);
                             feed.cleanup_details = snapshot.cleanup_details;
                             feed.job_details = snapshot.job_details;
                             feed.queue_recording_sessions = sessions;
@@ -1966,13 +1984,13 @@ mod tests {
                 },
                 ..local.clone()
             };
-            feed.queue = vec![queue];
+            feed.set_queue(vec![queue]);
             let _ = feed.start_download("synthetic", "Synthetic model", cx);
             assert_eq!(feed.items().len(), 2);
             assert!(feed.items().iter().any(|row| row.id == "queue-import"));
             local.state = ActivityState::DoneRecently;
             local.expires_at = Some(at);
-            feed.queue.clear();
+            feed.set_queue(Vec::new());
             feed.set_local_items("imports", vec![local], cx);
             assert_eq!(feed.items().len(), 1, "only the model download remains");
         });
@@ -2021,7 +2039,7 @@ mod tests {
                 actions: Vec::new(),
                 ..sheet_failed.clone()
             };
-            feed.queue = vec![queue_failed];
+            feed.set_queue(vec![queue_failed]);
             feed.set_local_items("imports", vec![sheet_failed.clone()], cx);
             assert_eq!(feed.items().len(), 1);
             let merged = &feed.items()[0];
@@ -2033,7 +2051,7 @@ mod tests {
 
             // Once the queue job is durably dismissed and suppressed, the
             // matching import-sheet failure stays hidden too.
-            feed.queue.clear();
+            feed.set_queue(Vec::new());
             feed.suppressed_import_paths.insert(path, at);
             feed.publish(cx);
             assert!(feed.items().is_empty());
@@ -2333,9 +2351,20 @@ mod tests {
         };
 
         // First: trigger async canonicalization path with a non-matching foreign path.
+        // Deliver a second snapshot for the SAME unresolved path before background
+        // canonicalize completes: must reuse the in-flight lookup without bumping gen!
         daemon.update(cx, |d, cx| {
             d.received(Event::State(Box::new(make_state(&foreign_dir))), cx);
         });
+        let gen_after_first = feed.read_with(cx, |feed, _| feed.reported_authority_gen);
+        daemon.update(cx, |d, cx| {
+            d.received(Event::State(Box::new(make_state(&foreign_dir))), cx);
+        });
+        let gen_after_repeat = feed.read_with(cx, |feed, _| feed.reported_authority_gen);
+        assert_eq!(
+            gen_after_first, gen_after_repeat,
+            "repeated snapshots for the same unresolved path must reuse the in-flight lookup"
+        );
         // Immediately before background canonicalize completes, deliver a newer snapshot
         // matching open_canon synchronously via the fast path.
         daemon.update(cx, |d, cx| {
@@ -2522,6 +2551,41 @@ mod tests {
             assert!(s.jobs().recent_failures.iter().any(
                 |f| f.job_id == "j-inflight" && f.failure_attempt.as_deref() == Some("queue:9")
             ));
+
+            // Opus L1 (both parts): also verify when Branch 1 has_superseded == true
+            // (older durable token queue:0 superseded by queue:1), retire_untokened: false
+            // removes the untokened failure from recent_failures WITHOUT inserting it
+            // into retired_untokened_failures!
+            let mut prior_failed = HashMap::new();
+            prior_failed.insert("j-branch1".to_owned(), Some("queue:0".to_owned()));
+            let read_start_seq_2 = s.jobs().latest_failure_seq();
+            s.reconcile_queue_snapshot(
+                &snap,
+                &prior_failed,
+                &HashMap::new(),
+                &HashMap::new(),
+                read_start_seq_2,
+            );
+            assert!(
+                s.jobs().is_retired_failure_attempt("j-branch1", "queue:0"),
+                "superseded durable token queue:0 must be retired"
+            );
+            assert_eq!(
+                s.jobs_mut().apply(
+                    ProgressEvent {
+                        event: ProgressEventKind::JobFailed,
+                        job_id: Some("j-branch1".into()),
+                        kind: Some("enrich".into()),
+                        meeting_id: None,
+                        failure_attempt: None,
+                        fraction: None,
+                        message: Some("transient".into()),
+                    },
+                    JobSource::LocalWorker,
+                ),
+                crate::jobs::ApplyOutcome::Changed,
+                "retire_untokened: false must keep untokened failure unretired in Branch 1"
+            );
         });
     }
 }

@@ -1102,6 +1102,40 @@ impl AppState {
                         changed = true;
                     }
                 }
+            } else {
+                // Branch 3: `job_id` is absent from both `snapshot.items` and
+                // `snapshot.suppressed_failures` in a readable queue snapshot
+                // (e.g. a superseded provisional draft deleted by
+                // `remove_superseded_provisional` or a pruned dismissed job).
+                // Clear failure history bounded by `read_start_seq` only when
+                // we have positive evidence the job existed on disk before or
+                // is a `RECORD_PROVISIONAL_KIND` failure (whose folder lives in
+                // `.queue` until removed).
+                let disappeared_from_disk = prior_suppressed.contains_key(&job_id)
+                    || prior_queue_failed.contains_key(&job_id)
+                    || self.jobs.recent_failures.iter().any(|f| {
+                        f.job_id == job_id
+                            && f.seq <= read_start_seq
+                            && f.kind.as_deref()
+                                == Some(broscribe_core::queue::RECORD_PROVISIONAL_KIND)
+                    });
+                if disappeared_from_disk {
+                    changed |= self.retire_superseded_failure_history(
+                        &job_id,
+                        feed_sup,
+                        cached_q,
+                        pending_dis,
+                        None,
+                        Some(read_start_seq),
+                        true,
+                    );
+                    if self.dismissed_job_failures.remove(&job_id).is_some() {
+                        changed = true;
+                    }
+                    if self.dismissed_failure_watermark.remove(&job_id).is_some() {
+                        changed = true;
+                    }
+                }
             }
         }
         changed
