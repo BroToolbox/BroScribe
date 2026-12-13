@@ -79,36 +79,45 @@ pub(crate) fn populate_discard_items(
     }
 }
 
+const PANEL_DISCARD_IDS: DiscardItemIds = DiscardItemIds {
+    audio: "discard-audio",
+    transcript: "discard-disclosure",
+    samples: "discard-voice-samples",
+    people: "discard-people",
+    frozen: "discard-frozen-audio",
+};
+
 fn discard_spec(
     active: bool,
     frozen: Option<&std::path::Path>,
     locale: crate::i18n::Locale,
 ) -> kit::ConfirmSpec {
-    use kit::confirm_line as line;
+    use crate::i18n::{self, Key};
     let mut spec = kit::ConfirmSpec::new(
-        line("discard-confirmation", "Discard this recording?"),
+        kit::confirm_line(
+            "discard-confirmation",
+            i18n::t_in(locale, Key::ActivityDiscardTitlePlain),
+        ),
         "discard-body",
         "discard-footer",
         "discard-cancel",
-        line("discard-confirm", "Discard recording"),
+        kit::confirm_line(
+            "discard-confirm",
+            i18n::t_in(locale, Key::ActivityDiscardConfirm),
+        ),
     );
     spec.warning = Some(if active {
-        line("discard-warning", "Capture continues until you confirm.")
+        kit::confirm_line(
+            "discard-warning",
+            i18n::t_in(locale, Key::ActivityDiscardWarningActive),
+        )
     } else {
-        line("discard-processing", "Its processing is cancelled.")
+        kit::confirm_line(
+            "discard-processing",
+            i18n::t_in(locale, Key::ActivityDiscardWarningProcessing),
+        )
     });
-    populate_discard_items(
-        &mut spec,
-        frozen,
-        locale,
-        DiscardItemIds {
-            audio: "discard-audio",
-            transcript: "discard-disclosure",
-            samples: "discard-voice-samples",
-            people: "discard-people",
-            frozen: "discard-frozen-audio",
-        },
-    );
+    populate_discard_items(&mut spec, frozen, locale, PANEL_DISCARD_IDS);
     spec
 }
 

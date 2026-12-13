@@ -690,5 +690,84 @@ mod tests {
             assert_eq!(pt_start, "Iniciando tarefas em segundo plano…");
             assert_eq!(fr_start, "Démarrage des tâches en arrière-plan…");
         });
+
+        // App-authored daemon discarding & stopped-fallback rows also cache
+        // semantic keys so locale switches re-translate their announcements live.
+        feed.update(cx, |feed, cx| {
+            feed.set_queue_snapshot_state_for_tests(
+                QueueSnapshotState::Loaded {
+                    queue_unreadable: false,
+                    unreadable_job_ids: HashSet::new(),
+                },
+                cx,
+            );
+            feed.authorize_daemon_for_tests(
+                DaemonActivitySnapshot {
+                    stopped: vec![
+                        StoppedSessionSnapshot {
+                            session_id: "s-disc".into(),
+                            title: Some("Design sync".into()),
+                            stopped_at: chrono::Utc::now(),
+                            stop_reason: None,
+                            conflict_paths: None,
+                            frozen_journal_folder: None,
+                            phase: StoppedSessionPhase::Discarding {
+                                inspection_error: None,
+                            },
+                        },
+                        StoppedSessionSnapshot {
+                            session_id: "s-save".into(),
+                            title: Some("Retro".into()),
+                            stopped_at: chrono::Utc::now(),
+                            stop_reason: None,
+                            conflict_paths: None,
+                            frozen_journal_folder: None,
+                            phase: StoppedSessionPhase::Running,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        announcements.read_with(cx, |ann, _| {
+            let (_, _, disc_key) = ann
+                .last
+                .iter()
+                .find(|(id, _, _)| id == "daemon-discard:s-disc")
+                .unwrap();
+            assert_eq!(
+                render::format_announcement(disc_key, i18n::Locale::EnUs),
+                "Discarding · Design sync"
+            );
+            assert_eq!(
+                render::format_announcement(disc_key, i18n::Locale::PtBr),
+                "Descartando · Design sync"
+            );
+            assert_eq!(
+                render::format_announcement(disc_key, i18n::Locale::FrFr),
+                "Suppression · Design sync"
+            );
+
+            let save_id = broscribe_core::queue::JobId::for_key(
+                broscribe_core::queue::RECORD_FINAL_KIND,
+                "s-save",
+            )
+            .to_string();
+            let (_, _, save_key) = ann.last.iter().find(|(id, _, _)| id == &save_id).unwrap();
+            assert_eq!(
+                render::format_announcement(save_key, i18n::Locale::EnUs),
+                "Saving · Retro"
+            );
+            assert_eq!(
+                render::format_announcement(save_key, i18n::Locale::PtBr),
+                "Salvando · Retro"
+            );
+            assert_eq!(
+                render::format_announcement(save_key, i18n::Locale::FrFr),
+                "Enregistrement · Retro"
+            );
+        });
     }
 }

@@ -963,7 +963,10 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
         "views/activity/model.rs",
         &["format_running_progress_words", "format_import_detail"],
     ),
-    LocalizedScope::Items("views/panel/view.rs", &["populate_discard_items"]),
+    LocalizedScope::Items(
+        "views/panel/view.rs",
+        &["populate_discard_items", "discard_spec"],
+    ),
 ];
 
 #[test]

@@ -567,35 +567,38 @@ fn run_cli(
             if !same_activity_visit(view, visit, cx) {
                 return;
             }
+            let locale = i18n::locale(cx);
             view.feedback_details = result.as_ref().ok().and_then(cleanup_result_details);
             view.feedback = Some(match result {
                 // A pending removal's Try again ran the operation itself:
                 // say how it ended, from its result.
                 Ok(value) if removal_request || dismissing_receipt => cleanup_feedback(&value),
-                Ok(value) if discarding_recording => {
-                    discard_recording_feedback(&value, i18n::locale(cx))
-                }
-                Ok(_) if verb == ActivityVerb::Retry => {
-                    (kit::StatusKind::Done, "Retry requested.".into())
-                }
-                Ok(_) => (kit::StatusKind::Done, "Cancellation requested.".into()),
+                Ok(value) if discarding_recording => discard_recording_feedback(&value, locale),
+                Ok(_) if verb == ActivityVerb::Retry => (
+                    kit::StatusKind::Done,
+                    i18n::t_in(locale, Key::ActivityFeedbackRetryRequested).into(),
+                ),
+                Ok(_) => (
+                    kit::StatusKind::Done,
+                    i18n::t_in(locale, Key::ActivityFeedbackCancelRequested).into(),
+                ),
                 Err(error) => {
                     let what = if older_notice {
-                        "Couldn't dismiss the older recordings notice."
+                        Key::ActivityFeedbackDismissOlderFailed
                     } else if dismissing_receipt {
-                        "Couldn't dismiss the Storage rule receipt."
+                        Key::ActivityFeedbackDismissReceiptFailed
                     } else if dismissing_removal {
-                        "Couldn't dismiss the removal request."
+                        Key::ActivityFeedbackDismissRemovalFailed
                     } else if discarding_recording {
-                        "Couldn't discard the recording."
+                        Key::ActivityFeedbackDiscardFailed
                     } else if verb == ActivityVerb::Retry {
-                        "Couldn't try the background job again."
+                        Key::ActivityFeedbackRetryFailed
                     } else {
-                        "Couldn't cancel the background job."
+                        Key::ActivityFeedbackCancelFailed
                     };
                     (
                         kit::StatusKind::Failed,
-                        crate::jobs::failure_text(what, &error.user_text(), ""),
+                        crate::jobs::failure_text(i18n::t_in(locale, what), &error.user_text(), ""),
                     )
                 }
             });
@@ -736,12 +739,16 @@ fn discard_recording_feedback(
             kit::StatusKind::Done,
             i18n::t_in(locale, Key::ActivityFeedbackAlreadySaved).into(),
         ),
-        DiscardOutcome::LeftInPlace(message) => (
-            kit::StatusKind::Done,
-            message
-                .unwrap_or(broscribe_core::cleanup::LEGACY_AUDIO_LEFT_MESSAGE)
-                .into(),
-        ),
+        DiscardOutcome::LeftInPlace(message) => {
+            let text = match message {
+                None => i18n::t_in(locale, Key::ActivityFeedbackLegacyLeftInPlace).into(),
+                Some(msg) if msg == broscribe_core::cleanup::LEGACY_AUDIO_LEFT_MESSAGE => {
+                    i18n::t_in(locale, Key::ActivityFeedbackLegacyLeftInPlace).into()
+                }
+                Some(msg) => msg.into(),
+            };
+            (kit::StatusKind::Done, text)
+        }
         DiscardOutcome::PendingCleanup => (
             kit::StatusKind::Done,
             i18n::t_in(locale, Key::ActivityFeedbackDiscardedPending).into(),
@@ -764,35 +771,44 @@ fn confirm_recording_discard(
     if dialog_is_open(window, cx) {
         return false;
     }
-    let locale = i18n::locale(cx);
-    let title = name
+    let name = name
         .map(str::trim)
         .filter(|name| !name.is_empty())
-        .map_or_else(
-            || i18n::t_in(locale, Key::ActivityDiscardTitlePlain).to_owned(),
-            |name| i18n::fmt_in(locale, Key::ActivityDiscardTitleNamed, &[("name", name)]),
-        );
+        .map(str::to_owned);
+    let frozen = frozen.map(std::path::Path::to_path_buf);
     let opener = window.focused(cx).unwrap_or_else(|| cx.focus_handle());
-    let mut spec = kit::ConfirmSpec::new(
-        kit::confirm_line("activity-discard-title", title),
-        "activity-discard-body",
-        "activity-discard-footer",
-        "activity-discard-cancel",
-        kit::confirm_line(
-            "activity-discard-confirm",
-            i18n::t_in(locale, Key::ActivityDiscardConfirm),
-        ),
-    );
-    spec.warning = Some(kit::confirm_line(
-        "activity-discard-warning",
-        i18n::t_in(locale, Key::ActivityDiscardWarning),
-    ));
-    crate::views::panel::populate_discard_items(&mut spec, frozen, locale, ACTIVITY_DISCARD_IDS);
     kit::confirm_dialog(
         opener,
         window,
         cx,
-        move |_| Some(spec.clone()),
+        move |cx| {
+            let locale = i18n::locale(cx);
+            let title = name.as_deref().map_or_else(
+                || i18n::t_in(locale, Key::ActivityDiscardTitlePlain).to_owned(),
+                |name| i18n::fmt_in(locale, Key::ActivityDiscardTitleNamed, &[("name", name)]),
+            );
+            let mut spec = kit::ConfirmSpec::new(
+                kit::confirm_line("activity-discard-title", title),
+                "activity-discard-body",
+                "activity-discard-footer",
+                "activity-discard-cancel",
+                kit::confirm_line(
+                    "activity-discard-confirm",
+                    i18n::t_in(locale, Key::ActivityDiscardConfirm),
+                ),
+            );
+            spec.warning = Some(kit::confirm_line(
+                "activity-discard-warning",
+                i18n::t_in(locale, Key::ActivityDiscardWarning),
+            ));
+            crate::views::panel::populate_discard_items(
+                &mut spec,
+                frozen.as_deref(),
+                locale,
+                ACTIVITY_DISCARD_IDS,
+            );
+            Some(spec)
+        },
         move |window, cx| {
             cancelled(window, cx);
             true

@@ -20,7 +20,7 @@ use crate::ui::type_scale::{TextRole, TextRoleExt as _, tabular};
 use crate::ui::{brand, format, icons, kit, text_line};
 
 use super::actions::Operation;
-use super::model::{self, ActivityGroup, ActivitySummary, ButtonIdKind, Row};
+use super::model::{self, ActivityGroup, ActivitySummary, ButtonIdKind, Row, SemanticLabel};
 use super::{ActivityController, CleanupDismissKind, CopiedTarget};
 
 #[cfg(test)]
@@ -95,19 +95,29 @@ pub(super) enum AnnouncementKind {
 }
 
 /// Locale-independent text cached in [`AnnouncementKey`]. App-authored copy
-/// uses [`Self::Static`] so live locale switches re-translate it immediately;
+/// uses [`Self::Semantic`] so live locale switches re-translate it immediately;
 /// core/daemon/user-supplied text uses [`Self::Raw`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum AnnouncementText {
-    Static(Key),
+    Semantic(SemanticLabel),
     Raw(String),
 }
 
 impl AnnouncementText {
-    fn resolve(&self, locale: Locale) -> &str {
+    fn from_row(row: &Row) -> Self {
+        match &row.announcement_label {
+            Some(semantic) => Self::Semantic(semantic.clone()),
+            None => Self::Raw(row.item.label.clone()),
+        }
+    }
+
+    fn resolve(&self, locale: Locale) -> String {
         match self {
-            Self::Static(key) => i18n::t_in(locale, *key),
-            Self::Raw(text) => text.as_str(),
+            Self::Semantic(SemanticLabel::Static(key)) => i18n::t_in(locale, *key).to_owned(),
+            Self::Semantic(SemanticLabel::Title { key, title }) => {
+                i18n::fmt_in(locale, *key, &[("title", title)])
+            }
+            Self::Raw(text) => text.clone(),
         }
     }
 }
@@ -119,12 +129,12 @@ impl AnnouncementText {
 pub(super) enum AnnouncementKey {
     Failed {
         is_cleanup: bool,
-        label: String,
+        label: AnnouncementText,
         subject: Option<String>,
         detail: String,
     },
     DoneWithProblems {
-        label: String,
+        label: AnnouncementText,
     },
     Running {
         label: AnnouncementText,
@@ -154,7 +164,7 @@ pub(super) fn announcement_key(row: &Row) -> Option<(String, AnnouncementKind, A
                 AnnouncementKind::Alert,
                 AnnouncementKey::Failed {
                     is_cleanup,
-                    label: item.label.clone(),
+                    label: AnnouncementText::from_row(row),
                     subject,
                     detail: row.announcement_failure_words.clone(),
                 },
@@ -163,23 +173,16 @@ pub(super) fn announcement_key(row: &Row) -> Option<(String, AnnouncementKind, A
         ActivityState::DoneWithProblems => (
             AnnouncementKind::Status,
             AnnouncementKey::DoneWithProblems {
-                label: item.label.clone(),
+                label: AnnouncementText::from_row(row),
             },
         ),
-        ActivityState::Running => {
-            let label = if item.id == model::WORKER_STARTING_ROW {
-                AnnouncementText::Static(Key::ActivityStateWorkerStarting)
-            } else {
-                AnnouncementText::Raw(item.label.clone())
-            };
-            (
-                AnnouncementKind::Status,
-                AnnouncementKey::Running {
-                    label,
-                    detail: row.announcement_detail.clone(),
-                },
-            )
-        }
+        ActivityState::Running => (
+            AnnouncementKind::Status,
+            AnnouncementKey::Running {
+                label: AnnouncementText::from_row(row),
+                detail: row.announcement_detail.clone(),
+            },
+        ),
         ActivityState::Queued if is_confirmation(item) => (
             AnnouncementKind::Status,
             AnnouncementKey::Confirmation {
@@ -205,38 +208,39 @@ pub(super) fn format_announcement(key: &AnnouncementKey, locale: Locale) -> Stri
             subject,
             detail,
         } => {
+            let label = label.resolve(locale);
             if *is_cleanup {
-                return format_subject_detail(label, subject.as_deref(), detail, locale);
+                return format_subject_detail(&label, subject.as_deref(), detail, locale);
             }
             if detail.is_empty() || detail == i18n::t_in(Locale::EnUs, Key::ActivityBadgeFailed) {
                 match subject.as_deref() {
                     Some(subject) => i18n::fmt_in(
                         locale,
                         Key::ActivityAnnouncementFailedSubject,
-                        &[("label", label), ("subject", subject)],
+                        &[("label", &label), ("subject", subject)],
                     ),
                     None => i18n::fmt_in(
                         locale,
                         Key::ActivityAnnouncementFailedPlain,
-                        &[("label", label)],
+                        &[("label", &label)],
                     ),
                 }
-            } else if model::is_self_contained_failure_words(label, detail) {
+            } else if model::is_self_contained_failure_words(&label, detail) {
                 detail.clone()
             } else {
-                format_subject_detail(label, subject.as_deref(), detail, locale)
+                format_subject_detail(&label, subject.as_deref(), detail, locale)
             }
         }
-        AnnouncementKey::DoneWithProblems { label } => label.clone(),
+        AnnouncementKey::DoneWithProblems { label } => label.resolve(locale),
         AnnouncementKey::Running { label, detail } => {
             let label = label.resolve(locale);
             match detail.as_deref() {
                 Some(detail) if !detail.is_empty() => i18n::fmt_in(
                     locale,
                     Key::ActivityAnnouncementRunningDetail,
-                    &[("label", label), ("detail", detail)],
+                    &[("label", &label), ("detail", detail)],
                 ),
-                _ => label.to_owned(),
+                _ => label,
             }
         }
         AnnouncementKey::Confirmation {
@@ -498,7 +502,7 @@ fn build_page_body(
                 div()
                     .id("activity-worker-unavailable")
                     .role(Role::ListItem)
-                    .aria_label(title)
+                    .aria_label(worker_banner_text(notice, locale))
                     .px(kit::SPACE_6)
                     .py(kit::SPACE_3)
                     .child(render_worker_banner(view, notice, locale, cx)),
@@ -636,35 +640,33 @@ fn render_empty_state(locale: Locale, cx: &App) -> impl IntoElement {
         )
 }
 
+fn worker_banner_text(notice: &WorkerNotice, locale: Locale) -> String {
+    match notice {
+        WorkerNotice::Restarting { attempt } => {
+            let attempt = attempt.to_string();
+            i18n::fmt_in(locale, Key::ShellJobsRestarting, &[("attempt", &attempt)])
+        }
+        WorkerNotice::Unavailable { crashes } => match crashes {
+            Some(crashes) => i18n::plural_in(
+                locale,
+                PluralKey::ShellJobsUnavailableCrashes,
+                u64::from(*crashes),
+            ),
+            None => i18n::t_in(locale, Key::ShellJobsUnavailableCli).to_owned(),
+        },
+    }
+}
+
 fn render_worker_banner(
     view: &ActivityController,
     notice: &WorkerNotice,
     locale: Locale,
     cx: &Context<ActivityController>,
 ) -> AnyElement {
-    let (kind, role, text, retry) = match notice {
-        WorkerNotice::Restarting { attempt } => {
-            let attempt = attempt.to_string();
-            (
-                kit::StatusKind::Attention,
-                Role::Status,
-                i18n::fmt_in(locale, Key::ShellJobsRestarting, &[("attempt", &attempt)]),
-                false,
-            )
-        }
-        WorkerNotice::Unavailable { crashes } => (
-            kit::StatusKind::Failed,
-            Role::Alert,
-            match crashes {
-                Some(crashes) => i18n::plural_in(
-                    locale,
-                    PluralKey::ShellJobsUnavailableCrashes,
-                    u64::from(*crashes),
-                ),
-                None => i18n::t_in(locale, Key::ShellJobsUnavailableCli).to_owned(),
-            },
-            true,
-        ),
+    let text = worker_banner_text(notice, locale);
+    let (kind, role, retry) = match notice {
+        WorkerNotice::Restarting { .. } => (kit::StatusKind::Attention, Role::Status, false),
+        WorkerNotice::Unavailable { .. } => (kit::StatusKind::Failed, Role::Alert, true),
     };
     let is_copied = view.copied_target == Some(CopiedTarget::Worker);
     let copy_label = if is_copied {
@@ -1425,7 +1427,7 @@ mod tests {
         let first = format_announcement(
             &AnnouncementKey::Failed {
                 is_cleanup: true,
-                label: first_item.label,
+                label: super::AnnouncementText::Raw(first_item.label),
                 subject: first_item.meeting.map(|m| m.title),
                 detail: first_item.progress.words,
             },
@@ -1434,7 +1436,7 @@ mod tests {
         let second = format_announcement(
             &AnnouncementKey::Failed {
                 is_cleanup: true,
-                label: second_item.label,
+                label: super::AnnouncementText::Raw(second_item.label),
                 subject: second_item.meeting.map(|m| m.title),
                 detail: second_item.progress.words,
             },
@@ -1485,6 +1487,7 @@ mod tests {
             show_import: false,
             open_models: false,
             detail: None,
+            announcement_label: None,
             announcement_detail: None,
             announcement_failure_words: "Synthetic".into(),
             cleanup_target_name: None,

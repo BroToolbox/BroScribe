@@ -308,11 +308,22 @@ fn running_jobs(state: &AppState, include_daemon: bool) -> Vec<JobLine> {
         .collect()
 }
 
+/// Locale-independent semantic label for app-authored Activity rows so
+/// [`super::ActivityAnnouncements`] re-translates them live on locale switches.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum SemanticLabel {
+    Static(Key),
+    Title { key: Key, title: String },
+}
+
 #[derive(Clone)]
 pub(super) struct Row {
     pub(super) item: ActivityItem,
     pub(super) cleanup_target_name: Option<String>,
     pub(super) detail: Option<String>,
+    /// Semantic label key for app-authored rows (`worker-starting`, daemon
+    /// discarding/saving/failed rows) so announcements localize live.
+    pub(super) announcement_label: Option<SemanticLabel>,
     /// Stable, non-counting running detail (without changing progress
     /// percentages) for locale-independent screen-reader announcements.
     pub(super) announcement_detail: Option<String>,
@@ -558,17 +569,26 @@ fn apply_journal_issue_overlay(
 fn daemon_discarding_item(
     stopped: &StoppedSessionSnapshot,
     inspection_error: Option<&str>,
+    locale: Locale,
 ) -> ActivityItem {
     let title = recording_display_title(stopped.title.as_deref());
     let (state, label, words) = match inspection_error {
         None => (
             ActivityState::Running,
-            format!("Discarding · {title}"),
-            "Discarding recording…".into(),
+            i18n::fmt_in(
+                locale,
+                Key::ActivityDaemonDiscardingTitle,
+                &[("title", &title)],
+            ),
+            i18n::t_in(locale, Key::ActivityDaemonDiscardingWords).to_owned(),
         ),
         Some(err) => (
             ActivityState::DoneWithProblems,
-            format!("Discard needs attention · {title}"),
+            i18n::fmt_in(
+                locale,
+                Key::ActivityDaemonDiscardAttentionTitle,
+                &[("title", &title)],
+            ),
             crate::jobs::refusal_text(err),
         ),
     };
@@ -601,9 +621,11 @@ fn daemon_discarding_item(
     }
 }
 
-fn daemon_stopped_fallback_item(stopped: &StoppedSessionSnapshot) -> ActivityItem {
+fn daemon_stopped_fallback_item(stopped: &StoppedSessionSnapshot, locale: Locale) -> ActivityItem {
     let title = recording_display_title(stopped.title.as_deref());
     let final_job_id = JobId::for_key(RECORD_FINAL_KIND, &stopped.session_id).to_string();
+    let saving_title =
+        || i18n::fmt_in(locale, Key::ActivityDaemonSavingTitle, &[("title", &title)]);
     let (state, label, words, needs_model, missing_model_id) = match &stopped.phase {
         StoppedSessionPhase::Queued { ahead } => {
             let words = if *ahead == 0 {
@@ -613,18 +635,12 @@ fn daemon_stopped_fallback_item(stopped: &StoppedSessionSnapshot) -> ActivityIte
             } else {
                 format!("Waiting · {ahead} tasks ahead")
             };
-            (
-                ActivityState::Queued,
-                format!("Saving · {title}"),
-                words,
-                false,
-                None,
-            )
+            (ActivityState::Queued, saving_title(), words, false, None)
         }
         StoppedSessionPhase::Running => (
             ActivityState::Running,
-            format!("Saving · {title}"),
-            "Saving recording…".into(),
+            saving_title(),
+            i18n::t_in(locale, Key::ActivityDaemonSavingWords).to_owned(),
             false,
             None,
         ),
@@ -634,7 +650,7 @@ fn daemon_stopped_fallback_item(stopped: &StoppedSessionSnapshot) -> ActivityIte
                 // to queued/saving presentation, never "Retrying".
                 (
                     ActivityState::Queued,
-                    format!("Saving · {title}"),
+                    saving_title(),
                     "Waiting to save".into(),
                     false,
                     None,
@@ -656,13 +672,22 @@ fn daemon_stopped_fallback_item(stopped: &StoppedSessionSnapshot) -> ActivityIte
                     .or_else(|| {
                         recording_words::transcription_cause(error.as_deref()).map(str::to_owned)
                     });
+                let attempts_str = attempts.to_string();
                 let words = match cause {
-                    Some(c) => format!("Retrying (attempt {attempts}) · {c}"),
-                    None => format!("Retrying (attempt {attempts})"),
+                    Some(c) => i18n::fmt_in(
+                        locale,
+                        Key::ActivityDaemonRetryingCause,
+                        &[("attempts", &attempts_str), ("cause", &c)],
+                    ),
+                    None => i18n::fmt_in(
+                        locale,
+                        Key::ActivityDaemonRetryingWords,
+                        &[("attempts", &attempts_str)],
+                    ),
                 };
                 (
                     ActivityState::Queued,
-                    format!("Saving · {title}"),
+                    saving_title(),
                     words,
                     activity::error_needs_model(error.as_deref()),
                     error
@@ -689,10 +714,10 @@ fn daemon_stopped_fallback_item(stopped: &StoppedSessionSnapshot) -> ActivityIte
                 .or_else(|| {
                     recording_words::transcription_cause(error.as_deref()).map(str::to_owned)
                 })
-                .unwrap_or_else(|| "Couldn't save the recording.".into());
+                .unwrap_or_else(|| i18n::t_in(locale, Key::ActivityDaemonFailedWords).to_owned());
             (
                 ActivityState::Failed,
-                format!("Couldn't save · {title}"),
+                i18n::fmt_in(locale, Key::ActivityDaemonFailedTitle, &[("title", &title)]),
                 cause,
                 activity::error_needs_model(error.as_deref()),
                 error
@@ -702,7 +727,7 @@ fn daemon_stopped_fallback_item(stopped: &StoppedSessionSnapshot) -> ActivityIte
             )
         }
         StoppedSessionPhase::Discarding { inspection_error } => {
-            return daemon_discarding_item(stopped, inspection_error.as_deref());
+            return daemon_discarding_item(stopped, inspection_error.as_deref(), locale);
         }
     };
     ActivityItem {
@@ -968,7 +993,11 @@ fn visible_items(state: &AppState, events: &JobEvents, cx: &App) -> Vec<Activity
             reconciled_final_job_ids
                 .insert(JobId::for_key(RECORD_FINAL_KIND, &stopped.session_id).to_string());
             covered_sessions.insert(stopped.session_id.clone());
-            items.push(daemon_discarding_item(stopped, inspection_error.as_deref()));
+            items.push(daemon_discarding_item(
+                stopped,
+                inspection_error.as_deref(),
+                locale,
+            ));
         }
         // Tier 3: standalone unresolved journal_issues (NOT gated by cold-start
         // Unloaded/unreadable-queue failure suppression).
@@ -1035,7 +1064,7 @@ fn visible_items(state: &AppState, events: &JobEvents, cx: &App) -> Vec<Activity
                 }
             }
             covered_sessions.insert(stopped.session_id.clone());
-            items.push(daemon_stopped_fallback_item(stopped));
+            items.push(daemon_stopped_fallback_item(stopped, locale));
         }
         for saved_session_id in daemon.saved_sessions.keys() {
             if !covered_sessions.contains(saved_session_id) {
@@ -1163,6 +1192,14 @@ pub(super) fn rows_from(
         .map(|job| (job.id.as_str(), job))
         .collect();
     let capturing = daemon.is_some_and(|d| d.active.is_some());
+    let daemon_stopped_by_session: HashMap<&str, &StoppedSessionSnapshot> = daemon
+        .map(|d| {
+            d.stopped
+                .iter()
+                .map(|s| (s.session_id.as_str(), s))
+                .collect()
+        })
+        .unwrap_or_default();
     let daemon_queued_ahead: HashMap<&str, usize> = daemon
         .map(|d| {
             d.stopped
@@ -1262,6 +1299,30 @@ pub(super) fn rows_from(
                 .filter(|job| !job.counting && !job.words.is_empty())
                 .map(|job| job.words.clone());
             let from_queue = feed.is_queue_item(&item.id);
+            let announcement_label = if item.id == WORKER_STARTING_ROW {
+                Some(SemanticLabel::Static(Key::ActivityStateWorkerStarting))
+            } else if item.id.starts_with("daemon-discard:") {
+                let title = recording_display_title(item.target.as_deref());
+                let key = match item.state {
+                    ActivityState::DoneWithProblems => Key::ActivityDaemonDiscardAttentionTitle,
+                    _ => Key::ActivityDaemonDiscardingTitle,
+                };
+                Some(SemanticLabel::Title { key, title })
+            } else if !from_queue
+                && let Some(sid) = item.session_id.as_deref()
+                && let Some(stopped) = daemon_stopped_by_session.get(sid).copied()
+                && !item.id.starts_with("daemon-issue:")
+                && !is_active_recording(&item)
+            {
+                let title = recording_display_title(stopped.title.as_deref());
+                let key = match item.state {
+                    ActivityState::Failed => Key::ActivityDaemonFailedTitle,
+                    _ => Key::ActivityDaemonSavingTitle,
+                };
+                Some(SemanticLabel::Title { key, title })
+            } else {
+                None
+            };
             let has_durable_dismiss = !item
                 .copy_meta
                 .as_ref()
@@ -1282,6 +1343,7 @@ pub(super) fn rows_from(
                 cleanup_target_name: feed.cleanup_target_name(&item.id).map(str::to_owned),
                 item,
                 detail,
+                announcement_label,
                 announcement_detail,
                 announcement_failure_words,
                 show_import: import.is_some(),
@@ -1428,7 +1490,7 @@ mod tests {
             conflict_paths: None,
             frozen_journal_folder: None,
         };
-        let projected = daemon_stopped_fallback_item(&placeholder);
+        let projected = daemon_stopped_fallback_item(&placeholder, Locale::EnUs);
         assert_eq!(projected.state, ActivityState::Queued);
         assert!(!projected.progress.words.contains("Retrying"));
 

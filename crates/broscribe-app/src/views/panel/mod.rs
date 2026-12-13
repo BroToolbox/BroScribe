@@ -4011,7 +4011,7 @@ mod tests {
                     assert_eq!(tree.read(tree.find("discard-cancel")), ("Button", "Cancel"));
                     assert_eq!(
                         tree.read(tree.find("discard-processing")),
-                        ("Alert", "Its processing is cancelled.")
+                        ("Alert", "Its processing is canceled.")
                     );
                 });
             },
