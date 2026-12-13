@@ -81,7 +81,7 @@ pub(super) fn activate(
         return;
     }
     view.feedback = None;
-    view.feedback_details = None;
+    view.set_feedback_details(None);
     match operation {
         Operation::Item(action)
             if item.actions.contains(action)
@@ -568,7 +568,7 @@ fn run_cli(
                 return;
             }
             let locale = i18n::locale(cx);
-            view.feedback_details = result.as_ref().ok().and_then(cleanup_result_details);
+            view.set_feedback_details(result.as_ref().ok().and_then(cleanup_result_details));
             view.feedback = Some(match result {
                 // A pending removal's Try again ran the operation itself:
                 // say how it ended, from its result.

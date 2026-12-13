@@ -1,7 +1,6 @@
 use std::collections::BTreeSet;
 
 use crate::ui::kit::Button;
-use broscribe_core::activity::{ActivityKind, ActivityState, FINAL_SAVE_FAILED};
 use broscribe_core::schema::{ProcessingStatus, Source};
 use chrono::Local;
 use gpui::component::ActiveTheme as _;
@@ -76,32 +75,42 @@ impl TodayView {
         }
 
         let mut seen = BTreeSet::new();
-        let state = self.state.read(cx);
-        let activity = state.activity().read(cx).items();
-        let transcriptions = activity
+        let failed = self
+            .today_activity
+            .failed_transcriptions
             .iter()
-            .filter(|item| item.kind == ActivityKind::Transcription);
-        let active: BTreeSet<_> = transcriptions
-            .clone()
-            .filter(|item| matches!(item.state, ActivityState::Running | ActivityState::Queued))
-            .filter_map(|item| item.meeting.as_ref().map(|meeting| &meeting.id))
-            .collect();
-        let failed = transcriptions
-            .filter(|item| item.state == ActivityState::Failed)
-            .filter_map(|item| {
-                item.meeting.as_ref().map(|meeting| {
-                    (
-                        &meeting.id,
-                        meeting.title.as_str(),
-                        item.label == FINAL_SAVE_FAILED,
-                    )
-                })
-            });
+            .filter(|entry| {
+                !self
+                    .today_activity
+                    .active_reprocess_meetings
+                    .contains(&entry.meeting_id)
+                    && !(entry.recording_backed
+                        && self
+                            .today_activity
+                            .suppressed_recording_meetings
+                            .contains(&entry.meeting_id))
+            })
+            .map(|entry| (&entry.meeting_id, entry.title.as_str(), entry.save_failed));
         let recent_failed = self
             .rows
             .iter()
             .flat_map(|rows| &rows.recent)
-            .filter(|recent| recent.hit.processing_status == ProcessingStatus::Failed)
+            .filter(|recent| {
+                recent.hit.processing_status == ProcessingStatus::Failed
+                    && !self
+                        .today_activity
+                        .active_reprocess_meetings
+                        .contains(&recent.hit.meeting_id)
+                    && !self
+                        .today_activity
+                        .suppressed_recording_meetings
+                        .contains(&recent.hit.meeting_id)
+                    && !recent.recording_session.as_deref().is_some_and(|session| {
+                        self.today_activity
+                            .suppressed_recording_sessions
+                            .contains(session)
+                    })
+            })
             .map(|recent| {
                 (
                     &recent.hit.meeting_id,
@@ -110,7 +119,7 @@ impl TodayView {
                 )
             });
         for (id, title, save_failed) in failed.chain(recent_failed) {
-            if active.contains(id) || !seen.insert(id.clone()) {
+            if !seen.insert(id.clone()) {
                 continue;
             }
             let id = id.clone();

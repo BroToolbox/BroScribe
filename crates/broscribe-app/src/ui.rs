@@ -1034,12 +1034,12 @@ impl MainWindow {
                     });
                 }
                 if !keep_sidebar_focus {
-                    self.library.read(cx).list_focus().focus(window, cx);
+                    self.library.read(cx).list_focus(cx).focus(window, cx);
                 }
             }
             Route::Meetings => {
                 if !keep_sidebar_focus && previous.is_some() {
-                    self.library.read(cx).list_focus().focus(window, cx);
+                    self.library.read(cx).list_focus(cx).focus(window, cx);
                 }
             }
             Route::Today
@@ -1192,7 +1192,7 @@ impl MainWindow {
         } else if self.compact_toolbar_search(window, mode, overlay) {
             self.toolbar_search_button.focus(window, cx);
         } else if is_meeting_list(self.state.read(cx).route()) {
-            self.library.read(cx).list_focus().focus(window, cx);
+            self.library.read(cx).list_focus(cx).focus(window, cx);
         } else {
             self.content_focus.focus(window, cx);
         }
@@ -6313,7 +6313,7 @@ mod tests {
                 main.read(cx)
                     .library
                     .read(cx)
-                    .list_focus()
+                    .list_focus(cx)
                     .focus(window, cx);
                 window.draw(cx).clear(cx);
             });
@@ -17868,7 +17868,7 @@ fn late() -> String { format!(\"{error}\") }\n";
         visual.update(|window, cx| {
             let tree = a11y_tree::draw_and_read(window, cx);
             assert_eq!(
-                tree.read(tree.find("activity-copied-live")),
+                tree.read(tree.find("activity-copied-live-1")),
                 ("Status", "Details copied.")
             );
         });
@@ -17881,7 +17881,12 @@ fn late() -> String { format!(\"{error}\") }\n";
         visual.run_until_parked();
         visual.update(|window, cx| {
             let tree = a11y_tree::draw_and_read(window, cx);
-            assert!(tree.all("activity-copied-live").is_empty());
+            assert!(
+                !tree
+                    .nodes
+                    .iter()
+                    .any(|node| node.role == "Status" && node.name == "Details copied.")
+            );
         });
         assert!(job_button(visual, "Copy details").is_some());
 
@@ -17897,7 +17902,12 @@ fn late() -> String { format!(\"{error}\") }\n";
         open_activity(visual);
         visual.update(|window, cx| {
             let tree = a11y_tree::draw_and_read(window, cx);
-            assert!(tree.all("activity-copied-live").is_empty());
+            assert!(
+                !tree
+                    .nodes
+                    .iter()
+                    .any(|node| node.role == "Status" && node.name == "Details copied.")
+            );
         });
         assert!(job_button(visual, "Copy details").is_some());
     }

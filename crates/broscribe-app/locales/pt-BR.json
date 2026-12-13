@@ -245,9 +245,19 @@
   "record.disk.low": "O espaço em disco está muito baixo: a gravação está parando e salvando o que já foi capturado.",
   "record.saving.queued": "Na fila",
   "record.saving.transcribing": "Transcrevendo",
+  "record.saving.transcribing_ellipsis": "Transcrevendo…",
   "record.saving.transcribing_percent": "Transcrevendo · {percent}",
   "record.saving.retrying": "Aguardando concluir o salvamento",
+  "record.saving.retrying_ellipsis": "Tentando novamente…",
+  "record.saving.couldnt_transcribe": "Não foi possível transcrever",
+  "record.saving.discarding_ellipsis": "Descartando…",
   "record.saving.failed": "Não foi possível salvar a gravação",
+  "record.journal.library_unknown": "Esta gravação foi feita antes de o BroScribe rastrear a biblioteca dela. Salve-a nesta biblioteca ou descarte a gravação.",
+  "record.journal.library_mismatch": "Esta gravação pertence a outra biblioteca. Abra essa biblioteca para recuperá-la.",
+  "record.saving.other_attention": {
+    "one": "{total} outras gravações · {n} precisa de atenção",
+    "other": "{total} outras gravações · {n} precisam de atenção"
+  },
   "record.saving.automatic": "Salvamento automático",
   "record.saving.in_duration": "Salvando em {duration}",
   "record.sidebar.start": "Gravar",
@@ -775,5 +785,12 @@
   "activity.discard.item_transcript": "A transcrição ao vivo e qualquer rascunho de transcrição",
   "activity.discard.item_samples": "Amostras de voz desta gravação",
   "activity.discard.item_people": "Pessoas que você confirmou como participantes, incluindo as adicionadas pelo nome",
-  "activity.discard.item_frozen_audio": "O áudio antigo permanece no disco em {folder}."
+  "activity.discard.item_frozen_audio": "O áudio antigo permanece no disco em {folder}.",
+  "library.waiting.heading": "Aguardando",
+  "library.waiting.see_activity": "Ver atividade",
+  "library.waiting.stopped_early": "Parou antes do fim",
+  "library.waiting.controls": "Controles de gravação",
+  "library.waiting.open_meeting": "Abrir reunião",
+  "library.waiting.load_more": "Carregar mais",
+  "library.waiting.aria": "Gravações aguardando conclusão"
 }

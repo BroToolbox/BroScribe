@@ -1305,23 +1305,14 @@ impl LibraryView {
         let selected = self.selected == Some(row);
         let focused = self.focus.contains_focused(window, cx);
         let app = now.app.as_deref().map(|app| self.choices.app_name(app));
-        let label = [
-            Some(now.title.as_str()),
-            Some(now.phase),
-            app.as_deref(),
-            now.stop_reason,
-        ]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-        .join(", ");
+        let label = [Some(now.title.as_str()), Some(now.phase), app.as_deref()]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(", ");
         let color = kit::row_metadata_colour(selected, cx);
         let glyph = match now.phase {
             "Paused" => crate::ui::icons::icon(crate::ui::icons::PAUSE).into_any_element(),
-            "Stopped early" => {
-                kit::glyph(kit::StatusKind::Attention.glyph_path(), cx.theme().warning)
-                    .into_any_element()
-            }
             _ => kit::record_dot(false, false, cx).into_any_element(),
         };
         kit::list_row("library-now", selected, focused, cx)
@@ -1352,9 +1343,6 @@ impl LibraryView {
                     .child(now.phase)
                     .children(app.map(|name| div().truncate().child(format!("· {name}")))),
             )
-            .when_some(now.stop_reason, |row, reason| {
-                row.tooltip(kit::title_tooltip(reason))
-            })
             .on_click(cx.listener(move |this, _, window, cx| {
                 if this.now.as_ref().is_some_and(|now| now.session == session) {
                     this.focus.focus(window, cx);
@@ -1516,12 +1504,297 @@ fn row_flag(hit: &MeetingHit) -> Option<(kit::FlagKind, String)> {
     }
 }
 
+fn waiting_phase_badge_and_status(
+    row: &PendingRecordingRow,
+    locale: crate::i18n::Locale,
+) -> (kit::BadgeTone, String, Option<String>, bool) {
+    use crate::i18n::{self, Key, PluralKey};
+
+    match &row.phase {
+        PendingPhase::Queued { tasks_ahead } => {
+            let detail = match tasks_ahead {
+                Some(0) => Some(i18n::t_in(locale, Key::ActivityQueuedNext).to_owned()),
+                Some(n) => Some(i18n::plural_in(
+                    locale,
+                    PluralKey::ActivityQueuedAhead,
+                    *n as u64,
+                )),
+                None => Some(i18n::t_in(locale, Key::ActivityDaemonWaitingToSave).to_owned()),
+            };
+            (
+                kit::BadgeTone::Neutral,
+                i18n::t_in(locale, Key::ActivityBadgeQueued).to_owned(),
+                detail,
+                false,
+            )
+        }
+        PendingPhase::Transcribing => (
+            kit::BadgeTone::Neutral,
+            i18n::t_in(locale, Key::RecordSavingTranscribingEllipsis).to_owned(),
+            None,
+            false,
+        ),
+        PendingPhase::Retrying { cause, .. } => (
+            kit::BadgeTone::Attention,
+            i18n::t_in(locale, Key::RecordSavingRetryingEllipsis).to_owned(),
+            cause.clone(),
+            false,
+        ),
+        PendingPhase::LibraryBlocked { unknown } => (
+            kit::BadgeTone::Attention,
+            i18n::t_in(locale, Key::ActivityBadgeAttention).to_owned(),
+            Some(crate::views::panel::library_blocked_text_in(*unknown, locale).to_owned()),
+            true,
+        ),
+        PendingPhase::Failed { cause, .. } => (
+            kit::BadgeTone::Failed,
+            i18n::t_in(locale, Key::ActivityBadgeFailed).to_owned(),
+            cause.clone(),
+            true,
+        ),
+        PendingPhase::Discarding { blocked: true } => (
+            kit::BadgeTone::Attention,
+            i18n::t_in(locale, Key::ActivityBadgeAttention).to_owned(),
+            None,
+            true,
+        ),
+        PendingPhase::Discarding { blocked: false } => (
+            kit::BadgeTone::Neutral,
+            i18n::t_in(locale, Key::RecordSavingDiscardingEllipsis).to_owned(),
+            None,
+            false,
+        ),
+    }
+}
+
+impl LibraryView {
+    fn waiting_section(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        use crate::i18n::{self, Key};
+
+        let visible = self.visible_waiting(cx);
+        if visible.is_empty() {
+            return None;
+        }
+        let locale = i18n::locale(cx);
+        let theme = cx.theme();
+        let count_text = visible.len().to_string();
+        let heading = i18n::t_in(locale, Key::LibraryWaitingHeading);
+        let see_activity = i18n::t_in(locale, Key::LibraryWaitingSeeActivity);
+        let controls_label = i18n::t_in(locale, Key::LibraryWaitingControls);
+        let open_meeting_label = i18n::t_in(locale, Key::LibraryWaitingOpenMeeting);
+        let stopped_early_label = i18n::t_in(locale, Key::LibraryWaitingStoppedEarly);
+        let aria = i18n::t_in(locale, Key::LibraryWaitingAria);
+
+        let mut list = kit::scroll_y("library-waiting-list")
+            .flex()
+            .flex_col()
+            .max_h(rems(14.))
+            .border_1()
+            .border_color(theme.border)
+            .rounded(kit::RADIUS_INSET)
+            .bg(theme.background);
+
+        for (index, row) in visible.iter().enumerate() {
+            let warning = waiting_stop_warning(row);
+            let (tone, phase_label, detail, needs_controls) =
+                waiting_phase_badge_and_status(row, locale);
+            let mut label_parts: Vec<&str> = vec![row.title.as_str()];
+            if let Some(reason) = warning {
+                label_parts.push(stopped_early_label);
+                label_parts.push(reason);
+            }
+            label_parts.push(phase_label.as_str());
+            if let Some(detail) = detail.as_deref() {
+                label_parts.push(detail);
+            }
+            let row_label = label_parts.join(", ");
+            let session_id = row.session_id.clone();
+            let selector_session = session_id.clone();
+            let time_text = row
+                .display_time
+                .map(|t| crate::ui::format::local_time_in(locale, &t));
+            let meeting_id = row.meeting_id.clone();
+            let show_controls = warning.is_some() || (needs_controls && row.actions_authorized);
+
+            let item = div()
+                .id(SharedString::from(format!("library-waiting-{session_id}")))
+                .debug_selector(move || format!("library-waiting-{selector_session}"))
+                .role(Role::Group)
+                .aria_label(row_label)
+                .when(index > 0, |el| el.border_t_1().border_color(theme.border))
+                .px(kit::SPACE_4)
+                .py(kit::SPACE_2)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(kit::SPACE_3)
+                .when_some(warning, |el, reason| el.tooltip(kit::title_tooltip(reason)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(kit::SPACE_2)
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_role(TextRole::Body)
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.foreground)
+                                        .child(row.title.clone()),
+                                )
+                                .child(kit::badge(tone, phase_label, cx))
+                                .when_some(time_text, |el, text| {
+                                    el.child(
+                                        tabular(div())
+                                            .text_role(TextRole::Caption)
+                                            .text_color(theme.muted_foreground)
+                                            .child(text),
+                                    )
+                                }),
+                        )
+                        .when_some(warning, |col, reason| {
+                            col.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(kit::SPACE_2)
+                                    .text_role(TextRole::Caption)
+                                    .text_color(theme.muted_foreground)
+                                    .child(kit::glyph(
+                                        kit::StatusKind::Attention.glyph_path(),
+                                        theme.warning,
+                                    ))
+                                    .child(stopped_early_label)
+                                    .child(reason),
+                            )
+                        })
+                        .when_some(detail, |col, text| {
+                            col.child(
+                                div()
+                                    .text_role(TextRole::Caption)
+                                    .text_color(theme.muted_foreground)
+                                    .child(text),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(kit::SPACE_2)
+                        .when_some(meeting_id, |actions, id| {
+                            actions.child(
+                                kit::button(
+                                    SharedString::from(format!(
+                                        "library-waiting-open-{session_id}"
+                                    )),
+                                    open_meeting_label,
+                                    true,
+                                    cx,
+                                    move |this: &mut Self, _, cx| {
+                                        this.state
+                                            .update(cx, |s, cx| s.open_meeting(id.clone(), cx));
+                                    },
+                                )
+                                .small()
+                                .outline(),
+                            )
+                        })
+                        .when(show_controls, |actions| {
+                            actions.child(
+                                kit::button(
+                                    SharedString::from(format!(
+                                        "library-waiting-controls-{session_id}"
+                                    )),
+                                    controls_label,
+                                    true,
+                                    cx,
+                                    |_, window, cx| {
+                                        window.dispatch_action(
+                                            Box::new(crate::menu::ShowRecordingControls),
+                                            cx,
+                                        );
+                                    },
+                                )
+                                .small()
+                                .outline(),
+                            )
+                        }),
+                );
+            list = list.child(item);
+        }
+
+        Some(
+            div()
+                .id("library-waiting")
+                .debug_selector(|| "library-waiting".into())
+                .role(Role::Group)
+                .aria_label(aria)
+                .flex()
+                .flex_col()
+                .gap(kit::SPACE_1)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(kit::SPACE_2)
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(kit::SPACE_2)
+                                .child(
+                                    text_line("library-waiting-heading", Role::Heading, heading)
+                                        .aria_level(2)
+                                        .text_role(TextRole::Label)
+                                        .font_weight(FontWeight::SEMIBOLD),
+                                )
+                                .child(
+                                    tabular(div())
+                                        .text_role(TextRole::Caption)
+                                        .text_color(theme.muted_foreground)
+                                        .child(count_text),
+                                ),
+                        )
+                        .child(
+                            kit::button(
+                                "library-waiting-see-activity",
+                                see_activity,
+                                true,
+                                cx,
+                                |this: &mut Self, _, cx| {
+                                    this.state.update(cx, |s, cx| {
+                                        s.navigate(crate::state::Route::Activity, cx)
+                                    });
+                                },
+                            )
+                            .track_focus(&self.waiting_focus)
+                            .debug_selector(|| "library-waiting-see-activity".into())
+                            .small()
+                            .ghost(),
+                        ),
+                )
+                .child(list),
+        )
+    }
+}
+
 impl Render for LibraryView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.measure_rows(window, cx);
         self.restore_pending_scroll(cx);
         let (
-            count,
             error,
             transcript_error,
             empty,
@@ -1534,7 +1807,6 @@ impl Render for LibraryView {
             let search = self.state.read(cx).search();
             let count = search.results().len();
             (
-                count,
                 search.failure().cloned(),
                 search.transcript_error().cloned(),
                 count == 0 && matches!(search.loading(), None | Some(Load::Refresh)),
@@ -1552,37 +1824,67 @@ impl Render for LibraryView {
         let empty_library = self.empty_library(cx);
         let toolbar = (!self.embedded).then(|| self.toolbar_controls(true, empty_library, cx));
         let imports = self.import_rows(cx);
+        let waiting_section = self.waiting_section(cx);
+        let has_waiting = waiting_section.is_some();
+        let has_list_rows = !self.rows.is_empty();
         let needs_repair = error
             .as_ref()
             .is_some_and(|error| error.code == "index_repair");
-        let body = if error.is_none() && empty && self.now.is_none() && !index_missing {
-            kit::scroll_y("library-empty-scroll")
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h_0()
-                .child(self.empty_state(filtering, transcript_error.is_some(), cx))
-                .into_any_element()
-        } else if self.show_loading && self.now.is_none() {
-            self.initial_placeholders(cx).into_any_element()
-        } else {
-            // The list box is one Tab stop; arrow keys move its selection.
-            kit::focus_target(self.meeting_list(cx)).into_any_element()
-        };
-        let summary_words = if filtering && (self.show_loading || count > 0) {
-            let mut words = summary(count, loading, more);
+        let body: Option<AnyElement> =
+            if error.is_none() && empty && self.now.is_none() && !has_waiting && !index_missing {
+                Some(
+                    kit::scroll_y("library-empty-scroll")
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h_0()
+                        .child(self.empty_state(filtering, transcript_error.is_some(), cx))
+                        .into_any_element(),
+                )
+            } else if self.show_loading && self.now.is_none() && !has_waiting {
+                Some(self.initial_placeholders(cx).into_any_element())
+            } else if !has_list_rows && has_waiting {
+                // Waiting-only body omits the empty focusable ListBox while
+                // keeping "Load more" reachable when another page exists.
+                more.then(|| {
+                    let locale = crate::i18n::locale(cx);
+                    div()
+                        .flex()
+                        .justify_center()
+                        .py(kit::SPACE_2)
+                        .child(
+                            kit::button(
+                                "library-waiting-load-more",
+                                crate::i18n::t_in(locale, crate::i18n::Key::LibraryWaitingLoadMore),
+                                true,
+                                cx,
+                                |this: &mut Self, _, cx| this.load_more(cx),
+                            )
+                            .small()
+                            .outline(),
+                        )
+                        .into_any_element()
+                })
+            } else {
+                // The list box is one Tab stop; arrow keys move its selection.
+                Some(kit::focus_target(self.meeting_list(cx)).into_any_element())
+            };
+        let displayed_count = self
+            .set_size
+            .saturating_sub(usize::from(self.now.is_some()));
+        let summary_words = if filtering && (self.show_loading || displayed_count > 0) {
+            let mut words = summary(displayed_count, loading, more);
             if searching_transcripts && loading != Some(Load::Search) {
                 words.push_str(" · searching transcripts…");
             }
             Some(words)
         } else if self.show_loading {
             Some("Loading meetings…".into())
-        } else if count > 0 || self.now.is_some() {
-            let count = self.set_size - usize::from(self.now.is_some());
+        } else if displayed_count > 0 {
             Some(if more {
-                format!("{count}+ meetings")
+                format!("{displayed_count}+ meetings")
             } else {
-                crate::ui::format::count(count as u64, "meeting", "meetings")
+                crate::ui::format::count(displayed_count as u64, "meeting", "meetings")
             })
         } else {
             None
@@ -1755,7 +2057,8 @@ impl Render for LibraryView {
                         ),
                 )
             })
-            .child(body)
+            .children(waiting_section.map(|section| section.flex_none()))
+            .children(body)
             .when_some(
                 error.filter(|_| page_failed && !needs_repair && loading != Some(Load::More)),
                 |el, error| {

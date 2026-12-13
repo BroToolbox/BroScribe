@@ -22,6 +22,10 @@ pub(crate) use actions::{
     cleanup_result_details, confirm_cleanup_dismissal, dismissal_details, dismissal_title,
 };
 pub use model::{ActivityGroup, ActivitySummary, effective_core_ranks, summary};
+pub(crate) use model::{
+    PendingPhase, PendingRecordingRow, TodayActivitySnapshot, pending_recordings,
+    stopped_tasks_ahead, today_activity_snapshot,
+};
 #[cfg(test)]
 pub(crate) use model::{failed_job_text, job_label};
 #[cfg(test)]
@@ -241,6 +245,15 @@ impl ActivityController {
             copied_gen: 0,
             copied_reset: None,
         }
+    }
+
+    pub(super) fn set_feedback_details(&mut self, details: Option<String>) {
+        if self.feedback_details != details && self.copied_target == Some(CopiedTarget::Feedback) {
+            self.copied_target = None;
+            self.copied_gen = self.copied_gen.wrapping_add(1);
+            self.copied_reset = None;
+        }
+        self.feedback_details = details;
     }
 
     pub(super) fn mark_copied(&mut self, target: CopiedTarget, cx: &mut Context<Self>) {

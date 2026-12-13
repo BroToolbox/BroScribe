@@ -724,27 +724,53 @@ impl RecordingPanel {
 
     fn saving_stack(&self, cx: &Context<Self>) -> Vec<AnyElement> {
         let model = self.model(cx);
+        let issues_by_session: std::collections::HashMap<&str, &broscribe_ipc::JournalIssue> =
+            model
+                .journal_issues
+                .iter()
+                .map(|issue| (issue.session_id.as_str(), issue))
+                .collect();
         // Keep the current controls reachable if several jobs are outstanding.
         if model.stopped.len() > 1 {
             let count = model.stopped.len();
-            let failed = model
-                .stopped
-                .iter()
-                .filter(|entry| matches!(entry.state, StoppedRecordingState::Failed { .. }))
-                .count();
-            let words = if failed == 0 {
-                format!("{count} other recordings saving")
+            let mut failed = 0usize;
+            let mut attention = 0usize;
+            for entry in &model.stopped {
+                let issue = issues_by_session.get(entry.session_id.as_str()).copied();
+                match save_failure(&entry.state, issue) {
+                    Some(SaveFailure::LibraryBlocked { .. }) => attention += 1,
+                    Some(SaveFailure::Manual | SaveFailure::Repair) => failed += 1,
+                    _ if matches!(entry.state, StoppedRecordingState::Failed { .. }) => failed += 1,
+                    _ => {}
+                }
+            }
+            let (face, words) = if failed > 0 {
+                (
+                    kit::Face::Attention,
+                    format!("{count} other recordings · {failed} couldn't transcribe"),
+                )
+            } else if attention > 0 {
+                let locale = crate::i18n::locale(cx);
+                let total = count.to_string();
+                (
+                    kit::Face::Attention,
+                    crate::i18n::fmt_plural_in(
+                        locale,
+                        crate::i18n::PluralKey::RecordSavingOtherAttention,
+                        attention as u64,
+                        &[("total", &total)],
+                    ),
+                )
             } else {
-                format!("{count} other recordings · {failed} couldn't transcribe")
+                (
+                    kit::Face::Working,
+                    format!("{count} other recordings saving"),
+                )
             };
             return vec![
                 kit::visor_status(
                     "other-recordings-summary",
-                    if failed == 0 {
-                        kit::Face::Working
-                    } else {
-                        kit::Face::Attention
-                    },
+                    face,
                     Some(words.into()),
                     None,
                     [Button::new("show-other")
@@ -761,12 +787,6 @@ impl RecordingPanel {
                 .into_any_element(),
             ];
         }
-        let issues_by_session: std::collections::HashMap<&str, &broscribe_ipc::JournalIssue> =
-            model
-                .journal_issues
-                .iter()
-                .map(|issue| (issue.session_id.as_str(), issue))
-                .collect();
         model
             .stopped
             .iter()
@@ -774,7 +794,7 @@ impl RecordingPanel {
                 let session = entry.session_id.clone();
                 let issue = issues_by_session.get(session.as_str()).copied();
                 let failure = save_failure(&entry.state, issue);
-                let (face, words) = self.saving_phase(entry, cx);
+                let (face, words) = self.saving_phase(entry, failure, cx);
                 let actions = failure
                     .filter(|failure| *failure == SaveFailure::Manual)
                     .map(|_| {
@@ -808,10 +828,34 @@ impl RecordingPanel {
             .collect()
     }
 
-    fn saving_phase(&self, entry: &StoppedRecording, cx: &App) -> (kit::Face, String) {
+    fn saving_phase(
+        &self,
+        entry: &StoppedRecording,
+        failure: Option<SaveFailure>,
+        cx: &App,
+    ) -> (kit::Face, String) {
         use StoppedRecordingState::*;
+        let locale = crate::i18n::locale(cx);
+        let job_running = self.any_job_running(cx);
+        let capture_active =
+            self.model(cx).recording.is_some() || self.model(cx).missed_updates.is_some();
+        if matches!(failure, Some(SaveFailure::LibraryBlocked { .. })) {
+            return (
+                kit::Face::Attention,
+                crate::i18n::t_in(locale, crate::i18n::Key::ActivityBadgeAttention).to_owned(),
+            );
+        }
+        if is_recovery_placeholder(&entry.state) && failure.is_none() {
+            return (
+                kit::Face::Waiting,
+                stopped_summary_in(&entry.state, job_running, capture_active, locale),
+            );
+        }
         match entry.state {
-            Queued { .. } => (kit::Face::Waiting, stopped_summary(&entry.state)),
+            Queued { .. } => (
+                kit::Face::Waiting,
+                stopped_summary_in(&entry.state, job_running, capture_active, locale),
+            ),
             Running { fraction } => (
                 kit::Face::Working,
                 fraction
@@ -831,7 +875,10 @@ impl RecordingPanel {
                     ))
                 ),
             ),
-            Failed { .. } => (kit::Face::Failed, stopped_summary(&entry.state)),
+            Failed { .. } => (
+                kit::Face::Failed,
+                stopped_summary_in(&entry.state, job_running, capture_active, locale),
+            ),
             Discarding { .. } => self.discard_phase(entry, cx),
         }
     }
@@ -851,7 +898,14 @@ impl RecordingPanel {
         } else if self.discard_waiting(&entry.session_id, cx) {
             (kit::Face::Waiting, DISCARD_WAITING.into())
         } else {
-            (kit::Face::Working, stopped_summary(&entry.state))
+            let locale = crate::i18n::locale(cx);
+            let job_running = self.any_job_running(cx);
+            let capture_active =
+                self.model(cx).recording.is_some() || self.model(cx).missed_updates.is_some();
+            (
+                kit::Face::Working,
+                stopped_summary_in(&entry.state, job_running, capture_active, locale),
+            )
         }
     }
 
@@ -1123,16 +1177,18 @@ impl RecordingPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
+        let locale = crate::i18n::locale(cx);
         let issues: Vec<_> = self
             .model(cx)
             .journal_issues
             .iter()
             .filter_map(|issue| {
-                let words = journal_library_issue(&issue.code)?;
+                journal_library_issue(&issue.code)?;
+                let unknown = issue.code == JOURNAL_LIBRARY_UNKNOWN;
                 Some((
                     issue.session_id.clone(),
-                    issue.code == JOURNAL_LIBRARY_UNKNOWN,
-                    words,
+                    unknown,
+                    library_blocked_text_in(unknown, locale),
                 ))
             })
             .collect();
@@ -1146,7 +1202,7 @@ impl RecordingPanel {
                     cx,
                 ));
                 if unknown {
-                    let enabled = self.can_resolve_journal(&session, cx);
+                    let enabled = self.can_resolve_journal_issue(&session, cx);
                     let library_revision = self.library_link_revision(cx);
                     let actions = [
                         (JournalResolution::Adopt, "save", "Save in this library"),
@@ -2745,48 +2801,9 @@ impl RecordingPanel {
                 )
             } else if let Some(stopped) = stopped {
                 use StoppedRecordingState::*;
-                let (face, words, busy) = match &stopped.state {
-                    Queued { .. } => (kit::Face::Waiting, stopped_summary(&stopped.state), false),
-                    Running { fraction } => {
-                        let percent = fraction.and_then(crate::ui::format::progress_percent);
-                        let words = if percent.is_some() {
-                            "Transcribing"
-                        } else {
-                            "Transcribing…"
-                        };
-                        value = percent.map(|percent| {
-                            text_line("visor-progress", Role::Label, percent)
-                                .text_role(TextRole::Visor)
-                                .flex_none()
-                                .into_any_element()
-                        });
-                        (kit::Face::Working, words.into(), true)
-                    }
-                    Retrying { retry_in_s, .. } => {
-                        let remaining = retry_countdown_remaining(
-                            *retry_in_s,
-                            model.since_state(Instant::now()),
-                        );
-                        value = Some(
-                            timer_line(
-                                "visor-retry-countdown",
-                                "Retrying in",
-                                spoken_seconds(remaining),
-                                crate::ui::format::seconds(remaining),
-                            )
-                            .text_role(TextRole::Visor)
-                            .flex_none()
-                            .into_any_element(),
-                        );
-                        (kit::Face::Attention, "Retrying in".into(), false)
-                    }
-                    Failed { .. } => (kit::Face::Failed, stopped_summary(&stopped.state), false),
-                    Discarding { .. } => {
-                        let (face, words) = self.discard_phase(stopped, cx);
-                        let busy = face == kit::Face::Working;
-                        (face, words, busy)
-                    }
-                };
+                let locale = crate::i18n::locale(cx);
+                let job_running = self.any_job_running(cx);
+                let capture_active = model.recording.is_some() || model.missed_updates.is_some();
                 let failure = save_failure(
                     &stopped.state,
                     model
@@ -2794,6 +2811,83 @@ impl RecordingPanel {
                         .iter()
                         .find(|issue| issue.session_id == stopped.session_id),
                 );
+                let (face, words, busy) =
+                    if matches!(failure, Some(SaveFailure::LibraryBlocked { .. })) {
+                        (
+                            kit::Face::Attention,
+                            crate::i18n::t_in(locale, crate::i18n::Key::ActivityBadgeAttention)
+                                .to_owned(),
+                            false,
+                        )
+                    } else if is_recovery_placeholder(&stopped.state) && failure.is_none() {
+                        (
+                            kit::Face::Waiting,
+                            stopped_summary_in(&stopped.state, job_running, capture_active, locale),
+                            false,
+                        )
+                    } else {
+                        match &stopped.state {
+                            Queued { .. } => (
+                                kit::Face::Waiting,
+                                stopped_summary_in(
+                                    &stopped.state,
+                                    job_running,
+                                    capture_active,
+                                    locale,
+                                ),
+                                false,
+                            ),
+                            Running { fraction } => {
+                                let percent =
+                                    fraction.and_then(crate::ui::format::progress_percent);
+                                let words = if percent.is_some() {
+                                    "Transcribing"
+                                } else {
+                                    "Transcribing…"
+                                };
+                                value = percent.map(|percent| {
+                                    text_line("visor-progress", Role::Label, percent)
+                                        .text_role(TextRole::Visor)
+                                        .flex_none()
+                                        .into_any_element()
+                                });
+                                (kit::Face::Working, words.into(), true)
+                            }
+                            Retrying { retry_in_s, .. } => {
+                                let remaining = retry_countdown_remaining(
+                                    *retry_in_s,
+                                    model.since_state(Instant::now()),
+                                );
+                                value = Some(
+                                    timer_line(
+                                        "visor-retry-countdown",
+                                        "Retrying in",
+                                        spoken_seconds(remaining),
+                                        crate::ui::format::seconds(remaining),
+                                    )
+                                    .text_role(TextRole::Visor)
+                                    .flex_none()
+                                    .into_any_element(),
+                                );
+                                (kit::Face::Attention, "Retrying in".into(), false)
+                            }
+                            Failed { .. } => (
+                                kit::Face::Failed,
+                                stopped_summary_in(
+                                    &stopped.state,
+                                    job_running,
+                                    capture_active,
+                                    locale,
+                                ),
+                                false,
+                            ),
+                            Discarding { .. } => {
+                                let (face, words) = self.discard_phase(stopped, cx);
+                                let busy = face == kit::Face::Working;
+                                (face, words, busy)
+                            }
+                        }
+                    };
                 let action = (failure == Some(SaveFailure::Manual)).then(|| {
                     let target = stopped.session_id.clone();
                     let session = stopped.session_id.as_str();
@@ -2969,38 +3063,9 @@ impl RecordingPanel {
         }
         if let Some(stopped) = stopped {
             use StoppedRecordingState::*;
-            let mut time = None;
-            let (face, words) = match stopped.state {
-                Queued { .. } => (kit::Face::Waiting, stopped_summary(&stopped.state)),
-                Running { fraction } => {
-                    if let Some(percent) = fraction.and_then(crate::ui::format::progress_percent) {
-                        time = Some((
-                            "·",
-                            text_line("visor-progress", Role::Label, percent).into_any_element(),
-                        ));
-                        (kit::Face::Working, "Transcribing".into())
-                    } else {
-                        (kit::Face::Working, "Transcribing…".into())
-                    }
-                }
-                Retrying { retry_in_s, .. } => {
-                    let remaining =
-                        retry_countdown_remaining(retry_in_s, model.since_state(Instant::now()));
-                    time = Some((
-                        "",
-                        timer_line(
-                            "visor-retry-countdown",
-                            "Retrying in",
-                            spoken_seconds(remaining),
-                            crate::ui::format::seconds(remaining),
-                        )
-                        .into_any_element(),
-                    ));
-                    (kit::Face::Attention, "Retrying in".into())
-                }
-                Failed { .. } => (kit::Face::Failed, stopped_summary(&stopped.state)),
-                Discarding { .. } => self.discard_phase(stopped, cx),
-            };
+            let locale = crate::i18n::locale(cx);
+            let job_running = self.any_job_running(cx);
+            let capture_active = model.recording.is_some() || model.missed_updates.is_some();
             let failure = save_failure(
                 &stopped.state,
                 model
@@ -3008,6 +3073,61 @@ impl RecordingPanel {
                     .iter()
                     .find(|issue| issue.session_id == stopped.session_id),
             );
+            let mut time = None;
+            let (face, words) = if matches!(failure, Some(SaveFailure::LibraryBlocked { .. })) {
+                (
+                    kit::Face::Attention,
+                    crate::i18n::t_in(locale, crate::i18n::Key::ActivityBadgeAttention).to_owned(),
+                )
+            } else if is_recovery_placeholder(&stopped.state) && failure.is_none() {
+                (
+                    kit::Face::Waiting,
+                    stopped_summary_in(&stopped.state, job_running, capture_active, locale),
+                )
+            } else {
+                match stopped.state {
+                    Queued { .. } => (
+                        kit::Face::Waiting,
+                        stopped_summary_in(&stopped.state, job_running, capture_active, locale),
+                    ),
+                    Running { fraction } => {
+                        if let Some(percent) =
+                            fraction.and_then(crate::ui::format::progress_percent)
+                        {
+                            time = Some((
+                                "·",
+                                text_line("visor-progress", Role::Label, percent)
+                                    .into_any_element(),
+                            ));
+                            (kit::Face::Working, "Transcribing".into())
+                        } else {
+                            (kit::Face::Working, "Transcribing…".into())
+                        }
+                    }
+                    Retrying { retry_in_s, .. } => {
+                        let remaining = retry_countdown_remaining(
+                            retry_in_s,
+                            model.since_state(Instant::now()),
+                        );
+                        time = Some((
+                            "",
+                            timer_line(
+                                "visor-retry-countdown",
+                                "Retrying in",
+                                spoken_seconds(remaining),
+                                crate::ui::format::seconds(remaining),
+                            )
+                            .into_any_element(),
+                        ));
+                        (kit::Face::Attention, "Retrying in".into())
+                    }
+                    Failed { .. } => (
+                        kit::Face::Failed,
+                        stopped_summary_in(&stopped.state, job_running, capture_active, locale),
+                    ),
+                    Discarding { .. } => self.discard_phase(stopped, cx),
+                }
+            };
             let retry = failure == Some(SaveFailure::Manual);
             return (
                 kit::stack()
@@ -3293,6 +3413,9 @@ impl RecordingPanel {
     pub(super) fn stopped_rows(&self, cx: &Context<Self>) -> Vec<AnyElement> {
         let model = self.model(cx);
         let since = model.since_state(Instant::now());
+        let locale = crate::i18n::locale(cx);
+        let job_running = self.any_job_running(cx);
+        let capture_active = model.recording.is_some() || model.missed_updates.is_some();
         let mut rows = Vec::new();
         let connected = self.daemon.read(cx).connected;
         let issues_by_session: std::collections::HashMap<&str, &broscribe_ipc::JournalIssue> =
@@ -3376,7 +3499,7 @@ impl RecordingPanel {
                         .child(kit::status_line(
                             id,
                             kit::StatusKind::Failed,
-                            stopped_summary(&stopped.state),
+                            stopped_summary_in(&stopped.state, job_running, capture_active, locale),
                             cx,
                         ))
                         .child(text_line(
@@ -3388,6 +3511,17 @@ impl RecordingPanel {
                                 "The recording is kept.",
                             ),
                         ));
+                }
+                (
+                    Failed { error } | Retrying { error, .. },
+                    Some(failure @ SaveFailure::LibraryBlocked { .. }),
+                ) => {
+                    row = row.child(kit::status_line(
+                        id,
+                        kit::StatusKind::Attention,
+                        save_failure_text_in(failure, error.as_deref(), locale),
+                        cx,
+                    ));
                 }
                 (Failed { error } | Retrying { error, .. }, Some(failure)) => {
                     row = row.child(kit::status_line(
@@ -3457,7 +3591,7 @@ impl RecordingPanel {
                     row = row.child(kit::status_line(
                         id,
                         kit::StatusKind::Pending,
-                        stopped_summary(&stopped.state),
+                        stopped_summary_in(&stopped.state, job_running, capture_active, locale),
                         cx,
                     ));
                 }

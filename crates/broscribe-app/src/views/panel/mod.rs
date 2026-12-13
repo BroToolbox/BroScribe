@@ -250,6 +250,8 @@ pub struct PanelModel {
     /// job it could not queue): a damaged one is kept for repair, another
     /// is tried again by the agent's next sweep ([`save_failure`]).
     pub journal_issues: Vec<JournalIssue>,
+    /// Whether the daemon currently reports a running background job.
+    pub job_running: bool,
     /// The live preview's ASR worker (loading, ready, restarting, gone).
     pub preview: PreviewState,
     pub lines: VecDeque<PreviewLine>,
@@ -411,6 +413,7 @@ impl PanelModel {
                 }
                 // The authoritative state: whatever was missed is in it,
                 // except live rows (the snapshot request brings those).
+                let job_running = state.jobs.running.is_some();
                 let mut changed = self.recording != recording
                     || self.access != state.access
                     || self.detection_enabled != state.detection_enabled
@@ -418,6 +421,7 @@ impl PanelModel {
                     || self.stopped != state.stopped
                     || self.saved != state.saved
                     || self.journal_issues != state.journal_issues
+                    || self.job_running != job_running
                     || self.missed_updates.is_some();
                 self.missed_updates = None;
                 self.elapsed_anchor = Some(now);
@@ -427,6 +431,7 @@ impl PanelModel {
                 self.stopped = state.stopped.clone();
                 self.saved = state.saved.clone();
                 self.journal_issues = state.journal_issues.clone();
+                self.job_running = job_running;
                 self.preview = state.preview.clone();
                 // A later track snapshot supersedes a warning even if the
                 // client missed the track's recovery event.
@@ -548,6 +553,7 @@ impl PanelModel {
             }
             Event::Lagged { dropped } => {
                 self.missed_updates = Some(self.missed_updates.unwrap_or(0) + dropped);
+                self.job_running = false;
                 self.want_snapshot();
                 true
             }
@@ -579,6 +585,7 @@ impl PanelModel {
         }
         self.elapsed_anchor = None;
         self.pending_meters = None;
+        self.job_running = false;
         self.revision += 1;
     }
 
@@ -1596,8 +1603,8 @@ pub fn capture_warning_text(warning: &CaptureWarning) -> String {
 
 /// How a stopped recording that couldn't be saved is told, and what it
 /// offers (WRT-04): the agent's state for it and its journal issue, if any,
-/// tell an automatic retry, a manual one and a recording kept for repair
-/// apart.
+/// tell an automatic retry, a manual one, a library-blocked journal and a
+/// recording kept for repair apart.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SaveFailure {
     /// The agent tries again by itself: the next attempt of its final job
@@ -1608,10 +1615,29 @@ pub enum SaveFailure {
     /// Its journal is damaged: kept untouched for repair, never retried
     /// (the agent refuses `record.retry`).
     Repair,
+    /// The journal cannot be queued in this library until the user resolves
+    /// library ownership (`unknown == true` for a legacy journal; `false` for
+    /// another library's journal). Never retried automatically.
+    LibraryBlocked { unknown: bool },
+}
+
+/// Whether `state` is the daemon's brief pre-enqueue adoption/recovery
+/// placeholder (`Retrying { attempts: 0, error: None }`), which projects as
+/// queued/waiting rather than an automatic failure retry or countdown.
+pub fn is_recovery_placeholder(state: &StoppedRecordingState) -> bool {
+    matches!(
+        state,
+        StoppedRecordingState::Retrying {
+            attempts: 0,
+            error: None,
+            ..
+        }
+    )
 }
 
 /// The [`SaveFailure`] of a stopped recording in `state` with the agent's
-/// journal `issue` for it; `None` while it is queued, saving or discarded.
+/// journal `issue` for it; `None` while it is queued, saving, waiting in a
+/// pre-enqueue recovery placeholder, or discarded.
 pub fn save_failure(
     state: &StoppedRecordingState,
     issue: Option<&JournalIssue>,
@@ -1621,6 +1647,22 @@ pub fn save_failure(
             StoppedRecordingState::Failed { .. } | StoppedRecordingState::Retrying { .. },
             Some(i),
         ) if i.corrupt => Some(SaveFailure::Repair),
+        (
+            StoppedRecordingState::Failed { .. } | StoppedRecordingState::Retrying { .. },
+            Some(i),
+        ) if broscribe_ipc::recording_words::journal_library_issue(&i.code).is_some() => {
+            Some(SaveFailure::LibraryBlocked {
+                unknown: i.code == broscribe_ipc::recording_words::JOURNAL_LIBRARY_UNKNOWN,
+            })
+        }
+        (
+            StoppedRecordingState::Retrying {
+                attempts: 0,
+                error: None,
+                ..
+            },
+            None,
+        ) => None,
         (StoppedRecordingState::Retrying { attempts, .. }, _) => Some(SaveFailure::Automatic {
             attempts: *attempts,
         }),
@@ -1649,13 +1691,31 @@ fn stopped_cause(error: Option<&str>) -> Option<Cow<'static, str>> {
     broscribe_ipc::recording_words::transcription_cause(error).map(Cow::Borrowed)
 }
 
+/// Localized Tier B guidance for a recording journal blocked by library
+/// ownership (`unknown == true` for a legacy journal; `false` for another
+/// library's journal). Never implies automatic retries.
+pub fn library_blocked_text_in(unknown: bool, locale: crate::i18n::Locale) -> &'static str {
+    let key = if unknown {
+        crate::i18n::Key::RecordJournalLibraryUnknown
+    } else {
+        crate::i18n::Key::RecordJournalLibraryMismatch
+    };
+    crate::i18n::t_in(locale, key)
+}
+
 /// The line of a stopped recording that couldn't be saved: "Couldn't save
 /// the recording. <Cause>. <What happens next>.", the cause from
 /// [`stopped_cause`] (left out when unknown), never a code. It changes only
 /// with the attempt or the cause, never on countdown ticks (ACC-18).
-pub fn save_failure_text(failure: SaveFailure, error: Option<&str>) -> String {
-    if failure != SaveFailure::Repair
-        && let Some((prefix, cause)) = broscribe_core::activity::final_save_recovery(error)
+pub fn save_failure_text_in(
+    failure: SaveFailure,
+    error: Option<&str>,
+    locale: crate::i18n::Locale,
+) -> String {
+    if !matches!(
+        failure,
+        SaveFailure::Repair | SaveFailure::LibraryBlocked { .. }
+    ) && let Some((prefix, cause)) = broscribe_core::activity::final_save_recovery(error)
     {
         return format!("{prefix} {cause}");
     }
@@ -1682,27 +1742,60 @@ pub fn save_failure_text(failure: SaveFailure, error: Option<&str>) -> String {
             "They're kept as they are for repair; discard them only if you don't need this \
              recording.",
         ),
+        SaveFailure::LibraryBlocked { unknown } => {
+            library_blocked_text_in(unknown, locale).to_owned()
+        }
     }
 }
 
-/// What a stopped, unsaved recording is doing (RT24): queued, processing,
-/// retrying, failed (only an explicit Retry runs it again), or discarding.
-/// A failure without its journal issue: the panel row tells a recording
-/// kept for repair apart ([`save_failure`]).
-pub fn stopped_summary(state: &StoppedRecordingState) -> String {
+/// English variant of [`save_failure_text_in`].
+pub fn save_failure_text(failure: SaveFailure, error: Option<&str>) -> String {
+    save_failure_text_in(failure, error, crate::i18n::Locale::EnUs)
+}
+
+/// Localized summary of what a stopped, unsaved recording is doing (RT24):
+/// queued, processing, waiting in a pre-enqueue placeholder, retrying,
+/// failed (only an explicit Retry runs it again), or discarding.
+pub fn stopped_summary_in(
+    state: &StoppedRecordingState,
+    job_running: bool,
+    capture_active: bool,
+    locale: crate::i18n::Locale,
+) -> String {
+    use crate::i18n::{self, Key, PluralKey};
     match state {
-        StoppedRecordingState::Queued { ahead: 0 } => "Queued · next".to_owned(),
-        StoppedRecordingState::Queued { ahead: 1 } => "Queued · 1 job ahead".into(),
         StoppedRecordingState::Queued { ahead } => {
-            format!("Queued · {ahead} jobs ahead")
+            match crate::views::activity::stopped_tasks_ahead(
+                *ahead,
+                None,
+                job_running,
+                capture_active,
+            ) {
+                Some(0) => i18n::t_in(locale, Key::ActivityQueuedNext).to_owned(),
+                Some(n) => i18n::plural_in(locale, PluralKey::ActivityQueuedAhead, n as u64),
+                None => i18n::t_in(locale, Key::RecordSavingQueued).to_owned(),
+            }
         }
         StoppedRecordingState::Running { fraction } => fraction
             .and_then(crate::ui::format::progress_percent)
             .map_or_else(
-                || "Transcribing…".into(),
-                |percent| format!("Transcribing · {percent}"),
+                || i18n::t_in(locale, Key::RecordSavingTranscribingEllipsis).to_owned(),
+                |percent| {
+                    i18n::fmt_in(
+                        locale,
+                        Key::RecordSavingTranscribingPercent,
+                        &[("percent", &percent)],
+                    )
+                },
             ),
-        StoppedRecordingState::Retrying { .. } => "Retrying…".into(),
+        StoppedRecordingState::Retrying {
+            attempts: 0,
+            error: None,
+            ..
+        } => i18n::t_in(locale, Key::ActivityDaemonWaitingToSave).to_owned(),
+        StoppedRecordingState::Retrying { .. } => {
+            i18n::t_in(locale, Key::RecordSavingRetryingEllipsis).to_owned()
+        }
         StoppedRecordingState::Failed { error } => {
             let error = error.as_deref();
             if broscribe_core::activity::final_save_recovery(error).is_some() {
@@ -1710,11 +1803,27 @@ pub fn stopped_summary(state: &StoppedRecordingState) -> String {
             } else if broscribe_ipc::recording_words::recording_save_conflict(error).is_some() {
                 broscribe_ipc::recording_words::RECORDING_SAVE_FAILED.into()
             } else {
-                "Couldn't transcribe".into()
+                i18n::t_in(locale, Key::RecordSavingCouldntTranscribe).to_owned()
             }
         }
-        StoppedRecordingState::Discarding { .. } => "Discarding…".into(),
+        StoppedRecordingState::Discarding { .. } => {
+            i18n::t_in(locale, Key::RecordSavingDiscardingEllipsis).to_owned()
+        }
     }
+}
+
+/// English summary of what a stopped, unsaved recording is doing (RT24).
+pub fn stopped_summary(
+    state: &StoppedRecordingState,
+    job_running: bool,
+    capture_active: bool,
+) -> String {
+    stopped_summary_in(
+        state,
+        job_running,
+        capture_active,
+        crate::i18n::Locale::EnUs,
+    )
 }
 
 /// How live names relate to the saved meeting, in the Transcript info popover.
@@ -1972,6 +2081,10 @@ pub struct RecordingPanel {
     delete: Option<(Entity<DeleteMeetingPrompt>, Subscription)>,
     library_match: Option<std::path::PathBuf>,
     library_match_revision: u64,
+    /// Whether the app's in-process local worker currently runs a job on the
+    /// open library (observed from `AppState` on value change so queued
+    /// stopped summaries reflect local work even with zero daemon events).
+    local_worker_job_running: bool,
     /// The people picker open on one live row, frozen to the row as shown.
     live_naming: Option<LiveNaming>,
     /// The "Speaking now" dock: the turn it names (the one being spoken,
@@ -9700,29 +9813,67 @@ mod tests {
         assert!(attention);
         assert!(disk.contains("about 1 h 30 min") && disk.contains("before the disk fills"));
 
-        let retrying = stopped_summary(&StoppedRecordingState::Retrying {
-            attempts: 2,
-            retry_in_s: 30,
-            error: Some("worker crashed".into()),
-        });
+        let retrying = stopped_summary(
+            &StoppedRecordingState::Retrying {
+                attempts: 2,
+                retry_in_s: 30,
+                error: Some("worker crashed".into()),
+            },
+            false,
+            false,
+        );
         // The job's error is the pipeline's text for the log: an unknown
         // one is left out, never shown (WRT-04).
         assert_eq!(retrying, "Retrying…");
         assert_eq!(
-            stopped_summary(&StoppedRecordingState::Failed { error: None }),
+            stopped_summary(
+                &StoppedRecordingState::Retrying {
+                    attempts: 0,
+                    retry_in_s: 30,
+                    error: None,
+                },
+                false,
+                false,
+            ),
+            "Waiting to save"
+        );
+        assert_eq!(
+            stopped_summary(&StoppedRecordingState::Failed { error: None }, false, false),
             "Couldn't transcribe"
         );
-        assert!(
-            stopped_summary(&StoppedRecordingState::Queued { ahead: 3 }).contains("3 jobs ahead")
+        assert_eq!(
+            stopped_summary(&StoppedRecordingState::Queued { ahead: 0 }, false, false),
+            "Starts next"
+        );
+        assert_eq!(
+            stopped_summary(&StoppedRecordingState::Queued { ahead: 0 }, true, false),
+            "Starts when 1 task finishes"
+        );
+        assert_eq!(
+            stopped_summary(&StoppedRecordingState::Queued { ahead: 0 }, false, true),
+            "Queued"
+        );
+        assert_eq!(
+            stopped_summary(&StoppedRecordingState::Queued { ahead: 3 }, false, false),
+            "Starts when 3 tasks finish"
         );
         assert!(
-            stopped_summary(&StoppedRecordingState::Running {
-                fraction: Some(0.42)
-            },)
+            stopped_summary(
+                &StoppedRecordingState::Running {
+                    fraction: Some(0.42)
+                },
+                false,
+                false,
+            )
             .contains("· 42%")
         );
         assert!(
-            !stopped_summary(&StoppedRecordingState::Running { fraction: None }).contains('%'),
+            !stopped_summary(
+                &StoppedRecordingState::Running { fraction: None },
+                false,
+                false,
+            )
+            .contains('%'),
             "no invented progress"
         );
         assert_eq!(live_review_notice(0), None);
@@ -10529,7 +10680,7 @@ mod tests {
             &named(&harness, cx),
             "visor-state",
             Role::Status,
-            "Queued · next",
+            "Starts next",
         );
         harness.event_on_open_library(cx, saved("s1"));
         assert!(
@@ -10852,7 +11003,7 @@ mod tests {
         );
         assert_eq!(
             tree.read(tree.find("visor-state")),
-            ("Status", "Queued · next")
+            ("Status", "Starts next")
         );
         let mut running = queued;
         running["state"] = json!({"phase": "running", "fraction": 0.42});
@@ -12689,5 +12840,269 @@ mod tests {
                 "dark selected transcript metadata contrast is {ratio:.2}:1"
             );
         });
+    }
+
+    #[test]
+    fn p3c_save_failure_library_blocked_and_placeholder_table() {
+        use broscribe_ipc::recording_words::{JOURNAL_LIBRARY_MISMATCH, JOURNAL_LIBRARY_UNKNOWN};
+
+        let unknown_issue = JournalIssue {
+            session_id: "s-unknown".into(),
+            code: JOURNAL_LIBRARY_UNKNOWN.into(),
+            corrupt: false,
+        };
+        let mismatch_issue = JournalIssue {
+            session_id: "s-mismatch".into(),
+            code: JOURNAL_LIBRARY_MISMATCH.into(),
+            corrupt: false,
+        };
+        let retrying_zero = StoppedRecordingState::Retrying {
+            attempts: 0,
+            retry_in_s: 30,
+            error: Some(JOURNAL_LIBRARY_UNKNOWN.into()),
+        };
+        assert_eq!(
+            save_failure(&retrying_zero, Some(&unknown_issue)),
+            Some(SaveFailure::LibraryBlocked { unknown: true })
+        );
+        assert_eq!(
+            save_failure(
+                &StoppedRecordingState::Failed {
+                    error: Some(JOURNAL_LIBRARY_MISMATCH.into())
+                },
+                Some(&mismatch_issue)
+            ),
+            Some(SaveFailure::LibraryBlocked { unknown: false })
+        );
+
+        let unknown_text = save_failure_text(
+            SaveFailure::LibraryBlocked { unknown: true },
+            Some("could not save final transcript"),
+        );
+        assert!(unknown_text.contains("before BroScribe tracked its library"));
+        assert!(!unknown_text.contains("tries again automatically"));
+        let mismatch_text = save_failure_text(
+            SaveFailure::LibraryBlocked { unknown: false },
+            Some("could not save final transcript"),
+        );
+        assert!(mismatch_text.contains("another library"));
+        assert!(!mismatch_text.contains("tries again automatically"));
+
+        let placeholder = StoppedRecordingState::Retrying {
+            attempts: 0,
+            retry_in_s: 15,
+            error: None,
+        };
+        assert!(is_recovery_placeholder(&placeholder));
+        assert_eq!(save_failure(&placeholder, None), None);
+        assert_eq!(
+            stopped_summary(&placeholder, false, false),
+            "Waiting to save"
+        );
+
+        // PanelModel.job_running tracks state.jobs.running and clears on Lagged/disconnected.
+        let mut model = PanelModel::default();
+        let now = Instant::now();
+        let mut state_with_job = daemon_state(None, json!([]), json!([]));
+        if let Event::State(ref mut s) = state_with_job {
+            s.jobs.running = Some(broscribe_ipc::JobProgress {
+                job_id: "j-1".into(),
+                kind: "record_final".into(),
+                meeting_id: None,
+                phase: "transcribing".into(),
+                fraction: Some(0.5),
+                message: None,
+                failure_attempt: None,
+            });
+        }
+        assert!(model.apply(&state_with_job, now));
+        assert!(model.job_running);
+        assert!(model.apply(&Event::Lagged { dropped: 2 }, now));
+        assert!(!model.job_running);
+        assert!(model.apply(&state_with_job, now));
+        assert!(model.job_running);
+        model.disconnected();
+        assert!(!model.job_running);
+    }
+
+    #[gpui::test]
+    fn p3c_panel_library_blocked_placeholder_no_tick_and_local_worker_observer(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::ui::a11y_tree;
+        use broscribe_ipc::recording_words::{JOURNAL_LIBRARY_MISMATCH, JOURNAL_LIBRARY_UNKNOWN};
+
+        let h = Harness::new(cx);
+        let mut vcx = gpui::VisualTestContext::from_window(h.window.into(), cx);
+
+        // 1. Tier B LibraryBlocked (both unknown and mismatch) never shows "Retrying"
+        //    or "tries again automatically", and never starts the 1 Hz countdown ticker.
+        for (code, expected_detail) in [
+            (
+                JOURNAL_LIBRARY_UNKNOWN,
+                "before BroScribe tracked its library",
+            ),
+            (JOURNAL_LIBRARY_MISMATCH, "another library"),
+        ] {
+            let mut blocked = stopped_entry("s-blocked", Some("Blocked meeting"));
+            blocked["state"] = json!({
+                "phase": "retrying",
+                "attempts": 0,
+                "retry_in_s": 45,
+                "error": code,
+            });
+            let mut ev = daemon_state(None, json!([blocked]), json!([]));
+            if let Event::State(ref mut s) = ev {
+                s.journal_issues.push(JournalIssue {
+                    session_id: "s-blocked".into(),
+                    code: code.into(),
+                    corrupt: false,
+                });
+            }
+            h.event_on_open_library(&mut vcx, ev);
+            h.act(&mut vcx, |view, _, _| {
+                assert!(
+                    !view.ticking(),
+                    "Tier B LibraryBlocked ({code}) must never start 1 Hz ticker"
+                );
+            });
+            // Idle expanded visor + stopped_rows.
+            let tree = vcx.update(a11y_tree::draw_and_read);
+            assert_eq!(
+                tree.read(tree.find("visor-state")),
+                ("Status", "Needs attention")
+            );
+            assert!(
+                tree.all("visor-retry-countdown").is_empty(),
+                "Tier B must not render a retry countdown in idle visor"
+            );
+            let stopped_words = tree.read(tree.find("stopped-state-s-blocked")).1;
+            assert!(
+                stopped_words.contains(expected_detail)
+                    && !stopped_words.contains("tries again automatically"),
+                "stopped_rows must render LibraryBlocked detail without auto-retry: {stopped_words}"
+            );
+            // Compact idle visor also shows Needs attention without countdown.
+            h.act(&mut vcx, |view, _, cx| {
+                view.compact = true;
+                cx.notify();
+            });
+            let compact_tree = vcx.update(a11y_tree::draw_and_read);
+            assert_eq!(
+                compact_tree.read(compact_tree.find("visor-state")),
+                ("Status", "Needs attention")
+            );
+            assert!(compact_tree.all("visor-retry-countdown").is_empty());
+            h.act(&mut vcx, |view, _, cx| {
+                view.compact = false;
+                cx.notify();
+            });
+        }
+
+        // 2. Recovery placeholder Retrying { attempts: 0, error: None } shows
+        //    "Waiting to save" (never "Retrying") and never starts the 1 Hz ticker.
+        let mut placeholder = stopped_entry("s-ph", Some("Adopted meeting"));
+        placeholder["state"] = json!({
+            "phase": "retrying",
+            "attempts": 0,
+            "retry_in_s": 10,
+            "error": null,
+        });
+        h.event_on_open_library(
+            &mut vcx,
+            daemon_state(None, json!([placeholder]), json!([])),
+        );
+        h.act(&mut vcx, |view, _, _| {
+            assert!(
+                !view.ticking(),
+                "recovery placeholder must never start 1 Hz ticker"
+            );
+        });
+        let tree = vcx.update(a11y_tree::draw_and_read);
+        assert_eq!(
+            tree.read(tree.find("visor-state")),
+            ("Status", "Waiting to save")
+        );
+        assert!(tree.all("visor-retry-countdown").is_empty());
+        assert_eq!(
+            tree.read(tree.find("stopped-state-s-ph")),
+            ("Status", "Waiting to save")
+        );
+
+        // 3. Active capture + saving_stack also shows Needs attention for Tier B.
+        let mut active_with_blocked = stopped_entry("s-blocked2", Some("Earlier recording"));
+        active_with_blocked["state"] = json!({
+            "phase": "retrying",
+            "attempts": 0,
+            "retry_in_s": 45,
+            "error": JOURNAL_LIBRARY_UNKNOWN,
+        });
+        let mut ev = daemon_state(Some("s-live"), json!([active_with_blocked]), json!([]));
+        if let Event::State(ref mut s) = ev {
+            s.journal_issues.push(JournalIssue {
+                session_id: "s-blocked2".into(),
+                code: JOURNAL_LIBRARY_UNKNOWN.into(),
+                corrupt: false,
+            });
+        }
+        h.event_on_open_library(&mut vcx, ev);
+        let active_tree = vcx.update(a11y_tree::draw_and_read);
+        assert!(
+            active_tree.nodes.iter().any(|node| {
+                node.element_id.as_deref() == Some("other-recording-visor-text")
+                    && node.name.contains("Needs attention")
+                    && node.name.contains("Earlier recording")
+                    && !node.name.contains("Retrying")
+            }) || active_tree.nodes.iter().any(|node| {
+                node.name.contains("Needs attention")
+                    && node.name.contains("Earlier recording")
+                    && !node.name.contains("Retrying")
+            }),
+            "saving_stack must show Needs attention for Tier B: {:?}",
+            active_tree
+                .nodes
+                .iter()
+                .map(|n| (&n.element_id, &n.role, &n.name))
+                .collect::<Vec<_>>()
+        );
+
+        // 4. Local-worker observer updates queued stopped summary with ZERO daemon events.
+        let mut queued = stopped_entry("s-q", Some("Queued meeting"));
+        queued["state"] = json!({"phase": "queued", "ahead": 0});
+        h.event_on_open_library(&mut vcx, daemon_state(None, json!([queued]), json!([])));
+        let tree = vcx.update(a11y_tree::draw_and_read);
+        assert_eq!(
+            tree.read(tree.find("visor-state")),
+            ("Status", "Starts next")
+        );
+
+        h.state.update(&mut vcx, |state, cx| {
+            state.jobs_mut().active.push(crate::jobs::ActiveJob {
+                job_id: "local-1".into(),
+                kind: Some("enrich".into()),
+                meeting_id: None,
+                fraction: Some(0.25),
+                message: None,
+                source: crate::jobs::JobSource::LocalWorker,
+            });
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        let tree = vcx.update(a11y_tree::draw_and_read);
+        assert_eq!(
+            tree.read(tree.find("visor-state")),
+            ("Status", "Starts when 1 task finishes")
+        );
+
+        h.state.update(&mut vcx, |state, cx| {
+            state.jobs_mut().active.clear();
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        let tree = vcx.update(a11y_tree::draw_and_read);
+        assert_eq!(
+            tree.read(tree.find("visor-state")),
+            ("Status", "Starts next")
+        );
     }
 }
