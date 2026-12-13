@@ -443,7 +443,7 @@ format = "marked-lines"
 
 [[provider]]
 id = "agy-cli"
-name = "Gemini (Antigravity CLI)"
+name = "Antigravity CLI"
 vendor = "Google"
 terms_url = "https://policies.google.com/terms"
 runtime = "agent-cli"

@@ -1105,6 +1105,10 @@ pub(crate) enum AgentsCmd {
     Install,
     /// Remove BroScribe's link and skill files (only those it wrote).
     Uninstall,
+    /// Bring BroScribe's skill up to date unless `[agents] skill_enabled` is
+    /// false (the app at start); saves nothing and leaves the link alone.
+    #[command(hide = true)]
+    Refresh,
 }
 
 #[derive(Debug, Copy, Clone, ValueEnum, serde::Deserialize, schemars::JsonSchema)]

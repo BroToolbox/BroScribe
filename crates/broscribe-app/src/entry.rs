@@ -35,6 +35,7 @@ use crate::views::about;
 use crate::views::panel::{self, PanelReason, PanelWindow};
 use crate::views::people;
 use crate::views::setup::{self, SetupDeps, SetupRuns};
+use broscribe_platform::about::Packaging;
 use broscribe_platform::overlay::RecordingOverlay;
 use broscribe_platform::shell::DockCommand;
 use broscribe_platform::{HandoffReceiver, HandoffRequest, StatusIconPlace};
@@ -644,6 +645,36 @@ fn restorable_section(section: ui_state::Section) -> ui_state::Section {
     }
 }
 
+/// First runs and upgrades keep BroScribe's agent skill current (`agents
+/// refresh`, design §11) off the UI loop. Only an installed build on the
+/// native default profile does it, so a development build or an isolated
+/// profile (`BROSCRIBE_DATA_DIR`, test and screenshot harnesses) never
+/// writes the user's global skill folders. `[agents] skill_enabled = false`
+/// turns it off; the CLI rechecks it under its lock, and checks this
+/// build's location, before writing anything.
+fn refresh_agent_skill(state: &Entity<AppState>, cx: &mut App) {
+    let state = state.read(cx);
+    if state.paths().data_dir_overridden || !state.config().agents.skill_enabled() {
+        return;
+    }
+    let cli = state.cli().clone();
+    let runner = cli.clone();
+    cli.spawn(cx.background_executor(), async move {
+        let installed = NativePlatform::about_reader(about::APP_VERSION)
+            .read()
+            .is_ok_and(|facts| facts.packaging != Packaging::Unbundled);
+        if installed
+            && let Err(error) = runner.run_blocking(
+                &["agents".into(), "refresh".into()],
+                crate::jobs::ChildKind::Command,
+            )
+        {
+            tracing::warn!(code = %error.code, "refreshing the agent skill");
+        }
+    })
+    .detach();
+}
+
 fn launched(
     init: AppStateInit,
     args: Args,
@@ -750,6 +781,7 @@ fn launched(
             broscribe_integrations::sweep_profile_caches(&library, &data_dir, &cache_dir);
         })
         .detach();
+    refresh_agent_skill(&state, cx);
     state.read(cx).discard_abandoned_setup_imports(cx);
     state.update(cx, |state, _| {
         state.set_player(NativePlatform::audio_player());

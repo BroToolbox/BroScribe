@@ -117,6 +117,9 @@ pub struct Config {
     /// Agent access through MCP (`[mcp]`).
     #[serde(skip_serializing_if = "McpConfig::is_unset")]
     pub mcp: McpConfig,
+    /// The BroScribe skill for AI agents (`[agents]`).
+    #[serde(skip_serializing_if = "AgentsSettings::is_unset")]
+    pub agents: AgentsSettings,
     /// App behaviour (`[app]`).
     #[serde(skip_serializing_if = "AppConfig::is_unset")]
     pub app: AppConfig,
@@ -258,6 +261,28 @@ pub struct McpConfig {
 impl McpConfig {
     fn is_unset(&self) -> bool {
         self.enabled.is_none()
+    }
+}
+
+/// `[agents]`: the BroScribe skill for AI agents (design §11).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentsSettings {
+    /// Unset means on: the app keeps the skill installed and current.
+    /// `agents install` saves `true` and `agents uninstall` saves `false`,
+    /// so an opt-out is never undone by an upgrade.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skill_enabled: Option<bool>,
+}
+
+impl AgentsSettings {
+    fn is_unset(&self) -> bool {
+        self.skill_enabled.is_none()
+    }
+
+    /// Whether the skill may be installed; on when unset.
+    pub fn skill_enabled(&self) -> bool {
+        self.skill_enabled != Some(false)
     }
 }
 

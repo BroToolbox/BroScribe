@@ -160,6 +160,23 @@ impl DaemonStartupLock {
     }
 }
 
+/// Serializes installing and removing the BroScribe agent skill and link
+/// (`agents install|uninstall` and the app's automatic refresh) on
+/// `<data_dir>/agents.lock`, so a refresh rechecks `[agents]
+/// skill_enabled` after any opt-out that was saved meanwhile.
+pub struct AgentsLock;
+
+impl AgentsLock {
+    pub const WAIT: Duration = Duration::from_secs(30);
+
+    /// Takes the lock, polling for up to `wait`, else `Error::LibraryBusy`.
+    pub fn acquire(data_dir: &Path, wait: Duration) -> Result<LockGuard> {
+        std::fs::create_dir_all(data_dir).map_err(|e| Error::io_at(data_dir, e))?;
+        let path = data_dir.join("agents.lock");
+        acquire_file(&path, &path, wait)
+    }
+}
+
 const POLL: Duration = Duration::from_millis(50);
 
 pub(crate) fn open_lock_file(path: &Path) -> Result<File> {

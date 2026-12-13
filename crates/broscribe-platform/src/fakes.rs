@@ -1735,6 +1735,68 @@ impl<Cx: ?Sized> crate::AppActivation<Cx> for FakeActivation {
     }
 }
 
+/// Directory links kept in memory (any OS). A path with no fake link reads
+/// from the real file system, so real folders and files sit beside fake
+/// links; [`Self::failing`] refuses every new link (copy fallback), and
+/// [`Self::with_link`] seeds a link someone else made.
+#[derive(Default)]
+pub struct FakeDirLink {
+    links: Mutex<HashMap<PathBuf, PathBuf>>,
+    fail_create: bool,
+}
+
+impl FakeDirLink {
+    /// Every `create_dir_link` fails as on a file system without links.
+    pub fn failing() -> Self {
+        Self {
+            fail_create: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn with_link(self, link: impl Into<PathBuf>, target: impl Into<PathBuf>) -> Self {
+        lock(&self.links).insert(link.into(), target.into());
+        self
+    }
+
+    /// The fake links, link to target.
+    pub fn links(&self) -> HashMap<PathBuf, PathBuf> {
+        lock(&self.links).clone()
+    }
+}
+
+impl crate::DirLink for FakeDirLink {
+    fn inspect(&self, path: &Path) -> Result<crate::DirEntryKind> {
+        match lock(&self.links).get(path) {
+            Some(target) => Ok(crate::DirEntryKind::Link {
+                target: target.clone(),
+            }),
+            None => crate::links::inspect_entry(path),
+        }
+    }
+
+    fn create_dir_link(&self, link: &Path, target: &Path) -> Result<()> {
+        if self.fail_create {
+            return Err(Error::Unsupported(format!(
+                "synthetic: links are not supported at {}",
+                link.display()
+            )));
+        }
+        if self.inspect(link)? != crate::DirEntryKind::Missing {
+            return Err(Error::AlreadyExists(link.display().to_string()));
+        }
+        lock(&self.links).insert(link.to_path_buf(), target.to_path_buf());
+        Ok(())
+    }
+
+    fn remove_dir_link(&self, link: &Path) -> Result<()> {
+        lock(&self.links)
+            .remove(link)
+            .map(drop)
+            .ok_or_else(|| crate::links::not_a_link(link))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

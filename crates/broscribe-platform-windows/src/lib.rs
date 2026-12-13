@@ -36,6 +36,8 @@ mod job;
 #[cfg(target_os = "windows")]
 mod jump_list;
 #[cfg(target_os = "windows")]
+mod junction;
+#[cfg(target_os = "windows")]
 mod media;
 #[cfg(target_os = "windows")]
 mod native;
@@ -74,6 +76,7 @@ mod windows_only {
     };
     pub use crate::job::WinProcessTreeControl;
     pub use crate::jump_list::WinJumpList;
+    pub use crate::junction::WinDirLink;
     pub use crate::media::WinMediaDecoder;
     pub use crate::native::system_directory;
     pub use crate::native::{

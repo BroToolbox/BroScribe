@@ -69,6 +69,19 @@ impl NativePlatform {
     pub fn host_platform() -> HostPlatform {
         Self::system_settings().host_platform()
     }
+
+    /// Directory links for agent skill folders: symlinks on Unix, NTFS
+    /// junctions on Windows.
+    pub fn dir_link() -> std::sync::Arc<dyn broscribe_platform::DirLink> {
+        #[cfg(unix)]
+        {
+            std::sync::Arc::new(broscribe_platform::links::UnixDirLink)
+        }
+        #[cfg(target_os = "windows")]
+        {
+            std::sync::Arc::new(imp::WinDirLink)
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
