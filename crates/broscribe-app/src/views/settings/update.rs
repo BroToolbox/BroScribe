@@ -3418,6 +3418,84 @@ mod tests {
     }
 
     #[gpui::test]
+    fn update_notifications_respect_update_skips_and_gate_on_main_window_closed(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use broscribe_platform::fakes::{FakeMicCapture, FakeSystemInfo};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _, _) = state_with_synthetic_cli(cx, dir.path());
+        let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
+        let notifier = FakeNotifier::default();
+        *notifier.delivery.lock().unwrap() = Some(NotificationDelivery::Delivered);
+        let scope = UpdateConfig::from_settings(&UpdateSettings::default())
+            .unwrap()
+            .feed_scope();
+
+        // 1. Skip build 11 on disk via Config::update before publishing build 11:
+        //    native OS update notification MUST be suppressed.
+        Config::update(&data, |cfg| {
+            cfg.update_skips.insert(scope.clone(), 11);
+            Ok(())
+        })
+        .unwrap();
+
+        let (daemon, _, notices) = cx.update(|cx| {
+            crate::ui::theme::init(cx);
+            ui_state::install(&data, cx);
+            test_notice_state(&state, cx)
+        });
+        let _host = cx.update(|cx| attach_notifications(&state, &daemon, &notifier, &data, cx));
+        cx.run_until_parked();
+
+        publish_offer(&notices, 11, cx);
+        cx.run_until_parked();
+        assert!(
+            notifier.actions.lock().unwrap().is_empty(),
+            "build <= skipped_build must not fire OS update notification"
+        );
+        assert_eq!(
+            ui_state::UiState::load(&data.join("ui-state.json"))
+                .update_notices
+                .notified_build,
+            None
+        );
+
+        // 2. Open the main window and publish a newer build 12 (> skipped 11):
+        //    OS update notification MUST stay suppressed while the main window is open.
+        let deps = crate::views::setup::SetupDeps {
+            mic: Arc::new(FakeMicCapture::new(16_000)),
+            system: Arc::new(FakeSystemInfo::default()),
+        };
+        let window = cx
+            .update(|cx| crate::ui::open_main_window(&state, &deps, cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert!(cx.update(|cx| crate::ui::main_window_is_open(cx)));
+
+        publish_offer(&notices, 12, cx);
+        cx.run_until_parked();
+        assert!(
+            notifier.actions.lock().unwrap().is_empty(),
+            "OS update notification must not fire while the main window is open"
+        );
+
+        // 3. Close the main window: build 12 (> skipped 11) now fires its OS notification.
+        cx.update(|cx| {
+            let _ = window.update(cx, |_, window, _| window.remove_window());
+        });
+        cx.run_until_parked();
+        assert!(!cx.update(|cx| crate::ui::main_window_is_open(cx)));
+        assert_eq!(notifier.actions.lock().unwrap().len(), 1);
+        assert_eq!(
+            ui_state::UiState::load(&data.join("ui-state.json"))
+                .update_notices
+                .notified_build,
+            Some(12)
+        );
+    }
+
+    #[gpui::test]
     fn a_pending_post_error_retries_the_same_build_on_the_next_verified_check(
         cx: &mut gpui::TestAppContext,
     ) {

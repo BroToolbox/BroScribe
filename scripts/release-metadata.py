@@ -37,17 +37,22 @@ Subcommands (all offline; none reads credentials):
       the envelope. `--tag nightly` requires `--version`.
 
   manifest --artifact ZIP --provenance FILE --url URL --channel C
-           --expires-days N --out FILE
-      Write the updater's release manifest (schema 1, unsigned) for a
+           --expires-days N [--release-notes-dir DIR] --out FILE
+      Write the updater's release manifest (schema 2, unsigned) for a
       notarized, stapled artifact whose provenance it re-checks: size,
       SHA-256, updater archive layout, entry count and installed size.
 
   manifest --packages DIR --tag vMAJOR.MINOR.PATCH|nightly
            [--channel stable|nightly] [--expected-version MAJOR.MINOR.PATCH]
-           [--expires-days N] --out FILE
-      Write one combined manifest for the four verified GitHub release packages.
-      Ad-hoc macOS previews are omitted. `--channel nightly` requires `--tag
-      nightly` and `--expected-version`. Expiry defaults to 90 days.
+           [--expires-days N] [--release-notes-dir DIR] --out FILE
+      Write one combined manifest (schema 2) for the four verified GitHub
+      release packages. Ad-hoc macOS previews are omitted. `--channel nightly`
+      requires `--tag nightly` and `--expected-version`. Expiry defaults to
+      90 days.
+
+  release-notes --dir DIR | --root DIR
+      Validate localized release notes (`en.md`, `pt-BR.md`, `fr.md`) in DIR
+      (or every version directory under ROOT).
 
   envelope --manifest FILE --signed FILE --trusted-key HEX [...] --out FILE
       Check the output of `broscribe --json update sign-manifest` (which
@@ -328,6 +333,153 @@ CHANNEL = re.compile(r"[a-z0-9-]{1,32}")
 TARGET = re.compile(r"[A-Za-z0-9_-]{1,64}")
 LOWER_HEX = re.compile(r"[0-9a-f]*")
 MAX_EXPIRY_DAYS = 365
+RELEASE_NOTE_LOCALES = ("en", "pt-BR", "fr")
+MAX_RELEASE_NOTE_LOCALES = 16
+MAX_RELEASE_NOTE_HIGHLIGHTS = 3
+MAX_RELEASE_NOTE_HIGHLIGHT_CHARS = 180
+MAX_RELEASE_NOTE_HIGHLIGHT_BYTES = 512
+MAX_RELEASE_NOTE_BODY_BYTES = 16 * 1024
+MAX_RELEASE_NOTES_TOTAL_BYTES = 64 * 1024
+LOCALE_TAG_RE = re.compile(r"[a-z]{2,3}(?:-[A-Za-z0-9]{1,8})*")
+PR_NUMBER_RE = re.compile(r"#\d+")
+NBR_TAG_RE = re.compile(r"\[NBR\]", re.IGNORECASE)
+BOLD_SCOPE_PREFIX_RE = re.compile(r"\*\*[^*\n]+:\*\*")
+MARKDOWN_LINK_RE = re.compile(r"\[[^\]\n]+\]\([^)\n]+\)")
+
+
+def _has_disallowed_control(text: str, *, allow_multiline: bool) -> bool:
+    for ch in text:
+        code = ord(ch)
+        if code < 0x20:
+            if allow_multiline and ch in ("\n", "\t"):
+                continue
+            return True
+        if 0x7F <= code <= 0x9F:
+            return True
+    return False
+
+
+def parse_localized_release_note(text: str, *, label: str = "release notes") -> dict:
+    """Parse and validate one localized release notes Markdown file.
+
+    Format: 1 to 3 leading highlight bullets (`- ` or `* `), optionally followed
+    by a blank line and extra plain UTF-8 paragraphs for Settings > Updates.
+    """
+    if not isinstance(text, str):
+        raise MetadataError(f"{label}: release notes must be UTF-8 text")
+    normalized = text.replace("\r\n", "\n")
+    if _has_disallowed_control(normalized, allow_multiline=True):
+        raise MetadataError(f"{label}: contains disallowed control characters")
+    body = normalized.strip()
+    if not body:
+        raise MetadataError(f"{label}: release notes file is empty")
+    if len(body.encode("utf-8")) > MAX_RELEASE_NOTE_BODY_BYTES:
+        raise MetadataError(f"{label}: release notes exceed {MAX_RELEASE_NOTE_BODY_BYTES} bytes")
+    if PR_NUMBER_RE.search(body):
+        raise MetadataError(f"{label}: PR numbers (#123) are not allowed in localized release notes")
+    if NBR_TAG_RE.search(body):
+        raise MetadataError(f"{label}: [NBR] markers are not allowed in localized release notes")
+    if BOLD_SCOPE_PREFIX_RE.search(body):
+        raise MetadataError(f"{label}: **Scope:** prefixes are not allowed in localized release notes")
+    if MARKDOWN_LINK_RE.search(body):
+        raise MetadataError(f"{label}: Markdown links [text](url) are not allowed in localized release notes")
+
+    lines = body.split("\n")
+    highlights: list[str] = []
+    idx = 0
+    while idx < len(lines) and (lines[idx].startswith("- ") or lines[idx].startswith("* ")):
+        bullet = lines[idx][2:].strip()
+        if not bullet:
+            raise MetadataError(f"{label}: highlight bullet {idx + 1} is empty")
+        if _has_disallowed_control(bullet, allow_multiline=False):
+            raise MetadataError(f"{label}: highlight bullet {idx + 1} contains control characters")
+        if len(bullet) > MAX_RELEASE_NOTE_HIGHLIGHT_CHARS or len(bullet.encode("utf-8")) > MAX_RELEASE_NOTE_HIGHLIGHT_BYTES:
+            raise MetadataError(
+                f"{label}: highlight bullet {idx + 1} exceeds {MAX_RELEASE_NOTE_HIGHLIGHT_CHARS} chars"
+            )
+        highlights.append(bullet)
+        idx += 1
+
+    if not highlights:
+        raise MetadataError(
+            f"{label}: must start with 1-{MAX_RELEASE_NOTE_HIGHLIGHTS} highlight bullets ('- ' or '* ')"
+        )
+    if len(highlights) > MAX_RELEASE_NOTE_HIGHLIGHTS:
+        raise MetadataError(
+            f"{label}: at most {MAX_RELEASE_NOTE_HIGHLIGHTS} highlight bullets are allowed (got {len(highlights)})"
+        )
+    if idx < len(lines) and lines[idx].strip() != "":
+        raise MetadataError(
+            f"{label}: separate the leading highlight bullets from extra body text with a blank line"
+        )
+    return {"highlights": highlights, "body": body}
+
+
+def load_localized_release_notes(notes_dir: Path) -> tuple[dict[str, dict], str]:
+    """Validate `en.md`, `pt-BR.md`, and `fr.md` inside `notes_dir` and return
+    `(release_notes_i18n, english_body)`."""
+    if not notes_dir.is_dir():
+        raise MetadataError(f"localized release notes directory does not exist: {notes_dir}")
+    i18n: dict[str, dict] = {}
+    for locale in RELEASE_NOTE_LOCALES:
+        path = notes_dir / f"{locale}.md"
+        if path.is_symlink() or not path.is_file():
+            raise MetadataError(f"missing required localized release notes file: {path}")
+        text = path.read_text(encoding="utf-8")
+        i18n[locale] = parse_localized_release_note(text, label=f"{notes_dir.name}/{locale}.md")
+    validate_release_notes_i18n(i18n, english_fallback=i18n["en"]["body"])
+    return i18n, i18n["en"]["body"]
+
+
+def validate_release_notes_i18n(i18n: object, *, english_fallback: str | None = None) -> dict[str, dict]:
+    """Validate an in-memory `release_notes_i18n` mapping against manifest bounds."""
+    if not isinstance(i18n, dict) or not 1 <= len(i18n) <= MAX_RELEASE_NOTE_LOCALES:
+        raise MetadataError("release_notes_i18n must be a non-empty mapping with at most 16 locales")
+    total_bytes = len(english_fallback.encode("utf-8")) if isinstance(english_fallback, str) else 0
+    cleaned: dict[str, dict] = {}
+    for locale, entry in i18n.items():
+        if not isinstance(locale, str) or len(locale) > 35 or not LOCALE_TAG_RE.fullmatch(locale):
+            raise MetadataError(f"invalid release_notes_i18n locale tag {locale!r}")
+        if not isinstance(entry, dict) or set(entry) != {"highlights", "body"}:
+            raise MetadataError(f"release_notes_i18n[{locale!r}] must contain only highlights and body")
+        highlights = entry["highlights"]
+        body = entry["body"]
+        if not isinstance(highlights, list) or not 1 <= len(highlights) <= MAX_RELEASE_NOTE_HIGHLIGHTS:
+            raise MetadataError(
+                f"release_notes_i18n[{locale!r}] must contain 1-{MAX_RELEASE_NOTE_HIGHLIGHTS} highlights"
+            )
+        for item in highlights:
+            if (not isinstance(item, str) or not item.strip()
+                    or len(item.encode("utf-8")) > MAX_RELEASE_NOTE_HIGHLIGHT_BYTES
+                    or _has_disallowed_control(item, allow_multiline=False)):
+                raise MetadataError(f"release_notes_i18n[{locale!r}] contains an invalid highlight")
+            total_bytes += len(item.encode("utf-8"))
+        if (not isinstance(body, str) or not body.strip()
+                or len(body.encode("utf-8")) > MAX_RELEASE_NOTE_BODY_BYTES
+                or _has_disallowed_control(body, allow_multiline=True)):
+            raise MetadataError(f"release_notes_i18n[{locale!r}] contains an invalid body")
+        total_bytes += len(locale.encode("utf-8")) + len(body.encode("utf-8"))
+        cleaned[locale] = {"highlights": list(highlights), "body": body}
+    if total_bytes > MAX_RELEASE_NOTES_TOTAL_BYTES:
+        raise MetadataError(f"release notes exceed {MAX_RELEASE_NOTES_TOTAL_BYTES} bytes total")
+    return cleaned
+
+
+def validate_release_notes_root(root: Path) -> list[str]:
+    """Validate every `<version>` directory under `root` (e.g. `release-notes/`)."""
+    if not root.exists():
+        return []
+    if not root.is_dir():
+        raise MetadataError(f"{root} is not a directory")
+    validated: list[str] = []
+    for entry in sorted(root.iterdir()):
+        if entry.name.startswith("."):
+            continue
+        if not entry.is_dir() or not RELEASE_VERSION.fullmatch(entry.name):
+            raise MetadataError(f"unexpected entry under {root}: {entry.name}")
+        load_localized_release_notes(entry)
+        validated.append(entry.name)
+    return validated
 
 
 def load_sibling(file_name: str):
@@ -397,7 +549,8 @@ def macos_update_artifact(artifact: Path, record: dict, url: str) -> dict:
 
 
 def manifest_document(record: dict, artifacts: list[dict], channel: str, expires_days: int,
-                      now: datetime, release_notes: str | None = None) -> dict:
+                      now: datetime, release_notes: str | None = None,
+                      release_notes_i18n: dict[str, dict] | None = None) -> dict:
     version, build = record.get("version"), record.get("build")
     if not isinstance(version, str) or not RELEASE_VERSION.fullmatch(version):
         raise MetadataError(f"version {version!r} is not MAJOR.MINOR.PATCH")
@@ -417,20 +570,25 @@ def manifest_document(record: dict, artifacts: list[dict], channel: str, expires
         raise MetadataError(f"the manifest must expire within 1-{MAX_EXPIRY_DAYS} days")
     published = now.replace(microsecond=0)
     doc = {
-        "format": MANIFEST_FORMAT, "schema": 1, "product": product, "channel": channel,
+        "format": MANIFEST_FORMAT, "schema": 2, "product": product, "channel": channel,
         "version": version, "build": build, "published_at": rfc3339(published),
         "expires_at": rfc3339(published + timedelta(days=expires_days)), "artifacts": artifacts,
     }
     if release_notes:
         doc["release_notes"] = release_notes
+    if release_notes_i18n is not None:
+        doc["release_notes_i18n"] = validate_release_notes_i18n(
+            release_notes_i18n, english_fallback=release_notes
+        )
     return doc
 
 
 def release_manifest(artifact: Path, record: dict, url: str, channel: str, expires_days: int,
-                     now: datetime, release_notes: str | None = None) -> dict:
+                     now: datetime, release_notes: str | None = None,
+                     release_notes_i18n: dict[str, dict] | None = None) -> dict:
     check_artifact_url(url, artifact.name)
     return manifest_document(record, [macos_update_artifact(artifact, record, url)], channel, expires_days, now,
-                             release_notes=release_notes)
+                             release_notes=release_notes, release_notes_i18n=release_notes_i18n)
 
 
 MACOS_TEAM = "3CHB92P2NM"
@@ -560,6 +718,7 @@ def check_draft_assets(tag: str, files: list[Path], envelope: bool, *, version: 
 
 def combined_manifest(packages: Path, tag: str, now: datetime, expires_days: int = 90, *,
                       allow_legacy_layout: bool = False, release_notes: str | None = None,
+                      release_notes_i18n: dict[str, dict] | None = None,
                       expected_commit: str | None = None,
                       expected_build: int | None = None,
                       expected_cargo_lock_sha256: str | None = None,
@@ -667,7 +826,8 @@ def combined_manifest(packages: Path, tag: str, now: datetime, expires_days: int
         raise MetadataError(f"verified packages are for build {first['build']}, expected {expected_build}")
     if expected_cargo_lock_sha256 is not None and first["cargo_lock_sha256"] != expected_cargo_lock_sha256:
         raise MetadataError("verified packages disagree with the checked-out Cargo.lock SHA-256")
-    return manifest_document(first, artifacts, channel, expires_days, now, release_notes=release_notes)
+    return manifest_document(first, artifacts, channel, expires_days, now,
+                             release_notes=release_notes, release_notes_i18n=release_notes_i18n)
 
 
 def write_manifest(args) -> None:
@@ -677,6 +837,12 @@ def write_manifest(args) -> None:
         notes = notes_file.read_text(encoding="utf-8").strip() or None
     else:
         notes = getattr(args, "release_notes", None) or None
+    notes_dir = getattr(args, "release_notes_dir", None)
+    notes_i18n: dict[str, dict] | None = None
+    if notes_dir is not None:
+        notes_i18n, english_notes = load_localized_release_notes(notes_dir)
+        if notes is None:
+            notes = english_notes
     expected_lock = sha256_file(args.expected_cargo_lock) if getattr(args, "expected_cargo_lock", None) else None
     if args.packages is not None:
         if args.tag is None or args.provenance is not None or args.url is not None or args.channel not in ("stable", "nightly"):
@@ -684,6 +850,7 @@ def write_manifest(args) -> None:
         manifest = combined_manifest(
             args.packages, args.tag, now, args.expires_days,
             release_notes=notes,
+            release_notes_i18n=notes_i18n,
             expected_commit=getattr(args, "expected_commit", None),
             expected_build=getattr(args, "expected_build", None),
             expected_cargo_lock_sha256=expected_lock,
@@ -695,7 +862,7 @@ def write_manifest(args) -> None:
             raise MetadataError("--artifact requires --provenance and --url")
         record = json.loads(args.provenance.read_text(encoding="utf-8"))
         manifest = release_manifest(args.artifact, record, args.url, args.channel, args.expires_days, now,
-                                    release_notes=notes)
+                                    release_notes=notes, release_notes_i18n=notes_i18n)
     args.out.write_bytes(json.dumps(manifest, separators=(",", ":"), sort_keys=True).encode())
 
 
@@ -802,11 +969,17 @@ def main(argv: list[str] | None = None) -> int:
     notes_group = manifest.add_mutually_exclusive_group()
     notes_group.add_argument("--release-notes")
     notes_group.add_argument("--release-notes-file", type=Path)
+    manifest.add_argument("--release-notes-dir", type=Path)
     manifest.add_argument("--expected-version")
     manifest.add_argument("--expected-commit")
     manifest.add_argument("--expected-build", type=int)
     manifest.add_argument("--expected-cargo-lock", type=Path)
     manifest.add_argument("--out", type=Path, required=True)
+
+    rel_notes = sub.add_parser("release-notes")
+    rel_notes_src = rel_notes.add_mutually_exclusive_group(required=True)
+    rel_notes_src.add_argument("--dir", type=Path)
+    rel_notes_src.add_argument("--root", type=Path)
 
     envelope = sub.add_parser("envelope")
     envelope.add_argument("--manifest", type=Path, required=True)
@@ -835,6 +1008,13 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{len(names)} release assets: " + ", ".join(sorted(names)))
         elif args.command == "manifest":
             write_manifest(args)
+        elif args.command == "release-notes":
+            if args.dir is not None:
+                i18n, _ = load_localized_release_notes(args.dir)
+                print(f"ok: validated {len(i18n)} locales in {args.dir}")
+            else:
+                versions = validate_release_notes_root(args.root)
+                print(f"ok: validated {len(versions)} release-notes version(s)")
         else:
             write_envelope(args)
     except (MetadataError, OSError, ValueError, EOFError, KeyError, AttributeError, TypeError,

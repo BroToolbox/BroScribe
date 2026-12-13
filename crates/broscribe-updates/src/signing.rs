@@ -539,7 +539,7 @@ mod tests {
     fn manifest_value(now: DateTime<Utc>) -> Value {
         json!({
             "format": crate::MANIFEST_FORMAT,
-            "schema": 1,
+            "schema": 2,
             "product": "BroScribe",
             "channel": "stable",
             "version": "1.4.0",
@@ -945,5 +945,205 @@ mod tests {
                 .code(),
             KEY_INVALID
         );
+    }
+
+    fn raw_sign_envelope(seed: [u8; SEED_LEN], manifest: &Value) -> Vec<u8> {
+        let text = manifest.to_string();
+        let pair = Ed25519KeyPair::from_seed_unchecked(&seed).unwrap();
+        let mut message = SIGNING_CONTEXT.to_vec();
+        message.extend_from_slice(text.as_bytes());
+        let sig = pair.sign(&message);
+        json!({
+            "format": ENVELOPE_FORMAT,
+            "schema": 1,
+            "manifest": text,
+            "signatures": [{
+                "key_id": KeyId::of(pair.public_key().as_ref()).to_string(),
+                "ed25519": hex(sig.as_ref()),
+            }],
+        })
+        .to_string()
+        .into_bytes()
+    }
+
+    #[test]
+    fn schema_2_is_required_for_clients_and_signing_while_baseline_accepts_schema_1() {
+        let store = store_with(&[("release-a", SEED_A)]);
+        let now = Utc::now();
+        let keys = anchors(&[SEED_A]);
+        let limits = Limits::default();
+
+        // Schema-1 manifest is rejected by sign_manifest and client verify_envelope,
+        // but accepted in baseline mode (allow_expired == true) when it has no release_notes_i18n.
+        let mut v1 = manifest_value(now);
+        v1["schema"] = json!(1);
+        assert_eq!(
+            sign(&store, &["release-a"], &v1.to_string(), now)
+                .unwrap_err()
+                .code(),
+            codes::MANIFEST_INVALID
+        );
+        let v1_env = raw_sign_envelope(SEED_A, &v1);
+        assert_eq!(
+            verify_envelope(&v1_env, &keys, &limits, now)
+                .unwrap_err()
+                .code(),
+            codes::MANIFEST_INVALID
+        );
+        let baseline = crate::verify_release_envelope(&v1_env, &keys, &limits, now, true).unwrap();
+        assert_eq!(baseline.schema, 1);
+        assert_eq!(baseline.release_notes_i18n, None);
+
+        // Expired schema-1 baseline is also accepted when allow_expired == true.
+        let past = now - Duration::days(120);
+        let mut expired_v1 = manifest_value(past);
+        expired_v1["schema"] = json!(1);
+        let expired_v1_env = raw_sign_envelope(SEED_A, &expired_v1);
+        assert_eq!(
+            crate::verify_release_envelope(&expired_v1_env, &keys, &limits, now, true)
+                .unwrap()
+                .schema,
+            1
+        );
+
+        // Schema-1 manifest carrying release_notes_i18n is rejected even in baseline mode.
+        let mut v1_with_i18n = v1.clone();
+        v1_with_i18n["release_notes_i18n"] = json!({
+            "en": { "highlights": ["Faster sync"], "body": "- Faster sync" }
+        });
+        let v1_i18n_env = raw_sign_envelope(SEED_A, &v1_with_i18n);
+        assert_eq!(
+            crate::verify_release_envelope(&v1_i18n_env, &keys, &limits, now, true)
+                .unwrap_err()
+                .code(),
+            codes::MANIFEST_INVALID
+        );
+
+        // Nightly schema-2 manifest without release_notes_i18n passes client verification.
+        let mut nightly = manifest_value(now);
+        nightly["channel"] = json!("nightly");
+        nightly["release_notes"] = json!("Nightly build 57.");
+        let signed_nightly = sign(&store, &["release-a"], &nightly.to_string(), now).unwrap();
+        let verified_nightly =
+            verify_envelope(signed_nightly.envelope.as_bytes(), &keys, &limits, now).unwrap();
+        assert_eq!(verified_nightly.schema, 2);
+        assert_eq!(verified_nightly.channel, "nightly");
+        assert_eq!(
+            verified_nightly.release_notes.as_deref(),
+            Some("Nightly build 57.")
+        );
+        assert_eq!(verified_nightly.release_notes_i18n, None);
+    }
+
+    #[test]
+    fn release_notes_i18n_is_validated_for_shape_bounds_and_control_chars() {
+        let store = store_with(&[("release-a", SEED_A)]);
+        let now = Utc::now();
+        let keys = anchors(&[SEED_A]);
+        let limits = Limits::default();
+
+        let mut valid = manifest_value(now);
+        valid["release_notes"] = json!("- Faster local transcription\n\nMore details.");
+        valid["release_notes_i18n"] = json!({
+            "en": {
+                "highlights": ["Faster local transcription"],
+                "body": "- Faster local transcription\n\nMore details.\tTabbed"
+            },
+            "pt-BR": {
+                "highlights": ["Transcrição local mais rápida"],
+                "body": "- Transcrição local mais rápida"
+            },
+            "fr": {
+                "highlights": ["Transcription locale plus rapide"],
+                "body": "- Transcription locale plus rapide"
+            }
+        });
+        let signed = sign(&store, &["release-a"], &valid.to_string(), now).unwrap();
+        let verified = verify_envelope(signed.envelope.as_bytes(), &keys, &limits, now).unwrap();
+        let i18n = verified.release_notes_i18n.as_ref().unwrap();
+        assert_eq!(i18n.len(), 3);
+        assert_eq!(i18n["pt-BR"].highlights, ["Transcrição local mais rápida"]);
+
+        let reject = |i18n_val: Value, label: &str| {
+            let mut m = manifest_value(now);
+            m["release_notes_i18n"] = i18n_val;
+            let env = raw_sign_envelope(SEED_A, &m);
+            let err = verify_envelope(&env, &keys, &limits, now).unwrap_err();
+            assert_eq!(err.code(), codes::MANIFEST_INVALID, "{label}: {err}");
+        };
+
+        // Empty map
+        reject(json!({}), "empty map");
+        // > 16 locales
+        let mut too_many_locales = serde_json::Map::new();
+        for i in 0..17 {
+            let tag = format!("en-r{:02}", i);
+            too_many_locales.insert(tag, json!({"highlights": ["One"], "body": "- One"}));
+        }
+        reject(Value::Object(too_many_locales), "too many locales");
+        // Invalid locale tags
+        for bad_tag in ["", "EN", "en_US", "a", "en--US", "en/US", "en-123456789"] {
+            reject(
+                json!({ bad_tag: { "highlights": ["One"], "body": "- One" } }),
+                bad_tag,
+            );
+        }
+        // 0 or >3 highlights
+        reject(
+            json!({ "en": { "highlights": [], "body": "- One" } }),
+            "zero highlights",
+        );
+        reject(
+            json!({ "en": { "highlights": ["1", "2", "3", "4"], "body": "- 1" } }),
+            "four highlights",
+        );
+        // Empty, oversized, or control-char highlight
+        reject(
+            json!({ "en": { "highlights": ["   "], "body": "- One" } }),
+            "blank highlight",
+        );
+        reject(
+            json!({ "en": { "highlights": ["a".repeat(513)], "body": "- One" } }),
+            "oversized highlight",
+        );
+        reject(
+            json!({ "en": { "highlights": ["Line1\nLine2"], "body": "- One" } }),
+            "newline in highlight",
+        );
+        reject(
+            json!({ "en": { "highlights": ["Tab\there"], "body": "- One" } }),
+            "tab in highlight",
+        );
+        // Empty, oversized, or control-char body
+        reject(
+            json!({ "en": { "highlights": ["One"], "body": "   \n\t " } }),
+            "blank body",
+        );
+        reject(
+            json!({ "en": { "highlights": ["One"], "body": "b".repeat(16 * 1024 + 1) } }),
+            "oversized body",
+        );
+        reject(
+            json!({ "en": { "highlights": ["One"], "body": "Line\r\nBreak" } }),
+            "CR in body",
+        );
+        reject(
+            json!({ "en": { "highlights": ["One"], "body": "Null\u{0000}byte" } }),
+            "NUL in body",
+        );
+        // Unknown field in LocalizedReleaseNotes
+        reject(
+            json!({ "en": { "highlights": ["One"], "body": "- One", "extra": true } }),
+            "unknown field",
+        );
+
+        // Total notes size exceeding Limits.max_release_notes_bytes
+        let tight_limits = Limits {
+            max_release_notes_bytes: 64,
+            ..Limits::default()
+        };
+        let err =
+            verify_envelope(signed.envelope.as_bytes(), &keys, &tight_limits, now).unwrap_err();
+        assert_eq!(err.code(), codes::MANIFEST_INVALID);
     }
 }

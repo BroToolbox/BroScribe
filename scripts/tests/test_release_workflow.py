@@ -168,7 +168,9 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertIn("cargo build --locked --release -p broscribe-updates --bin broscribe-update-sign", preparation)
         self.assertIn("--packages artifacts", preparation)
         self.assertIn("--expected-commit \"$GITHUB_SHA\"", preparation)
-        self.assertIn("--release-notes-file \"$RUNNER_TEMP/changelog-notes.md\"", preparation)
+        self.assertIn("--release-notes-dir \"release-notes/$RELEASE_VERSION\"", preparation)
+        self.assertIn("load_localized_release_notes", self.jobs["preflight"])
+        self.assertIn("--release-notes-file \"$RUNNER_TEMP/nightly-notes.md\"", self.jobs["publish_nightly"])
         self.assertIn("umask 077", signing)
         self.assertIn('UPDATE_SIGNING_KEY is absent', signing)
         self.assertIn('rm -f -- "$work/seed"', signing)
@@ -758,6 +760,41 @@ class RefreshUpdate(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "different release artifacts"):
             refresh.check_previous(old, changed)
 
+        # Schema 1 -> 2 rollover is allowed ONLY when all non-timestamp fields match cleanly.
+        rollover = {**fresh, "schema": 2}
+        refresh.check_previous(old, rollover)
+        rollover_with_new_i18n = {
+            **rollover,
+            "release_notes_i18n": {"en": {"highlights": ["Feature X"], "body": "- Feature X"}},
+        }
+        with self.assertRaisesRegex(ValueError, "different release artifacts"):
+            refresh.check_previous(old, rollover_with_new_i18n)
+        with self.assertRaisesRegex(ValueError, "different release artifacts"):
+            refresh.check_previous(old, {**rollover, "build": 43})
+
+        # Schema 2 -> 2 preserves both release_notes and release_notes_i18n and rejects tampering or downgrade.
+        old_v2 = {
+            **rollover,
+            "release_notes_i18n": {
+                "en": {"highlights": ["Feature X"], "body": "- Feature X"},
+                "pt-BR": {"highlights": ["Recurso X"], "body": "- Recurso X"},
+                "fr": {"highlights": ["Fonction X"], "body": "- Fonction X"},
+            },
+        }
+        fresh_v2 = {**old_v2, "published_at": "2026-12-15T00:00:00Z", "expires_at": "2027-03-15T00:00:00Z"}
+        refresh.check_previous(old_v2, fresh_v2)
+        tampered_i18n = {
+            **fresh_v2,
+            "release_notes_i18n": {
+                **old_v2["release_notes_i18n"],
+                "fr": {"highlights": ["Modifié"], "body": "- Modifié"},
+            },
+        }
+        with self.assertRaisesRegex(ValueError, "different release artifacts"):
+            refresh.check_previous(old_v2, tampered_i18n)
+        with self.assertRaisesRegex(ValueError, "different release artifacts"):
+            refresh.check_previous(old_v2, {**fresh, "schema": 1})
+
     def test_failed_upload_or_changed_download_restores_the_backup_and_fails(self):
         for failure in ("upload", "download", None):
             with self.subTest(failure=failure), tempfile.TemporaryDirectory() as folder:
@@ -822,3 +859,50 @@ class RefreshUpdate(unittest.TestCase):
                 with patch.object(refresh.time, "sleep"), patch.object(refresh.subprocess, "run", side_effect=run):
                     refresh.publish_envelope("v1.2.3", CLI, signed, backup, retries=3)
                 self.assertEqual(counts[transient], 2)
+
+    def test_publish_envelope_rollover_from_schema_1_to_schema_2_and_restore_on_failure(self):
+        v1_manifest = {
+            "format": "broscribe-release-manifest", "schema": 1, "product": "BroScribe",
+            "channel": "stable", "version": "1.2.3", "build": 42,
+            "published_at": "2026-10-01T00:00:00Z", "expires_at": "2026-12-30T00:00:00Z",
+            "release_notes": "- Prior notes", "artifacts": [],
+        }
+        v2_manifest = {
+            **v1_manifest, "schema": 2,
+            "published_at": "2026-12-13T00:00:00Z", "expires_at": "2027-03-13T00:00:00Z",
+        }
+        v1_env = json.dumps({"format": "broscribe-update-envelope", "schema": 1, "manifest": json.dumps(v1_manifest)}).encode()
+        v2_env = json.dumps({"format": "broscribe-update-envelope", "schema": 1, "manifest": json.dumps(v2_manifest)}).encode()
+
+        for fail_upload in (False, True):
+            with self.subTest(fail_upload=fail_upload), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                backup = root / "previous" / refresh.ENVELOPE
+                backup.parent.mkdir()
+                backup.write_bytes(v1_env)
+                signed = root / refresh.ENVELOPE
+                signed.write_bytes(v2_env)
+                uploaded = []
+                verified = []
+
+                def run(command, *, input=None, **_):
+                    if input is not None:
+                        verified.append((json.loads(json.loads(input)["manifest"])["schema"], "--allow-expired" in command))
+                    elif command[2] == "upload":
+                        uploaded.append(Path(command[4]))
+                        if fail_upload and uploaded == [signed]:
+                            raise subprocess.CalledProcessError(1, command)
+                    else:
+                        public = Path(command[command.index("--dir") + 1]) / refresh.ENVELOPE
+                        public.write_bytes(uploaded[-1].read_bytes())
+
+                with patch.object(refresh.subprocess, "run", side_effect=run):
+                    if not fail_upload:
+                        refresh.publish_envelope("v1.2.3", CLI, signed, backup)
+                        self.assertEqual([signed], uploaded)
+                        self.assertEqual([(2, False), (1, True), (2, False)], verified)
+                    else:
+                        with self.assertRaises(subprocess.CalledProcessError):
+                            refresh.publish_envelope("v1.2.3", CLI, signed, backup)
+                        self.assertEqual([signed, backup], uploaded)
+                        self.assertEqual((1, True), verified[-1])

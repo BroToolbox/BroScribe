@@ -19,6 +19,7 @@ pub struct Limits {
     pub max_path_bytes: usize,
     pub max_depth: usize,
     pub max_link_bytes: u64,
+    pub max_release_notes_bytes: usize,
 }
 
 impl Default for Limits {
@@ -33,6 +34,7 @@ impl Default for Limits {
             max_path_bytes: 1024,
             max_depth: 64,
             max_link_bytes: 1024,
+            max_release_notes_bytes: 64 * 1024,
         }
     }
 }

@@ -454,11 +454,32 @@ impl NotificationHost {
     pub fn follow_update_offers(&mut self, state: &Entity<AppState>, cx: &mut Context<Self>) {
         self.follow_meeting_focus(state);
         let notices = UpdateNotices::global(cx);
+        let main_window = crate::ui::main_window_presence(cx);
         cx.observe(&notices, |this, _, cx| this.post_update_if_ready(cx))
             .detach();
         cx.observe(&self.daemon, |this, _, cx| this.post_update_if_ready(cx))
             .detach();
+        cx.observe(state, |this, _, cx| this.post_update_if_ready(cx))
+            .detach();
+        cx.observe(&main_window, |this, _, cx| this.post_update_if_ready(cx))
+            .detach();
         self.post_update_if_ready(cx);
+    }
+
+    fn skipped_update_build(&self, scope: &str, cx: &App) -> Option<u64> {
+        let in_memory = self
+            .app_state
+            .as_ref()
+            .and_then(gpui::WeakEntity::upgrade)
+            .map(|state| state.read(cx).config().clone());
+        let on_disk = broscribe_core::config::Config::load(&self.data_dir).ok();
+        let config = match (in_memory, on_disk) {
+            (Some(mem), Some(disk)) if disk.revision() > mem.revision() => Some(disk),
+            (Some(mem), _) => Some(mem),
+            (None, Some(disk)) => Some(disk),
+            (None, None) => None,
+        };
+        config.and_then(|cfg| cfg.update_skips.get(scope).copied())
     }
 
     fn post_update_if_ready(&mut self, cx: &mut Context<Self>) {
@@ -466,12 +487,21 @@ impl NotificationHost {
             return;
         };
         let daemon = self.daemon.read(cx);
-        let deferred = notices
-            .notice_deferred(daemon.record_start_pending() || daemon.panel.recording.is_some());
-        let offer = notices.verified_notice(cx).map(|(scope, release)| {
-            let id = format!("{UPDATE_AVAILABLE_PREFIX}{scope}-{}", release.build);
-            (id, scope.to_owned(), release.clone())
-        });
+        // Native OS update notifications fire only when the main window is
+        // closed (in-window presentation handles offers while it is open).
+        let deferred = crate::ui::main_window_is_open(cx)
+            || notices
+                .notice_deferred(daemon.record_start_pending() || daemon.panel.recording.is_some());
+        let offer = notices
+            .verified_notice(cx)
+            .filter(|(scope, release)| {
+                self.skipped_update_build(scope, cx)
+                    .is_none_or(|skipped| release.build > skipped)
+            })
+            .map(|(scope, release)| {
+                let id = format!("{UPDATE_AVAILABLE_PREFIX}{scope}-{}", release.build);
+                (id, scope.to_owned(), release.clone())
+            });
         let seen = notices
             .saved_notice(cx)
             .and_then(|state| state.notified_build);

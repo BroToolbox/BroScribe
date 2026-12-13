@@ -96,6 +96,9 @@ jobs:
       - name: Shipping-script unit tests (offline fixtures)
         run: python3 -m unittest discover -s scripts/tests
 
+      - name: Localized release notes
+        run: python3 scripts/release-metadata.py release-notes --root release-notes
+
       - name: Install the pinned Rust toolchain
         run: |
           set -euo pipefail

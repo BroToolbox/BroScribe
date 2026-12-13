@@ -22,13 +22,20 @@
 //! ```json
 //! {
 //!   "format": "broscribe-release-manifest",
-//!   "schema": 1,
+//!   "schema": 2,
 //!   "product": "BroScribe",
 //!   "channel": "stable",
 //!   "version": "1.4.0",
 //!   "build": 57,
 //!   "published_at": "2026-11-17T10:00:00Z",
 //!   "expires_at": "2026-12-17T10:00:00Z",
+//!   "release_notes": "- Faster local transcription\n",
+//!   "release_notes_i18n": {
+//!     "en": {
+//!       "highlights": ["Faster local transcription"],
+//!       "body": "- Faster local transcription"
+//!     }
+//!   },
 //!   "artifacts": [{
 //!     "target": "aarch64-apple-darwin",
 //!     "app_id": "org.broscribe.BroScribe",
@@ -48,6 +55,8 @@
 //! `app_id` is the code-signing identifier on macOS and the product name on
 //! Linux and Windows.
 
+use std::collections::BTreeMap;
+
 use broscribe_core::Result;
 use chrono::{DateTime, Duration, Utc};
 use ring::signature::{ED25519, UnparsedPublicKey};
@@ -62,6 +71,14 @@ pub const MANIFEST_FORMAT: &str = "broscribe-release-manifest";
 pub const SIGNING_CONTEXT: &[u8] = b"broscribe-update-manifest-v1\n";
 /// Clock skew tolerated for `published_at`.
 const SKEW: Duration = Duration::minutes(10);
+/// Maximum number of localized note entries carried by a schema 2 manifest.
+const MAX_RELEASE_NOTE_LOCALES: usize = 16;
+/// Maximum number of highlight bullets per locale.
+const MAX_RELEASE_NOTE_HIGHLIGHTS: usize = 3;
+/// Maximum UTF-8 byte length of a single highlight bullet.
+const MAX_RELEASE_NOTE_HIGHLIGHT_BYTES: usize = 512;
+/// Maximum UTF-8 byte length of a single locale's note body.
+const MAX_RELEASE_NOTE_BODY_BYTES: usize = 16 * 1024;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -102,6 +119,14 @@ pub struct Artifact {
     pub installed_size: u64,
 }
 
+/// Localized release notes for a single locale in a schema 2 manifest.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalizedReleaseNotes {
+    pub highlights: Vec<String>,
+    pub body: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReleaseManifest {
@@ -115,6 +140,8 @@ pub struct ReleaseManifest {
     pub expires_at: DateTime<Utc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release_notes: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_notes_i18n: Option<BTreeMap<String, LocalizedReleaseNotes>>,
     pub artifacts: Vec<Artifact>,
 }
 
@@ -138,8 +165,8 @@ pub(crate) fn release_version(text: &str) -> Option<semver::Version> {
         .then_some(version)
 }
 
-/// Verifies `bytes` as an envelope signed by `anchors` and validates its
-/// manifest at time `now`.
+/// Verifies `bytes` as a schema-1 envelope signed by `anchors` and validates
+/// its schema-2 manifest at time `now`.
 pub fn verify_envelope(
     bytes: &[u8],
     anchors: &TrustAnchors,
@@ -149,8 +176,12 @@ pub fn verify_envelope(
     verify_release_envelope(bytes, anchors, limits, now, false)
 }
 
-/// Publisher verification for an existing baseline. Only expiry may be
-/// waived. Updater clients must use [`verify_envelope`].
+/// Publisher verification for an existing baseline when `allow_expired` is
+/// `true`: waives expiry and accepts a signed schema-1 baseline (without
+/// `release_notes_i18n`) as well as schema 2 so CI rollover and refresh jobs
+/// can authenticate an older live envelope. When `allow_expired` is `false`,
+/// requires schema 2 and enforces expiry. Updater clients must use
+/// [`verify_envelope`].
 pub fn verify_release_envelope(
     bytes: &[u8],
     anchors: &TrustAnchors,
@@ -216,8 +247,25 @@ fn validate(
     allow_expired: bool,
 ) -> Result<()> {
     let invalid = |why: String| Err(fail(codes::MANIFEST_INVALID, why));
-    if manifest.format != MANIFEST_FORMAT || manifest.schema != 1 {
-        return invalid("not a schema 1 BroScribe release manifest".into());
+    if manifest.format != MANIFEST_FORMAT {
+        return invalid("not a BroScribe release manifest".into());
+    }
+    match manifest.schema {
+        2 => {}
+        1 if allow_expired => {
+            if manifest.release_notes_i18n.is_some() {
+                return invalid(
+                    "schema 1 release manifests must not contain release_notes_i18n".into(),
+                );
+            }
+        }
+        _ => {
+            return invalid(if allow_expired {
+                "not a schema 1 or 2 BroScribe release manifest".into()
+            } else {
+                "not a schema 2 BroScribe release manifest".into()
+            });
+        }
     }
     if manifest.product.is_empty() || manifest.product.len() > 64 {
         return invalid("bad product".into());
@@ -246,6 +294,7 @@ fn validate(
     if !allow_expired && manifest.expires_at <= now {
         return Err(fail(codes::EXPIRED, "the manifest has expired"));
     }
+    validate_release_notes(manifest, limits)?;
     if manifest.artifacts.is_empty() || manifest.artifacts.len() > limits.max_artifacts {
         return invalid("no or too many artifacts".into());
     }
@@ -295,6 +344,75 @@ fn validate(
         }
     }
     Ok(())
+}
+
+fn validate_release_notes(manifest: &ReleaseManifest, limits: &Limits) -> Result<()> {
+    let invalid = |why: String| Err(fail(codes::MANIFEST_INVALID, why));
+    let mut total_bytes: usize = 0;
+    if let Some(notes) = &manifest.release_notes {
+        total_bytes = total_bytes.saturating_add(notes.len());
+    }
+    if let Some(i18n) = &manifest.release_notes_i18n {
+        if i18n.is_empty() || i18n.len() > MAX_RELEASE_NOTE_LOCALES {
+            return invalid("release_notes_i18n has no or too many locales".into());
+        }
+        for (locale, entry) in i18n {
+            if !valid_locale_tag(locale) {
+                return invalid(format!("bad release_notes_i18n locale tag {locale:?}"));
+            }
+            if entry.highlights.is_empty() || entry.highlights.len() > MAX_RELEASE_NOTE_HIGHLIGHTS {
+                return invalid(format!(
+                    "release_notes_i18n[{locale:?}] must have 1-{MAX_RELEASE_NOTE_HIGHLIGHTS} highlights"
+                ));
+            }
+            for highlight in &entry.highlights {
+                if highlight.trim().is_empty()
+                    || highlight.len() > MAX_RELEASE_NOTE_HIGHLIGHT_BYTES
+                    || highlight.chars().any(char::is_control)
+                {
+                    return invalid(format!(
+                        "release_notes_i18n[{locale:?}] contains an invalid highlight"
+                    ));
+                }
+                total_bytes = total_bytes.saturating_add(highlight.len());
+            }
+            if entry.body.trim().is_empty()
+                || entry.body.len() > MAX_RELEASE_NOTE_BODY_BYTES
+                || entry
+                    .body
+                    .chars()
+                    .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
+            {
+                return invalid(format!(
+                    "release_notes_i18n[{locale:?}] contains an invalid body"
+                ));
+            }
+            total_bytes = total_bytes
+                .saturating_add(locale.len())
+                .saturating_add(entry.body.len());
+        }
+    }
+    if total_bytes > limits.max_release_notes_bytes {
+        return invalid("release notes exceed the size limit".into());
+    }
+    Ok(())
+}
+
+/// Validates a BCP 47-style locale tag (e.g. `en`, `pt-BR`, `fr`, `zh-Hans`).
+fn valid_locale_tag(tag: &str) -> bool {
+    if tag.is_empty() || tag.len() > 35 {
+        return false;
+    }
+    let mut parts = tag.split('-');
+    let Some(lang) = parts.next() else {
+        return false;
+    };
+    if !(2..=3).contains(&lang.len()) || !lang.bytes().all(|b| b.is_ascii_lowercase()) {
+        return false;
+    }
+    parts.all(|subtag| {
+        (1..=8).contains(&subtag.len()) && subtag.bytes().all(|b| b.is_ascii_alphanumeric())
+    })
 }
 
 /// One plain path component, safe on every platform.

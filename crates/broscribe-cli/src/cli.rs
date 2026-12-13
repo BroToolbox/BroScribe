@@ -641,6 +641,15 @@ pub(crate) enum UpdateCmd {
         #[command(subcommand)]
         action: UpdateSettingsCmd,
     },
+    /// Show, set, or clear the skipped build number for the active update feed.
+    Skip {
+        /// Build number to skip (suppresses update notices for builds <= BUILD).
+        #[arg(value_name = "BUILD", conflicts_with = "clear")]
+        build: Option<u64>,
+        /// Clear the skipped build for the active update feed.
+        #[arg(long)]
+        clear: bool,
+    },
     /// Manage release signing keys. Commands print public key data only.
     ReleaseKey {
         #[command(subcommand)]

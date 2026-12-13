@@ -336,7 +336,7 @@ fn interrupted_sealed_bundle_deletion_is_resumed_without_a_seal_check() {
 fn manifest(now: DateTime<Utc>, version: &str, build: u64, artifact: Value) -> Value {
     json!({
         "format": MANIFEST_FORMAT,
-        "schema": 1,
+        "schema": 2,
         "product": "BroScribe",
         "channel": "stable",
         "version": version,
@@ -2760,7 +2760,7 @@ fn broscribe_update_sign_binary_enforces_cli_contract_and_fail_closed_verificati
     let now = Utc::now();
     let manifest = serde_json::json!({
         "format": "broscribe-release-manifest",
-        "schema": 1,
+        "schema": 2,
         "product": "BroScribe",
         "channel": "stable",
         "version": "1.2.3",

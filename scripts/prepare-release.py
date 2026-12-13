@@ -19,6 +19,7 @@ import argparse
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import glob
+import importlib.util
 import json
 from pathlib import Path
 import re
@@ -41,6 +42,75 @@ CHANGELOG_SECTION_TEMPLATE = r"(?ms)^## \[{version}\][^\n]*\n(.*?)(?=^## \[|^\[(
 DATED_HEADER_TEMPLATE = r"(?m)^## \[{version}\] - ([0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}})\s*$"
 
 CANONICAL_SECTIONS = ("Added", "Changed", "Deprecated", "Removed", "Fixed", "Security")
+RELEASE_NOTE_LOCALES = ("en", "pt-BR", "fr")
+_METADATA_MODULE = None
+
+
+def _release_metadata():
+    global _METADATA_MODULE
+    if _METADATA_MODULE is None:
+        spec = importlib.util.spec_from_file_location(
+            "release_metadata",
+            Path(__file__).with_name("release-metadata.py"),
+        )
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _METADATA_MODULE = module
+    return _METADATA_MODULE
+
+
+def localized_release_note_paths(version: Version) -> tuple[str, ...]:
+    return tuple(f"release-notes/{version}/{locale}.md" for locale in RELEASE_NOTE_LOCALES)
+
+
+def _clean_highlight_line(raw: str) -> str:
+    text = raw.strip()
+    if text.startswith(("- ", "* ")):
+        text = text[2:].strip()
+    # Replace Markdown links [label](url) with plain label.
+    text = re.sub(r"\[([^\]\n]+)\]\([^)\n]+\)", r"\1", text)
+    # Remove **Scope:** bold prefixes and [NBR] tags.
+    text = re.sub(r"\*\*[^*\n]+:\*\*\s*", "", text)
+    text = re.sub(r"\[NBR\]\s*", "", text, flags=re.IGNORECASE)
+    # Remove PR number references like `(#123)` or `#123`.
+    text = re.sub(r"\s*\(#\d+\)", "", text)
+    text = re.sub(r"#\d+", "", text)
+    # Collapse whitespace and strip control chars.
+    text = " ".join(text.split())
+    text = "".join(ch for ch in text if ord(ch) >= 0x20 and not (0x7F <= ord(ch) <= 0x9F))
+    text = text.strip(" -:;,")
+    if len(text) > 140:
+        cut = text[:137].rsplit(" ", 1)[0].rstrip(" ,;:-")
+        text = (cut or text[:137]) + "..."
+    return text
+
+
+def scaffold_localized_release_notes(plan: ReleasePlan) -> dict[str, str]:
+    """Generate clean, validator-passing scaffold files for `release-notes/<version>/{en,pt-BR,fr}.md`."""
+    highlights: list[str] = []
+    for line in plan.section_markdown.splitlines():
+        if not (line.startswith("- ") or line.startswith("* ")):
+            continue
+        cleaned = _clean_highlight_line(line)
+        if cleaned and cleaned not in highlights:
+            highlights.append(cleaned)
+            if len(highlights) == 3:
+                break
+
+    if highlights:
+        body = "\n".join(f"- {item}" for item in highlights) + "\n"
+        files = {locale: body for locale in RELEASE_NOTE_LOCALES}
+    else:
+        files = {
+            "en": f"- Stability improvements and bug fixes for BroScribe {plan.next_version}.\n",
+            "pt-BR": f"- Melhorias de estabilidade e correções no BroScribe {plan.next_version}.\n",
+            "fr": f"- Améliorations de stabilité et corrections dans BroScribe {plan.next_version}.\n",
+        }
+
+    metadata = _release_metadata()
+    for locale, content in files.items():
+        metadata.parse_localized_release_note(content, label=f"{plan.next_version}/{locale}.md")
+    return files
 
 INTERNAL_TYPES = frozenset({
     "ci",
@@ -788,6 +858,7 @@ def format_pr_body(plan: ReleasePlan) -> str:
         f"- Bumps `[workspace.package].version` in `Cargo.toml` from `{plan.current_version}` to `{plan.next_version}`.",
         "- Updates workspace crate versions in `Cargo.lock` (third-party dependencies untouched).",
         f"- Adds the dated `## [{plan.next_version}] - {plan.release_date}` section and compare links to `CHANGELOG.md`.",
+        f"- Scaffolds localized updater release notes in `release-notes/{plan.next_version}/{{en,pt-BR,fr}}.md`.",
         "",
         "### Release notes preview (embedded in GitHub Release & in-app updater)",
         "",
@@ -795,8 +866,9 @@ def format_pr_body(plan: ReleasePlan) -> str:
         "",
         "---",
         "",
-        "**Before merging:** edit `CHANGELOG.md` in this PR if you want to refine any user-facing wording "
-        "(these notes appear inside BroScribe's in-app updater). Once **BroScribe CI** is green and you "
+        "**Before merging:** edit `CHANGELOG.md` and localize `release-notes/"
+        f"{plan.next_version}/{{en,pt-BR,fr}}.md` in this PR if you want to refine any user-facing wording "
+        "(localized notes appear inside BroScribe's in-app updater). Once **BroScribe CI** is green and you "
         "**Squash and merge**, `Auto-tag release` automatically creates tag `v"
         f"{plan.next_version}` after push CI passes on `main` and triggers `.github/workflows/release.yml` to build, sign, notarize, and stage the draft release.",
     ]
@@ -912,6 +984,19 @@ def check_tag_readiness(
                     "reason": f"Published GitHub Release {tag_name} already exists.",
                 }
 
+    # Require valid localized release notes in release-notes/<version>/{en,pt-BR,fr}.md.
+    metadata = _release_metadata()
+    try:
+        metadata.load_localized_release_notes(repo / "release-notes" / str(version))
+    except (metadata.MetadataError, OSError, UnicodeDecodeError) as err:
+        return {
+            "should_tag": False,
+            "bumped": bumped_from_parent,
+            "version": str(version),
+            "tag": tag_name,
+            "reason": f"Localized release notes invalid for {version}: {err}",
+        }
+
     return {
         "should_tag": True,
         "bumped": bumped_from_parent,
@@ -936,6 +1021,10 @@ def apply_release_plan(repo: Path, plan: ReleasePlan, *, verify_cargo: bool = Fa
     cargo_toml_path = repo / "Cargo.toml"
     cargo_lock_path = repo / "Cargo.lock"
     changelog_path = repo / "CHANGELOG.md"
+    notes_root = repo / "release-notes"
+    notes_dir = notes_root / str(plan.next_version)
+    notes_root_existed = notes_root.exists()
+    notes_dir_existed = notes_dir.exists()
 
     old_cargo_toml = cargo_toml_path.read_text(encoding="utf-8")
     old_cargo_lock = cargo_lock_path.read_text(encoding="utf-8")
@@ -952,10 +1041,18 @@ def apply_release_plan(repo: Path, plan: ReleasePlan, *, verify_cargo: bool = Fa
         plan.current_version,
         plan.next_version,
     )
+    scaffold_notes = scaffold_localized_release_notes(plan)
+    old_notes: dict[Path, str | None] = {}
+    for locale in RELEASE_NOTE_LOCALES:
+        path = notes_dir / f"{locale}.md"
+        old_notes[path] = path.read_text(encoding="utf-8") if path.is_file() else None
 
     cargo_toml_path.write_text(new_cargo_toml, encoding="utf-8")
     cargo_lock_path.write_text(new_cargo_lock, encoding="utf-8")
     changelog_path.write_text(plan.updated_changelog, encoding="utf-8")
+    notes_dir.mkdir(parents=True, exist_ok=True)
+    for locale, content in scaffold_notes.items():
+        (notes_dir / f"{locale}.md").write_text(content, encoding="utf-8")
 
     if verify_cargo:
         try:
@@ -969,13 +1066,35 @@ def apply_release_plan(repo: Path, plan: ReleasePlan, *, verify_cargo: bool = Fa
             cargo_toml_path.write_text(old_cargo_toml, encoding="utf-8")
             cargo_lock_path.write_text(old_cargo_lock, encoding="utf-8")
             changelog_path.write_text(old_changelog, encoding="utf-8")
+            for path, prior in old_notes.items():
+                if prior is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    path.write_text(prior, encoding="utf-8")
+            if not notes_dir_existed and notes_dir.is_dir():
+                try:
+                    notes_dir.rmdir()
+                except OSError:
+                    pass
+            if not notes_root_existed and notes_root.is_dir():
+                try:
+                    notes_root.rmdir()
+                except OSError:
+                    pass
             raise
 
 
 def open_local_pr(repo: Path, plan: ReleasePlan, *, base: str = "main", force: bool = False) -> str:
     """Create branch release/vX.Y.Z, commit, push, and open or update a PR using the local `gh` CLI."""
-    status = run_git(repo, ["status", "--porcelain"]).stdout.splitlines()
-    allowed = {"Cargo.toml", "Cargo.lock", "CHANGELOG.md"}
+    note_paths = localized_release_note_paths(plan.next_version)
+    metadata = _release_metadata()
+    try:
+        metadata.load_localized_release_notes(repo / "release-notes" / str(plan.next_version))
+    except metadata.MetadataError as err:
+        raise ValueError(f"Localized release notes invalid: {err}") from None
+
+    status = run_git(repo, ["status", "--porcelain", "--untracked-files=all"]).stdout.splitlines()
+    allowed = {"Cargo.toml", "Cargo.lock", "CHANGELOG.md", *note_paths}
     dirty = [line[3:].strip() for line in status if line.strip()]
     unexpected = [p for p in dirty if p not in allowed]
     if unexpected:
@@ -996,7 +1115,7 @@ def open_local_pr(repo: Path, plan: ReleasePlan, *, base: str = "main", force: b
     else:
         run_git(repo, ["checkout", "-b", branch])
 
-    run_git(repo, ["add", "Cargo.toml", "Cargo.lock", "CHANGELOG.md"])
+    run_git(repo, ["add", "Cargo.toml", "Cargo.lock", "CHANGELOG.md", *note_paths])
     run_git(repo, ["commit", "-m", f"release: prepare BroScribe {plan.next_version}"])
     push_args = ["push", "-u", "origin", branch]
     if force:

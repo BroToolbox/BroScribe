@@ -302,7 +302,14 @@ class PrepareReleaseTests(unittest.TestCase):
 
             plan = prepare.build_release_plan(repo, bump="auto", release_date="2026-12-11")
             prepare.apply_release_plan(repo, plan)
-            _git(repo, "add", "Cargo.toml", "Cargo.lock", "CHANGELOG.md")
+            _git(
+                repo,
+                "add",
+                "Cargo.toml",
+                "Cargo.lock",
+                "CHANGELOG.md",
+                *prepare.localized_release_note_paths(plan.next_version),
+            )
             _git(repo, "commit", "-m", "release: prepare BroScribe 0.4.1")
 
             # Release commit itself bumped Cargo.toml (0.4.0 -> 0.4.1) -> should_tag True.
@@ -494,6 +501,9 @@ class AutomationWorkflowInvariantsTests(unittest.TestCase):
             pr_job,
         )
         self.assertIn("scripts/prepare-release.py", pr_job)
+        self.assertIn("--untracked-files=all", pr_job)
+        self.assertIn("release-notes/$RELEASE_VERSION", pr_job)
+        self.assertIn("scripts/release-metadata.py release-notes", pr_job)
         self.assertIn("scripts/check-repo-hygiene.py", pr_job)
         self.assertIn("scripts/check-publish-age.py Cargo.lock", pr_job)
         # Preparation jobs must never touch signing secrets; build/publish jobs must never touch release-automation secrets.
@@ -580,10 +590,12 @@ class AutomationWorkflowInvariantsTests(unittest.TestCase):
                 self.assertEqual(revoked, ["ghs_minted_token"])
                 self.assertFalse(token_file.exists())
 
-            # Verify apply_release_plan restores all 3 files if cargo metadata fails.
+            # Verify apply_release_plan restores all 3 files and removes scaffolded release-notes if cargo metadata fails.
             old_toml = (repo / "Cargo.toml").read_text(encoding="utf-8")
             old_lock = (repo / "Cargo.lock").read_text(encoding="utf-8")
             old_changelog = (repo / "CHANGELOG.md").read_text(encoding="utf-8")
+            notes_dir = repo / "release-notes" / str(plan.next_version)
+            self.assertFalse((repo / "release-notes").exists())
             with patch.object(
                 prepare.subprocess,
                 "run",
@@ -594,6 +606,92 @@ class AutomationWorkflowInvariantsTests(unittest.TestCase):
             self.assertEqual((repo / "Cargo.toml").read_text(encoding="utf-8"), old_toml)
             self.assertEqual((repo / "Cargo.lock").read_text(encoding="utf-8"), old_lock)
             self.assertEqual((repo / "CHANGELOG.md").read_text(encoding="utf-8"), old_changelog)
+            self.assertFalse(notes_dir.exists())
+            self.assertFalse((repo / "release-notes").exists())
+
+    def test_scaffold_localized_notes_gate_and_open_local_pr_uall(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _init_synthetic_repo(repo, version="0.4.0")
+            (repo / "crates" / "broscribe-core" / "lib.rs").write_text("pub fn x() {}\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "feat(ui): [NBR] add [custom](https://example.invalid) theme (#701)")
+
+            plan = prepare.build_release_plan(repo, bump="auto", release_date="2026-12-11")
+            prepare.apply_release_plan(repo, plan)
+
+            notes_dir = repo / "release-notes" / str(plan.next_version)
+            i18n, en_body = metadata.load_localized_release_notes(notes_dir)
+            self.assertEqual(set(i18n), {"en", "pt-BR", "fr"})
+            self.assertNotIn("#701", en_body)
+            self.assertNotIn("[NBR]", en_body)
+            self.assertNotIn("**UI:**", en_body)
+            self.assertNotIn("https://example.invalid", en_body)
+            self.assertTrue(prepare.check_tag_readiness(repo)["should_tag"])
+
+            # Invalid localized note blocks check_tag_readiness.
+            orig_fr = (notes_dir / "fr.md").read_text(encoding="utf-8")
+            (notes_dir / "fr.md").write_text("- Bad note (#701)\n", encoding="utf-8")
+            bad = prepare.check_tag_readiness(repo)
+            self.assertFalse(bad["should_tag"])
+            self.assertIn("Localized release notes invalid", bad["reason"])
+            (notes_dir / "fr.md").write_text(orig_fr, encoding="utf-8")
+
+            # Missing localized note blocks check_tag_readiness.
+            (notes_dir / "pt-BR.md").unlink()
+            missing = prepare.check_tag_readiness(repo)
+            self.assertFalse(missing["should_tag"])
+            (notes_dir / "pt-BR.md").write_text(orig_fr, encoding="utf-8")
+
+            # open_local_pr uses --untracked-files=all and rejects a stray file inside release-notes/.
+            stray = notes_dir / "stray.md"
+            stray.write_text("unexpected\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "unrelated working-tree changes"):
+                prepare.open_local_pr(repo, plan)
+            stray.unlink()
+
+            # With clean release files only, open_local_pr adds Cargo.toml, Cargo.lock, CHANGELOG.md and all 3 notes.
+            git_calls: list[list[str]] = []
+            real_sub_run = subprocess.run
+
+            def spy_git(repo_arg: Path, args: list[str], *, check: bool = True):
+                git_calls.append(list(args))
+                if args and args[0] == "push":
+                    return subprocess.CompletedProcess(["git", *args], 0, "", "")
+                return real_sub_run(
+                    [
+                        "git",
+                        "-c",
+                        "commit.gpgsign=false",
+                        "-c",
+                        "user.name=Synthetic Tester",
+                        "-c",
+                        "user.email=tester@example.invalid",
+                        *args,
+                    ],
+                    cwd=repo_arg,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    capture_output=True,
+                    check=check,
+                )
+
+            def fake_gh(cmd, **kwargs):
+                if cmd[:3] == ["gh", "pr", "list"]:
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                if cmd[:3] == ["gh", "pr", "create"]:
+                    return subprocess.CompletedProcess(cmd, 0, "https://github.com/BroToolbox/BroScribe/pull/999\n", "")
+                raise AssertionError(f"unexpected subprocess: {cmd}")
+
+            with patch.object(prepare, "run_git", side_effect=spy_git), \
+                 patch.object(prepare.subprocess, "run", side_effect=fake_gh):
+                url = prepare.open_local_pr(repo, plan)
+            self.assertEqual(url, "https://github.com/BroToolbox/BroScribe/pull/999")
+            self.assertIn(["status", "--porcelain", "--untracked-files=all"], git_calls)
+            add_call = next(c for c in git_calls if c and c[0] == "add")
+            for rel in ("Cargo.toml", "Cargo.lock", "CHANGELOG.md", *prepare.localized_release_note_paths(plan.next_version)):
+                self.assertIn(rel, add_call)
 
             # Verify GitHub slug parsing and CI check helper.
             self.assertEqual(

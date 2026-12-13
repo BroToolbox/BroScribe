@@ -168,6 +168,7 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: UpdateCmd) -> Result<()> {
                 expect_revision,
             } => settings_set(ctx, enabled, channel, expect_revision),
         },
+        UpdateCmd::Skip { build, clear } => skip(ctx, build, clear),
         UpdateCmd::ReleaseKey { action } => match action {
             ReleaseKeyCmd::Generate {
                 label,
@@ -852,6 +853,7 @@ fn offer_value(offer: &UpdateOffer, pin: Option<&str>) -> Value {
         "size": offer.artifact.size,
         "installed_size": offer.artifact.installed_size,
         "release_notes": offer.manifest.release_notes,
+        "release_notes_i18n": offer.manifest.release_notes_i18n,
         "published_at": offer.manifest.published_at,
         "expires_at": offer.manifest.expires_at,
         "installed": offer.installation.identity,
@@ -2356,6 +2358,54 @@ fn settings_set(
     drop(state);
     let value = settings_value(&config, ctx.deps.updates.platform.as_ref());
     emit(ctx, value)
+}
+
+fn active_feed_scope(settings: &UpdateSettings) -> Result<String> {
+    let probe = UpdateSettings {
+        enabled: true,
+        ..settings.clone()
+    };
+    Ok(UpdateConfig::from_settings(&probe)?.feed_scope())
+}
+
+/// `broscribe update skip [<build> | --clear]`: inspect or mutate the top-level
+/// `[update_skips]` map for the active feed scope directly via `Config::update`
+/// (independent of `settings_set`'s `UpdateStatus::Idle` lock).
+fn skip(ctx: &mut Ctx<'_>, build: Option<u64>, clear: bool) -> Result<()> {
+    if let Some(0) = build {
+        return Err(Error::InvalidInput("build must be positive".into()));
+    }
+    let data_dir = ctx.data_dir().to_path_buf();
+    let (scope, skipped_build, revision) = if let Some(target) = build {
+        let (config, scope) = Config::update(&data_dir, |config| {
+            let scope = active_feed_scope(&config.updates)?;
+            config.update_skips.insert(scope.clone(), target);
+            Ok(scope)
+        })?;
+        let skipped = config.update_skips.get(&scope).copied();
+        (scope, skipped, config.revision())
+    } else if clear {
+        let (config, scope) = Config::update(&data_dir, |config| {
+            let scope = active_feed_scope(&config.updates)?;
+            config.update_skips.remove(&scope);
+            Ok(scope)
+        })?;
+        let skipped = config.update_skips.get(&scope).copied();
+        (scope, skipped, config.revision())
+    } else {
+        let config = ctx.config()?;
+        let scope = active_feed_scope(&config.updates)?;
+        let skipped = config.update_skips.get(&scope).copied();
+        (scope, skipped, config.revision())
+    };
+    emit(
+        ctx,
+        json!({
+            "feed_scope": scope,
+            "skipped_build": skipped_build,
+            "revision": revision,
+        }),
+    )
 }
 
 // ---- release signing (publisher side) ----

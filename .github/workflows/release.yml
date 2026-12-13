@@ -179,13 +179,14 @@ jobs:
             echo "Applied version ${applied_version} disagrees with planned version ${RELEASE_VERSION}." >&2
             exit 1
           fi
-          changed="$(git status --porcelain | awk '{print $2}' | LC_ALL=C sort)"
-          expected="$(printf 'CHANGELOG.md\nCargo.lock\nCargo.toml')"
+          changed="$(git status --porcelain --untracked-files=all | awk '{print $2}' | LC_ALL=C sort)"
+          expected="$(printf 'CHANGELOG.md\nCargo.lock\nCargo.toml\nrelease-notes/%s/en.md\nrelease-notes/%s/fr.md\nrelease-notes/%s/pt-BR.md' "$RELEASE_VERSION" "$RELEASE_VERSION" "$RELEASE_VERSION")"
           if [[ "$changed" != "$expected" ]]; then
             echo "Unexpected modified files:" >&2
             printf '%s\n' "$changed" >&2
             exit 1
           fi
+          python3 scripts/release-metadata.py release-notes --dir "release-notes/$RELEASE_VERSION"
           python3 scripts/check-repo-hygiene.py
           python3 scripts/check-publish-age.py Cargo.lock
 
@@ -266,7 +267,10 @@ jobs:
           git checkout --quiet -B "$RELEASE_BRANCH"
           git config user.name "$git_name"
           git config user.email "$git_email"
-          git add Cargo.toml Cargo.lock CHANGELOG.md
+          git add Cargo.toml Cargo.lock CHANGELOG.md \
+            "release-notes/${RELEASE_VERSION}/en.md" \
+            "release-notes/${RELEASE_VERSION}/pt-BR.md" \
+            "release-notes/${RELEASE_VERSION}/fr.md"
           git commit --quiet -m "release: prepare BroScribe ${RELEASE_VERSION}"
 
           push_flags=()
@@ -412,7 +416,8 @@ jobs:
               if os.environ.get("GITHUB_REF") != f"refs/heads/{os.environ.get('DEFAULT_BRANCH', 'main')}":
                   raise SystemExit("Nightly publication must be dispatched on the default branch.")
 
-          # On tag pushes, require a populated CHANGELOG.md section for this version.
+          # On tag pushes, require a populated CHANGELOG.md section and valid localized
+          # release notes in release-notes/<version>/{en,pt-BR,fr}.md.
           if is_tag:
               changelog = Path("CHANGELOG.md").read_text(encoding="utf-8")
               pattern = rf"(?ms)^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## \[|^\[(?:Unreleased|[0-9]+\.[0-9]+\.[0-9]+)\]:|\Z)"
@@ -421,6 +426,14 @@ jobs:
               visible = re.sub(r"(?m)^\[[^\]]+\]:[^\n]*$", "", body).strip()
               if not visible:
                   raise SystemExit(f"CHANGELOG.md has no non-empty ## [{version}] section.")
+              import importlib.util
+              spec = importlib.util.spec_from_file_location("release_metadata", Path("scripts/release-metadata.py"))
+              rel_meta = importlib.util.module_from_spec(spec)
+              spec.loader.exec_module(rel_meta)
+              try:
+                  rel_meta.load_localized_release_notes(Path("release-notes") / version)
+              except rel_meta.MetadataError as error:
+                  raise SystemExit(f"Invalid localized release notes for {version}: {error}") from None
 
           # Ensure the run-derived build number strictly exceeds every published release
           # (stable and nightly) so stable <-> nightly upgrades never collide or move backwards.
@@ -1158,6 +1171,7 @@ jobs:
 
       - name: Build the combined update manifest
         env:
+          RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
           BROSCRIBE_BUILD_NUMBER: ${{ needs.preflight.outputs.build_number }}
         run: |
           set -euo pipefail
@@ -1218,11 +1232,9 @@ jobs:
             --expected-commit "$GITHUB_SHA"
             --expected-build "$BROSCRIBE_BUILD_NUMBER"
             --expected-cargo-lock Cargo.lock
+            --release-notes-dir "release-notes/$RELEASE_VERSION"
             --out "$RUNNER_TEMP/broscribe-manifest.json"
           )
-          if [[ -s "$RUNNER_TEMP/changelog-notes.md" ]]; then
-            manifest_args+=(--release-notes-file "$RUNNER_TEMP/changelog-notes.md")
-          fi
           python3 scripts/release-metadata.py manifest "${manifest_args[@]}"
 
       - name: Sign and verify the update envelope
