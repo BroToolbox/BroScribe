@@ -6,7 +6,9 @@ use gpui::App;
 
 use crate::generation::{generation_cause, generation_recovery};
 use crate::jobs::activity::{DaemonActivitySnapshot, StoppedSessionPhase, StoppedSessionSnapshot};
-use crate::jobs::{FailedJob, JobSource, WorkerState, core_user_text, failure_text, stored_error};
+use crate::jobs::{
+    FailedJob, JobSource, WorkerNotice, WorkerState, core_user_text, failure_text, stored_error,
+};
 use crate::state::AppState;
 use crate::ui::format;
 use crate::views::import_sheet::{ImportRuns, file_label};
@@ -20,7 +22,7 @@ use broscribe_core::queue::{ENRICH_KIND, JobId, RECORD_FINAL_KIND, TEMPLATE_KIND
 use broscribe_ipc::protocol::JournalIssue;
 use broscribe_ipc::recording_words;
 
-use super::ActivityToolbar;
+use super::ActivityController;
 
 /// Priority-ordered Activity sections matching D31 (`Needs you`, `In progress`,
 /// `Queued`, `Done today`).
@@ -55,7 +57,10 @@ pub struct ActivitySummary {
 }
 
 impl ActivitySummary {
-    pub(crate) fn from_items(items: &[ActivityItem], worker: &WorkerState) -> Self {
+    pub(crate) fn from_items<'a>(
+        items: impl IntoIterator<Item = &'a ActivityItem>,
+        worker: &WorkerState,
+    ) -> Self {
         let mut out = Self::default();
         if matches!(worker, WorkerState::Unavailable { .. }) {
             out.needs_you_count += 1;
@@ -135,6 +140,7 @@ pub(super) struct JobEvents {
     running_jobs: Vec<JobLine>,
     job_failure: Option<JobFailureLine>,
     worker_starting: bool,
+    pub(super) worker_notice: Option<WorkerNotice>,
 }
 
 impl JobEvents {
@@ -147,6 +153,7 @@ impl JobEvents {
                     .active
                     .iter()
                     .any(|j| j.source == JobSource::LocalWorker),
+            worker_notice: WorkerNotice::from_worker_state(&state.jobs().worker),
             job_failure: state
                 .shown_job_failure(include_daemon)
                 .map(|failed| JobFailureLine {
@@ -302,12 +309,16 @@ pub(super) struct Row {
     pub(super) item: ActivityItem,
     pub(super) cleanup_target_name: Option<String>,
     pub(super) detail: Option<String>,
-    pub(super) announcement: String,
+    /// Stable, non-counting running detail (without changing progress
+    /// percentages) for locale-independent screen-reader announcements.
+    pub(super) announcement_detail: Option<String>,
+    /// Pre-enrichment failure detail so lazy `ModelDisplayNames` resolution
+    /// updates visible copy without triggering a duplicate `Role::Alert`.
+    pub(super) announcement_failure_words: String,
     pub(super) show_import: bool,
     pub(super) open_models: bool,
     pub(super) from_queue: bool,
     pub(super) has_durable_dismiss: bool,
-    #[allow(dead_code)] // Consumed by P3-B queued-row subtitles.
     pub(super) tasks_ahead: Option<usize>,
 }
 
@@ -340,6 +351,68 @@ impl Row {
 
 /// The ID prefix of a pending removal's row (`broscribe_core::activity`).
 pub(super) const CLEANUP_ROW: &str = "cleanup-";
+
+pub(super) fn is_active_recording(item: &ActivityItem) -> bool {
+    item.id.starts_with("daemon-recording:")
+}
+
+pub(super) fn is_self_contained_failure_words(label: &str, detail: &str) -> bool {
+    detail.starts_with(label) || detail.starts_with("Couldn't")
+}
+
+pub(super) fn is_generic_queued_words(words: &str) -> bool {
+    words.is_empty() || words.starts_with("Waiting") || words.starts_with("Queued")
+}
+
+pub(super) fn group_band_id(group: ActivityGroup) -> &'static str {
+    match group {
+        ActivityGroup::NeedsYou => "activity-group-needs-you",
+        ActivityGroup::InProgress => "activity-group-in-progress",
+        ActivityGroup::Queued => "activity-group-queued",
+        ActivityGroup::DoneToday => "activity-group-done-today",
+    }
+}
+
+pub(super) fn button_element_id(kind: ButtonIdKind) -> gpui::ElementId {
+    match kind {
+        ButtonIdKind::Ok => "job-ok".into(),
+        ButtonIdKind::KeepRecording => "job-keep-recording".into(),
+        ButtonIdKind::DismissForeign => "job-dismiss-request-from-another-profile".into(),
+        ButtonIdKind::DismissLegacy => "job-dismiss-older-request".into(),
+        ButtonIdKind::Dismiss => "job-dismiss".into(),
+        ButtonIdKind::Cancel => "job-cancel".into(),
+        ButtonIdKind::ReviewDiscard => "job-review-discard".into(),
+        ButtonIdKind::TryAgain => "job-try-again".into(),
+        ButtonIdKind::OpenMeeting => "job-open-meeting".into(),
+        ButtonIdKind::OpenRecording => "job-open-recording".into(),
+        ButtonIdKind::DiscardRecording => "job-discard-recording".into(),
+        ButtonIdKind::ShowImport => "job-show-import".into(),
+        ButtonIdKind::OpenModels => "job-models".into(),
+        ButtonIdKind::OpenRelated(index) => format!("job-open-related-{index}").into(),
+        ButtonIdKind::ShowFolder => "job-show-folder".into(),
+        ButtonIdKind::CopyDetails => "job-copy-details".into(),
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ButtonIdKind {
+    Ok,
+    KeepRecording,
+    DismissForeign,
+    DismissLegacy,
+    Dismiss,
+    Cancel,
+    ReviewDiscard,
+    TryAgain,
+    OpenMeeting,
+    OpenRecording,
+    DiscardRecording,
+    ShowImport,
+    OpenModels,
+    OpenRelated(usize),
+    ShowFolder,
+    CopyDetails,
+}
 
 fn dismissible(item: &ActivityItem) -> bool {
     // Cleanup rows, daemon-managed issues/blocked discards, and the older-recording
@@ -999,9 +1072,6 @@ fn visible_items(state: &AppState, events: &JobEvents, cx: &App) -> Vec<Activity
             || item.holds_only_copy
             || !state.job_failure_dismissed(&item.id, &failure_attempt(item))
     });
-    for item in &mut items {
-        enrich_missing_model_words(state, item);
-    }
     items
 }
 
@@ -1083,8 +1153,11 @@ pub(super) fn rows_from(
                     || matches!(item.kind, ActivityKind::Summary | ActivityKind::Template))
             {
                 item.progress.words.clone_from(&failure.text);
-                enrich_missing_model_words(state, &mut item);
             }
+            // Capture pre-enrichment failure words so lazy ModelDisplayNames
+            // resolution updates visible copy without re-announcing Role::Alert.
+            let announcement_failure_words = item.progress.words.clone();
+            enrich_missing_model_words(state, &mut item);
             let import = if let Some(id) = item
                 .id
                 .strip_prefix("import-sheet:")
@@ -1113,13 +1186,10 @@ pub(super) fn rows_from(
                     !item.label.contains(file) && !item.progress.words.contains(file)
                 })
             };
-            let announcement = running_by_id
+            let announcement_detail = running_by_id
                 .get(item.id.as_str())
                 .filter(|job| !job.counting && !job.words.is_empty())
-                .map_or_else(
-                    || item.label.clone(),
-                    |job| format!("{} · {}", item.label, job.words),
-                );
+                .map(|job| job.words.clone());
             let from_queue = feed.is_queue_item(&item.id);
             let has_durable_dismiss = !item
                 .copy_meta
@@ -1141,7 +1211,8 @@ pub(super) fn rows_from(
                 cleanup_target_name: feed.cleanup_target_name(&item.id).map(str::to_owned),
                 item,
                 detail,
-                announcement,
+                announcement_detail,
+                announcement_failure_words,
                 show_import: import.is_some(),
                 open_models: failure.is_some_and(|failure| failure.needs_model),
                 from_queue,
@@ -1152,7 +1223,7 @@ pub(super) fn rows_from(
         .collect()
 }
 
-pub(super) fn rows(view: &ActivityToolbar, cx: &App) -> Vec<Row> {
+pub(super) fn rows(view: &ActivityController, cx: &App) -> Vec<Row> {
     rows_from(view.state.read(cx), view.imports.read(cx), &view.events, cx)
 }
 
@@ -1161,13 +1232,6 @@ pub fn summary(state: &AppState, cx: &App) -> ActivitySummary {
     let events = JobEvents::of(state, include_daemon);
     let items = visible_items(state, &events, cx);
     ActivitySummary::from_items(&items, &state.jobs().worker)
-}
-
-pub(crate) fn counts_for(state: &AppState, cx: &App) -> super::ActivityCounts {
-    let include_daemon = state.activity().read(cx).daemon_activity().is_some();
-    let events = JobEvents::of(state, include_daemon);
-    let items = visible_items(state, &events, cx);
-    super::ActivityCounts::from_items(&items)
 }
 
 #[cfg(test)]

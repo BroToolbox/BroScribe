@@ -20,7 +20,8 @@ use crate::ui::icons;
 use crate::ui::kit::{self, Button, InSet as _, SetSize as _};
 use crate::ui::type_scale::{TextRole, TextRoleExt as _, tabular};
 use crate::ui::{MainWindow, heading, text_line};
-use crate::views::activity::{ActivityCounts, counts_for, summary_text_in};
+use crate::views::activity::{ActivitySummary, summary as activity_summary, summary_text_in};
+use crate::views::import_sheet::ImportRuns;
 use crate::views::setup;
 
 pub(super) const SIDEBAR_FULL_WIDTH: Rems = rems(14.5);
@@ -191,17 +192,17 @@ type SidebarAction = Rc<dyn Fn(&mut Window, &mut App)>;
 type SidebarPlaceAction = Rc<dyn Fn(usize, &mut Window, &mut App)>;
 
 /// K40-safe leaf view for the sidebar's System > Activity navigation row.
-/// Observes activity counts directly so job progress churn never repaints
-/// [`MainWindow`] or sibling surfaces.
+/// Observes activity summary counts directly so job progress churn never
+/// repaints [`MainWindow`] or sibling surfaces.
 pub(super) struct SidebarActivity {
     state: Entity<AppState>,
-    counts: ActivityCounts,
+    summary: ActivitySummary,
     selected: bool,
     tab_stop: bool,
     rail: bool,
     focus: FocusHandle,
     on_select: SidebarAction,
-    _subscriptions: [Subscription; 2],
+    _subscriptions: [Subscription; 3],
 }
 
 impl SidebarActivity {
@@ -213,20 +214,21 @@ impl SidebarActivity {
         on_select: SidebarAction,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (feed, counts, selected) = {
+        let imports = ImportRuns::global(cx);
+        let (feed, summary, selected) = {
             let app = state.read(cx);
-            let counts = counts_for(app, cx);
+            let summary = activity_summary(app, cx);
             let selected =
                 SidebarPlace::for_route(app.route()) == Some(SidebarPlace::Activity as usize);
-            (app.activity().clone(), counts, selected)
+            (app.activity().clone(), summary, selected)
         };
         let sync = |this: &mut Self, cx: &mut Context<Self>| {
             let app = this.state.read(cx);
-            let next_counts = counts_for(app, cx);
+            let next_summary = activity_summary(app, cx);
             let next_selected =
                 SidebarPlace::for_route(app.route()) == Some(SidebarPlace::Activity as usize);
-            if next_counts != this.counts || next_selected != this.selected {
-                this.counts = next_counts;
+            if next_summary != this.summary || next_selected != this.selected {
+                this.summary = next_summary;
                 this.selected = next_selected;
                 cx.notify();
             }
@@ -235,9 +237,10 @@ impl SidebarActivity {
             _subscriptions: [
                 cx.observe(&state, move |this, _, cx| sync(this, cx)),
                 cx.observe(&feed, move |this, _, cx| sync(this, cx)),
+                cx.observe(&imports, move |this, _, cx| sync(this, cx)),
             ],
             state,
-            counts,
+            summary,
             selected,
             tab_stop,
             rail,
@@ -259,20 +262,19 @@ impl Render for SidebarActivity {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let locale = i18n::locale(cx);
-        let counts = self.counts;
-        let summary = summary_text_in(counts, locale);
+        let summary = self.summary;
+        let status = summary_text_in(summary, locale);
         let label = i18n::t_in(locale, Key::NavActivity);
-        let spoken: SharedString = if summary.is_empty() {
+        let spoken: SharedString = if status.is_empty() {
             label.into()
         } else {
-            i18n::fmt_in(locale, Key::NavActivityWithStatus, &[("status", &summary)]).into()
+            i18n::fmt_in(locale, Key::NavActivityWithStatus, &[("status", &status)]).into()
         };
-        let total = counts.total();
-        let dot_colour = if counts.failed > 0 {
+        let dot_colour = if summary.failure_count > 0 {
             Some(theme.danger)
-        } else if counts.needs_attention() > 0 {
+        } else if summary.needs_you_count > 0 {
             Some(brand::brand(cx).badge)
-        } else if counts.running + counts.waiting > 0 {
+        } else if summary.in_progress_count + summary.queued_count > 0 {
             Some(theme.primary)
         } else {
             None
@@ -302,23 +304,27 @@ impl Render for SidebarActivity {
         );
         let row = if self.rail {
             row.when_some(dot_colour, |el, colour| {
-                el.child(status_dot(colour).absolute().top(px(6.)).right(px(6.)))
+                el.child(
+                    status_dot(colour)
+                        .debug_selector(|| "nav-activity-dot".into())
+                        .absolute()
+                        .top(px(6.))
+                        .right(px(6.)),
+                )
             })
             .tooltip(kit::title_tooltip(spoken))
         } else {
             row.child(div().flex_1().min_w_0().whitespace_normal().child(label))
-                .when(total > 0, |el| {
-                    let text = total.to_string();
-                    let badge = if counts.failed > 0 {
-                        let danger = theme.danger;
-                        kit::badge(kit::BadgeTone::Neutral, text, cx)
-                            .bg(theme.background)
-                            .border_color(danger)
-                            .text_color(danger)
-                    } else if counts.needs_attention() > 0 {
-                        kit::badge(kit::BadgeTone::Attention, text, cx)
+                .when(summary.needs_you_count > 0, |el| {
+                    let badge = if summary.failure_count > 0 {
+                        kit::badge(
+                            kit::BadgeTone::Failed,
+                            summary.needs_you_count.to_string(),
+                            cx,
+                        )
+                        .font_weight(FontWeight::SEMIBOLD)
                     } else {
-                        kit::badge(kit::BadgeTone::Neutral, text, cx)
+                        kit::count_badge(summary.needs_you_count, cx)
                     };
                     el.child(badge.debug_selector(|| "nav-activity-badge".into()))
                 })

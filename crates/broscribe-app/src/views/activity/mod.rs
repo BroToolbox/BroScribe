@@ -1,12 +1,14 @@
 //! Background-activity controller, page view, and accessible announcements leaf.
 
 use std::collections::{BTreeMap, HashSet};
+use std::time::Duration;
 
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, Role, Styled as _, Subscription, Window, div,
+    IntoElement, ParentElement as _, Render, Role, Styled as _, Subscription, Task, Window, div,
 };
 
+use crate::i18n;
 use crate::state::{AppState, Route};
 use crate::ui::{MainWindow, Spoken as _, kit};
 use crate::views::import_sheet::ImportRuns;
@@ -19,31 +21,31 @@ pub(crate) use actions::{
     CleanupDismissKind, DISMISS_FOREIGN, DISMISS_LEGACY, DiscardReview, cleanup_feedback,
     cleanup_result_details, confirm_cleanup_dismissal, dismissal_details, dismissal_title,
 };
-pub(crate) use model::counts_for;
 pub use model::{ActivityGroup, ActivitySummary, effective_core_ranks, summary};
 #[cfg(test)]
 pub(crate) use model::{failed_job_text, job_label};
+#[cfg(test)]
+pub use render::ActivityCounts;
 pub(crate) use render::{
-    ActivityCounts, cleanup_dismiss_kind, pending_removal_title, pending_removal_words,
-    summary_text_in,
+    cleanup_dismiss_kind, pending_removal_title, pending_removal_words, summary_text_in,
 };
 
 pub struct Surface {
-    toolbar: Entity<ActivityToolbar>,
+    controller: Entity<ActivityController>,
     page: Entity<ActivityPage>,
     announcements: Entity<ActivityAnnouncements>,
 }
 
 struct ActivityAnnouncements {
-    last: Vec<(String, render::AnnouncementKind, String)>,
+    last: Vec<(String, render::AnnouncementKind, render::AnnouncementKey)>,
     _watch: Subscription,
 }
 
 impl ActivityAnnouncements {
-    fn new(toolbar: &Entity<ActivityToolbar>, cx: &mut Context<Self>) -> Self {
-        let last = render::announcement_rows(&model::rows(toolbar.read(cx), cx));
-        let _watch = cx.observe(toolbar, |this, toolbar, cx| {
-            let next = render::announcement_rows(&model::rows(toolbar.read(cx), cx));
+    fn new(controller: &Entity<ActivityController>, cx: &mut Context<Self>) -> Self {
+        let last = render::announcement_keys(&model::rows(controller.read(cx), cx));
+        let _watch = cx.observe(controller, |this, controller, cx| {
+            let next = render::announcement_keys(&model::rows(controller.read(cx), cx));
             if next != this.last {
                 this.last = next;
                 cx.notify();
@@ -54,8 +56,9 @@ impl ActivityAnnouncements {
 }
 
 impl Render for ActivityAnnouncements {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let items = self.last.iter().map(|(id, kind, words)| {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let locale = i18n::locale(cx);
+        let items = self.last.iter().map(|(id, kind, key)| {
             let role = match kind {
                 render::AnnouncementKind::Alert => Role::Alert,
                 render::AnnouncementKind::Status => Role::Status,
@@ -64,7 +67,7 @@ impl Render for ActivityAnnouncements {
                 .id(format!("activity-announcement-{id}"))
                 .absolute()
                 .size_0()
-                .spoken(role, words.clone())
+                .spoken(role, render::format_announcement(key, locale))
         });
         div()
             .id("activity-announcements")
@@ -75,15 +78,15 @@ impl Render for ActivityAnnouncements {
 }
 
 struct ActivityPage {
-    toolbar: Entity<ActivityToolbar>,
+    controller: Entity<ActivityController>,
     _watch: Subscription,
 }
 
 impl ActivityPage {
-    fn new(toolbar: &Entity<ActivityToolbar>, cx: &mut Context<Self>) -> Self {
-        let _watch = cx.observe(toolbar, |_, _, cx| cx.notify());
+    fn new(controller: &Entity<ActivityController>, cx: &mut Context<Self>) -> Self {
+        let _watch = cx.observe(controller, |_, _, cx| cx.notify());
         Self {
-            toolbar: toolbar.clone(),
+            controller: controller.clone(),
             _watch,
         }
     }
@@ -91,34 +94,38 @@ impl ActivityPage {
 
 impl Render for ActivityPage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.toolbar.update(cx, |toolbar, cx| {
-            let rows = model::rows(toolbar, cx);
-            toolbar.sync_row_focus_handles(&rows, cx);
-            render::render_page(toolbar, &rows, cx)
+        self.controller.update(cx, |controller, cx| {
+            let rows = model::rows(controller, cx);
+            controller.sync_row_focus_handles(&rows, cx);
+            render::render_page(controller, &rows, cx)
         })
     }
 }
 
 impl Surface {
     pub fn new(state: &Entity<AppState>, cx: &mut Context<MainWindow>) -> Self {
-        let toolbar = cx.new(|cx| ActivityToolbar::new(state.clone(), cx));
-        let page = cx.new(|cx| ActivityPage::new(&toolbar, cx));
-        let announcements = cx.new(|cx| ActivityAnnouncements::new(&toolbar, cx));
+        let controller = cx.new(|cx| ActivityController::new(state.clone(), cx));
+        let page = cx.new(|cx| ActivityPage::new(&controller, cx));
+        let announcements = cx.new(|cx| ActivityAnnouncements::new(&controller, cx));
         Self {
-            toolbar,
+            controller,
             page,
             announcements,
         }
     }
 
     pub fn sync(&mut self, route: &Route, _window: &mut Window, cx: &mut Context<MainWindow>) {
-        self.toolbar.update(cx, |toolbar, cx| {
-            if &toolbar.route != route {
-                if matches!(toolbar.route, Route::Activity) && !matches!(route, Route::Activity) {
-                    toolbar.feedback = None;
-                    toolbar.feedback_details = None;
+        self.controller.update(cx, |controller, cx| {
+            if &controller.route != route {
+                if matches!(controller.route, Route::Activity) && !matches!(route, Route::Activity)
+                {
+                    controller.feedback = None;
+                    controller.feedback_details = None;
+                    controller.copied_target = None;
+                    controller.copied_gen = controller.copied_gen.wrapping_add(1);
+                    controller.copied_reset = None;
                 }
-                toolbar.route = route.clone();
+                controller.route = route.clone();
                 cx.notify();
             }
         });
@@ -133,13 +140,13 @@ impl Surface {
     }
 
     pub(crate) fn page_focus(&self, cx: &App) -> FocusHandle {
-        self.toolbar.read(cx).page_focus.clone()
+        self.controller.read(cx).page_focus.clone()
     }
 
     #[cfg(test)]
     pub fn counts(&self, cx: &App) -> ActivityCounts {
-        let toolbar = self.toolbar.read(cx);
-        let rows = model::rows(toolbar, cx);
+        let controller = self.controller.read(cx);
+        let rows = model::rows(controller, cx);
         ActivityCounts::from_rows(&rows)
     }
 
@@ -158,7 +165,16 @@ impl Surface {
     }
 }
 
-struct ActivityToolbar {
+const COPIED_RESET_DELAY: Duration = Duration::from_millis(1500);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum CopiedTarget {
+    Feedback,
+    Worker,
+    Row(String),
+}
+
+struct ActivityController {
     state: Entity<AppState>,
     imports: Entity<ImportRuns>,
     route: Route,
@@ -170,10 +186,13 @@ struct ActivityToolbar {
     discard_review_focus: BTreeMap<String, FocusHandle>,
     feedback: Option<(kit::StatusKind, String)>,
     feedback_details: Option<String>,
+    copied_target: Option<CopiedTarget>,
+    copied_gen: u64,
+    copied_reset: Option<Task<()>>,
     _subscriptions: [Subscription; 3],
 }
 
-impl ActivityToolbar {
+impl ActivityController {
     fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
         let imports = ImportRuns::global(cx);
         let app = state.read(cx);
@@ -184,25 +203,25 @@ impl ActivityToolbar {
         let model_names_revision = app.model_display_names_revision();
         Self {
             _subscriptions: [
-                cx.observe(&state, |toolbar, state, cx| {
+                cx.observe(&state, |controller, state, cx| {
                     let app = state.read(cx);
                     let include_daemon = app.activity().read(cx).daemon_activity().is_some();
                     let next = model::JobEvents::of(app, include_daemon);
                     let next_rev = app.model_display_names_revision();
-                    if next != toolbar.events || next_rev != toolbar.model_names_revision {
-                        toolbar.events = next;
-                        toolbar.model_names_revision = next_rev;
+                    if next != controller.events || next_rev != controller.model_names_revision {
+                        controller.events = next;
+                        controller.model_names_revision = next_rev;
                         cx.notify();
                     }
-                    toolbar.prefetch_missing_model_names(cx);
+                    controller.prefetch_missing_model_names(cx);
                 }),
-                cx.observe(&feed, |toolbar, feed, cx| {
+                cx.observe(&feed, |controller, feed, cx| {
                     let include_daemon = feed.read(cx).daemon_activity().is_some();
-                    let app = toolbar.state.read(cx);
+                    let app = controller.state.read(cx);
                     let next = model::JobEvents::of(app, include_daemon);
-                    toolbar.events = next;
-                    toolbar.model_names_revision = app.model_display_names_revision();
-                    toolbar.prefetch_missing_model_names(cx);
+                    controller.events = next;
+                    controller.model_names_revision = app.model_display_names_revision();
+                    controller.prefetch_missing_model_names(cx);
                     cx.notify();
                 }),
                 cx.observe(&imports, |_, _, cx| cx.notify()),
@@ -218,7 +237,27 @@ impl ActivityToolbar {
             discard_review_focus: BTreeMap::new(),
             feedback: None,
             feedback_details: None,
+            copied_target: None,
+            copied_gen: 0,
+            copied_reset: None,
         }
+    }
+
+    pub(super) fn mark_copied(&mut self, target: CopiedTarget, cx: &mut Context<Self>) {
+        self.copied_gen = self.copied_gen.wrapping_add(1);
+        let generation = self.copied_gen;
+        self.copied_target = Some(target);
+        self.copied_reset = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(COPIED_RESET_DELAY).await;
+            let _ = this.update(cx, |controller, cx| {
+                if controller.copied_gen == generation {
+                    controller.copied_target = None;
+                    controller.copied_reset = None;
+                    cx.notify();
+                }
+            });
+        }));
+        cx.notify();
     }
 
     fn prefetch_missing_model_names(&self, cx: &mut Context<Self>) {
@@ -338,12 +377,12 @@ mod tests {
         .unwrap();
         let state = cx.new(|cx| AppState::new(init, cx));
         let feed = state.read_with(cx, |s, _| s.activity().clone());
-        let toolbar = cx.new(|cx| ActivityToolbar::new(state.clone(), cx));
+        let controller = cx.new(|cx| ActivityController::new(state.clone(), cx));
 
         let notifies = Arc::new(AtomicUsize::new(0));
         let notifies_ref = Arc::clone(&notifies);
         let _sub = cx.update(|cx| {
-            cx.observe(&toolbar, move |_, _| {
+            cx.observe(&controller, move |_, _| {
                 notifies_ref.fetch_add(1, Ordering::AcqRel);
             })
         });
@@ -393,7 +432,7 @@ mod tests {
             "ActivityToolbar must repaint when ModelDisplayNames resolves"
         );
         cx.update(|cx| {
-            let rows = model::rows(toolbar.read(cx), cx);
+            let rows = model::rows(controller.read(cx), cx);
             let row = rows.iter().find(|r| r.item.id == final_id).unwrap();
             assert!(
                 row.item
@@ -441,7 +480,7 @@ mod tests {
         // Verify neither dismissible() nor has_durable_dismiss allows dismissal
         // even if an unstripped Dismiss action existed on a daemon-managed row.
         cx.update(|cx| {
-            let rows = model::rows(toolbar.read(cx), cx);
+            let rows = model::rows(controller.read(cx), cx);
             let row = rows
                 .iter()
                 .find(|r| r.item.id == "j-daemon-managed")
@@ -452,6 +491,151 @@ mod tests {
         // Verify state.dismiss_job_failure was never called.
         state.read_with(cx, |s, _| {
             assert!(!s.has_dismissed_job_failure("j-daemon-managed"));
+        });
+    }
+
+    #[gpui::test]
+    fn p3b_announcements_ignore_progress_ticks_and_model_name_resolution_and_localize_live(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = broscribe_core::Library::open(dir.path().join("lib")).unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let paths = ResolvedPaths {
+            data_dir: data_dir.clone(),
+            cache_dir: dir.path().join("cache"),
+            default_library_dir: dir.path().join("lib"),
+            data_dir_overridden: true,
+            data_dir_from_env: None,
+            library_from_env: None,
+        };
+        let init = AppStateInit::new(
+            paths,
+            Config::default(),
+            lib,
+            PathBuf::from("/bin/true"),
+            Arc::new(ModeLease::acquire(&data_dir, ModeLease::DEFAULT_WAIT).unwrap()),
+        )
+        .unwrap();
+        let state = cx.new(|cx| AppState::new(init, cx));
+        let controller = cx.new(|cx| ActivityController::new(state.clone(), cx));
+        let announcements = cx.new(|cx| ActivityAnnouncements::new(&controller, cx));
+        let announces = Arc::new(AtomicUsize::new(0));
+        let announces_clone = announces.clone();
+        let _sub = cx.update(|cx| {
+            cx.observe(&announcements, move |_, _| {
+                announces_clone.fetch_add(1, Ordering::Release);
+            })
+        });
+        let feed = state.read_with(cx, |s, _| s.activity().clone());
+
+        let running_item = |fraction: f64, words: &str| ActivityItem {
+            id: "j-running".into(),
+            kind: ActivityKind::ModelDownload,
+            label: "Downloading speech models".into(),
+            meeting: None,
+            target: None,
+            state: ActivityState::Running,
+            confirmation: None,
+            progress: ActivityProgress {
+                fraction: Some(fraction),
+                words: words.into(),
+            },
+            started_at: broscribe_core::schema::now(),
+            failure_attempt: None,
+            needs_model: false,
+            holds_only_copy: false,
+            actions: Vec::new(),
+            expires_at: None,
+            related_meetings: Vec::new(),
+            import_path: None,
+            session_id: None,
+            missing_model_id: None,
+            copy_meta: None,
+        };
+        let missing_model_item = ActivityItem {
+            id: "j-missing-model".into(),
+            kind: ActivityKind::Transcription,
+            label: "Transcription failed".into(),
+            meeting: None,
+            target: None,
+            state: ActivityState::Failed,
+            confirmation: None,
+            progress: ActivityProgress {
+                fraction: None,
+                words: "Failed".into(),
+            },
+            started_at: broscribe_core::schema::now(),
+            failure_attempt: Some("attempt:1".into()),
+            needs_model: true,
+            holds_only_copy: false,
+            actions: vec![ActivityAction::app(ActivityVerb::Retry)],
+            expires_at: None,
+            related_meetings: Vec::new(),
+            import_path: None,
+            session_id: None,
+            missing_model_id: Some("whisper-large-v3".into()),
+            copy_meta: None,
+        };
+
+        feed.update(cx, |feed, cx| {
+            feed.set_local_items(
+                "p3b-ann",
+                vec![
+                    running_item(0.2, "20% downloaded"),
+                    missing_model_item.clone(),
+                ],
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        let after_initial = announces.load(Ordering::Acquire);
+        assert!(after_initial > 0);
+
+        // Progress percentage tick must NOT re-notify ActivityAnnouncements.
+        feed.update(cx, |feed, cx| {
+            feed.set_local_items(
+                "p3b-ann",
+                vec![
+                    running_item(0.8, "80% downloaded"),
+                    missing_model_item.clone(),
+                ],
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            announces.load(Ordering::Acquire),
+            after_initial,
+            "progress ticks must not re-announce"
+        );
+
+        // Lazy ModelDisplayNames resolution must NOT re-notify ActivityAnnouncements.
+        state.update(cx, |s, cx| {
+            s.set_model_display_name_for_tests("whisper-large-v3", "Whisper Large v3", cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            announces.load(Ordering::Acquire),
+            after_initial,
+            "lazy model display name resolution must not re-announce"
+        );
+
+        // Cached keys stay locale-independent and format into any locale on render.
+        announcements.read_with(cx, |ann, _| {
+            assert_eq!(ann.last.len(), 2);
+            let (_, _, failed_key) = ann
+                .last
+                .iter()
+                .find(|(id, _, _)| id == "j-missing-model")
+                .unwrap();
+            let en = render::format_announcement(failed_key, i18n::Locale::EnUs);
+            let pt = render::format_announcement(failed_key, i18n::Locale::PtBr);
+            let fr = render::format_announcement(failed_key, i18n::Locale::FrFr);
+            assert_eq!(en, "Transcription failed.");
+            assert_eq!(pt, "Transcription failed.");
+            assert_eq!(fr, "Transcription failed.");
         });
     }
 }

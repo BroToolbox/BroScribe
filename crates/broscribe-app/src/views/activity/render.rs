@@ -1,25 +1,31 @@
-//! Activity trigger, accessible progress rows and their permitted actions.
+//! D31 Activity page layout, SHL-F85 worker banner, accessible announcements and row actions.
 
-use crate::ui::kit::Button;
+use std::path::Path;
+
 use broscribe_core::activity::{
     ActivityConfirmation, ActivityItem, ActivityKind, ActivityState, ActivityVerb,
 };
+use chrono::{DateTime, FixedOffset};
 use gpui::component::button::ButtonVariants as _;
 use gpui::component::{ActiveTheme as _, Sizable as _};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, Context, Div, ElementId, InteractiveElement as _, IntoElement, ParentElement,
-    Role, StatefulInteractiveElement as _, Styled, div,
+    AnyElement, App, Context, Div, ElementId, FontWeight, InteractiveElement as _, IntoElement,
+    ParentElement, Role, StatefulInteractiveElement as _, Styled, div, rems,
 };
 
+use crate::i18n::{self, Key, Locale, PluralKey};
 use crate::jobs::activity::CommandStatus;
+use crate::jobs::{WorkerNotice, WorkerState};
+use crate::ui::kit::Button;
 use crate::ui::type_scale::{TextRole, TextRoleExt as _, tabular};
-use crate::ui::{heading, kit, text_line};
+use crate::ui::{brand, format, icons, kit, text_line};
 
 use super::actions::Operation;
-use super::model::{self, Row};
-use super::{ActivityToolbar, CleanupDismissKind};
+use super::model::{self, ActivityGroup, ActivitySummary, ButtonIdKind, Row};
+use super::{ActivityController, CleanupDismissKind, CopiedTarget};
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ActivityCounts {
     pub failed: usize,
@@ -29,6 +35,7 @@ pub struct ActivityCounts {
     pub waiting: usize,
 }
 
+#[cfg(test)]
 impl ActivityCounts {
     pub(super) fn from_items<'a>(items: impl IntoIterator<Item = &'a ActivityItem>) -> Self {
         let mut counts = Self::default();
@@ -65,14 +72,16 @@ pub(super) fn is_confirmation(item: &ActivityItem) -> bool {
     item.confirmation.is_some()
 }
 
-pub(crate) fn summary_text_in(counts: ActivityCounts, locale: crate::i18n::Locale) -> String {
-    use crate::i18n::{self, PluralKey};
+/// Shared localized summary subtitle used by BOTH `ActivityPage` (`activity-counts`)
+/// and `SidebarActivity` (label & tooltip).
+pub(crate) fn summary_text_in(summary: ActivitySummary, locale: Locale) -> String {
     [
-        (counts.running, PluralKey::NavActivityRunning),
-        (counts.waiting, PluralKey::NavActivityWaiting),
-        (counts.confirmations, PluralKey::NavActivityConfirmation),
-        (counts.failed, PluralKey::NavActivityFailed),
-        (counts.partial, PluralKey::NavActivityAttention),
+        (summary.needs_you_count, PluralKey::ActivitySummaryNeedsYou),
+        (
+            summary.in_progress_count,
+            PluralKey::ActivitySummaryInProgress,
+        ),
+        (summary.queued_count, PluralKey::ActivitySummaryQueued),
     ]
     .into_iter()
     .filter(|(count, _)| *count != 0)
@@ -87,22 +96,149 @@ pub(super) enum AnnouncementKind {
     Status,
 }
 
-pub(super) fn announcement_row(row: &Row) -> Option<(String, AnnouncementKind, String)> {
-    let item = &row.item;
-    let (kind, words) = match item.state {
-        ActivityState::Failed => (AnnouncementKind::Alert, failure_words(item)),
-        ActivityState::DoneWithProblems => (AnnouncementKind::Status, item.label.clone()),
-        ActivityState::Running => (AnnouncementKind::Status, row.announcement.clone()),
-        ActivityState::Queued if is_confirmation(item) => {
-            (AnnouncementKind::Status, pending_removal_words(item))
-        }
-        _ => return None,
-    };
-    Some((item.id.clone(), kind, words))
+/// Locale-independent announcement key cached by [`super::ActivityAnnouncements`].
+/// Progress percentage ticks and lazy `ModelDisplayNames` resolution leave this
+/// key unchanged so they never re-announce.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum AnnouncementKey {
+    Failed {
+        is_cleanup: bool,
+        label: String,
+        subject: Option<String>,
+        detail: String,
+    },
+    DoneWithProblems {
+        label: String,
+    },
+    Running {
+        label: String,
+        detail: Option<String>,
+    },
+    Confirmation {
+        label: String,
+        subject: Option<String>,
+        detail: String,
+    },
 }
 
-pub(super) fn announcement_rows(rows: &[Row]) -> Vec<(String, AnnouncementKind, String)> {
-    rows.iter().filter_map(announcement_row).collect()
+pub(super) fn announcement_key(row: &Row) -> Option<(String, AnnouncementKind, AnnouncementKey)> {
+    let item = &row.item;
+    let (kind, key) = match item.state {
+        ActivityState::Failed => {
+            let is_cleanup = item.id.starts_with(model::CLEANUP_ROW);
+            let subject = if is_cleanup {
+                item.meeting.as_ref().map(|meeting| meeting.title.clone())
+            } else {
+                item.meeting
+                    .as_ref()
+                    .map(|meeting| meeting.title.clone())
+                    .or_else(|| item.target.clone())
+            };
+            (
+                AnnouncementKind::Alert,
+                AnnouncementKey::Failed {
+                    is_cleanup,
+                    label: item.label.clone(),
+                    subject,
+                    detail: row.announcement_failure_words.clone(),
+                },
+            )
+        }
+        ActivityState::DoneWithProblems => (
+            AnnouncementKind::Status,
+            AnnouncementKey::DoneWithProblems {
+                label: item.label.clone(),
+            },
+        ),
+        ActivityState::Running => (
+            AnnouncementKind::Status,
+            AnnouncementKey::Running {
+                label: item.label.clone(),
+                detail: row.announcement_detail.clone(),
+            },
+        ),
+        ActivityState::Queued if is_confirmation(item) => (
+            AnnouncementKind::Status,
+            AnnouncementKey::Confirmation {
+                label: item.label.clone(),
+                subject: item.meeting.as_ref().map(|meeting| meeting.title.clone()),
+                detail: item.progress.words.clone(),
+            },
+        ),
+        _ => return None,
+    };
+    Some((item.id.clone(), kind, key))
+}
+
+pub(super) fn announcement_keys(rows: &[Row]) -> Vec<(String, AnnouncementKind, AnnouncementKey)> {
+    rows.iter().filter_map(announcement_key).collect()
+}
+
+pub(super) fn format_announcement(key: &AnnouncementKey, locale: Locale) -> String {
+    match key {
+        AnnouncementKey::Failed {
+            is_cleanup,
+            label,
+            subject,
+            detail,
+        } => {
+            if *is_cleanup {
+                return format_subject_detail(label, subject.as_deref(), detail, locale);
+            }
+            if detail.is_empty() || detail == i18n::t_in(Locale::EnUs, Key::ActivityBadgeFailed) {
+                match subject.as_deref() {
+                    Some(subject) => i18n::fmt_in(
+                        locale,
+                        Key::ActivityAnnouncementFailedSubject,
+                        &[("label", label), ("subject", subject)],
+                    ),
+                    None => i18n::fmt_in(
+                        locale,
+                        Key::ActivityAnnouncementFailedPlain,
+                        &[("label", label)],
+                    ),
+                }
+            } else if model::is_self_contained_failure_words(label, detail) {
+                detail.clone()
+            } else {
+                format_subject_detail(label, subject.as_deref(), detail, locale)
+            }
+        }
+        AnnouncementKey::DoneWithProblems { label } => label.clone(),
+        AnnouncementKey::Running { label, detail } => match detail.as_deref() {
+            Some(detail) if !detail.is_empty() => i18n::fmt_in(
+                locale,
+                Key::ActivityAnnouncementRunningDetail,
+                &[("label", label), ("detail", detail)],
+            ),
+            _ => label.clone(),
+        },
+        AnnouncementKey::Confirmation {
+            label,
+            subject,
+            detail,
+        } => format_subject_detail(label, subject.as_deref(), detail, locale),
+    }
+}
+
+fn format_subject_detail(
+    label: &str,
+    subject: Option<&str>,
+    detail: &str,
+    locale: Locale,
+) -> String {
+    match subject {
+        Some(subject) => i18n::fmt_in(
+            locale,
+            Key::ActivityAnnouncementFailedSubjectDetail,
+            &[("label", label), ("subject", subject), ("detail", detail)],
+        ),
+        None => i18n::fmt_in(
+            locale,
+            Key::ActivityAnnouncementFailedPlainDetail,
+            &[("label", label), ("detail", detail)],
+        ),
+    }
 }
 
 pub(super) fn foreign_removal_needs_attention(item: &ActivityItem) -> bool {
@@ -117,39 +253,13 @@ pub(super) fn foreign_removal_needs_attention(item: &ActivityItem) -> bool {
             .any(|action| action.verb == ActivityVerb::Retry)
 }
 
-fn failure_words(item: &ActivityItem) -> String {
-    // A pending removal says what needs attention and of which meeting
-    // before its reason, so two of them never sound alike (R20C-4).
-    if item.id.starts_with(model::CLEANUP_ROW) {
-        return pending_removal_words(item);
-    }
-    let subject = item
-        .meeting
-        .as_ref()
-        .map(|meeting| meeting.title.as_str())
-        .or(item.target.as_deref());
-    if item.progress.words == "Failed" {
-        match subject {
-            Some(subject) => format!("{}: {subject}.", item.label),
-            None => format!("{}.", item.label),
-        }
-    } else if item.progress.words.starts_with(&item.label)
-        || item.progress.words.starts_with("Couldn't")
-    {
-        item.progress.words.clone()
-    } else {
-        match subject {
-            Some(subject) => format!("{}: {subject}. {}", item.label, item.progress.words),
-            None => format!("{}. {}", item.label, item.progress.words),
-        }
-    }
-}
-
 pub(crate) fn pending_removal_words(item: &ActivityItem) -> String {
-    match &item.meeting {
-        Some(meeting) => format!("{}: {}. {}", item.label, meeting.title, item.progress.words),
-        None => format!("{}. {}", item.label, item.progress.words),
-    }
+    format_subject_detail(
+        &item.label,
+        item.meeting.as_ref().map(|meeting| meeting.title.as_str()),
+        &item.progress.words,
+        Locale::EnUs,
+    )
 }
 
 pub(crate) fn pending_removal_title(item: &ActivityItem, target_name: Option<&str>) -> String {
@@ -175,42 +285,16 @@ pub(crate) fn cleanup_dismiss_kind(item: &ActivityItem) -> CleanupDismissKind {
 }
 
 pub(super) fn render_page(
-    view: &ActivityToolbar,
+    view: &ActivityController,
     rows: &[Row],
-    cx: &Context<ActivityToolbar>,
+    cx: &Context<ActivityController>,
 ) -> AnyElement {
-    let summary = ActivityCounts::from_rows(rows);
-    let counts = summary_text_in(summary, crate::i18n::locale(cx));
-    let header = div()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .gap(kit::SPACE_2)
-        .child(
-            heading(
-                "activity-heading",
-                crate::i18n::t(crate::i18n::Key::NavActivity, cx),
-            )
-            .text_role(TextRole::Title),
-        )
-        .when(!counts.is_empty(), |header| {
-            header.child(
-                text_line("activity-counts", Role::Label, counts)
-                    .text_role(TextRole::Caption)
-                    .text_color(cx.theme().muted_foreground),
-            )
-        });
-    let body = add_feedback_and_jobs(
-        div()
-            .p(kit::SPACE_6)
-            .flex()
-            .flex_col()
-            .gap(kit::SPACE_4)
-            .child(header),
-        view,
-        rows,
-        cx,
-    );
+    let locale = i18n::locale(cx);
+    let worker = &view.state.read(cx).jobs().worker;
+    let summary = ActivitySummary::from_items(rows.iter().map(|r| &r.item), worker);
+    let counts = summary_text_in(summary, locale);
+
+    let body = build_page_body(view, rows, summary, counts, locale, cx);
     let scroll = view.page_scroll.clone();
     div()
         .size_full()
@@ -236,198 +320,655 @@ pub(super) fn render_page(
         .into_any_element()
 }
 
-fn add_feedback_and_jobs(
-    mut container: Div,
-    view: &ActivityToolbar,
+fn build_page_body(
+    view: &ActivityController,
     rows: &[Row],
-    cx: &Context<ActivityToolbar>,
+    summary: ActivitySummary,
+    counts: String,
+    locale: Locale,
+    cx: &Context<ActivityController>,
 ) -> Div {
-    container = container
-        .when_some(view.feedback.as_ref(), |panel, (kind, words)| {
-            panel.child(kit::status_without_wait_clock(
-                "activity-feedback",
-                *kind,
-                words.clone(),
-                cx,
-            ))
-        })
-        .when_some(view.feedback_details.clone(), |panel, details| {
-            panel.child(kit::text_action(
-                "activity-feedback-copy",
-                "Copy details",
-                cx,
-                move |_, _, cx| {
-                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(details.clone()));
-                },
-            ))
-        });
-    if rows.is_empty() {
-        container = container.child(meta(
-            "activity-empty",
-            "No background jobs or requests right now.".into(),
-            cx,
-        ));
-    } else {
+    let mut container = div().w_full().min_w_0().flex().flex_col();
+
+    // Subtitle bar (MainWindow already renders the localized "Activity" H1 toolbar title).
+    let has_counts = !counts.is_empty();
+    if has_counts {
         container = container.child(
-            div()
-                .id("activity-jobs")
-                .role(Role::List)
-                .aria_label("Background jobs")
-                .flex()
-                .flex_col()
-                .children(
-                    rows.iter()
-                        .enumerate()
-                        .map(|(index, row)| kit::focus_target(job_row(view, row, index != 0, cx))),
-                ),
+            div().px(kit::SPACE_6).py(kit::SPACE_3).child(
+                tabular(text_line("activity-counts", Role::Label, counts))
+                    .text_role(TextRole::Caption)
+                    .text_color(cx.theme().muted_foreground),
+            ),
         );
     }
-    container.child(
-        div()
-            .border_t_1()
-            .border_color(cx.theme().border)
-            .pt(kit::SPACE_2)
-            .child(meta(
-                "activity-finished-note",
-                "Finished jobs leave this list.".into(),
+
+    // Transient action feedback strip + copied status live announcement (K43).
+    let has_feedback = view.feedback.is_some() || view.feedback_details.is_some();
+    if has_feedback {
+        container = container.child(
+            div()
+                .px(kit::SPACE_6)
+                .when(!has_counts, |el| el.pt(kit::SPACE_3))
+                .pb(kit::SPACE_3)
+                .flex()
+                .flex_col()
+                .gap(kit::SPACE_2)
+                .when_some(view.feedback.as_ref(), |panel, (kind, words)| {
+                    panel.child(kit::status_without_wait_clock(
+                        "activity-feedback",
+                        *kind,
+                        words.clone(),
+                        cx,
+                    ))
+                })
+                .when_some(view.feedback_details.clone(), |panel, details| {
+                    let is_copied = view.copied_target == Some(CopiedTarget::Feedback);
+                    let label = if is_copied {
+                        i18n::t_in(locale, Key::ActivityCopied)
+                    } else {
+                        i18n::t_in(locale, Key::CommonCopyDetails)
+                    };
+                    panel.child(kit::text_action(
+                        "activity-feedback-copy",
+                        label,
+                        cx,
+                        move |controller: &mut ActivityController, _, cx| {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(details.clone()));
+                            controller.mark_copied(CopiedTarget::Feedback, cx);
+                        },
+                    ))
+                }),
+        );
+    }
+
+    if view.copied_target.is_some() {
+        container = container.child(
+            div()
+                .id("activity-copied-status")
+                .absolute()
+                .size_0()
+                .child(text_line(
+                    "activity-copied-live",
+                    Role::Status,
+                    i18n::t_in(locale, Key::ActivityDetailsCopied),
+                )),
+        );
+    }
+
+    // SHL-F85: `Restarting` renders above groups on Activity ONLY (static Attention, no spinner, uncounted).
+    if let Some(notice @ WorkerNotice::Restarting { .. }) = view.events.worker_notice.as_ref() {
+        container = container.child(
+            div()
+                .px(kit::SPACE_6)
+                .when(!has_counts && !has_feedback, |el| el.pt(kit::SPACE_3))
+                .pb(kit::SPACE_3)
+                .child(render_worker_banner(view, notice, locale, cx)),
+        );
+    }
+
+    let unavailable_notice = match view.events.worker_notice.as_ref() {
+        Some(notice @ WorkerNotice::Unavailable { .. }) => Some(notice),
+        _ => None,
+    };
+
+    if rows.is_empty() && unavailable_notice.is_none() {
+        return container.child(render_empty_state(locale, cx));
+    }
+
+    // Partition rows into the 4 D31 priority groups.
+    let mut needs_you: Vec<&Row> = Vec::new();
+    let mut in_progress: Vec<&Row> = Vec::new();
+    let mut queued: Vec<&Row> = Vec::new();
+    let mut done_today: Vec<&Row> = Vec::new();
+    for row in rows {
+        match ActivityGroup::of(&row.item) {
+            ActivityGroup::NeedsYou => needs_you.push(row),
+            ActivityGroup::InProgress => in_progress.push(row),
+            ActivityGroup::Queued => queued.push(row),
+            ActivityGroup::DoneToday => done_today.push(row),
+        }
+    }
+
+    let mut groups = div()
+        .id("activity-jobs")
+        .role(Role::List)
+        .aria_label(i18n::t_in(locale, Key::ActivityListAria))
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col();
+
+    if !needs_you.is_empty() || unavailable_notice.is_some() {
+        let count = summary.needs_you_count;
+        groups = groups.child(group_band_header(
+            ActivityGroup::NeedsYou,
+            i18n::t_in(locale, Key::ActivityGroupNeedsYou),
+            count,
+            cx,
+        ));
+        if let Some(notice) = unavailable_notice {
+            groups = groups.child(
+                div()
+                    .px(kit::SPACE_6)
+                    .py(kit::SPACE_3)
+                    .child(render_worker_banner(view, notice, locale, cx)),
+            );
+        }
+        let divided_first = unavailable_notice.is_some();
+        for (idx, row) in needs_you.iter().enumerate() {
+            groups = groups.child(kit::focus_target(job_row(
+                view,
+                row,
+                divided_first || idx != 0,
+                locale,
                 cx,
-            )),
-    )
+            )));
+        }
+    }
+
+    for (group, heading_key, group_rows) in [
+        (
+            ActivityGroup::InProgress,
+            Key::ActivityGroupInProgress,
+            in_progress,
+        ),
+        (ActivityGroup::Queued, Key::ActivityGroupQueued, queued),
+        (
+            ActivityGroup::DoneToday,
+            Key::ActivityGroupDoneToday,
+            done_today,
+        ),
+    ] {
+        if group_rows.is_empty() {
+            continue;
+        }
+        groups = groups.child(group_band_header(
+            group,
+            i18n::t_in(locale, heading_key),
+            group_rows.len(),
+            cx,
+        ));
+        for (idx, row) in group_rows.iter().enumerate() {
+            groups = groups.child(kit::focus_target(job_row(view, row, idx != 0, locale, cx)));
+        }
+    }
+
+    container.child(groups)
+}
+
+fn group_band_header(
+    group: ActivityGroup,
+    title: &'static str,
+    count: usize,
+    cx: &App,
+) -> impl IntoElement {
+    let id = model::group_band_id(group);
+    let theme = cx.theme();
+    let surface = brand::brand(cx).surface_inset;
+    div()
+        .id(id)
+        .w_full()
+        .px(kit::SPACE_6)
+        .py(kit::SPACE_2)
+        .bg(surface)
+        .border_t_1()
+        .border_b_1()
+        .border_color(theme.border)
+        .flex()
+        .items_center()
+        .gap(kit::SPACE_2)
+        .child(
+            div()
+                .id(format!("{id}-title"))
+                .role(Role::Heading)
+                .aria_level(2)
+                .aria_label(format!("{title} {count}"))
+                .text_role(TextRole::Caption)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.foreground)
+                .child(title),
+        )
+        .child(
+            tabular(div())
+                .text_role(TextRole::Caption)
+                .text_color(theme.muted_foreground)
+                .child(count.to_string()),
+        )
+}
+
+fn render_empty_state(locale: Locale, cx: &App) -> impl IntoElement {
+    let theme = cx.theme();
+    div()
+        .px(kit::SPACE_6)
+        .py(kit::SPACE_8)
+        .flex()
+        .flex_col()
+        .gap(kit::SPACE_1)
+        .child(
+            text_line(
+                "activity-empty",
+                Role::Label,
+                i18n::t_in(locale, Key::ActivityEmptyTitle),
+            )
+            .text_role(TextRole::Label)
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(theme.foreground),
+        )
+        .child(
+            text_line(
+                "activity-empty-body",
+                Role::Label,
+                i18n::t_in(locale, Key::ActivityEmptyBody),
+            )
+            .text_role(TextRole::Caption)
+            .whitespace_normal()
+            .text_color(theme.muted_foreground)
+            .max_w(rems(34.)),
+        )
+}
+
+fn render_worker_banner(
+    view: &ActivityController,
+    notice: &WorkerNotice,
+    locale: Locale,
+    cx: &Context<ActivityController>,
+) -> AnyElement {
+    let (kind, role, text, retry) = match notice {
+        WorkerNotice::Restarting { attempt } => {
+            let attempt = attempt.to_string();
+            (
+                kit::StatusKind::Attention,
+                Role::Status,
+                i18n::fmt_in(locale, Key::ShellJobsRestarting, &[("attempt", &attempt)]),
+                false,
+            )
+        }
+        WorkerNotice::Unavailable { crashes } => (
+            kit::StatusKind::Failed,
+            Role::Alert,
+            match crashes {
+                Some(crashes) => i18n::plural_in(
+                    locale,
+                    PluralKey::ShellJobsUnavailableCrashes,
+                    u64::from(*crashes),
+                ),
+                None => i18n::t_in(locale, Key::ShellJobsUnavailableCli).to_owned(),
+            },
+            true,
+        ),
+    };
+    let is_copied = view.copied_target == Some(CopiedTarget::Worker);
+    let copy_label = if is_copied {
+        i18n::t_in(locale, Key::ActivityCopied)
+    } else {
+        i18n::t_in(locale, Key::CommonCopyDetails)
+    };
+    kit::banner("jobs-worker", kind, role, text, cx)
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(kit::SPACE_2)
+                .when(retry, |actions| {
+                    actions.child(kit::primary(
+                        Button::new("jobs-worker-retry")
+                            .label(i18n::t_in(locale, Key::CommonTryAgain))
+                            .small()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.update(cx, |state, cx| state.kick_jobs(cx));
+                            })),
+                        false,
+                        cx,
+                    ))
+                })
+                .when(!retry, |actions| {
+                    actions.child(
+                        Button::new("jobs-worker-diagnostics")
+                            .label(i18n::t_in(locale, Key::CommonDiagnostics))
+                            .small()
+                            .ghost()
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(Box::new(crate::menu::ShowAbout), cx)
+                            }),
+                    )
+                })
+                .child(
+                    Button::new("jobs-worker-copy")
+                        .label(copy_label)
+                        .small()
+                        .ghost()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let detail = {
+                                let jobs = this.state.read(cx).jobs();
+                                match &jobs.worker {
+                                    WorkerState::Unavailable { detail, .. } => Some(detail.clone()),
+                                    _ => jobs.last_crash.clone(),
+                                }
+                            };
+                            if let Some(detail) = detail {
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(detail));
+                                this.mark_copied(CopiedTarget::Worker, cx);
+                            }
+                        })),
+                ),
+        )
+        .into_any_element()
+}
+
+fn row_icon(item: &ActivityItem) -> gpui::assets::IconName {
+    match item.kind {
+        ActivityKind::Transcription | ActivityKind::PlaybackPreparation => icons::AUDIO_LINES,
+        ActivityKind::Import => icons::IMPORT,
+        ActivityKind::Summary | ActivityKind::Template => icons::STICKY_NOTE,
+        ActivityKind::ModelDownload => icons::DOWNLOAD,
+        ActivityKind::SpeakerRecheck | ActivityKind::VoiceLearning => icons::PEOPLE,
+        ActivityKind::SearchRefresh => icons::SEARCH,
+        ActivityKind::Other => icons::ACTIVITY,
+    }
+}
+
+fn row_icon_colour(item: &ActivityItem, cx: &App) -> gpui::Hsla {
+    let theme = cx.theme();
+    let colours = brand::brand(cx);
+    match item.state {
+        ActivityState::Failed if foreign_removal_needs_attention(item) => theme.warning,
+        ActivityState::Failed => theme.danger,
+        ActivityState::DoneWithProblems => theme.warning,
+        ActivityState::Queued if is_confirmation(item) => theme.warning,
+        ActivityState::DoneRecently => colours.success,
+        ActivityState::Running | ActivityState::Queued | ActivityState::Stopped => {
+            theme.muted_foreground
+        }
+    }
+}
+
+fn row_status_badge(item: &ActivityItem, locale: Locale) -> Option<(kit::BadgeTone, &'static str)> {
+    match item.state {
+        ActivityState::Failed if foreign_removal_needs_attention(item) => Some((
+            kit::BadgeTone::Attention,
+            i18n::t_in(locale, Key::ActivityBadgeAttention),
+        )),
+        ActivityState::Failed => Some((
+            kit::BadgeTone::Failed,
+            i18n::t_in(locale, Key::ActivityBadgeFailed),
+        )),
+        ActivityState::DoneWithProblems => Some((
+            kit::BadgeTone::Attention,
+            i18n::t_in(locale, Key::ActivityBadgeAttention),
+        )),
+        ActivityState::Queued if is_confirmation(item) => Some((
+            kit::BadgeTone::Attention,
+            i18n::t_in(locale, Key::ActivityBadgeConfirm),
+        )),
+        _ => None,
+    }
+}
+
+fn row_status_words(item: &ActivityItem, locale: Locale) -> &'static str {
+    match item.state {
+        ActivityState::Failed if foreign_removal_needs_attention(item) => {
+            i18n::t_in(locale, Key::ActivityBadgeAttention)
+        }
+        ActivityState::Failed => i18n::t_in(locale, Key::ActivityBadgeFailed),
+        ActivityState::DoneWithProblems => i18n::t_in(locale, Key::ActivityBadgeAttention),
+        ActivityState::Queued if is_confirmation(item) => {
+            i18n::t_in(locale, Key::ActivityBadgeConfirm)
+        }
+        ActivityState::Running => i18n::t_in(locale, Key::ActivityBadgeInProgress),
+        ActivityState::Queued => i18n::t_in(locale, Key::ActivityBadgeQueued),
+        ActivityState::DoneRecently => i18n::t_in(locale, Key::ActivityBadgeDone),
+        ActivityState::Stopped => i18n::t_in(locale, Key::ActivityBadgeStopped),
+    }
+}
+
+fn queued_subtitle(row: &Row, locale: Locale) -> String {
+    let item = &row.item;
+    if item.state == ActivityState::Queued
+        && !is_confirmation(item)
+        && let Some(ahead) = row.tasks_ahead
+        && model::is_generic_queued_words(&item.progress.words)
+    {
+        return if ahead == 0 {
+            i18n::t_in(locale, Key::ActivityQueuedNext).to_owned()
+        } else {
+            i18n::plural_in(locale, PluralKey::ActivityQueuedAhead, ahead as u64)
+        };
+    }
+    item.progress.words.clone()
 }
 
 fn job_row(
-    view: &ActivityToolbar,
+    view: &ActivityController,
     row: &Row,
     divided: bool,
-    cx: &Context<ActivityToolbar>,
+    locale: Locale,
+    cx: &Context<ActivityController>,
 ) -> impl IntoElement {
     let item = &row.item;
     let failed = item.state == ActivityState::Failed;
     let title = item.label.clone();
     let command = view.state.read(cx).activity().read(cx).command_status(item);
     let request = match command {
-        Some(CommandStatus::Sending) => Some("Sending request…"),
-        Some(CommandStatus::AwaitingRefresh) => Some("Waiting for the job status to update…"),
+        Some(CommandStatus::Sending) => Some(i18n::t_in(locale, Key::ActivityRequestSending)),
+        Some(CommandStatus::AwaitingRefresh) => {
+            Some(i18n::t_in(locale, Key::ActivityRequestAwaiting))
+        }
         None => None,
     };
-    let selector = format!("activity-row-{}", item.id);
-    let actions = buttons(view, row, command, cx);
+    let row_id = item.id.clone();
+    let actions = buttons(view, row, command, locale, cx);
+    let badge = row_status_badge(item, locale);
+    let time_text = (item.started_at != DateTime::<FixedOffset>::default())
+        .then(|| format::local_time_in(locale, &item.started_at));
+    let progress_words = queued_subtitle(row, locale);
+    let progress_aria = i18n::fmt_in(locale, Key::ActivityProgressAria, &[("title", &title)]);
+
+    let base_aria_title = if item.id.starts_with(super::model::CLEANUP_ROW) {
+        pending_removal_title(item, row.cleanup_target_name.as_deref())
+    } else {
+        title.clone()
+    };
+    let row_aria = i18n::fmt_in(
+        locale,
+        Key::ActivityRowA11yWithStatus,
+        &[
+            ("title", &base_aria_title),
+            ("status", row_status_words(item, locale)),
+        ],
+    );
+
+    let header_line = div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap(kit::SPACE_2)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(kit::SPACE_2)
+                .child(
+                    text_line("job-title", Role::Label, title)
+                        .text_role(TextRole::Label)
+                        .font_weight(FontWeight::SEMIBOLD),
+                )
+                .when_some(badge, |line, (tone, words)| {
+                    line.child(kit::badge(tone, words, cx))
+                }),
+        )
+        .when_some(time_text, |line, time| {
+            line.child(
+                tabular(div())
+                    .flex_none()
+                    .text_role(TextRole::Caption)
+                    .text_color(cx.theme().muted_foreground)
+                    .child(time),
+            )
+        });
+
     let details = div()
         .flex()
         .flex_col()
         .flex_1()
-        .flex_basis(gpui::rems(12.))
         .min_w_0()
-        .gap(kit::SPACE_HALF)
-        .child(
-            text_line("job-title", Role::Label, title.clone())
-                .text_role(TextRole::Label)
-                .font_weight(gpui::FontWeight::SEMIBOLD),
-        )
-        .when_some(item.meeting.as_ref(), |row, meeting| {
-            row.child(meta("job-meeting", meeting.title.clone(), cx))
+        .gap(kit::SPACE_1)
+        .child(header_line)
+        .when_some(item.meeting.as_ref(), |col, meeting| {
+            col.child(
+                text_line("job-meeting", Role::Label, meeting.title.clone())
+                    .text_role(TextRole::Caption)
+                    .whitespace_normal()
+                    .text_color(cx.theme().muted_foreground),
+            )
         })
-        .when(item.meeting.is_none(), |row| {
-            row.when_some(item.target.as_ref(), |row, target| {
-                row.child(meta("job-target", target.clone(), cx))
+        .when(item.meeting.is_none(), |col| {
+            col.when_some(item.target.as_ref(), |col, target| {
+                col.child(
+                    text_line("job-target", Role::Label, target.clone())
+                        .text_role(TextRole::Caption)
+                        .whitespace_normal()
+                        .text_color(cx.theme().muted_foreground),
+                )
             })
         })
-        .when_some(row.detail.as_ref(), |row, detail| {
-            row.child(meta("job-detail", detail.clone(), cx))
+        .when_some(row.detail.as_ref(), |col, detail| {
+            col.child(
+                text_line("job-detail", Role::Label, detail.clone())
+                    .text_role(TextRole::Caption)
+                    .whitespace_normal()
+                    .text_color(cx.theme().muted_foreground),
+            )
         })
-        .when(!failed, |row| {
-            row.child(tabular(meta(
-                "job-progress-words",
-                item.progress.words.clone(),
-                cx,
-            )))
-            .when_some(
+        .when(!failed && !progress_words.is_empty(), |col| {
+            col.child(
+                tabular(text_line("job-progress-words", Role::Label, progress_words))
+                    .text_role(TextRole::Caption)
+                    .whitespace_normal()
+                    .text_color(cx.theme().muted_foreground),
+            )
+        })
+        .when(!failed, |col| {
+            col.when_some(
                 item.progress.fraction.filter(|f| f.is_finite()),
-                |row, fraction| {
-                    row.child(kit::progress(
-                        "job-progress",
-                        format!("{title} progress"),
-                        fraction.clamp(0., 1.) as f32,
+                |col, fraction| {
+                    col.child(div().w_full().max_w(rems(22.5)).pt(kit::SPACE_HALF).child(
+                        kit::progress("job-progress", progress_aria, fraction.clamp(0., 1.) as f32),
                     ))
                 },
             )
         })
-        .when_some(request, |row, request| {
-            row.child(meta("job-request", request.into(), cx))
-        });
-    div()
-        .id(format!("activity-job-{}", item.id))
-        .debug_selector(move || selector.clone())
-        .role(Role::ListItem)
-        .aria_label(if item.id.starts_with(super::model::CLEANUP_ROW) {
-            pending_removal_title(item, row.cleanup_target_name.as_deref())
-        } else {
-            title
-        })
-        .flex()
-        .flex_wrap()
-        .items_start()
-        .gap(kit::SPACE_2)
-        .pb(kit::SPACE_3)
-        .when(divided, |row| {
-            row.pt(kit::SPACE_3)
-                .border_t_1()
-                .border_color(cx.theme().border)
-        })
-        .child(details)
-        .when(!actions.is_empty(), |row| {
-            row.child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap(kit::SPACE_1)
-                    .children(actions.into_iter().map(kit::focus_target)),
+        .when(failed && !item.progress.words.is_empty(), |col| {
+            col.child(
+                text_line("job-failure", Role::Label, item.progress.words.clone())
+                    .text_role(TextRole::Caption)
+                    .whitespace_normal()
+                    .text_color(cx.theme().muted_foreground),
             )
         })
-        .when(failed, |row| {
-            row.child(div().w_full().child(kit::status_line_role(
-                "job-failure",
-                if foreign_removal_needs_attention(item) {
-                    kit::StatusKind::Attention
-                } else {
-                    kit::StatusKind::Failed
-                },
-                Role::Label,
-                item.progress.words.clone(),
-                cx,
-            )))
+        .when_some(request, |col, request| {
+            col.child(
+                text_line("job-request", Role::Label, request)
+                    .text_role(TextRole::Caption)
+                    .whitespace_normal()
+                    .text_color(cx.theme().muted_foreground),
+            )
         })
+        .when(!actions.is_empty(), |col| {
+            col.child(
+                div()
+                    .pt(kit::SPACE_1)
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(kit::SPACE_2)
+                    .children(actions.into_iter().map(kit::focus_target)),
+            )
+        });
+
+    div()
+        .id(format!("activity-job-{}", item.id))
+        .debug_selector(move || format!("activity-row-{row_id}"))
+        .role(Role::ListItem)
+        .aria_label(row_aria)
+        .w_full()
+        .min_w_0()
+        .px(kit::SPACE_6)
+        .py(kit::SPACE_4)
+        .flex()
+        .items_start()
+        .gap(kit::SPACE_3)
+        .when(divided, |el| {
+            el.border_t_1().border_color(cx.theme().border)
+        })
+        .child(
+            div()
+                .flex_none()
+                .pt(kit::SPACE_HALF)
+                .child(icons::icon(row_icon(item)).text_color(row_icon_colour(item, cx))),
+        )
+        .child(details)
 }
 
-fn meta(id: &'static str, words: String, cx: &App) -> impl IntoElement + Styled {
-    text_line(id, Role::Label, words)
-        .text_role(TextRole::Caption)
-        .whitespace_normal()
-        .text_color(cx.theme().muted_foreground)
+fn has_reveal_folder(view: &ActivityController, item: &ActivityItem, cx: &App) -> bool {
+    let feed = view.state.read(cx).activity().read(cx);
+    if feed.cleanup_folder(&item.id).is_some() {
+        return true;
+    }
+    if feed
+        .job_failure_details(&item.id)
+        .and_then(|d| d.frozen_journal_folder.as_deref())
+        .is_some_and(|p: &Path| !p.as_os_str().is_empty())
+    {
+        return true;
+    }
+    if let Some(sid) = item.session_id.as_deref()
+        && let Some(daemon) = feed.daemon_activity()
+        && daemon
+            .stopped
+            .iter()
+            .any(|s| s.session_id == sid && s.frozen_journal_folder.is_some())
+    {
+        return true;
+    }
+    false
 }
 
 fn buttons(
-    view: &ActivityToolbar,
+    view: &ActivityController,
     row: &Row,
     command: Option<CommandStatus>,
-    cx: &Context<ActivityToolbar>,
+    locale: Locale,
+    cx: &Context<ActivityController>,
 ) -> Vec<Button> {
     let item = &row.item;
     let older_notice = item.id == broscribe_core::ledger::older::ROW;
-    let has_folder = view
-        .state
-        .read(cx)
-        .activity()
-        .read(cx)
-        .cleanup_folder(&item.id)
-        .is_some();
+    let has_folder = has_reveal_folder(view, item, cx);
+    let in_needs_you = ActivityGroup::of(item) == ActivityGroup::NeedsYou;
     let mut actions = Vec::new();
+
+    if model::is_active_recording(item) {
+        actions.push(row_button(
+            RowButtonKind::OpenRecording,
+            row,
+            Operation::OpenRecordingControls,
+            true,
+            false,
+            locale,
+            cx,
+        ));
+    }
     if older_notice && has_folder {
         actions.push(row_button(
             RowButtonKind::ShowFolder,
             row,
             Operation::ShowFolder,
             true,
+            false,
+            locale,
             cx,
         ));
     }
@@ -465,6 +1006,8 @@ fn buttons(
             ActivityVerb::Discard => RowButtonKind::DiscardRecording,
             ActivityVerb::Dismiss => unreachable!(),
         };
+        let is_primary =
+            in_needs_you && matches!(kind, RowButtonKind::TryAgain | RowButtonKind::ReviewDiscard);
         let button = row_button(
             kind,
             row,
@@ -472,6 +1015,8 @@ fn buttons(
             command.is_none()
                 || (command == Some(CommandStatus::AwaitingRefresh)
                     && action.verb == ActivityVerb::Open),
+            is_primary,
+            locale,
             cx,
         )
         .when_some(
@@ -492,6 +1037,8 @@ fn buttons(
             row,
             Operation::ShowImport,
             true,
+            false,
+            locale,
             cx,
         ));
     }
@@ -501,6 +1048,8 @@ fn buttons(
             row,
             Operation::OpenModels,
             true,
+            false,
+            locale,
             cx,
         ));
     }
@@ -510,6 +1059,8 @@ fn buttons(
             row,
             Operation::OpenMeeting(id.clone()),
             true,
+            false,
+            locale,
             cx,
         ));
     }
@@ -519,6 +1070,8 @@ fn buttons(
             row,
             Operation::ShowFolder,
             true,
+            false,
+            locale,
             cx,
         ));
     }
@@ -527,11 +1080,14 @@ fn buttons(
         feed.cleanup_details(&item.id).is_some() || feed.job_failure_details(&item.id).is_some()
     };
     if has_details {
+        let copied = view.copied_target.as_ref() == Some(&CopiedTarget::Row(item.id.clone()));
         actions.push(row_button(
-            RowButtonKind::CopyDetails,
+            RowButtonKind::CopyDetails { copied },
             row,
             Operation::CopyDetails,
             true,
+            false,
+            locale,
             cx,
         ));
     }
@@ -542,6 +1098,8 @@ fn buttons(
                 row,
                 Operation::Item(action.clone()),
                 command.is_none(),
+                false,
+                locale,
                 cx,
             ));
         } else if row.dismissible() {
@@ -550,6 +1108,8 @@ fn buttons(
                 row,
                 Operation::Dismiss(row.failure_attempt()),
                 command != Some(CommandStatus::Sending),
+                false,
+                locale,
                 cx,
             ));
         }
@@ -557,7 +1117,7 @@ fn buttons(
     actions
 }
 
-fn has_download_retry(view: &ActivityToolbar, item: &ActivityItem, cx: &App) -> bool {
+fn has_download_retry(view: &ActivityController, item: &ActivityItem, cx: &App) -> bool {
     view.state
         .read(cx)
         .activity()
@@ -575,53 +1135,68 @@ enum RowButtonKind {
     ReviewDiscard,
     TryAgain,
     OpenMeeting,
+    OpenRecording,
     DiscardRecording,
     ShowImport,
     OpenModels,
     OpenRelated(usize),
     ShowFolder,
-    CopyDetails,
+    CopyDetails { copied: bool },
 }
 
 impl RowButtonKind {
     fn id(self) -> ElementId {
-        match self {
-            Self::Ok => "job-ok".into(),
+        let id_kind = match self {
+            Self::Ok => ButtonIdKind::Ok,
             Self::CleanupDismiss(kind) => match kind {
-                CleanupDismissKind::KeepRecording => "job-keep-recording".into(),
-                CleanupDismissKind::Foreign => "job-dismiss-request-from-another-profile".into(),
-                CleanupDismissKind::Legacy => "job-dismiss-older-request".into(),
-                CleanupDismissKind::DiscardRecording => "job-discard-recording".into(),
+                CleanupDismissKind::KeepRecording => ButtonIdKind::KeepRecording,
+                CleanupDismissKind::Foreign => ButtonIdKind::DismissForeign,
+                CleanupDismissKind::Legacy => ButtonIdKind::DismissLegacy,
+                CleanupDismissKind::DiscardRecording => ButtonIdKind::DiscardRecording,
             },
-            Self::Dismiss => "job-dismiss".into(),
-            Self::Cancel => "job-cancel".into(),
-            Self::ReviewDiscard => "job-review-discard".into(),
-            Self::TryAgain => "job-try-again".into(),
-            Self::OpenMeeting => "job-open-meeting".into(),
-            Self::DiscardRecording => "job-discard-recording".into(),
-            Self::ShowImport => "job-show-import".into(),
-            Self::OpenModels => "job-models".into(),
-            Self::OpenRelated(index) => format!("job-open-related-{index}").into(),
-            Self::ShowFolder => "job-show-folder".into(),
-            Self::CopyDetails => "job-copy-details".into(),
-        }
+            Self::Dismiss => ButtonIdKind::Dismiss,
+            Self::Cancel => ButtonIdKind::Cancel,
+            Self::ReviewDiscard => ButtonIdKind::ReviewDiscard,
+            Self::TryAgain => ButtonIdKind::TryAgain,
+            Self::OpenMeeting => ButtonIdKind::OpenMeeting,
+            Self::OpenRecording => ButtonIdKind::OpenRecording,
+            Self::DiscardRecording => ButtonIdKind::DiscardRecording,
+            Self::ShowImport => ButtonIdKind::ShowImport,
+            Self::OpenModels => ButtonIdKind::OpenModels,
+            Self::OpenRelated(index) => ButtonIdKind::OpenRelated(index),
+            Self::ShowFolder => ButtonIdKind::ShowFolder,
+            Self::CopyDetails { .. } => ButtonIdKind::CopyDetails,
+        };
+        model::button_element_id(id_kind)
     }
 
-    fn label(self) -> String {
+    fn label_in(self, locale: Locale) -> String {
         match self {
-            Self::Ok => "OK".into(),
-            Self::CleanupDismiss(kind) => kind.label().into(),
-            Self::Dismiss => "Dismiss".into(),
-            Self::Cancel => "Cancel".into(),
-            Self::ReviewDiscard => "Review discard".into(),
-            Self::TryAgain => "Try again".into(),
-            Self::OpenMeeting => "Open meeting".into(),
-            Self::DiscardRecording => "Discard recording".into(),
-            Self::ShowImport => "Show import".into(),
-            Self::OpenModels => "Open model settings".into(),
-            Self::OpenRelated(index) => format!("Open related meeting {}", index + 1),
-            Self::ShowFolder => "Show folder".into(),
-            Self::CopyDetails => "Copy details".into(),
+            Self::Ok => i18n::t_in(locale, Key::ActivityActionOk).to_owned(),
+            Self::CleanupDismiss(kind) => kind.label_in(locale).to_owned(),
+            Self::Dismiss => i18n::t_in(locale, Key::CommonDismiss).to_owned(),
+            Self::Cancel => i18n::t_in(locale, Key::CommonCancel).to_owned(),
+            Self::ReviewDiscard => i18n::t_in(locale, Key::ActivityActionReviewDiscard).to_owned(),
+            Self::TryAgain => i18n::t_in(locale, Key::CommonTryAgain).to_owned(),
+            Self::OpenMeeting | Self::OpenRecording => {
+                i18n::t_in(locale, Key::ActivityActionOpen).to_owned()
+            }
+            Self::DiscardRecording => {
+                i18n::t_in(locale, Key::ActivityActionDiscardRecording).to_owned()
+            }
+            Self::ShowImport => i18n::t_in(locale, Key::ActivityActionShowImport).to_owned(),
+            Self::OpenModels => i18n::t_in(locale, Key::ActivityActionSpeechModels).to_owned(),
+            Self::OpenRelated(index) => {
+                let n = (index + 1).to_string();
+                i18n::fmt_in(locale, Key::ActivityActionOpenRelated, &[("n", &n)])
+            }
+            Self::ShowFolder => i18n::t_in(locale, Key::ActivityActionShowFolder).to_owned(),
+            Self::CopyDetails { copied: true } => {
+                i18n::t_in(locale, Key::ActivityCopied).to_owned()
+            }
+            Self::CopyDetails { copied: false } => {
+                i18n::t_in(locale, Key::CommonCopyDetails).to_owned()
+            }
         }
     }
 }
@@ -631,11 +1206,13 @@ fn row_button(
     row: &Row,
     operation: Operation,
     enabled: bool,
-    cx: &Context<ActivityToolbar>,
+    primary: bool,
+    locale: Locale,
+    cx: &Context<ActivityController>,
 ) -> Button {
     let item = &row.item;
     let job_id = item.id.clone();
-    let label = kind.label();
+    let label = kind.label_in(locale);
     let uses_meeting_target = matches!(
         kind,
         RowButtonKind::CleanupDismiss(CleanupDismissKind::Foreign | CleanupDismissKind::Legacy)
@@ -645,15 +1222,74 @@ fn row_button(
             .then(|| item.meeting.as_ref().map(|meeting| meeting.title.as_str()))
             .flatten()
     });
-    let target_label = target_name.map(|name| format!("{label} for {name}"));
+    let target_label = target_name.map(|target| {
+        i18n::fmt_in(
+            locale,
+            Key::ActivityActionForTarget,
+            &[("action", &label), ("target", target)],
+        )
+    });
     let button_text = match (&target_label, kind) {
         (Some(text), RowButtonKind::TryAgain) => text.as_str(),
         _ => label.as_str(),
     };
-    let named_action = target_label
-        .as_deref()
-        .map(|text| format!("{text}, {}", item.label));
-    kit::button(
+    let named_action = target_label.as_deref().map(|text| {
+        i18n::fmt_in(
+            locale,
+            Key::ActivityActionA11yWithItem,
+            &[("action", text), ("item", &item.label)],
+        )
+    });
+    let a11y_label = named_action.unwrap_or_else(|| match &item.meeting {
+        Some(meeting) if matches!(kind, RowButtonKind::OpenMeeting) => i18n::fmt_in(
+            locale,
+            Key::ActivityActionOpenMeetingA11y,
+            &[("title", &meeting.title)],
+        ),
+        Some(meeting) => i18n::fmt_in(
+            locale,
+            Key::ActivityActionA11yWithTarget,
+            &[
+                ("action", &label),
+                ("item", &item.label),
+                ("target", &meeting.title),
+            ],
+        ),
+        None => item.target.as_deref().map_or_else(
+            || {
+                item.import_path.as_deref().map_or_else(
+                    || {
+                        i18n::fmt_in(
+                            locale,
+                            Key::ActivityActionA11yWithItem,
+                            &[("action", &label), ("item", &item.label)],
+                        )
+                    },
+                    |path| {
+                        let file = crate::views::import_sheet::file_label(path);
+                        i18n::fmt_in(
+                            locale,
+                            Key::ActivityActionA11yWithFile,
+                            &[("action", &label), ("file", &file)],
+                        )
+                    },
+                )
+            },
+            |target| {
+                i18n::fmt_in(
+                    locale,
+                    Key::ActivityActionA11yWithTarget,
+                    &[
+                        ("action", &label),
+                        ("item", &item.label),
+                        ("target", target),
+                    ],
+                )
+            },
+        ),
+    });
+
+    let btn = kit::button(
         kind.id(),
         button_text,
         enabled,
@@ -663,22 +1299,15 @@ fn row_button(
         },
     )
     .small()
-    .ghost()
-    .accessibility_label(named_action.unwrap_or_else(|| match &item.meeting {
-        Some(meeting) if matches!(kind, RowButtonKind::OpenMeeting) => {
-            format!("{label} {}", meeting.title)
-        }
-        Some(meeting) => format!("{label}, {} · {}", item.label, meeting.title),
-        None => item.target.as_deref().map_or_else(
-            || {
-                item.import_path.as_deref().map_or_else(
-                    || format!("{label}, {}", item.label),
-                    |path| format!("{label} {}", crate::views::import_sheet::file_label(path)),
-                )
-            },
-            |target| format!("{label}, {} · {target}", item.label),
-        ),
-    }))
+    .accessibility_label(a11y_label);
+
+    if primary {
+        kit::primary(btn, !enabled, cx)
+    } else if matches!(kind, RowButtonKind::OpenModels | RowButtonKind::ShowImport) {
+        btn.outline()
+    } else {
+        btn.ghost()
+    }
 }
 
 #[cfg(test)]
@@ -687,7 +1316,8 @@ mod tests {
         ActivityItem, ActivityKind, ActivityMeeting, ActivityProgress, ActivityState,
     };
 
-    use super::failure_words;
+    use super::{AnnouncementKey, format_announcement};
+    use crate::i18n::Locale;
 
     fn row(id: &str, meeting: Option<&str>) -> ActivityItem {
         ActivityItem {
@@ -724,8 +1354,26 @@ mod tests {
     /// apart.
     #[test]
     fn a_pending_removal_alert_names_what_and_which_meeting_first() {
-        let first = failure_words(&row("m-000001", Some("Synthetic sync")));
-        let second = failure_words(&row("m-000002", Some("Synthetic review")));
+        let first_item = row("m-000001", Some("Synthetic sync"));
+        let second_item = row("m-000002", Some("Synthetic review"));
+        let first = format_announcement(
+            &AnnouncementKey::Failed {
+                is_cleanup: true,
+                label: first_item.label,
+                subject: first_item.meeting.map(|m| m.title),
+                detail: first_item.progress.words,
+            },
+            Locale::EnUs,
+        );
+        let second = format_announcement(
+            &AnnouncementKey::Failed {
+                is_cleanup: true,
+                label: second_item.label,
+                subject: second_item.meeting.map(|m| m.title),
+                detail: second_item.progress.words,
+            },
+            Locale::EnUs,
+        );
         assert!(
             first.starts_with("Recording deletion needs attention: Synthetic sync. 1 item"),
             "{first}"
@@ -771,7 +1419,8 @@ mod tests {
             show_import: false,
             open_models: false,
             detail: None,
-            announcement: String::new(),
+            announcement_detail: None,
+            announcement_failure_words: "Synthetic".into(),
             cleanup_target_name: None,
             from_queue: false,
             has_durable_dismiss: false,
@@ -798,41 +1447,53 @@ mod tests {
                 "p-1",
                 ActivityState::DoneWithProblems,
                 None,
-                "Partial import",
+                "Done with problems",
                 vec![],
             ),
             make(
                 "c-1",
                 ActivityState::Queued,
                 Some(ActivityConfirmation::Discard),
-                "Custom localized or waiting discard label",
+                "Confirm discard",
                 vec![],
             ),
-            make(
-                "c-2",
-                ActivityState::Queued,
-                Some(ActivityConfirmation::RecordingDeletion),
-                "Recording deletion",
-                vec![],
-            ),
-            make("q-1", ActivityState::Queued, None, "Queued job", vec![]),
             make("r-1", ActivityState::Running, None, "Running job", vec![]),
-            make("s-1", ActivityState::Stopped, None, "Stopped job", vec![]),
-            make(
-                "d-1",
-                ActivityState::DoneRecently,
-                None,
-                "Recent job",
-                vec![],
-            ),
+            make("q-1", ActivityState::Queued, None, "Queued job", vec![]),
+            make("d-1", ActivityState::DoneRecently, None, "Done", vec![]),
+            make("s-1", ActivityState::Stopped, None, "Stopped", vec![]),
         ];
         let counts = super::ActivityCounts::from_rows(&rows);
         assert_eq!(counts.failed, 1);
         assert_eq!(counts.partial, 2);
-        assert_eq!(counts.confirmations, 2);
-        assert_eq!(counts.needs_attention(), 4);
+        assert_eq!(counts.confirmations, 1);
         assert_eq!(counts.running, 1);
         assert_eq!(counts.waiting, 1);
-        assert_eq!(counts.total(), 7);
+        assert_eq!(counts.needs_attention(), 3);
+        assert_eq!(counts.total(), 6);
+    }
+
+    #[test]
+    fn summary_text_localizes_in_en_pt_and_fr() {
+        use super::{ActivitySummary, summary_text_in};
+
+        let s = ActivitySummary {
+            needs_you_count: 2,
+            failure_count: 1,
+            in_progress_count: 3,
+            queued_count: 1,
+            done_today_count: 4,
+        };
+        assert_eq!(
+            summary_text_in(s, Locale::EnUs),
+            "2 need you · 3 in progress · 1 queued"
+        );
+        assert_eq!(
+            summary_text_in(s, Locale::PtBr),
+            "2 precisam de você · 3 em andamento · 1 na fila"
+        );
+        assert_eq!(
+            summary_text_in(s, Locale::FrFr),
+            "2 vous attendent · 3 en cours · 1 en file"
+        );
     }
 }

@@ -15,20 +15,19 @@ use broscribe_core::queue::{JobId, JobState, Queue};
 use broscribe_platform_native::NativePlatform;
 use chrono::{DateTime, FixedOffset};
 
+use crate::i18n::{self, Key, Locale};
 use crate::jobs::{ChildKind, CliError, core_user_text, failure_text};
 use crate::state::{AppEvent, Route, SettingsPage};
 use crate::ui::kit;
 use crate::views::setup::ModelDownloads;
 
-use super::{ActivityToolbar, model};
+use super::{ActivityController, CopiedTarget, model};
 
-const DIALOG_BLOCKED_RETRY: &str = "Close the open dialog, then try again.";
-
-fn on_activity_page(view: &ActivityToolbar, cx: &App) -> bool {
+fn on_activity_page(view: &ActivityController, cx: &App) -> bool {
     matches!(view.state.read(cx).route(), Route::Activity)
 }
 
-fn same_activity_visit(view: &ActivityToolbar, visit: u64, cx: &App) -> bool {
+fn same_activity_visit(view: &ActivityController, visit: u64, cx: &App) -> bool {
     on_activity_page(view, cx) && view.state.read(cx).route_visit() == visit
 }
 
@@ -36,7 +35,7 @@ fn dialog_is_open(window: &mut Window, cx: &mut App) -> bool {
     window.root::<gpui::component::Root>().flatten().is_some() && window.has_active_dialog(cx)
 }
 
-fn focus_after_action(view: &ActivityToolbar, visit: u64, window: &mut Window, cx: &mut App) {
+fn focus_after_action(view: &ActivityController, visit: u64, window: &mut Window, cx: &mut App) {
     if !dialog_is_open(window, cx) && same_activity_visit(view, visit, cx) {
         view.page_focus.focus(window, cx);
     }
@@ -45,6 +44,7 @@ fn focus_after_action(view: &ActivityToolbar, visit: u64, window: &mut Window, c
 #[derive(Clone)]
 pub(super) enum Operation {
     Item(ActivityAction),
+    OpenRecordingControls,
     ShowImport,
     OpenModels,
     OpenMeeting(MeetingId),
@@ -56,11 +56,11 @@ pub(super) enum Operation {
 }
 
 pub(super) fn activate(
-    view: &mut ActivityToolbar,
+    view: &mut ActivityController,
     job_id: &str,
     operation: &Operation,
     window: &mut Window,
-    cx: &mut Context<ActivityToolbar>,
+    cx: &mut Context<ActivityController>,
 ) {
     let Some(row) = model::rows(view, cx)
         .into_iter()
@@ -90,6 +90,11 @@ pub(super) fn activate(
         {
             activate_item(view, item, action, window, cx);
         }
+        Operation::OpenRecordingControls if job_id.starts_with("daemon-recording:") => {
+            view.state.update(cx, |_, cx| {
+                cx.emit(AppEvent::OpenRecordingControls);
+            });
+        }
         Operation::ShowImport if row.show_import => {
             let target = window.window_handle().window_id();
             view.state.update(cx, |state, cx| {
@@ -102,13 +107,23 @@ pub(super) fn activate(
             open_meeting(view, id, cx)
         }
         Operation::ShowFolder => {
-            let folder = view
-                .state
-                .read(cx)
-                .activity()
-                .read(cx)
-                .cleanup_folder(job_id)
-                .map(std::path::Path::to_path_buf);
+            let folder = {
+                let feed = view.state.read(cx).activity().read(cx);
+                feed.cleanup_folder(job_id)
+                    .map(std::path::Path::to_path_buf)
+                    .or_else(|| {
+                        feed.job_failure_details(job_id)
+                            .and_then(|d| d.frozen_journal_folder.clone())
+                    })
+                    .or_else(|| {
+                        let sid = item.session_id.as_deref()?;
+                        feed.daemon_activity()?
+                            .stopped
+                            .iter()
+                            .find(|s| s.session_id == sid)
+                            .and_then(|s| s.frozen_journal_folder.clone())
+                    })
+            };
             if let Some(folder) = folder {
                 if job_id == broscribe_core::ledger::older::ROW {
                     crate::views::export::open_folder(&folder, cx);
@@ -129,6 +144,7 @@ pub(super) fn activate(
             };
             if let Some(details) = details {
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(details));
+                view.mark_copied(CopiedTarget::Row(job_id.to_owned()), cx);
             }
         }
         Operation::Dismiss(attempt)
@@ -177,11 +193,11 @@ pub(super) fn activate(
 }
 
 fn activate_item(
-    view: &mut ActivityToolbar,
+    view: &mut ActivityController,
     item: &ActivityItem,
     action: &ActivityAction,
     window: &mut Window,
-    cx: &mut Context<ActivityToolbar>,
+    cx: &mut Context<ActivityController>,
 ) {
     if action.verb == ActivityVerb::Open {
         if let Some(meeting) = &item.meeting {
@@ -253,8 +269,7 @@ fn activate_item(
                             if same_activity_visit(view, visit, cx) {
                                 view.feedback = Some((
                                     kit::StatusKind::Failed,
-                                    "This recording changed while the confirmation was open."
-                                        .into(),
+                                    i18n::t(Key::ActivityFeedbackRecordingChanged, cx).into(),
                                 ));
                             }
                             view.state
@@ -276,7 +291,10 @@ fn activate_item(
                 });
             },
         ) {
-            view.feedback = Some((kit::StatusKind::Attention, DIALOG_BLOCKED_RETRY.into()));
+            view.feedback = Some((
+                kit::StatusKind::Attention,
+                i18n::t(Key::ActivityFeedbackDialogBlocked, cx).into(),
+            ));
             cx.notify();
         }
     } else if action.dismisses_foreign_cleanup() || action.keeps_discard() {
@@ -324,7 +342,10 @@ fn activate_item(
                 },
             ),
         ) {
-            view.feedback = Some((kit::StatusKind::Attention, DIALOG_BLOCKED_RETRY.into()));
+            view.feedback = Some((
+                kit::StatusKind::Attention,
+                i18n::t(Key::ActivityFeedbackDialogBlocked, cx).into(),
+            ));
             cx.notify();
         }
     } else if let Some(command) = &action.command {
@@ -392,7 +413,7 @@ fn activate_item(
 }
 
 fn restore_cleanup_action(
-    entity: gpui::WeakEntity<ActivityToolbar>,
+    entity: gpui::WeakEntity<ActivityController>,
     id: String,
     action: ActivityAction,
     visit: u64,
@@ -427,24 +448,28 @@ fn restore_cleanup_action(
     }
 }
 
-fn open_meeting(view: &mut ActivityToolbar, id: &MeetingId, cx: &mut Context<ActivityToolbar>) {
+fn open_meeting(
+    view: &mut ActivityController,
+    id: &MeetingId,
+    cx: &mut Context<ActivityController>,
+) {
     view.state
         .update(cx, |state, cx| state.open_meeting(id.clone(), cx));
 }
 
-fn open_models(view: &ActivityToolbar, cx: &mut App) {
+fn open_models(view: &ActivityController, cx: &mut App) {
     view.state.update(cx, |_, cx| {
         cx.emit(AppEvent::OpenSettings(Some(SettingsPage::Transcription)));
     });
 }
 
 fn run_cli(
-    view: &mut ActivityToolbar,
+    view: &mut ActivityController,
     item: &ActivityItem,
     action: &ActivityAction,
     command: &[String],
     window: &Window,
-    cx: &mut Context<ActivityToolbar>,
+    cx: &mut Context<ActivityController>,
 ) -> bool {
     let state = view.state.clone();
     let app = state.read(cx);
@@ -543,8 +568,10 @@ fn run_cli(
                         },
                     );
                     if !shown && same_activity_visit(view, visit, cx) {
-                        view.feedback =
-                            Some((kit::StatusKind::Attention, DIALOG_BLOCKED_RETRY.into()));
+                        view.feedback = Some((
+                            kit::StatusKind::Attention,
+                            i18n::t(Key::ActivityFeedbackDialogBlocked, cx).into(),
+                        ));
                         cx.notify();
                     }
                 }
@@ -591,13 +618,13 @@ fn run_cli(
 }
 
 fn dismiss_queue_job(
-    view: &mut ActivityToolbar,
+    view: &mut ActivityController,
     item: &ActivityItem,
     action: &ActivityAction,
     parsed_id: JobId,
     expected_attempt: Option<String>,
     window: &Window,
-    cx: &mut Context<ActivityToolbar>,
+    cx: &mut Context<ActivityController>,
 ) {
     let state = view.state.clone();
     let app = state.read(cx);
@@ -846,6 +873,16 @@ pub(crate) enum CleanupDismissKind {
 }
 
 impl CleanupDismissKind {
+    pub(crate) fn label_in(self, locale: Locale) -> &'static str {
+        let key = match self {
+            Self::DiscardRecording => Key::ActivityActionDiscardRecording,
+            Self::KeepRecording => Key::ActivityActionKeepRecording,
+            Self::Foreign => Key::ActivityActionDismissForeign,
+            Self::Legacy => Key::ActivityActionDismissLegacy,
+        };
+        i18n::t_in(locale, key)
+    }
+
     pub(crate) const fn label(self) -> &'static str {
         match self {
             Self::DiscardRecording => DISCARD_RECORDING,

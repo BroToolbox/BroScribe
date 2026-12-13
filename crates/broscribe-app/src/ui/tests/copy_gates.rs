@@ -950,7 +950,11 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
         "views/library/render.rs",
         &["LibraryView::import_split_button"],
     ),
-    LocalizedScope::Items("views/activity/render.rs", &["summary_text_in"]),
+    LocalizedScope::WholeFile("views/activity/render.rs"),
+    LocalizedScope::Items(
+        "views/activity/actions.rs",
+        &["CleanupDismissKind::label_in"],
+    ),
 ];
 
 #[test]
@@ -2192,6 +2196,8 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                     last.as_deref(),
                     Some(
                         "button"
+                            | "text_action"
+                            | "progress"
                             | "heading"
                             | "section"
                             | "section_divider"

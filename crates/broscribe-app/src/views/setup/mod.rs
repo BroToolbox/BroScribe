@@ -6815,7 +6815,7 @@ mod tests {
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
             assert_eq!(
                 tree.read(tree.find("nav-activity")),
-                ("ListItem", "Activity, 1 running")
+                ("ListItem", "Activity, 1 in progress")
             );
             let jobs = state.read(cx).activity().read(cx).items();
             assert_eq!(jobs[0].label, "Downloading speech models");
