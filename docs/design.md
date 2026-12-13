@@ -312,7 +312,35 @@ screen-reader checks are *verify*.
 Use `AppState::navigate`, `open_meeting`, `open_meeting_at_line`, `open_person`,
 `open_review` and `open_identify` for navigation. Today and Review use the
 same `AppState::review_count` and `review_count_error` as the sidebar. For
-Activity, observe `AppState::activity()` and read `ActivityFeed::items()`.
+Activity, observe `AppState::activity()` and read `ActivityFeed::items()` (plus
+`ActivityFeed::daemon_activity()` for library-authorized daemon capture/stopped/issue
+snapshots stored beside `items()`). Activity reconciles queue, cleanup, local,
+and daemon state per `session_id` through a 7-tier precedence order
+(`cleanup-session:` / `!recording_remains` `discard-result:` → daemon `Discarding`
+→ unresolved `journal_issues` [Tier A corrupt, Tier B `LibraryBlocked`, Tier C
+transient auto-retry] → timestamp-fenced `saved_sessions` → non-terminal queue
+`RECORD_FINAL_KIND` → terminal queue `RECORD_FINAL_KIND` → daemon-only `stopped`
+fallback), enforcing non-dismissibility on all daemon-managed rows and gating
+daemon-only / daemon-sourced failure projection on a readable on-disk queue
+snapshot (cold-start caveat: while `DaemonClient` is disconnected or still
+resolving canonical library authority, daemon-sourced events wait for authority
+rather than leaking foreign-library state). User-visible completions across
+Activity, `broscribe activity --json`, and MCP `list_activity` use local
+calendar-day retention (`done_today_expiry = max(completed_at + RECENT_FOR,
+next_local_midnight_after(completed_at))`, DST-safe and anchored to
+`completed_at`'s local calendar date), while quiet internal jobs
+(`SearchRefresh`, `VoiceLearning`), finished provisional drafts, `profile-copy`,
+and Today's transient `Saved` visor stay on `RECENT_FOR`; `DaemonState.saved`
+keeps at most `SAVED_RECORDINGS_MAX = 5` entries per daemon run. Queue
+retry-delay math shares `broscribe_core::queue::{DEFAULT_RETRY_BACKOFF,
+MAX_RETRY_DELAY, default_retry_delay}` across core, app, and daemon (assuming
+default backoff when `scheduler` uses `DEFAULT_RETRY_BACKOFF`); `tasks_ahead`
+uses authoritative daemon `Queued { ahead }` when present and otherwise adjusts
+core runnable ranks against active workers without double-counting or
+undercounting (with an up-to-10 s `s.waiting` backoff note and brief
+`scheduler.rs` worker-finish reservation window before clearing `running`). OS
+failure notifications use concise cause sentences (including `"interrupted"`
+and `"consent required"`).
 For upcoming events, request `Call::CalendarUpcoming` through
 `DaemonClient::request` and read the resulting `UpcomingCalendar` snapshot,
 including its effective policy labels. Meeting, Review and recording use
@@ -582,6 +610,7 @@ The app's shared formatter handles displayed dates, lengths, positions, counts a
 | Transcribing | Processing a recording, saving: final transcript |
 | Draft transcript | Provisional transcript, preview transcript |
 | Speech model and word list | Profile and term hints in model settings |
+| Speech model, speaker model, search model, helper model | Bare “model” in user-facing failure and missing-model copy |
 | Voice data, voice samples and your voice reading | Voiceprint, enrollment recording and passage recording in user-facing copy |
 | Named by you and Named automatically | Confirmed and Recognised automatically as naming states |
 | Action items | Actions as the name of the meeting tab |
