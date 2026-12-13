@@ -660,9 +660,7 @@ pub(super) fn render_sidebar(
                         .debug_selector(|| "nav-settings-icon".into())
                         .child(icons::icon(icons::SETTINGS).text_color(theme.muted_foreground)),
                 )
-                .when(!rail, |row| {
-                    row.child(text_line("nav-settings-text", Role::Label, settings_label))
-                }),
+                .when(!rail, |row| row.child(settings_label)),
         )
         .on_click(move |_, window, cx| on_settings(window, cx));
 
@@ -689,7 +687,13 @@ pub(super) fn render_sidebar(
             .when(rail, |btn| {
                 btn.justify_center().px(kit::SPACE_1).tooltip(a11y_label)
             })
-            .when(!rail, |btn| btn.justify_start().px(kit::SPACE_2))
+            .when(!rail, |btn| {
+                btn.h_auto()
+                    .min_h(kit::CONTROL_MD)
+                    .py(kit::SPACE_1)
+                    .justify_start()
+                    .px(kit::SPACE_2)
+            })
             .child(
                 div()
                     .flex()
@@ -713,12 +717,13 @@ pub(super) fn render_sidebar(
                                 .flex_1()
                                 .min_w_0()
                                 .whitespace_normal()
-                                .child(text_line("finish-setup-text", Role::Label, finish_label)),
+                                .child(finish_label),
                         )
                         .child(tabular(
-                            text_line("finish-setup-progress", Role::Label, progress_short)
+                            div()
                                 .text_role(TextRole::Caption)
-                                .text_color(theme.muted_foreground),
+                                .text_color(theme.muted_foreground)
+                                .child(progress_short),
                         ))
                     }),
             )

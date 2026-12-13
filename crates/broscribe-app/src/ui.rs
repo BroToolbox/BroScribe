@@ -350,6 +350,7 @@ pub struct MainWindow {
     sidebar_record_slot: Entity<record_control::SidebarRecordSlot>,
     sidebar_activity: Entity<SidebarActivity>,
     recording_banners: Entity<record_control::RecordBanners>,
+    recording_announcements: Entity<record_control::RecordAnnouncements>,
     host: HostPlatform,
     main_menu_focus: gpui::FocusHandle,
     main_menu: Option<kit::RowPopup>,
@@ -425,6 +426,8 @@ impl MainWindow {
             cx.new(|cx| record_control::SidebarRecordSlot::new(&recording_control, cx));
         let recording_banners =
             cx.new(|cx| record_control::RecordBanners::new(recording_control.clone(), cx));
+        let recording_announcements =
+            cx.new(|cx| record_control::RecordAnnouncements::new(recording_control.clone(), cx));
         let mut capturing = recording_control.read(cx).in_capture();
         let subscriptions = vec![
             cx.on_blur(
@@ -760,6 +763,7 @@ impl MainWindow {
             sidebar_record_slot,
             sidebar_activity,
             recording_banners,
+            recording_announcements,
             host: broscribe_platform_native::NativePlatform::host_platform(),
             main_menu_focus: cx.focus_handle(),
             main_menu: None,
@@ -3051,8 +3055,9 @@ impl Render for MainWindow {
                 }
             }));
         let layout = layout
-            .children(top_bar)
             .child(self.activity.render_announcements())
+            .child(self.recording_announcements.clone())
+            .children(top_bar)
             .child(shell);
         if chrome == ToolbarChrome::Client {
             chrome::framed(self.window_title_text(cx), layout, window)
@@ -7287,7 +7292,7 @@ mod tests {
                 tree.read(tree.find("identify-record-stop")),
                 ("Button", "Stop and save recording")
             );
-            assert!(tree.all("toolbar-activity").is_empty());
+            assert!(tree.all("nav-activity").is_empty());
             tree.find("toolbar-more");
         });
         let strip = visual.debug_bounds("identify-toolbar").unwrap();
@@ -16433,7 +16438,7 @@ fn late() -> String { format!(\"{error}\") }\n";
             visual.dispatch_action(crate::menu::ToggleSidebar);
             visual.run_until_parked();
 
-            // 5. Identify route: top TitleBar clears traffic lights; no toolbar-activity.
+            // 5. Identify route: top TitleBar clears traffic lights; no nav-activity.
             state.update(visual, |state, cx| {
                 state.navigate(Route::Identify { meeting: None }, cx);
             });
@@ -16444,7 +16449,7 @@ fn late() -> String { format!(\"{error}\") }\n";
             assert!(visual.debug_bounds("identify-toolbar").is_some());
             visual.update(|window, cx| {
                 let tree = a11y_tree::draw_and_read(window, cx);
-                assert!(tree.all("toolbar-activity").is_empty());
+                assert!(tree.all("nav-activity").is_empty());
             });
             state.update(visual, |state, cx| state.navigate(Route::Today, cx));
             visual.run_until_parked();
@@ -16951,7 +16956,9 @@ fn late() -> String { format!(\"{error}\") }\n";
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let dir = tempfile::tempdir().unwrap();
+        let announcer = Arc::new(broscribe_platform::fakes::FakeAnnouncer::new());
         let state = shell_state(cx, dir.path());
+        cx.update(|cx| install_announcer(announcer.clone(), cx));
         let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
         let lib_dir = state.read_with(cx, |state, _| state.library().root().to_path_buf());
         let daemon = cx.update(|cx| {
@@ -16970,6 +16977,7 @@ fn late() -> String { format!(\"{error}\") }\n";
         visual.dispatch_action(crate::menu::ToggleSidebar);
         visual.run_until_parked();
         kit::dialog_gate::draw(visual);
+        announcer.take();
         assert!(visual.debug_bounds("main-sidebar").is_none());
         visual.update(|window, cx| {
             assert_eq!(
@@ -16982,8 +16990,10 @@ fn late() -> String { format!(\"{error}\") }\n";
             let trigger = tree.find("sidebar-record-start");
             assert!(tree.subtree(toolbar).contains(&trigger));
         });
+        visual.run_until_parked();
+        announcer.take();
 
-        let make_daemon_state = |elapsed_s: f64| -> broscribe_ipc::DaemonState {
+        let make_daemon_state = |status: &str, elapsed_s: f64| -> broscribe_ipc::DaemonState {
             let mut health = broscribe_ipc::CaptureHealth::starting();
             health.disk = None;
             serde_json::from_value(serde_json::json!({
@@ -16993,7 +17003,7 @@ fn late() -> String { format!(\"{error}\") }\n";
                 "library": lib_dir.canonicalize().unwrap(),
                 "recording": {
                     "session_id": "s-hidden",
-                    "status": "recording",
+                    "status": status,
                     "elapsed_s": elapsed_s,
                     "started_at": "2026-11-23T00:00:00Z",
                     "health": health,
@@ -17005,12 +17015,17 @@ fn late() -> String { format!(\"{error}\") }\n";
         };
         daemon.update(visual, |d, cx| {
             d.received(
-                broscribe_ipc::Event::State(Box::new(make_daemon_state(10.))),
+                broscribe_ipc::Event::State(Box::new(make_daemon_state("recording", 10.))),
                 cx,
             );
         });
         visual.run_until_parked();
         kit::dialog_gate::draw(visual);
+        visual.run_until_parked();
+        assert_eq!(
+            announcer.take(),
+            vec![("Recording".to_owned(), AnnouncementPriority::Medium)]
+        );
 
         let main_notifies = Arc::new(AtomicUsize::new(0));
         let slot_notifies = Arc::new(AtomicUsize::new(0));
@@ -17030,7 +17045,7 @@ fn late() -> String { format!(\"{error}\") }\n";
         for elapsed in [11., 12.] {
             daemon.update(visual, |d, cx| {
                 d.received(
-                    broscribe_ipc::Event::State(Box::new(make_daemon_state(elapsed))),
+                    broscribe_ipc::Event::State(Box::new(make_daemon_state("recording", elapsed))),
                     cx,
                 );
             });
@@ -17049,6 +17064,61 @@ fn late() -> String { format!(\"{error}\") }\n";
                 "Recording · 0:12 · show recording controls"
             );
         });
+
+        // Container switches across Hidden <-> Full <-> Rail <-> narrow Overlay and
+        // Live <-> Identify must not re-announce the unchanged "Recording" status.
+        visual.dispatch_action(crate::menu::ToggleSidebar);
+        visual.run_until_parked();
+        kit::dialog_gate::draw(visual);
+        visual.simulate_resize(size(px(840.), px(760.)));
+        visual.run_until_parked();
+        kit::dialog_gate::draw(visual);
+        visual.dispatch_action(crate::menu::ToggleSidebar);
+        visual.run_until_parked();
+        kit::dialog_gate::draw(visual);
+        visual.simulate_keystrokes("escape");
+        visual.run_until_parked();
+        kit::dialog_gate::draw(visual);
+        visual.simulate_resize(size(px(1200.), px(760.)));
+        visual.run_until_parked();
+        kit::dialog_gate::draw(visual);
+        visual.dispatch_action(crate::menu::ToggleSidebar);
+        visual.run_until_parked();
+        kit::dialog_gate::draw(visual);
+        state.update(visual, |state, cx| {
+            state.navigate(Route::Live, cx);
+        });
+        visual.run_until_parked();
+        kit::dialog_gate::draw(visual);
+        state.update(visual, |state, cx| {
+            state.navigate(Route::Identify { meeting: None }, cx);
+        });
+        visual.run_until_parked();
+        kit::dialog_gate::draw(visual);
+        visual.run_until_parked();
+        let recorded_noise: Vec<_> = announcer
+            .take()
+            .into_iter()
+            .filter(|(words, _)| words == "Recording")
+            .collect();
+        assert!(
+            recorded_noise.is_empty(),
+            "unexpected Recording re-announcements across shell transitions: {recorded_noise:?}"
+        );
+
+        daemon.update(visual, |d, cx| {
+            d.received(
+                broscribe_ipc::Event::State(Box::new(make_daemon_state("paused", 12.))),
+                cx,
+            );
+        });
+        visual.run_until_parked();
+        kit::dialog_gate::draw(visual);
+        visual.run_until_parked();
+        assert_eq!(
+            announcer.take(),
+            vec![("Paused".to_owned(), AnnouncementPriority::Medium)]
+        );
     }
 
     #[gpui::test]

@@ -23,11 +23,31 @@ use super::type_scale::{TextRole, TextRoleExt as _};
 use super::{Spoken as _, assets, brand, format, icons, kit, text_line};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SavingPhase {
+    Automatic,
+    Queued,
+    Transcribing,
+    Retrying,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SavingStatus {
     Queued,
     Transcribing(Option<u8>),
     Retrying,
     Failed,
+}
+
+impl SavingStatus {
+    const fn phase_key(self) -> SavingPhase {
+        match self {
+            Self::Queued => SavingPhase::Queued,
+            Self::Transcribing(_) => SavingPhase::Transcribing,
+            Self::Retrying => SavingPhase::Retrying,
+            Self::Failed => SavingPhase::Failed,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -397,6 +417,37 @@ impl RecordControl {
         }
     }
 
+    fn active_status(&self) -> Option<RecordingStatus> {
+        self.snapshot
+            .connected
+            .then(|| self.snapshot.active.as_ref().map(|(_, status)| *status))
+            .flatten()
+    }
+
+    fn saving_phase_key(&self) -> Option<SavingPhase> {
+        self.snapshot
+            .connected
+            .then(|| {
+                self.snapshot
+                    .automatic_save
+                    .map(|_| SavingPhase::Automatic)
+                    .or_else(|| {
+                        self.snapshot
+                            .saving
+                            .as_ref()
+                            .map(|(_, status)| status.phase_key())
+                    })
+            })
+            .flatten()
+    }
+
+    fn sending_command(&self) -> bool {
+        self.snapshot.connected
+            && self.pending
+            && self.snapshot.active.is_some()
+            && self.failure.is_none()
+    }
+
     fn saving_display(&self, locale: Locale) -> Option<SavingDisplay> {
         self.snapshot
             .connected
@@ -749,6 +800,15 @@ impl RecordControl {
             }
             if placement == CardPlacement::AppBanners {
                 banners = banners.children(self.failure_banner(locale, cx));
+                if self.sending_command() {
+                    banners = banners.child(kit::banner(
+                        "banners-record-sending",
+                        kit::StatusKind::Pending,
+                        Role::Status,
+                        i18n::t_in(locale, Key::RecordPendingSending),
+                        cx,
+                    ));
+                }
             }
         }
         banners
@@ -941,19 +1001,16 @@ impl Render for SidebarRecordSlot {
         let style = control.slot_style;
         let elapsed = clock.display();
         let active = clock.time.active.as_ref().cloned();
-        let active_status_label = active.as_ref().map(|(_, status)| {
-            i18n::t_in(
+        let trigger = if let Some((session, status)) = active {
+            let paused = status == RecordingStatus::Paused;
+            let status_label = i18n::t_in(
                 locale,
-                if *status == RecordingStatus::Paused {
+                if paused {
                     Key::RecordStatusPaused
                 } else {
                     Key::RecordStatusRecording
                 },
-            )
-        });
-        let trigger = if let Some((session, status)) = active {
-            let paused = status == RecordingStatus::Paused;
-            let status_label = active_status_label.expect("active status label");
+            );
             let a11y_label = i18n::fmt_in(
                 locale,
                 Key::RecordToolbarActiveA11y,
@@ -1108,65 +1165,42 @@ impl Render for SidebarRecordSlot {
 
         let mut slot = if style == SidebarSlotStyle::CompactToolbar {
             div()
-                .relative()
                 .flex()
                 .flex_wrap()
                 .items_center()
                 .gap(kit::SPACE_1)
                 .max_w_full()
         } else {
-            div()
-                .relative()
-                .w_full()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(kit::SPACE_2)
+            div().w_full().min_w_0().flex().flex_col().gap(kit::SPACE_2)
         }
         .child(trigger);
 
-        // Single stable live status owner for active capture across Full, Rail
-        // and CompactToolbar so docked style switches do not re-announce the
-        // same phase and 1 Hz elapsed ticks stay out of live regions.
-        if let Some(status_label) = active_status_label {
-            slot = slot.child(
-                div()
-                    .id("sidebar-record-state")
-                    .absolute()
-                    .size_0()
-                    .overflow_hidden()
-                    .spoken(Role::Status, status_label),
-            );
-        }
-
-        if let Some(saving) = control.saving_display(locale) {
-            slot = slot.child(
-                div()
-                    .id("sidebar-record-saving-phase")
-                    .absolute()
-                    .size_0()
-                    .overflow_hidden()
-                    .spoken(Role::Status, saving.phase),
-            );
-            if style != SidebarSlotStyle::Rail {
-                let saving_button = Button::new("sidebar-record-saving")
-                    .ghost()
-                    .small()
-                    .when(style == SidebarSlotStyle::Full, |button| {
-                        button.w_full().justify_start()
-                    })
-                    .accessibility_label(i18n::fmt_in(
-                        locale,
-                        Key::RecordShowControlsSuffix,
-                        &[("status", &saving.visible)],
-                    ))
-                    .child(text_line(
-                        "sidebar-record-saving-status",
-                        Role::Label,
-                        saving.visible,
-                    ));
-                slot = slot.child(open_controls(saving_button));
-            }
+        if style != SidebarSlotStyle::Rail
+            && let Some(saving) = control.saving_display(locale)
+        {
+            let saving_button = Button::new("sidebar-record-saving")
+                .ghost()
+                .small()
+                .when(style == SidebarSlotStyle::Full, |button| {
+                    button
+                        .w_full()
+                        .h_auto()
+                        .min_h(kit::CONTROL_SM)
+                        .py(kit::SPACE_1)
+                        .justify_start()
+                })
+                .accessibility_label(i18n::fmt_in(
+                    locale,
+                    Key::RecordShowControlsSuffix,
+                    &[("status", &saving.visible)],
+                ))
+                .child(
+                    text_line("sidebar-record-saving-status", Role::Label, saving.visible)
+                        .min_w_0()
+                        .whitespace_normal()
+                        .text_left(),
+                );
+            slot = slot.child(open_controls(saving_button));
         }
         if style != SidebarSlotStyle::Rail
             && control.effective_card_placement() == CardPlacement::SidebarInline
@@ -1175,7 +1209,7 @@ impl Render for SidebarRecordSlot {
                 slot = slot.children(control.agent_unavailable_sidebar_card(locale, cx));
             } else if control.failure.is_some() {
                 slot = slot.children(control.failure_sidebar_card(locale, cx));
-            } else if control.pending && control.snapshot.active.is_some() {
+            } else if control.sending_command() {
                 slot = slot.child(kit::status_without_wait_clock(
                     "sidebar-record-sending",
                     kit::StatusKind::Pending,
@@ -1418,7 +1452,7 @@ impl Render for IdentifyRecordControls {
                             .child(active_mark(paused, cx))
                             .child(text_line(
                                 "identify-record-state",
-                                Role::Status,
+                                Role::Label,
                                 status_label,
                             ))
                             .child(format!("· {elapsed}")),
@@ -1448,16 +1482,81 @@ impl Render for IdentifyRecordControls {
                         locale,
                     )),
             );
-            if control.pending && control.failure.is_none() {
-                layout = layout.child(kit::status_without_wait_clock(
-                    "identify-record-status",
-                    kit::StatusKind::Pending,
-                    i18n::t_in(locale, Key::RecordPendingSending),
-                    cx,
-                ));
-            }
         }
         layout
+    }
+}
+
+/// Persistent shell-level owner for recording and saving live `Role::Status`
+/// announcements. Mounted once in `MainWindow` outside sidebar, overlay, and
+/// toolbar containers so shell mode transitions keep a stable `GlobalElementId`
+/// path and never re-announce unchanged phases.
+pub(super) struct RecordAnnouncements {
+    control: Entity<RecordControl>,
+    _watch: Subscription,
+}
+
+impl RecordAnnouncements {
+    pub(super) fn new(control: Entity<RecordControl>, cx: &mut Context<Self>) -> Self {
+        let read_state = |control: &Entity<RecordControl>, cx: &App| {
+            let guard = control.read(cx);
+            (guard.active_status(), guard.saving_phase_key())
+        };
+        let mut last = read_state(&control, cx);
+        let watch = cx.observe(&control, move |_, control, cx| {
+            let next = read_state(&control, cx);
+            if last != next {
+                last = next;
+                cx.notify();
+            }
+        });
+        Self {
+            control,
+            _watch: watch,
+        }
+    }
+}
+
+impl Render for RecordAnnouncements {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let locale = i18n::locale(cx);
+        let control = self.control.read(cx);
+        let active_label = control.active_status().map(|status| {
+            i18n::t_in(
+                locale,
+                if status == RecordingStatus::Paused {
+                    Key::RecordStatusPaused
+                } else {
+                    Key::RecordStatusRecording
+                },
+            )
+        });
+        let saving_phase = control.saving_display(locale).map(|saving| saving.phase);
+        div()
+            .id("record-announcements")
+            .absolute()
+            .size_0()
+            .overflow_hidden()
+            .when_some(active_label, |root, label| {
+                root.child(
+                    div()
+                        .id("sidebar-record-state")
+                        .absolute()
+                        .size_0()
+                        .overflow_hidden()
+                        .spoken(Role::Status, label),
+                )
+            })
+            .when_some(saving_phase, |root, phase| {
+                root.child(
+                    div()
+                        .id("sidebar-record-saving-phase")
+                        .absolute()
+                        .size_0()
+                        .overflow_hidden()
+                        .spoken(Role::Status, phase),
+                )
+            })
     }
 }
 
@@ -1505,6 +1604,7 @@ impl RecordBanners {
         let failure = (placement == CardPlacement::AppBanners)
             .then_some(control.failure.as_ref())
             .flatten();
+        let sending = placement == CardPlacement::AppBanners && control.sending_command();
         let failure_controls = failure.is_some_and(|failure| {
             failure
                 .start_refusal()
@@ -1512,7 +1612,7 @@ impl RecordBanners {
                 .is_some()
         });
         (
-            access || disk || failure.is_some(),
+            access || disk || failure.is_some() || sending,
             access || failure_controls,
         )
     }
@@ -1526,6 +1626,7 @@ impl RecordBanners {
         broscribe_ipc::CaptureAccess,
         Option<DiskLevel>,
         Option<RecordControlFailure>,
+        bool,
     ) {
         let control = control.read(cx);
         let placement = control.effective_card_placement();
@@ -1534,6 +1635,7 @@ impl RecordBanners {
         let failure = (placement == CardPlacement::AppBanners)
             .then(|| control.failure.clone())
             .flatten();
+        let sending = placement == CardPlacement::AppBanners && control.sending_command();
         let (access, disk_alert) = if control.snapshot.connected {
             (
                 if control.snapshot.active.is_none() {
@@ -1546,7 +1648,7 @@ impl RecordBanners {
         } else {
             (Default::default(), None)
         };
-        (placement, agent, access, disk_alert, failure)
+        (placement, agent, access, disk_alert, failure, sending)
     }
 }
 
@@ -1620,6 +1722,7 @@ mod tests {
         cx.update(gpui::init);
         struct TestSurface {
             control: Entity<RecordControl>,
+            announcements: Entity<RecordAnnouncements>,
             banners: Entity<RecordBanners>,
             sidebar: Entity<SidebarRecordSlot>,
             identify: Entity<IdentifyRecordControls>,
@@ -1629,6 +1732,7 @@ mod tests {
                 div()
                     .flex()
                     .flex_col()
+                    .child(self.announcements.clone())
                     .child(self.banners.clone())
                     .child(self.sidebar.clone())
                     .child(self.identify.clone())
@@ -1637,6 +1741,7 @@ mod tests {
         let window = cx.add_window(|_, cx| {
             let control = cx.new(|cx| RecordControl::new(state.clone(), cx));
             TestSurface {
+                announcements: cx.new(|cx| RecordAnnouncements::new(control.clone(), cx)),
                 banners: cx.new(|cx| RecordBanners::new(control.clone(), cx)),
                 sidebar: cx.new(|cx| SidebarRecordSlot::new(&control, cx)),
                 identify: cx.new(|cx| IdentifyRecordControls::new(&control, cx)),
@@ -1651,6 +1756,12 @@ mod tests {
             VisualTestContext::from_window(window.into(), cx).update(|window, cx| {
                 let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
                 assert_eq!(tree.nodes[tree.find(id)].name, expected, "{id}");
+            });
+        };
+        let inspect_read = |cx: &mut TestAppContext, id: &str, expected: (&str, &str)| {
+            VisualTestContext::from_window(window.into(), cx).update(|window, cx| {
+                let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                assert_eq!(tree.read(tree.find(id)), expected, "{id}");
             });
         };
         inspect(cx, "toolbar-agent-status", "Connecting to BroScribe Agent…");
@@ -1730,8 +1841,8 @@ mod tests {
             daemon.panel.recording = Some(recording("synthetic-a", "recording"));
             cx.notify();
         });
-        inspect(cx, "identify-record-state", "Recording");
-        inspect(cx, "sidebar-record-state", "Recording");
+        inspect_read(cx, "identify-record-state", ("Label", "Recording"));
+        inspect_read(cx, "sidebar-record-state", ("Status", "Recording"));
         inspect(cx, "identify-record-pause", "Pause");
         inspect(
             cx,
@@ -1794,8 +1905,8 @@ mod tests {
             daemon.panel.recording = Some(paused);
             cx.notify();
         });
-        inspect(cx, "identify-record-state", "Paused");
-        inspect(cx, "sidebar-record-state", "Paused");
+        inspect_read(cx, "identify-record-state", ("Label", "Paused"));
+        inspect_read(cx, "sidebar-record-state", ("Status", "Paused"));
         inspect(cx, "identify-record-resume", "Resume");
         inspect(
             cx,
@@ -1807,6 +1918,37 @@ mod tests {
             "sidebar-record-active",
             "Paused · 12:43 · show recording controls",
         );
+        // Pending recording command feedback follows CardPlacement between AppBanners and SidebarInline.
+        control.update(cx, |control, cx| {
+            control.pending = true;
+            cx.notify();
+        });
+        inspect_read(
+            cx,
+            "banners-record-sending",
+            ("Status", "Sending recording command…"),
+        );
+        VisualTestContext::from_window(window.into(), cx).update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert!(tree.all("sidebar-record-sending").is_empty());
+        });
+        control.update(cx, |control, cx| {
+            control.set_card_placement(CardPlacement::SidebarInline, cx);
+        });
+        inspect_read(
+            cx,
+            "sidebar-record-sending",
+            ("Status", "Sending recording command…"),
+        );
+        VisualTestContext::from_window(window.into(), cx).update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert!(tree.all("banners-record-sending").is_empty());
+        });
+        control.update(cx, |control, cx| {
+            control.set_card_placement(CardPlacement::AppBanners, cx);
+            control.pending = false;
+            cx.notify();
+        });
         control.update(cx, |control, cx| {
             control.request(
                 Call::RecordStop {
@@ -1856,34 +1998,27 @@ mod tests {
             });
             cx.notify();
         });
-        VisualTestContext::from_window(window.into(), cx).update(|window, cx| {
-            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
-            assert_eq!(
-                tree.read(tree.find("sidebar-record-saving-status")),
-                ("Label", "Transcribing · 42%")
-            );
-            assert_eq!(
-                tree.read(tree.find("sidebar-record-saving-phase")),
-                ("Status", "Transcribing")
-            );
-        });
+        let assert_saving = |cx: &mut TestAppContext, visible: &str, phase: &str| {
+            VisualTestContext::from_window(window.into(), cx).update(|window, cx| {
+                let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                assert_eq!(
+                    tree.read(tree.find("sidebar-record-saving-status")),
+                    ("Label", visible)
+                );
+                assert_eq!(
+                    tree.read(tree.find("sidebar-record-saving-phase")),
+                    ("Status", phase)
+                );
+            });
+        };
+        assert_saving(cx, "Transcribing · 42%", "Transcribing");
         daemon.update(cx, |daemon, cx| {
             daemon.panel.stopped[0].state = StoppedRecordingState::Running {
                 fraction: Some(0.84),
             };
             cx.notify();
         });
-        VisualTestContext::from_window(window.into(), cx).update(|window, cx| {
-            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
-            assert_eq!(
-                tree.read(tree.find("sidebar-record-saving-status")),
-                ("Label", "Transcribing · 84%")
-            );
-            assert_eq!(
-                tree.read(tree.find("sidebar-record-saving-phase")),
-                ("Status", "Transcribing")
-            );
-        });
+        assert_saving(cx, "Transcribing · 84%", "Transcribing");
         daemon.update(cx, |daemon, cx| {
             let mut active = recording("synthetic-c", "recording");
             active.auto_stop = Some(broscribe_ipc::AutoStopStatus {
@@ -1900,17 +2035,7 @@ mod tests {
             daemon.panel.recording = Some(active);
             cx.notify();
         });
-        VisualTestContext::from_window(window.into(), cx).update(|window, cx| {
-            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
-            assert_eq!(
-                tree.read(tree.find("sidebar-record-saving-status")),
-                ("Label", "Saving in 5 s")
-            );
-            assert_eq!(
-                tree.read(tree.find("sidebar-record-saving-phase")),
-                ("Status", "Saving automatically")
-            );
-        });
+        assert_saving(cx, "Saving in 5 s", "Saving automatically");
         daemon.update(cx, |daemon, cx| {
             daemon
                 .panel
@@ -1926,17 +2051,7 @@ mod tests {
                 .remaining_s = 4;
             cx.notify();
         });
-        VisualTestContext::from_window(window.into(), cx).update(|window, cx| {
-            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
-            assert_eq!(
-                tree.read(tree.find("sidebar-record-saving-status")),
-                ("Label", "Saving in 4 s")
-            );
-            assert_eq!(
-                tree.read(tree.find("sidebar-record-saving-phase")),
-                ("Status", "Saving automatically")
-            );
-        });
+        assert_saving(cx, "Saving in 4 s", "Saving automatically");
     }
 
     #[gpui::test]
@@ -1978,6 +2093,7 @@ mod tests {
         cx.update(gpui::init);
         struct TestSurface {
             control: Entity<RecordControl>,
+            announcements: Entity<RecordAnnouncements>,
             banners: Entity<RecordBanners>,
             sidebar: Entity<SidebarRecordSlot>,
         }
@@ -1986,6 +2102,7 @@ mod tests {
                 div()
                     .flex()
                     .flex_col()
+                    .child(self.announcements.clone())
                     .child(self.banners.clone())
                     .child(self.sidebar.clone())
             }
@@ -1993,6 +2110,7 @@ mod tests {
         let window = cx.add_window(|_, cx| {
             let control = cx.new(|cx| RecordControl::new(state.clone(), cx));
             TestSurface {
+                announcements: cx.new(|cx| RecordAnnouncements::new(control.clone(), cx)),
                 banners: cx.new(|cx| RecordBanners::new(control.clone(), cx)),
                 sidebar: cx.new(|cx| SidebarRecordSlot::new(&control, cx)),
                 control,
@@ -2356,6 +2474,7 @@ mod tests {
     ) {
         struct Surfaces {
             control: Entity<RecordControl>,
+            announcements: Entity<RecordAnnouncements>,
             slot: Entity<SidebarRecordSlot>,
             live: Entity<LiveRecordControls>,
             identify: Entity<IdentifyRecordControls>,
@@ -2367,6 +2486,7 @@ mod tests {
                     .flex()
                     .flex_col()
                     .gap_2()
+                    .child(self.announcements.clone())
                     .child(div().w(px(220.)).child(self.slot.clone()))
                     .child(self.live.clone())
                     .child(self.identify.clone())
@@ -2396,6 +2516,7 @@ mod tests {
         let window = cx.add_window(|_, cx| {
             let control = cx.new(|cx| RecordControl::new(state.clone(), cx));
             Surfaces {
+                announcements: cx.new(|cx| RecordAnnouncements::new(control.clone(), cx)),
                 slot: cx.new(|cx| SidebarRecordSlot::new(&control, cx)),
                 live: cx.new(|cx| LiveRecordControls::new(&control, cx)),
                 identify: cx.new(|cx| IdentifyRecordControls::new(&control, cx)),
@@ -2436,8 +2557,8 @@ mod tests {
         visual.update(|window, cx| {
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
             assert_eq!(tree.nodes[tree.find("live-record-pause")].name, "Pause");
-            // Live view mirrors state as a non-live Label so SidebarRecordSlot
-            // stays the single live Status owner on Route::Live.
+            // Live and Identify controls mirror state as non-live Labels so
+            // RecordAnnouncements stays the sole live Status owner across routes.
             assert_eq!(
                 tree.read(tree.find("live-record-state")),
                 ("Label", "Recording")
@@ -2448,7 +2569,7 @@ mod tests {
             );
             assert_eq!(
                 tree.read(tree.find("identify-record-state")),
-                ("Status", "Recording")
+                ("Label", "Recording")
             );
             assert_eq!(
                 tree.nodes[tree.find("identify-record-stop")].name,
