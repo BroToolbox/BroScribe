@@ -148,6 +148,12 @@ pub struct Config {
     /// Calendar use beyond the agenda (`[calendar]`).
     #[serde(skip_serializing_if = "CalendarConfig::is_unset")]
     pub calendar: CalendarConfig,
+    /// Builds skipped by the user for OS update notifications (`[update_skips]`),
+    /// keyed by canonical updater feed scope (`UpdateConfig::feed_scope`).
+    /// Stored at the top level rather than inside `[updates]` so older binaries
+    /// whose `UpdateSettings` uses `deny_unknown_fields` ignore it on rollback.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub update_skips: BTreeMap<String, u64>,
 }
 
 /// `[identity_checks]`: independent of the thresholds for suggesting names.
@@ -2727,6 +2733,50 @@ mod tests {
             AppLanguage::Fixed(Locale::PtBr).resolve(&tags(&["fr-FR"])),
             Locale::PtBr
         );
+    }
+
+    #[test]
+    fn update_skips_round_trips_at_top_level_and_older_config_ignores_it_on_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let scope = "0123456789abcdef".repeat(4);
+
+        let mut cfg = Config::load(dir.path()).unwrap();
+        assert!(cfg.update_skips.is_empty());
+        cfg.updates.channel = "nightly".into();
+        cfg.update_skips.insert(scope.clone(), 42);
+        cfg.save(dir.path()).unwrap();
+
+        let text = std::fs::read_to_string(Config::path(dir.path())).unwrap();
+        assert!(text.contains("[update_skips]"), "{text}");
+        assert!(text.contains(&format!("{scope} = 42")), "{text}");
+
+        let reloaded = Config::load(dir.path()).unwrap();
+        assert_eq!(reloaded.update_skips.get(&scope), Some(&42));
+        assert_eq!(reloaded.updates.channel, "nightly");
+
+        // Legacy binary rollback test: a Config-shaped struct without `update_skips`
+        // whose `[updates]` keeps `#[serde(default, deny_unknown_fields)]` must load cleanly.
+        #[derive(Debug, Default, Deserialize)]
+        #[serde(default)]
+        struct LegacyConfig {
+            revision: u64,
+            updates: UpdateSettings,
+        }
+
+        let legacy: LegacyConfig =
+            toml::from_str(&text).expect("legacy config ignores [update_skips]");
+        assert_eq!(legacy.revision, 1);
+        assert_eq!(legacy.updates.channel, "nightly");
+
+        // Clearing update_skips omits the [update_skips] section on save.
+        let (cleared, ()) = Config::update(dir.path(), |cfg| {
+            cfg.update_skips.clear();
+            Ok(())
+        })
+        .unwrap();
+        assert!(cleared.update_skips.is_empty());
+        let cleared_text = std::fs::read_to_string(Config::path(dir.path())).unwrap();
+        assert!(!cleared_text.contains("[update_skips]"), "{cleared_text}");
     }
 }
 

@@ -518,7 +518,7 @@ impl World {
         let now = Utc::now();
         let manifest = json!({
             "format": MANIFEST_FORMAT,
-            "schema": 1,
+            "schema": 2,
             "product": "BroScribe",
             "channel": "stable",
             "version": VERSION,
@@ -3559,7 +3559,7 @@ fn linux_stages_a_file_only_tarball_under_umask_002() {
     let bytes = archive.stdout;
     let now = Utc::now();
     let manifest = json!({
-        "format": MANIFEST_FORMAT, "schema": 1, "product": "BroScribe", "channel": "stable",
+        "format": MANIFEST_FORMAT, "schema": 2, "product": "BroScribe", "channel": "stable",
         "version": VERSION, "build": 11,
         "published_at": (now - Span::hours(1)).to_rfc3339(),
         "expires_at": (now + Span::days(30)).to_rfc3339(),
@@ -5127,4 +5127,127 @@ fn settings_set_switches_between_built_in_stable_and_nightly_channels() {
     let (code, refused) = world.run(&["update", "settings", "set", "--channel", "nightly"]);
     assert_ne!(code, 0, "{refused}");
     assert_eq!(refused["error"]["code"], "invalid_input");
+}
+
+#[test]
+fn update_skip_mutates_top_level_table_independently_of_pending_updates_and_settings_set() {
+    let world = World::new();
+    world.enable();
+    world.publish(11);
+    let expected_scope = broscribe_updates::UpdateConfig::from_settings(
+        &Config::load(&world.data_dir()).unwrap().updates,
+    )
+    .unwrap()
+    .feed_scope();
+
+    // Read-only `update skip` starts unset.
+    let (code, shown) = world.run(&["update", "skip"]);
+    assert_eq!(code, 0, "{shown}");
+    assert_eq!(shown["feed_scope"], expected_scope);
+    assert_eq!(shown["skipped_build"], Value::Null);
+
+    // Zero build is refused.
+    let (code, bad) = world.run(&["update", "skip", "0"]);
+    assert_ne!(code, 0, "{bad}");
+    assert_eq!(bad["error"]["code"], "invalid_input");
+
+    // Stage build 11 so the updater is NOT Idle; `update skip` must still work!
+    let (code, downloaded) = world.run(&["update", "download"]);
+    assert_eq!(code, 0, "{downloaded}");
+    assert_eq!(downloaded["state"], "staged");
+
+    let (code, skipped) = world.run(&["update", "skip", "11"]);
+    assert_eq!(code, 0, "{skipped}");
+    assert_eq!(skipped["feed_scope"], expected_scope);
+    assert_eq!(skipped["skipped_build"], 11);
+
+    let cfg = Config::load(&world.data_dir()).unwrap();
+    assert_eq!(cfg.update_skips.get(&expected_scope), Some(&11));
+
+    // Discard staged update and replace [updates] via --spec-stdin: [update_skips] must stay untouched!
+    let (code, _) = world.run(&["update", "discard"]);
+    assert_eq!(code, 0);
+    let replacement = UpdateSettings {
+        enabled: true,
+        feed_url: Some(FEED.into()),
+        channel: "stable".into(),
+        trusted_keys: vec![world.public_key.clone()],
+        signer: Some(SIGNER.into()),
+    };
+    let (code, saved) = set_settings(&world.deps(false), &replacement, None);
+    assert_eq!(code, 0, "{saved}");
+    assert_eq!(
+        Config::load(&world.data_dir())
+            .unwrap()
+            .update_skips
+            .get(&expected_scope),
+        Some(&11),
+        "update settings set --spec-stdin must never clobber [update_skips]"
+    );
+
+    // Clear removes the skip entry.
+    let (code, cleared) = world.run(&["update", "skip", "--clear"]);
+    assert_eq!(code, 0, "{cleared}");
+    assert_eq!(cleared["feed_scope"], expected_scope);
+    assert_eq!(cleared["skipped_build"], Value::Null);
+    assert!(
+        Config::load(&world.data_dir())
+            .unwrap()
+            .update_skips
+            .is_empty()
+    );
+}
+
+#[test]
+fn update_check_json_surfaces_schema_2_release_notes_i18n() {
+    let world = World::new();
+    world.enable();
+    let (bytes, entries, installed) = archive(&identity(11));
+    let now = Utc::now();
+    let manifest = json!({
+        "format": MANIFEST_FORMAT,
+        "schema": 2,
+        "product": "BroScribe",
+        "channel": "stable",
+        "version": VERSION,
+        "build": 11,
+        "published_at": (now - Span::hours(1)).to_rfc3339(),
+        "expires_at": (now + Span::days(30)).to_rfc3339(),
+        "release_notes": "- Faster transcription",
+        "release_notes_i18n": {
+            "en": { "highlights": ["Faster transcription"], "body": "- Faster transcription" },
+            "pt-BR": { "highlights": ["Transcrição mais rápida"], "body": "- Transcrição mais rápida" },
+            "fr": { "highlights": ["Transcription plus rapide"], "body": "- Transcription plus rapide" }
+        },
+        "artifacts": [{
+            "target": TARGET,
+            "app_id": APP_ID,
+            "url": ARTIFACT,
+            "size": bytes.len(),
+            "sha256": Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect::<String>(),
+            "archive": "zip",
+            "root": "BroScribe.app",
+            "entries": entries,
+            "installed_size": installed,
+        }],
+    });
+    let signed = sign_manifest(
+        world.secrets.as_ref(),
+        &[ReleaseKeyLabel::parse("test-release").unwrap()],
+        &manifest.to_string(),
+        now,
+        &Cancel::new(),
+    )
+    .unwrap();
+    world.transport.serve(FEED, signed.envelope.into_bytes());
+    world.transport.serve(ARTIFACT, bytes);
+
+    let (code, checked) = world.run(&["update", "check"]);
+    assert_eq!(code, 0, "{checked}");
+    assert_eq!(checked["state"], "available");
+    assert_eq!(checked["release_notes"], "- Faster transcription");
+    assert_eq!(
+        checked["release_notes_i18n"]["pt-BR"]["highlights"][0],
+        "Transcrição mais rápida"
+    );
 }

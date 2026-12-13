@@ -408,6 +408,7 @@ impl MainWindow {
         cx: &mut Context<Self>,
     ) -> Self {
         follow_reading_size(&state, cx);
+        register_main_window(window, cx);
         let library = cx.new(|cx| {
             let mut library = LibraryView::new(state.clone(), window, cx);
             library.embed();
@@ -3569,6 +3570,50 @@ fn open_startup_window<V: Render + 'static>(
     )?;
     windows::track_regular_window(handle.window_id(), cx);
     Ok(handle)
+}
+
+/// Tracks open [`MainWindow`] instances so background notification delivery
+/// knows whether the main window is open without borrowing window state.
+#[derive(Default)]
+pub(crate) struct MainWindowPresence {
+    open: std::collections::HashSet<gpui::WindowId>,
+}
+
+struct GlobalMainWindowPresence(Entity<MainWindowPresence>);
+
+impl gpui::Global for GlobalMainWindowPresence {}
+
+pub(crate) fn main_window_presence(cx: &mut App) -> Entity<MainWindowPresence> {
+    if let Some(global) = cx.try_global::<GlobalMainWindowPresence>() {
+        return global.0.clone();
+    }
+    let entity = cx.new(|_| MainWindowPresence::default());
+    cx.set_global(GlobalMainWindowPresence(entity.clone()));
+    let tracked = entity.clone();
+    cx.on_window_closed(move |cx, id| {
+        tracked.update(cx, |presence, cx| {
+            if presence.open.remove(&id) {
+                cx.notify();
+            }
+        });
+    })
+    .detach();
+    entity
+}
+
+pub(crate) fn main_window_is_open(cx: &App) -> bool {
+    cx.try_global::<GlobalMainWindowPresence>()
+        .is_some_and(|global| !global.0.read(cx).open.is_empty())
+}
+
+fn register_main_window(window: &Window, cx: &mut App) {
+    let id = window.window_handle().window_id();
+    let entity = main_window_presence(cx);
+    entity.update(cx, |presence, cx| {
+        if presence.open.insert(id) {
+            cx.notify();
+        }
+    });
 }
 
 /// Opens the main window (wrapped in gpui-component's [`Root`], which hosts

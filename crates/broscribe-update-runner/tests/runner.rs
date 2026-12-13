@@ -283,7 +283,7 @@ fn publish(
     let now = Utc::now();
     let manifest = json!({
         "format": MANIFEST_FORMAT,
-        "schema": 1,
+        "schema": 2,
         "product": "BroScribe",
         "channel": "stable",
         "version": id.version,

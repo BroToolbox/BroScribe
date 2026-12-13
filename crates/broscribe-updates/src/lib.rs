@@ -56,8 +56,8 @@ mod updater;
 
 pub use admission::{FakeInstallAdmission, InstallAdmission, InstallLease};
 pub use manifest::{
-    ArchiveFormat, Artifact, ENVELOPE_FORMAT, MANIFEST_FORMAT, ReleaseManifest, SIGNING_CONTEXT,
-    verify_envelope, verify_release_envelope,
+    ArchiveFormat, Artifact, ENVELOPE_FORMAT, LocalizedReleaseNotes, MANIFEST_FORMAT,
+    ReleaseManifest, SIGNING_CONTEXT, verify_envelope, verify_release_envelope,
 };
 pub use settings::{KeyId, Limits, TrustAnchors, UpdateConfig};
 pub use signing::{

@@ -454,40 +454,102 @@ impl NotificationHost {
     pub fn follow_update_offers(&mut self, state: &Entity<AppState>, cx: &mut Context<Self>) {
         self.follow_meeting_focus(state);
         let notices = UpdateNotices::global(cx);
+        let main_window = crate::ui::main_window_presence(cx);
         cx.observe(&notices, |this, _, cx| this.post_update_if_ready(cx))
             .detach();
         cx.observe(&self.daemon, |this, _, cx| this.post_update_if_ready(cx))
             .detach();
+        cx.observe(state, |this, _, cx| this.post_update_if_ready(cx))
+            .detach();
+        cx.observe(&main_window, |this, _, cx| this.post_update_if_ready(cx))
+            .detach();
         self.post_update_if_ready(cx);
+    }
+
+    fn skipped_update_build(&self, scope: &str, cx: &App) -> Option<u64> {
+        self.app_state
+            .as_ref()
+            .and_then(gpui::WeakEntity::upgrade)
+            .and_then(|state| state.read(cx).config().update_skips.get(scope).copied())
+    }
+
+    fn defer_pending_update_claim(&mut self, cx: &mut Context<Self>) {
+        // The claim remains retryable while delivery is deferred.
+        if let Some(claim) = self.update_claim.as_mut()
+            && matches!(claim.delivery, UpdateDelivery::Pending)
+        {
+            claim.delivery = UpdateDelivery::Claimed;
+            let id = claim.id.clone();
+            self.dismiss(&id, cx);
+        }
+    }
+
+    /// Withdraws any pending or already-delivered OS update notifications so
+    /// opening the main window doesn't leave stale OS banners beside the
+    /// in-window offer.
+    fn withdraw_update_notices(&mut self, cx: &mut Context<Self>) {
+        self.defer_pending_update_claim(cx);
+        let has_active = self.state.pending.keys().any(|id| is_update_notice(id))
+            || self.deliveries.keys().any(|id| is_update_notice(id));
+        if !has_active {
+            return;
+        }
+        let ids: BTreeSet<String> = self
+            .state
+            .pending
+            .keys()
+            .chain(self.deliveries.keys())
+            .filter(|id| is_update_notice(id))
+            .cloned()
+            .collect();
+        for id in ids {
+            self.dismiss(&id, cx);
+        }
     }
 
     fn post_update_if_ready(&mut self, cx: &mut Context<Self>) {
         let Some(notices) = UpdateNotices::current(cx) else {
             return;
         };
+        // Native OS update notifications fire only when the main window is
+        // closed (in-window presentation handles offers while it is open).
+        if crate::ui::main_window_is_open(cx) {
+            self.withdraw_update_notices(cx);
+            return;
+        }
         let daemon = self.daemon.read(cx);
-        let deferred = notices
-            .notice_deferred(daemon.record_start_pending() || daemon.panel.recording.is_some());
-        let offer = notices.verified_notice(cx).map(|(scope, release)| {
-            let id = format!("{UPDATE_AVAILABLE_PREFIX}{scope}-{}", release.build);
-            (id, scope.to_owned(), release.clone())
-        });
+        if notices
+            .notice_deferred(daemon.record_start_pending() || daemon.panel.recording.is_some())
+        {
+            self.defer_pending_update_claim(cx);
+            return;
+        }
+        let Some((scope, release)) = notices.verified_notice(cx) else {
+            self.defer_pending_update_claim(cx);
+            return;
+        };
+        let scope = scope.to_owned();
+        let release = release.clone();
         let seen = notices
             .saved_notice(cx)
             .and_then(|state| state.notified_build);
         let checked_at = notices.verified_check_at(cx);
 
-        let Some((id, scope, release)) = offer.filter(|_| !deferred) else {
-            // The claim remains retryable while delivery is deferred.
-            if let Some(claim) = self.update_claim.as_mut()
-                && matches!(claim.delivery, UpdateDelivery::Pending)
-            {
-                claim.delivery = UpdateDelivery::Claimed;
-                let id = claim.id.clone();
-                self.dismiss(&id, cx);
+        if self.update_claim.is_none() && seen.is_some_and(|build| build >= release.build) {
+            return;
+        }
+        if self
+            .skipped_update_build(&scope, cx)
+            .is_some_and(|skipped| release.build <= skipped)
+        {
+            if let Some(claim) = self.update_claim.take() {
+                self.dismiss(&claim.id, cx);
+                ui_state::finish_update_claim(cx, &claim.scope, claim.build, false);
             }
             return;
-        };
+        }
+
+        let id = format!("{UPDATE_AVAILABLE_PREFIX}{scope}-{}", release.build);
         if self.update_claim.as_ref().is_some_and(|claim| {
             claim.id != id
                 || match claim.delivery {
@@ -548,9 +610,49 @@ impl NotificationHost {
             };
         } else if seen.is_none_or(|build| build < release.build) {
             let save = ui_state::claim_update_notice(cx, &scope, release.build);
+            let data_dir = self.data_dir.clone();
+            let disk_config = cx
+                .background_executor()
+                .spawn(async move { broscribe_core::config::Config::load(&data_dir).ok() });
+            let scope_for_task = scope.clone();
+            let build = release.build;
             let task = cx.spawn(async move |this, cx| {
-                let saved = save.await;
+                let (saved, disk_config) = futures::future::join(save, disk_config).await;
                 this.update(cx, |this, cx| {
+                    let mut skipped_on_disk = false;
+                    if let Some(cfg) = disk_config {
+                        let applied = this
+                            .app_state
+                            .as_ref()
+                            .and_then(gpui::WeakEntity::upgrade)
+                            .map(|state| {
+                                let disk_newer =
+                                    cfg.revision() > state.read(cx).config().revision();
+                                if disk_newer {
+                                    state.update(cx, |state, cx| {
+                                        state.set_config(cfg.clone(), cx);
+                                    });
+                                }
+                                disk_newer
+                            });
+                        if applied.is_none() {
+                            skipped_on_disk = cfg
+                                .update_skips
+                                .get(&scope_for_task)
+                                .copied()
+                                .is_some_and(|skipped| build <= skipped);
+                        }
+                    }
+                    let skipped = skipped_on_disk
+                        || this
+                            .skipped_update_build(&scope_for_task, cx)
+                            .is_some_and(|skipped| build <= skipped);
+                    if skipped {
+                        if let Some(claim) = this.update_claim.take() {
+                            ui_state::finish_update_claim(cx, &claim.scope, claim.build, false);
+                        }
+                        return;
+                    }
                     if let Some(claim) = &mut this.update_claim {
                         claim.delivery = if saved {
                             UpdateDelivery::Claimed

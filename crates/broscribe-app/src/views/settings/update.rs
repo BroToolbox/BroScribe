@@ -32,6 +32,7 @@
 //! key material. Every line, status, alert and the confirmation's
 //! disclosure is an identified accessible node carrying its actual words.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 #[cfg(test)]
 use std::path::Path;
@@ -45,7 +46,7 @@ use broscribe_core::config::{CONFIG_STALE, Config, UpdateSettings};
 use broscribe_platform::HostPlatform;
 use broscribe_platform::update::{PayloadIdentity, SignerIdentity};
 use broscribe_platform_native::NativePlatform;
-use broscribe_updates::UpdateConfig;
+use broscribe_updates::{LocalizedReleaseNotes, UpdateConfig};
 use chrono::{DateTime, TimeDelta, Utc};
 use futures::StreamExt as _;
 use futures::channel::mpsc;
@@ -302,8 +303,44 @@ pub struct Offer {
     pub release: Release,
     pub size: u64,
     pub release_notes: Option<String>,
+    pub release_notes_i18n: Option<BTreeMap<String, LocalizedReleaseNotes>>,
     pub installed: Release,
     pub signer_pin: Option<String>,
+}
+
+impl Offer {
+    /// Picks the localized release notes entry for `locale` (`en`, `pt-BR`,
+    /// `fr`), falling back to `"en"` when the active locale is absent.
+    pub fn localized_notes(&self, locale: i18n::Locale) -> Option<&LocalizedReleaseNotes> {
+        let i18n = self.release_notes_i18n.as_ref()?;
+        i18n.get(i18n::component_tag(locale))
+            .or_else(|| i18n.get("en"))
+    }
+
+    /// Returns localized highlight bullets for `locale` (falling back to
+    /// `"en"`), or an empty slice when only flat `release_notes` exist.
+    pub fn localized_highlights(&self, locale: i18n::Locale) -> &[String] {
+        self.localized_notes(locale)
+            .map_or(&[], |entry| entry.highlights.as_slice())
+    }
+
+    /// Picks the localized release notes body for `locale`, falling back to
+    /// `"en"` and then to the flat `release_notes` string.
+    pub fn localized_body(&self, locale: i18n::Locale) -> Option<&str> {
+        self.localized_notes(locale)
+            .map(|entry| entry.body.as_str())
+            .filter(|body| !body.trim().is_empty())
+            .or(self.release_notes.as_deref())
+    }
+}
+
+fn parse_release_notes_i18n(value: &Value) -> Option<BTreeMap<String, LocalizedReleaseNotes>> {
+    if value.is_null() {
+        return None;
+    }
+    let map: BTreeMap<String, LocalizedReleaseNotes> =
+        serde_json::from_value(value.clone()).ok()?;
+    (!map.is_empty()).then_some(map)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -325,6 +362,7 @@ pub fn parse_check(value: &Value) -> Option<CheckResult> {
                 .as_str()
                 .filter(|notes| !notes.trim().is_empty())
                 .map(str::to_owned),
+            release_notes_i18n: parse_release_notes_i18n(&value["release_notes_i18n"]),
             installed,
             signer_pin: value["signer_pin"].as_str().map(str::to_owned),
         })),
@@ -2764,7 +2802,7 @@ impl UpdateView {
                             offer.installed.version,
                         ),
                     ));
-                    parts.push(Self::release_notes(offer.release_notes.as_deref()));
+                    parts.push(Self::release_notes(offer.localized_body(i18n::locale(cx))));
                     parts.push(Part::control(
                         Button::new("updates-download")
                             .label("Download")
@@ -2795,7 +2833,7 @@ impl UpdateView {
                     .downloaded
                     .as_ref()
                     .filter(|offer| offer.release == Release::from(&update.to))
-                    .and_then(|offer| offer.release_notes.as_deref());
+                    .and_then(|offer| offer.localized_body(i18n::locale(cx)));
                 parts.push(Self::release_notes(notes));
                 parts.push(Part::control(
                     div()
@@ -3418,6 +3456,102 @@ mod tests {
     }
 
     #[gpui::test]
+    fn update_notifications_respect_update_skips_and_gate_on_main_window_closed(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use broscribe_platform::fakes::{FakeMicCapture, FakeSystemInfo};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _, _) = state_with_synthetic_cli(cx, dir.path());
+        let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
+        let notifier = FakeNotifier::default();
+        *notifier.delivery.lock().unwrap() = Some(NotificationDelivery::Delivered);
+        let scope = UpdateConfig::from_settings(&UpdateSettings::default())
+            .unwrap()
+            .feed_scope();
+
+        // 1. Skip build 11 on disk via Config::update before publishing build 11:
+        //    native OS update notification MUST be suppressed.
+        Config::update(&data, |cfg| {
+            cfg.update_skips.insert(scope.clone(), 11);
+            Ok(())
+        })
+        .unwrap();
+
+        let (daemon, _, notices) = cx.update(|cx| {
+            crate::ui::theme::init(cx);
+            ui_state::install(&data, cx);
+            test_notice_state(&state, cx)
+        });
+        let _host = cx.update(|cx| attach_notifications(&state, &daemon, &notifier, &data, cx));
+        cx.run_until_parked();
+
+        publish_offer(&notices, 11, cx);
+        cx.run_until_parked();
+        assert!(
+            notifier.actions.lock().unwrap().is_empty(),
+            "build <= skipped_build must not fire OS update notification"
+        );
+        assert_eq!(
+            ui_state::UiState::load(&data.join("ui-state.json"))
+                .update_notices
+                .notified_build,
+            None
+        );
+
+        // 2. Open the main window and publish a newer build 12 (> skipped 11):
+        //    OS update notification MUST stay suppressed while the main window is open.
+        let deps = crate::views::setup::SetupDeps {
+            mic: Arc::new(FakeMicCapture::new(16_000)),
+            system: Arc::new(FakeSystemInfo::default()),
+        };
+        let window = cx
+            .update(|cx| crate::ui::open_main_window(&state, &deps, cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert!(cx.update(|cx| crate::ui::main_window_is_open(cx)));
+
+        publish_offer(&notices, 12, cx);
+        cx.run_until_parked();
+        assert!(
+            notifier.actions.lock().unwrap().is_empty(),
+            "OS update notification must not fire while the main window is open"
+        );
+
+        // 3. Close the main window: build 12 (> skipped 11) now fires its OS notification.
+        cx.update(|cx| {
+            let _ = window.update(cx, |_, window, _| window.remove_window());
+        });
+        cx.run_until_parked();
+        assert!(!cx.update(|cx| crate::ui::main_window_is_open(cx)));
+        assert_eq!(notifier.actions.lock().unwrap().len(), 1);
+        let posted_id = notifier.actions.lock().unwrap()[0].id.clone();
+        assert_eq!(
+            ui_state::UiState::load(&data.join("ui-state.json"))
+                .update_notices
+                .notified_build,
+            Some(12)
+        );
+
+        // 4. Re-opening the main window withdraws the already-posted OS update
+        //    notification so it does not linger beside the in-window offer;
+        //    closing the window again does not re-post build 12.
+        let reopened = cx
+            .update(|cx| crate::ui::open_main_window(&state, &deps, cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert!(
+            !notifier.act(&posted_id, "open"),
+            "opening the main window must withdraw an already-posted OS update notification"
+        );
+        cx.update(|cx| {
+            let _ = reopened.update(cx, |_, window, _| window.remove_window());
+        });
+        cx.run_until_parked();
+        assert_eq!(notifier.actions.lock().unwrap().len(), 1);
+    }
+
+    #[gpui::test]
     fn a_pending_post_error_retries_the_same_build_on_the_next_verified_check(
         cx: &mut gpui::TestAppContext,
     ) {
@@ -3704,6 +3838,7 @@ mod tests {
                     installed: release(10),
                     size: 1024,
                     release_notes: None,
+                    release_notes_i18n: None,
                     signer_pin: None,
                 }))),
                 cx,
@@ -3738,6 +3873,7 @@ mod tests {
             installed,
             size: 1024,
             release_notes: None,
+            release_notes_i18n: None,
             signer_pin: None,
         })));
         assert_eq!(
@@ -3869,6 +4005,7 @@ mod tests {
                 release: release(11),
                 size: 3_145_728,
                 release_notes: None,
+                release_notes_i18n: None,
                 installed: release(10),
                 signer_pin: Some("TEAMID1234".into()),
             }))
@@ -3887,6 +4024,77 @@ mod tests {
         assert_eq!(
             parse_progress(r#"{"progress":{"step":"other","bytes":1,"total":2}}"#),
             None
+        );
+    }
+
+    #[test]
+    fn parse_check_preserves_localized_release_notes_and_falls_back_cleanly() {
+        let available = json!({
+            "state": "available",
+            "version": "1.2.0",
+            "build": 11,
+            "target": "aarch64-apple-darwin",
+            "size": 3_145_728,
+            "release_notes": "- English flat fallback.",
+            "release_notes_i18n": {
+                "en": {
+                    "highlights": ["Faster transcription"],
+                    "body": "- Faster transcription\n\nEnglish details."
+                },
+                "pt-BR": {
+                    "highlights": ["Transcrição mais rápida"],
+                    "body": "- Transcrição mais rápida\n\nDetalhes em português."
+                }
+            },
+            "installed": identity(10),
+        });
+        let Some(CheckResult::Available(offer)) = parse_check(&available) else {
+            panic!("expected available offer");
+        };
+        assert_eq!(
+            offer.localized_highlights(i18n::Locale::EnUs),
+            &["Faster transcription".to_owned()]
+        );
+        assert_eq!(
+            offer.localized_highlights(i18n::Locale::PtBr),
+            &["Transcrição mais rápida".to_owned()]
+        );
+        // Missing French entry falls back to English.
+        assert_eq!(
+            offer.localized_highlights(i18n::Locale::FrFr),
+            &["Faster transcription".to_owned()]
+        );
+        assert_eq!(
+            offer.localized_body(i18n::Locale::PtBr),
+            Some("- Transcrição mais rápida\n\nDetalhes em português.")
+        );
+        assert_eq!(
+            offer.localized_body(i18n::Locale::FrFr),
+            Some("- Faster transcription\n\nEnglish details.")
+        );
+
+        // When release_notes_i18n is absent (e.g. nightly), fall back to flat release_notes.
+        let nightly = json!({
+            "state": "available",
+            "version": "1.2.0",
+            "build": 12,
+            "target": "aarch64-apple-darwin",
+            "size": 3_145_728,
+            "release_notes": "Nightly build 12.",
+            "installed": identity(10),
+        });
+        let Some(CheckResult::Available(nightly_offer)) = parse_check(&nightly) else {
+            panic!("expected nightly offer");
+        };
+        assert!(nightly_offer.release_notes_i18n.is_none());
+        assert!(
+            nightly_offer
+                .localized_highlights(i18n::Locale::PtBr)
+                .is_empty()
+        );
+        assert_eq!(
+            nightly_offer.localized_body(i18n::Locale::PtBr),
+            Some("Nightly build 12.")
         );
     }
 
@@ -4034,6 +4242,7 @@ mod tests {
                 release: release(11),
                 size: 1024,
                 release_notes: None,
+                release_notes_i18n: None,
                 installed: release(10),
                 signer_pin: Some("TEAMID1234".into()),
             }))
@@ -5287,6 +5496,7 @@ mod tests {
             installed: release(10),
             size: 1024,
             release_notes: None,
+            release_notes_i18n: None,
             signer_pin: None,
         }))
     }

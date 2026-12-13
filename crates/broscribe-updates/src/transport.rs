@@ -1768,7 +1768,7 @@ mod tests {
         let dummy_sha = "ab".repeat(32);
         json!({
             "format": MANIFEST_FORMAT,
-            "schema": 1,
+            "schema": 2,
             "product": "BroScribe",
             "channel": "stable",
             "version": "0.4.0",

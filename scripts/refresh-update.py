@@ -55,7 +55,8 @@ def verify_disk_image(packages: Path) -> None:
 
 
 def refresh_manifest(release: dict, downloads: Path, packages: Path, now: datetime, *,
-                     release_notes: str | None = None) -> dict:
+                     release_notes: str | None = None,
+                     release_notes_i18n: dict[str, dict] | None = None) -> dict:
     tag, layout = release_assets(release)
     expected = {asset["name"] for asset in release["assets"]}
     if {path.name for path in downloads.iterdir()} != expected:
@@ -66,7 +67,8 @@ def refresh_manifest(release: dict, downloads: Path, packages: Path, now: dateti
         for name in names:
             (downloads / name).rename(target / name)
     return metadata.combined_manifest(packages, tag, now, allow_legacy_layout=True,
-                                      release_notes=release_notes)
+                                      release_notes=release_notes,
+                                      release_notes_i18n=release_notes_i18n)
 
 
 def require_baseline(release: dict, event: str, allow_missing: bool) -> bool:
@@ -93,12 +95,17 @@ def authenticate_baseline(path: Path, cli: Path) -> dict:
 
 
 def check_previous(old: dict, fresh: dict) -> None:
-    """Only the two timestamps may change when replacing an existing envelope."""
+    """Only the two timestamps (and an intentional schema 1 -> 2 rollover)
+    may change when replacing an existing envelope."""
     timestamps = {"published_at", "expires_at"}
-    if {k: v for k, v in old.items() if k not in timestamps} != {
-        k: v for k, v in fresh.items() if k not in timestamps
-    }:
-        raise ValueError("the existing update envelope describes different release artifacts")
+    old_body = {k: v for k, v in old.items() if k not in timestamps}
+    fresh_body = {k: v for k, v in fresh.items() if k not in timestamps}
+    if old_body == fresh_body:
+        return
+    if old_body.get("schema") == 1 and fresh_body.get("schema") == 2:
+        if {**old_body, "schema": 2} == fresh_body:
+            return
+    raise ValueError("the existing update envelope describes different release artifacts")
 
 
 def publish_envelope(tag: str, cli: Path, signed: Path, backup: Path | None, *, retries: int = 1) -> None:
@@ -174,8 +181,10 @@ def main() -> int:
         else:
             old = authenticate_baseline(args.downloads / ENVELOPE, args.cli) if has_baseline else None
             prior_notes = old.get("release_notes") if isinstance(old, dict) else None
+            prior_notes_i18n = old.get("release_notes_i18n") if isinstance(old, dict) else None
             manifest = refresh_manifest(release, args.downloads, args.packages, datetime.now(timezone.utc),
-                                        release_notes=prior_notes)
+                                        release_notes=prior_notes,
+                                        release_notes_i18n=prior_notes_i18n)
             if old is not None:
                 check_previous(old, manifest)
             verify_disk_image(args.packages)

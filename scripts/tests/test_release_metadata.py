@@ -27,7 +27,7 @@ URL = f"https://updates.example/stable/{NAME}"
 NOW = datetime(2026, 11, 17, 10, 0, 0, 123456, tzinfo=timezone.utc)
 SIGNING = {"authorities": [DEV_ID, "Developer ID Certification Authority"],
            "team_identifier": "SYNTH12345", "designated_requirement": "identifier x"}
-# The fields of the updater's schema 1 manifest (crates/broscribe-updates/src/manifest.rs).
+# The fields of the updater's schema 2 manifest (crates/broscribe-updates/src/manifest.rs).
 MANIFEST_FIELDS = {"format", "schema", "product", "channel", "version", "build", "published_at",
                    "expires_at", "artifacts"}
 ARTIFACT_FIELDS = {"target", "app_id", "url", "size", "sha256", "archive", "root", "entries",
@@ -95,7 +95,7 @@ class ManifestTests(unittest.TestCase):
         self.assertEqual(
             (manifest["format"], manifest["schema"], manifest["product"], manifest["channel"],
              manifest["version"], manifest["build"]),
-            ("broscribe-release-manifest", 1, "BroScribe", "stable", "0.2.0", 12))
+            ("broscribe-release-manifest", 2, "BroScribe", "stable", "0.2.0", 12))
         self.assertEqual(manifest["published_at"], "2026-11-17T10:00:00Z")
         self.assertEqual(manifest["expires_at"], "2026-12-17T10:00:00Z")
         self.assertEqual(artifact, {
@@ -171,6 +171,212 @@ class ManifestTests(unittest.TestCase):
         self.refused("expire", record=record, days=366)
         self.refused("MAJOR.MINOR.PATCH", record=record | {"version": "0.02.0"})
         self.refused("positive integer", record=record | {"build": True})
+
+    def test_release_notes_dir_populates_schema_2_i18n_and_english_fallback(self):
+        notes_dir = self.root / "release-notes" / "0.2.0"
+        notes_dir.mkdir(parents=True)
+        (notes_dir / "en.md").write_text(
+            "- Faster local transcription.\n"
+            "- Cleaner meeting exports.\n\n"
+            "BroScribe also improves reconnect stability.\n",
+            encoding="utf-8",
+        )
+        (notes_dir / "pt-BR.md").write_text(
+            "- Transcrição local mais rápida.\n"
+            "- Exportações de reunião mais limpas.\n",
+            encoding="utf-8",
+        )
+        (notes_dir / "fr.md").write_text(
+            "* Transcription locale plus rapide.\n"
+            "* Exports de réunion plus propres.\n",
+            encoding="utf-8",
+        )
+
+        provenance = self.dist / "record.provenance.json"
+        provenance.write_text(json.dumps(self.record()), encoding="utf-8")
+        out = self.root / "manifest-i18n.json"
+        code, err = quiet(metadata.main, [
+            "manifest", "--artifact", str(self.artifact), "--provenance", str(provenance),
+            "--url", URL, "--channel", "stable", "--expires-days", "30",
+            "--release-notes-dir", str(notes_dir), "--out", str(out),
+        ])
+        self.assertEqual(code, 0, err)
+        manifest = json.loads(out.read_bytes())
+        self.assertEqual(manifest["schema"], 2)
+        self.assertEqual(
+            manifest["release_notes"],
+            "- Faster local transcription.\n- Cleaner meeting exports.\n\nBroScribe also improves reconnect stability.",
+        )
+        self.assertEqual(set(manifest["release_notes_i18n"]), {"en", "pt-BR", "fr"})
+        self.assertEqual(
+            manifest["release_notes_i18n"]["en"]["highlights"],
+            ["Faster local transcription.", "Cleaner meeting exports."],
+        )
+        self.assertEqual(
+            manifest["release_notes_i18n"]["fr"]["highlights"],
+            ["Transcription locale plus rapide.", "Exports de réunion plus propres."],
+        )
+
+        # Separate --release-notes-file overrides flat release_notes while keeping release_notes_i18n.
+        custom_notes = self.root / "custom.md"
+        custom_notes.write_text("Custom flat fallback notes.\n", encoding="utf-8")
+        out2 = self.root / "manifest-i18n-custom.json"
+        code, err = quiet(metadata.main, [
+            "manifest", "--artifact", str(self.artifact), "--provenance", str(provenance),
+            "--url", URL, "--channel", "stable", "--expires-days", "30",
+            "--release-notes-dir", str(notes_dir), "--release-notes-file", str(custom_notes),
+            "--out", str(out2),
+        ])
+        self.assertEqual(code, 0, err)
+        manifest2 = json.loads(out2.read_bytes())
+        self.assertEqual(manifest2["release_notes"], "Custom flat fallback notes.")
+        self.assertEqual(set(manifest2["release_notes_i18n"]), {"en", "pt-BR", "fr"})
+
+        # CLI release-notes validator accepts both --dir and --root.
+        code, err = quiet(metadata.main, ["release-notes", "--dir", str(notes_dir)])
+        self.assertEqual(code, 0, err)
+        code, err = quiet(metadata.main, ["release-notes", "--root", str(self.root / "release-notes")])
+        self.assertEqual(code, 0, err)
+
+    def test_localized_release_notes_validator_rejects_invalid_files(self):
+        bad_cases = [
+            ("empty", "   \n"),
+            ("zero highlights", "Plain paragraph with no leading bullet.\n"),
+            ("four highlights", "- One\n- Two\n- Three\n- Four\n"),
+            ("PR number", "- Faster startup (#123)\n"),
+            ("bare PR number", "- Fixes #42\n"),
+            ("NBR marker", "- [NBR] Smaller HTTP headers\n"),
+            ("bold scope prefix", "- **UI:** Cleaner layout\n"),
+            ("markdown link", "- Read the [guide](https://example.invalid/doc)\n"),
+            ("control char", "- Bad\x00byte\n"),
+            ("tab in highlight", "- Bad\ttab\n"),
+            ("missing blank line before body", "- Highlight one\nExtra paragraph directly underneath.\n"),
+            ("too long highlight", "- " + ("a" * 181) + "\n"),
+            ("oversized body", "- Short highlight\n\n" + ("b" * (16 * 1024 + 1)) + "\n"),
+            ("untranslated marker", "- Short highlight\n\n<!-- TODO: translate -->\n"),
+        ]
+        for label, content in bad_cases:
+            with self.subTest(case=label):
+                with self.assertRaises(metadata.MetadataError):
+                    metadata.parse_localized_release_note(content, label=label)
+
+        # Untranslated marker is accepted only when allow_untranslated=True.
+        parsed_starter = metadata.parse_localized_release_note(
+            "- Short highlight\n\n<!-- TODO: translate -->\n",
+            label="starter",
+            allow_untranslated=True,
+        )
+        self.assertEqual(parsed_starter["highlights"], ["Short highlight"])
+
+        # Missing locale file fails closed.
+        missing_dir = self.root / "release-notes-missing" / "0.2.0"
+        missing_dir.mkdir(parents=True)
+        (missing_dir / "en.md").write_text("- One\n", encoding="utf-8")
+        (missing_dir / "pt-BR.md").write_text("- Um\n", encoding="utf-8")
+        with self.assertRaises(metadata.MetadataError):
+            metadata.load_localized_release_notes(missing_dir)
+
+        # Stray file and case mismatch fail closed.
+        stray_dir = self.root / "release-notes-stray" / "0.2.0"
+        stray_dir.mkdir(parents=True)
+        (stray_dir / "en.md").write_text("- One\n", encoding="utf-8")
+        (stray_dir / "pt-BR.md").write_text("- Um\n", encoding="utf-8")
+        (stray_dir / "fr.md").write_text("- Un\n", encoding="utf-8")
+        (stray_dir / "extra.md").write_text("- Extra\n", encoding="utf-8")
+        with self.assertRaisesRegex(metadata.MetadataError, "unexpected: extra.md"):
+            metadata.load_localized_release_notes(stray_dir)
+
+        case_dir = self.root / "release-notes-case" / "0.2.0"
+        case_dir.mkdir(parents=True)
+        (case_dir / "en.md").write_text("- One\n", encoding="utf-8")
+        (case_dir / "pt-br.md").write_text("- Um\n", encoding="utf-8")
+        (case_dir / "fr.md").write_text("- Un\n", encoding="utf-8")
+        with self.assertRaises(metadata.MetadataError):
+            metadata.load_localized_release_notes(case_dir)
+
+        # Symlinked notes_dir fails closed.
+        real_dir = self.root / "release-notes-real" / "0.2.0"
+        real_dir.mkdir(parents=True)
+        (real_dir / "en.md").write_text("- One\n", encoding="utf-8")
+        (real_dir / "pt-BR.md").write_text("- Um\n", encoding="utf-8")
+        (real_dir / "fr.md").write_text("- Un\n", encoding="utf-8")
+        symlink_dir = self.root / "release-notes-link"
+        symlink_dir.symlink_to(real_dir)
+        with self.assertRaisesRegex(metadata.MetadataError, "symlink"):
+            metadata.load_localized_release_notes(symlink_dir)
+
+        # Existing symlinked release-notes root fails closed everywhere.
+        root_link = self.root / "release-notes-root-link"
+        root_link.symlink_to(self.root / "release-notes-real")
+        with self.assertRaisesRegex(metadata.MetadataError, "symlink"):
+            metadata.validate_release_notes_root(root_link)
+        with self.assertRaisesRegex(metadata.MetadataError, "symlink"):
+            metadata.load_localized_release_notes(root_link / "0.2.0")
+
+        # Dangling symlinked release-notes root fails closed even without --require-version.
+        dangling_root = self.root / "release-notes-dangling-root"
+        dangling_root.symlink_to(self.root / "does-not-exist")
+        with self.assertRaisesRegex(metadata.MetadataError, "symlink"):
+            metadata.validate_release_notes_root(dangling_root)
+        with self.assertRaisesRegex(metadata.MetadataError, "symlink"):
+            metadata.load_localized_release_notes(dangling_root / "0.2.0")
+
+        # --require-version fails if the version directory or root is missing.
+        with self.assertRaisesRegex(metadata.MetadataError, "missing required"):
+            metadata.validate_release_notes_root(self.root / "no-such-root", require_version="0.7.0")
+        with self.assertRaisesRegex(metadata.MetadataError, "missing required"):
+            metadata.validate_release_notes_root(self.root / "release-notes-real", require_version="0.7.0")
+        self.assertEqual(
+            metadata.validate_release_notes_root(self.root / "release-notes-real", require_version="0.2.0"),
+            ["0.2.0"],
+        )
+
+    def test_bcp47_locale_tag_validation_matches_rust_rules(self):
+        for valid in [
+            "en",
+            "pt-BR",
+            "fr",
+            "fil",
+            "es-419",
+            "zh-Hans",
+            "zh-Hant-TW",
+            "zh-Hans-419",
+            "sr-Cyrl-RS",
+        ]:
+            with self.subTest(valid=valid):
+                cleaned = metadata.validate_release_notes_i18n(
+                    {valid: {"highlights": ["One"], "body": "- One"}}
+                )
+                self.assertIn(valid, cleaned)
+
+        for invalid in [
+            "",
+            "e",
+            "engl",
+            "EN",
+            "en-",
+            "-en",
+            "en_US",
+            "en/US",
+            "en--US",
+            "en-x",
+            "en-1",
+            "en-12",
+            "en-1234",
+            "en-us",
+            "en-US-US",
+            "zh-hans",
+            "zh-HANS",
+            "zh-Hans-Hant",
+            "zh-TW-Hans",
+            "en-US-x-priv",
+            "en-123456789",
+        ]:
+            with self.subTest(invalid=invalid):
+                with self.assertRaises(metadata.MetadataError):
+                    metadata.validate_release_notes_i18n(
+                        {invalid: {"highlights": ["One"], "body": "- One"}}
+                    )
 
 
 class EnvelopeTests(unittest.TestCase):
