@@ -341,6 +341,27 @@ undercounting (with an up-to-10 s `s.waiting` backoff note and brief
 `scheduler.rs` worker-finish reservation window before clearing `running`). OS
 failure notifications use concise cause sentences (including `"interrupted"`
 and `"consent required"`).
+On the Activity route (`ActivityController` / `ActivityPage`), rows are grouped
+into four non-empty D31 sections in priority order (`Needs you`, `In progress`,
+`Queued`, `Done today`) under surface band headers with tabular counts,
+per-kind bundled Lucide icons tinted by state, decorative status pills paired
+with status-inclusive `Role::ListItem` accessible names, right-aligned local
+timestamps (suppressing `DateTime::default()`), determinate progress bars when
+`fraction.is_finite()`, and a 1.5 s cancellable `"Copied"` confirmation with a
+`Role::Status` announcement. Worker notices follow the SHL-F85 split:
+`WorkerNotice::Restarting` renders above the groups on Activity only (static
+`StatusKind::Attention`, no spinner, uncounted), while
+`WorkerNotice::Unavailable` renders as the first item of Activity's `Needs you`
+group (counted once across `Needs you`, the Activity subtitle, and the sidebar
+red badge) and in the global shell banner only on non-Activity routes
+(`MainWindow::shows_shell_worker_notice`). `SidebarActivity` observes
+`AppState`, `ActivityFeed`, and `ImportRuns` through `activity::summary`: the
+full sidebar shows `nav-activity-badge` only when `needs_you_count > 0`
+(glyph-free `BadgeTone::Failed` when `failure_count > 0`, else amber
+`kit::count_badge`), while the narrow rail shows a red, amber, or violet status
+dot. `ActivityAnnouncements` caches locale-independent `AnnouncementKey` values
+so progress ticks and lazy `ModelDisplayNames` resolution never re-announce
+while live locale switches render immediately in the active language.
 For upcoming events, request `Call::CalendarUpcoming` through
 `DaemonClient::request` and read the resulting `UpcomingCalendar` snapshot,
 including its effective policy labels. Meeting, Review and recording use
