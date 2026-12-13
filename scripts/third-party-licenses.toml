@@ -283,6 +283,14 @@ sha256 = "d130affc26760004865ad4fb009f8daf7f6d4b1b738f01fb7623e99c1a275a4a"
 evidence = "https://github.com/dignifiedquire/sonora/blob/1632d47c1e77d0857f9145bd175134b348541e11/LICENSE (repository root at the commit in .cargo_vcs_info.json; the crate folder has none)."
 
 [[text]]
+name = "sonora-agc2"
+version = "0.3.0"
+license = "BSD-3-Clause"
+file = "licenses/rnnoise-COPYING.txt"
+sha256 = "e2f59ff41d9d03adc3dcf3deff170f8c8cf4a6eb4a9b174762a7656d23200ffa"
+evidence = "sonora-agc2 embeds Chromium/WebRTC's RNNoise RNN VAD weights (ported from third_party/rnnoise/src/rnn_vad_weights.cc), whose BSD-3-Clause COPYING notice (https://chromium.googlesource.com/chromium/src/+/main/third_party/rnnoise/COPYING) is omitted from the crate's own LICENSE file and must be reproduced in binary distributions."
+
+[[text]]
 name = "taffy"
 version = "0.15.1"
 license = "MIT"

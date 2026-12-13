@@ -13,6 +13,7 @@ pub mod registry;
 pub mod sherpa;
 pub mod store;
 pub mod text_embedding;
+pub mod webrtc_vad;
 pub mod whisper;
 
 pub use adapters::{
@@ -29,6 +30,7 @@ pub use registry::{
 pub use sherpa::SherpaProvider;
 pub use store::{Health, ModelStore, OrphanedModel, VerifiedMarker};
 pub use text_embedding::{FakeTextEmbedder, HttpEmbedder, Model2VecEmbedder, TextEmbedder};
+pub use webrtc_vad::WebRtcVad;
 pub use whisper::WhisperAsr;
 
 /// Public-domain 5.0 s 16 kHz mono PCM16 WAV clip (J.F. Kennedy inaugural

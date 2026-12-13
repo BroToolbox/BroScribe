@@ -90,9 +90,12 @@ impl SherpaProvider {
         Ok((entry, self.store.content_dir(entry)?))
     }
 
-    /// Silero VAD with an explicit configuration (registry params, falling
-    /// back to plan §13.11's values).
-    pub fn load_vad(&self, id: &str) -> Result<SherpaVad> {
+    /// Silero VAD (ONNX) or built-in WebRTC VAD (`sonora-agc2`).
+    pub fn load_vad(&self, id: &str) -> Result<Box<dyn Vad + Send>> {
+        let entry = self.registry.require_as(id, Role::Vad)?;
+        if entry.is_built_in() {
+            return Ok(Box::new(crate::webrtc_vad::WebRtcVad::from_entry(entry)?));
+        }
         let (entry, root) = self.installed(id, Role::Vad)?;
         let config = so::VadModelConfig {
             silero_vad: so::SileroVadModelConfig {
@@ -112,20 +115,28 @@ impl SherpaProvider {
         let buffer_s = f32_param(entry, "buffer_s", 60.0)?;
         let vad =
             so::VoiceActivityDetector::create(&config, buffer_s).ok_or_else(|| load_failed(id))?;
-        Ok(SherpaVad { vad })
+        Ok(Box::new(SherpaVad { vad }))
     }
 
-    /// Offline transducer recognizer with greedy search and no hotwords.
+    /// Offline ONNX recognizer (transducer or Moonshine).
     pub fn load_asr(&self, id: &str) -> Result<SherpaAsr> {
         let (entry, root) = self.installed(id, Role::Asr)?;
-        transducer(id, entry, &root)
+        match sherpa_asr_arch(entry)? {
+            SherpaAsrArch::Transducer => transducer(id, entry, &root),
+            SherpaAsrArch::Moonshine => moonshine(id, entry, &root),
+        }
     }
 
     /// The live-preview recognizer: a model with the `live` role (see
     /// [`Registry::live_model`]), loaded like [`Self::load_asr`].
     pub fn load_live(&self, id: &str) -> Result<SherpaAsr> {
         let (entry, root) = self.installed(id, Role::Live)?;
-        transducer(id, entry, &root)
+        match sherpa_asr_arch(entry)? {
+            SherpaAsrArch::Transducer => transducer(id, entry, &root),
+            SherpaAsrArch::Moonshine => Err(Error::Unsupported(format!(
+                "model {id} does not support live streaming"
+            ))),
+        }
     }
 
     /// pyannote segmentation + the given speaker-embedding model + fast
@@ -231,6 +242,23 @@ impl SherpaProvider {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SherpaAsrArch {
+    Transducer,
+    Moonshine,
+}
+
+fn sherpa_asr_arch(entry: &ModelEntry) -> Result<SherpaAsrArch> {
+    match entry.param_str("architecture")? {
+        None | Some("transducer") => Ok(SherpaAsrArch::Transducer),
+        Some("moonshine") => Ok(SherpaAsrArch::Moonshine),
+        Some(other) => Err(Error::InvalidInput(format!(
+            "model {}: unsupported sherpa ASR architecture `{other}`",
+            entry.id
+        ))),
+    }
+}
+
 /// An offline transducer recognizer (greedy search, no hotwords) from an
 /// installed model folder.
 fn transducer(id: &str, entry: &ModelEntry, root: &Path) -> Result<SherpaAsr> {
@@ -253,13 +281,38 @@ fn transducer(id: &str, entry: &ModelEntry, root: &Path) -> Result<SherpaAsr> {
     config.hotwords_file = None;
     config.hotwords_score = 0.0;
     let recognizer = so::OfflineRecognizer::create(&config).ok_or_else(|| load_failed(id))?;
-    Ok(SherpaAsr { recognizer })
+    Ok(SherpaAsr {
+        recognizer,
+        allow_untimed: false,
+    })
+}
+
+/// Offline Moonshine recognizer (greedy search, region-level text without word
+/// timestamps). Do not set `model_type` so sherpa dispatches via `moonshine`.
+fn moonshine(id: &str, entry: &ModelEntry, root: &Path) -> Result<SherpaAsr> {
+    let mut config = so::OfflineRecognizerConfig::default();
+    config.model_config.moonshine = so::OfflineMoonshineModelConfig {
+        preprocessor: Some(model_path(entry, root, PREPROCESSOR)?),
+        encoder: Some(model_path(entry, root, MOONSHINE_ENCODER)?),
+        uncached_decoder: Some(model_path(entry, root, UNCACHED_DECODER)?),
+        cached_decoder: Some(model_path(entry, root, CACHED_DECODER)?),
+        merged_decoder: None,
+    };
+    config.model_config.tokens = Some(model_path(entry, root, TOKENS)?);
+    config.model_config.num_threads = threads(entry, DEFAULT_THREADS)?;
+    config.model_config.provider = Some(PROVIDER.into());
+    config.decoding_method = Some("greedy_search".into());
+    let recognizer = so::OfflineRecognizer::create(&config).ok_or_else(|| load_failed(id))?;
+    Ok(SherpaAsr {
+        recognizer,
+        allow_untimed: true,
+    })
 }
 
 impl ModelProvider for SherpaProvider {
     fn load(&self, profile: &Profile) -> Result<ModelSet> {
         Ok(ModelSet {
-            vad: Box::new(self.load_vad(&profile.vad)?),
+            vad: self.load_vad(&profile.vad)?,
             asr: self.load_any_asr(&profile.asr)?,
             diarizer: Box::new(
                 self.load_diarizer(&profile.diarization, &profile.speaker_embedding)?,
@@ -269,8 +322,7 @@ impl ModelProvider for SherpaProvider {
     }
 
     fn load_vad(&self, model_id: &str) -> Result<Box<dyn Vad + Send>> {
-        // The inherent loader of the same name, boxed.
-        Ok(Box::new(SherpaProvider::load_vad(self, model_id)?))
+        SherpaProvider::load_vad(self, model_id)
     }
 
     fn load_asr(&self, model_id: &str) -> Result<Box<dyn Asr + Send>> {
@@ -310,6 +362,16 @@ const SEGMENTATION: ModelPath = ("segmentation", &["model.onnx", "model.int8.onn
 const ENCODER: ModelPath = ("encoder", &["encoder.int8.onnx", "encoder.onnx"]);
 const DECODER: ModelPath = ("decoder", &["decoder.int8.onnx", "decoder.onnx"]);
 const JOINER: ModelPath = ("joiner", &["joiner.int8.onnx", "joiner.onnx"]);
+const PREPROCESSOR: ModelPath = ("preprocessor", &["preprocess.onnx"]);
+const MOONSHINE_ENCODER: ModelPath = ("encoder", &["encode.int8.onnx", "encode.onnx"]);
+const UNCACHED_DECODER: ModelPath = (
+    "uncached_decoder",
+    &["uncached_decode.int8.onnx", "uncached_decode.onnx"],
+);
+const CACHED_DECODER: ModelPath = (
+    "cached_decoder",
+    &["cached_decode.int8.onnx", "cached_decode.onnx"],
+);
 const TOKENS: ModelPath = ("tokens", &["tokens.txt"]);
 
 pub(crate) fn check_archive_files(
@@ -318,7 +380,17 @@ pub(crate) fn check_archive_files(
 ) -> Result<()> {
     for role in &entry.roles {
         let required: &[ModelPath] = match (entry.runtime.as_str(), role) {
-            ("onnx", Role::Asr | Role::Live) => &[ENCODER, DECODER, JOINER, TOKENS],
+            ("onnx", Role::Asr) => match sherpa_asr_arch(entry)? {
+                SherpaAsrArch::Transducer => &[ENCODER, DECODER, JOINER, TOKENS],
+                SherpaAsrArch::Moonshine => &[
+                    PREPROCESSOR,
+                    MOONSHINE_ENCODER,
+                    UNCACHED_DECODER,
+                    CACHED_DECODER,
+                    TOKENS,
+                ],
+            },
+            ("onnx", Role::Live) => &[ENCODER, DECODER, JOINER, TOKENS],
             ("onnx", Role::Diarization) => &[SEGMENTATION],
             ("onnx", Role::Vad | Role::SpeakerEmbedding) | ("whisper", Role::Asr) => &[MODEL],
             _ => continue,
@@ -433,10 +505,20 @@ pub(crate) fn split_long(
         let end = end.min(samples.len());
         let mut cur = start;
         while end.saturating_sub(cur) > max_len {
-            let mut best: Option<(f32, usize)> = None;
+            let mut best: Option<(f64, usize)> = None;
             let mut f = cur + frame;
             while f + frame <= cur + max_len {
-                let energy: f32 = samples[f..f + frame].iter().map(|x| x * x).sum();
+                let energy: f64 = samples[f..f + frame]
+                    .iter()
+                    .map(|&x| {
+                        if x.is_finite() {
+                            let s = f64::from(x);
+                            s * s
+                        } else {
+                            0.0
+                        }
+                    })
+                    .sum();
                 if best.is_none_or(|(b, _)| energy <= b) {
                     best = Some((energy, f + frame / 2));
                 }
@@ -453,9 +535,11 @@ pub(crate) fn split_long(
     out
 }
 
-/// Parakeet (or another offline transducer) with greedy search.
+/// Offline ONNX ASR (transducer with token times, or Moonshine returning
+/// region-level untimed text).
 pub struct SherpaAsr {
     recognizer: so::OfflineRecognizer,
+    allow_untimed: bool,
 }
 
 impl Asr for SherpaAsr {
@@ -471,10 +555,11 @@ impl Asr for SherpaAsr {
             .ok_or_else(|| Error::Inference("speech recognition returned no result".into()))?;
         Ok(AsrOutput {
             text: result.text.trim().to_owned(),
-            tokens: tokens_from(
+            tokens: tokens_for_result(
                 &result.tokens,
                 result.timestamps.as_deref(),
                 result.durations.as_deref(),
+                self.allow_untimed,
             )?,
         })
     }
@@ -483,6 +568,18 @@ impl Asr for SherpaAsr {
     fn accepts_hotwords(&self) -> bool {
         false
     }
+}
+
+pub(crate) fn tokens_for_result(
+    tokens: &[String],
+    timestamps: Option<&[f32]>,
+    durations: Option<&[f32]>,
+    allow_untimed: bool,
+) -> Result<Vec<AsrToken>> {
+    if allow_untimed && timestamps.is_none_or(|t| t.len() != tokens.len()) {
+        return Ok(Vec::new());
+    }
+    tokens_from(tokens, timestamps, durations)
 }
 
 /// Pairs tokens with their start times and (positive) durations.
@@ -620,6 +717,17 @@ mod tests {
     }
 
     #[test]
+    fn split_long_ignores_non_finite_samples_in_first_candidate_frame() {
+        // Frame 1 (first candidate frame) contains NaN/Inf; frame 37 is still chosen.
+        let mut samples = vec![0.5f32; 1_000];
+        samples[10] = f32::NAN;
+        samples[11] = f32::INFINITY;
+        samples[370..380].fill(0.0);
+        let out = split_long(&samples, &[(0, 1_000)], 700, 10);
+        assert_eq!(out, [(0, 375), (375, 1_000)]);
+    }
+
+    #[test]
     fn split_long_handles_many_pieces() {
         let samples = vec![0.1f32; 10_000];
         let out = split_long(&samples, &[(100, 10_000)], 1_000, 16);
@@ -648,6 +756,33 @@ mod tests {
             "inference"
         );
         assert!(tokens_from(&[], None, None).unwrap().is_empty());
+        assert_eq!(
+            tokens_for_result(&toks, None, None, false)
+                .unwrap_err()
+                .code(),
+            "inference"
+        );
+        assert!(
+            tokens_for_result(&toks, None, None, true)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            tokens_for_result(&toks, Some(&[0.1, 0.5]), Some(&[0.2, 0.3]), true)
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn builtin_webrtc_vad_loads_without_downloaded_files() {
+        let data = tempfile::tempdir().unwrap();
+        let p = SherpaProvider::new(Registry::builtin().unwrap(), data.path());
+        let mut vad = p.load_vad("webrtc-vad").unwrap();
+        let segs = vad.segments(&crate::sample_clip_5s_pcm16k()).unwrap();
+        assert!(!segs.is_empty());
+        assert!(std::fs::read_dir(data.path()).unwrap().next().is_none());
     }
 
     #[test]
@@ -944,6 +1079,28 @@ mod tests {
             assert!(!segs.is_empty());
             assert!(segs.iter().all(|s| s.end_s > s.start_s));
             assert!(set.diarizer.diarize(&[]).unwrap().is_empty());
+        }
+
+        #[test]
+        #[ignore = "needs downloaded models"]
+        fn moonshine_base_transcribes_sample_clip() {
+            let p = provider(&["moonshine-base"]);
+            let asr = p.load_asr("moonshine-base").unwrap();
+            let clip = crate::sample_clip_5s_pcm16k();
+            let out = asr.transcribe(&clip).unwrap();
+            eprintln!(
+                "moonshine-base text={:?} tokens={}",
+                out.text,
+                out.tokens.len()
+            );
+            let lower = out.text.to_lowercase();
+            assert!(
+                lower.contains("ask") || lower.contains("country") || lower.contains("fellow"),
+                "unexpected Moonshine transcript: {:?}",
+                out.text
+            );
+            assert!(out.tokens.is_empty());
+            assert!(!asr.accepts_hotwords());
         }
     }
 }

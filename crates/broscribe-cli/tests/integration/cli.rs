@@ -7555,6 +7555,61 @@ fn settings_and_setup_use_effective_migrated_speaker_model_without_rewriting_con
 }
 
 #[test]
+fn builtin_webrtc_vad_lifecycle_and_moonshine_base_catalogue() {
+    let f = Fixture::new();
+
+    // Catalogue reports built-in `webrtc-vad` already installed with zero download bytes,
+    // and includes `moonshine-base` and its profile.
+    let list = f.json(&["models", "list"]);
+    let models = list["models"].as_array().unwrap();
+    let webrtc = models.iter().find(|m| m["id"] == "webrtc-vad").unwrap();
+    assert_eq!(webrtc["is_built_in"], true, "{webrtc}");
+    assert_eq!(webrtc["state"], "installed", "{webrtc}");
+    assert_eq!(webrtc["bytes"], 0, "{webrtc}");
+    assert_eq!(webrtc["disk_bytes"], 0, "{webrtc}");
+    assert_eq!(webrtc["has_model_files"], false, "{webrtc}");
+
+    let moonshine = models.iter().find(|m| m["id"] == "moonshine-base").unwrap();
+    assert_eq!(moonshine["languages"], serde_json::json!(["en"]));
+    assert!(
+        list["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == "moonshine-base")
+    );
+
+    // `models pull webrtc-vad` is a no-op returning already_installed without network.
+    let pulled = f.json(&["models", "pull", "webrtc-vad"]);
+    assert_eq!(pulled["outcome"], "already_installed", "{pulled}");
+
+    // `models use vad webrtc-vad --require-installed` activates cleanly.
+    let used = f.json(&["models", "use", "vad", "webrtc-vad", "--require-installed"]);
+    assert_eq!(used["changed"], true, "{used}");
+    assert_eq!(used["installed"], true, "{used}");
+    assert_eq!(
+        Config::load(&f.data_dir()).unwrap().profile.vad,
+        "webrtc-vad"
+    );
+
+    // `models doctor` includes active built-in `webrtc-vad` as installed.
+    let doc = f.json(&["models", "doctor"]);
+    let doc_row = doc["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == "webrtc-vad")
+        .unwrap();
+    assert_eq!(doc_row["state"], "installed", "{doc}");
+    assert_eq!(doc_row["active_for"], serde_json::json!(["vad"]), "{doc}");
+
+    // Built-in models cannot be removed.
+    let (code, rm_out, rm_err) = f.run(&["--json", "models", "remove", "webrtc-vad", "--yes"]);
+    assert_ne!(code, 0);
+    assert!(rm_out.contains("invalid_input"), "{rm_out}{rm_err}");
+}
+
+#[test]
 fn direct_import_keeps_its_recording_when_the_policy_switches_meanwhile() {
     let f = Fixture::new();
     let data = f.data_dir();
