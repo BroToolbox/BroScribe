@@ -20,7 +20,7 @@ use crate::ui::type_scale::{TextRole, TextRoleExt as _, tabular};
 use crate::ui::{brand, format, icons, kit, text_line};
 
 use super::actions::Operation;
-use super::model::{self, ActivityGroup, ActivitySummary, ButtonIdKind, Row, SemanticLabel};
+use super::model::{self, ActivityGroup, ActivitySummary, ButtonIdKind, Row, SemanticText};
 use super::{ActivityController, CleanupDismissKind, CopiedTarget};
 
 #[cfg(test)]
@@ -94,32 +94,10 @@ pub(super) enum AnnouncementKind {
     Status,
 }
 
-/// Locale-independent text cached in [`AnnouncementKey`]. App-authored copy
-/// uses [`Self::Semantic`] so live locale switches re-translate it immediately;
-/// core/daemon/user-supplied text uses [`Self::Raw`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum AnnouncementText {
-    Semantic(SemanticLabel),
-    Raw(String),
-}
-
-impl AnnouncementText {
-    fn from_row(row: &Row) -> Self {
-        match &row.announcement_label {
-            Some(semantic) => Self::Semantic(semantic.clone()),
-            None => Self::Raw(row.item.label.clone()),
-        }
-    }
-
-    fn resolve(&self, locale: Locale) -> String {
-        match self {
-            Self::Semantic(SemanticLabel::Static(key)) => i18n::t_in(locale, *key).to_owned(),
-            Self::Semantic(SemanticLabel::Title { key, title }) => {
-                i18n::fmt_in(locale, *key, &[("title", title)])
-            }
-            Self::Raw(text) => text.clone(),
-        }
-    }
+fn announcement_label(row: &Row) -> SemanticText {
+    row.announcement_label
+        .clone()
+        .unwrap_or_else(|| SemanticText::Raw(row.item.label.clone()))
 }
 
 /// Locale-independent announcement key cached by [`super::ActivityAnnouncements`].
@@ -129,15 +107,15 @@ impl AnnouncementText {
 pub(super) enum AnnouncementKey {
     Failed {
         is_cleanup: bool,
-        label: AnnouncementText,
+        label: SemanticText,
         subject: Option<String>,
-        detail: String,
+        detail: SemanticText,
     },
     DoneWithProblems {
-        label: AnnouncementText,
+        label: SemanticText,
     },
     Running {
-        label: AnnouncementText,
+        label: SemanticText,
         detail: Option<String>,
     },
     Confirmation {
@@ -164,22 +142,22 @@ pub(super) fn announcement_key(row: &Row) -> Option<(String, AnnouncementKind, A
                 AnnouncementKind::Alert,
                 AnnouncementKey::Failed {
                     is_cleanup,
-                    label: AnnouncementText::from_row(row),
+                    label: announcement_label(row),
                     subject,
-                    detail: row.announcement_failure_words.clone(),
+                    detail: row.announcement_failure_detail.clone(),
                 },
             )
         }
         ActivityState::DoneWithProblems => (
             AnnouncementKind::Status,
             AnnouncementKey::DoneWithProblems {
-                label: AnnouncementText::from_row(row),
+                label: announcement_label(row),
             },
         ),
         ActivityState::Running => (
             AnnouncementKind::Status,
             AnnouncementKey::Running {
-                label: AnnouncementText::from_row(row),
+                label: announcement_label(row),
                 detail: row.announcement_detail.clone(),
             },
         ),
@@ -209,10 +187,13 @@ pub(super) fn format_announcement(key: &AnnouncementKey, locale: Locale) -> Stri
             detail,
         } => {
             let label = label.resolve(locale);
+            let detail_text = detail.resolve(locale);
             if *is_cleanup {
-                return format_subject_detail(&label, subject.as_deref(), detail, locale);
+                return format_subject_detail(&label, subject.as_deref(), &detail_text, locale);
             }
-            if detail.is_empty() || detail == i18n::t_in(Locale::EnUs, Key::ActivityBadgeFailed) {
+            if detail_text.is_empty()
+                || detail_text == i18n::t_in(Locale::EnUs, Key::ActivityBadgeFailed)
+            {
                 match subject.as_deref() {
                     Some(subject) => i18n::fmt_in(
                         locale,
@@ -225,10 +206,10 @@ pub(super) fn format_announcement(key: &AnnouncementKey, locale: Locale) -> Stri
                         &[("label", &label)],
                     ),
                 }
-            } else if model::is_self_contained_failure_words(&label, detail) {
-                detail.clone()
+            } else if model::is_self_contained_failure_words(&label, &detail_text) {
+                detail_text
             } else {
-                format_subject_detail(&label, subject.as_deref(), detail, locale)
+                format_subject_detail(&label, subject.as_deref(), &detail_text, locale)
             }
         }
         AnnouncementKey::DoneWithProblems { label } => label.resolve(locale),
@@ -1427,18 +1408,18 @@ mod tests {
         let first = format_announcement(
             &AnnouncementKey::Failed {
                 is_cleanup: true,
-                label: super::AnnouncementText::Raw(first_item.label),
+                label: super::SemanticText::Raw(first_item.label),
                 subject: first_item.meeting.map(|m| m.title),
-                detail: first_item.progress.words,
+                detail: super::SemanticText::Raw(first_item.progress.words),
             },
             Locale::EnUs,
         );
         let second = format_announcement(
             &AnnouncementKey::Failed {
                 is_cleanup: true,
-                label: super::AnnouncementText::Raw(second_item.label),
+                label: super::SemanticText::Raw(second_item.label),
                 subject: second_item.meeting.map(|m| m.title),
-                detail: second_item.progress.words,
+                detail: super::SemanticText::Raw(second_item.progress.words),
             },
             Locale::EnUs,
         );
@@ -1489,7 +1470,7 @@ mod tests {
             detail: None,
             announcement_label: None,
             announcement_detail: None,
-            announcement_failure_words: "Synthetic".into(),
+            announcement_failure_detail: super::SemanticText::Raw("Synthetic".into()),
             cleanup_target_name: None,
             from_queue: false,
             has_durable_dismiss: false,

@@ -572,7 +572,9 @@ fn run_cli(
             view.feedback = Some(match result {
                 // A pending removal's Try again ran the operation itself:
                 // say how it ended, from its result.
-                Ok(value) if removal_request || dismissing_receipt => cleanup_feedback(&value),
+                Ok(value) if removal_request || dismissing_receipt => {
+                    cleanup_feedback_in(&value, locale)
+                }
                 Ok(value) if discarding_recording => discard_recording_feedback(&value, locale),
                 Ok(_) if verb == ActivityVerb::Retry => (
                     kit::StatusKind::Done,
@@ -741,13 +743,12 @@ fn discard_recording_feedback(
         ),
         DiscardOutcome::LeftInPlace(message) => {
             let text = match message {
-                None => i18n::t_in(locale, Key::ActivityFeedbackLegacyLeftInPlace).into(),
-                Some(msg) if msg == broscribe_core::cleanup::LEGACY_AUDIO_LEFT_MESSAGE => {
-                    i18n::t_in(locale, Key::ActivityFeedbackLegacyLeftInPlace).into()
+                None | Some(broscribe_core::cleanup::LEGACY_AUDIO_LEFT_MESSAGE) => {
+                    i18n::t_in(locale, Key::ActivityFeedbackLegacyLeftInPlace)
                 }
-                Some(msg) => msg.into(),
+                Some(msg) => msg,
             };
-            (kit::StatusKind::Done, text)
+            (kit::StatusKind::Done, text.into())
         }
         DiscardOutcome::PendingCleanup => (
             kit::StatusKind::Done,
@@ -1066,6 +1067,13 @@ pub(crate) fn cleanup_result_details(value: &serde_json::Value) -> Option<String
 }
 
 pub(crate) fn cleanup_feedback(value: &serde_json::Value) -> (kit::StatusKind, String) {
+    cleanup_feedback_in(value, Locale::EnUs)
+}
+
+pub(crate) fn cleanup_feedback_in(
+    value: &serde_json::Value,
+    locale: Locale,
+) -> (kit::StatusKind, String) {
     if let Some(pending) = value.get("pending")
         && let Ok(entry) =
             serde_json::from_value::<broscribe_core::cleanup::PendingEntry>(pending.clone())
@@ -1080,32 +1088,45 @@ pub(crate) fn cleanup_feedback(value: &serde_json::Value) -> (kit::StatusKind, S
     match value["state"].as_str() {
         Some("dismissed") if value["target"] == SCHEDULED_STORAGE_ROW => (
             kit::StatusKind::Done,
-            "Storage rule receipt dismissed.".into(),
+            i18n::t_in(locale, Key::ActivityCleanupStorageDismissed).into(),
         ),
         Some("dismissed") if value["target"] == broscribe_core::ledger::older::ROW => (
             kit::StatusKind::Done,
-            "Older recordings notice dismissed.".into(),
+            i18n::t_in(locale, Key::ActivityCleanupOlderDismissed).into(),
         ),
         Some("dismissed") => {
             let consequence = value["consequence"]
                 .as_str()
-                .unwrap_or("Nothing was removed.");
-            let storage = if value["storage_rule"] == true {
-                " Your Storage rule may create another request for this recording."
+                .unwrap_or_else(|| i18n::t_in(locale, Key::ActivityCleanupNothingRemoved));
+            let text = if value["storage_rule"] == true {
+                let storage = i18n::t_in(locale, Key::ActivityCleanupStorageRuleNote);
+                i18n::fmt_in(
+                    locale,
+                    Key::ActivityCleanupDismissedStorage,
+                    &[("consequence", consequence), ("storage", storage)],
+                )
             } else {
-                ""
+                i18n::fmt_in(
+                    locale,
+                    Key::ActivityCleanupDismissedPlain,
+                    &[("consequence", consequence)],
+                )
             };
-            (
-                kit::StatusKind::Done,
-                format!("Removal request dismissed. {consequence}{storage}"),
-            )
+            (kit::StatusKind::Done, text)
         }
         Some("deleted") => (
             kit::StatusKind::Done,
             crate::views::removal_result::LeftInPlace::read(value).map_or_else(
-                || value["message"].as_str().unwrap_or("Deleted.").into(),
+                || {
+                    value["message"]
+                        .as_str()
+                        .unwrap_or_else(|| i18n::t_in(locale, Key::ActivityCleanupDeleted))
+                        .into()
+                },
                 |result| {
-                    let lead = value["message"].as_str().unwrap_or("Removal complete.");
+                    let lead = value["message"]
+                        .as_str()
+                        .unwrap_or_else(|| i18n::t_in(locale, Key::ActivityCleanupRemovalComplete));
                     format!("{lead} {}", result.words)
                 },
             ),
@@ -1113,17 +1134,22 @@ pub(crate) fn cleanup_feedback(value: &serde_json::Value) -> (kit::StatusKind, S
         Some("kept") => (
             kit::StatusKind::Done,
             crate::views::removal_result::LeftInPlace::read(value).map_or_else(
-                || value["message"].as_str().unwrap_or("Kept.").into(),
+                || {
+                    value["message"]
+                        .as_str()
+                        .unwrap_or_else(|| i18n::t_in(locale, Key::ActivityCleanupKept))
+                        .into()
+                },
                 |result| result.words,
             ),
         ),
         Some("gone") if value["target"] == "playback-cache" => (
             kit::StatusKind::Done,
-            "The playback cache folder can now be checked.".into(),
+            i18n::t_in(locale, Key::ActivityCleanupPlaybackCacheReady).into(),
         ),
         Some("gone") => (
             kit::StatusKind::Done,
-            "Already gone from the library.".into(),
+            i18n::t_in(locale, Key::ActivityCleanupAlreadyGone).into(),
         ),
         Some("in_use" | "pending") if value["waiting"].is_string() => (
             kit::StatusKind::Pending,
@@ -1135,7 +1161,7 @@ pub(crate) fn cleanup_feedback(value: &serde_json::Value) -> (kit::StatusKind, S
         ),
         _ => (
             kit::StatusKind::Failed,
-            "It still needs attention. Check Copy details for the next step.".into(),
+            i18n::t_in(locale, Key::ActivityCleanupStillNeedsAttention).into(),
         ),
     }
 }

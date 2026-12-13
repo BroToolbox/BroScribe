@@ -724,6 +724,35 @@ mod tests {
                             frozen_journal_folder: None,
                             phase: StoppedSessionPhase::Running,
                         },
+                        StoppedSessionSnapshot {
+                            session_id: "s-disc-attn".into(),
+                            title: Some("Budget".into()),
+                            stopped_at: chrono::Utc::now(),
+                            stop_reason: None,
+                            conflict_paths: None,
+                            frozen_journal_folder: None,
+                            phase: StoppedSessionPhase::Discarding {
+                                inspection_error: Some("in_use".into()),
+                            },
+                        },
+                        StoppedSessionSnapshot {
+                            session_id: "s-fail".into(),
+                            title: Some("Roadmap".into()),
+                            stopped_at: chrono::Utc::now(),
+                            stop_reason: None,
+                            conflict_paths: None,
+                            frozen_journal_folder: None,
+                            phase: StoppedSessionPhase::Failed { error: None },
+                        },
+                        StoppedSessionSnapshot {
+                            session_id: "s-conflict".into(),
+                            title: Some("Planning".into()),
+                            stopped_at: chrono::Utc::now(),
+                            stop_reason: None,
+                            conflict_paths: Some("2026-12/planning".into()),
+                            frozen_journal_folder: None,
+                            phase: StoppedSessionPhase::Failed { error: None },
+                        },
                     ],
                     ..Default::default()
                 },
@@ -750,6 +779,25 @@ mod tests {
                 "Suppression · Design sync"
             );
 
+            // DoneWithProblems announcement localizes live across EN / PT-BR / FR-FR.
+            let (_, _, attn_key) = ann
+                .last
+                .iter()
+                .find(|(id, _, _)| id == "daemon-discard:s-disc-attn")
+                .unwrap();
+            assert_eq!(
+                render::format_announcement(attn_key, i18n::Locale::EnUs),
+                "Discard needs attention · Budget"
+            );
+            assert_eq!(
+                render::format_announcement(attn_key, i18n::Locale::PtBr),
+                "Descarte precisa de atenção · Budget"
+            );
+            assert_eq!(
+                render::format_announcement(attn_key, i18n::Locale::FrFr),
+                "La suppression requiert votre attention · Budget"
+            );
+
             let save_id = broscribe_core::queue::JobId::for_key(
                 broscribe_core::queue::RECORD_FINAL_KIND,
                 "s-save",
@@ -767,6 +815,50 @@ mod tests {
             assert_eq!(
                 render::format_announcement(save_key, i18n::Locale::FrFr),
                 "Enregistrement · Retro"
+            );
+
+            // Failed announcements re-translate BOTH semantic label and semantic detail live.
+            let fail_id = broscribe_core::queue::JobId::for_key(
+                broscribe_core::queue::RECORD_FINAL_KIND,
+                "s-fail",
+            )
+            .to_string();
+            let (_, _, fail_key) = ann.last.iter().find(|(id, _, _)| id == &fail_id).unwrap();
+            assert_eq!(
+                render::format_announcement(fail_key, i18n::Locale::EnUs),
+                "Couldn't save the recording."
+            );
+            assert_eq!(
+                render::format_announcement(fail_key, i18n::Locale::PtBr),
+                "Não foi possível salvar a gravação."
+            );
+            assert_eq!(
+                render::format_announcement(fail_key, i18n::Locale::FrFr),
+                "Impossible d’enregistrer l’enregistrement."
+            );
+
+            let conflict_id = broscribe_core::queue::JobId::for_key(
+                broscribe_core::queue::RECORD_FINAL_KIND,
+                "s-conflict",
+            )
+            .to_string();
+            let (_, _, conflict_key) = ann
+                .last
+                .iter()
+                .find(|(id, _, _)| id == &conflict_id)
+                .unwrap();
+            assert!(
+                render::format_announcement(conflict_key, i18n::Locale::EnUs)
+                    .contains("A meeting folder already uses this recording's ID.")
+            );
+            assert!(
+                render::format_announcement(conflict_key, i18n::Locale::PtBr)
+                    .contains("Uma pasta de reunião já usa o ID desta gravação.")
+            );
+            assert!(
+                render::format_announcement(conflict_key, i18n::Locale::FrFr).contains(
+                    "Un dossier de réunion utilise déjà l’identifiant de cet enregistrement."
+                )
             );
         });
     }

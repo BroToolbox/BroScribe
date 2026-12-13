@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use gpui::App;
 
 use crate::generation::{generation_cause, generation_recovery};
-use crate::i18n::{self, Key, Locale};
+use crate::i18n::{self, Key, Locale, PluralKey};
 use crate::jobs::activity::{
     ActivityFeed, DaemonActivitySnapshot, StoppedSessionPhase, StoppedSessionSnapshot,
 };
@@ -308,12 +308,29 @@ fn running_jobs(state: &AppState, include_daemon: bool) -> Vec<JobLine> {
         .collect()
 }
 
-/// Locale-independent semantic label for app-authored Activity rows so
+/// Locale-independent semantic text for app-authored Activity rows so
 /// [`super::ActivityAnnouncements`] re-translates them live on locale switches.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum SemanticLabel {
+pub(super) enum SemanticText {
     Static(Key),
     Title { key: Key, title: String },
+    FolderConflict { folders: String },
+    Raw(String),
+}
+
+impl SemanticText {
+    pub(super) fn resolve(&self, locale: Locale) -> String {
+        match self {
+            Self::Static(key) => i18n::t_in(locale, *key).to_owned(),
+            Self::Title { key, title } => i18n::fmt_in(locale, *key, &[("title", title)]),
+            Self::FolderConflict { folders } => i18n::fmt_in(
+                locale,
+                Key::ActivityDaemonFolderConflict,
+                &[("folders", folders)],
+            ),
+            Self::Raw(text) => text.clone(),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -323,13 +340,15 @@ pub(super) struct Row {
     pub(super) detail: Option<String>,
     /// Semantic label key for app-authored rows (`worker-starting`, daemon
     /// discarding/saving/failed rows) so announcements localize live.
-    pub(super) announcement_label: Option<SemanticLabel>,
+    pub(super) announcement_label: Option<SemanticText>,
     /// Stable, non-counting running detail (without changing progress
     /// percentages) for locale-independent screen-reader announcements.
     pub(super) announcement_detail: Option<String>,
-    /// Pre-enrichment failure detail so lazy `ModelDisplayNames` resolution
-    /// updates visible copy without triggering a duplicate `Role::Alert`.
-    pub(super) announcement_failure_words: String,
+    /// Pre-enrichment failure detail (semantic for app-authored daemon/journal
+    /// fallback text, raw for core/diagnostic text) so lazy `ModelDisplayNames`
+    /// resolution updates visible copy without triggering a duplicate `Role::Alert`
+    /// and locale switches re-translate app-authored failure copy live.
+    pub(super) announcement_failure_detail: SemanticText,
     pub(super) show_import: bool,
     pub(super) open_models: bool,
     pub(super) from_queue: bool,
@@ -372,13 +391,24 @@ pub(super) fn is_active_recording(item: &ActivityItem) -> bool {
 }
 
 pub(super) fn is_self_contained_failure_words(label: &str, detail: &str) -> bool {
-    detail.starts_with(label) || detail.starts_with("Couldn't")
+    detail.starts_with(label)
+        || detail.starts_with("Couldn't")
+        || detail.starts_with("Não foi possível")
+        || detail.starts_with("Impossible")
 }
 
 pub(super) fn is_generic_queued_words(words: &str) -> bool {
-    matches!(words, "" | "Queued" | "Waiting" | "Waiting to save")
-        || words.starts_with("Queued · ")
+    matches!(
+        words,
+        "" | "Queued"
+            | "Waiting"
+            | "Waiting to save"
+            | "Aguardando para salvar"
+            | "En attente d’enregistrement"
+    ) || words.starts_with("Queued · ")
         || words.starts_with("Waiting · ")
+        || words.starts_with("Aguardando · ")
+        || words.starts_with("En attente · ")
 }
 
 /// Shared non-empty folder lookup used by both `render.rs` (button visibility)
@@ -528,6 +558,7 @@ fn apply_journal_issue_overlay(
     item: &mut ActivityItem,
     issue: &JournalIssue,
     stopped: Option<&StoppedSessionSnapshot>,
+    locale: Locale,
 ) {
     let meta = item.copy_meta.get_or_insert_with(ActivityCopyMeta::default);
     meta.daemon_managed_non_dismissible = true;
@@ -542,7 +573,7 @@ fn apply_journal_issue_overlay(
         item.state = ActivityState::Failed;
         item.actions.retain(|a| a.verb != ActivityVerb::Retry);
         item.progress.fraction = None;
-        item.progress.words = "Recording couldn't be recovered automatically.".into();
+        item.progress.words = i18n::t_in(locale, Key::ActivityDaemonCorruptJournal).to_owned();
     } else if let Some(words) = recording_words::journal_library_issue(&issue.code) {
         // Tier B: LibraryBlocked -> DoneWithProblems (attention, excluded from
         // failure_count), checked BEFORE automatic retrying.
@@ -557,13 +588,21 @@ fn apply_journal_issue_overlay(
         item.actions
             .retain(|a| !matches!(a.verb, ActivityVerb::Retry | ActivityVerb::Discard));
         item.progress.fraction = None;
-        item.progress.words = "BroScribe tries again automatically".into();
+        item.progress.words = i18n::t_in(locale, Key::ActivityDaemonAutoRetry).to_owned();
     }
     if item.label.is_empty()
         && let Some(stopped) = stopped
     {
         item.label = recording_display_title(stopped.title.as_deref());
     }
+}
+
+fn format_conflict_folders(paths: &str) -> String {
+    paths
+        .lines()
+        .map(|p| format!("“{p}”"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn daemon_discarding_item(
@@ -629,11 +668,9 @@ fn daemon_stopped_fallback_item(stopped: &StoppedSessionSnapshot, locale: Locale
     let (state, label, words, needs_model, missing_model_id) = match &stopped.phase {
         StoppedSessionPhase::Queued { ahead } => {
             let words = if *ahead == 0 {
-                "Waiting to save".into()
-            } else if *ahead == 1 {
-                "Waiting · 1 task ahead".into()
+                i18n::t_in(locale, Key::ActivityDaemonWaitingToSave).to_owned()
             } else {
-                format!("Waiting · {ahead} tasks ahead")
+                i18n::plural_in(locale, PluralKey::ActivityDaemonWaitingAhead, *ahead as u64)
             };
             (ActivityState::Queued, saving_title(), words, false, None)
         }
@@ -651,7 +688,7 @@ fn daemon_stopped_fallback_item(stopped: &StoppedSessionSnapshot, locale: Locale
                 (
                     ActivityState::Queued,
                     saving_title(),
-                    "Waiting to save".into(),
+                    i18n::t_in(locale, Key::ActivityDaemonWaitingToSave).to_owned(),
                     false,
                     None,
                 )
@@ -660,13 +697,11 @@ fn daemon_stopped_fallback_item(stopped: &StoppedSessionSnapshot, locale: Locale
                     .conflict_paths
                     .as_deref()
                     .map(|paths| {
-                        let folders = paths
-                            .lines()
-                            .map(|p| format!("“{p}”"))
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        format!(
-                            "A meeting folder already uses this recording's ID. Move {folders} out of the library, then try saving again."
+                        let folders = format_conflict_folders(paths);
+                        i18n::fmt_in(
+                            locale,
+                            Key::ActivityDaemonFolderConflict,
+                            &[("folders", &folders)],
                         )
                     })
                     .or_else(|| {
@@ -702,13 +737,11 @@ fn daemon_stopped_fallback_item(stopped: &StoppedSessionSnapshot, locale: Locale
                 .conflict_paths
                 .as_deref()
                 .map(|paths| {
-                    let folders = paths
-                        .lines()
-                        .map(|p| format!("“{p}”"))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    format!(
-                        "A meeting folder already uses this recording's ID. Move {folders} out of the library, then try saving again."
+                    let folders = format_conflict_folders(paths);
+                    i18n::fmt_in(
+                        locale,
+                        Key::ActivityDaemonFolderConflict,
+                        &[("folders", &folders)],
                     )
                 })
                 .or_else(|| {
@@ -918,6 +951,7 @@ fn visible_items(state: &AppState, events: &JobEvents, cx: &App) -> Vec<Activity
                 item,
                 issue,
                 daemon_stopped.get(session_id.as_str()).copied(),
+                locale,
             );
             reconciled_final_job_ids
                 .insert(JobId::for_key(RECORD_FINAL_KIND, &session_id).to_string());
@@ -1039,7 +1073,7 @@ fn visible_items(state: &AppState, events: &JobEvents, cx: &App) -> Vec<Activity
                     ..Default::default()
                 }),
             };
-            apply_journal_issue_overlay(&mut item, issue, stopped);
+            apply_journal_issue_overlay(&mut item, issue, stopped, locale);
             items.push(item);
         }
         // Tier 7: daemon-only stopped fallback.
@@ -1192,6 +1226,14 @@ pub(super) fn rows_from(
         .map(|job| (job.id.as_str(), job))
         .collect();
     let capturing = daemon.is_some_and(|d| d.active.is_some());
+    let daemon_issues_by_session: HashMap<&str, &JournalIssue> = daemon
+        .map(|d| {
+            d.journal_issues
+                .iter()
+                .map(|issue| (issue.session_id.as_str(), issue))
+                .collect()
+        })
+        .unwrap_or_default();
     let daemon_stopped_by_session: HashMap<&str, &StoppedSessionSnapshot> = daemon
         .map(|d| {
             d.stopped
@@ -1300,14 +1342,14 @@ pub(super) fn rows_from(
                 .map(|job| job.words.clone());
             let from_queue = feed.is_queue_item(&item.id);
             let announcement_label = if item.id == WORKER_STARTING_ROW {
-                Some(SemanticLabel::Static(Key::ActivityStateWorkerStarting))
+                Some(SemanticText::Static(Key::ActivityStateWorkerStarting))
             } else if item.id.starts_with("daemon-discard:") {
                 let title = recording_display_title(item.target.as_deref());
                 let key = match item.state {
                     ActivityState::DoneWithProblems => Key::ActivityDaemonDiscardAttentionTitle,
                     _ => Key::ActivityDaemonDiscardingTitle,
                 };
-                Some(SemanticLabel::Title { key, title })
+                Some(SemanticText::Title { key, title })
             } else if !from_queue
                 && let Some(sid) = item.session_id.as_deref()
                 && let Some(stopped) = daemon_stopped_by_session.get(sid).copied()
@@ -1319,9 +1361,39 @@ pub(super) fn rows_from(
                     ActivityState::Failed => Key::ActivityDaemonFailedTitle,
                     _ => Key::ActivityDaemonSavingTitle,
                 };
-                Some(SemanticLabel::Title { key, title })
+                Some(SemanticText::Title { key, title })
             } else {
                 None
+            };
+            let announcement_failure_detail = if item.state == ActivityState::Failed {
+                if let Some(sid) = item.session_id.as_deref()
+                    && daemon_issues_by_session
+                        .get(sid)
+                        .is_some_and(|issue| issue.corrupt)
+                {
+                    SemanticText::Static(Key::ActivityDaemonCorruptJournal)
+                } else if !from_queue
+                    && let Some(sid) = item.session_id.as_deref()
+                    && let Some(stopped) = daemon_stopped_by_session.get(sid).copied()
+                    && !item.id.starts_with("daemon-issue:")
+                    && matches!(stopped.phase, StoppedSessionPhase::Failed { .. })
+                {
+                    if let Some(paths) = stopped.conflict_paths.as_deref() {
+                        SemanticText::FolderConflict {
+                            folders: format_conflict_folders(paths),
+                        }
+                    } else if announcement_failure_words
+                        == i18n::t_in(locale, Key::ActivityDaemonFailedWords)
+                    {
+                        SemanticText::Static(Key::ActivityDaemonFailedWords)
+                    } else {
+                        SemanticText::Raw(announcement_failure_words)
+                    }
+                } else {
+                    SemanticText::Raw(announcement_failure_words)
+                }
+            } else {
+                SemanticText::Raw(announcement_failure_words)
             };
             let has_durable_dismiss = !item
                 .copy_meta
@@ -1345,7 +1417,7 @@ pub(super) fn rows_from(
                 detail,
                 announcement_label,
                 announcement_detail,
-                announcement_failure_words,
+                announcement_failure_detail,
                 show_import: import.is_some(),
                 open_models: failure.is_some_and(|failure| failure.needs_model),
                 from_queue,
@@ -1553,6 +1625,7 @@ mod tests {
                 corrupt: true,
             },
             None,
+            Locale::EnUs,
         );
         assert_eq!(tier_a.state, ActivityState::Failed);
         assert!(!dismissible(&tier_a));
@@ -1580,6 +1653,7 @@ mod tests {
                 corrupt: false,
             },
             None,
+            Locale::EnUs,
         );
         assert_eq!(tier_b.state, ActivityState::DoneWithProblems);
         assert!(!dismissible(&tier_b));
@@ -1595,6 +1669,7 @@ mod tests {
                 corrupt: false,
             },
             None,
+            Locale::EnUs,
         );
         assert_eq!(tier_c.state, ActivityState::Queued);
         assert!(!dismissible(&tier_c));
