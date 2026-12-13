@@ -2259,6 +2259,7 @@ fn apply(
                 Some(&profile.data),
                 Config::update(&profile.data, |config| {
                     config.mcp.enabled = Some(false);
+                    config.agents.skill_enabled = Some(false);
                     Ok(())
                 })
                 .map(|_| true),

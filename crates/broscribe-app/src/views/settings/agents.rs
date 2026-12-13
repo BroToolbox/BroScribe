@@ -674,14 +674,22 @@ impl AgentsView {
                             && self.foreign_item(&item.item))
                 })
                 .map(|i| match (&i.error, &i.skipped) {
-                    (Some(cause), _) => (
-                        true,
-                        failure_text(
-                            &format!("Couldn't change {}.", item_label(&i.item)),
-                            &sentence(cause),
-                            "",
-                        ),
-                    ),
+                    (Some(cause), _) => {
+                        let detail = i.error_code.as_deref().map_or_else(
+                            || sentence(cause),
+                            |code| {
+                                sentence(&crate::jobs::CliError::answered(code, cause).user_text())
+                            },
+                        );
+                        (
+                            true,
+                            failure_text(
+                                &format!("Couldn't change {}.", item_label(&i.item)),
+                                &detail,
+                                "",
+                            ),
+                        )
+                    }
                     (None, Some(_)) => (
                         false,
                         format!("{}: not available on this system", item_label(&i.item)),
@@ -1665,6 +1673,43 @@ pub(crate) mod tests {
             assert!(has_ok(&items, "/synthetic/home/.agents/skills/broscribe"));
             assert!(!this.can_uninstall());
             assert_eq!(this.install_label(), "Install skill");
+        });
+    }
+
+    #[gpui::test]
+    fn skill_setting_failure_maps_unreadable_config_to_user_text(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (view, cx) = agents_window(cx, dir.path());
+        let reply = dir.path().join("uninstall.json");
+        let mut result: Value = serde_json::from_slice(&std::fs::read(&reply).unwrap()).unwrap();
+        result["results"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "item": "setting:skill_enabled",
+                "path": "/tmp/synthetic-secret/config.toml",
+                "ok": false,
+                "error_code": "invalid_input",
+                "error": "/tmp/synthetic-secret/config.toml: TOML parse error at line 1",
+                "skipped": null
+            }));
+        std::fs::write(reply, result.to_string()).unwrap();
+        view.update(cx, |this, cx| this.install(cx));
+        cx.run_until_parked();
+        view.update(cx, |this, cx| this.uninstall(cx));
+        cx.run_until_parked();
+        view.read_with(cx, |this, _| {
+            let items = this.item_lines();
+            let (_, line) = items
+                .iter()
+                .find(|(err, line)| *err && line.contains("the saved skill setting"))
+                .expect("mapped setting error row");
+            assert!(
+                line.contains(crate::jobs::SETTINGS_FILE_UNREADABLE),
+                "{line}"
+            );
+            assert!(!line.contains("synthetic-secret"), "{line}");
+            assert!(!line.contains("TOML parse error"), "{line}");
         });
     }
 }
