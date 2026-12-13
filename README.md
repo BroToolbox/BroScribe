@@ -26,7 +26,7 @@ Join a call in Teams, Zoom, Google Meet, Slack, Discord or Webex and BroScribe
 sees it from the app using your microphone. Depending on what you choose for each
 app, it starts recording right away, asks you first, or stays out of the way. By
 default Teams, Zoom, Discord and Webex record automatically; Meet
-and Slack also ask unless BroScribe can read window titles (on macOS, the optional
+and Slack ask unless BroScribe can read window titles (on macOS, the optional
 Screen Recording permission; on Linux, X11 only). You can also start a recording yourself — for an
 in-person meeting, for example — from the app, the menu bar or tray icon, or the
 command line.

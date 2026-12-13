@@ -384,15 +384,15 @@ mod tests {
     #[test]
     fn builtin_meeting_apps_default_to_auto() {
         let rules = DetectRules::builtin().unwrap();
+        assert!(rules.app("discord").is_some());
         for app in rules.apps() {
             assert_eq!(app.policy, Policy::Auto, "{}", app.id);
-        }
-        assert_eq!(rules.app("discord").unwrap().policy, Policy::Auto);
-        for id in ["meet", "slack"] {
+            let expected_without_titles =
+                matches!(app.id.as_str(), "meet" | "slack").then_some(Policy::Ask);
             assert_eq!(
-                rules.app(id).unwrap().policy_without_titles,
-                Some(Policy::Ask),
-                "{id}"
+                app.policy_without_titles, expected_without_titles,
+                "{}",
+                app.id
             );
         }
     }
