@@ -401,7 +401,7 @@ fn build_page_body(
                 .absolute()
                 .size_0()
                 .child(text_line(
-                    "activity-copied-live",
+                    format!("activity-copied-live-{}", view.copied_gen),
                     Role::Status,
                     i18n::t_in(locale, Key::ActivityDetailsCopied),
                 )),

@@ -201,15 +201,22 @@ impl WaitingSnapshot {
         use broscribe_ipc::{StoppedRecordingState, recording_words};
 
         let mut rows = pending_recordings(state, cx);
-        let feed_has_daemon = state.activity().read(cx).daemon_activity().is_some();
+        let feed = state.activity().read(cx);
+        let feed_has_daemon = feed.daemon_activity().is_some();
         if !feed_has_daemon
             && let Some(daemon) = state.daemon().map(|d| d.read(cx))
             && daemon.connected
             && !daemon.agent_library().elsewhere()
+            && daemon.panel.missed_updates.is_none()
         {
             let covered: std::collections::HashSet<String> =
                 rows.iter().map(|r| r.session_id.clone()).collect();
             let model = &daemon.panel;
+            let saved_sessions: std::collections::HashSet<&str> = model
+                .saved
+                .iter()
+                .map(|saved| saved.session_id.as_str())
+                .collect();
             let issues_by_session: std::collections::HashMap<&str, &broscribe_ipc::JournalIssue> =
                 model
                     .journal_issues
@@ -218,7 +225,9 @@ impl WaitingSnapshot {
                     .collect();
             let capture_active = model.recording.is_some();
             for stopped in &model.stopped {
-                if covered.contains(&stopped.session_id) {
+                if covered.contains(&stopped.session_id)
+                    || saved_sessions.contains(stopped.session_id.as_str())
+                {
                     continue;
                 }
                 let issue = issues_by_session.get(stopped.session_id.as_str()).copied();
@@ -242,16 +251,29 @@ impl WaitingSnapshot {
                         cause: Some(save_failure_text(failure, error)),
                         conflict_paths: conflict_paths.clone(),
                     },
-                    Some(SaveFailure::Manual) => PendingPhase::Failed {
-                        retryable: true,
-                        save_failed: conflict_paths.is_some()
-                            || broscribe_core::activity::final_save_recovery(error).is_some()
-                            || recording_words::recording_save_conflict(error).is_some(),
-                        cause: Some(save_failure_text(SaveFailure::Manual, error)),
-                        missing_model_id: error
-                            .and_then(broscribe_core::activity::model_missing_id)
-                            .map(str::to_owned),
-                    },
+                    Some(SaveFailure::Manual) => {
+                        let final_job_id = broscribe_core::queue::JobId::for_key(
+                            broscribe_core::queue::RECORD_FINAL_KIND,
+                            &stopped.session_id,
+                        )
+                        .to_string();
+                        if !feed.can_project_daemon_failure(&final_job_id)
+                            || feed.is_suppressed_failure(&final_job_id, None)
+                            || state.has_dismissed_job_failure(&final_job_id)
+                        {
+                            continue;
+                        }
+                        PendingPhase::Failed {
+                            retryable: true,
+                            save_failed: conflict_paths.is_some()
+                                || broscribe_core::activity::final_save_recovery(error).is_some()
+                                || recording_words::recording_save_conflict(error).is_some(),
+                            cause: Some(save_failure_text(SaveFailure::Manual, error)),
+                            missing_model_id: error
+                                .and_then(broscribe_core::activity::model_missing_id)
+                                .map(str::to_owned),
+                        }
+                    }
                     None => match stopped.state {
                         StoppedRecordingState::Queued { ahead } => PendingPhase::Queued {
                             tasks_ahead: crate::views::activity::stopped_tasks_ahead(
@@ -582,6 +604,7 @@ pub fn summary(count: usize, loading: Option<Load>, more: bool) -> String {
 #[derive(Debug)]
 struct Shown {
     revision: u64,
+    filtering: bool,
     loading: Option<Load>,
     error: Option<SearchError>,
     index_missing: bool,
@@ -1355,12 +1378,14 @@ impl LibraryView {
             search.transcript_error(),
             search.has_more(),
         );
+        let filtering = search.query().text.is_some() || self.filters.is_filtering();
         // A refresh presents the same settled UI until any result changes.
         let visible_loading = loading.filter(|load| *load != Load::Refresh);
         let unchanged = self.shown.as_ref().is_some_and(|shown| {
             !now_changed
                 && !waiting_changed
                 && shown.revision == revision
+                && shown.filtering == filtering
                 && shown.loading == visible_loading
                 && shown.error.as_ref() == error
                 && shown.index_missing == search.index_missing()
@@ -1369,9 +1394,11 @@ impl LibraryView {
         });
         let rebuild = self.now != now
             || waiting_changed
-            || self.shown.as_ref().map(|shown| shown.revision) != Some(revision);
+            || self.shown.as_ref().map(|shown| shown.revision) != Some(revision)
+            || self.shown.as_ref().map(|shown| shown.filtering) != Some(filtering);
         let shown = (!unchanged).then(|| Shown {
             revision,
+            filtering,
             loading: visible_loading,
             error: error.cloned(),
             index_missing: search.index_missing(),

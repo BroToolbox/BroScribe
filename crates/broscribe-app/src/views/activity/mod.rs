@@ -247,6 +247,15 @@ impl ActivityController {
         }
     }
 
+    pub(super) fn set_feedback_details(&mut self, details: Option<String>) {
+        if self.feedback_details != details && self.copied_target == Some(CopiedTarget::Feedback) {
+            self.copied_target = None;
+            self.copied_gen = self.copied_gen.wrapping_add(1);
+            self.copied_reset = None;
+        }
+        self.feedback_details = details;
+    }
+
     pub(super) fn mark_copied(&mut self, target: CopiedTarget, cx: &mut Context<Self>) {
         self.copied_gen = self.copied_gen.wrapping_add(1);
         let generation = self.copied_gen;

@@ -17868,7 +17868,7 @@ fn late() -> String { format!(\"{error}\") }\n";
         visual.update(|window, cx| {
             let tree = a11y_tree::draw_and_read(window, cx);
             assert_eq!(
-                tree.read(tree.find("activity-copied-live")),
+                tree.read(tree.find("activity-copied-live-1")),
                 ("Status", "Details copied.")
             );
         });
@@ -17881,7 +17881,7 @@ fn late() -> String { format!(\"{error}\") }\n";
         visual.run_until_parked();
         visual.update(|window, cx| {
             let tree = a11y_tree::draw_and_read(window, cx);
-            assert!(tree.all("activity-copied-live").is_empty());
+            assert!(tree.all("activity-copied-status").is_empty());
         });
         assert!(job_button(visual, "Copy details").is_some());
 
@@ -17897,7 +17897,7 @@ fn late() -> String { format!(\"{error}\") }\n";
         open_activity(visual);
         visual.update(|window, cx| {
             let tree = a11y_tree::draw_and_read(window, cx);
-            assert!(tree.all("activity-copied-live").is_empty());
+            assert!(tree.all("activity-copied-status").is_empty());
         });
         assert!(job_button(visual, "Copy details").is_some());
     }

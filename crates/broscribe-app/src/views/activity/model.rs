@@ -132,6 +132,11 @@ pub(crate) fn stopped_tasks_ahead(
     job_running: bool,
     capture_active: bool,
 ) -> Option<usize> {
+    if capture_active {
+        // Final recording jobs are deferred by the scheduler while another
+        // recording is active, so do not promise a queue start position.
+        return None;
+    }
     let effective = if daemon_ahead > 0 {
         daemon_ahead
     } else if let Some(rank) = core_rank {
@@ -141,11 +146,7 @@ pub(crate) fn stopped_tasks_ahead(
     } else {
         0
     };
-    if capture_active && effective == 0 {
-        None
-    } else {
-        Some(effective)
-    }
+    Some(effective)
 }
 
 /// Scheduler-faithful count of tasks ahead of a queued `item`.
@@ -163,7 +164,16 @@ pub(crate) fn tasks_ahead(
     if let Some(session_id) = item.session_id.as_deref()
         && let Some(&ahead) = daemon_queued_ahead.get(session_id)
     {
-        return stopped_tasks_ahead(ahead, None, any_running, capturing);
+        let core_rank = item.copy_meta.as_ref().and_then(|meta| {
+            effective_core_ranks(
+                meta,
+                capturing,
+                excluded_running_ranks,
+                excluded_provisional_running_ranks,
+                false,
+            )
+        });
+        return stopped_tasks_ahead(ahead, core_rank, any_running, capturing);
     }
     effective_core_ranks(
         item.copy_meta.as_ref()?,
@@ -1195,7 +1205,9 @@ fn visible_items(state: &AppState, events: &JobEvents, cx: &App) -> Vec<Activity
             let words = if job.counting { "" } else { job.words.as_str() };
             item.progress.words = format_running_progress_words(
                 words,
-                item.progress.fraction.and_then(format::progress_percent),
+                item.progress
+                    .fraction
+                    .and_then(|fraction| format::progress_percent_in(locale, fraction)),
                 locale,
             );
         }
@@ -1464,7 +1476,7 @@ fn project_pending_recordings(
         let issue = daemon_issues_by_session.get(session_id).copied();
         let from_queue = feed.is_queue_item(&item.id);
         let display_time = if from_queue {
-            Some(item.started_at)
+            (item.started_at != DateTime::<FixedOffset>::default()).then_some(item.started_at)
         } else {
             stopped.map(|s| s.stopped_at.fixed_offset())
         };
@@ -1688,7 +1700,9 @@ pub(crate) fn today_activity_snapshot(state: &AppState, cx: &App) -> TodayActivi
             }
         }
         for stopped in &daemon.stopped {
-            if corrupt_sessions.contains(stopped.session_id.as_str()) {
+            if corrupt_sessions.contains(stopped.session_id.as_str())
+                || daemon.saved_sessions.contains_key(&stopped.session_id)
+            {
                 continue;
             }
             if matches!(
@@ -1840,6 +1854,7 @@ pub(super) fn rows_from(
                 && let Some(sid) = item.session_id.as_deref()
                 && let Some(stopped) = daemon_stopped_by_session.get(sid).copied()
                 && !item.id.starts_with("daemon-issue:")
+                && !item.id.starts_with("cleanup-session:")
                 && !is_active_recording(&item)
             {
                 let title = recording_display_title(stopped.title.as_deref());
@@ -1862,6 +1877,7 @@ pub(super) fn rows_from(
                     && let Some(sid) = item.session_id.as_deref()
                     && let Some(stopped) = daemon_stopped_by_session.get(sid).copied()
                     && !item.id.starts_with("daemon-issue:")
+                    && !item.id.starts_with("cleanup-session:")
                     && matches!(stopped.phase, StoppedSessionPhase::Failed { .. })
                 {
                     if let Some(paths) = stopped.conflict_paths.as_deref() {
