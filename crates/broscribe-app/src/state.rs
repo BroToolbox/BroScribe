@@ -418,6 +418,7 @@ struct ModelDisplayNames {
     names: HashMap<String, String>,
     failed: HashSet<String>,
     failed_order: std::collections::VecDeque<String>,
+    last_download_states: Vec<(String, broscribe_core::activity::ActivityState)>,
     loading: bool,
     generation: u64,
     revision: u64,
@@ -531,7 +532,14 @@ impl AppState {
         let model_downloads = cx.new(|_| crate::views::setup::ModelDownloads::default());
         cx.observe(&model_downloads, |state, downloads, cx| {
             let items = downloads.read(cx).activity_items();
-            state.invalidate_model_display_names();
+            let download_states: Vec<(String, broscribe_core::activity::ActivityState)> = items
+                .iter()
+                .map(|item| (item.id.clone(), item.state))
+                .collect();
+            if download_states != state.model_display_names.last_download_states {
+                state.model_display_names.last_download_states = download_states;
+                state.invalidate_model_display_names();
+            }
             state
                 .activity
                 .update(cx, |feed, cx| feed.set_local_items("setup", items, cx));

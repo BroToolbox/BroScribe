@@ -499,7 +499,7 @@ fn daemon_discarding_item(
 fn daemon_stopped_fallback_item(stopped: &StoppedSessionSnapshot) -> ActivityItem {
     let title = recording_display_title(stopped.title.as_deref());
     let final_job_id = JobId::for_key(RECORD_FINAL_KIND, &stopped.session_id).to_string();
-    let (state, label, words, missing_model_id) = match &stopped.phase {
+    let (state, label, words, needs_model, missing_model_id) = match &stopped.phase {
         StoppedSessionPhase::Queued { ahead } => {
             let words = if *ahead == 0 {
                 "Waiting to save".into()
@@ -512,6 +512,7 @@ fn daemon_stopped_fallback_item(stopped: &StoppedSessionSnapshot) -> ActivityIte
                 ActivityState::Queued,
                 format!("Saving · {title}"),
                 words,
+                false,
                 None,
             )
         }
@@ -519,6 +520,7 @@ fn daemon_stopped_fallback_item(stopped: &StoppedSessionSnapshot) -> ActivityIte
             ActivityState::Running,
             format!("Saving · {title}"),
             "Saving recording…".into(),
+            false,
             None,
         ),
         StoppedSessionPhase::Retrying { attempts, error } => {
@@ -529,6 +531,7 @@ fn daemon_stopped_fallback_item(stopped: &StoppedSessionSnapshot) -> ActivityIte
                     ActivityState::Queued,
                     format!("Saving · {title}"),
                     "Waiting to save".into(),
+                    false,
                     None,
                 )
             } else {
@@ -556,6 +559,7 @@ fn daemon_stopped_fallback_item(stopped: &StoppedSessionSnapshot) -> ActivityIte
                     ActivityState::Queued,
                     format!("Saving · {title}"),
                     words,
+                    activity::error_needs_model(error.as_deref()),
                     error
                         .as_deref()
                         .and_then(activity::model_missing_id)
@@ -585,6 +589,7 @@ fn daemon_stopped_fallback_item(stopped: &StoppedSessionSnapshot) -> ActivityIte
                 ActivityState::Failed,
                 format!("Couldn't save · {title}"),
                 cause,
+                activity::error_needs_model(error.as_deref()),
                 error
                     .as_deref()
                     .and_then(activity::model_missing_id)
@@ -595,7 +600,6 @@ fn daemon_stopped_fallback_item(stopped: &StoppedSessionSnapshot) -> ActivityIte
             return daemon_discarding_item(stopped, inspection_error.as_deref());
         }
     };
-    let needs_model = missing_model_id.is_some();
     ActivityItem {
         id: final_job_id,
         kind: ActivityKind::Transcription,
@@ -618,7 +622,10 @@ fn daemon_stopped_fallback_item(stopped: &StoppedSessionSnapshot) -> ActivityIte
         import_path: None,
         session_id: Some(stopped.session_id.clone()),
         missing_model_id,
-        copy_meta: None,
+        copy_meta: Some(ActivityCopyMeta {
+            daemon_managed_non_dismissible: true,
+            ..ActivityCopyMeta::default()
+        }),
     }
 }
 

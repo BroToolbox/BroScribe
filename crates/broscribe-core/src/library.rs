@@ -1036,6 +1036,7 @@ impl MeetingLookup<'_> {
 /// batched read operation.
 pub(crate) enum CachedCandidate {
     Absent,
+    NotRegularFile,
     Loaded(Box<Meeting>),
     LoadError(StoredError),
 }
@@ -1100,18 +1101,25 @@ impl TolerantMeetingLookup<'_> {
     ) -> Result<Meeting> {
         for dir in self.lookup.candidate_dirs(id) {
             if !cache.entries.contains_key(dir) {
-                let outcome = match canonical_file_present(&dir.join(paths::MEETING_JSON)) {
-                    Ok(false) => CachedCandidate::Absent,
-                    Err(error) => CachedCandidate::LoadError(clone_lookup_error(&error)),
-                    Ok(true) => match self.lookup.lib.load_meeting_at(dir) {
-                        Ok(meeting) => CachedCandidate::Loaded(Box::new(meeting)),
-                        Err(error) => CachedCandidate::LoadError(clone_lookup_error(&error)),
-                    },
+                let meeting_json = dir.join(paths::MEETING_JSON);
+                let outcome = match fs::metadata(&meeting_json) {
+                    Ok(metadata) if metadata.is_file() => {
+                        match self.lookup.lib.load_meeting_at(dir) {
+                            Ok(meeting) => CachedCandidate::Loaded(Box::new(meeting)),
+                            Err(error) => CachedCandidate::LoadError(clone_lookup_error(&error)),
+                        }
+                    }
+                    Ok(_) => CachedCandidate::NotRegularFile,
+                    Err(error) if error.kind() == ErrorKind::NotFound => CachedCandidate::Absent,
+                    Err(error) => CachedCandidate::LoadError(clone_lookup_error(&Error::io_at(
+                        &meeting_json,
+                        error,
+                    ))),
                 };
                 cache.entries.insert(dir.to_owned(), outcome);
             }
             match cache.entries.get(dir) {
-                Some(CachedCandidate::Absent) => {}
+                Some(CachedCandidate::Absent | CachedCandidate::NotRegularFile) => {}
                 Some(CachedCandidate::Loaded(meeting)) if meeting.id == *id => {
                     return Ok((**meeting).clone());
                 }

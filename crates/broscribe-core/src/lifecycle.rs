@@ -1390,7 +1390,10 @@ pub fn session_meetings_batch(
                     }
                 }
 
-                if !candidate_cache.entries.contains_key(&dir) {
+                if matches!(
+                    candidate_cache.entries.get(&dir),
+                    None | Some(CachedCandidate::NotRegularFile)
+                ) {
                     let loaded = match lib.load_meeting_at(&dir) {
                         Ok(meeting) => CachedCandidate::Loaded(Box::new(meeting)),
                         Err(error) => CachedCandidate::LoadError(clone_lookup_error(&error)),
@@ -1409,7 +1412,7 @@ pub fn session_meetings_batch(
                             }
                         }
                     }
-                    Some(CachedCandidate::Absent) | None => {}
+                    Some(CachedCandidate::Absent | CachedCandidate::NotRegularFile) | None => {}
                     Some(CachedCandidate::LoadError(stored_err)) => {
                         match cleanup::read_if_present(&meeting_json) {
                             Ok(None) => {}

@@ -1011,8 +1011,9 @@ impl ActivityFeed {
                 let auth_gen = self.reported_authority_gen;
                 self.authority = CachedLibraryAuthority::Unresolved;
                 let had_daemon = self.daemon_activity.take().is_some();
-                let had_sessions = self.recording_sessions.take().is_some();
-                if had_daemon || had_sessions {
+                if self.recording_sessions.is_some() {
+                    self.set_recording_sessions(None, library, cx);
+                } else if had_daemon {
                     self.publish(cx);
                 }
                 let reported_str = pending.library.clone();
@@ -1020,12 +1021,13 @@ impl ActivityFeed {
                 self.pending_daemon_state = Some(pending);
                 self.authority_task = Some(cx.spawn(async move |this, cx| {
                     let reported_for_bg = reported_str.clone();
-                    let matches_open = cx
+                    let resolved = cx
                         .background_executor()
                         .spawn(async move {
                             Path::new(&reported_for_bg)
                                 .canonicalize()
-                                .is_ok_and(|agent| agent == open_canon)
+                                .ok()
+                                .map(|agent| agent == open_canon)
                         })
                         .await;
                     let _ = this.update(cx, |feed, cx| {
@@ -1039,9 +1041,21 @@ impl ActivityFeed {
                             .is_some_and(|p| p.library == reported_str)
                         {
                             let pending = feed.pending_daemon_state.take().unwrap();
-                            feed.authority = CachedLibraryAuthority::Resolved {
-                                reported: pending.library.clone(),
-                                matches_open,
+                            let matches_open = match resolved {
+                                Some(matches) => {
+                                    feed.authority = CachedLibraryAuthority::Resolved {
+                                        reported: pending.library.clone(),
+                                        matches_open: matches,
+                                    };
+                                    matches
+                                }
+                                None => {
+                                    // Keep authority unresolved on transient I/O errors so a later
+                                    // State event retries canonicalization rather than caching a
+                                    // permanent mismatch.
+                                    feed.authority = CachedLibraryAuthority::Unresolved;
+                                    false
+                                }
                             };
                             feed.apply_authorized_daemon_state(
                                 pending,

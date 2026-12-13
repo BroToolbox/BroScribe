@@ -1765,6 +1765,9 @@ impl Daemon {
             Call::RecordAutoStop(params) => blocking(move || record_auto_stop(&s, params)).await,
             Call::KickQueue => {
                 blocking(move || {
+                    // Wake scheduler loops immediately so an unrelated orphan
+                    // sweep holding `journal_ops` never delays an explicit kick.
+                    kick_queue(&s);
                     let outcome = refresh_stopped_inner(&s);
                     let (reranked, _) = scheduler::rerank_queued_stopped(&s);
                     if outcome.changed || reranked {
@@ -4124,7 +4127,9 @@ pub(crate) fn set_stopped_states(
                 } else if let Some(cause) = recording_save_conflict(error) {
                     (
                         RECORDING_SAVE_FAILED,
-                        format!("BroScribe couldn't save “{title}”. {cause} The recording is kept."),
+                        format!(
+                            "BroScribe couldn't save “{title}”. {cause} The recording is kept."
+                        ),
                     )
                 } else {
                     let heading = if broscribe_platform_native::NativePlatform::host_platform()

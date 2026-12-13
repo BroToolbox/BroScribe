@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::cleanup::Holder;
 use crate::learning::{REIDENTIFY_KIND, ReidentifyInput};
 use crate::library::TolerantMeetingLookup;
+#[cfg(test)]
 use crate::lifecycle::RECORD_MEETING_ID_FILE;
 use crate::ops::recording_available_in;
 use crate::process::ProcessProbe;
@@ -1394,22 +1395,19 @@ fn queue_activity<'a>(
     for job in snapshot.jobs {
         let local = lib.can_run_job(&job);
         let session_id = recording_session_id(&job).map(str::to_owned);
-        let meeting_id = job.meeting_id().or_else(|| {
-            if !matches!(
-                job.kind.as_str(),
-                RECORD_FINAL_KIND | RECORD_PROVISIONAL_KIND
-            ) {
-                return None;
-            }
-            let path = queue.job_dir(&job.id).join(RECORD_MEETING_ID_FILE);
-            MeetingId::parse(std::fs::read_to_string(path).ok()?.trim()).ok()
-        });
-        if local
-            && job.error.as_deref() != Some(REVOKED)
-            && matches!(
-                job.kind.as_str(),
-                RECORD_FINAL_KIND | RECORD_PROVISIONAL_KIND
-            )
+        let is_recording = matches!(
+            job.kind.as_str(),
+            RECORD_FINAL_KIND | RECORD_PROVISIONAL_KIND
+        );
+        let can_contribute_session_link =
+            local && is_recording && job.error.as_deref() != Some(REVOKED) && session_id.is_some();
+        let mut meeting_id = job.meeting_id();
+        let mut sidecar_checked = false;
+        if meeting_id.is_none() && can_contribute_session_link {
+            sidecar_checked = true;
+            meeting_id = queue.recorded_meeting_id(&job.id).ok().flatten();
+        }
+        if can_contribute_session_link
             && let (Some(session), Some(mid)) = (session_id.as_deref(), meeting_id.as_ref())
         {
             if job.kind == RECORD_FINAL_KIND {
@@ -1470,6 +1468,9 @@ fn queue_activity<'a>(
             .and_then(|lease| holder.next_check(lease, stale_after))
         {
             next_lease_check = Some(next_lease_check.map_or(check, |next| check.min(next)));
+        }
+        if meeting_id.is_none() && is_recording && !sidecar_checked {
+            meeting_id = queue.recorded_meeting_id(&job.id).ok().flatten();
         }
         let meeting = meeting_id.as_ref().and_then(|id| {
             meetings
