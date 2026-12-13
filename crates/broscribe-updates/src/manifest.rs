@@ -294,7 +294,9 @@ fn validate(
     if !allow_expired && manifest.expires_at <= now {
         return Err(fail(codes::EXPIRED, "the manifest has expired"));
     }
-    validate_release_notes(manifest, limits)?;
+    if manifest.schema != 1 || !allow_expired {
+        validate_release_notes(manifest, limits)?;
+    }
     if manifest.artifacts.is_empty() || manifest.artifacts.len() > limits.max_artifacts {
         return invalid("no or too many artifacts".into());
     }
@@ -505,5 +507,63 @@ mod tests {
                 "expected invalid tag {invalid:?}"
             );
         }
+    }
+
+    #[test]
+    fn schema_1_baseline_accepts_legacy_notes_larger_than_64kib_during_rollover() {
+        use chrono::{DateTime, Utc};
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+
+        let pair = Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
+        let pub_bytes = pair.public_key().as_ref();
+        let key_id = crate::KeyId::of(pub_bytes).to_string();
+        let anchors = crate::TrustAnchors::from_hex(&[super::hex(pub_bytes)]).unwrap();
+        let manifest = serde_json::json!({
+            "format": super::MANIFEST_FORMAT,
+            "schema": 1,
+            "product": "BroScribe",
+            "channel": "stable",
+            "version": "0.3.0",
+            "build": 30,
+            "published_at": "2026-01-01T00:00:00Z",
+            "expires_at": "2026-02-01T00:00:00Z",
+            "release_notes": "n".repeat(65_537),
+            "artifacts": [{
+                "target": "aarch64-apple-darwin",
+                "app_id": "org.broscribe.BroScribe",
+                "url": "https://downloads.example/app.zip",
+                "size": 100,
+                "sha256": "a".repeat(64),
+                "archive": "zip",
+                "root": "BroScribe.app",
+                "entries": 1,
+                "installed_size": 100
+            }]
+        })
+        .to_string();
+        let mut msg = Vec::with_capacity(super::SIGNING_CONTEXT.len() + manifest.len());
+        msg.extend_from_slice(super::SIGNING_CONTEXT);
+        msg.extend_from_slice(manifest.as_bytes());
+        let sig = pair.sign(&msg);
+        let envelope = serde_json::json!({
+            "format": super::ENVELOPE_FORMAT,
+            "schema": 1,
+            "manifest": manifest,
+            "signatures": [{ "key_id": key_id, "ed25519": super::hex(sig.as_ref()) }]
+        })
+        .to_string();
+        let now = DateTime::parse_from_rfc3339("2026-12-13T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let parsed = super::verify_release_envelope(
+            envelope.as_bytes(),
+            &anchors,
+            &crate::Limits::default(),
+            now,
+            true,
+        )
+        .unwrap();
+        assert_eq!(parsed.schema, 1);
+        assert_eq!(parsed.release_notes.as_deref().map(str::len), Some(65_537));
     }
 }

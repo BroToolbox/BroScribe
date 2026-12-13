@@ -816,6 +816,13 @@ class AutomationWorkflowInvariantsTests(unittest.TestCase):
                 prepare.apply_release_plan(repo, plan)
             self.assertEqual((repo / "Cargo.toml").read_text(encoding="utf-8"), cargo_before)
 
+            notes_root.unlink()
+            notes_root.mkdir()
+            (notes_root / str(plan.next_version)).write_text("not a directory", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Expected a directory"):
+                prepare.apply_release_plan(repo, plan)
+            self.assertEqual((repo / "Cargo.toml").read_text(encoding="utf-8"), cargo_before)
+
 
 if __name__ == "__main__":
     unittest.main()

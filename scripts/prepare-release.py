@@ -1092,6 +1092,8 @@ def apply_release_plan(repo: Path, plan: ReleasePlan, *, verify_cargo: bool = Fa
         raise ValueError(f"Expected a directory at {notes_root}")
     if notes_dir.is_symlink():
         raise ValueError(f"Release notes directory must not be a symlink: {notes_dir}")
+    if notes_dir.exists() and not notes_dir.is_dir():
+        raise ValueError(f"Expected a directory at {notes_dir}")
     scaffold_notes = scaffold_localized_release_notes(plan)
     notes_to_write: dict[Path, str] = {}
     for locale, content in scaffold_notes.items():
