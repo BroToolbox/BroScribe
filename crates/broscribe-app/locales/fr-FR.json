@@ -126,6 +126,7 @@
   "common.diagnostics": "Diagnostics",
   "nav.today": "Aujourd’hui",
   "nav.meetings": "Réunions",
+  "nav.meetings_with_count": "Réunions, {count}",
   "nav.meeting": "Réunion",
   "nav.history_meeting": "la réunion",
   "nav.people": "Personnes",
@@ -134,6 +135,31 @@
   "nav.search": "Rechercher",
   "nav.actions": "Actions à suivre",
   "nav.activity": "Activité",
+  "nav.activity_with_status": "Activité, {status}",
+  "nav.activity.running": {
+    "one": "{n} en cours",
+    "other": "{n} en cours"
+  },
+  "nav.activity.waiting": {
+    "one": "{n} en attente",
+    "other": "{n} en attente"
+  },
+  "nav.activity.confirmation": {
+    "one": "{n} attend votre confirmation",
+    "other": "{n} attendent votre confirmation"
+  },
+  "nav.activity.failed": {
+    "one": "{n} en échec",
+    "other": "{n} en échec"
+  },
+  "nav.activity.attention": {
+    "one": "{n} demande votre attention",
+    "other": "{n} demandent votre attention"
+  },
+  "library.import_button": "Importer…",
+  "library.import_tooltip": "Importer des enregistrements",
+  "library.import_more_aria": "Plus d’options d’importation",
+  "search.all_action_items": "Toutes les actions",
   "nav.live": "En direct",
   "nav.import": "Transcrire un fichier",
   "nav.dictation": "Dictée",
@@ -154,6 +180,8 @@
   "shell.index.updating": "Mise à jour de l’index de la bibliothèque…",
   "shell.sidebar.aria": "Sections",
   "shell.sidebar.main_sections_aria": "Sections principales",
+  "shell.sidebar.section_capture": "Capture",
+  "shell.sidebar.section_system": "Système",
   "shell.sidebar.hide": "Masquer la barre latérale",
   "shell.sidebar.show": "Afficher la barre latérale",
   "shell.toolbar.aria": "Contrôles BroScribe",
@@ -165,8 +193,9 @@
   "shell.drop.title": "Déposez pour importer",
   "shell.drop.rejected": "BroScribe ne peut pas importer ces fichiers.",
   "shell.drop.body": "Enregistrements, dossiers ou manifeste d’importation",
-  "shell.setup.unfinished": "Configuration incomplète · {completed} sur {total} éléments essentiels terminés",
   "shell.setup.finish": "Terminer la configuration",
+  "shell.setup.progress_short": "{completed}/{total}",
+  "shell.setup.finish_with_progress": "Terminer la configuration, {completed} sur {total} éléments essentiels terminés",
   "shell.jobs.restarting": "Les tâches en arrière-plan se sont arrêtées de façon inattendue. Nouvelle tentative · essai {attempt}",
   "shell.jobs.unavailable_crashes": {
     "one": "Les tâches en arrière-plan ne peuvent pas s’exécuter. Elles se sont arrêtées de façon inattendue {n} fois de suite.",
@@ -174,7 +203,7 @@
   },
   "shell.jobs.unavailable_cli": "Les tâches en arrière-plan ne peuvent pas s’exécuter. L’outil en ligne de commande de BroScribe n’a pas pu démarrer.",
   "shell.tray.tip": "L’icône de BroScribe se trouve sous Afficher les icônes cachées (^) dans la barre des tâches. Pour la garder visible, faites-la glisser sur la barre des tâches.",
-  "shell.tray.no_tray": "Votre bureau n’affiche pas d’icônes dans la zone de notification. Les contrôles d’enregistrement se trouvent dans la barre d’outils de cette fenêtre.",
+  "shell.tray.no_tray": "Votre bureau n’affiche pas d’icônes dans la zone de notification. Les contrôles d’enregistrement se trouvent dans cette fenêtre.",
   "notice.menu_refusal.title": "Commande du menu indisponible.",
   "notice.final_meeting.title": "Impossible d’ouvrir la transcription.",
   "notice.final_meeting.wrong_library": "Ouvrez la bibliothèque et le profil où la réunion a été enregistrée, puis retrouvez-la là-bas.",
@@ -188,7 +217,7 @@
   "notify.recording_controls_closed.reopen_window_menu": "Window › {item} les rouvre.",
   "notify.recording_controls_closed.reopen_notification_area": "L’icône BroScribe dans la zone de notification les rouvre\u00a0; Windows peut la placer sous Afficher les icônes cachées (^).",
   "notify.recording_controls_closed.reopen_system_tray": "L’icône BroScribe dans la zone de notification les rouvre.",
-  "notify.recording_controls_closed.reopen_toolbar": "Le bouton Enregistrement dans la barre d’outils de BroScribe les rouvre.",
+  "notify.recording_controls_closed.reopen_toolbar": "Le bouton Enregistrement dans la fenêtre principale de BroScribe les rouvre.",
   "notify.update_available.title": "BroScribe {version} est disponible",
   "notify.update_available.body": "Ouvrez Réglages pour la télécharger. L’installation nécessite votre confirmation.",
   "status.pending.waiting_time": "Temps d’attente",
@@ -219,8 +248,8 @@
   "record.saving.transcribing_percent": "Transcription · {percent}",
   "record.saving.retrying": "En attente de fin d’enregistrement",
   "record.saving.failed": "Impossible d’enregistrer la capture",
-  "record.saving.in_duration": "Enregistrement dans {duration}",
-  "record.sidebar.label": "Enregistrement · {elapsed}",
+  "record.saving.automatic": "Sauvegarde automatique",
+  "record.saving.in_duration": "Sauvegarde dans {duration}",
   "record.sidebar.start": "Enregistrer",
   "record.sidebar.elapsed": "{status} · {elapsed}",
   "record.show_controls_suffix": "{status} · afficher les contrôles d’enregistrement",

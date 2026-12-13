@@ -143,7 +143,12 @@ gpui::assets::icon_assets!(
         Undo,
         Redo,
         RotateCcw,
-        Trash
+        Trash,
+        List,
+        SquareCheckBig,
+        Mic,
+        Type,
+        CircleDashed
     ]
 );
 

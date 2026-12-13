@@ -540,12 +540,8 @@ impl MeetingView {
             } else {
                 kit::DESK_PADDING
             })
-            .pt(if self.stacked {
-                kit::SPACE_4
-            } else {
-                kit::DESK_PADDING
-            })
-            .pb(kit::SPACE_3)
+            .pt(kit::SPACE_4)
+            .pb(kit::SPACE_2)
             .key_context("MeetingControls")
             .on_prepaint(move |bounds, window, cx| {
                 let actual = bounds.size.width.min(viewport) < min;

@@ -126,6 +126,7 @@
   "common.diagnostics": "Diagnóstico",
   "nav.today": "Hoje",
   "nav.meetings": "Reuniões",
+  "nav.meetings_with_count": "Reuniões, {count}",
   "nav.meeting": "Reunião",
   "nav.history_meeting": "a reunião",
   "nav.people": "Pessoas",
@@ -134,6 +135,31 @@
   "nav.search": "Buscar",
   "nav.actions": "Itens de ação",
   "nav.activity": "Atividade",
+  "nav.activity_with_status": "Atividade, {status}",
+  "nav.activity.running": {
+    "one": "{n} em andamento",
+    "other": "{n} em andamento"
+  },
+  "nav.activity.waiting": {
+    "one": "{n} aguardando",
+    "other": "{n} aguardando"
+  },
+  "nav.activity.confirmation": {
+    "one": "{n} precisa da sua confirmação",
+    "other": "{n} precisam da sua confirmação"
+  },
+  "nav.activity.failed": {
+    "one": "{n} falhou",
+    "other": "{n} falharam"
+  },
+  "nav.activity.attention": {
+    "one": "{n} precisa de atenção",
+    "other": "{n} precisam de atenção"
+  },
+  "library.import_button": "Importar…",
+  "library.import_tooltip": "Importar gravações",
+  "library.import_more_aria": "Mais opções de importação",
+  "search.all_action_items": "Todas as ações",
   "nav.live": "Ao vivo",
   "nav.import": "Transcrever arquivo",
   "nav.dictation": "Ditado",
@@ -154,6 +180,8 @@
   "shell.index.updating": "Atualizando o índice da biblioteca…",
   "shell.sidebar.aria": "Seções",
   "shell.sidebar.main_sections_aria": "Seções principais",
+  "shell.sidebar.section_capture": "Captura",
+  "shell.sidebar.section_system": "Sistema",
   "shell.sidebar.hide": "Ocultar barra lateral",
   "shell.sidebar.show": "Mostrar barra lateral",
   "shell.toolbar.aria": "Controles do BroScribe",
@@ -165,8 +193,9 @@
   "shell.drop.title": "Solte para importar",
   "shell.drop.rejected": "O BroScribe não pode importar estes arquivos.",
   "shell.drop.body": "Gravações, pastas ou um manifesto de importação",
-  "shell.setup.unfinished": "Configuração incompleta · {completed} de {total} itens essenciais concluídos",
   "shell.setup.finish": "Concluir configuração",
+  "shell.setup.progress_short": "{completed}/{total}",
+  "shell.setup.finish_with_progress": "Concluir configuração, {completed} de {total} itens essenciais concluídos",
   "shell.jobs.restarting": "As tarefas em segundo plano pararam inesperadamente. Tentando novamente · tentativa {attempt}",
   "shell.jobs.unavailable_crashes": {
     "one": "As tarefas em segundo plano não podem ser executadas. Elas pararam inesperadamente {n} vez seguida.",
@@ -174,7 +203,7 @@
   },
   "shell.jobs.unavailable_cli": "As tarefas em segundo plano não podem ser executadas. A ferramenta de linha de comando do BroScribe não pôde ser iniciada.",
   "shell.tray.tip": "O ícone do BroScribe está em Mostrar ícones ocultos (^) na barra de tarefas. Para mantê-lo visível, arraste-o para a barra de tarefas.",
-  "shell.tray.no_tray": "Sua área de trabalho não exibe ícones na bandeja. Os controles de gravação estão na barra de ferramentas desta janela.",
+  "shell.tray.no_tray": "Sua área de trabalho não exibe ícones na bandeja. Os controles de gravação estão nesta janela.",
   "notice.menu_refusal.title": "Comando de menu indisponível.",
   "notice.final_meeting.title": "Não foi possível abrir a transcrição.",
   "notice.final_meeting.wrong_library": "Abra a biblioteca e o perfil onde a reunião foi gravada e encontre-a lá.",
@@ -188,7 +217,7 @@
   "notify.recording_controls_closed.reopen_window_menu": "Window › {item} os abre novamente.",
   "notify.recording_controls_closed.reopen_notification_area": "O ícone do BroScribe na área de notificação os abre novamente; o Windows pode mantê-lo em Mostrar ícones ocultos (^).",
   "notify.recording_controls_closed.reopen_system_tray": "O ícone do BroScribe na bandeja do sistema os abre novamente.",
-  "notify.recording_controls_closed.reopen_toolbar": "O botão Gravação na barra de ferramentas do BroScribe os abre novamente.",
+  "notify.recording_controls_closed.reopen_toolbar": "O botão Gravação na janela principal do BroScribe os abre novamente.",
   "notify.update_available.title": "BroScribe {version} está disponível",
   "notify.update_available.body": "Abra Configurações para baixar. A instalação exige sua confirmação.",
   "status.pending.waiting_time": "Tempo de espera",
@@ -219,8 +248,8 @@
   "record.saving.transcribing_percent": "Transcrevendo · {percent}",
   "record.saving.retrying": "Aguardando concluir o salvamento",
   "record.saving.failed": "Não foi possível salvar a gravação",
+  "record.saving.automatic": "Salvamento automático",
   "record.saving.in_duration": "Salvando em {duration}",
-  "record.sidebar.label": "Gravando · {elapsed}",
   "record.sidebar.start": "Gravar",
   "record.sidebar.elapsed": "{status} · {elapsed}",
   "record.show_controls_suffix": "{status} · mostrar controles de gravação",

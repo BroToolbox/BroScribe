@@ -1021,7 +1021,8 @@ impl Render for MeetingView {
                 .min_h_0()
                 .gap(kit::SPACE_3)
                 .px(kit::DESK_PADDING)
-                .py(kit::SPACE_3)
+                .pt(kit::SPACE_2)
+                .pb(kit::SPACE_3)
                 .child(self.about_card(window, cx))
                 .child(
                     kit::desk_card("meeting-transcript-card", cx)

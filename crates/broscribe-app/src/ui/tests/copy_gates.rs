@@ -761,6 +761,7 @@ enum LocalizedScope {
 /// Populated as views migrate in P0-3+.
 const LOCALIZED_SOURCES: &[LocalizedScope] = &[
     LocalizedScope::WholeFile("ui/keymap.rs"),
+    LocalizedScope::WholeFile("ui/sidebar.rs"),
     LocalizedScope::WholeFile("views/interim.rs"),
     LocalizedScope::WholeFile("views/settings/general.rs"),
     LocalizedScope::WholeFile("views/settings/window.rs"),
@@ -905,7 +906,6 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
         "ui.rs",
         &[
             "TrayNoticeKind::key",
-            "SidebarPlace::label_in",
             "CommandNotice::render_texts",
             "MainWindow::new",
             "MainWindow::open_main_menu",
@@ -913,12 +913,11 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
             "MainWindow::sync_route",
             "MainWindow::window_title_text",
             "MainWindow::history_destination",
-            "MainWindow::nav_item",
-            "MainWindow::sidebar",
             "MainWindow::toolbar_title",
             "MainWindow::search_field",
             "MainWindow::main_menu_control",
             "MainWindow::toolbar",
+            "MainWindow::app_banners",
             "MainWindow::history_button",
             "MainWindow::processing_notice",
             "MainWindow::render",
@@ -947,6 +946,11 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
         &["UpdateView::available_banner", "UpdateBanner::render"],
     ),
     LocalizedScope::Items("views/panel/mod.rs", &["disk_alert_text_in"]),
+    LocalizedScope::Items(
+        "views/library/render.rs",
+        &["LibraryView::import_split_button"],
+    ),
+    LocalizedScope::Items("views/activity/render.rs", &["summary_text_in"]),
 ];
 
 #[test]
@@ -1926,6 +1930,14 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
         if test_only(&method.attrs) {
             return;
         }
+        if self.path == "ui/sidebar.rs"
+            && matches!(
+                method.sig.ident.to_string().as_str(),
+                "id" | "icon_selector"
+            )
+        {
+            return;
+        }
         let prev = self.in_shortcuts_fn;
         if method.sig.ident == "shortcuts" {
             self.in_shortcuts_fn = true;
@@ -2033,6 +2045,7 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
         let allow_arg0 = matches!(
             method.as_str(),
             "id" | "aria_id"
+                | "focus_trap"
                 | "key_context"
                 | "scroll_body"
                 | "scroll_text_body"
@@ -2181,6 +2194,7 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                         "button"
                             | "heading"
                             | "section"
+                            | "section_divider"
                             | "disclosure"
                             | "text_line"
                             | "timer_line"
@@ -2199,6 +2213,7 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                             | "scroll_y"
                             | "scroll_x"
                             | "scroll_both"
+                            | "window_drag_strip"
                             | "a11y_host"
                             | "var"
                             | "var_os"

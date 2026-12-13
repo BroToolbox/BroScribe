@@ -11,14 +11,38 @@ use gpui::component::dialog::DialogContent;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     Anchor, AnyElement, App, AppContext as _, Bounds, Div, ElementId, Entity, FocusHandle,
-    Focusable as _, InteractiveElement as _, IntoElement, ParentElement, Pixels, Rems, Role,
-    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled, Window, deferred, div,
-    point, px, rems,
+    Focusable as _, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement, Pixels,
+    Rems, Role, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled, Window,
+    deferred, div, point, px, rems,
 };
 
 use super::{LIST_SCROLLBAR_GUTTER, RADIUS_INSET, SPACE_2, SPACE_3, brand};
 
 const WINDOW_MARGIN: Pixels = px(8.);
+
+/// Scroll a vertical scroll container by one viewport height on plain PageUp / PageDown.
+pub fn scroll_page_on_key(
+    scroll: &ScrollHandle,
+    event: &KeyDownEvent,
+    window: &mut Window,
+) -> bool {
+    if event.keystroke.modifiers != gpui::Modifiers::default() {
+        return false;
+    }
+    let page = scroll.bounds().size.height;
+    let step = match event.keystroke.key.as_str() {
+        "pageup" => page,
+        "pagedown" => -page,
+        _ => return false,
+    };
+    let offset = scroll.offset();
+    scroll.set_offset(point(
+        offset.x,
+        (offset.y + step).clamp(-scroll.max_offset().y, Pixels::ZERO),
+    ));
+    window.refresh();
+    true
+}
 
 /// A dialog's body scrolls in a kit scroll area between its fixed title and
 /// footer, never in the toolkit's own body, so Tab reveals what it focuses.
@@ -152,7 +176,6 @@ pub struct KitPopover {
     opener: FocusHandle,
     trigger: Rc<Cell<Bounds<Pixels>>>,
     content_height: Rc<Cell<Pixels>>,
-    content_bounds: Option<Rc<Cell<Option<Bounds<Pixels>>>>>,
     width: Option<Rems>,
     align: Align,
     scroll: ScrollHandle,
@@ -167,7 +190,6 @@ impl KitPopover {
             opener,
             trigger: Rc::default(),
             content_height: Rc::default(),
-            content_bounds: None,
             width: None,
             align: Align::Start,
             scroll: ScrollHandle::new(),
@@ -191,12 +213,6 @@ impl KitPopover {
     /// Enable Page Up and Page Down for panels with long, scrollable contents.
     pub fn keyboard_scroll(mut self) -> Self {
         self.page_keys = true;
-        self
-    }
-
-    /// Constrain a toolbar popover to the content below its chrome.
-    pub(crate) fn within_content(mut self, bounds: Rc<Cell<Option<Bounds<Pixels>>>>) -> Self {
-        self.content_bounds = Some(bounds);
         self
     }
 
@@ -335,28 +351,15 @@ impl KitPopover {
         let viewport = window.viewport_size();
         let rem = window.rem_size();
         let gap = SPACE_2.to_pixels(rem);
-        let mut anchor = self.trigger.get();
-        let content_bounds = self.content_bounds.as_ref().and_then(|bounds| bounds.get());
+        let anchor = self.trigger.get();
         let compact = viewport.width < rems(45.).to_pixels(rem);
-        let sheet = compact
-            || (content_bounds.is_none()
-                && !fits_around(anchor, viewport.height, self.content_height.get(), gap));
-        let bottom = content_bounds.map_or(viewport.height, |bounds| {
-            bounds.bottom().min(viewport.height)
-        }) - WINDOW_MARGIN;
-        let width = content_bounds.map_or(viewport.width, |bounds| bounds.size.width);
-        let max_height = if let Some(bounds) = content_bounds {
-            // Reserve enough room below the toolbar for the gap and the panel.
-            // Positioner can then keep the bottom placement as the rows grow.
-            anchor.origin.y = bounds.top();
-            anchor.size.height = Pixels::ZERO;
-            bottom - bounds.top() - gap
-        } else {
-            bottom - WINDOW_MARGIN
-        };
+        let sheet =
+            compact || !fits_around(anchor, viewport.height, self.content_height.get(), gap);
+        let bottom = viewport.height - WINDOW_MARGIN;
+        let width = viewport.width;
+        let max_height = bottom - WINDOW_MARGIN;
         let position = if sheet {
-            let center = content_bounds.map_or(viewport.width / 2., |bounds| bounds.center().x);
-            Positioner::corner(Anchor::BottomCenter, point(center, bottom))
+            Positioner::corner(Anchor::BottomCenter, point(viewport.width / 2., bottom))
         } else {
             Positioner::side(anchor)
                 .placement(Placement::Bottom)
@@ -398,20 +401,8 @@ impl KitPopover {
                     window.refresh();
                     cx.stop_propagation();
                 } else if let Some(scroll) = &keyboard_scroll
-                    && event.keystroke.modifiers == gpui::Modifiers::default()
+                    && scroll_page_on_key(scroll, event, window)
                 {
-                    let offset = scroll.offset();
-                    let page = scroll.bounds().size.height;
-                    let step = match event.keystroke.key.as_str() {
-                        "pageup" => page,
-                        "pagedown" => -page,
-                        _ => return,
-                    };
-                    scroll.set_offset(point(
-                        offset.x,
-                        (offset.y + step).clamp(-scroll.max_offset().y, Pixels::ZERO),
-                    ));
-                    window.refresh();
                     cx.stop_propagation();
                 }
             })
@@ -425,8 +416,7 @@ impl KitPopover {
                 measured.set(bounds.size.height);
                 // The size is first known in prepaint. Refresh once only
                 // when it changes the chosen presentation.
-                if content_bounds.is_none()
-                    && !compact
+                if !compact
                     && sheet == fits_around(anchor, viewport.height, bounds.size.height, gap)
                 {
                     window.defer(cx, |window, _| window.refresh());

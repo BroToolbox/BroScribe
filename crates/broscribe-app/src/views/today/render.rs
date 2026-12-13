@@ -32,7 +32,7 @@ impl Layout {
             Self::ThreeCards
         } else if width >= 52. {
             Self::Wide
-        } else if width >= 42. {
+        } else if width >= 40. {
             Self::Compact
         } else {
             Self::Stacked

@@ -617,7 +617,7 @@ fn mount(
             window.resize(size(px(1280.), px(900.)));
             let view = cx.new(|cx| {
                 let mut view = ActionsView::new(state, window, cx);
-                view.show(true, window, cx);
+                view.show(true, false, window, cx);
                 view
             });
             *slot.borrow_mut() = Some(view.clone());

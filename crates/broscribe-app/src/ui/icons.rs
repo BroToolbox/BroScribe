@@ -14,9 +14,17 @@ pub(crate) const PAUSE: IconName = IconName::Pause;
 pub(crate) const STOP: IconName = IconName::Square;
 pub(crate) const ADD: IconName = IconName::Plus;
 
-pub(crate) const LIBRARY: IconName = IconName::AudioLines;
+pub(crate) const TODAY: IconName = IconName::Calendar;
+pub(crate) const MEETINGS: IconName = IconName::List;
 pub(crate) const REVIEW_QUEUE: IconName = IconName::Inbox;
+pub(crate) const ACTIONS: IconName = IconName::SquareCheckBig;
 pub(crate) const PEOPLE: IconName = IconName::Users;
+pub(crate) const LIVE: IconName = IconName::Mic;
+pub(crate) const IMPORT: IconName = IconName::Import;
+pub(crate) const DICTATION: IconName = IconName::Type;
+pub(crate) const SETUP_PROGRESS: IconName = IconName::CircleDashed;
+pub(crate) const ACTIVITY: IconName = IconName::Activity;
+pub(crate) const SETTINGS: IconName = IconName::SlidersHorizontal;
 pub(crate) const SIDEBAR: IconName = IconName::PanelLeft;
 pub(crate) const MAIN_MENU: IconName = IconName::Menu;
 
@@ -37,16 +45,24 @@ fn every_action_icon_has_a_bundled_lucide_asset() {
         PAUSE,
         STOP,
         ADD,
-        LIBRARY,
+        TODAY,
+        MEETINGS,
+        IconName::AudioLines,
         REVIEW_QUEUE,
+        ACTIONS,
         PEOPLE,
+        LIVE,
+        IMPORT,
+        DICTATION,
+        SETUP_PROGRESS,
+        ACTIVITY,
+        SETTINGS,
         SIDEBAR,
         MAIN_MENU,
-        IconName::SlidersHorizontal,
-        IconName::Activity,
-        IconName::Calendar,
         IconName::Undo,
         IconName::Redo,
+        IconName::RotateCcw,
+        IconName::Trash,
     ] {
         let path = name.path();
         assert!(

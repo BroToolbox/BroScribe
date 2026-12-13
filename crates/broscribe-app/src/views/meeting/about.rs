@@ -295,7 +295,7 @@ impl MeetingView {
                     // A very wide window still has room for the sortable action table.
                     card.w(relative(0.41)).max_w(rems(44.))
                 } else {
-                    card.w(ABOUT_MEASURE)
+                    card.w(ABOUT_MEASURE).max_w(relative(0.42))
                 }
             })
             .child(if self.stacked {

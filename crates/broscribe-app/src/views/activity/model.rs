@@ -6,7 +6,7 @@ use crate::generation::{generation_cause, generation_recovery};
 use crate::jobs::{FailedJob, WorkerState, core_user_text, failure_text, stored_error};
 use crate::state::AppState;
 use crate::ui::format;
-use crate::views::import_sheet::file_label;
+use crate::views::import_sheet::{ImportRuns, file_label};
 use broscribe_core::MeetingId;
 use broscribe_core::activity::{
     self, ActivityAction, ActivityItem, ActivityKind, ActivityMeeting, ActivityProgress,
@@ -243,10 +243,7 @@ fn transient(
     }
 }
 
-pub(super) fn rows(view: &ActivityToolbar, cx: &App) -> Vec<Row> {
-    let state = view.state.read(cx);
-    let imports = view.imports.read(cx);
-    let events = &view.events;
+fn visible_items(state: &AppState, events: &JobEvents, cx: &App) -> Vec<ActivityItem> {
     let feed = state.activity().read(cx);
     let mut items = feed.items().to_vec();
     for job in &events.running_jobs {
@@ -322,14 +319,25 @@ pub(super) fn rows(view: &ActivityToolbar, cx: &App) -> Vec<Row> {
         item.failure_attempt.clone_from(&failure.attempt);
         items.push(item);
     }
+    items.retain(|item| {
+        !dismissible(item)
+            || item.holds_only_copy
+            || !state.job_failure_dismissed(&item.id, &failure_attempt(item))
+    });
+    items
+}
+
+pub(super) fn rows_from(
+    state: &AppState,
+    imports: &ImportRuns,
+    events: &JobEvents,
+    cx: &App,
+) -> Vec<Row> {
+    let feed = state.activity().read(cx);
+    let mut items = visible_items(state, events, cx);
     activity::sort(&mut items);
     items
         .into_iter()
-        .filter(|item| {
-            !dismissible(item)
-                || item.holds_only_copy
-                || !state.job_failure_dismissed(&item.id, &failure_attempt(item))
-        })
         .map(|mut item| {
             let failure = events.job_failure.as_ref().filter(|failure| {
                 item.state == ActivityState::Failed
@@ -399,6 +407,16 @@ pub(super) fn rows(view: &ActivityToolbar, cx: &App) -> Vec<Row> {
             }
         })
         .collect()
+}
+
+pub(super) fn rows(view: &ActivityToolbar, cx: &App) -> Vec<Row> {
+    rows_from(view.state.read(cx), view.imports.read(cx), &view.events, cx)
+}
+
+pub(crate) fn counts_for(state: &AppState, cx: &App) -> super::ActivityCounts {
+    let events = JobEvents::of(state);
+    let items = visible_items(state, &events, cx);
+    super::ActivityCounts::from_items(&items)
 }
 
 #[cfg(test)]
