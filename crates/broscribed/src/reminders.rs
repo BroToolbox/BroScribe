@@ -345,7 +345,11 @@ fn calendar_notice(
     };
     let place = app_name.map_or_else(String::new, |app| format!(" in {app}"));
     NotificationRequest {
-        id: format!("{CALENDAR_REMINDER_PREFIX}{}", reminder.event_id),
+        id: format!(
+            "{CALENDAR_REMINDER_PREFIX}{}|{}",
+            reminder.event_id,
+            reminder.start.timestamp()
+        ),
         title: broscribe_platform_native::NativePlatform::notification_title(
             "Meeting Starting",
             "Meeting starting",
@@ -754,6 +758,12 @@ mod tests {
         let hidden = calendar_notice(&reminder, 0, None, &settings, at(10, 0, 0));
         assert_eq!(hidden.body, "A calendar meeting is starting.");
         assert!(!format!("{hidden:?}").contains("secret"));
+        let mut rescheduled = reminder;
+        rescheduled.start += TimeDelta::minutes(5);
+        assert_ne!(
+            shown.id,
+            calendar_notice(&rescheduled, 5, Some("Zoom"), &settings, at(10, 0, 0)).id
+        );
     }
 
     #[test]

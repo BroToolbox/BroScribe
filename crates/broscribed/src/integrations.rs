@@ -875,33 +875,39 @@ pub(crate) fn snapshot_calendar(shared: &Shared) -> Result<(), IpcError> {
         return Ok(());
     };
     let now = chrono::Utc::now();
-    let cache = write_session_calendar(
+    let write_result = write_session_calendar(
         &shared.cfg.data_dir,
         &shared.cfg.journal_root().join(active.handle.session_id()),
         now,
         &live,
         remote.cache.events,
         &mut active.calendar_mark,
-    )?;
-    // Invitees off: the live expected roster names nobody; the journal's
-    // calendar copy above is still written for titles and recognition words.
-    let expected = if invitees {
-        expected_roster(
-            &cache,
+    );
+    // Invitees off: clear the live expected roster even if the journal copy
+    // failed to write, while still attempting the snapshot for titles/hotwords.
+    let mut publish = false;
+    if !invitees {
+        if !active.expected_roster.is_empty() {
+            active.expected_roster.clear();
+            publish = true;
+        }
+    } else if let Ok(cache) = &write_result {
+        let expected = expected_roster(
+            cache,
             active.started_at.with_timezone(&chrono::Utc),
             now,
             active.app.as_deref(),
-        )
-    } else {
-        Vec::new()
-    };
-    let changed = active.expected_roster != expected;
-    active.expected_roster = expected;
+        );
+        if active.expected_roster != expected {
+            active.expected_roster = expected;
+            publish = true;
+        }
+    }
     drop(session);
-    if changed {
+    if publish {
         shared.publish_state();
     }
-    Ok(())
+    write_result.map(|_| ())
 }
 
 /// The invitees of the one calendar event a recording running from `start`

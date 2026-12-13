@@ -852,7 +852,7 @@ fn reprocess_published(
             broscribe_core::queue::narrow_pending_vectors(tx, &revision, search_confirmation)?;
             tx.save_meeting(&cur)?;
             let mut index = Index::open(tx.root())?;
-            finish_meeting(tx, &mut index, meeting_id, &model, thresholds.as_ref())?;
+            let finished = finish_meeting(tx, &mut index, meeting_id, &model, thresholds.as_ref())?;
             // Saved captions name speakers after resolution, as on recording,
             // aligned with this publish's groups folded.
             let (_, kept_captions) = crate::caption_replay::realign(
@@ -882,7 +882,7 @@ fn reprocess_published(
             ops::drop_member_auto_samples(tx, &done, &members)?;
             // A kept speaker never stays named as someone a member rejected.
             let people = ops::load_person_samples(tx.library(), &model)?;
-            let roster = done.roster_person_ids(env.config.calendar.invitees_for_suggestions());
+            let roster = done.roster_person_ids(finished.invitees);
             ops::resolve_rejected_kept(
                 &mut done,
                 &model,

@@ -419,6 +419,7 @@ pub(crate) struct Finished {
     pub changes: Vec<ops::SpeakerChange>,
     pub auto: usize,
     pub suggested: usize,
+    pub invitees: bool,
 }
 
 /// Re-reads the meeting under the lock, resolves every unconfirmed speaker,
@@ -445,6 +446,7 @@ pub(crate) fn finish_meeting(
     let mut out = Finished::default();
     let people = ops::load_person_samples(&lib, model)?;
     let invitees = lib.invitees_for_suggestions();
+    out.invitees = invitees;
     out.changes = resolve_identities(&mut meeting, model, &people, thresholds, invitees)?;
     if meeting.processing.status == ProcessingStatus::Analyzed {
         let shown = ops::effective_speakers(&meeting).count();

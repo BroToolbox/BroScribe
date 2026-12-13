@@ -3499,14 +3499,15 @@ fn review_decision_count(
     merge_pending: bool,
     live_review_meetings: usize,
 ) -> usize {
-    naming_count(queue)
+    naming_count(queue, false)
         + identity_check_groups
         + if merge_pending { 1 } else { duplicates }
         + live_review_meetings
 }
 
-/// Actionable unnamed voices in `queue`, a recurring voice counted once.
-fn naming_count(queue: &ReviewQueue) -> usize {
+/// Actionable voices in `queue`, a recurring voice counted once. When
+/// `only_unnamed` is true, counts only entries whose voice still needs a name.
+fn naming_count(queue: &ReviewQueue, only_unnamed: bool) -> usize {
     let folded: HashSet<_> = queue
         .groups
         .as_deref()
@@ -3524,8 +3525,12 @@ fn naming_count(queue: &ReviewQueue) -> usize {
         .entries
         .iter()
         .filter(|entry| {
-            entry.is_actionable()
-                && !folded.contains(&(&entry.item.meeting_id, entry.item.speaker_id))
+            let matches = if only_unnamed {
+                entry.needs_name()
+            } else {
+                entry.is_actionable()
+            };
+            matches && !folded.contains(&(&entry.item.meeting_id, entry.item.speaker_id))
         })
         .count()
 }
@@ -3672,7 +3677,7 @@ pub fn review_count(lib: &Library, config: &Config) -> Result<usize> {
 /// and live reviews are not voices to name and are left out.
 pub fn voices_needing_names(lib: &Library, config: &Config) -> Result<usize> {
     let unindexed = || match configured_review_queue(lib, config) {
-        Ok(queue) => Ok(naming_count(&queue)),
+        Ok(queue) => Ok(naming_count(&queue, true)),
         Err(Error::NotFound(_)) if !Index::path(lib.root()).exists() => Ok(0),
         Err(error) => Err(error),
     };
@@ -3688,7 +3693,7 @@ pub fn voices_needing_names(lib: &Library, config: &Config) -> Result<usize> {
         let pending = Index::pending_review_meetings(lib.root())?;
         let mut files = ReviewFiles::new(lib);
         let queue = indexed_review_queue(lib, &index, config, false, &pending, &mut files)?;
-        Ok(naming_count(&queue))
+        Ok(naming_count(&queue, true))
     })
 }
 
