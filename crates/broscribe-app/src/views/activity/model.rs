@@ -974,6 +974,17 @@ fn visible_items(state: &AppState, events: &JobEvents, cx: &App) -> Vec<Activity
             }
             return true;
         }
+        // Provisional draft jobs (`Process now`) are independent of the final
+        // recording lifecycle: keep them out of `covered_sessions` so a cached
+        // draft never hides the daemon's stopped row for the same session.
+        if item
+            .copy_meta
+            .as_ref()
+            .and_then(|meta| meta.job_kind.as_deref())
+            == Some(RECORD_PROVISIONAL_KIND)
+        {
+            return true;
+        }
         let Some(session_id) = item.session_id.clone() else {
             return true;
         };
@@ -1499,9 +1510,15 @@ fn project_pending_recordings(
         let phase = if item.id.starts_with("cleanup-session:")
             || item.id.starts_with("daemon-discard:")
         {
-            PendingPhase::Discarding {
-                blocked: item.state == ActivityState::DoneWithProblems,
-            }
+            let blocked = if item.id.starts_with("cleanup-session:") {
+                matches!(
+                    item.state,
+                    ActivityState::DoneWithProblems | ActivityState::Failed | ActivityState::Queued
+                )
+            } else {
+                item.state == ActivityState::DoneWithProblems
+            };
+            PendingPhase::Discarding { blocked }
         } else if let Some(issue) = issue {
             if issue.corrupt {
                 PendingPhase::Failed {

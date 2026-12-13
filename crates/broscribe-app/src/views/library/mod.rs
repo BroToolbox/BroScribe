@@ -225,9 +225,17 @@ impl WaitingSnapshot {
                     .collect();
             let capture_active = model.recording.is_some();
             for stopped in &model.stopped {
-                if covered.contains(&stopped.session_id)
-                    || saved_sessions.contains(stopped.session_id.as_str())
-                {
+                if saved_sessions.contains(stopped.session_id.as_str()) {
+                    continue;
+                }
+                if covered.contains(&stopped.session_id) {
+                    if let Some(reason) = stopped.stop_reason.as_ref()
+                        && let Some(existing) =
+                            rows.iter_mut().find(|r| r.session_id == stopped.session_id)
+                        && existing.stop_reason.is_none()
+                    {
+                        existing.stop_reason = Some(reason.clone());
+                    }
                     continue;
                 }
                 let issue = issues_by_session.get(stopped.session_id.as_str()).copied();
@@ -1498,16 +1506,24 @@ impl LibraryView {
         // If the ListBox just vanished (e.g., NowRow moved to Waiting and
         // no meetings remain) while it held keyboard focus, hand focus off
         // cleanly to Waiting or the library container.
-        if rebuild
-            && had_rows
-            && self.rows.is_empty()
-            && let Some(window) = window
-            && self.focus.contains_focused(window, cx)
-        {
-            if !self.visible_waiting(cx).is_empty() {
-                self.waiting_focus.focus(window, cx);
-            } else {
-                self.view_focus.focus(window, cx);
+        if let Some(window) = window {
+            let waiting_visible = !self.visible_waiting(cx).is_empty();
+            if rebuild
+                && had_rows
+                && self.rows.is_empty()
+                && self.focus.contains_focused(window, cx)
+            {
+                if waiting_visible {
+                    self.waiting_focus.focus(window, cx);
+                } else {
+                    self.view_focus.focus(window, cx);
+                }
+            } else if !waiting_visible && self.waiting_focus.is_focused(window) {
+                if !self.rows.is_empty() {
+                    self.focus.focus(window, cx);
+                } else {
+                    self.view_focus.focus(window, cx);
+                }
             }
         }
         if self.seen_revisions != Some(revisions) {

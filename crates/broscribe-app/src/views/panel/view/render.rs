@@ -837,7 +837,8 @@ impl RecordingPanel {
         use StoppedRecordingState::*;
         let locale = crate::i18n::locale(cx);
         let job_running = self.any_job_running(cx);
-        let capture_active = self.model(cx).recording.is_some();
+        let capture_active =
+            self.model(cx).recording.is_some() || self.model(cx).missed_updates.is_some();
         if matches!(failure, Some(SaveFailure::LibraryBlocked { .. })) {
             return (
                 kit::Face::Attention,
@@ -899,7 +900,8 @@ impl RecordingPanel {
         } else {
             let locale = crate::i18n::locale(cx);
             let job_running = self.any_job_running(cx);
-            let capture_active = self.model(cx).recording.is_some();
+            let capture_active =
+                self.model(cx).recording.is_some() || self.model(cx).missed_updates.is_some();
             (
                 kit::Face::Working,
                 stopped_summary_in(&entry.state, job_running, capture_active, locale),
@@ -2801,7 +2803,7 @@ impl RecordingPanel {
                 use StoppedRecordingState::*;
                 let locale = crate::i18n::locale(cx);
                 let job_running = self.any_job_running(cx);
-                let capture_active = model.recording.is_some();
+                let capture_active = model.recording.is_some() || model.missed_updates.is_some();
                 let failure = save_failure(
                     &stopped.state,
                     model
@@ -3063,7 +3065,7 @@ impl RecordingPanel {
             use StoppedRecordingState::*;
             let locale = crate::i18n::locale(cx);
             let job_running = self.any_job_running(cx);
-            let capture_active = model.recording.is_some();
+            let capture_active = model.recording.is_some() || model.missed_updates.is_some();
             let failure = save_failure(
                 &stopped.state,
                 model
@@ -3413,7 +3415,7 @@ impl RecordingPanel {
         let since = model.since_state(Instant::now());
         let locale = crate::i18n::locale(cx);
         let job_running = self.any_job_running(cx);
-        let capture_active = model.recording.is_some();
+        let capture_active = model.recording.is_some() || model.missed_updates.is_some();
         let mut rows = Vec::new();
         let connected = self.daemon.read(cx).connected;
         let issues_by_session: std::collections::HashMap<&str, &broscribe_ipc::JournalIssue> =

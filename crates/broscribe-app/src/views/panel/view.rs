@@ -2911,13 +2911,12 @@ impl RecordingPanel {
                 .collect();
         model.stopped.iter().any(|s| {
             matches!(s.state, StoppedRecordingState::Retrying { .. })
-                && !is_recovery_placeholder(&s.state)
-                && !matches!(
+                && matches!(
                     save_failure(
                         &s.state,
                         issues_by_session.get(s.session_id.as_str()).copied()
                     ),
-                    Some(SaveFailure::LibraryBlocked { .. } | SaveFailure::Repair)
+                    Some(SaveFailure::Automatic { .. })
                 )
         })
     }
