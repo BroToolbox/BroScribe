@@ -24,6 +24,9 @@ pub(crate) const IMPORT: IconName = IconName::Import;
 pub(crate) const DICTATION: IconName = IconName::Type;
 pub(crate) const SETUP_PROGRESS: IconName = IconName::CircleDashed;
 pub(crate) const ACTIVITY: IconName = IconName::Activity;
+pub(crate) const AUDIO_LINES: IconName = IconName::AudioLines;
+pub(crate) const STICKY_NOTE: IconName = IconName::StickyNote;
+pub(crate) const DOWNLOAD: IconName = IconName::Download;
 pub(crate) const SETTINGS: IconName = IconName::SlidersHorizontal;
 pub(crate) const SIDEBAR: IconName = IconName::PanelLeft;
 pub(crate) const MAIN_MENU: IconName = IconName::Menu;
@@ -47,7 +50,9 @@ fn every_action_icon_has_a_bundled_lucide_asset() {
         ADD,
         TODAY,
         MEETINGS,
-        IconName::AudioLines,
+        AUDIO_LINES,
+        STICKY_NOTE,
+        DOWNLOAD,
         REVIEW_QUEUE,
         ACTIONS,
         PEOPLE,

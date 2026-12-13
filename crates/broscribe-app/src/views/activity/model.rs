@@ -1,12 +1,18 @@
 //! User-facing Activity rows and transient worker observations.
 
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 use gpui::App;
 
 use crate::generation::{generation_cause, generation_recovery};
-use crate::jobs::activity::{DaemonActivitySnapshot, StoppedSessionPhase, StoppedSessionSnapshot};
-use crate::jobs::{FailedJob, JobSource, WorkerState, core_user_text, failure_text, stored_error};
+use crate::i18n::{self, Key, Locale, PluralKey};
+use crate::jobs::activity::{
+    ActivityFeed, DaemonActivitySnapshot, StoppedSessionPhase, StoppedSessionSnapshot,
+};
+use crate::jobs::{
+    FailedJob, JobSource, WorkerNotice, WorkerState, core_user_text, failure_text, stored_error,
+};
 use crate::state::AppState;
 use crate::ui::format;
 use crate::views::import_sheet::{ImportRuns, file_label};
@@ -20,7 +26,7 @@ use broscribe_core::queue::{ENRICH_KIND, JobId, RECORD_FINAL_KIND, TEMPLATE_KIND
 use broscribe_ipc::protocol::JournalIssue;
 use broscribe_ipc::recording_words;
 
-use super::ActivityToolbar;
+use super::ActivityController;
 
 /// Priority-ordered Activity sections matching D31 (`Needs you`, `In progress`,
 /// `Queued`, `Done today`).
@@ -55,7 +61,10 @@ pub struct ActivitySummary {
 }
 
 impl ActivitySummary {
-    pub(crate) fn from_items(items: &[ActivityItem], worker: &WorkerState) -> Self {
+    pub(crate) fn from_items<'a>(
+        items: impl IntoIterator<Item = &'a ActivityItem>,
+        worker: &WorkerState,
+    ) -> Self {
         let mut out = Self::default();
         if matches!(worker, WorkerState::Unavailable { .. }) {
             out.needs_you_count += 1;
@@ -135,6 +144,7 @@ pub(super) struct JobEvents {
     running_jobs: Vec<JobLine>,
     job_failure: Option<JobFailureLine>,
     worker_starting: bool,
+    pub(super) worker_notice: Option<WorkerNotice>,
 }
 
 impl JobEvents {
@@ -147,6 +157,7 @@ impl JobEvents {
                     .active
                     .iter()
                     .any(|j| j.source == JobSource::LocalWorker),
+            worker_notice: WorkerNotice::from_worker_state(&state.jobs().worker),
             job_failure: state
                 .shown_job_failure(include_daemon)
                 .map(|failed| JobFailureLine {
@@ -297,17 +308,51 @@ fn running_jobs(state: &AppState, include_daemon: bool) -> Vec<JobLine> {
         .collect()
 }
 
+/// Locale-independent semantic text for app-authored Activity rows so
+/// [`super::ActivityAnnouncements`] re-translates them live on locale switches.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum SemanticText {
+    Static(Key),
+    Title { key: Key, title: String },
+    FolderConflict { folders: String },
+    Raw(String),
+}
+
+impl SemanticText {
+    pub(super) fn resolve(&self, locale: Locale) -> String {
+        match self {
+            Self::Static(key) => i18n::t_in(locale, *key).to_owned(),
+            Self::Title { key, title } => i18n::fmt_in(locale, *key, &[("title", title)]),
+            Self::FolderConflict { folders } => i18n::fmt_in(
+                locale,
+                Key::ActivityDaemonFolderConflict,
+                &[("folders", folders)],
+            ),
+            Self::Raw(text) => text.clone(),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Row {
     pub(super) item: ActivityItem,
     pub(super) cleanup_target_name: Option<String>,
     pub(super) detail: Option<String>,
-    pub(super) announcement: String,
+    /// Semantic label key for app-authored rows (`worker-starting`, daemon
+    /// discarding/saving/failed rows) so announcements localize live.
+    pub(super) announcement_label: Option<SemanticText>,
+    /// Stable, non-counting running detail (without changing progress
+    /// percentages) for locale-independent screen-reader announcements.
+    pub(super) announcement_detail: Option<String>,
+    /// Pre-enrichment failure detail (semantic for app-authored daemon/journal
+    /// fallback text, raw for core/diagnostic text) so lazy `ModelDisplayNames`
+    /// resolution updates visible copy without triggering a duplicate `Role::Alert`
+    /// and locale switches re-translate app-authored failure copy live.
+    pub(super) announcement_failure_detail: SemanticText,
     pub(super) show_import: bool,
     pub(super) open_models: bool,
     pub(super) from_queue: bool,
     pub(super) has_durable_dismiss: bool,
-    #[allow(dead_code)] // Consumed by P3-B queued-row subtitles.
     pub(super) tasks_ahead: Option<usize>,
 }
 
@@ -340,6 +385,107 @@ impl Row {
 
 /// The ID prefix of a pending removal's row (`broscribe_core::activity`).
 pub(super) const CLEANUP_ROW: &str = "cleanup-";
+
+pub(super) fn is_active_recording(item: &ActivityItem) -> bool {
+    item.id.starts_with("daemon-recording:")
+}
+
+pub(super) fn is_self_contained_failure_words(label: &str, detail: &str) -> bool {
+    detail.starts_with(label)
+        || detail.starts_with("Couldn't")
+        || detail.starts_with("Não foi possível")
+        || detail.starts_with("Impossible")
+}
+
+pub(super) fn is_generic_queued_words(words: &str) -> bool {
+    matches!(
+        words,
+        "" | "Queued"
+            | "Waiting"
+            | "Waiting to save"
+            | "Aguardando para salvar"
+            | "En attente d’enregistrement"
+    ) || words.starts_with("Queued · ")
+        || words.starts_with("Waiting · ")
+        || words.starts_with("Aguardando · ")
+        || words.starts_with("En attente · ")
+}
+
+/// Shared non-empty folder lookup used by both `render.rs` (button visibility)
+/// and `actions.rs` (`Operation::ShowFolder`) so they never disagree.
+pub(super) fn reveal_folder_path(feed: &ActivityFeed, item: &ActivityItem) -> Option<PathBuf> {
+    feed.cleanup_folder(&item.id)
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            feed.job_failure_details(&item.id)
+                .and_then(|d| d.frozen_journal_folder.as_deref())
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+        })
+        .or_else(|| {
+            let sid = item.session_id.as_deref()?;
+            feed.daemon_activity()?.stopped.iter().find_map(|s| {
+                (s.session_id == sid)
+                    .then_some(s.frozen_journal_folder.as_deref())
+                    .flatten()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(Path::to_path_buf)
+            })
+        })
+}
+
+pub(super) const WORKER_STARTING_ROW: &str = "worker-starting";
+
+pub(super) fn group_band_id(group: ActivityGroup) -> &'static str {
+    match group {
+        ActivityGroup::NeedsYou => "activity-group-needs-you",
+        ActivityGroup::InProgress => "activity-group-in-progress",
+        ActivityGroup::Queued => "activity-group-queued",
+        ActivityGroup::DoneToday => "activity-group-done-today",
+    }
+}
+
+pub(super) fn button_element_id(kind: ButtonIdKind) -> gpui::ElementId {
+    match kind {
+        ButtonIdKind::Ok => "job-ok".into(),
+        ButtonIdKind::KeepRecording => "job-keep-recording".into(),
+        ButtonIdKind::DismissForeign => "job-dismiss-request-from-another-profile".into(),
+        ButtonIdKind::DismissLegacy => "job-dismiss-older-request".into(),
+        ButtonIdKind::Dismiss => "job-dismiss".into(),
+        ButtonIdKind::Cancel => "job-cancel".into(),
+        ButtonIdKind::ReviewDiscard => "job-review-discard".into(),
+        ButtonIdKind::TryAgain => "job-try-again".into(),
+        ButtonIdKind::OpenMeeting => "job-open-meeting".into(),
+        ButtonIdKind::OpenRecording => "job-open-recording".into(),
+        ButtonIdKind::DiscardRecording => "job-discard-recording".into(),
+        ButtonIdKind::ShowImport => "job-show-import".into(),
+        ButtonIdKind::OpenModels => "job-models".into(),
+        ButtonIdKind::OpenRelated(index) => format!("job-open-related-{index}").into(),
+        ButtonIdKind::ShowFolder => "job-show-folder".into(),
+        ButtonIdKind::CopyDetails => "job-copy-details".into(),
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ButtonIdKind {
+    Ok,
+    KeepRecording,
+    DismissForeign,
+    DismissLegacy,
+    Dismiss,
+    Cancel,
+    ReviewDiscard,
+    TryAgain,
+    OpenMeeting,
+    OpenRecording,
+    DiscardRecording,
+    ShowImport,
+    OpenModels,
+    OpenRelated(usize),
+    ShowFolder,
+    CopyDetails,
+}
 
 fn dismissible(item: &ActivityItem) -> bool {
     // Cleanup rows, daemon-managed issues/blocked discards, and the older-recording
@@ -412,10 +558,13 @@ fn apply_journal_issue_overlay(
     item: &mut ActivityItem,
     issue: &JournalIssue,
     stopped: Option<&StoppedSessionSnapshot>,
+    locale: Locale,
 ) {
     let meta = item.copy_meta.get_or_insert_with(ActivityCopyMeta::default);
     meta.daemon_managed_non_dismissible = true;
     item.expires_at = None;
+    item.needs_model = false;
+    item.missing_model_id = None;
     // Strip durable Dismiss from daemon-managed rows so neither UI buttons nor
     // stale Operation::Item(Dismiss) callbacks can dismiss them.
     item.actions.retain(|a| a.verb != ActivityVerb::Dismiss);
@@ -426,7 +575,7 @@ fn apply_journal_issue_overlay(
         item.state = ActivityState::Failed;
         item.actions.retain(|a| a.verb != ActivityVerb::Retry);
         item.progress.fraction = None;
-        item.progress.words = "Recording couldn't be recovered automatically.".into();
+        item.progress.words = i18n::t_in(locale, Key::ActivityDaemonCorruptJournal).to_owned();
     } else if let Some(words) = recording_words::journal_library_issue(&issue.code) {
         // Tier B: LibraryBlocked -> DoneWithProblems (attention, excluded from
         // failure_count), checked BEFORE automatic retrying.
@@ -441,7 +590,7 @@ fn apply_journal_issue_overlay(
         item.actions
             .retain(|a| !matches!(a.verb, ActivityVerb::Retry | ActivityVerb::Discard));
         item.progress.fraction = None;
-        item.progress.words = "BroScribe tries again automatically".into();
+        item.progress.words = i18n::t_in(locale, Key::ActivityDaemonAutoRetry).to_owned();
     }
     if item.label.is_empty()
         && let Some(stopped) = stopped
@@ -450,20 +599,37 @@ fn apply_journal_issue_overlay(
     }
 }
 
+fn format_conflict_folders(paths: &str) -> String {
+    paths
+        .lines()
+        .map(|p| format!("“{p}”"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn daemon_discarding_item(
     stopped: &StoppedSessionSnapshot,
     inspection_error: Option<&str>,
+    locale: Locale,
 ) -> ActivityItem {
     let title = recording_display_title(stopped.title.as_deref());
     let (state, label, words) = match inspection_error {
         None => (
             ActivityState::Running,
-            format!("Discarding · {title}"),
-            "Discarding recording…".into(),
+            i18n::fmt_in(
+                locale,
+                Key::ActivityDaemonDiscardingTitle,
+                &[("title", &title)],
+            ),
+            i18n::t_in(locale, Key::ActivityDaemonDiscardingWords).to_owned(),
         ),
         Some(err) => (
             ActivityState::DoneWithProblems,
-            format!("Discard needs attention · {title}"),
+            i18n::fmt_in(
+                locale,
+                Key::ActivityDaemonDiscardAttentionTitle,
+                &[("title", &title)],
+            ),
             crate::jobs::refusal_text(err),
         ),
     };
@@ -496,30 +662,24 @@ fn daemon_discarding_item(
     }
 }
 
-fn daemon_stopped_fallback_item(stopped: &StoppedSessionSnapshot) -> ActivityItem {
+fn daemon_stopped_fallback_item(stopped: &StoppedSessionSnapshot, locale: Locale) -> ActivityItem {
     let title = recording_display_title(stopped.title.as_deref());
     let final_job_id = JobId::for_key(RECORD_FINAL_KIND, &stopped.session_id).to_string();
+    let saving_title =
+        || i18n::fmt_in(locale, Key::ActivityDaemonSavingTitle, &[("title", &title)]);
     let (state, label, words, needs_model, missing_model_id) = match &stopped.phase {
         StoppedSessionPhase::Queued { ahead } => {
             let words = if *ahead == 0 {
-                "Waiting to save".into()
-            } else if *ahead == 1 {
-                "Waiting · 1 task ahead".into()
+                i18n::t_in(locale, Key::ActivityDaemonWaitingToSave).to_owned()
             } else {
-                format!("Waiting · {ahead} tasks ahead")
+                i18n::plural_in(locale, PluralKey::ActivityDaemonWaitingAhead, *ahead as u64)
             };
-            (
-                ActivityState::Queued,
-                format!("Saving · {title}"),
-                words,
-                false,
-                None,
-            )
+            (ActivityState::Queued, saving_title(), words, false, None)
         }
         StoppedSessionPhase::Running => (
             ActivityState::Running,
-            format!("Saving · {title}"),
-            "Saving recording…".into(),
+            saving_title(),
+            i18n::t_in(locale, Key::ActivityDaemonSavingWords).to_owned(),
             false,
             None,
         ),
@@ -529,8 +689,8 @@ fn daemon_stopped_fallback_item(stopped: &StoppedSessionSnapshot) -> ActivityIte
                 // to queued/saving presentation, never "Retrying".
                 (
                     ActivityState::Queued,
-                    format!("Saving · {title}"),
-                    "Waiting to save".into(),
+                    saving_title(),
+                    i18n::t_in(locale, Key::ActivityDaemonWaitingToSave).to_owned(),
                     false,
                     None,
                 )
@@ -539,25 +699,32 @@ fn daemon_stopped_fallback_item(stopped: &StoppedSessionSnapshot) -> ActivityIte
                     .conflict_paths
                     .as_deref()
                     .map(|paths| {
-                        let folders = paths
-                            .lines()
-                            .map(|p| format!("“{p}”"))
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        format!(
-                            "A meeting folder already uses this recording's ID. Move {folders} out of the library, then try saving again."
+                        let folders = format_conflict_folders(paths);
+                        i18n::fmt_in(
+                            locale,
+                            Key::ActivityDaemonFolderConflict,
+                            &[("folders", &folders)],
                         )
                     })
                     .or_else(|| {
                         recording_words::transcription_cause(error.as_deref()).map(str::to_owned)
                     });
+                let attempts_str = attempts.to_string();
                 let words = match cause {
-                    Some(c) => format!("Retrying (attempt {attempts}) · {c}"),
-                    None => format!("Retrying (attempt {attempts})"),
+                    Some(c) => i18n::fmt_in(
+                        locale,
+                        Key::ActivityDaemonRetryingCause,
+                        &[("attempts", &attempts_str), ("cause", &c)],
+                    ),
+                    None => i18n::fmt_in(
+                        locale,
+                        Key::ActivityDaemonRetryingWords,
+                        &[("attempts", &attempts_str)],
+                    ),
                 };
                 (
                     ActivityState::Queued,
-                    format!("Saving · {title}"),
+                    saving_title(),
                     words,
                     activity::error_needs_model(error.as_deref()),
                     error
@@ -572,22 +739,20 @@ fn daemon_stopped_fallback_item(stopped: &StoppedSessionSnapshot) -> ActivityIte
                 .conflict_paths
                 .as_deref()
                 .map(|paths| {
-                    let folders = paths
-                        .lines()
-                        .map(|p| format!("“{p}”"))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    format!(
-                        "A meeting folder already uses this recording's ID. Move {folders} out of the library, then try saving again."
+                    let folders = format_conflict_folders(paths);
+                    i18n::fmt_in(
+                        locale,
+                        Key::ActivityDaemonFolderConflict,
+                        &[("folders", &folders)],
                     )
                 })
                 .or_else(|| {
                     recording_words::transcription_cause(error.as_deref()).map(str::to_owned)
                 })
-                .unwrap_or_else(|| "Couldn't save the recording.".into());
+                .unwrap_or_else(|| i18n::t_in(locale, Key::ActivityDaemonFailedWords).to_owned());
             (
                 ActivityState::Failed,
-                format!("Couldn't save · {title}"),
+                i18n::fmt_in(locale, Key::ActivityDaemonFailedTitle, &[("title", &title)]),
                 cause,
                 activity::error_needs_model(error.as_deref()),
                 error
@@ -597,7 +762,7 @@ fn daemon_stopped_fallback_item(stopped: &StoppedSessionSnapshot) -> ActivityIte
             )
         }
         StoppedSessionPhase::Discarding { inspection_error } => {
-            return daemon_discarding_item(stopped, inspection_error.as_deref());
+            return daemon_discarding_item(stopped, inspection_error.as_deref(), locale);
         }
     };
     ActivityItem {
@@ -629,7 +794,7 @@ fn daemon_stopped_fallback_item(stopped: &StoppedSessionSnapshot) -> ActivityIte
     }
 }
 
-fn enrich_missing_model_words(state: &AppState, item: &mut ActivityItem) {
+fn enrich_missing_model_words(state: &AppState, item: &mut ActivityItem, locale: Locale) {
     let Some(model_id) = item.missing_model_id.as_deref() else {
         return;
     };
@@ -642,7 +807,11 @@ fn enrich_missing_model_words(state: &AppState, item: &mut ActivityItem) {
         "A search model it needs isn't installed.",
         "A required helper model isn't installed.",
     ];
-    let specific = format!("{display_name} isn't installed.");
+    let specific = i18n::fmt_in(
+        locale,
+        Key::ActivityStateModelNotInstalled,
+        &[("name", display_name)],
+    );
     for generic in GENERIC_CAUSES {
         if item.progress.words.contains(generic) {
             item.progress.words = item.progress.words.replacen(generic, &specific, 1);
@@ -651,7 +820,46 @@ fn enrich_missing_model_words(state: &AppState, item: &mut ActivityItem) {
     }
 }
 
+fn format_running_progress_words(words: &str, percent: Option<String>, locale: Locale) -> String {
+    match (words.is_empty(), percent) {
+        (true, None) => i18n::t_in(locale, Key::ActivityBadgeInProgress).to_owned(),
+        (false, None) => words.to_owned(),
+        (true, Some(percent)) => i18n::fmt_in(
+            locale,
+            Key::ActivityProgressComplete,
+            &[("percent", &percent)],
+        ),
+        (false, Some(percent)) => i18n::fmt_in(
+            locale,
+            Key::ActivityProgressWordsComplete,
+            &[("words", words), ("percent", &percent)],
+        ),
+    }
+}
+
+fn format_import_detail(
+    position: usize,
+    total: usize,
+    path: &Path,
+    is_manifest: bool,
+    locale: Locale,
+) -> String {
+    if is_manifest {
+        i18n::t_in(locale, Key::ActivityImportManifestQueued).to_owned()
+    } else {
+        let position = position.to_string();
+        let total = total.to_string();
+        let file = file_label(path);
+        i18n::fmt_in(
+            locale,
+            Key::ActivityImportProgress,
+            &[("position", &position), ("total", &total), ("file", &file)],
+        )
+    }
+}
+
 fn visible_items(state: &AppState, events: &JobEvents, cx: &App) -> Vec<ActivityItem> {
+    let locale = i18n::locale(cx);
     let feed = state.activity().read(cx);
     let daemon = feed.daemon_activity();
     let mut items = feed.items().to_vec();
@@ -745,6 +953,7 @@ fn visible_items(state: &AppState, events: &JobEvents, cx: &App) -> Vec<Activity
                 item,
                 issue,
                 daemon_stopped.get(session_id.as_str()).copied(),
+                locale,
             );
             reconciled_final_job_ids
                 .insert(JobId::for_key(RECORD_FINAL_KIND, &session_id).to_string());
@@ -777,16 +986,16 @@ fn visible_items(state: &AppState, events: &JobEvents, cx: &App) -> Vec<Activity
         if let Some(active) = &daemon.active {
             let title = recording_display_title(active.title.as_deref());
             let words = if active.paused {
-                "Recording paused"
+                i18n::t_in(locale, Key::ActivityStateRecordingPaused)
             } else {
-                "Recording"
+                i18n::t_in(locale, Key::ActivityStateRecording)
             };
             items.push(ActivityItem {
                 id: format!("daemon-recording:{}", active.session_id),
                 kind: ActivityKind::Transcription,
                 label: title,
                 meeting: None,
-                target: active.title.clone(),
+                target: None,
                 state: ActivityState::Running,
                 confirmation: None,
                 progress: ActivityProgress {
@@ -820,7 +1029,11 @@ fn visible_items(state: &AppState, events: &JobEvents, cx: &App) -> Vec<Activity
             reconciled_final_job_ids
                 .insert(JobId::for_key(RECORD_FINAL_KIND, &stopped.session_id).to_string());
             covered_sessions.insert(stopped.session_id.clone());
-            items.push(daemon_discarding_item(stopped, inspection_error.as_deref()));
+            items.push(daemon_discarding_item(
+                stopped,
+                inspection_error.as_deref(),
+                locale,
+            ));
         }
         // Tier 3: standalone unresolved journal_issues (NOT gated by cold-start
         // Unloaded/unreadable-queue failure suppression).
@@ -862,7 +1075,7 @@ fn visible_items(state: &AppState, events: &JobEvents, cx: &App) -> Vec<Activity
                     ..Default::default()
                 }),
             };
-            apply_journal_issue_overlay(&mut item, issue, stopped);
+            apply_journal_issue_overlay(&mut item, issue, stopped, locale);
             items.push(item);
         }
         // Tier 7: daemon-only stopped fallback.
@@ -887,7 +1100,7 @@ fn visible_items(state: &AppState, events: &JobEvents, cx: &App) -> Vec<Activity
                 }
             }
             covered_sessions.insert(stopped.session_id.clone());
-            items.push(daemon_stopped_fallback_item(stopped));
+            items.push(daemon_stopped_fallback_item(stopped, locale));
         }
         for saved_session_id in daemon.saved_sessions.keys() {
             if !covered_sessions.contains(saved_session_id) {
@@ -945,15 +1158,11 @@ fn visible_items(state: &AppState, events: &JobEvents, cx: &App) -> Vec<Activity
         }
         if !keep_report {
             let words = if job.counting { "" } else { job.words.as_str() };
-            item.progress.words = match (
-                words.is_empty(),
+            item.progress.words = format_running_progress_words(
+                words,
                 item.progress.fraction.and_then(format::progress_percent),
-            ) {
-                (true, None) => "In progress".into(),
-                (false, None) => words.to_owned(),
-                (true, Some(fraction)) => format!("{fraction} complete"),
-                (false, Some(fraction)) => format!("{words} · {fraction} complete"),
-            };
+                locale,
+            );
         }
         if item.meeting.is_none()
             && let Some(meeting) = &job.meeting
@@ -971,8 +1180,8 @@ fn visible_items(state: &AppState, events: &JobEvents, cx: &App) -> Vec<Activity
             .any(|item| item.state == ActivityState::Running)
     {
         items.push(transient(
-            "worker-starting".into(),
-            "Starting background jobs…".into(),
+            WORKER_STARTING_ROW.into(),
+            i18n::t_in(locale, Key::ActivityStateWorkerStarting).into(),
             ActivityState::Running,
             None,
         ));
@@ -999,9 +1208,6 @@ fn visible_items(state: &AppState, events: &JobEvents, cx: &App) -> Vec<Activity
             || item.holds_only_copy
             || !state.job_failure_dismissed(&item.id, &failure_attempt(item))
     });
-    for item in &mut items {
-        enrich_missing_model_words(state, item);
-    }
     items
 }
 
@@ -1011,6 +1217,7 @@ pub(super) fn rows_from(
     events: &JobEvents,
     cx: &App,
 ) -> Vec<Row> {
+    let locale = i18n::locale(cx);
     let feed = state.activity().read(cx);
     let daemon = feed.daemon_activity();
     let mut items = visible_items(state, events, cx);
@@ -1021,6 +1228,22 @@ pub(super) fn rows_from(
         .map(|job| (job.id.as_str(), job))
         .collect();
     let capturing = daemon.is_some_and(|d| d.active.is_some());
+    let daemon_issues_by_session: HashMap<&str, &JournalIssue> = daemon
+        .map(|d| {
+            d.journal_issues
+                .iter()
+                .map(|issue| (issue.session_id.as_str(), issue))
+                .collect()
+        })
+        .unwrap_or_default();
+    let daemon_stopped_by_session: HashMap<&str, &StoppedSessionSnapshot> = daemon
+        .map(|d| {
+            d.stopped
+                .iter()
+                .map(|s| (s.session_id.as_str(), s))
+                .collect()
+        })
+        .unwrap_or_default();
     let daemon_queued_ahead: HashMap<&str, usize> = daemon
         .map(|d| {
             d.stopped
@@ -1083,8 +1306,11 @@ pub(super) fn rows_from(
                     || matches!(item.kind, ActivityKind::Summary | ActivityKind::Template))
             {
                 item.progress.words.clone_from(&failure.text);
-                enrich_missing_model_words(state, &mut item);
             }
+            // Capture pre-enrichment failure words so lazy ModelDisplayNames
+            // resolution updates visible copy without re-announcing Role::Alert.
+            let announcement_failure_words = item.progress.words.clone();
+            enrich_missing_model_words(state, &mut item, locale);
             let import = if let Some(id) = item
                 .id
                 .strip_prefix("import-sheet:")
@@ -1100,27 +1326,77 @@ pub(super) fn rows_from(
                 && import.is_some_and(|import| import.id == run.id)
                 && item.state == ActivityState::Running
             {
-                Some(if run.is_manifest() {
-                    "The manifest’s meetings are queued.".into()
-                } else {
-                    format!(
-                        "Importing {position} of {total} · {}",
-                        file_label(&run.path)
-                    )
-                })
+                Some(format_import_detail(
+                    position,
+                    total,
+                    &run.path,
+                    run.is_manifest(),
+                    locale,
+                ))
             } else {
                 item.import_path.as_deref().map(file_label).filter(|file| {
                     !item.label.contains(file) && !item.progress.words.contains(file)
                 })
             };
-            let announcement = running_by_id
+            let announcement_detail = running_by_id
                 .get(item.id.as_str())
                 .filter(|job| !job.counting && !job.words.is_empty())
-                .map_or_else(
-                    || item.label.clone(),
-                    |job| format!("{} · {}", item.label, job.words),
-                );
+                .map(|job| job.words.clone());
             let from_queue = feed.is_queue_item(&item.id);
+            let announcement_label = if item.id == WORKER_STARTING_ROW {
+                Some(SemanticText::Static(Key::ActivityStateWorkerStarting))
+            } else if item.id.starts_with("daemon-discard:") {
+                let title = recording_display_title(item.target.as_deref());
+                let key = match item.state {
+                    ActivityState::DoneWithProblems => Key::ActivityDaemonDiscardAttentionTitle,
+                    _ => Key::ActivityDaemonDiscardingTitle,
+                };
+                Some(SemanticText::Title { key, title })
+            } else if !from_queue
+                && let Some(sid) = item.session_id.as_deref()
+                && let Some(stopped) = daemon_stopped_by_session.get(sid).copied()
+                && !item.id.starts_with("daemon-issue:")
+                && !is_active_recording(&item)
+            {
+                let title = recording_display_title(stopped.title.as_deref());
+                let key = match item.state {
+                    ActivityState::Failed => Key::ActivityDaemonFailedTitle,
+                    _ => Key::ActivityDaemonSavingTitle,
+                };
+                Some(SemanticText::Title { key, title })
+            } else {
+                None
+            };
+            let announcement_failure_detail = if item.state == ActivityState::Failed {
+                if let Some(sid) = item.session_id.as_deref()
+                    && daemon_issues_by_session
+                        .get(sid)
+                        .is_some_and(|issue| issue.corrupt)
+                {
+                    SemanticText::Static(Key::ActivityDaemonCorruptJournal)
+                } else if !from_queue
+                    && let Some(sid) = item.session_id.as_deref()
+                    && let Some(stopped) = daemon_stopped_by_session.get(sid).copied()
+                    && !item.id.starts_with("daemon-issue:")
+                    && matches!(stopped.phase, StoppedSessionPhase::Failed { .. })
+                {
+                    if let Some(paths) = stopped.conflict_paths.as_deref() {
+                        SemanticText::FolderConflict {
+                            folders: format_conflict_folders(paths),
+                        }
+                    } else if announcement_failure_words
+                        == i18n::t_in(locale, Key::ActivityDaemonFailedWords)
+                    {
+                        SemanticText::Static(Key::ActivityDaemonFailedWords)
+                    } else {
+                        SemanticText::Raw(announcement_failure_words)
+                    }
+                } else {
+                    SemanticText::Raw(announcement_failure_words)
+                }
+            } else {
+                SemanticText::Raw(announcement_failure_words)
+            };
             let has_durable_dismiss = !item
                 .copy_meta
                 .as_ref()
@@ -1137,13 +1413,19 @@ pub(super) fn rows_from(
                 &excluded_provisional_running_ranks,
                 any_running,
             );
+            let daemon_managed = item
+                .copy_meta
+                .as_ref()
+                .is_some_and(|meta| meta.daemon_managed_non_dismissible);
             Row {
                 cleanup_target_name: feed.cleanup_target_name(&item.id).map(str::to_owned),
                 item,
                 detail,
-                announcement,
+                announcement_label,
+                announcement_detail,
+                announcement_failure_detail,
                 show_import: import.is_some(),
-                open_models: failure.is_some_and(|failure| failure.needs_model),
+                open_models: !daemon_managed && failure.is_some_and(|failure| failure.needs_model),
                 from_queue,
                 has_durable_dismiss,
                 tasks_ahead: ahead,
@@ -1152,7 +1434,7 @@ pub(super) fn rows_from(
         .collect()
 }
 
-pub(super) fn rows(view: &ActivityToolbar, cx: &App) -> Vec<Row> {
+pub(super) fn rows(view: &ActivityController, cx: &App) -> Vec<Row> {
     rows_from(view.state.read(cx), view.imports.read(cx), &view.events, cx)
 }
 
@@ -1163,16 +1445,37 @@ pub fn summary(state: &AppState, cx: &App) -> ActivitySummary {
     ActivitySummary::from_items(&items, &state.jobs().worker)
 }
 
-pub(crate) fn counts_for(state: &AppState, cx: &App) -> super::ActivityCounts {
-    let include_daemon = state.activity().read(cx).daemon_activity().is_some();
-    let events = JobEvents::of(state, include_daemon);
-    let items = visible_items(state, &events, cx);
-    super::ActivityCounts::from_items(&items)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn p3b_is_generic_queued_words_keeps_informative_subtitles() {
+        for generic in [
+            "",
+            "Queued",
+            "Waiting",
+            "Waiting to save",
+            "Queued · 2 jobs ahead",
+            "Waiting · 1 task ahead",
+        ] {
+            assert!(
+                is_generic_queued_words(generic),
+                "expected generic: {generic}"
+            );
+        }
+        for informative in [
+            "Queued. 1 meeting waits until its other jobs finish.",
+            "Waiting to retry",
+            "Waiting for the previous worker to release the job",
+            "Retrying (attempt 2)",
+        ] {
+            assert!(
+                !is_generic_queued_words(informative),
+                "must preserve informative subtitle: {informative}"
+            );
+        }
+    }
 
     #[test]
     fn older_recordings_notice_cannot_be_dismissed_as_a_job_failure() {
@@ -1265,7 +1568,7 @@ mod tests {
             conflict_paths: None,
             frozen_journal_folder: None,
         };
-        let projected = daemon_stopped_fallback_item(&placeholder);
+        let projected = daemon_stopped_fallback_item(&placeholder, Locale::EnUs);
         assert_eq!(projected.state, ActivityState::Queued);
         assert!(!projected.progress.words.contains("Retrying"));
 
@@ -1328,6 +1631,7 @@ mod tests {
                 corrupt: true,
             },
             None,
+            Locale::EnUs,
         );
         assert_eq!(tier_a.state, ActivityState::Failed);
         assert!(!dismissible(&tier_a));
@@ -1355,6 +1659,7 @@ mod tests {
                 corrupt: false,
             },
             None,
+            Locale::EnUs,
         );
         assert_eq!(tier_b.state, ActivityState::DoneWithProblems);
         assert!(!dismissible(&tier_b));
@@ -1370,6 +1675,7 @@ mod tests {
                 corrupt: false,
             },
             None,
+            Locale::EnUs,
         );
         assert_eq!(tier_c.state, ActivityState::Queued);
         assert!(!dismissible(&tier_c));

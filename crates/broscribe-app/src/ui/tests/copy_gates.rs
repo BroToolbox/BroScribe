@@ -950,7 +950,23 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
         "views/library/render.rs",
         &["LibraryView::import_split_button"],
     ),
-    LocalizedScope::Items("views/activity/render.rs", &["summary_text_in"]),
+    LocalizedScope::WholeFile("views/activity/render.rs"),
+    LocalizedScope::Items(
+        "views/activity/actions.rs",
+        &[
+            "CleanupDismissKind::label_in",
+            "confirm_recording_discard",
+            "discard_recording_feedback",
+        ],
+    ),
+    LocalizedScope::Items(
+        "views/activity/model.rs",
+        &["format_running_progress_words", "format_import_detail"],
+    ),
+    LocalizedScope::Items(
+        "views/panel/view.rs",
+        &["populate_discard_items", "discard_spec"],
+    ),
 ];
 
 #[test]
@@ -2192,6 +2208,8 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                     last.as_deref(),
                     Some(
                         "button"
+                            | "text_action"
+                            | "progress"
                             | "heading"
                             | "section"
                             | "section_divider"

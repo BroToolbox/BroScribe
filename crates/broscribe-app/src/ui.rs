@@ -2125,7 +2125,7 @@ impl MainWindow {
                 .as_ref()
                 .is_some_and(crate::views::update::UpdateBannerState::has_controls)
             || self.library_index_banner.has_controls()
-            || self.shown.worker_notice.is_some()
+            || self.shows_shell_worker_notice()
             || self.tray_notice.is_some();
         let has_banners = banner_controls
             || recording_banner
@@ -2284,78 +2284,73 @@ impl MainWindow {
         }
     }
 
+    /// SHL-F85: the global shell worker banner is shown only for
+    /// `WorkerNotice::Unavailable` on non-Activity routes. `Restarting` lives
+    /// on Activity only, and Activity renders `Unavailable` as the first item
+    /// of its `Needs you` group.
+    fn shows_shell_worker_notice(&self) -> bool {
+        matches!(
+            self.shown.worker_notice,
+            Some(WorkerNotice::Unavailable { .. })
+        ) && !matches!(self.shown.route, Route::Activity)
+    }
+
     fn processing_notice(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        if !self.shows_shell_worker_notice() {
+            return None;
+        }
         let locale = i18n::locale(cx);
-        let (kind, role, text, retry) = match self.shown.worker_notice.as_ref()? {
-            WorkerNotice::Restarting { attempt } => {
-                let attempt = attempt.to_string();
-                (
-                    kit::StatusKind::Attention,
-                    Role::Status,
-                    i18n::fmt_in(locale, Key::ShellJobsRestarting, &[("attempt", &attempt)]),
-                    false,
-                )
-            }
-            WorkerNotice::Unavailable { crashes } => (
-                kit::StatusKind::Failed,
-                Role::Alert,
-                match crashes {
-                    Some(crashes) => i18n::plural_in(
-                        locale,
-                        PluralKey::ShellJobsUnavailableCrashes,
-                        u64::from(*crashes),
-                    ),
-                    None => i18n::t_in(locale, Key::ShellJobsUnavailableCli).to_owned(),
-                },
-                true,
+        let WorkerNotice::Unavailable { crashes } = self.shown.worker_notice.as_ref()? else {
+            return None;
+        };
+        let text = match crashes {
+            Some(crashes) => i18n::plural_in(
+                locale,
+                PluralKey::ShellJobsUnavailableCrashes,
+                u64::from(*crashes),
             ),
+            None => i18n::t_in(locale, Key::ShellJobsUnavailableCli).to_owned(),
         };
         Some(
-            kit::banner("jobs-worker", kind, role, text, cx)
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap_2()
-                        .when(retry, |actions| {
-                            actions.child(
-                                Button::new("jobs-worker-retry")
-                                    .label(i18n::t_in(locale, Key::CommonTryAgain))
-                                    .ghost()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.state.update(cx, |state, cx| state.kick_jobs(cx));
-                                    })),
-                            )
-                        })
-                        .when(!retry, |actions| {
-                            actions.child(
-                                Button::new("jobs-worker-diagnostics")
-                                    .label(i18n::t_in(locale, Key::CommonDiagnostics))
-                                    .ghost()
-                                    .on_click(|_, window, cx| {
-                                        window.dispatch_action(Box::new(crate::menu::ShowAbout), cx)
-                                    }),
-                            )
-                        })
-                        .child(
-                            Button::new("jobs-worker-copy")
-                                .label(i18n::t_in(locale, Key::CommonCopyDetails))
-                                .ghost()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    let jobs = this.state.read(cx).jobs();
-                                    let detail = match &jobs.worker {
-                                        WorkerState::Unavailable { detail, .. } => Some(detail),
-                                        _ => jobs.last_crash.as_ref(),
-                                    };
-                                    if let Some(detail) = detail {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            detail.clone(),
-                                        ));
-                                    }
-                                })),
-                        ),
-                )
-                .into_any_element(),
+            kit::banner(
+                "jobs-worker",
+                kit::StatusKind::Failed,
+                Role::Alert,
+                text,
+                cx,
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        Button::new("jobs-worker-retry")
+                            .label(i18n::t_in(locale, Key::CommonTryAgain))
+                            .ghost()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.update(cx, |state, cx| state.kick_jobs(cx));
+                            })),
+                    )
+                    .child(
+                        Button::new("jobs-worker-copy")
+                            .label(i18n::t_in(locale, Key::CommonCopyDetails))
+                            .ghost()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let jobs = this.state.read(cx).jobs();
+                                let detail = match &jobs.worker {
+                                    WorkerState::Unavailable { detail, .. } => Some(detail),
+                                    _ => jobs.last_crash.as_ref(),
+                                };
+                                if let Some(detail) = detail {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        detail.clone(),
+                                    ));
+                                }
+                            })),
+                    ),
+            )
+            .into_any_element(),
         )
     }
 }
@@ -8442,7 +8437,7 @@ mod tests {
             assert!(
                 tree.read(tree.find("nav-activity"))
                     .1
-                    .contains("1 needs your confirmation")
+                    .contains("1 needs you")
             );
             assert!(
                 tree.nodes
@@ -8530,7 +8525,7 @@ mod tests {
             let tree = a11y_tree::draw_and_read(window, cx);
             assert_eq!(
                 tree.read(tree.find("activity-job-profile-copy")),
-                ("ListItem", "Opened a copy of this profile")
+                ("ListItem", "Opened a copy of this profile, Done")
             );
         });
     }
@@ -9201,7 +9196,7 @@ mod tests {
                 let tree = a11y_tree::draw_and_read(window, cx);
                 assert_eq!(
                     tree.read(tree.find("nav-activity")).1,
-                    "Activity, 1 needs attention"
+                    "Activity, 1 needs you"
                 );
             });
         }
@@ -9399,13 +9394,14 @@ mod tests {
         }
         visual.run_until_parked();
         kit::dialog_gate::draw(visual);
-        assert!(visual.debug_bounds("nav-activity-badge").is_some());
+        // D31: full sidebar hides the Activity badge when only running/queued work exists.
+        assert!(visual.debug_bounds("nav-activity-badge").is_none());
         visual.update(|window, cx| {
             let tree = a11y_tree::draw_and_read(window, cx);
             assert!(tree.all("activity-jobs").is_empty());
             assert_eq!(
                 tree.read(tree.find("nav-activity")),
-                ("ListItem", "Activity, 3 running")
+                ("ListItem", "Activity, 3 in progress")
             );
             main.read(cx).sidebar_rows[SidebarPlace::Activity as usize]
                 .clone()
@@ -9421,9 +9417,9 @@ mod tests {
                 ("List", "Background jobs")
             );
             for (idx, label) in [
-                (0, "Generating summary"),
-                (1, "Refreshing search"),
-                (2, "Transcribing a recording"),
+                (0, "Generating summary, In progress"),
+                (1, "Refreshing search, In progress"),
+                (2, "Transcribing a recording, In progress"),
             ] {
                 let row = tree.find(&format!("activity-job-synthetic-{idx}"));
                 assert_eq!(tree.read(row), ("ListItem", label));
@@ -9452,12 +9448,12 @@ mod tests {
         let state = shell_state(cx, dir.path());
         let (_, visual) = split_shell(&state, cx);
         let activity = state.read_with(visual, |state, _| state.activity().clone());
-        for (status, count, words) in [
-            (ActivityState::Running, 1, "1 running"),
-            (ActivityState::Queued, 1, "1 waiting"),
-            (ActivityState::DoneWithProblems, 1, "1 needs attention"),
-            (ActivityState::DoneWithProblems, 2, "2 need attention"),
-            (ActivityState::Failed, 1, "1 failed"),
+        for (status, count, words, has_badge) in [
+            (ActivityState::Running, 1, "1 in progress", false),
+            (ActivityState::Queued, 1, "1 queued", false),
+            (ActivityState::DoneWithProblems, 1, "1 needs you", true),
+            (ActivityState::DoneWithProblems, 2, "2 need you", true),
+            (ActivityState::Failed, 1, "1 needs you", true),
         ] {
             activity.update(visual, |feed, cx| {
                 let rows = (0..count)
@@ -9489,19 +9485,22 @@ mod tests {
                 feed.set_local_items("synthetic", rows, cx);
             });
             kit::dialog_gate::draw(visual);
-            let indicator = visual.debug_bounds("nav-activity-badge").unwrap();
+            let indicator = visual.debug_bounds("nav-activity-badge");
+            assert_eq!(indicator.is_some(), has_badge, "{status:?} badge presence");
             visual.update(|window, cx| {
                 let tree = a11y_tree::draw_and_read(window, cx);
                 assert_eq!(
                     tree.read(tree.find("nav-activity")).1,
                     format!("Activity, {words}")
                 );
+                let Some(indicator) = indicator else {
+                    return;
+                };
                 let indicator = indicator.scale(window.scale_factor());
+                let colours = brand::brand(cx);
                 let (fill, border) = match status {
-                    ActivityState::DoneWithProblems => {
-                        (brand::brand(cx).warning_soft, cx.theme().warning)
-                    }
-                    ActivityState::Failed => (cx.theme().background, cx.theme().danger),
+                    ActivityState::DoneWithProblems => (colours.badge, colours.badge),
+                    ActivityState::Failed => (colours.danger_soft, colours.danger_border),
                     _ => (cx.theme().muted, cx.theme().muted),
                 };
                 let quads = window.painted_quads();
@@ -9931,7 +9930,8 @@ mod tests {
             let assert_recovery = |visual: &mut gpui::VisualTestContext, prefix: &str| {
                 let tree = visual.update(a11y_tree::draw_and_read);
                 let row = tree.find(&row_id);
-                assert_eq!(tree.read(row), ("ListItem", title));
+                let expected_row = format!("{title}, Failed");
+                assert_eq!(tree.read(row), ("ListItem", expected_row.as_str()));
                 let progress = tree
                     .subtree(row)
                     .into_iter()
@@ -9993,7 +9993,7 @@ mod tests {
         let tree = visual.update(a11y_tree::draw_and_read);
         assert_eq!(
             tree.read(tree.find("activity-job-synthetic-search")),
-            ("ListItem", "Search refresh failed")
+            ("ListItem", "Search refresh failed, Failed")
         );
     }
 
@@ -10473,7 +10473,7 @@ mod tests {
             let tree = a11y_tree::draw_and_read(window, cx);
             assert_eq!(
                 tree.read(tree.find("activity-counts")),
-                ("Label", "12 waiting · 1 needs attention")
+                ("Label", "1 needs you · 12 queued")
             );
             assert!(tree.nodes.iter().any(|node| {
                 node.role == "Button"
@@ -12100,13 +12100,45 @@ mod tests {
             let (role, text) = tree.read(notice);
             (role.to_owned(), text.to_owned())
         };
+
+        // SHL-F85: Restarting is NOT rendered in the global shell banner on non-Activity routes.
+        state.update(visual, |state, cx| {
+            state.set_worker_state(WorkerState::Restarting { crashes: 1 });
+            cx.notify();
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            assert!(tree.all("jobs-worker").is_empty());
+        });
+
+        // On Route::Activity, Restarting renders above groups (static Attention, uncounted).
+        open_activity(visual);
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            assert_eq!(tree.all("jobs-worker").len(), 1);
+            assert_eq!(
+                tree.read(tree.find("jobs-worker")),
+                (
+                    "Status",
+                    "Background jobs stopped unexpectedly. Retrying · attempt 2"
+                )
+            );
+            assert!(tree.all("activity-counts").is_empty());
+            assert!(
+                tree.all("activity-empty").is_empty(),
+                "Restarting banner suppresses the calm empty state"
+            );
+        });
+        assert!(job_button(visual, "Diagnostics").is_some());
+        assert!(job_button(visual, "Copy details").is_some());
+
+        // Return to Meetings: Unavailable renders in the global shell banner.
+        state.update(visual, |state, cx| {
+            state.navigate(Route::Meetings, cx);
+        });
+        visual.run_until_parked();
         for (worker, role, text, button) in [
-            (
-                WorkerState::Restarting { crashes: 1 },
-                "Status",
-                "Background jobs stopped unexpectedly. Retrying · attempt 2",
-                "Diagnostics",
-            ),
             (
                 WorkerState::Unavailable {
                     detail: "/synthetic/private".into(),
@@ -12143,6 +12175,27 @@ mod tests {
                 .as_deref(),
             Some("/synthetic/private")
         );
+
+        // On Route::Activity, Unavailable renders ONCE inside Needs you (not duplicated in shell).
+        open_activity(visual);
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            assert_eq!(tree.all("jobs-worker").len(), 1);
+            let list = tree.find("activity-jobs");
+            let worker_node = tree.find("jobs-worker");
+            assert!(
+                tree.subtree(list).contains(&worker_node),
+                "Unavailable banner must render inside Activity's Needs you list"
+            );
+            assert_eq!(
+                tree.read(tree.find("activity-counts")),
+                ("Label", "1 needs you")
+            );
+            assert_eq!(
+                tree.read(tree.find("nav-activity")),
+                ("ListItem", "Activity, 1 needs you")
+            );
+        });
     }
 
     #[test]
@@ -13899,6 +13952,8 @@ mod tests {
                 "views/meeting/saved_transcript.rs" => 2,
                 // Save in the editor and Keep editing in its discard prompt.
                 "views/people/render.rs" => 2,
+                // Needs-you recovery (Try again / Review discard) and Unavailable worker retry.
+                "views/activity/render.rs" => 2,
                 _ => 0,
             };
             // Primary actions go through `kit::primary`, which mutes a
@@ -16058,7 +16113,7 @@ impl TranscriptView {\n\
                 include_str!("views/activity/render.rs"),
                 &[
                     ".text_role(TextRole::Caption)",
-                    "tabular(meta(\"job-progress-words\"",
+                    "tabular(text_line(\"job-progress-words\"",
                 ][..],
             ),
         ] {
@@ -17413,7 +17468,536 @@ fn late() -> String { format!(\"{error}\") }\n";
             let tree = a11y_tree::draw_and_read(window, cx);
             assert_eq!(
                 tree.read(tree.find("nav-activity")),
-                ("ListItem", "Activité, 1 en cours · 1 en échec")
+                ("ListItem", "Activité, 1 vous attend · 1 en cours")
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn p3b_activity_page_d31_groups_time_suppression_queued_subtitle_and_open_recording(
+        cx: &mut TestAppContext,
+    ) {
+        use broscribe_core::activity::{
+            ActivityAction, ActivityItem, ActivityKind, ActivityProgress, ActivityState,
+            ActivityVerb,
+        };
+        use chrono::{DateTime, FixedOffset};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = shell_state(cx, dir.path());
+        let (_, visual) = super::u56_tests::root_shell(&state, cx);
+        visual.simulate_resize(size(px(1200.), px(800.)));
+        let opened_controls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let opened_clone = opened_controls.clone();
+        let _event_sub = visual.update(|_, cx| {
+            cx.subscribe(&state, move |_, event, _| {
+                if matches!(event, crate::state::AppEvent::OpenRecordingControls) {
+                    opened_clone.fetch_add(1, std::sync::atomic::Ordering::Release);
+                }
+            })
+        });
+
+        let feed = state.read_with(visual, |state, _| state.activity().clone());
+        let start = broscribe_core::schema::now();
+        let zero_time = DateTime::<FixedOffset>::default();
+        feed.update(visual, |feed, cx| {
+            feed.set_local_items(
+                "p3b-groups",
+                vec![
+                    ActivityItem {
+                        id: "p3b-failed".into(),
+                        kind: ActivityKind::Import,
+                        label: "Synthetic import failed".into(),
+                        meeting: None,
+                        target: None,
+                        state: ActivityState::Failed,
+                        confirmation: None,
+                        progress: ActivityProgress {
+                            fraction: None,
+                            words: "File is unreadable.".into(),
+                        },
+                        started_at: start,
+                        failure_attempt: Some("a1".into()),
+                        needs_model: false,
+                        holds_only_copy: false,
+                        actions: vec![ActivityAction::app(ActivityVerb::Retry)],
+                        expires_at: None,
+                        related_meetings: Vec::new(),
+                        import_path: None,
+                        session_id: None,
+                        missing_model_id: None,
+                        copy_meta: None,
+                    },
+                    ActivityItem {
+                        id: "daemon-recording:s-live-1".into(),
+                        kind: ActivityKind::Transcription,
+                        label: "Synthetic standup".into(),
+                        meeting: None,
+                        target: Some("Synthetic standup".into()),
+                        state: ActivityState::Running,
+                        confirmation: None,
+                        progress: ActivityProgress {
+                            fraction: None,
+                            words: "Recording · 02:15".into(),
+                        },
+                        started_at: start,
+                        failure_attempt: None,
+                        needs_model: false,
+                        holds_only_copy: false,
+                        actions: Vec::new(),
+                        expires_at: None,
+                        related_meetings: Vec::new(),
+                        import_path: None,
+                        session_id: Some("s-live-1".into()),
+                        missing_model_id: None,
+                        copy_meta: None,
+                    },
+                    ActivityItem {
+                        id: "p3b-queued-next".into(),
+                        kind: ActivityKind::Summary,
+                        label: "Summarizing standup".into(),
+                        meeting: None,
+                        target: None,
+                        state: ActivityState::Queued,
+                        confirmation: None,
+                        progress: ActivityProgress {
+                            fraction: None,
+                            words: "Queued".into(),
+                        },
+                        started_at: start,
+                        failure_attempt: None,
+                        needs_model: false,
+                        holds_only_copy: false,
+                        actions: Vec::new(),
+                        expires_at: None,
+                        related_meetings: Vec::new(),
+                        import_path: None,
+                        session_id: None,
+                        missing_model_id: None,
+                        copy_meta: Some(broscribe_core::activity::ActivityCopyMeta {
+                            local_runnable_rank: Some(0),
+                            ..Default::default()
+                        }),
+                    },
+                    ActivityItem {
+                        id: "p3b-queued-ahead".into(),
+                        kind: ActivityKind::Summary,
+                        label: "Summarizing backlog".into(),
+                        meeting: None,
+                        target: None,
+                        state: ActivityState::Queued,
+                        confirmation: None,
+                        progress: ActivityProgress {
+                            fraction: None,
+                            words: "Queued".into(),
+                        },
+                        started_at: start,
+                        failure_attempt: None,
+                        needs_model: false,
+                        holds_only_copy: false,
+                        actions: Vec::new(),
+                        expires_at: None,
+                        related_meetings: Vec::new(),
+                        import_path: None,
+                        session_id: None,
+                        missing_model_id: None,
+                        copy_meta: Some(broscribe_core::activity::ActivityCopyMeta {
+                            local_runnable_rank: Some(2),
+                            ..Default::default()
+                        }),
+                    },
+                    ActivityItem {
+                        id: "p3b-done-default-ts".into(),
+                        kind: ActivityKind::Transcription,
+                        label: "Synthetic done meeting".into(),
+                        meeting: None,
+                        target: None,
+                        state: ActivityState::DoneRecently,
+                        confirmation: None,
+                        progress: ActivityProgress {
+                            fraction: Some(1.0),
+                            words: "Transcribed".into(),
+                        },
+                        started_at: zero_time,
+                        failure_attempt: None,
+                        needs_model: false,
+                        holds_only_copy: false,
+                        actions: Vec::new(),
+                        expires_at: None,
+                        related_meetings: Vec::new(),
+                        import_path: None,
+                        session_id: None,
+                        missing_model_id: None,
+                        copy_meta: None,
+                    },
+                ],
+                cx,
+            );
+        });
+        open_activity(visual);
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("activity-counts")),
+                ("Label", "1 needs you · 1 in progress · 2 queued")
+            );
+            assert_eq!(
+                tree.read(tree.find("activity-group-needs-you-title")),
+                ("Heading", "Needs you 1")
+            );
+            assert_eq!(
+                tree.read(tree.find("activity-group-in-progress-title")),
+                ("Heading", "In progress 1")
+            );
+            assert_eq!(
+                tree.read(tree.find("activity-group-queued-title")),
+                ("Heading", "Queued 2")
+            );
+            assert_eq!(
+                tree.read(tree.find("activity-group-done-today-title")),
+                ("Heading", "Done today 1")
+            );
+            // Active recording suppresses redundant target equal to label and omits timestamp.
+            let rec_row = tree.find("activity-job-daemon-recording:s-live-1");
+            assert!(
+                tree.subtree(rec_row).into_iter().all(|i| !matches!(
+                    tree.nodes[i].element_id.as_deref(),
+                    Some("job-target" | "job-time")
+                )),
+                "Running recording row must not duplicate title or render a timestamp"
+            );
+            // Queued rows render localized tasks_ahead subtitles and show timestamps.
+            let q_next = tree.find("activity-job-p3b-queued-next");
+            assert!(
+                tree.subtree(q_next)
+                    .into_iter()
+                    .any(|i| tree.read(i) == ("Label", "Starts next")),
+                "rank-0 queued item renders Starts next"
+            );
+            assert!(
+                tree.subtree(q_next)
+                    .into_iter()
+                    .any(|i| tree.nodes[i].element_id.as_deref() == Some("job-time")),
+                "Queued row renders its timestamp"
+            );
+            let q_ahead = tree.find("activity-job-p3b-queued-ahead");
+            assert!(
+                tree.subtree(q_ahead)
+                    .into_iter()
+                    .any(|i| tree.read(i) == ("Label", "Starts when 2 tasks finish")),
+                "rank-2 queued item renders Starts when 2 tasks finish"
+            );
+            // Done today row suppresses DateTime::default() timestamp AND renders NO 100% progress bar.
+            let done_row = tree.find("activity-job-p3b-done-default-ts");
+            assert!(
+                tree.subtree(done_row).into_iter().all(|i| !matches!(
+                    tree.nodes[i].element_id.as_deref(),
+                    Some("job-time" | "job-progress")
+                )),
+                "DoneRecently row must suppress DateTime::default() and omit job-progress bar"
+            );
+        });
+
+        // Clicking active recording's "Open" button emits AppEvent::OpenRecordingControls.
+        let open_btn = job_button(visual, "Open, Synthetic standup").unwrap();
+        visual.simulate_click(open_btn.center(), gpui::Modifiers::default());
+        visual.run_until_parked();
+        assert_eq!(
+            opened_controls.load(std::sync::atomic::Ordering::Acquire),
+            1
+        );
+
+        // Live locale switch updates group headers, counts, and queued subtitles to French.
+        visual.update(|_, cx| {
+            i18n::apply_locale(i18n::Locale::FrFr, cx);
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("activity-counts")),
+                ("Label", "1 vous attend · 1 en cours · 2 en file")
+            );
+            assert_eq!(
+                tree.read(tree.find("activity-group-needs-you-title")),
+                ("Heading", "Vous attend 1")
+            );
+            assert_eq!(
+                tree.read(tree.find("activity-group-done-today-title")),
+                ("Heading", "Terminées aujourd’hui 1")
+            );
+            let q_next = tree.find("activity-job-p3b-queued-next");
+            assert!(
+                tree.subtree(q_next)
+                    .into_iter()
+                    .any(|i| tree.read(i) == ("Label", "Démarre ensuite"))
+            );
+            let q_ahead = tree.find("activity-job-p3b-queued-ahead");
+            assert!(
+                tree.subtree(q_ahead)
+                    .into_iter()
+                    .any(|i| tree.read(i) == ("Label", "Démarre après 2 tâches"))
+            );
+        });
+
+        // Destructive recording discard confirmation localizes in French (Astra R1 H1).
+        let lib_root = state
+            .read_with(visual, |state, _| state.library().root().to_path_buf())
+            .canonicalize()
+            .unwrap();
+        let data_dir = state.read_with(visual, |state, _| state.paths().data_dir.clone());
+        let daemon = visual.update(|_, cx| {
+            crate::daemon::DaemonClient::detached(
+                std::sync::Arc::new(crate::daemon::SocketTransport::new(data_dir)),
+                cx,
+            )
+        });
+        state.update(visual, |state, cx| state.attach_daemon(daemon.clone(), cx));
+        let daemon_state: broscribe_ipc::DaemonState = serde_json::from_value(serde_json::json!({
+            "pid": 123,
+            "version": "synthetic",
+            "protocol": broscribe_ipc::PROTOCOL_VERSION,
+            "library": lib_root,
+            "recording": null,
+            "jobs": { "running": null, "waiting": 0, "deferred": 0 },
+            "preview": { "state": "off" }
+        }))
+        .unwrap();
+        daemon.update(visual, |daemon, cx| {
+            daemon.received(broscribe_ipc::Event::State(Box::new(daemon_state)), cx);
+        });
+        state.update(visual, |state, cx| state.refresh_activity(cx));
+        visual.run_until_parked();
+        feed.update(visual, |feed, cx| {
+            feed.set_local_items(
+                "p3b-groups",
+                vec![ActivityItem {
+                    id: "p3b-discard-fr".into(),
+                    kind: ActivityKind::Transcription,
+                    label: "Failed save".into(),
+                    meeting: None,
+                    target: Some("Synthetic standup".into()),
+                    state: ActivityState::Failed,
+                    confirmation: None,
+                    progress: ActivityProgress {
+                        fraction: None,
+                        words: "Failed".into(),
+                    },
+                    started_at: start,
+                    failure_attempt: Some("a1".into()),
+                    needs_model: false,
+                    holds_only_copy: true,
+                    actions: vec![ActivityAction::cli(
+                        ActivityVerb::Discard,
+                        ["record", "discard", "--session", "s-fr"],
+                    )],
+                    expires_at: None,
+                    related_meetings: Vec::new(),
+                    import_path: None,
+                    session_id: Some("s-fr".into()),
+                    missing_model_id: None,
+                    copy_meta: None,
+                }],
+                cx,
+            );
+        });
+        visual.run_until_parked();
+        kit::dialog_gate::click(visual, "job-discard-recording", Role::Button);
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("activity-discard-title")).1,
+                "Supprimer «\u{00a0}Synthetic standup\u{00a0}»\u{00a0}?"
+            );
+            assert_eq!(
+                tree.read(tree.find("activity-discard-confirm")).1,
+                "Supprimer l’enregistrement"
+            );
+            assert_eq!(
+                tree.read(tree.find("activity-discard-warning")).1,
+                "Cette action est irréversible."
+            );
+            assert_eq!(tree.read(tree.find("activity-discard-audio")).1, "L’audio");
+        });
+        kit::dialog_gate::click(visual, "activity-discard-cancel", Role::Button);
+        visual.run_until_parked();
+
+        // Emptying a group omits its band header.
+        feed.update(visual, |feed, cx| {
+            feed.set_local_items("p3b-groups", Vec::new(), cx);
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            assert!(tree.all("activity-group-needs-you-title").is_empty());
+            assert!(tree.all("activity-group-in-progress-title").is_empty());
+            assert!(tree.all("activity-group-queued-title").is_empty());
+            assert!(tree.all("activity-group-done-today-title").is_empty());
+            assert_eq!(tree.all("activity-empty").len(), 1);
+        });
+    }
+
+    #[gpui::test]
+    fn p3b_activity_copied_feedback_resets_after_delay_and_cancels_on_route_leave(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = shell_state(cx, dir.path());
+        let (_, visual) = split_shell(&state, cx);
+        state.update(visual, |state, cx| {
+            state.set_worker_state(WorkerState::Unavailable {
+                detail: "synthetic-worker-crash-trace".into(),
+                crashes: Some(3),
+            });
+            cx.notify();
+        });
+        visual.run_until_parked();
+        open_activity(visual);
+
+        let copy = job_button(visual, "Copy details").unwrap();
+        visual.simulate_click(copy.center(), gpui::Modifiers::default());
+        visual.run_until_parked();
+        assert_eq!(
+            visual
+                .read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            Some("synthetic-worker-crash-trace")
+        );
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("activity-copied-live")),
+                ("Status", "Details copied.")
+            );
+        });
+        assert!(job_button(visual, "Copied").is_some());
+
+        // Advancing past 1.5 s resets button label and clears live status.
+        visual
+            .executor()
+            .advance_clock(std::time::Duration::from_millis(1600));
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            assert!(tree.all("activity-copied-live").is_empty());
+        });
+        assert!(job_button(visual, "Copy details").is_some());
+
+        // Leaving Route::Activity cancels the active copied state immediately.
+        let copy = job_button(visual, "Copy details").unwrap();
+        visual.simulate_click(copy.center(), gpui::Modifiers::default());
+        visual.run_until_parked();
+        assert!(job_button(visual, "Copied").is_some());
+        state.update(visual, |state, cx| {
+            state.navigate(Route::Meetings, cx);
+        });
+        visual.run_until_parked();
+        open_activity(visual);
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            assert!(tree.all("activity-copied-live").is_empty());
+        });
+        assert!(job_button(visual, "Copy details").is_some());
+    }
+
+    #[gpui::test]
+    fn p3b_sidebar_activity_narrow_rail_dots_and_import_runs_subscription(cx: &mut TestAppContext) {
+        use broscribe_core::activity::{
+            ActivityItem, ActivityKind, ActivityProgress, ActivityState,
+        };
+        use gpui::component::ActiveTheme as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = shell_state(cx, dir.path());
+        let (_, visual) = split_shell(&state, cx);
+        // Narrow width triggers rail sidebar mode.
+        visual.simulate_resize(size(px(820.), px(640.)));
+        kit::dialog_gate::draw(visual);
+        assert!(
+            visual.debug_bounds("nav-activity-dot").is_none(),
+            "idle Activity has no rail dot"
+        );
+
+        let activity = state.read_with(visual, |state, _| state.activity().clone());
+        let make_item = |state: ActivityState| ActivityItem {
+            id: "rail-synthetic".into(),
+            kind: ActivityKind::Other,
+            label: "Synthetic".into(),
+            meeting: None,
+            target: None,
+            state,
+            confirmation: None,
+            progress: ActivityProgress {
+                fraction: None,
+                words: String::new(),
+            },
+            started_at: broscribe_core::schema::now(),
+            failure_attempt: None,
+            needs_model: false,
+            holds_only_copy: false,
+            actions: Vec::new(),
+            expires_at: None,
+            related_meetings: Vec::new(),
+            import_path: None,
+            session_id: None,
+            missing_model_id: None,
+            copy_meta: None,
+        };
+
+        for (status, expected_colour) in [
+            (ActivityState::Running, "primary"),
+            (ActivityState::Queued, "primary"),
+            (ActivityState::DoneWithProblems, "badge"),
+            (ActivityState::Failed, "danger"),
+        ] {
+            activity.update(visual, |feed, cx| {
+                feed.set_local_items("rail-test", vec![make_item(status)], cx);
+            });
+            kit::dialog_gate::draw(visual);
+            let dot = visual
+                .debug_bounds("nav-activity-dot")
+                .expect("rail dot visible");
+            visual.update(|window, cx| {
+                let expected = match expected_colour {
+                    "primary" => cx.theme().primary,
+                    "badge" => brand::brand(cx).badge,
+                    "danger" => cx.theme().danger,
+                    _ => unreachable!(),
+                };
+                let dot = dot.scale(window.scale_factor());
+                let matched = window
+                    .painted_quads()
+                    .iter()
+                    .any(|quad| quad.bounds == dot && quad.background == expected.into());
+                assert!(matched, "{status:?} expected {expected_colour} rail dot");
+            });
+        }
+
+        // WorkerState::Unavailable also paints the danger rail dot when feed is empty.
+        activity.update(visual, |feed, cx| {
+            feed.set_local_items("rail-test", Vec::new(), cx);
+        });
+        state.update(visual, |state, cx| {
+            state.set_worker_state(WorkerState::Unavailable {
+                detail: "synthetic".into(),
+                crashes: None,
+            });
+            cx.notify();
+        });
+        visual.run_until_parked();
+        kit::dialog_gate::draw(visual);
+        let dot = visual
+            .debug_bounds("nav-activity-dot")
+            .expect("Unavailable paints danger rail dot");
+        visual.update(|window, cx| {
+            let dot = dot.scale(window.scale_factor());
+            assert!(
+                window
+                    .painted_quads()
+                    .iter()
+                    .any(|quad| quad.bounds == dot && quad.background == cx.theme().danger.into())
             );
         });
     }

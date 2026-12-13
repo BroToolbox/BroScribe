@@ -28,63 +28,96 @@ struct LiveRowAction {
     description: String,
 }
 
+pub(crate) struct DiscardItemIds {
+    pub(crate) audio: &'static str,
+    pub(crate) transcript: &'static str,
+    pub(crate) samples: &'static str,
+    pub(crate) people: &'static str,
+    pub(crate) frozen: &'static str,
+}
+
 pub(crate) fn populate_discard_items(
     spec: &mut kit::ConfirmSpec,
     frozen: Option<&std::path::Path>,
-    audio_id: &'static str,
-    transcript_id: &'static str,
-    samples_id: &'static str,
-    people_id: &'static str,
-    frozen_id: &'static str,
+    locale: crate::i18n::Locale,
+    ids: DiscardItemIds,
 ) {
+    use crate::i18n::{self, Key};
     use kit::confirm_line as line;
     spec.goes = vec![
         line(
-            transcript_id,
-            "The live transcript and any draft transcript",
+            ids.transcript,
+            i18n::t_in(locale, Key::ActivityDiscardItemTranscript),
         ),
-        line(samples_id, "Voice samples from this recording"),
+        line(
+            ids.samples,
+            i18n::t_in(locale, Key::ActivityDiscardItemSamples),
+        ),
     ];
     spec.stays = vec![line(
-        people_id,
-        "People you confirmed as participants, including ones added by name",
+        ids.people,
+        i18n::t_in(locale, Key::ActivityDiscardItemPeople),
     )];
     if let Some(folder) = frozen {
+        let folder = folder.display().to_string();
         spec.stays.insert(
             0,
             line(
-                frozen_id,
-                format!("The old audio stays on disk in {}.", folder.display()),
+                ids.frozen,
+                i18n::fmt_in(
+                    locale,
+                    Key::ActivityDiscardItemFrozenAudio,
+                    &[("folder", &folder)],
+                ),
             ),
         );
     } else {
-        spec.goes.insert(0, line(audio_id, "The audio"));
+        spec.goes.insert(
+            0,
+            line(ids.audio, i18n::t_in(locale, Key::ActivityDiscardItemAudio)),
+        );
     }
 }
 
-fn discard_spec(active: bool, frozen: Option<&std::path::Path>) -> kit::ConfirmSpec {
-    use kit::confirm_line as line;
+const PANEL_DISCARD_IDS: DiscardItemIds = DiscardItemIds {
+    audio: "discard-audio",
+    transcript: "discard-disclosure",
+    samples: "discard-voice-samples",
+    people: "discard-people",
+    frozen: "discard-frozen-audio",
+};
+
+fn discard_spec(
+    active: bool,
+    frozen: Option<&std::path::Path>,
+    locale: crate::i18n::Locale,
+) -> kit::ConfirmSpec {
+    use crate::i18n::{self, Key};
     let mut spec = kit::ConfirmSpec::new(
-        line("discard-confirmation", "Discard this recording?"),
+        kit::confirm_line(
+            "discard-confirmation",
+            i18n::t_in(locale, Key::ActivityDiscardTitlePlain),
+        ),
         "discard-body",
         "discard-footer",
         "discard-cancel",
-        line("discard-confirm", "Discard recording"),
+        kit::confirm_line(
+            "discard-confirm",
+            i18n::t_in(locale, Key::ActivityDiscardConfirm),
+        ),
     );
     spec.warning = Some(if active {
-        line("discard-warning", "Capture continues until you confirm.")
+        kit::confirm_line(
+            "discard-warning",
+            i18n::t_in(locale, Key::ActivityDiscardWarningActive),
+        )
     } else {
-        line("discard-processing", "Its processing is cancelled.")
+        kit::confirm_line(
+            "discard-processing",
+            i18n::t_in(locale, Key::ActivityDiscardWarningProcessing),
+        )
     });
-    populate_discard_items(
-        &mut spec,
-        frozen,
-        "discard-audio",
-        "discard-disclosure",
-        "discard-voice-samples",
-        "discard-people",
-        "discard-frozen-audio",
-    );
+    populate_discard_items(&mut spec, frozen, locale, PANEL_DISCARD_IDS);
     spec
 }
 
@@ -1735,7 +1768,7 @@ impl RecordingPanel {
                 let frozen = model
                     .stopped_session(&target)
                     .and_then(|stopped| stopped.frozen_journal_folder.as_deref());
-                Some(discard_spec(active, frozen))
+                Some(discard_spec(active, frozen, crate::i18n::locale(cx)))
             },
             move |_, cx| {
                 let _ = safe.update(cx, |this, cx| {
