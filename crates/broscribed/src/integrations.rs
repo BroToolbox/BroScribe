@@ -867,32 +867,47 @@ pub(crate) fn snapshot_calendar(shared: &Shared) -> Result<(), IpcError> {
             None
         })
         .unwrap_or_default();
+    let invitees = crate::daemon::config_or_default(&shared.cfg.data_dir)
+        .calendar
+        .invitees_for_suggestions();
     let mut session = lock(&shared.session);
     let Some(active) = session.as_mut() else {
         return Ok(());
     };
     let now = chrono::Utc::now();
-    let cache = write_session_calendar(
+    let write_result = write_session_calendar(
         &shared.cfg.data_dir,
         &shared.cfg.journal_root().join(active.handle.session_id()),
         now,
         &live,
         remote.cache.events,
         &mut active.calendar_mark,
-    )?;
-    let expected = expected_roster(
-        &cache,
-        active.started_at.with_timezone(&chrono::Utc),
-        now,
-        active.app.as_deref(),
     );
-    let changed = active.expected_roster != expected;
-    active.expected_roster = expected;
+    // Invitees off: clear the live expected roster even if the journal copy
+    // failed to write, while still attempting the snapshot for titles/hotwords.
+    let mut publish = false;
+    if !invitees {
+        if !active.expected_roster.is_empty() {
+            active.expected_roster.clear();
+            publish = true;
+        }
+    } else if let Ok(cache) = &write_result {
+        let expected = expected_roster(
+            cache,
+            active.started_at.with_timezone(&chrono::Utc),
+            now,
+            active.app.as_deref(),
+        );
+        if active.expected_roster != expected {
+            active.expected_roster = expected;
+            publish = true;
+        }
+    }
     drop(session);
-    if changed {
+    if publish {
         shared.publish_state();
     }
-    Ok(())
+    write_result.map(|_| ())
 }
 
 /// The invitees of the one calendar event a recording running from `start`

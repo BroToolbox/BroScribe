@@ -273,6 +273,86 @@ fn theme_defaults_to_system_and_is_persisted_with_json() {
 }
 
 #[test]
+fn notification_and_calendar_settings_round_trip_with_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let deps = fixture(dir.path());
+    let (code, initial, _) = command(&deps, &["settings", "notifications"]);
+    assert_eq!(code, 0);
+    assert_eq!(
+        initial,
+        json!({
+            "meeting_started_ask": true, "calendar_lead_minutes": 1,
+            "long_recording_reminder": true, "transcript_ready": true,
+            "summary_ready": true, "voices_waiting": true, "actions_due_today": true,
+            "sound": true, "show_meeting_title": true, "low_disk_while_recording": true,
+        })
+    );
+    let (code, saved, _) = command(
+        &deps,
+        &[
+            "settings",
+            "notifications",
+            "set",
+            "--calendar-lead-minutes",
+            "off",
+            "--sound",
+            "false",
+            "--show-meeting-title",
+            "false",
+        ],
+    );
+    assert_eq!(code, 0);
+    assert_eq!(saved["calendar_lead_minutes"], "off");
+    assert_eq!(saved["sound"], false);
+    assert_eq!(saved["show_meeting_title"], false);
+    assert_eq!(
+        saved["transcript_ready"], true,
+        "unnamed settings keep their value"
+    );
+    let (_, shown, _) = command(&deps, &["settings", "notifications", "show"]);
+    assert_eq!(shown, saved);
+    let (_, lead, _) = command(
+        &deps,
+        &[
+            "settings",
+            "notifications",
+            "set",
+            "--calendar-lead-minutes",
+            "5",
+        ],
+    );
+    assert_eq!(lead["calendar_lead_minutes"], 5);
+    for refused in [
+        &["settings", "notifications", "set"][..],
+        &[
+            "settings",
+            "notifications",
+            "set",
+            "--calendar-lead-minutes",
+            "2",
+        ],
+    ] {
+        assert_ne!(command(&deps, refused).0, 0, "{refused:?}");
+    }
+
+    let (_, calendar, _) = command(&deps, &["settings", "calendar"]);
+    assert_eq!(calendar, json!({"use_invitees_for_suggestions": true}));
+    let (code, off, _) = command(
+        &deps,
+        &[
+            "settings",
+            "calendar",
+            "set",
+            "--use-invitees-for-suggestions",
+            "false",
+        ],
+    );
+    assert_eq!(code, 0);
+    assert_eq!(off, json!({"use_invitees_for_suggestions": false}));
+    assert_eq!(command(&deps, &["settings", "calendar", "show"]).1, off);
+}
+
+#[test]
 fn settings_preferences_and_window_state_have_json_parity() {
     let dir = tempfile::tempdir().unwrap();
     let deps = fixture(dir.path());

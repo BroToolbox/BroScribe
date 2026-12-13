@@ -343,6 +343,8 @@ pub struct Notification {
     /// Report a click on the notification itself as `open`, with no button.
     pub opens_on_click: bool,
     pub actions: Vec<NotificationActionSpec>,
+    /// Play the platform's default notification sound; `false` posts it silently.
+    pub sound: bool,
 }
 
 /// Kind of generic preview a platform can show when personal details are hidden.

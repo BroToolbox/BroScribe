@@ -474,11 +474,23 @@ async fn run_job(s: &Arc<Shared>, job: Job) -> bool {
                     .as_ref()
                     .map(|m| (m.id.to_string(), m.title.clone())),
             );
-            meeting.map(|m| ready_notification(&m, &s2.cfg.data_dir, s2.lib.root()))
+            let settings = crate::daemon::config_or_default(&s2.cfg.data_dir).notifications;
+            meeting.filter(|_| settings.transcript_ready).map(|m| {
+                let shown = ready_notification(
+                    &m,
+                    &s2.cfg.data_dir,
+                    s2.lib.root(),
+                    settings.show_meeting_title,
+                );
+                let untitled = settings
+                    .show_meeting_title
+                    .then(|| ready_notification(&m, &s2.cfg.data_dir, s2.lib.root(), false));
+                (shown, untitled)
+            })
         })
         .await;
-        if let Ok(Some(notification)) = ready {
-            s.notify(notification);
+        if let Ok(Some((notification, untitled))) = ready {
+            s.notify_titled(notification, untitled);
         }
     }
     s.publish_state();
@@ -595,18 +607,17 @@ fn speakers_needing_name(meeting: &schema::Meeting) -> usize {
 
 /// "Final transcript ready" for the meeting final job `job` saved. The
 /// meeting's title goes in the body only, in the curly quotes user-supplied
-/// text gets inside a sentence.
+/// text gets inside a sentence; `show_title` false replaces it before the
+/// notice is built, so no snapshot or fallback ever holds it.
 fn ready_notification(
     meeting: &schema::Meeting,
     data: &Path,
     library: &Path,
+    show_title: bool,
 ) -> NotificationRequest {
-    let title = meeting
-        .title
-        .as_deref()
-        .map(str::trim)
-        .filter(|title| !title.is_empty())
-        .unwrap_or("Untitled meeting");
+    let title = broscribe_ipc::recording_words::meeting_title(
+        meeting.title.as_deref().filter(|_| show_title),
+    );
     let body = match speakers_needing_name(meeting) {
         0 => format!("Every speaker in “{title}” has a name."),
         1 => format!("1 speaker in “{title}” needs a name."),
@@ -950,6 +961,7 @@ mod tests {
             &saved,
             &daemon.shared.cfg.data_dir,
             daemon.shared.lib.root(),
+            true,
         );
         assert!(notification.actions.is_empty());
         assert_eq!(
@@ -1013,6 +1025,7 @@ mod tests {
             &meeting_with(title, speakers),
             Path::new("data"),
             Path::new("library"),
+            true,
         )
     }
 
@@ -1136,6 +1149,15 @@ mod tests {
         );
     }
 
+    /// `show_meeting_title` off replaces the title before the notice exists.
+    #[test]
+    fn hidden_titles_never_reach_the_final_transcript_notice() {
+        let meeting = meeting_with(Some("Synthetic secret sync"), &[unnamed]);
+        let notice = ready_notification(&meeting, Path::new("data"), Path::new("library"), false);
+        assert_eq!(notice.body, "1 speaker in “Untitled meeting” needs a name.");
+        assert!(!format!("{notice:?}").contains("secret"));
+    }
+
     /// A merged group is one speaker in the meeting: it counts once, by its
     /// kept speaker's name, and is dismissed only while all of it is.
     #[test]
@@ -1148,7 +1170,7 @@ mod tests {
                 [sid(2)],
                 schema::GroupOrigin::User,
             ));
-            ready_notification(&meeting, Path::new("data"), Path::new("library")).body
+            ready_notification(&meeting, Path::new("data"), Path::new("library"), true).body
         };
         assert_eq!(
             grouped(&[unnamed, unnamed, unnamed]),

@@ -2085,6 +2085,12 @@ fn mcp_command_reads_use_cli_rows_and_error_codes() {
                 &["settings", "automatic-summaries"],
             ),
             (
+                "get_notification_settings",
+                empty(),
+                &["settings", "notifications"],
+            ),
+            ("get_calendar_settings", empty(), &["settings", "calendar"]),
+            (
                 "search_people",
                 json!({"query":"Nobody Invented"}),
                 &["people", "list", "Nobody Invented"],
@@ -2387,6 +2393,30 @@ fn mcp_writes_share_cli_validation_and_persist_expected_changes() {
                 "set_automatic_summaries",
                 json!({"enabled":false}),
                 vec!["settings", "automatic-summaries", "off"],
+            ),
+            (
+                "set_notification_settings",
+                json!({"calendar_lead_minutes":5,"sound":false}),
+                vec![
+                    "settings",
+                    "notifications",
+                    "set",
+                    "--calendar-lead-minutes",
+                    "5",
+                    "--sound",
+                    "false",
+                ],
+            ),
+            (
+                "set_calendar_invitee_suggestions",
+                json!({"enabled":false}),
+                vec![
+                    "settings",
+                    "calendar",
+                    "set",
+                    "--use-invitees-for-suggestions",
+                    "false",
+                ],
             ),
             (
                 "set_app_setting",
@@ -2811,8 +2841,11 @@ fn mcp_file_and_setup_commands_use_cli_inputs_and_replies() {
         ] {
             let mut answer = ok(&client, tool, empty()).await;
             let mut expected = cli(&deps(&root), &library, &command).1;
-            answer.as_object_mut().unwrap().remove("free_bytes");
-            expected.as_object_mut().unwrap().remove("free_bytes");
+            // Free space moves while the test runs.
+            for volatile in ["free_bytes", "library_free_bytes", "models_free_bytes"] {
+                answer.as_object_mut().unwrap().remove(volatile);
+                expected.as_object_mut().unwrap().remove(volatile);
+            }
             assert_eq!(answer, expected, "{tool}");
         }
 

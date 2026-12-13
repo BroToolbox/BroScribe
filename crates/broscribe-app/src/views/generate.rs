@@ -4884,7 +4884,9 @@ mod tests {
         let posted: Rc<RefCell<Vec<broscribe_ipc::NotificationRequest>>> = Rc::default();
         app.update(cx, |st, _| {
             let posted = posted.clone();
-            st.set_generation_sink(Rc::new(move |request, _| posted.borrow_mut().push(request)))
+            st.set_generation_sink(Rc::new(move |request, _, _| {
+                posted.borrow_mut().push(request)
+            }))
         });
         panel.update(cx, |p, cx| p.choose_provider("agent-a".into(), cx));
         cx.run_until_parked();

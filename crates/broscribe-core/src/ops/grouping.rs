@@ -966,6 +966,6 @@ fn resolve_kept_against_members(
     thresholds: Option<&Thresholds>,
 ) -> Result<Vec<super::SpeakerChange>> {
     let people = super::load_person_samples(lib, model)?;
-    let roster = meeting.roster_person_ids();
+    let roster = meeting.roster_person_ids(lib.invitees_for_suggestions());
     super::resolve_rejected_kept(meeting, model, &people, thresholds, Some(&roster))
 }

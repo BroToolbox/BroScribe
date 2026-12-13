@@ -99,6 +99,8 @@ pub struct DaemonConfig {
     pub journal_retry: Duration,
     /// Poll account expiry; the service enforces its daily/early refresh policy.
     pub integrations_every: Duration,
+    /// Notification scheduler pass ([`crate::reminders`]).
+    pub reminders_every: Duration,
     pub live: LiveSettings,
     pub subscriber_capacity: usize,
     /// Meter events at most this often (10 Hz).
@@ -132,6 +134,7 @@ impl DaemonConfig {
             retention_every: broscribe_core::retention::SWEEP_INTERVAL,
             journal_retry: Duration::from_secs(30),
             integrations_every: Duration::from_secs(60),
+            reminders_every: Duration::from_secs(30),
             live: LiveSettings::default(),
             subscriber_capacity: bus::DEFAULT_CAPACITY,
             meter_interval: Duration::from_millis(100),
@@ -287,11 +290,27 @@ enum Pending {
     AskRecord {
         params: RecordStartParams,
         notification: NotificationRequest,
+        /// The same ask without the event title, when it has one.
+        untitled: Option<NotificationRequest>,
         created: Instant,
     },
-    OpenMeeting(NotificationRequest, Instant),
+    /// The notice, its age, and the notice without the meeting title
+    /// when it has one.
+    OpenMeeting(NotificationRequest, Instant, Option<NotificationRequest>),
     OpenIntegration(NotificationRequest, String),
-    FailedRecording(NotificationRequest, String),
+    /// The notice, its session, and the notice without the meeting title
+    /// when it has one.
+    FailedRecording(NotificationRequest, String, Option<NotificationRequest>),
+    /// A calendar meeting is about to start ([`crate::reminders`]). Never a
+    /// detection ask: it offers Record and Dismiss, its Record is checked
+    /// again against the reminder's binding before anything starts, and a
+    /// detection ask withdraws it.
+    CalendarReminder {
+        notification: NotificationRequest,
+        /// The same reminder without the event title, when it has one.
+        untitled: Option<NotificationRequest>,
+        reminder: crate::reminders::CalendarReminder,
+    },
 }
 
 struct DiscardResult {
@@ -315,6 +334,10 @@ pub(crate) struct Shared {
     /// next one's preview.
     preview: Mutex<PreviewSlot>,
     pending: Mutex<HashMap<String, Pending>>,
+    /// The notification scheduler's watermarks ([`crate::reminders`]). A
+    /// leaf: never held while another lock is taken (a capture thread may
+    /// take it while a stop holds the session mutex).
+    pub(crate) reminders: Mutex<crate::reminders::Reminders>,
     /// Re-scan the queue now.
     pub detector: Mutex<Option<broscribe_detect::Detector>>,
     pub kick: Notify,
@@ -484,24 +507,46 @@ impl Shared {
             jobs: lock(&self.jobs).clone(),
             preview: lock(&self.preview).state.clone(),
             pending_notifications: {
-                let pending = lock(&self.pending);
-                let mut ordered: Vec<_> = pending.iter().collect();
-                ordered.sort_by_key(|(id, prompt)| {
-                    let received = match prompt {
-                        Pending::AskRecord { created, .. } => Some(*created),
-                        _ => None,
-                    };
-                    (received, id.as_str())
-                });
-                ordered
+                let replay: Vec<_> = {
+                    let pending = lock(&self.pending);
+                    let mut ordered: Vec<_> = pending.iter().collect();
+                    ordered.sort_by_key(|(id, prompt)| {
+                        let received = match prompt {
+                            Pending::AskRecord { created, .. } => Some(*created),
+                            _ => None,
+                        };
+                        (received, id.as_str())
+                    });
+                    ordered
+                        .into_iter()
+                        .map(|(_, prompt)| match prompt {
+                            Pending::AskRecord {
+                                notification: n,
+                                untitled,
+                                ..
+                            }
+                            | Pending::FailedRecording(n, _, untitled)
+                            | Pending::OpenMeeting(n, _, untitled)
+                            | Pending::CalendarReminder {
+                                notification: n,
+                                untitled,
+                                ..
+                            } => (n.clone(), untitled.clone()),
+                            Pending::OpenIntegration(n, _) => (n.clone(), None),
+                        })
+                        .collect()
+                };
+                // Titles hidden since a notice was posted: a reconnecting
+                // client replays it without the title.
+                let hide = replay.iter().any(|(_, untitled)| untitled.is_some())
+                    && !config_or_default(&self.cfg.data_dir)
+                        .notifications
+                        .show_meeting_title;
+                replay
                     .into_iter()
-                    .map(|(_, prompt)| match prompt {
-                        Pending::AskRecord {
-                            notification: n, ..
-                        }
-                        | Pending::OpenMeeting(n, _)
-                        | Pending::OpenIntegration(n, _)
-                        | Pending::FailedRecording(n, _) => n.clone(),
+                    .map(|(shown, untitled)| match untitled {
+                        Some(untitled) if hide => untitled,
+                        _ => shown,
                     })
                     .collect()
             },
@@ -727,7 +772,7 @@ impl Shared {
             pending
                 .values()
                 .filter_map(|notice| match notice {
-                    Pending::OpenMeeting(n, at) => Some((n.clone(), *at)),
+                    Pending::OpenMeeting(n, at, _) => Some((n.clone(), *at)),
                     _ => None,
                 })
                 .collect()
@@ -746,7 +791,7 @@ impl Shared {
                 && matches!(lookup.load(&id), Err(Error::NotFound(_)))
             {
                 let mut pending = lock(&self.pending);
-                if matches!(pending.get(&n.id), Some(Pending::OpenMeeting(_, created)) if *created == at)
+                if matches!(pending.get(&n.id), Some(Pending::OpenMeeting(_, created, _)) if *created == at)
                 {
                     pending.remove(&n.id);
                     self.bus.publish(Event::NotificationDismissed { id: n.id });
@@ -755,12 +800,105 @@ impl Shared {
         }
     }
 
+    /// Startup recovery has not finished yet.
+    pub(crate) fn startup_pending(&self) -> bool {
+        self.startup_pending.load(Ordering::Acquire)
+    }
+
+    /// A recording runs or a start is opening its devices.
+    pub(crate) fn capturing(&self) -> bool {
+        lock(&self.session).is_some() || lock(&self.starting).is_some()
+    }
+
+    /// The active recording's session and status (running or paused, time
+    /// so far with pauses excluded).
+    pub(crate) fn recording_status(&self) -> Option<(String, broscribe_ipc::SessionStatus)> {
+        lock(&self.session).as_ref().map(|active| {
+            (
+                active.handle.session_id().to_owned(),
+                active.handle.status(),
+            )
+        })
+    }
+
+    /// The active recording's session and last disk measurement.
+    pub(crate) fn recording_disk(&self) -> Option<(String, broscribe_ipc::DiskHealth)> {
+        lock(&self.session).as_ref().and_then(|active| {
+            let disk = active.handle.health().disk?;
+            Some((active.handle.session_id().to_owned(), disk))
+        })
+    }
+
+    /// A detected meeting waits for Record or Ignore.
+    pub(crate) fn has_detection_ask(&self) -> bool {
+        lock(&self.pending)
+            .values()
+            .any(|p| matches!(p, Pending::AskRecord { .. }))
+    }
+
+    /// Posts a calendar reminder unless a detection ask or the same
+    /// reminder is already waiting (checked under the pending mutex the
+    /// asks are added under).
+    pub(crate) fn remind_calendar(
+        &self,
+        notification: NotificationRequest,
+        untitled: Option<NotificationRequest>,
+        reminder: crate::reminders::CalendarReminder,
+    ) {
+        let mut pending = lock(&self.pending);
+        if pending.contains_key(&notification.id)
+            || pending
+                .values()
+                .any(|p| matches!(p, Pending::AskRecord { .. }))
+        {
+            return;
+        }
+        pending.insert(
+            notification.id.clone(),
+            Pending::CalendarReminder {
+                notification: notification.clone(),
+                untitled,
+                reminder,
+            },
+        );
+        self.bus.publish(Event::Notification(notification));
+        drop(pending);
+        self.launch_accessory();
+    }
+
+    /// Keeps the calendar reminders `keep` accepts and returns the IDs of
+    /// those removed, for the caller to withdraw.
+    pub(crate) fn retain_calendar_reminders(
+        &self,
+        mut keep: impl FnMut(&crate::reminders::CalendarReminder) -> bool,
+    ) -> Vec<String> {
+        let mut removed = Vec::new();
+        lock(&self.pending).retain(|id, p| match p {
+            Pending::CalendarReminder { reminder, .. } if !keep(reminder) => {
+                removed.push(id.clone());
+                false
+            }
+            _ => true,
+        });
+        removed
+    }
+
     /// Publishes a notification. Only actionable ones (meeting opens,
     /// integration re-auth; asks are kept by `ask_to_record`) stay in
     /// `pending_notifications`; action-less notices with no meeting
     /// ("Recording stopped", failures) are fire-and-forget, and the app
     /// keeps them until the user dismisses them.
     pub fn notify(&self, n: NotificationRequest) {
+        self.notify_titled(n, None);
+    }
+
+    /// [`Self::notify`] for a notice that shows a meeting title, with the
+    /// same notice without it (replayed once titles are hidden).
+    pub(crate) fn notify_titled(
+        &self,
+        n: NotificationRequest,
+        untitled: Option<NotificationRequest>,
+    ) {
         if let Some(session) = n.id.strip_prefix("failed-") {
             // Retry changes the stopped state before withdrawing the notice.
             // Serialize publishing with that withdrawal and check the state
@@ -775,7 +913,7 @@ impl Shared {
             }
             pending.insert(
                 n.id.clone(),
-                Pending::FailedRecording(n.clone(), session.to_owned()),
+                Pending::FailedRecording(n.clone(), session.to_owned(), untitled),
             );
             self.bus.publish(Event::Notification(n));
             drop(pending);
@@ -786,12 +924,12 @@ impl Shared {
             let mut pending = lock(&self.pending);
             pending.insert(
                 n.id.clone(),
-                Pending::OpenMeeting(n.clone(), Instant::now()),
+                Pending::OpenMeeting(n.clone(), Instant::now(), untitled),
             );
             let mut meetings = pending
                 .iter()
                 .filter_map(|(id, notice)| match notice {
-                    Pending::OpenMeeting(_, at) => Some((*at, id)),
+                    Pending::OpenMeeting(_, at, _) => Some((*at, id)),
                     _ => None,
                 })
                 .collect::<Vec<_>>();
@@ -870,6 +1008,7 @@ impl Daemon {
         // caused: no capture opens until the updater releases it.
         let install_state = Admission::load(&cfg.data_dir);
         let bus = EventBus::new(cfg.subscriber_capacity);
+        let reminders = crate::reminders::Reminders::load(&cfg.data_dir);
         let daemon = Self {
             shared: Arc::new(Shared {
                 cfg,
@@ -883,6 +1022,7 @@ impl Daemon {
                 jobs: Mutex::new(JobsState::default()),
                 preview: Mutex::new(PreviewSlot::default()),
                 pending: Mutex::new(HashMap::new()),
+                reminders: Mutex::new(reminders),
                 detector: Mutex::new(None),
                 kick: Notify::new(),
                 integrations: Mutex::new(None),
@@ -1035,6 +1175,10 @@ impl Daemon {
         let s = Arc::clone(&self.shared);
         tokio::spawn(retention_loop(s));
         tokio::spawn(crate::integrations::run(Arc::clone(&self.shared)));
+        tokio::spawn(crate::reminders::run(
+            Arc::clone(&self.shared),
+            self.shared.cfg.reminders_every,
+        ));
         let reader_shared = Arc::clone(&self.shared);
         tokio::spawn(async move {
             loop {
@@ -1084,7 +1228,8 @@ impl Daemon {
                 Pending::AskRecord { params, .. } => params.app.as_deref() != Some(app),
                 Pending::OpenMeeting(..)
                 | Pending::OpenIntegration(..)
-                | Pending::FailedRecording(..) => true,
+                | Pending::FailedRecording(..)
+                | Pending::CalendarReminder { .. } => true,
             };
             if !retain {
                 self.shared
@@ -1136,14 +1281,30 @@ impl Daemon {
     pub fn ask_to_record(&self, params: RecordStartParams) -> String {
         let id = format!("ask-{}", params.app.as_deref().unwrap_or("unknown"));
         let app_name = meeting_app_name(&self.shared, &params);
-        let notification = ask_notification(&id, &params, app_name.as_deref());
+        let show_title = config_or_default(&self.shared.cfg.data_dir)
+            .notifications
+            .show_meeting_title;
+        let notification = ask_notification(&id, &params, app_name.as_deref(), show_title);
+        let untitled = Some(ask_notification(&id, &params, app_name.as_deref(), false))
+            .filter(|untitled| *untitled != notification);
         let mut pending = lock(&self.shared.pending);
         if !pending.contains_key(&id) {
+            // The detected call answers the calendar reminder: one prompt.
+            pending.retain(|id, p| {
+                let reminder = matches!(p, Pending::CalendarReminder { .. });
+                if reminder {
+                    self.shared
+                        .bus
+                        .publish(Event::NotificationDismissed { id: id.clone() });
+                }
+                !reminder
+            });
             pending.insert(
                 id.clone(),
                 Pending::AskRecord {
                     params,
                     notification: notification.clone(),
+                    untitled,
                     created: Instant::now(),
                 },
             );
@@ -1597,7 +1758,7 @@ impl Daemon {
                     (None, _) => Err(IpcError::from_core(&Error::NotFound(format!(
                         "notification {notification_id}"
                     )))),
-                    (Some(Pending::OpenMeeting(notification, _)), "open") => {
+                    (Some(Pending::OpenMeeting(notification, _, _)), "open") => {
                         blocking(move || {
                             let id = notification.meeting_id.ok_or_else(|| {
                                 IpcError::new("invalid_input", "notification has no meeting")
@@ -1628,7 +1789,7 @@ impl Daemon {
                         });
                         Ok(json!({"integration":integration}))
                     }
-                    (Some(Pending::FailedRecording(_, session)), "open") => {
+                    (Some(Pending::FailedRecording(_, session, _)), "open") => {
                         s.bus.publish(Event::NotificationDismissed {
                             id: notification_id,
                         });
@@ -1659,6 +1820,27 @@ impl Daemon {
                             }
                             outcome => outcome,
                         }
+                    }
+                    (Some(Pending::CalendarReminder { reminder, .. }), "record") => {
+                        s.bus.publish(Event::NotificationDismissed {
+                            id: notification_id,
+                        });
+                        let rt = tokio::runtime::Handle::current();
+                        blocking(move || {
+                            let params = crate::reminders::admit_reminder_start(
+                                &s,
+                                &reminder,
+                                chrono::Utc::now(),
+                            )?;
+                            start_recording(&s, params, rt, Admit::Always)
+                        })
+                        .await
+                    }
+                    (Some(Pending::CalendarReminder { .. }), "dismiss" | "ignore") => {
+                        s.bus.publish(Event::NotificationDismissed {
+                            id: notification_id,
+                        });
+                        Ok(json!({ "dismissed": true }))
                     }
                     (Some(Pending::AskRecord { params, .. }), "ignore") => {
                         s.bus.publish(Event::NotificationDismissed {
@@ -2986,43 +3168,53 @@ pub(crate) fn set_stopped_states(
             .admit(|| lifecycle::published_session_meeting(&s.lib, &journal, &session))
             .ok()
             .flatten();
-        let title = meeting_title(
-            published
-                .as_ref()
-                .map_or(capture_title.as_deref(), |meeting| meeting.title.as_deref()),
-        );
-        let (heading, body) = if let Some((prefix, instruction)) = final_save_recovery(error) {
-            (
-                FINAL_SAVE_FAILED,
-                format!("“{title}” · {prefix} {instruction}"),
-            )
-        } else if let Some(cause) = recording_save_conflict(error) {
-            (
-                RECORDING_SAVE_FAILED,
-                format!("BroScribe couldn't save “{title}”. {cause} The recording is kept."),
-            )
-        } else {
-            let heading = if broscribe_platform_native::NativePlatform::host_platform()
-                == broscribe_platform::HostPlatform::MacOs
-            {
-                "Couldn't Transcribe"
+        let show_title = config_or_default(&s.cfg.data_dir)
+            .notifications
+            .show_meeting_title;
+        let shown = published
+            .as_ref()
+            .map_or(capture_title.as_deref(), |meeting| meeting.title.as_deref())
+            .filter(|_| show_title);
+        let notice = |title: Option<&str>| {
+            let title = meeting_title(title);
+            let (heading, body) = if let Some((prefix, instruction)) = final_save_recovery(error) {
+                (
+                    FINAL_SAVE_FAILED,
+                    format!("“{title}” · {prefix} {instruction}"),
+                )
+            } else if let Some(cause) = recording_save_conflict(error) {
+                (
+                    RECORDING_SAVE_FAILED,
+                    format!("BroScribe couldn't save “{title}”. {cause} The recording is kept."),
+                )
             } else {
-                "Couldn't transcribe"
+                let heading = if broscribe_platform_native::NativePlatform::host_platform()
+                    == broscribe_platform::HostPlatform::MacOs
+                {
+                    "Couldn't Transcribe"
+                } else {
+                    "Couldn't transcribe"
+                };
+                let cause =
+                    transcription_cause(error).map_or(String::new(), |cause| format!(" {cause}"));
+                (
+                    heading,
+                    format!(
+                        "BroScribe couldn't transcribe “{title}”.{cause} The recording is kept."
+                    ),
+                )
             };
-            let cause =
-                transcription_cause(error).map_or(String::new(), |cause| format!(" {cause}"));
-            (
-                heading,
-                format!("BroScribe couldn't transcribe “{title}”.{cause} The recording is kept."),
-            )
+            NotificationRequest {
+                id: format!("failed-{session}"),
+                title: heading.into(),
+                body,
+                actions: Vec::new(),
+                meeting_id: None,
+            }
         };
-        s.notify(NotificationRequest {
-            id: format!("failed-{session}"),
-            title: heading.into(),
-            body,
-            actions: Vec::new(),
-            meeting_id: None,
-        });
+        let n = notice(shown);
+        let untitled = Some(notice(None)).filter(|untitled| *untitled != n);
+        s.notify_titled(n, untitled);
     }
     changed
 }
@@ -3288,7 +3480,7 @@ impl CaptureEvents for DaemonEvents {
                     ..
                 } = &warning
                 {
-                    s.notify(disk_low_notice(&self.session_id, *free_bytes, *headroom_s));
+                    crate::reminders::disk_low(&s, &self.session_id, *free_bytes, *headroom_s);
                 }
                 s.bus.publish(Event::CaptureWarning {
                     session_id: self.session_id.clone(),
@@ -3579,6 +3771,8 @@ fn start_recording(
     // exists, so the slot is released under the same mutex.
     drop(slot);
     drop(session);
+    // The recording answers every waiting calendar reminder.
+    crate::reminders::withdraw_all(s);
     if let Err(error) = crate::integrations::snapshot_calendar(s) {
         tracing::warn!(code = error.code, "caching recording calendar prior");
     }
@@ -3829,7 +4023,7 @@ fn detected_meeting_on(s: &Shared, params: &RecordStartParams) -> bool {
     }
 }
 
-fn meeting_app_name(s: &Shared, params: &RecordStartParams) -> Option<String> {
+pub(crate) fn meeting_app_name(s: &Shared, params: &RecordStartParams) -> Option<String> {
     let app = params.app.as_deref()?;
     if let Some(name) = lock(&s.detector)
         .as_ref()
@@ -3861,23 +4055,6 @@ fn automatic_stop_failed_notice(session: &str) -> NotificationRequest {
         ),
         body: "Recording stopped, but saving couldn't start. BroScribe will try to recover it."
             .into(),
-        actions: Vec::new(),
-        meeting_id: None,
-    }
-}
-
-fn disk_low_notice(session: &str, free_bytes: u64, headroom_s: f64) -> NotificationRequest {
-    NotificationRequest {
-        id: format!("disk-low-{session}"),
-        title: broscribe_platform_native::NativePlatform::notification_title(
-            "Disk Space Is Low",
-            "Disk space is low",
-        ),
-        body: format!(
-            "{} free, {} of recording. Recording stops and is saved before the disk fills.",
-            broscribe_core::display_units::bytes(free_bytes),
-            broscribe_core::display_units::estimate(headroom_s),
-        ),
         actions: Vec::new(),
         meeting_id: None,
     }
@@ -4906,17 +5083,19 @@ fn start_retention(
     }))
 }
 
+/// The "Meeting detected" ask; `show_title` false leaves the event title out.
 fn ask_notification(
     id: &str,
     params: &RecordStartParams,
     app_name: Option<&str>,
+    show_title: bool,
 ) -> NotificationRequest {
     let what = match (
         params
             .title
             .as_deref()
             .map(str::trim)
-            .filter(|title| !title.is_empty()),
+            .filter(|title| show_title && !title.is_empty()),
         app_name,
     ) {
         (Some(title), Some(app)) => format!("“{title}” in {app}"),
@@ -5096,25 +5275,31 @@ pub(crate) mod tests {
 
     #[test]
     fn recording_notices_keep_event_titles_and_plain_bodies() {
-        let ask = ask_notification("ask-synthetic", &detected(), Some("Zoom"));
+        let ask = ask_notification("ask-synthetic", &detected(), Some("Zoom"), true);
+        let hidden = ask_notification("ask-synthetic", &detected(), Some("Zoom"), false);
+        assert_eq!(hidden.body, "Zoom is using the microphone.");
         let native = broscribe_platform_native::NativePlatform::notification_title;
         assert_eq!(ask.title, native("Meeting Detected", "Meeting detected"));
         assert_eq!(
             ask.body,
             "“Synthetic standup” in Zoom is using the microphone."
         );
-        let untitled =
-            ask_notification("ask-synthetic", &RecordStartParams::default(), Some("Zoom"));
+        let untitled = ask_notification(
+            "ask-synthetic",
+            &RecordStartParams::default(),
+            Some("Zoom"),
+            true,
+        );
         assert_eq!(untitled.body, "Zoom is using the microphone.");
 
-        let disk = disk_low_notice("synthetic", 1_200_000_000, 2400.);
+        let disk = crate::reminders::disk_low_notice("synthetic", 1, 1_200_000_000, 2400.);
         assert_eq!(disk.title, native("Disk Space Is Low", "Disk space is low"));
         assert_eq!(
             disk.body,
             "1.2 GB free, about 40 min of recording. Recording stops and is saved before the disk fills."
         );
         assert!(
-            disk_low_notice("synthetic", 180_000_000, 30.)
+            crate::reminders::disk_low_notice("synthetic", 1, 180_000_000, 30.)
                 .body
                 .contains("under 1 min of recording")
         );
@@ -5965,6 +6150,274 @@ pub(crate) mod tests {
         answer.send(()).unwrap();
         assert!(request.await.unwrap().outcome.is_ok());
         assert!(lock(&engine.started).is_empty());
+        d.finish().await;
+    }
+
+    /// The calendar cache a test's reminders are checked against.
+    struct CachedCalendar(Mutex<Vec<broscribe_integrations::CalendarEvent>>);
+
+    impl crate::integrations::IntegrationMaintenance for CachedCalendar {
+        fn reload(&self) -> Result<(), IpcError> {
+            Ok(())
+        }
+        fn keep_alive(&self) -> Result<Vec<NotificationRequest>, IpcError> {
+            Ok(Vec::new())
+        }
+        fn sync(
+            &self,
+            _: Option<&str>,
+            _: bool,
+        ) -> Result<Vec<broscribe_integrations::SyncRow>, IpcError> {
+            Ok(Vec::new())
+        }
+        fn native_calendar(
+            &self,
+            _: broscribe_platform::CalendarProvider,
+            _: broscribe_ipc::SystemCalendarAction,
+        ) -> Result<broscribe_integrations::IntegrationStatus, IpcError> {
+            Err(IpcError::new("not_configured", "synthetic maintenance"))
+        }
+        fn native_generation(
+            &self,
+            _: broscribe_platform::CalendarProvider,
+        ) -> Result<Option<u64>, IpcError> {
+            Ok(None)
+        }
+        fn calendar_generation(
+            &self,
+            _: broscribe_integrations::IntegrationId,
+        ) -> Result<Option<u64>, IpcError> {
+            Ok(None)
+        }
+        fn google_authority(
+            &self,
+        ) -> Result<Option<broscribe_core::calendar::GoogleCalendarStamp>, IpcError> {
+            Ok(None)
+        }
+        fn remote_authority(
+            &self,
+            _: &broscribe_core::calendar::AccountRef,
+        ) -> Result<Option<broscribe_core::calendar::AccountAuthority>, IpcError> {
+            Ok(None)
+        }
+        fn remote_calendar_events(&self) -> Result<crate::integrations::CalendarRead, IpcError> {
+            Ok(crate::integrations::CalendarRead {
+                cache: broscribe_integrations::CalendarCache {
+                    events: lock(&self.0).clone(),
+                },
+                incomplete: false,
+            })
+        }
+        fn list_accounts(&self) -> Result<Vec<broscribe_integrations::MicrosoftAccount>, IpcError> {
+            Ok(Vec::new())
+        }
+    }
+
+    /// A calendar reminder is never a detection ask: its Record starts a
+    /// recording only while the reminder is current, for its own profile and
+    /// library, with nothing capturing and its occurrence unchanged in the
+    /// calendar, and a detection ask replaces it. A recording withdraws the
+    /// others at once, and hidden titles are never replayed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn calendar_reminders_are_fenced_and_never_detection_asks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = daemon(tmp.path(), Arc::new(Engine::default()));
+        let now = chrono::Utc::now();
+        let event: broscribe_integrations::CalendarEvent = serde_json::from_value(json!({
+            "id": "synthetic",
+            "integration": "google",
+            "title": "Synthetic sync",
+            "start": now,
+            "end": now + chrono::TimeDelta::hours(1),
+            "app": null,
+            "ical_uid": "synthetic-uid",
+            "occurrence_id": now.to_rfc3339(),
+        }))
+        .unwrap();
+        let event_id = event.recording_policy_id().unwrap();
+        let calendar = Arc::new(CachedCalendar(Mutex::new(vec![event])));
+        *lock(&d.shared.integrations) = Some(calendar.clone());
+        let reminder = |valid: chrono::TimeDelta| crate::reminders::CalendarReminder {
+            data_dir: d.shared.cfg.data_dir.clone(),
+            library: d.shared.lib.root().to_owned(),
+            event_id: event_id.clone(),
+            title: Some("Synthetic sync".into()),
+            app: None,
+            start: now,
+            expires_at: now + valid,
+        };
+        let notice = |id: &str| NotificationRequest {
+            id: id.into(),
+            title: "Meeting starting".into(),
+            body: "A calendar meeting is starting.".into(),
+            actions: ["record", "dismiss"]
+                .map(|id| NotificationButton {
+                    id: id.into(),
+                    label: id.into(),
+                })
+                .into(),
+            meeting_id: None,
+        };
+        let answer = |id: &str, action: &str| {
+            d.handle(call(Call::NotificationAction {
+                notification_id: id.into(),
+                action: action.into(),
+            }))
+        };
+        let pending = || {
+            d.state()
+                .pending_notifications
+                .into_iter()
+                .map(|n| n.id)
+                .collect::<Vec<_>>()
+        };
+        let valid = chrono::TimeDelta::minutes(10);
+
+        d.shared.remind_calendar(
+            notice("calendar-reminder-a"),
+            None,
+            reminder(-chrono::TimeDelta::seconds(1)),
+        );
+        let snapshot = d.state().pending_notifications;
+        assert_eq!(snapshot.len(), 1);
+        assert!(!snapshot[0].is_recording_prompt());
+        let expired = answer("calendar-reminder-a", "record").await.outcome;
+        assert_eq!(expired.unwrap_err().code, "reminder_expired");
+        assert!(pending().is_empty() && !d.shared.is_recording());
+
+        let mut elsewhere = reminder(valid);
+        elsewhere.library = tmp.path().join("another-library");
+        d.shared
+            .remind_calendar(notice("calendar-reminder-b"), None, elsewhere);
+        let moved = answer("calendar-reminder-b", "record").await.outcome;
+        assert_eq!(moved.unwrap_err().code, "library_changed");
+        assert!(!d.shared.is_recording());
+
+        d.shared
+            .remind_calendar(notice("calendar-reminder-c"), None, reminder(valid));
+        let ask = d.ask_to_record(detected());
+        assert_eq!(pending(), std::slice::from_ref(&ask));
+        d.shared
+            .remind_calendar(notice("calendar-reminder-d"), None, reminder(valid));
+        assert_eq!(pending(), std::slice::from_ref(&ask));
+        answer(&ask, "ignore").await.outcome.unwrap();
+
+        d.shared
+            .remind_calendar(notice("calendar-reminder-e"), None, reminder(valid));
+        answer("calendar-reminder-e", "dismiss")
+            .await
+            .outcome
+            .unwrap();
+        assert!(pending().is_empty() && !d.shared.is_recording());
+
+        // Titles hidden after the reminder was posted: never replayed.
+        let mut titled = notice("calendar-reminder-t");
+        titled.body = "“Synthetic sync” is starting.".into();
+        d.shared.remind_calendar(
+            titled.clone(),
+            Some(notice("calendar-reminder-t")),
+            reminder(valid),
+        );
+        assert_eq!(d.state().pending_notifications[0].body, titled.body);
+        Config::update(&d.shared.cfg.data_dir, |config| {
+            config.notifications.show_meeting_title = false;
+            Ok(())
+        })
+        .unwrap();
+        let replayed = d.state().pending_notifications;
+        assert_eq!(replayed[0].body, "A calendar meeting is starting.");
+        assert!(!format!("{replayed:?}").contains("Synthetic sync"));
+        answer("calendar-reminder-t", "dismiss")
+            .await
+            .outcome
+            .unwrap();
+
+        // Final-transcript notices posted while titles are shown also replay
+        // without the title once titles are hidden.
+        Config::update(&d.shared.cfg.data_dir, |config| {
+            config.notifications.show_meeting_title = true;
+            Ok(())
+        })
+        .unwrap();
+        let mut final_shown = notice("final-synthetic-t");
+        final_shown.meeting_id = Some("m-000001".into());
+        final_shown.body = "1 speaker in “Synthetic sync” needs a name.".into();
+        let mut final_hidden = notice("final-synthetic-t");
+        final_hidden.meeting_id = Some("m-000001".into());
+        final_hidden.body = "1 speaker in “Untitled meeting” needs a name.".into();
+        d.shared
+            .notify_titled(final_shown.clone(), Some(final_hidden.clone()));
+        assert_eq!(d.state().pending_notifications[0].body, final_shown.body);
+        Config::update(&d.shared.cfg.data_dir, |config| {
+            config.notifications.show_meeting_title = false;
+            Ok(())
+        })
+        .unwrap();
+        let final_replayed = d.state().pending_notifications;
+        assert_eq!(final_replayed[0].body, final_hidden.body);
+        assert!(!format!("{final_replayed:?}").contains("Synthetic sync"));
+        answer("final-synthetic-t", "dismiss")
+            .await
+            .outcome
+            .unwrap();
+
+        let data = d.shared.cfg.data_dir.clone();
+        broscribe_integrations::upcoming::set_event_policy(
+            &data,
+            &event_id,
+            broscribe_core::calendar::EventRecordingPolicy::Never,
+        )
+        .unwrap();
+        d.shared
+            .remind_calendar(notice("calendar-reminder-n"), None, reminder(valid));
+        let never = answer("calendar-reminder-n", "record").await.outcome;
+        assert_eq!(never.unwrap_err().code, "event_not_recorded");
+        assert!(!d.shared.is_recording());
+        broscribe_integrations::upcoming::set_event_policy(
+            &data,
+            &event_id,
+            broscribe_core::calendar::EventRecordingPolicy::Ask,
+        )
+        .unwrap();
+
+        // Cancelled (gone from the cache) or moved: nothing starts.
+        let current = std::mem::take(&mut *lock(&calendar.0));
+        d.shared
+            .remind_calendar(notice("calendar-reminder-x"), None, reminder(valid));
+        let cancelled = answer("calendar-reminder-x", "record").await.outcome;
+        assert_eq!(cancelled.unwrap_err().code, "event_changed");
+        let mut moved = current[0].clone();
+        moved.start += chrono::TimeDelta::minutes(30);
+        *lock(&calendar.0) = vec![moved];
+        d.shared
+            .remind_calendar(notice("calendar-reminder-y"), None, reminder(valid));
+        let rescheduled = answer("calendar-reminder-y", "record").await.outcome;
+        assert_eq!(rescheduled.unwrap_err().code, "event_changed");
+        assert!(!d.shared.is_recording());
+        *lock(&calendar.0) = current;
+
+        d.shared
+            .remind_calendar(notice("calendar-reminder-h"), None, reminder(valid));
+        let mut stale_reminder = reminder(valid);
+        stale_reminder.title = Some("Stale sync".into());
+        d.shared
+            .remind_calendar(notice("calendar-reminder-f"), None, stale_reminder);
+        answer("calendar-reminder-f", "record")
+            .await
+            .outcome
+            .unwrap();
+        let recording = d.state().recording.expect("Record started the recording");
+        assert_eq!(recording.title.as_deref(), Some("Synthetic sync"));
+        // The recording withdrew the other reminder at once.
+        assert!(pending().is_empty(), "{:?}", pending());
+        d.shared
+            .remind_calendar(notice("calendar-reminder-g"), None, reminder(valid));
+        let busy = answer("calendar-reminder-g", "record").await.outcome;
+        assert_eq!(busy.unwrap_err().code, IpcError::RECORDING_ACTIVE);
+        assert_eq!(
+            d.state().recording.map(|r| r.session_id),
+            Some(recording.session_id)
+        );
         d.finish().await;
     }
 

@@ -13,6 +13,7 @@
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
+use broscribe_core::config::NotificationsSettings;
 use broscribe_core::queue::{ENRICH_KIND, JobId, JobState, Queue, TEMPLATE_KIND, template_job_key};
 use broscribe_core::schema::Meeting;
 use broscribe_core::{Error, Library, MeetingId, Result};
@@ -250,15 +251,18 @@ pub struct GenerationSubmission {
 
 /// A finished job's notice puts the meeting title only in the body; opening
 /// it opens the meeting. Each meeting and generation target have one
-/// replacement ID, so a newer result replaces the older notice.
+/// replacement ID, so a newer result replaces the older notice. `show_title`
+/// false (`[notifications] show_meeting_title`) replaces the title before
+/// the notice is built.
 pub fn notification(
     watched: &WatchedJob,
     title: Option<&str>,
     outcome: &Outcome,
+    show_title: bool,
 ) -> NotificationRequest {
     let meeting = title
         .map(str::trim)
-        .filter(|t| !t.is_empty())
+        .filter(|t| show_title && !t.is_empty())
         .unwrap_or("Untitled meeting");
     let cause = |message: &str| match crate::jobs::sentence(message) {
         cause if cause.is_empty() => "Open the meeting to try again.".to_owned(),
@@ -307,9 +311,11 @@ pub fn notification(
     }
 }
 
-/// Where finished generations are announced ([`crate::notify::NotificationHost::post_local`]
-/// in the app; a recorder in tests).
-pub type NotificationSink = Rc<dyn Fn(NotificationRequest, &mut App)>;
+/// Where finished generations are announced
+/// ([`crate::notify::NotificationHost::generation_sink`] in the app; a
+/// recorder in tests). It runs inside an `AppState` update, so it gets the
+/// saved `[notifications]` switches instead of reading `AppState` again.
+pub type NotificationSink = Rc<dyn Fn(NotificationRequest, &NotificationsSettings, &mut App)>;
 
 /// The jobs the user started and not finished yet.
 #[derive(Default)]
@@ -577,7 +583,9 @@ mod tests {
         let posted: Posted = Rc::default();
         app.update(cx, |st, _| {
             let posted = posted.clone();
-            st.set_generation_sink(Rc::new(move |request, _| posted.borrow_mut().push(request)))
+            st.set_generation_sink(Rc::new(move |request, _, _| {
+                posted.borrow_mut().push(request)
+            }))
         });
         let got = run_summary(1, true, &app, &lib, &s, &posted, cx);
         assert_eq!(got.len(), 1, "{got:?}");
@@ -588,6 +596,58 @@ mod tests {
                 "Summary ready"
             )
         );
+    }
+
+    /// The app's own sink posts a finished generation through the
+    /// notification host while `AppState` is mid-update, without reading
+    /// `AppState` again (a nested GPUI borrow panics).
+    #[gpui::test]
+    fn finished_generations_reach_the_notification_host(cx: &mut TestAppContext) {
+        struct NoCalls;
+        impl crate::daemon::Transport for NoCalls {
+            fn subscribe(
+                &self,
+            ) -> std::result::Result<Box<dyn crate::daemon::EventStream>, broscribe_ipc::IpcError>
+            {
+                unreachable!("detached client")
+            }
+            fn call(
+                &self,
+                _: broscribe_ipc::Call,
+            ) -> std::result::Result<serde_json::Value, broscribe_ipc::IpcError> {
+                panic!("a local notice never calls the agent")
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (app, lib, s) =
+            fixtures::state_with_cli(cx, dir.path(), dir.path().join("no-such-cli"));
+        let notifier = broscribe_platform::fakes::FakeNotifier::default();
+        *notifier.delivery.lock().unwrap() =
+            Some(broscribe_platform::system::NotificationDelivery::Delivered);
+        let host = cx.update(|cx| {
+            let daemon = crate::daemon::DaemonClient::detached(std::sync::Arc::new(NoCalls), cx);
+            crate::notify::NotificationHost::attach(
+                daemon,
+                Box::new(notifier.clone()),
+                dir.path().into(),
+                cx,
+            )
+        });
+        host.update(cx, |host, _| host.follow_meeting_focus(&app));
+        app.update(cx, |st, cx| {
+            let mut config = st.config().clone();
+            config.notifications.sound = false;
+            config.notifications.show_meeting_title = false;
+            st.set_config(config, cx);
+            st.attach_notifications(&host);
+            st.set_generation_sink(crate::notify::NotificationHost::generation_sink(&host));
+        });
+        let unused: Posted = Rc::default();
+        assert!(run_summary(1, false, &app, &lib, &s, &unused, cx).is_empty());
+        let posted = notifier.actions.lock().unwrap().clone();
+        assert_eq!(posted.len(), 1, "{posted:?}");
+        assert!(posted[0].id.starts_with("generation-"));
+        assert!(!posted[0].sound, "the switches came with the request");
     }
 
     fn activate(window: WindowHandle<MeetingView>, cx: &mut TestAppContext) {
@@ -606,7 +666,9 @@ mod tests {
         let posted: Posted = Rc::default();
         app.update(cx, |st, _| {
             let posted = posted.clone();
-            st.set_generation_sink(Rc::new(move |request, _| posted.borrow_mut().push(request)))
+            st.set_generation_sink(Rc::new(move |request, _, _| {
+                posted.borrow_mut().push(request)
+            }))
         });
         let id = s.meeting.clone();
         app.update(cx, |st, cx| st.open_meeting(id.clone(), cx));
@@ -686,7 +748,10 @@ mod tests {
             baseline: None,
             failures_before: 0,
         };
-        let ready = notification(&watched, Some("Synthetic sync"), &Outcome::Ready);
+        let ready = notification(&watched, Some("Synthetic sync"), &Outcome::Ready, true);
+        let hidden = notification(&watched, Some("Synthetic sync"), &Outcome::Ready, false);
+        assert!(!hidden.body.contains("Synthetic sync"));
+        assert!(hidden.body.contains("Untitled meeting"));
         assert_eq!(
             ready.title,
             broscribe_platform_native::NativePlatform::notification_title(
@@ -700,7 +765,7 @@ mod tests {
         );
         assert_eq!(ready.meeting_id.as_deref(), Some(m.as_str()));
         assert!(ready.actions.is_empty());
-        let failed = notification(&watched, None, &Outcome::Failed("boom".into()));
+        let failed = notification(&watched, None, &Outcome::Failed("boom".into()), true);
         assert_eq!(
             failed.title,
             broscribe_platform_native::NativePlatform::notification_title(
@@ -716,6 +781,7 @@ mod tests {
             &watched,
             None,
             &Outcome::Failed(broscribe_core::publication::TRANSCRIPT_CHANGED.into()),
+            true,
         );
         assert_eq!(
             transcript_changed.body,
@@ -724,7 +790,7 @@ mod tests {
         assert_eq!(ready.id, failed.id);
         assert_eq!(ready.id, format!("generation-{m}-template-synthetic-bant"));
         // An unknown cause says what to do, never "unknown error".
-        let unknown = notification(&watched, None, &Outcome::Failed(String::new()));
+        let unknown = notification(&watched, None, &Outcome::Failed(String::new()), true);
         assert_eq!(
             unknown.body,
             "BroScribe couldn't run “Synthetic BANT” for “Untitled meeting”. Open the meeting to try again."
@@ -733,7 +799,12 @@ mod tests {
             target: summary,
             ..watched.clone()
         };
-        let ready_summary = notification(&watched_summary, Some("Synthetic sync"), &Outcome::Ready);
+        let ready_summary = notification(
+            &watched_summary,
+            Some("Synthetic sync"),
+            &Outcome::Ready,
+            true,
+        );
         assert_eq!(
             ready_summary.title,
             broscribe_platform_native::NativePlatform::notification_title(
@@ -750,6 +821,7 @@ mod tests {
             &watched_summary,
             Some("Synthetic sync"),
             &Outcome::Failed("Try another provider.".into()),
+            true,
         );
         assert_eq!(
             failed_summary.title,

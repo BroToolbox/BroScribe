@@ -95,6 +95,54 @@ pub fn mic_check(samples: &[f32]) -> (&'static str, Option<f32>) {
     (level, Some(dbfs))
 }
 
+/// Whether `a` and `b` (each through its nearest existing ancestor) are on
+/// one volume, so their free space is one number; `None` when unknown.
+/// Unix compares device IDs. Windows compares the drive letter, or the UNC
+/// server and share, case-insensitively and with or without the verbatim
+/// `\\?\` form (a folder mounted into another volume reads as that drive's).
+pub fn same_volume(a: &std::path::Path, b: &std::path::Path) -> Option<bool> {
+    fn existing(path: &std::path::Path) -> Option<std::path::PathBuf> {
+        let path = std::path::absolute(path).ok()?;
+        path.ancestors()
+            .find(|ancestor| std::fs::symlink_metadata(ancestor).is_ok())
+            .map(std::path::Path::to_path_buf)
+    }
+    let (a, b) = (existing(a)?, existing(b)?);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        Some(std::fs::metadata(a).ok()?.dev() == std::fs::metadata(b).ok()?.dev())
+    }
+    #[cfg(windows)]
+    {
+        Some(windows_volume(&a)? == windows_volume(&b)?)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        None
+    }
+}
+
+/// A Windows path's volume: its drive letter, or its UNC server and share,
+/// the same for the plain and the verbatim (`\\?\`) spelling.
+#[cfg(windows)]
+fn windows_volume(path: &std::path::Path) -> Option<(String, Option<String>)> {
+    use std::path::{Component, Prefix};
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return None;
+    };
+    match prefix.kind() {
+        Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => {
+            Some(((letter as char).to_ascii_uppercase().to_string(), None))
+        }
+        Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => Some((
+            server.to_string_lossy().to_lowercase(),
+            Some(share.to_string_lossy().to_lowercase()),
+        )),
+        Prefix::Verbatim(_) | Prefix::DeviceNS(_) => None,
+    }
+}
+
 /// Whether there is insufficient space for a model download and its margin.
 pub fn model_download_low_disk(needed: u64, free: Option<u64>) -> bool {
     needed > 0 && free.is_some_and(|free| free < needed.saturating_add(needed / 10))
@@ -131,4 +179,26 @@ pub fn open_regular_nofollow(
         ));
     }
     Ok(file)
+}
+
+#[cfg(all(test, windows))]
+mod volume_tests {
+    use std::path::Path;
+
+    #[test]
+    fn verbatim_and_plain_spellings_are_one_volume() {
+        let key = |path: &str| super::windows_volume(Path::new(path));
+        assert_eq!(key(r"\\?\C:\Users\synthetic"), key(r"c:\Data"));
+        assert_ne!(key(r"C:\Data"), key(r"D:\Data"));
+        assert_eq!(
+            key(r"\\?\UNC\Server\Share\synthetic"),
+            key(r"\\server\share\other")
+        );
+        assert_ne!(key(r"\\server\share"), key(r"\\server\other"));
+        assert_eq!(key(r"\\?\Volume{synthetic}\x"), None);
+        assert_eq!(
+            super::same_volume(Path::new(r"\\?\C:\Windows"), Path::new(r"C:\Windows")),
+            Some(true)
+        );
+    }
 }

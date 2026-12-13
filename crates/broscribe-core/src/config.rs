@@ -142,6 +142,12 @@ pub struct Config {
     /// `broscribe-updates` before use.
     #[serde(skip_serializing_if = "UpdateSettings::is_unset")]
     pub updates: UpdateSettings,
+    /// System notifications (`[notifications]`).
+    #[serde(skip_serializing_if = "NotificationsSettings::is_unset")]
+    pub notifications: NotificationsSettings,
+    /// Calendar use beyond the agenda (`[calendar]`).
+    #[serde(skip_serializing_if = "CalendarConfig::is_unset")]
+    pub calendar: CalendarConfig,
 }
 
 /// `[identity_checks]`: independent of the thresholds for suggesting names.
@@ -568,6 +574,136 @@ impl ReadersConfig {
 
     pub fn visual_fallback_enabled(&self) -> bool {
         self.visual_fallback.unwrap_or(true)
+    }
+}
+
+/// Minutes before a calendar meeting's start that its reminder may use.
+pub const CALENDAR_LEAD_CHOICES: [u8; 3] = [0, 1, 5];
+/// Recording time (pauses excluded) after which the long-recording reminder fires.
+pub const LONG_RECORDING_S: f64 = 2.0 * 60.0 * 60.0;
+
+/// `[notifications]`: which system notifications BroScribe posts. The
+/// low-disk warning while recording is always on and has no switch here.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NotificationsSettings {
+    /// A meeting app on "Ask first" started a call. Off hides only the
+    /// system notification: the Record or Ignore prompt stays in the app
+    /// and the menu bar, and the app's policy is unchanged.
+    pub meeting_started_ask: bool,
+    /// Remind before a calendar meeting starts, with a Record button:
+    /// `0`, `1` or `5` minutes before, or `"off"` (`None`).
+    #[serde(with = "lead_minutes")]
+    pub calendar_lead_minutes: Option<u8>,
+    /// An active recording passed [`LONG_RECORDING_S`].
+    pub long_recording_reminder: bool,
+    /// A recording's final transcript is ready.
+    pub transcript_ready: bool,
+    /// A summary or template result is ready.
+    pub summary_ready: bool,
+    /// Daily digest of voices waiting for a name.
+    pub voices_waiting: bool,
+    /// Daily digest, from 09:00 local time, of open actions owned by Me due today.
+    pub actions_due_today: bool,
+    /// Play the system notification sound.
+    pub sound: bool,
+    /// Show meeting titles in notifications; off replaces them before posting.
+    pub show_meeting_title: bool,
+}
+
+impl Default for NotificationsSettings {
+    fn default() -> Self {
+        Self {
+            meeting_started_ask: true,
+            calendar_lead_minutes: Some(1),
+            long_recording_reminder: true,
+            transcript_ready: true,
+            summary_ready: true,
+            voices_waiting: true,
+            actions_due_today: true,
+            sound: true,
+            show_meeting_title: true,
+        }
+    }
+}
+
+impl NotificationsSettings {
+    fn is_unset(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// `invalid_input` unless `minutes` is off or one of [`CALENDAR_LEAD_CHOICES`].
+    pub fn set_calendar_lead_minutes(&mut self, minutes: Option<u8>) -> Result<()> {
+        validate_lead(minutes).map_err(Error::InvalidInput)?;
+        self.calendar_lead_minutes = minutes;
+        Ok(())
+    }
+}
+
+fn validate_lead(minutes: Option<u8>) -> std::result::Result<(), String> {
+    match minutes {
+        Some(m) if !CALENDAR_LEAD_CHOICES.contains(&m) => Err(format!(
+            "calendar_lead_minutes must be 0, 1, 5 or \"off\", not {m}"
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// `calendar_lead_minutes`: a number of minutes, or `"off"`.
+mod lead_minutes {
+    use serde::{Deserialize, Deserializer, Serializer, de::Error as _};
+
+    pub fn serialize<S: Serializer>(value: &Option<u8>, s: S) -> Result<S::Ok, S::Error> {
+        match value {
+            Some(minutes) => s.serialize_u8(*minutes),
+            None => s.serialize_str("off"),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u8>, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Minutes(i64),
+            Word(String),
+        }
+        let value = match Raw::deserialize(d)? {
+            Raw::Word(word) if word == "off" => None,
+            Raw::Word(word) => {
+                return Err(D::Error::custom(format!(
+                    "calendar_lead_minutes must be 0, 1, 5 or \"off\", not {word:?}"
+                )));
+            }
+            Raw::Minutes(minutes) => Some(u8::try_from(minutes).map_err(|_| {
+                D::Error::custom(format!(
+                    "calendar_lead_minutes must be 0, 1, 5 or \"off\", not {minutes}"
+                ))
+            })?),
+        };
+        super::validate_lead(value).map_err(D::Error::custom)?;
+        Ok(value)
+    }
+}
+
+/// `[calendar]`: how calendar data is used beyond the agenda.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CalendarConfig {
+    /// Count calendar invitees as people likely in the meeting when
+    /// suggesting names. Unset means on. Off ignores calendar-only
+    /// attendance in every suggestion roster; the stored attendees, titles,
+    /// the agenda and recognition words are unaffected.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub use_invitees_for_suggestions: Option<bool>,
+}
+
+impl CalendarConfig {
+    fn is_unset(&self) -> bool {
+        self.use_invitees_for_suggestions.is_none()
+    }
+
+    pub fn invitees_for_suggestions(&self) -> bool {
+        self.use_invitees_for_suggestions.unwrap_or(true)
     }
 }
 
@@ -1446,6 +1582,8 @@ impl Config {
                 Error::InvalidInput(format!("{}: [identity.{model:?}] {e}", path.display()))
             })?;
         }
+        validate_lead(self.notifications.calendar_lead_minutes)
+            .map_err(|e| Error::InvalidInput(format!("{}: [notifications] {e}", path.display())))?;
         Ok(())
     }
 
@@ -2589,5 +2727,125 @@ mod tests {
             AppLanguage::Fixed(Locale::PtBr).resolve(&tags(&["fr-FR"])),
             Locale::PtBr
         );
+    }
+}
+
+#[cfg(test)]
+mod notification_tests {
+    use super::*;
+
+    #[test]
+    fn notifications_default_on_round_trip_off_lead_and_reject_other_leads() {
+        let dir = tempfile::tempdir().unwrap();
+        let fresh = Config::load(dir.path()).unwrap();
+        assert_eq!(fresh.notifications, NotificationsSettings::default());
+        assert_eq!(fresh.notifications.calendar_lead_minutes, Some(1));
+        assert!(fresh.calendar.invitees_for_suggestions());
+
+        let (saved, _) = Config::update(dir.path(), |cfg| {
+            cfg.notifications.set_calendar_lead_minutes(None)?;
+            cfg.notifications.sound = false;
+            cfg.notifications.show_meeting_title = false;
+            cfg.calendar.use_invitees_for_suggestions = Some(false);
+            Ok(())
+        })
+        .unwrap();
+        let text = std::fs::read_to_string(Config::path(dir.path())).unwrap();
+        assert!(text.contains("calendar_lead_minutes = \"off\""), "{text}");
+        let loaded = Config::load(dir.path()).unwrap();
+        assert_eq!(loaded.notifications, saved.notifications);
+        assert_eq!(loaded.notifications.calendar_lead_minutes, None);
+        assert!(!loaded.calendar.invitees_for_suggestions());
+
+        let mut settings = NotificationsSettings::default();
+        for minutes in [0, 1, 5] {
+            settings.set_calendar_lead_minutes(Some(minutes)).unwrap();
+        }
+        assert!(settings.set_calendar_lead_minutes(Some(2)).is_err());
+        assert_eq!(settings.calendar_lead_minutes, Some(5));
+        // A bad lead set on the field directly is never saved.
+        let before = std::fs::read_to_string(Config::path(dir.path())).unwrap();
+        let refused = Config::update(dir.path(), |cfg| {
+            cfg.notifications.calendar_lead_minutes = Some(3);
+            Ok(())
+        });
+        assert!(
+            matches!(refused, Err(Error::InvalidInput(_))),
+            "{refused:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(Config::path(dir.path())).unwrap(),
+            before
+        );
+        for bad in [
+            "calendar_lead_minutes = 3",
+            "calendar_lead_minutes = \"soon\"",
+            "calendar_lead_minutes = -1",
+        ] {
+            std::fs::write(
+                Config::path(dir.path()),
+                format!("[notifications]\n{bad}\n"),
+            )
+            .unwrap();
+            assert!(Config::load(dir.path()).is_err(), "{bad}");
+        }
+        // Unknown keys from a newer build are tolerated.
+        std::fs::write(
+            Config::path(dir.path()),
+            "[notifications]\nfuture_switch = true\ncalendar_lead_minutes = 0\n",
+        )
+        .unwrap();
+        let tolerant = Config::load(dir.path()).unwrap();
+        assert_eq!(tolerant.notifications.calendar_lead_minutes, Some(0));
+        assert!(tolerant.notifications.sound);
+    }
+
+    #[test]
+    fn invitee_opt_out_drops_only_calendar_attendance_from_the_roster() {
+        use crate::schema::{Meeting, Participant, Source};
+        let id = |n: &str| crate::PersonId::parse(n).unwrap();
+        let mut meeting = Meeting::new(
+            crate::MeetingId::parse("m-0000aa").unwrap(),
+            Source::Recording,
+            crate::schema::now(),
+        );
+        for (person, evidence) in [
+            ("p-000001", &["calendar"][..]),
+            ("p-000002", &["calendar", "roster"][..]),
+            ("p-000003", &["user"][..]),
+            ("p-000004", &["voice"][..]),
+        ] {
+            meeting.participants.push(Participant {
+                person_id: Some(id(person)),
+                evidence: evidence.iter().map(|e| (*e).to_owned()).collect(),
+                ..Default::default()
+            });
+        }
+        let with = meeting.roster_person_ids(true);
+        let without = meeting.roster_person_ids(false);
+        assert_eq!(with.len(), 3);
+        assert!(with.contains(&id("p-000001")));
+        assert!(!without.contains(&id("p-000001")));
+        assert!(without.contains(&id("p-000002")) && without.contains(&id("p-000003")));
+        assert!(!with.contains(&id("p-000004")));
+        // Stored evidence is untouched, so switching back restores the prior.
+        assert_eq!(meeting.participants[0].evidence, ["calendar"]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let lib = crate::Library::open(dir.path().join("library")).unwrap();
+        assert!(
+            lib.invitees_for_suggestions(),
+            "an unbound library keeps the default"
+        );
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let bound = lib.with_cleanup_profile(&data);
+        assert!(bound.invitees_for_suggestions());
+        Config::update(&data, |config| {
+            config.calendar.use_invitees_for_suggestions = Some(false);
+            Ok(())
+        })
+        .unwrap();
+        assert!(!bound.invitees_for_suggestions());
     }
 }

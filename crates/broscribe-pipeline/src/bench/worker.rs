@@ -546,7 +546,8 @@ fn process_excerpt(
     }
     // The production finalization policy: the paired microphone keeps the
     // two-track pass's decisions.
-    resolve_identities(&mut m, model, &benchmark_people, thresholds)?;
+    // Benchmarks keep every independent roster prior, as shipped by default.
+    resolve_identities(&mut m, model, &benchmark_people, thresholds, true)?;
     let processing_s = t.elapsed().as_secs_f64();
     let speakers = m
         .speakers

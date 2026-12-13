@@ -210,7 +210,13 @@ pub(crate) fn show(
     } else {
         ""
     };
-    document.LoadXml(&HSTRING::from(format!("<toast{launch}><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text></binding></visual><actions>{actions}</actions></toast>", escape(&notification.title), escape(&notification.body)))).map_err(|e| crate::error("loading actionable toast XML", e))?;
+    // A silent notification still shows; only its sound is dropped.
+    let audio = if notification.sound {
+        ""
+    } else {
+        "<audio silent=\"true\"/>"
+    };
+    document.LoadXml(&HSTRING::from(format!("<toast{launch}><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text></binding></visual><actions>{actions}</actions>{audio}</toast>", escape(&notification.title), escape(&notification.body)))).map_err(|e| crate::error("loading actionable toast XML", e))?;
     let toast = ToastNotification::CreateToastNotification(&document)
         .map_err(|e| crate::error("creating actionable toast", e))?;
     let key = NEXT.fetch_add(1, Ordering::Relaxed);

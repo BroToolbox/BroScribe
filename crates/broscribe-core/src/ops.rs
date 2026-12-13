@@ -1794,7 +1794,7 @@ pub fn reject_suggestion(
     }
 
     let people = load_person_samples(&lib, model)?;
-    let roster = meeting.roster_person_ids();
+    let roster = meeting.roster_person_ids(lib.invitees_for_suggestions());
     let mut rejections = effective_rejections(&meeting, speaker_id);
     if !rejections.contains(&rejected) {
         rejections.push(rejected.clone());
@@ -2922,7 +2922,7 @@ fn unconfirm_speaker_inner(
     // Re-resolve against the remaining non-rejected people (`previous` is
     // already in `rejections`, so it cannot be re-selected).
     let people = load_person_samples(&lib, model)?;
-    let roster = meeting.roster_person_ids();
+    let roster = meeting.roster_person_ids(lib.invitees_for_suggestions());
     let rejections = effective_rejections(&meeting, speaker_id);
     let centroid = match meeting
         .speaker(speaker_id)
@@ -3499,6 +3499,15 @@ fn review_decision_count(
     merge_pending: bool,
     live_review_meetings: usize,
 ) -> usize {
+    naming_count(queue, false)
+        + identity_check_groups
+        + if merge_pending { 1 } else { duplicates }
+        + live_review_meetings
+}
+
+/// Actionable voices in `queue`, a recurring voice counted once. When
+/// `only_unnamed` is true, counts only entries whose voice still needs a name.
+fn naming_count(queue: &ReviewQueue, only_unnamed: bool) -> usize {
     let folded: HashSet<_> = queue
         .groups
         .as_deref()
@@ -3512,18 +3521,18 @@ fn review_decision_count(
                 .map(IdentityOccurrence::key)
         })
         .collect();
-    let naming = queue
+    queue
         .entries
         .iter()
         .filter(|entry| {
-            entry.is_actionable()
-                && !folded.contains(&(&entry.item.meeting_id, entry.item.speaker_id))
+            let matches = if only_unnamed {
+                entry.needs_name()
+            } else {
+                entry.is_actionable()
+            };
+            matches && !folded.contains(&(&entry.item.meeting_id, entry.item.speaker_id))
         })
-        .count();
-    naming
-        + identity_check_groups
-        + if merge_pending { 1 } else { duplicates }
-        + live_review_meetings
+        .count()
 }
 
 /// The Review surfaces and their shared count use the same snapshot. A
@@ -3660,6 +3669,31 @@ pub fn review_count(lib: &Library, config: &Config) -> Result<usize> {
                     })
                     .count(),
         ))
+    })
+}
+
+/// Voices waiting for a name in Review: actionable unnamed speakers, a
+/// recurring voice once. Identity checks, duplicate people, a pending merge
+/// and live reviews are not voices to name and are left out.
+pub fn voices_needing_names(lib: &Library, config: &Config) -> Result<usize> {
+    let unindexed = || match configured_review_queue(lib, config) {
+        Ok(queue) => Ok(naming_count(&queue, true)),
+        Err(Error::NotFound(_)) if !Index::path(lib.root()).exists() => Ok(0),
+        Err(error) => Err(error),
+    };
+    let index = match Index::open_readonly(lib.root()) {
+        Ok(index) => index,
+        Err(Error::NotFound(_)) if !Index::path(lib.root()).exists() => return unindexed(),
+        Err(error) => return Err(error),
+    };
+    index.read_snapshot(|| {
+        if !index.review_evidence_ready()? {
+            return unindexed();
+        }
+        let pending = Index::pending_review_meetings(lib.root())?;
+        let mut files = ReviewFiles::new(lib);
+        let queue = indexed_review_queue(lib, &index, config, false, &pending, &mut files)?;
+        Ok(naming_count(&queue, true))
     })
 }
 

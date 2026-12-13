@@ -10,6 +10,7 @@ pub mod integrations;
 pub mod live;
 pub mod live_identity;
 mod readers;
+mod reminders;
 mod requests;
 #[cfg(test)]
 #[path = "../build_support/resource_compiler.rs"]

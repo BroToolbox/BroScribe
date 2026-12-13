@@ -1493,7 +1493,8 @@ fn publish_pass(
             .map(|s| (s.id, ops::SpeakerState::of(s)))
             .collect();
         let people = ops::load_person_samples(tx.library(), &model)?;
-        let roster_people = meeting.roster_person_ids();
+        let roster_people =
+            meeting.roster_person_ids(env.config.calendar.invitees_for_suggestions());
         ops::resolve_meeting(
             &mut meeting,
             &model,
@@ -3811,7 +3812,7 @@ mod tests {
 
     /// The user's additions and removals hold whichever calendar context applied.
     fn assert_user_choices_kept(meeting: &Meeting, people: &FencePeople) {
-        let roster = meeting.roster_person_ids();
+        let roster = meeting.roster_person_ids(true);
         assert!(meeting.participants.iter().any(|p| {
             p.person_id.as_ref() == Some(&people.casey.id) && p.evidence.iter().any(|e| e == "user")
         }));
@@ -3830,7 +3831,7 @@ mod tests {
         assert!(meeting.hotwords.iter().any(|w| w == "Jordan Example"));
         assert!(!has_email(meeting, "riley@example.invalid"));
         assert!(!has_email(meeting, "me@example.invalid"));
-        assert!(!meeting.roster_person_ids().contains(&people.me.id));
+        assert!(!meeting.roster_person_ids(true).contains(&people.me.id));
         assert!(
             !meeting
                 .hotwords
@@ -3858,7 +3859,11 @@ mod tests {
             .find(|p| p.person_id.as_ref() == Some(&people.me.id))
             .unwrap();
         assert!(me.is_self && calendar(me));
-        assert!(meeting.roster_person_ids().contains(&people.me.id));
+        assert!(meeting.roster_person_ids(true).contains(&people.me.id));
+        // Invitees off: calendar-only attendance leaves the suggestion roster
+        // while its stored evidence and recognition words stay.
+        assert!(!meeting.roster_person_ids(false).contains(&people.me.id));
+        assert!(meeting.roster_person_ids(false).contains(&people.casey.id));
         assert!(meeting.hotwords.iter().any(|w| w == "Riley Example"));
         assert!(!has_email(&meeting, "jordan@example.invalid"));
         assert_user_choices_kept(&meeting, &people);
@@ -4427,7 +4432,7 @@ mod tests {
             ],
             &[&sam.id],
         );
-        let roster = meeting.roster_person_ids();
+        let roster = meeting.roster_person_ids(true);
         assert!(roster.contains(&casey.id));
         assert!(roster.contains(&robin.id));
         assert!(!roster.contains(&sam.id));

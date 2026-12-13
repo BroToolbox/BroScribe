@@ -809,7 +809,7 @@ pub(crate) fn voice_matches(
     let m = lib.load_meeting(&mid)?;
     let model = config.profile.speaker_embedding.clone();
     let people = ops::load_person_samples(lib, &model)?;
-    let roster = m.roster_person_ids();
+    let roster = m.roster_person_ids(config.calendar.invitees_for_suggestions());
     // A grouped member ranks as its kept speaker, without any member's
     // rejected people: the ranking equals resolution. Unknown speaker:
     // `not_found`.

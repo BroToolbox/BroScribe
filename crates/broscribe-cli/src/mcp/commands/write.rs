@@ -1155,6 +1155,58 @@ impl Server {
     }
 
     #[tool(
+        description = "Change notification settings; omitted ones are kept.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn set_notification_settings(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(p): Parameters<NotificationsSetArgs>,
+    ) -> CallToolResult {
+        self.command_write(
+            &ctx,
+            Command::Settings {
+                action: SettingsCmd::Notifications {
+                    action: Some(NotificationsCmd::Set(p)),
+                },
+            },
+            None,
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Set whether calendar invitees inform name suggestions.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn set_calendar_invitee_suggestions(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(p): Parameters<ToggleInput>,
+    ) -> CallToolResult {
+        self.command_write(
+            &ctx,
+            Command::Settings {
+                action: SettingsCmd::Calendar {
+                    action: Some(CalendarSettingsCmd::Set {
+                        use_invitees_for_suggestions: p.enabled,
+                    }),
+                },
+            },
+            None,
+        )
+        .await
+    }
+
+    #[tool(
         description = "Set whether automatic summaries are permitted through consented providers.",
         annotations(
             read_only_hint = false,

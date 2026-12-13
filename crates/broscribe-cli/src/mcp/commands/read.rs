@@ -189,7 +189,7 @@ impl Server {
     }
 
     #[tool(
-        description = "List library disk usage and free space.",
+        description = "List library disk use by kind, models and free space per volume.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn get_library_disk_usage(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
@@ -981,6 +981,36 @@ impl Server {
             &ctx,
             Command::Settings {
                 action: SettingsCmd::ConsentReminder { value: None },
+            },
+            None,
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Read the notification settings.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn get_notification_settings(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
+        self.command_read(
+            &ctx,
+            Command::Settings {
+                action: SettingsCmd::Notifications { action: None },
+            },
+            None,
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Read whether calendar invitees inform name suggestions.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn get_calendar_settings(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
+        self.command_read(
+            &ctx,
+            Command::Settings {
+                action: SettingsCmd::Calendar { action: None },
             },
             None,
         )

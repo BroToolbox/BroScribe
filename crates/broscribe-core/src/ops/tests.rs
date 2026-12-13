@@ -459,6 +459,9 @@ fn review_checks_replace_pending_reassignments_and_reanalysis_with_canonical_evi
         work.identity_checks.unwrap()
     };
     assert_eq!(detail().alerts[0].decision.person_id, ana);
+    // An identity check is a Review decision, not a voice to name.
+    assert!(review_count(&lib, &config).unwrap() > 0);
+    assert_eq!(voices_needing_names(&lib, &config).unwrap(), 0);
 
     let mut reassigned = a;
     reassigned.speakers[0].person_id = Some(bia.clone());
@@ -1035,7 +1038,7 @@ fn re_resolve_all(
             continue;
         }
         let before = meeting.clone();
-        let roster = meeting.roster_person_ids();
+        let roster = meeting.roster_person_ids(true);
         let changes = resolve_meeting(&mut meeting, model, &people, thresholds, Some(&roster))?;
         if meeting != before {
             save_and_index(tx, index, &mut meeting)?;
@@ -2273,7 +2276,7 @@ fn meeting_resolver_uses_only_independent_roster_evidence() {
         ],
         Vec::new(),
     );
-    let roster = m.roster_person_ids();
+    let roster = m.roster_person_ids(true);
     assert_eq!(roster, BTreeSet::from([pid(BIA)]));
     resolve_meeting(
         &mut m,
@@ -3852,7 +3855,7 @@ fn voice_matches_top_is_resolve_pick_with_and_without_roster() {
         Vec::new(),
     );
     let people = load_person_samples(&lib, MODEL).unwrap();
-    let roster = m.roster_person_ids();
+    let roster = m.roster_person_ids(true);
     assert_eq!(roster, BTreeSet::from([pid(BIA)]));
     let t = Thresholds {
         margin: Some(0.06),

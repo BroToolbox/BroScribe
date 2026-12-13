@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use broscribe_core::config::NotificationsSettings;
 use broscribe_ipc::{Call, Event, IpcError, NotificationRequest};
 use broscribe_platform::Notifier;
 use broscribe_platform::system::{
@@ -106,6 +107,27 @@ impl FallbackState {
         }
         self.dismissed.retain(|id| ids.contains(id.as_str()));
         stale
+    }
+    /// Updates retained pending and fallback notices whose content changed
+    /// in a daemon snapshot (for example, when meeting titles are hidden),
+    /// without posting a duplicate notification.
+    pub fn refresh(&mut self, requests: &[NotificationRequest]) -> bool {
+        let mut updated = false;
+        for request in requests {
+            if let Some(existing) = self.pending.get_mut(&request.id)
+                && existing != request
+            {
+                *existing = request.clone();
+                updated = true;
+            }
+            if let Some(existing) = self.fallbacks.get_mut(&request.id)
+                && existing != request
+            {
+                *existing = request.clone();
+                updated = true;
+            }
+        }
+        updated
     }
     pub fn dismiss_locally(&mut self, id: &str) -> bool {
         self.dismissed.insert(id.to_owned());
@@ -293,7 +315,8 @@ impl NotificationHost {
                     }
                     DaemonEvent::Received(Event::State(state)) => {
                         let stale = this.state.reconcile(&state.pending_notifications);
-                        let changed = !stale.is_empty();
+                        let refreshed = this.state.refresh(&state.pending_notifications);
+                        let changed = !stale.is_empty() || refreshed;
                         for id in stale {
                             this.deliveries.remove(&id);
                             if let Err(error) = this.notifier.withdraw(&id) {
@@ -492,6 +515,7 @@ impl NotificationHost {
                 cx,
             );
             let body = crate::i18n::t(crate::i18n::Key::NotifyUpdateAvailableBody, cx).into();
+            let settings = self.settings(cx);
             let delivery = self.submit(
                 NotificationRequest {
                     id: id.clone(),
@@ -500,6 +524,7 @@ impl NotificationHost {
                     actions: Vec::new(),
                     meeting_id: None,
                 },
+                &settings,
                 cx,
             );
             if delivery == NotificationDelivery::Delivered {
@@ -632,19 +657,42 @@ impl NotificationHost {
     }
 
     fn post_new(&mut self, request: NotificationRequest, cx: &mut Context<Self>) {
-        self.submit(request, cx);
+        let settings = self.settings(cx);
+        self.submit(request, &settings, cx);
     }
 
     /// A new generation for the same meeting and target replaces the previous
     /// result under its stable native ID.
     pub fn post_local(&mut self, request: NotificationRequest, cx: &mut Context<Self>) {
-        self.state.local.insert(request.id.clone());
         if request.id.starts_with("generation-") {
-            self.state.dismissed.remove(&request.id);
-            self.post_new(request, cx);
+            let settings = self.settings(cx);
+            self.post_generation(request, &settings, cx);
         } else {
+            self.state.local.insert(request.id.clone());
             self.post(request, cx);
         }
+    }
+
+    /// Posts a finished generation with the `[notifications]` switches it
+    /// was decided under; never reads `AppState`, which is mid-update when
+    /// the generation watcher calls it.
+    fn post_generation(
+        &mut self,
+        request: NotificationRequest,
+        settings: &NotificationsSettings,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.local.insert(request.id.clone());
+        self.state.dismissed.remove(&request.id);
+        self.submit(request, settings, cx);
+    }
+
+    /// The generation watcher's sink: posts through this host.
+    pub fn generation_sink(host: &Entity<Self>) -> crate::generation::NotificationSink {
+        let host = host.clone();
+        std::rc::Rc::new(move |request, settings, cx| {
+            host.update(cx, |host, cx| host.post_generation(request, settings, cx));
+        })
     }
 
     /// Reports a stale command when neither window can show the refusal.
@@ -762,9 +810,24 @@ impl NotificationHost {
             cx,
         );
     }
+    /// The saved `[notifications]` switches: the open app's copy, else the
+    /// profile's file, else the defaults.
+    fn settings(&self, cx: &App) -> NotificationsSettings {
+        self.app_state
+            .as_ref()
+            .and_then(gpui::WeakEntity::upgrade)
+            .map(|state| state.read(cx).config().notifications.clone())
+            .unwrap_or_else(|| {
+                broscribe_core::config::Config::load(&self.data_dir)
+                    .map(|config| config.notifications)
+                    .unwrap_or_default()
+            })
+    }
+
     fn submit(
         &mut self,
         request: NotificationRequest,
+        settings: &NotificationsSettings,
         cx: &mut Context<Self>,
     ) -> NotificationDelivery {
         self.delivery_serial += 1;
@@ -798,21 +861,28 @@ impl NotificationHost {
                     label: button.label.clone(),
                 })
                 .collect(),
+            sound: settings.sound,
         };
-        let callbacks = self.callbacks.clone();
-        let delivery = self
-            .notifier
-            .notify_actionable(
-                notification,
-                Arc::new(move |action| {
-                    let _ = callbacks.unbounded_send((Some(serial), action));
-                }),
-            )
-            .unwrap_or_else(|error| {
-                tracing::warn!(%error, "notification unavailable");
-                NotificationDelivery::Denied
-            });
         let ask = request.is_recording_prompt();
+        // With "A meeting app started a call" off, the ask skips the system
+        // notification and waits in the app and the menu bar as an
+        // undelivered one does; nothing answers it for the user.
+        let delivery = if ask && !settings.meeting_started_ask {
+            NotificationDelivery::Denied
+        } else {
+            let callbacks = self.callbacks.clone();
+            self.notifier
+                .notify_actionable(
+                    notification,
+                    Arc::new(move |action| {
+                        let _ = callbacks.unbounded_send((Some(serial), action));
+                    }),
+                )
+                .unwrap_or_else(|error| {
+                    tracing::warn!(%error, "notification unavailable");
+                    NotificationDelivery::Denied
+                })
+        };
         if self.state.delivered(request, delivery) || ask {
             self.changed(cx);
         }
@@ -1224,6 +1294,76 @@ mod tests {
         });
         cx.run_until_parked();
         assert!(host.read_with(cx, |host, _| host.has_fallback_ask()));
+    }
+
+    /// "A meeting app started a call" off keeps the ask reachable in the app
+    /// and the menu bar without a system notification; sound off posts the
+    /// others silently.
+    #[gpui::test]
+    fn quiet_asks_stay_in_the_app_and_sound_off_posts_silently(cx: &mut gpui::TestAppContext) {
+        struct NoCalls;
+        impl crate::daemon::Transport for NoCalls {
+            fn subscribe(&self) -> Result<Box<dyn crate::daemon::EventStream>, IpcError> {
+                unreachable!("detached client")
+            }
+            fn call(&self, _: Call) -> Result<serde_json::Value, IpcError> {
+                panic!("posting never calls the agent")
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        broscribe_core::config::Config::update(dir.path(), |config| {
+            config.notifications.meeting_started_ask = false;
+            config.notifications.sound = false;
+            Ok(())
+        })
+        .unwrap();
+        let notifier = broscribe_platform::fakes::FakeNotifier::default();
+        *notifier.delivery.lock().unwrap() = Some(NotificationDelivery::Delivered);
+        let (host, daemon) = cx.update(|cx| {
+            let daemon = DaemonClient::detached(Arc::new(NoCalls), cx);
+            let host = NotificationHost::attach(
+                daemon.clone(),
+                Box::new(notifier.clone()),
+                dir.path().into(),
+                cx,
+            );
+            (host, daemon)
+        });
+        let request = |id: &str, actions: &[&str]| NotificationRequest {
+            id: id.into(),
+            title: "Synthetic notice".into(),
+            body: "Synthetic body".into(),
+            meeting_id: None,
+            actions: actions
+                .iter()
+                .map(|id| broscribe_ipc::NotificationButton {
+                    id: (*id).into(),
+                    label: (*id).into(),
+                })
+                .collect(),
+        };
+        for notice in [
+            request("ask-synthetic", &["record", "ignore"]),
+            request("calendar-reminder-synthetic", &["record", "dismiss"]),
+        ] {
+            daemon.update(cx, |daemon, cx| {
+                daemon.received(Event::Notification(notice), cx)
+            });
+        }
+        cx.run_until_parked();
+        let posted = notifier.actions.lock().unwrap().clone();
+        assert_eq!(posted.len(), 1, "only the reminder reaches the system");
+        assert_eq!(posted[0].id, "calendar-reminder-synthetic");
+        assert!(!posted[0].sound);
+        host.read_with(cx, |host, _| {
+            assert!(host.has_fallback_ask());
+            let asks: Vec<_> = host.pending_asks().map(|ask| ask.id.as_str()).collect();
+            assert_eq!(
+                asks,
+                ["ask-synthetic"],
+                "a reminder is never a detection ask"
+            );
+        });
     }
 
     #[gpui::test]
@@ -1813,5 +1953,19 @@ mod tests {
         assert!(FallbackState::accepts(&ready, "open"));
         assert!(state.dismiss_locally(&ready.id));
         assert!(state.pending.is_empty());
+    }
+    #[test]
+    fn refresh_updates_retained_pending_and_fallback_notices_without_reposting() {
+        let mut state = FallbackState::default();
+        let mut shown = prompt();
+        shown.body = "Meeting app started “Synthetic sync”.".into();
+        assert!(state.delivered(shown.clone(), NotificationDelivery::Denied));
+        assert!(!state.refresh(std::slice::from_ref(&shown)));
+
+        let mut hidden = shown;
+        hidden.body = "A meeting app is using the microphone.".into();
+        assert!(state.refresh(std::slice::from_ref(&hidden)));
+        assert_eq!(state.pending[&hidden.id].body, hidden.body);
+        assert_eq!(state.fallbacks[&hidden.id].body, hidden.body);
     }
 }

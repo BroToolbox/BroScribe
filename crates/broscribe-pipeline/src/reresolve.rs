@@ -339,7 +339,13 @@ fn plan_meeting(
     let mut meeting = base.clone();
     crate::live_identity::recheck_meeting(lib, &mut meeting)?;
     let states = caption_replay::speaker_states(&meeting);
-    crate::finish::resolve_identities(&mut meeting, model, people, thresholds)?;
+    crate::finish::resolve_identities(
+        &mut meeting,
+        model,
+        people,
+        thresholds,
+        lib.invitees_for_suggestions(),
+    )?;
     let mut captions = CaptionWrites::default();
     if broscribe_core::cleanup::present_or_unknown(&dir.join("captions.jsonl")) {
         let mut stored;

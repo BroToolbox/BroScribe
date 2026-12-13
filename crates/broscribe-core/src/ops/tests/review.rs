@@ -729,6 +729,17 @@ fn short_review_classifies_before_grouping_and_counts_each_actionable_voice_once
     );
     assert_eq!(review_decision_count(&queue, 0, 0, false, 0), 5);
     assert_eq!(review_count(&lib, &config).unwrap(), 5);
+    // `automatic` (sid 5) already names a person (`needs_review = true`), so 4 voices need names.
+    assert_eq!(voices_needing_names(&lib, &config).unwrap(), 4);
+    let mut named_entry = queue.entries[0].clone();
+    named_entry.item.assignment = Assignment::Auto;
+    named_entry.item.person_id = Some(PersonId::parse("p-000001").unwrap());
+    let mixed = ReviewQueue {
+        entries: vec![named_entry],
+        groups: Ok(Vec::new()),
+    };
+    assert_eq!(naming_count(&mixed, false), 1);
+    assert_eq!(naming_count(&mixed, true), 0);
     config.set_review_min_speech_s(3.01).unwrap();
     let queue = configured_review_queue(&lib, &config).unwrap();
     assert_eq!(queue.entries.iter().filter(|row| row.too_short).count(), 4);
