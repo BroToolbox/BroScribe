@@ -563,6 +563,8 @@ fn apply_journal_issue_overlay(
     let meta = item.copy_meta.get_or_insert_with(ActivityCopyMeta::default);
     meta.daemon_managed_non_dismissible = true;
     item.expires_at = None;
+    item.needs_model = false;
+    item.missing_model_id = None;
     // Strip durable Dismiss from daemon-managed rows so neither UI buttons nor
     // stale Operation::Item(Dismiss) callbacks can dismiss them.
     item.actions.retain(|a| a.verb != ActivityVerb::Dismiss);
@@ -1411,6 +1413,10 @@ pub(super) fn rows_from(
                 &excluded_provisional_running_ranks,
                 any_running,
             );
+            let daemon_managed = item
+                .copy_meta
+                .as_ref()
+                .is_some_and(|meta| meta.daemon_managed_non_dismissible);
             Row {
                 cleanup_target_name: feed.cleanup_target_name(&item.id).map(str::to_owned),
                 item,
@@ -1419,7 +1425,7 @@ pub(super) fn rows_from(
                 announcement_detail,
                 announcement_failure_detail,
                 show_import: import.is_some(),
-                open_models: failure.is_some_and(|failure| failure.needs_model),
+                open_models: !daemon_managed && failure.is_some_and(|failure| failure.needs_model),
                 from_queue,
                 has_durable_dismiss,
                 tasks_ahead: ahead,
