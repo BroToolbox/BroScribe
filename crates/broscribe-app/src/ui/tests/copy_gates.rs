@@ -947,7 +947,11 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
     ),
     LocalizedScope::Items(
         "views/panel/mod.rs",
-        &["disk_alert_text_in", "stopped_summary_in"],
+        &[
+            "disk_alert_text_in",
+            "stopped_summary_in",
+            "library_blocked_text_in",
+        ],
     ),
     LocalizedScope::Items(
         "views/library/render.rs",

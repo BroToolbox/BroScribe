@@ -252,6 +252,12 @@
   "record.saving.couldnt_transcribe": "Impossible de transcrire",
   "record.saving.discarding_ellipsis": "Suppression…",
   "record.saving.failed": "Impossible d’enregistrer la capture",
+  "record.journal.library_unknown": "Cet enregistrement a été créé avant que BroScribe ne suive sa bibliothèque. Enregistrez-le dans cette bibliothèque ou supprimez l’enregistrement.",
+  "record.journal.library_mismatch": "Cet enregistrement appartient à une autre bibliothèque. Ouvrez cette bibliothèque pour le récupérer.",
+  "record.saving.other_attention": {
+    "one": "{total} autres enregistrements · {n} requiert votre attention",
+    "other": "{total} autres enregistrements · {n} requièrent votre attention"
+  },
   "record.saving.automatic": "Sauvegarde automatique",
   "record.saving.in_duration": "Sauvegarde dans {duration}",
   "record.sidebar.start": "Enregistrer",

@@ -252,6 +252,12 @@
   "record.saving.couldnt_transcribe": "Não foi possível transcrever",
   "record.saving.discarding_ellipsis": "Descartando…",
   "record.saving.failed": "Não foi possível salvar a gravação",
+  "record.journal.library_unknown": "Esta gravação foi feita antes de o BroScribe rastrear a biblioteca dela. Salve-a nesta biblioteca ou descarte a gravação.",
+  "record.journal.library_mismatch": "Esta gravação pertence a outra biblioteca. Abra essa biblioteca para recuperá-la.",
+  "record.saving.other_attention": {
+    "one": "{total} outras gravações · {n} precisa de atenção",
+    "other": "{total} outras gravações · {n} precisam de atenção"
+  },
   "record.saving.automatic": "Salvamento automático",
   "record.saving.in_duration": "Salvando em {duration}",
   "record.sidebar.start": "Gravar",

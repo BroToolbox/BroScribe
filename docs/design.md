@@ -338,7 +338,7 @@ default backoff when `scheduler` uses `DEFAULT_RETRY_BACKOFF`); `tasks_ahead`
 uses authoritative daemon `Queued { ahead }` when present and otherwise adjusts
 core runnable ranks against active workers without double-counting or
 undercounting (with an up-to-10 s `s.waiting` backoff note and brief
-`scheduler.rs` worker-finish reservation window before clearing `running`). OS
+`scheduler.rs:281→460` worker-finish reservation window before clearing `running`). OS
 failure notifications use concise cause sentences (including `"interrupted"`
 and `"consent required"`).
 On the Activity route (`ActivityController` / `ActivityPage`), rows are grouped
@@ -382,20 +382,27 @@ readers without progress-tick churn:
   sessions are deduplicated in one forward pass (`provisional_session_id`),
   while already-published meetings (`provisional_session_id == None`, such as
   meetings awaiting final verification) stay separately visible and openable.
-- **Today (`TodayActivitySnapshot` & Tier B `LibraryBlocked`):** Today uses
-  `ActivityFeed`'s off-UI `CachedLibraryAuthority` for display-time
-  authorization (retaining fresh action-time verification on Retry/Open),
-  carries `Recent.recording_session` from its existing meeting load (zero extra
-  I/O), and observes a progress-free `TodayActivitySnapshot` so cold-start
-  authoritative overrides (`LibraryBlocked`, Tier C auto-recovering,
-  `Discarding`, `!recording_remains` discard receipts) suppress stale indexed
-  `recent_failed` cards without hiding independent non-recording `REPROCESS_KIND`
-  failures on the same meeting or `Done` saves (trade-off: while a recording is
-  in Tier B/Tier C/`Discarding`, its indexed `recent_failed` row stays hidden on
-  Today until recovery resolves or fails). Both authorized and unauthorized
-  read-only fallback paths project combined and standalone Tier B
-  `journal_issues` as `Face::Attention` / `"Needs attention"` without automatic
-  retry wording, offering Recording controls only when authorized.
+- **Today (`TodayActivitySnapshot` & Tier B `LibraryBlocked`):** Today reads
+  display-time authorization via `ActivityFeed::daemon_activity().is_some()`
+  (populated only after off-UI `CachedLibraryAuthority` confirms a connected,
+  non-lagged daemon on the open library; Retry/Open still run fresh action-time
+  verification), consumes `TodayActivitySnapshot.pending_recordings` when
+  authorized (falling back read-only to `daemon.panel.stopped` + standalone Tier
+  B `journal_issues` when unauthorized, with coarse progress-free transcribing
+  copy on both paths), carries `Recent.recording_session` from its existing
+  meeting load (zero extra I/O), and observes the progress-free
+  `TodayActivitySnapshot` so cold-start authoritative overrides
+  (`LibraryBlocked`, Tier C auto-recovering, `Discarding`, `!recording_remains`
+  discard receipts) suppress stale indexed `recent_failed` cards without hiding
+  independent non-recording `REPROCESS_KIND` failures on the same meeting or
+  `Done` saves (trade-off: while a recording is in Tier B/Tier C/`Discarding`,
+  its indexed `recent_failed` row stays hidden on Today until recovery resolves
+  or fails). Both authorized and unauthorized paths project combined and
+  standalone Tier B `journal_issues` as `Face::Attention` / `"Needs attention"`
+  with localized Tier B guidance (never automatic-retry copy), offering
+  localized `"Recording controls"` only when authorized. Legacy non-migrated
+  Panel/Today detail strings (`Retrying` causes, `stop_reason_text`, and
+  `UNTITLED_MEETING`) remain English until their dedicated P7/Panel i18n phase.
 - **Recording controls & daemon handover notes:** `SaveFailure::LibraryBlocked`
   is checked before `Automatic` across Panel and Today (`save_failure`,
   `save_failure_text`, visors, `stopped_rows`, `saving_stack`, and `needs_tick`
@@ -684,6 +691,9 @@ The app's shared formatter handles displayed dates, lengths, positions, counts a
 | Named by you and Named automatically | Confirmed and Recognised automatically as naming states |
 | Action items | Actions as the name of the meeting tab |
 | Menu bar, notification area and system tray | Status icon in platform instructions |
+| Waiting, See activity | Interrupted or pending stopped recordings shown inline in `Now` on Meetings |
+| Starts next, Starts when N task(s) finish | Queued · next, Queued · N job(s) ahead |
+| Needs attention (Tier B library-blocked journal) | Retrying / tries again automatically on library-blocked journals |
 
 **Ellipses.** A command ends in "…" only when clicking it asks for something before anything happens: files or a folder (Import…, Add files…), a destination and format (Export…), a name, a person, a date or another choice in a picker (Name…, Add tag…, Change owner…, Merge into…), the options of a run (Options…, Regenerate…, Run…), a sign-in or a search (Sign in with Google…, Find…). A command that opens a window, page or screen (Settings, About BroScribe, Diagnostics, Open System Settings), asks only for confirmation (Delete meeting, Discard, Forget voice, Disconnect), edits in place (Rename) or acts at once (Check for updates, Duplicate) has none. The one exception is the macOS app menu's "Settings…" (⌘,), which every Mac app writes that way. Text for work in progress keeps its ellipsis ("Saving…", "Loading people…"), as every system writes it.
 

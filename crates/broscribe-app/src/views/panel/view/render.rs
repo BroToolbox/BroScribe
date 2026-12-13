@@ -750,13 +750,16 @@ impl RecordingPanel {
                     format!("{count} other recordings · {failed} couldn't transcribe"),
                 )
             } else if attention > 0 {
+                let locale = crate::i18n::locale(cx);
+                let total = count.to_string();
                 (
                     kit::Face::Attention,
-                    if attention == 1 {
-                        format!("{count} other recordings · 1 needs attention")
-                    } else {
-                        format!("{count} other recordings · {attention} need attention")
-                    },
+                    crate::i18n::fmt_plural_in(
+                        locale,
+                        crate::i18n::PluralKey::RecordSavingOtherAttention,
+                        attention as u64,
+                        &[("total", &total)],
+                    ),
                 )
             } else {
                 (
@@ -3512,7 +3515,7 @@ impl RecordingPanel {
                     row = row.child(kit::status_line(
                         id,
                         kit::StatusKind::Attention,
-                        save_failure_text(failure, error.as_deref()),
+                        save_failure_text_in(failure, error.as_deref(), locale),
                         cx,
                     ));
                 }

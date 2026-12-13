@@ -263,6 +263,12 @@
   "record.saving.couldnt_transcribe": "Couldn't transcribe",
   "record.saving.discarding_ellipsis": "Discarding…",
   "record.saving.failed": "Couldn't save recording",
+  "record.journal.library_unknown": "This recording was made before BroScribe tracked its library. Save it in this library or discard the recording.",
+  "record.journal.library_mismatch": "This recording belongs to another library. Open that library to recover it.",
+  "record.saving.other_attention": {
+    "one": "{total} other recordings · {n} needs attention",
+    "other": "{total} other recordings · {n} need attention"
+  },
   "record.saving.automatic": "Saving automatically",
   "record.saving.in_duration": "Saving in {duration}",
   "record.sidebar.start": "Record",

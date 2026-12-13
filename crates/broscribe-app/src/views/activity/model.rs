@@ -1266,6 +1266,7 @@ pub(crate) enum PendingPhase {
     },
     Failed {
         retryable: bool,
+        save_failed: bool,
         cause: Option<String>,
         missing_model_id: Option<String>,
     },
@@ -1438,6 +1439,9 @@ fn project_pending_recordings(
                 .collect()
         })
         .unwrap_or_default();
+    // `daemon_activity()` is already cleared on Disconnected, Event::Lagged,
+    // startup_pending, and canonical library mismatch, so `daemon.is_some()` is
+    // the single display-time authorization predicate.
     let actions_authorized = daemon.is_some();
 
     let mut rows = Vec::new();
@@ -1490,6 +1494,7 @@ fn project_pending_recordings(
             if issue.corrupt {
                 PendingPhase::Failed {
                     retryable: false,
+                    save_failed: true,
                     cause: Some(save_failure_text(SaveFailure::Repair, None)),
                     missing_model_id: None,
                 }
@@ -1543,6 +1548,10 @@ fn project_pending_recordings(
                     let retryable = item.actions.iter().any(|a| a.verb == ActivityVerb::Retry)
                         || stopped
                             .is_some_and(|s| matches!(s.phase, StoppedSessionPhase::Failed { .. }));
+                    let save_failed = item.label == broscribe_core::activity::FINAL_SAVE_FAILED
+                        || conflict_paths.is_some()
+                        || broscribe_core::activity::final_save_recovery(stopped_error).is_some()
+                        || recording_words::recording_save_conflict(stopped_error).is_some();
                     let cause = if !item.progress.words.is_empty() {
                         Some(item.progress.words.clone())
                     } else if stopped_error.is_some() {
@@ -1552,6 +1561,7 @@ fn project_pending_recordings(
                     };
                     PendingPhase::Failed {
                         retryable,
+                        save_failed,
                         cause,
                         missing_model_id: item.missing_model_id.clone(),
                     }
@@ -1669,6 +1679,9 @@ pub(crate) fn today_activity_snapshot(state: &AppState, cx: &App) -> TodayActivi
             .filter(|issue| issue.corrupt)
             .map(|issue| issue.session_id.as_str())
             .collect();
+        // Every non-corrupt `JournalIssue` classifies into either Tier B
+        // (`journal_library_issue().is_some()`) or Tier C (transient auto-retry);
+        // both suppress stale failure cards even before the initial queue read.
         for issue in &daemon.journal_issues {
             if !issue.corrupt {
                 suppressed_recording_sessions.insert(issue.session_id.clone());

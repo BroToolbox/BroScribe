@@ -234,6 +234,7 @@ impl WaitingSnapshot {
                     }
                     Some(SaveFailure::Repair) => PendingPhase::Failed {
                         retryable: false,
+                        save_failed: true,
                         cause: Some(save_failure_text(SaveFailure::Repair, error)),
                         missing_model_id: None,
                     },
@@ -243,6 +244,9 @@ impl WaitingSnapshot {
                     },
                     Some(SaveFailure::Manual) => PendingPhase::Failed {
                         retryable: true,
+                        save_failed: conflict_paths.is_some()
+                            || broscribe_core::activity::final_save_recovery(error).is_some()
+                            || recording_words::recording_save_conflict(error).is_some(),
                         cause: Some(save_failure_text(SaveFailure::Manual, error)),
                         missing_model_id: error
                             .and_then(broscribe_core::activity::model_missing_id)
@@ -796,7 +800,7 @@ impl LibraryView {
         let mut subscriptions = vec![
             cx.observe_in(&state, window, |this, _, window, cx| {
                 let waiting_for_list = !this.has_meetings() && this.view_focus.is_focused(window);
-                this.sync_with_window(Some(window), cx);
+                this.sync_with_window(Some(window), None, cx);
                 if waiting_for_list && this.has_meetings() && this.view_focus.is_focused(window) {
                     this.focus_list(window, cx);
                 }
@@ -848,7 +852,7 @@ impl LibraryView {
         ];
         if let Some(daemon) = state.read(cx).daemon().cloned() {
             subscriptions.push(cx.observe_in(&daemon, window, |this, _, window, cx| {
-                this.sync_with_window(Some(window), cx);
+                this.sync_with_window(Some(window), None, cx);
             }));
         }
         let mut view = Self {
@@ -919,7 +923,7 @@ impl LibraryView {
         if view.state.read(cx).search().generation() == 0 {
             view.search_now(cx);
         }
-        view.sync_with_window(Some(window), cx);
+        view.sync_with_window(Some(window), None, cx);
         view.check_transcription_models(cx);
         view
     }
@@ -1110,10 +1114,10 @@ impl LibraryView {
         self.scroll.base_handle()
     }
 
-    pub(crate) fn list_focus(&self) -> FocusHandle {
+    pub(crate) fn list_focus(&self, cx: &App) -> FocusHandle {
         if self.has_meetings() {
             self.focus.clone()
-        } else if !self.waiting.rows.is_empty() {
+        } else if !self.visible_waiting(cx).is_empty() {
             self.waiting_focus.clone()
         } else {
             self.view_focus.clone()
@@ -1149,7 +1153,7 @@ impl LibraryView {
         if let Some(row) = self.selected {
             self.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
         }
-        self.list_focus().focus(window, cx);
+        self.list_focus(cx).focus(window, cx);
     }
 
     pub fn apps(&self) -> &[String] {
@@ -1310,19 +1314,25 @@ impl LibraryView {
 
     /// Value-comparing observer for the Activity feed (K42): ignores progress
     /// ticks and repaints Meetings only when the progress-free `WaitingSnapshot`
-    /// actually changes.
+    /// actually changes. Passes the already-computed snapshot into
+    /// `sync_with_window` so it is never computed twice.
     fn sync_waiting(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
         let next = WaitingSnapshot::from_state(self.state.read(cx), cx);
         if next == self.waiting {
             return;
         }
-        self.sync_with_window(window, cx);
+        self.sync_with_window(window, Some(next), cx);
     }
 
     /// Follows the state: rebuilds rows when the results changed (keeping
     /// the selected meeting where it is still listed), reloads the app list
     /// when meetings changed, and repaints only when what it shows changed.
-    fn sync_with_window(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+    fn sync_with_window(
+        &mut self,
+        window: Option<&mut Window>,
+        precomputed_waiting: Option<WaitingSnapshot>,
+        cx: &mut Context<Self>,
+    ) {
         let state = self.state.read(cx);
         let revisions = (
             state.meetings_revision(),
@@ -1335,7 +1345,7 @@ impl LibraryView {
         let now = daemon
             .filter(|daemon| daemon.connected && !daemon.agent_library().elsewhere())
             .and_then(|daemon| NowRow::from_panel(&daemon.panel));
-        let waiting = WaitingSnapshot::from_state(state, cx);
+        let waiting = precomputed_waiting.unwrap_or_else(|| WaitingSnapshot::from_state(state, cx));
         let waiting_changed = waiting != self.waiting;
         let now_changed = now != self.now || connected != self.daemon_connected;
         let (revision, loading, error, transcript_error, more) = (
@@ -1421,10 +1431,15 @@ impl LibraryView {
                             .position(|row| matches!(row, LibraryRow::Meeting(_)))
                     })?
                 });
-            self.selected_id = self.selected.and_then(|row| match self.rows.get(row) {
-                Some(LibraryRow::Meeting(i)) => hits.get(*i).map(|hit| hit.meeting_id.clone()),
-                _ => None,
-            });
+            // Only rewrite `selected_id` when NowRow was selected and vanished:
+            // preserving `selected_id` across ordinary rebuilds lets
+            // `restore_place` find a meeting once its page loads.
+            if now_selected && !same_session {
+                self.selected_id = self.selected.and_then(|row| match self.rows.get(row) {
+                    Some(LibraryRow::Meeting(i)) => hits.get(*i).map(|hit| hit.meeting_id.clone()),
+                    _ => None,
+                });
+            }
         }
         if loading == Some(Load::Search) && search.results().is_empty() {
             if self.initial_load.is_none() && !self.show_loading {
@@ -1462,7 +1477,7 @@ impl LibraryView {
             && let Some(window) = window
             && self.focus.contains_focused(window, cx)
         {
-            if !self.waiting.rows.is_empty() {
+            if !self.visible_waiting(cx).is_empty() {
                 self.waiting_focus.focus(window, cx);
             } else {
                 self.view_focus.focus(window, cx);
@@ -4906,6 +4921,130 @@ mod tests {
         visual.run_until_parked();
         view.read_with(visual, |view, _| {
             assert_eq!(view.selected_meeting(), Some(&published_id));
+        });
+    }
+
+    #[gpui::test]
+    fn p3c_meetings_restore_place_survives_waiting_rebuild_and_filtered_focus_never_targets_unmounted_waiting(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use broscribe_core::schema::{Meeting, ProcessingStatus, Source};
+        use broscribe_ipc::{RecordingState, StoppedRecording, StoppedRecordingState};
+        use std::sync::Arc;
+
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let lib = broscribe_core::Library::open(dir.path().join("library")).unwrap();
+        let now = chrono::Utc::now().fixed_offset();
+        let mut meeting = Meeting::new(MeetingId::random(), Source::Import, now);
+        meeting.title = Some("Page one meeting".into());
+        meeting.processing.status = ProcessingStatus::Done;
+        let page2_id = MeetingId::random();
+        broscribe_core::ops::with_index(&lib, |tx, index| {
+            tx.create_meeting_dir(&meeting)?;
+            tx.save_meeting(&meeting)?;
+            index.upsert_meeting(tx, &meeting)
+        })
+        .unwrap();
+
+        let state = cx.new(|cx| {
+            AppState::new(
+                crate::test_support::app_init(
+                    broscribe_platform::resolve_paths(&broscribe_platform::fakes::FakePaths::new(
+                        dir.path(),
+                    ))
+                    .unwrap(),
+                    broscribe_core::config::Config::default(),
+                    lib.clone(),
+                    dir.path().join("no-cli"),
+                ),
+                cx,
+            )
+        });
+        let daemon = cx.update(|cx| {
+            crate::daemon::DaemonClient::detached(
+                Arc::new(crate::daemon::SocketTransport::new(
+                    dir.path().to_path_buf(),
+                )),
+                cx,
+            )
+        });
+        state.update(cx, |state, cx| state.attach_daemon(daemon.clone(), cx));
+        daemon.update(cx, |daemon, _| {
+            daemon.connected = true;
+        });
+
+        let (view, visual) =
+            cx.add_window_view(|window, cx| LibraryView::new(state.clone(), window, cx));
+        visual.run_until_parked();
+
+        // 1. Opus H1: restore_place with a selected meeting not yet on page 1
+        //    must keep `selected_id` across a Waiting rebuild!
+        let mut place = view.read_with(visual, |v, cx| v.place(cx));
+        place.selected = Some(page2_id.clone());
+        view.update_in(visual, |v, window, cx| v.restore_place(place, window, cx));
+        daemon.update(visual, |daemon, cx| {
+            daemon.panel.stopped.push(StoppedRecording {
+                session_id: "s-normal-waiting".into(),
+                title: Some("Normal waiting call".into()),
+                tags: vec![],
+                stopped_at: chrono::Utc::now(),
+                stop_reason: None,
+                frozen_journal_folder: None,
+                state: StoppedRecordingState::Queued { ahead: 0 },
+            });
+            cx.notify();
+        });
+        visual.run_until_parked();
+        view.read_with(visual, |v, _| {
+            assert_eq!(
+                v.selected_meeting(),
+                Some(&page2_id),
+                "ordinary Waiting rebuild must not clobber restored page-2 selected_id"
+            );
+        });
+
+        // 2. Astra M3 / Opus M2: when filters hide ALL non-warning waiting rows
+        //    and the last NowRow vanishes while ListBox holds focus, focus hands
+        //    off to view_focus (NOT unmounted waiting_focus!), and list_focus(cx)
+        //    returns view_focus.
+        view.update(visual, |v, cx| {
+            v.filters.has_summary = Some(true);
+            v.search_now(cx);
+        });
+        daemon.update(visual, |daemon, cx| {
+            let active: RecordingState = serde_json::from_value(serde_json::json!({
+                "session_id": "s-live-filtered",
+                "status": "recording",
+                "started_at": now,
+                "elapsed_s": 5.0,
+                "app": "zoom",
+                "title": "Filtered live call",
+                "health": {"tracks": []}
+            }))
+            .unwrap();
+            daemon.panel.recording = Some(active);
+            cx.notify();
+        });
+        visual.run_until_parked();
+        view.update_in(visual, |v, window, cx| {
+            v.select(Some(1), cx);
+            v.focus.focus(window, cx);
+            assert!(v.focus.is_focused(window));
+        });
+        daemon.update(visual, |daemon, cx| {
+            daemon.panel.recording = None;
+            cx.notify();
+        });
+        visual.run_until_parked();
+        view.update_in(visual, |v, window, cx| {
+            assert!(v.rows.is_empty());
+            assert!(v.visible_waiting(cx).is_empty());
+            assert!(
+                v.view_focus.is_focused(window),
+                "filtered-out Waiting must not steal focus to an unmounted handle"
+            );
+            assert_eq!(v.list_focus(cx), v.view_focus);
         });
     }
 }

@@ -1760,4 +1760,299 @@ mod cases {
             tree.find(&format!("today-failed-open-{meeting_id}"));
         });
     }
+
+    #[gpui::test]
+    fn p3c_today_authorized_uses_reconciled_pending_recordings_and_ignores_stopped_fraction_ticks(
+        cx: &mut TestAppContext,
+    ) {
+        use broscribe_core::activity::{
+            ActivityCopyMeta, ActivityItem, ActivityKind, ActivityProgress, ActivityState,
+        };
+        use broscribe_core::queue::RECORD_FINAL_KIND;
+        use broscribe_ipc::{DaemonState, StoppedRecording, StoppedRecordingState};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(cx, dir.path());
+        let now = Utc::now();
+        let agent = Arc::new(TestAgent {
+            agenda: UpcomingCalendar {
+                read_at: now,
+                sources: vec![],
+                events: vec![],
+            },
+            calls: Mutex::default(),
+        });
+        let daemon = cx.update(|cx| DaemonClient::detached(agent.clone(), cx));
+        state.update(cx, |state, cx| state.attach_daemon(daemon.clone(), cx));
+        daemon.update(cx, |daemon, _| {
+            daemon.connected = true;
+        });
+        let (view, visual) = cx.add_window_view(|window, cx| {
+            let mut view = TodayView::new(state.clone(), cx);
+            view.set_active(true, window, cx);
+            view
+        });
+        let open_root = state.read_with(visual, |state, _| {
+            state.library().root().canonicalize().unwrap()
+        });
+        let activity = state.read_with(visual, |s, _| s.activity().clone());
+
+        // 1. Authorized Today shows a queue-only pending recording (absent from
+        //    daemon.panel.stopped) AND hides a daemon stopped row superseded by
+        //    an authoritative cleanup-session:<sid> row!
+        let mut report: DaemonState = serde_json::from_value(json!({
+            "pid": 123,
+            "version": "synthetic",
+            "protocol": broscribe_ipc::PROTOCOL_VERSION,
+            "library": open_root,
+            "recording": null,
+            "jobs": { "running": null, "waiting": 0, "deferred": 0 },
+            "preview": { "state": "off" }
+        }))
+        .unwrap();
+        report.stopped.push(StoppedRecording {
+            session_id: "s-superseded".into(),
+            title: Some("Superseded call".into()),
+            tags: vec![],
+            stopped_at: now,
+            stop_reason: None,
+            frozen_journal_folder: None,
+            state: StoppedRecordingState::Queued { ahead: 0 },
+        });
+        report.stopped.push(StoppedRecording {
+            session_id: "s-running".into(),
+            title: Some("Transcribing call".into()),
+            tags: vec![],
+            stopped_at: now,
+            stop_reason: None,
+            frozen_journal_folder: None,
+            state: StoppedRecordingState::Running {
+                fraction: Some(0.15),
+            },
+        });
+        activity.update(visual, |feed, cx| {
+            feed.set_local_items(
+                "p3c-today-reconciled",
+                vec![
+                    ActivityItem {
+                        id: "record-final:s-queue-only".into(),
+                        kind: ActivityKind::Transcription,
+                        label: "Saving · Queue-only call".into(),
+                        meeting: None,
+                        target: Some("Queue-only call".into()),
+                        state: ActivityState::Queued,
+                        confirmation: None,
+                        progress: ActivityProgress {
+                            fraction: None,
+                            words: String::new(),
+                        },
+                        started_at: now.fixed_offset(),
+                        failure_attempt: None,
+                        needs_model: false,
+                        holds_only_copy: false,
+                        actions: vec![],
+                        expires_at: None,
+                        related_meetings: vec![],
+                        import_path: None,
+                        session_id: Some("s-queue-only".into()),
+                        missing_model_id: None,
+                        copy_meta: Some(ActivityCopyMeta {
+                            job_kind: Some(RECORD_FINAL_KIND.into()),
+                            ..Default::default()
+                        }),
+                    },
+                    ActivityItem {
+                        id: "cleanup-session:s-superseded".into(),
+                        kind: ActivityKind::Other,
+                        label: "Discarding".into(),
+                        meeting: None,
+                        target: Some("Superseded call".into()),
+                        state: ActivityState::Running,
+                        confirmation: None,
+                        progress: ActivityProgress {
+                            fraction: None,
+                            words: String::new(),
+                        },
+                        started_at: now.fixed_offset(),
+                        failure_attempt: None,
+                        needs_model: false,
+                        holds_only_copy: false,
+                        actions: vec![],
+                        expires_at: None,
+                        related_meetings: vec![],
+                        import_path: None,
+                        session_id: Some("s-superseded".into()),
+                        missing_model_id: None,
+                        copy_meta: None,
+                    },
+                ],
+                cx,
+            );
+        });
+        daemon.update(visual, |daemon, cx| {
+            daemon.received(Event::State(Box::new(report.clone())), cx);
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            let (_, queue_only_text) = tree.read(tree.find("today-saving-visor-s-queue-only"));
+            assert!(
+                queue_only_text.contains("Queue-only call"),
+                "{queue_only_text}"
+            );
+            assert!(
+                tree.all("today-saving-visor-s-superseded").is_empty(),
+                "cleanup-superseded session must not stay visible on Today"
+            );
+            let (_, running_text) = tree.read(tree.find("today-saving-visor-s-running"));
+            assert!(
+                running_text.contains("Transcribing…") && !running_text.contains('%'),
+                "Today transcribing visor must stay coarse/progress-free: {running_text}"
+            );
+        });
+
+        // 2. Daemon stopped-recording fraction ticks emit ZERO Today repaints!
+        let notify_count = Arc::new(AtomicUsize::new(0));
+        let counter = notify_count.clone();
+        let _sub = visual.update(|_, cx| {
+            cx.observe(&view, move |_, _| {
+                counter.fetch_add(1, Ordering::SeqCst);
+            })
+        });
+        let baseline = notify_count.load(Ordering::SeqCst);
+        for pct in [0.35, 0.65, 0.90] {
+            let mut tick = report.clone();
+            tick.stopped[1].state = StoppedRecordingState::Running {
+                fraction: Some(pct),
+            };
+            daemon.update(visual, |daemon, cx| {
+                daemon.received(Event::State(Box::new(tick)), cx);
+            });
+            visual.run_until_parked();
+        }
+        assert_eq!(
+            notify_count.load(Ordering::SeqCst),
+            baseline,
+            "daemon stopped-recording fraction ticks must cause ZERO Today repaints"
+        );
+    }
+
+    #[gpui::test]
+    fn p3c_today_true_cold_start_never_flashes_stale_failed_card_before_initial_queue_read(
+        cx: &mut TestAppContext,
+    ) {
+        use broscribe_core::schema::{Meeting, ProcessingStatus, Source};
+        use broscribe_ipc::recording_words::JOURNAL_LIBRARY_UNKNOWN;
+        use broscribe_ipc::{DaemonState, JournalIssue, StoppedRecording, StoppedRecordingState};
+
+        cx.update(crate::ui::theme::init);
+        for override_kind in ["library_blocked", "tier_c", "discarding"] {
+            let dir = tempfile::tempdir().unwrap();
+            let lib = Library::open(dir.path().join("library")).unwrap();
+            let now = Utc::now();
+            let session = format!("sess-cold-{override_kind}");
+            let mut meeting =
+                Meeting::new(MeetingId::random(), Source::Recording, now.fixed_offset());
+            meeting.title = Some("Cold start meeting".into());
+            meeting.source_id = Some(format!("recording:{session}"));
+            meeting.processing.status = ProcessingStatus::Failed;
+            let meeting_id = meeting.id.clone();
+            broscribe_core::ops::with_index(&lib, |tx, index| {
+                tx.create_meeting_dir(&meeting)?;
+                tx.save_meeting(&meeting)?;
+                index.upsert_meeting(tx, &meeting)
+            })
+            .unwrap();
+
+            let state = state(cx, dir.path());
+            let open_root = state.read_with(cx, |s, _| s.library().root().canonicalize().unwrap());
+            let mut report: DaemonState = serde_json::from_value(json!({
+                "pid": 123,
+                "version": "synthetic",
+                "protocol": broscribe_ipc::PROTOCOL_VERSION,
+                "library": open_root,
+                "recording": null,
+                "jobs": { "running": null, "waiting": 0, "deferred": 0 },
+                "preview": { "state": "off" }
+            }))
+            .unwrap();
+            match override_kind {
+                "library_blocked" => {
+                    report.journal_issues.push(JournalIssue {
+                        session_id: session.clone(),
+                        code: JOURNAL_LIBRARY_UNKNOWN.into(),
+                        corrupt: false,
+                    });
+                }
+                "tier_c" => {
+                    report.stopped.push(StoppedRecording {
+                        session_id: session.clone(),
+                        title: Some("Cold start meeting".into()),
+                        tags: vec![],
+                        stopped_at: now,
+                        stop_reason: None,
+                        frozen_journal_folder: None,
+                        state: StoppedRecordingState::Retrying {
+                            attempts: 1,
+                            retry_in_s: 30,
+                            error: Some("io".into()),
+                        },
+                    });
+                }
+                "discarding" => {
+                    report.stopped.push(StoppedRecording {
+                        session_id: session.clone(),
+                        title: Some("Cold start meeting".into()),
+                        tags: vec![],
+                        stopped_at: now,
+                        stop_reason: None,
+                        frozen_journal_folder: None,
+                        state: StoppedRecordingState::Discarding {
+                            inspection_error: None,
+                        },
+                    });
+                }
+                _ => unreachable!(),
+            }
+            // Authorize the daemon snapshot BEFORE mounting TodayView while keeping
+            // the Activity queue snapshot explicitly Unloaded (true cold start!).
+            let activity = state.read_with(cx, |s, _| s.activity().clone());
+            activity.update(cx, |feed, cx| {
+                feed.authorize_daemon_for_tests(
+                    crate::jobs::activity::DaemonActivitySnapshot::from_state(&report),
+                    cx,
+                );
+                feed.set_queue_snapshot_state_for_tests(
+                    crate::jobs::activity::QueueSnapshotState::Unloaded,
+                    cx,
+                );
+            });
+
+            // Mount a brand-new TodayView and let ONLY Today's index read run
+            // while queue_snapshot_state remains Unloaded.
+            let (_view, visual) = cx.add_window_view(|window, cx| {
+                let mut view = TodayView::new(state.clone(), cx);
+                view.set_active(true, window, cx);
+                view
+            });
+            visual.run_until_parked();
+            assert_eq!(
+                activity.read_with(visual, |f, _| f.queue_snapshot_state().clone()),
+                crate::jobs::activity::QueueSnapshotState::Unloaded,
+                "queue must still be Unloaded during first-frame cold-start check"
+            );
+            // Inspect the VERY FIRST rendered frame after Today's index read finishes:
+            // Recent shows the meeting, and Needs you MUST NOT flash a stale red card!
+            visual.update(|window, cx| {
+                let tree = a11y_tree::draw_and_read(window, cx);
+                assert!(
+                    tree.all(&format!("today-failed-open-{meeting_id}"))
+                        .is_empty(),
+                    "first cold-start frame flashed stale failed card for {override_kind}"
+                );
+            });
+        }
+    }
 }

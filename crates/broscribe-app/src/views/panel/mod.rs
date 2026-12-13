@@ -1691,11 +1691,27 @@ fn stopped_cause(error: Option<&str>) -> Option<Cow<'static, str>> {
     broscribe_ipc::recording_words::transcription_cause(error).map(Cow::Borrowed)
 }
 
+/// Localized Tier B guidance for a recording journal blocked by library
+/// ownership (`unknown == true` for a legacy journal; `false` for another
+/// library's journal). Never implies automatic retries.
+pub fn library_blocked_text_in(unknown: bool, locale: crate::i18n::Locale) -> &'static str {
+    let key = if unknown {
+        crate::i18n::Key::RecordJournalLibraryUnknown
+    } else {
+        crate::i18n::Key::RecordJournalLibraryMismatch
+    };
+    crate::i18n::t_in(locale, key)
+}
+
 /// The line of a stopped recording that couldn't be saved: "Couldn't save
 /// the recording. <Cause>. <What happens next>.", the cause from
 /// [`stopped_cause`] (left out when unknown), never a code. It changes only
 /// with the attempt or the cause, never on countdown ticks (ACC-18).
-pub fn save_failure_text(failure: SaveFailure, error: Option<&str>) -> String {
+pub fn save_failure_text_in(
+    failure: SaveFailure,
+    error: Option<&str>,
+    locale: crate::i18n::Locale,
+) -> String {
     if !matches!(
         failure,
         SaveFailure::Repair | SaveFailure::LibraryBlocked { .. }
@@ -1727,16 +1743,14 @@ pub fn save_failure_text(failure: SaveFailure, error: Option<&str>) -> String {
              recording.",
         ),
         SaveFailure::LibraryBlocked { unknown } => {
-            let code = if unknown {
-                broscribe_ipc::recording_words::JOURNAL_LIBRARY_UNKNOWN
-            } else {
-                broscribe_ipc::recording_words::JOURNAL_LIBRARY_MISMATCH
-            };
-            broscribe_ipc::recording_words::journal_library_issue(code)
-                .unwrap_or_default()
-                .to_owned()
+            library_blocked_text_in(unknown, locale).to_owned()
         }
     }
+}
+
+/// English variant of [`save_failure_text_in`].
+pub fn save_failure_text(failure: SaveFailure, error: Option<&str>) -> String {
+    save_failure_text_in(failure, error, crate::i18n::Locale::EnUs)
 }
 
 /// Localized summary of what a stopped, unsaved recording is doing (RT24):

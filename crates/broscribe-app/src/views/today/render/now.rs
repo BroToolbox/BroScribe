@@ -195,7 +195,10 @@ impl TodayView {
                     Some(
                         visor_action(
                             format!("today-controls-{id}"),
-                            "Recording controls",
+                            crate::i18n::t_in(
+                                crate::i18n::locale(cx),
+                                crate::i18n::Key::LibraryWaitingControls,
+                            ),
                             false,
                             cx,
                             |_, window, cx| {

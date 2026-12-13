@@ -75,9 +75,12 @@ impl Capture {
         daemon: &DaemonClient,
         agent: &AgentStartStatus,
         authorized: bool,
+        pending_recordings: Option<&[crate::views::activity::PendingRecordingRow]>,
         local_worker_job_running: bool,
         locale: crate::i18n::Locale,
     ) -> Self {
+        use crate::i18n::{self, Key, PluralKey};
+        use crate::views::activity::PendingPhase;
         use SavingPhase as Phase;
         use broscribe_ipc::StoppedRecordingState;
         use broscribe_ipc::recording_words::{JOURNAL_LIBRARY_UNKNOWN, journal_library_issue};
@@ -89,119 +92,203 @@ impl Capture {
             status: recording.status,
             auto_stop: recording.auto_stop.clone(),
         });
-        let issues_by_session: HashMap<&str, &broscribe_ipc::JournalIssue> = model
-            .journal_issues
-            .iter()
-            .map(|issue| (issue.session_id.as_str(), issue))
-            .collect();
-        let job_running = model.job_running || (authorized && local_worker_job_running);
-        let capture_active = model.recording.is_some();
-        let mut covered_sessions: HashSet<&str> = HashSet::new();
-        let mut saving: Vec<_> = model
-            .stopped
-            .iter()
-            .filter_map(|recording| {
-                covered_sessions.insert(recording.session_id.as_str());
-                let issue = issues_by_session
-                    .get(recording.session_id.as_str())
-                    .copied();
-                let (phase, detail, conflict_paths) =
-                    match panel::save_failure(&recording.state, issue) {
-                        Some(failure) => {
-                            let error = match &recording.state {
-                                StoppedRecordingState::Failed { error }
-                                | StoppedRecordingState::Retrying { error, .. } => error.as_deref(),
-                                _ => None,
+        let mut saving: Vec<Saving> = if authorized && let Some(rows) = pending_recordings {
+            // Authorized path consumes the shared 7-tier reconciled
+            // `PendingRecordingRow` projection directly (zero `fraction` churn,
+            // includes queue-only pending recordings, and excludes daemon rows
+            // superseded by cleanup/Done).
+            rows.iter()
+                .filter_map(|row| {
+                    let (phase, status, detail, conflict_paths) = match &row.phase {
+                        PendingPhase::Queued { tasks_ahead } => {
+                            let status = match tasks_ahead {
+                                Some(0) => i18n::t_in(locale, Key::ActivityQueuedNext).to_owned(),
+                                Some(n) => i18n::plural_in(
+                                    locale,
+                                    PluralKey::ActivityQueuedAhead,
+                                    *n as u64,
+                                ),
+                                None => i18n::t_in(locale, Key::RecordSavingQueued).to_owned(),
                             };
-                            let phase = match failure {
-                                panel::SaveFailure::Automatic { .. } => Phase::Retrying,
-                                panel::SaveFailure::Manual => Phase::Failed { retry: true },
-                                panel::SaveFailure::Repair => Phase::Failed { retry: false },
-                                panel::SaveFailure::LibraryBlocked { unknown } => {
-                                    Phase::LibraryBlocked { unknown }
-                                }
-                            };
-                            (
-                                phase,
-                                Some(panel::save_failure_text(failure, error)),
-                                panel::conflicting_folders(error).map(str::to_owned),
-                            )
+                            (Phase::Queued, status, None, None)
                         }
-                        None => (
-                            match recording.state {
-                                StoppedRecordingState::Queued { .. } => Phase::Queued,
-                                StoppedRecordingState::Running { .. } => Phase::Transcribing,
-                                StoppedRecordingState::Retrying {
-                                    attempts: 0,
-                                    error: None,
-                                    ..
-                                } => Phase::Queued,
-                                _ => return None,
-                            },
+                        PendingPhase::Transcribing => (
+                            Phase::Transcribing,
+                            i18n::t_in(locale, Key::RecordSavingTranscribingEllipsis).to_owned(),
                             None,
                             None,
                         ),
+                        PendingPhase::Retrying {
+                            cause,
+                            conflict_paths,
+                        } => (
+                            Phase::Retrying,
+                            "Retrying".into(),
+                            cause.clone(),
+                            conflict_paths.clone(),
+                        ),
+                        PendingPhase::LibraryBlocked { unknown } => (
+                            Phase::LibraryBlocked { unknown: *unknown },
+                            i18n::t_in(locale, Key::ActivityBadgeAttention).to_owned(),
+                            Some(panel::library_blocked_text_in(*unknown, locale).to_owned()),
+                            None,
+                        ),
+                        PendingPhase::Failed {
+                            retryable,
+                            save_failed,
+                            cause,
+                            ..
+                        } => {
+                            let status = if *save_failed {
+                                if *retryable {
+                                    broscribe_ipc::recording_words::RECORDING_SAVE_FAILED.into()
+                                } else {
+                                    "Couldn’t save recording".into()
+                                }
+                            } else if *retryable {
+                                i18n::t_in(locale, Key::RecordSavingCouldntTranscribe).to_owned()
+                            } else {
+                                "Couldn’t save recording".into()
+                            };
+                            (
+                                Phase::Failed { retry: *retryable },
+                                status,
+                                cause.clone(),
+                                row.conflict_paths.clone(),
+                            )
+                        }
+                        PendingPhase::Discarding { .. } => return None,
                     };
-                let status = match phase {
-                    Phase::Retrying => "Retrying".into(),
-                    Phase::LibraryBlocked { .. } => {
-                        crate::i18n::t_in(locale, crate::i18n::Key::ActivityBadgeAttention)
-                            .to_owned()
-                    }
-                    Phase::Failed { retry: true } => panel::stopped_summary_in(
-                        &recording.state,
-                        job_running,
-                        capture_active,
-                        locale,
-                    ),
-                    Phase::Failed { retry: false } => "Couldn’t save recording".into(),
-                    _ => panel::stopped_summary_in(
-                        &recording.state,
-                        job_running,
-                        capture_active,
-                        locale,
-                    ),
-                };
-                Some(Saving {
-                    id: recording.session_id.clone(),
-                    title: meeting_title(recording.title.as_deref()).into(),
-                    phase,
-                    status,
-                    detail,
-                    conflict_paths,
-                    meeting: None,
+                    Some(Saving {
+                        id: row.session_id.clone(),
+                        title: row.title.clone(),
+                        phase,
+                        status,
+                        detail,
+                        conflict_paths,
+                        meeting: None,
+                    })
                 })
-            })
-            .collect();
-        let saved_sessions: HashSet<&str> = model
-            .saved
-            .iter()
-            .map(|recording| recording.session_id.as_str())
-            .collect();
-        // Standalone Tier B journal_issues (not already listed in stopped/saved).
-        for issue in &model.journal_issues {
-            if issue.corrupt
-                || covered_sessions.contains(issue.session_id.as_str())
-                || saved_sessions.contains(issue.session_id.as_str())
-                || journal_library_issue(&issue.code).is_none()
-            {
-                continue;
+                .collect()
+        } else {
+            // Unauthorized read-only fallback (e.g., Lagged, foreign library, or
+            // before initial Event::State resolves authority): read daemon.panel
+            // directly with coarse progress-free transcribing status.
+            let issues_by_session: HashMap<&str, &broscribe_ipc::JournalIssue> = model
+                .journal_issues
+                .iter()
+                .map(|issue| (issue.session_id.as_str(), issue))
+                .collect();
+            let job_running = model.job_running || (authorized && local_worker_job_running);
+            let capture_active = model.recording.is_some();
+            let mut covered_sessions: HashSet<&str> = HashSet::new();
+            let mut rows: Vec<_> = model
+                .stopped
+                .iter()
+                .filter_map(|recording| {
+                    covered_sessions.insert(recording.session_id.as_str());
+                    let issue = issues_by_session
+                        .get(recording.session_id.as_str())
+                        .copied();
+                    let (phase, detail, conflict_paths) =
+                        match panel::save_failure(&recording.state, issue) {
+                            Some(failure) => {
+                                let error = match &recording.state {
+                                    StoppedRecordingState::Failed { error }
+                                    | StoppedRecordingState::Retrying { error, .. } => {
+                                        error.as_deref()
+                                    }
+                                    _ => None,
+                                };
+                                let phase = match failure {
+                                    panel::SaveFailure::Automatic { .. } => Phase::Retrying,
+                                    panel::SaveFailure::Manual => Phase::Failed { retry: true },
+                                    panel::SaveFailure::Repair => Phase::Failed { retry: false },
+                                    panel::SaveFailure::LibraryBlocked { unknown } => {
+                                        Phase::LibraryBlocked { unknown }
+                                    }
+                                };
+                                (
+                                    phase,
+                                    Some(panel::save_failure_text_in(failure, error, locale)),
+                                    panel::conflicting_folders(error).map(str::to_owned),
+                                )
+                            }
+                            None => (
+                                match recording.state {
+                                    StoppedRecordingState::Queued { .. } => Phase::Queued,
+                                    StoppedRecordingState::Running { .. } => Phase::Transcribing,
+                                    StoppedRecordingState::Retrying {
+                                        attempts: 0,
+                                        error: None,
+                                        ..
+                                    } => Phase::Queued,
+                                    _ => return None,
+                                },
+                                None,
+                                None,
+                            ),
+                        };
+                    let status = match phase {
+                        Phase::Retrying => "Retrying".into(),
+                        Phase::Transcribing => {
+                            i18n::t_in(locale, Key::RecordSavingTranscribingEllipsis).to_owned()
+                        }
+                        Phase::LibraryBlocked { .. } => {
+                            i18n::t_in(locale, Key::ActivityBadgeAttention).to_owned()
+                        }
+                        Phase::Failed { retry: true } => panel::stopped_summary_in(
+                            &recording.state,
+                            job_running,
+                            capture_active,
+                            locale,
+                        ),
+                        Phase::Failed { retry: false } => "Couldn’t save recording".into(),
+                        _ => panel::stopped_summary_in(
+                            &recording.state,
+                            job_running,
+                            capture_active,
+                            locale,
+                        ),
+                    };
+                    Some(Saving {
+                        id: recording.session_id.clone(),
+                        title: meeting_title(recording.title.as_deref()).into(),
+                        phase,
+                        status,
+                        detail,
+                        conflict_paths,
+                        meeting: None,
+                    })
+                })
+                .collect();
+            let saved_sessions: HashSet<&str> = model
+                .saved
+                .iter()
+                .map(|recording| recording.session_id.as_str())
+                .collect();
+            // Standalone Tier B journal_issues (not already listed in stopped/saved).
+            for issue in &model.journal_issues {
+                if issue.corrupt
+                    || covered_sessions.contains(issue.session_id.as_str())
+                    || saved_sessions.contains(issue.session_id.as_str())
+                    || journal_library_issue(&issue.code).is_none()
+                {
+                    continue;
+                }
+                let unknown = issue.code == JOURNAL_LIBRARY_UNKNOWN;
+                rows.push(Saving {
+                    id: issue.session_id.clone(),
+                    title: meeting_title(None).into(),
+                    phase: Phase::LibraryBlocked { unknown },
+                    status: i18n::t_in(locale, Key::ActivityBadgeAttention).to_owned(),
+                    detail: Some(panel::library_blocked_text_in(unknown, locale).to_owned()),
+                    conflict_paths: None,
+                    meeting: None,
+                });
             }
-            let unknown = issue.code == JOURNAL_LIBRARY_UNKNOWN;
-            saving.push(Saving {
-                id: issue.session_id.clone(),
-                title: meeting_title(None).into(),
-                phase: Phase::LibraryBlocked { unknown },
-                status: crate::i18n::t_in(locale, crate::i18n::Key::ActivityBadgeAttention)
-                    .to_owned(),
-                detail: Some(panel::save_failure_text(
-                    panel::SaveFailure::LibraryBlocked { unknown },
-                    None,
-                )),
-                conflict_paths: None,
-                meeting: None,
-            });
-        }
+            rows
+        };
         saving.extend(model.saved.iter().filter_map(|recording| {
             let meeting = broscribe_core::MeetingId::parse(&recording.meeting_id).ok()?;
             let age = chrono::Utc::now().signed_duration_since(recording.saved_at);
@@ -515,12 +602,13 @@ impl TodayView {
     }
 
     fn sync_activity(&mut self, cx: &mut Context<Self>) {
+        if !self.active {
+            return;
+        }
         let next = crate::views::activity::today_activity_snapshot(self.state.read(cx), cx);
         if next != self.today_activity {
             self.today_activity = next;
-            if self.active {
-                cx.notify();
-            }
+            cx.notify();
         }
         self.sync_capture(cx);
     }
@@ -541,6 +629,7 @@ impl TodayView {
             .daemon_activity()
             .is_some();
         let locale = crate::i18n::locale(cx);
+        let pending = authorized.then_some(self.today_activity.pending_recordings.as_slice());
         let capture = self
             .daemon
             .as_ref()
@@ -549,6 +638,7 @@ impl TodayView {
                     daemon.read(cx),
                     agent,
                     authorized,
+                    pending,
                     self.local_worker_job_running,
                     locale,
                 )
@@ -812,6 +902,7 @@ impl TodayView {
                     daemon,
                     &AgentStartStatus::Idle,
                     authorized,
+                    None,
                     self.local_worker_job_running,
                     crate::i18n::locale(cx),
                 );
@@ -868,6 +959,7 @@ impl TodayView {
             daemon,
             &AgentStartStatus::Idle,
             authorized,
+            None,
             self.local_worker_job_running,
             crate::i18n::locale(cx),
         );

@@ -1509,7 +1509,6 @@ fn waiting_phase_badge_and_status(
     locale: crate::i18n::Locale,
 ) -> (kit::BadgeTone, String, Option<String>, bool) {
     use crate::i18n::{self, Key, PluralKey};
-    use crate::views::panel::{SaveFailure, save_failure_text};
 
     match &row.phase {
         PendingPhase::Queued { tasks_ahead } => {
@@ -1544,10 +1543,7 @@ fn waiting_phase_badge_and_status(
         PendingPhase::LibraryBlocked { unknown } => (
             kit::BadgeTone::Attention,
             i18n::t_in(locale, Key::ActivityBadgeAttention).to_owned(),
-            Some(save_failure_text(
-                SaveFailure::LibraryBlocked { unknown: *unknown },
-                None,
-            )),
+            Some(crate::views::panel::library_blocked_text_in(*unknown, locale).to_owned()),
             true,
         ),
         PendingPhase::Failed { cause, .. } => (
@@ -1625,9 +1621,6 @@ impl LibraryView {
                 .debug_selector(move || format!("library-waiting-{selector_session}"))
                 .role(Role::Group)
                 .aria_label(row_label)
-                .when(index == 0, |el| {
-                    el.track_focus(&self.waiting_focus.clone().tab_stop(true))
-                })
                 .when(index > 0, |el| el.border_t_1().border_color(theme.border))
                 .px(kit::SPACE_4)
                 .py(kit::SPACE_2)
@@ -1786,6 +1779,7 @@ impl LibraryView {
                                     });
                                 },
                             )
+                            .track_focus(&self.waiting_focus)
                             .debug_selector(|| "library-waiting-see-activity".into())
                             .small()
                             .ghost(),
@@ -1801,7 +1795,6 @@ impl Render for LibraryView {
         self.measure_rows(window, cx);
         self.restore_pending_scroll(cx);
         let (
-            count,
             error,
             transcript_error,
             empty,
@@ -1814,7 +1807,6 @@ impl Render for LibraryView {
             let search = self.state.read(cx).search();
             let count = search.results().len();
             (
-                count,
                 search.failure().cloned(),
                 search.transcript_error().cloned(),
                 count == 0 && matches!(search.loading(), None | Some(Load::Refresh)),
@@ -1880,8 +1872,8 @@ impl Render for LibraryView {
         let displayed_count = self
             .set_size
             .saturating_sub(usize::from(self.now.is_some()));
-        let summary_words = if filtering && (self.show_loading || count > 0) {
-            let mut words = summary(count, loading, more);
+        let summary_words = if filtering && (self.show_loading || displayed_count > 0) {
+            let mut words = summary(displayed_count, loading, more);
             if searching_transcripts && loading != Some(Load::Search) {
                 words.push_str(" · searching transcripts…");
             }
