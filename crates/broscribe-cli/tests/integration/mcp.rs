@@ -59,6 +59,13 @@ fn deps(data_dir: &Path) -> Deps {
 fn opt_in(data: &Path) {
     Config::update(data, |config| {
         config.mcp.enabled = Some(true);
+        // Tests reach every tool; the default set is Basic.
+        config
+            .mcp
+            .tools
+            .get_or_insert(broscribe_core::config::McpToolsConfig::Preset(
+                broscribe_core::config::McpToolsPreset::All,
+            ));
         Ok(())
     })
     .unwrap();
@@ -2920,17 +2927,6 @@ fn mcp_file_and_setup_commands_use_cli_inputs_and_replies() {
             )
             .1["error"]["code"]
         );
-        // Compare install and then uninstall to the same operation with a
-        // second isolated root, because their outputs include paths.
-        let install = call(&client, "install_agent_tools", empty()).await;
-        let install_cli = cli(&deps(&root), &library, &["agents", "install"]);
-        let actual = install.structured_content.unwrap();
-        if install.is_error == Some(true) {
-            assert_eq!(actual["error"]["code"], install_cli.1["error"]["code"]);
-        } else {
-            assert!(actual.is_object());
-        }
-
         let plan = ok(
             &client,
             "enroll_voice",
@@ -4753,7 +4749,7 @@ fn mcp_app_language_validates_tags_and_reports_unknown_stored() {
         let data = root.join("data");
         std::fs::write(
             Config::path(&data),
-            "[mcp]\nenabled = true\n\n[app]\nlanguage = \"de-DE\"\n",
+            "[mcp]\nenabled = true\ntools = \"all\"\n\n[app]\nlanguage = \"de-DE\"\n",
         )
         .unwrap();
         let read_unknown = ok(&client, "get_app_language", json!({})).await;

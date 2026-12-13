@@ -267,7 +267,16 @@ fn install_and_uninstall_link_and_skills() {
         [pair("agents", "missing"), pair("claude", "missing")]
     );
     // No registration has run yet, so there is no last result.
-    assert_eq!(status["mcp"], json!({ "enabled": false, "last": null }));
+    assert_eq!(
+        status["mcp"],
+        json!({
+            "enabled": false,
+            "tools": status["mcp"]["tools"].clone(),
+            "last": null,
+        })
+    );
+    assert_eq!(status["mcp"]["tools"]["preset"], "basic");
+    assert_eq!(status["mcp"]["tools"]["enabled_count"], 12);
 
     let installed = f.json(&["agents", "install"]);
     assert_eq!(
@@ -888,4 +897,192 @@ fn mcp_registers_with_antigravity_without_a_scope() {
             "mcp remove broscribe".to_owned(),
         ]
     );
+}
+
+#[test]
+fn mcp_tools_can_be_chosen_while_mcp_is_off() {
+    let f = Fixture::new(&[]);
+    let tools = f.json(&["mcp", "tools"]);
+    assert_eq!(tools["mcp_enabled"], false);
+    assert_eq!(tools["preset"], "basic");
+    assert_eq!(tools["defaulted_from_upgrade"], false);
+    assert_eq!(tools["enabled_count"], 12);
+    assert_eq!(tools["enabled_tools"].as_array().unwrap().len(), 12);
+    assert_eq!(tools["warnings"], json!([]));
+    let total = tools["total_count"].as_u64().unwrap();
+    let groups = tools["groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 12);
+    let listed: u64 = groups
+        .iter()
+        .map(|g| g["tools"].as_array().unwrap().len() as u64)
+        .sum();
+    assert_eq!(listed, total);
+    let tool = &groups[0]["tools"][0];
+    for key in [
+        "name",
+        "description",
+        "group",
+        "access",
+        "in_basic",
+        "enabled",
+        "tokens",
+    ] {
+        assert!(tool.get(key).is_some(), "{key}: {tool}");
+    }
+    let enabled_tokens: u64 = groups
+        .iter()
+        .flat_map(|g| g["tools"].as_array().unwrap())
+        .filter(|t| t["enabled"] == true)
+        .map(|t| t["tokens"].as_u64().unwrap())
+        .sum();
+    assert_eq!(tools["tokens"], enabled_tokens);
+    assert_eq!(f.json(&["mcp", "tools", "show"]), tools);
+
+    let all = f.json(&["mcp", "tools", "set", "--preset", "all"]);
+    assert_eq!(all["preset"], "all");
+    assert_eq!(all["enabled_count"], total);
+    assert_eq!(
+        all["warnings"],
+        json!(["more_than_40_tools", "more_than_128_tools"])
+    );
+    let read = f.json(&["mcp", "tools", "set", "--preset", "read"]);
+    assert_eq!(read["preset"], "read");
+    let custom = f.json(&[
+        "mcp",
+        "tools",
+        "set",
+        "--tools",
+        "list_people,get_meeting,list_people",
+    ]);
+    assert_eq!(custom["preset"], "custom");
+    assert_eq!(
+        custom["enabled_tools"],
+        json!(["get_meeting", "list_people"])
+    );
+    let status = f.json(&["mcp", "status"]);
+    assert_eq!(status["enabled"], false);
+    assert_eq!(status["tools"]["preset"], "custom");
+    assert_eq!(status["tools"]["enabled_count"], 2);
+    assert_eq!(status["tools"]["tokens"], custom["tokens"]);
+    assert_eq!(
+        f.json(&["agents", "status"])["mcp"]["tools"],
+        status["tools"]
+    );
+
+    let unknown = f.fails(&["mcp", "tools", "set", "--tools", "get_meeting,nope"]);
+    assert_eq!(unknown["error"]["code"], "invalid_input");
+    assert!(
+        unknown["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("nope"),
+        "{unknown}"
+    );
+    // The failed save left the selection alone.
+    assert_eq!(f.json(&["mcp", "tools"])["enabled_count"], 2);
+    let saved = std::fs::read_to_string(f.root.join("data/config.toml")).unwrap();
+    assert!(saved.contains("tools = ["), "{saved}");
+    assert!(!saved.contains("enabled"), "{saved}");
+}
+
+#[test]
+fn mcp_tools_set_takes_exactly_one_source() {
+    let f = Fixture::new(&[]);
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    for args in [
+        &["mcp", "tools", "set"][..],
+        &[
+            "mcp",
+            "tools",
+            "set",
+            "--preset",
+            "all",
+            "--tools",
+            "get_meeting",
+        ],
+        &["mcp", "tools", "set", "--preset", "basic", "--spec-stdin"],
+        &["mcp", "tools", "set", "--preset", "most"],
+    ] {
+        let argv: Vec<OsString> = ["broscribe", "--json"]
+            .iter()
+            .chain(args)
+            .map(OsString::from)
+            .collect();
+        let code = run(argv, &f.deps, &mut out, &mut err);
+        assert_ne!(code, 0, "{args:?}");
+    }
+}
+
+#[test]
+fn enabling_mcp_saves_basic_and_an_upgrade_reports_its_default() {
+    let f = Fixture::new(&[]);
+    let data = f.root.join("data");
+    // On before tools could be chosen: stays on, Basic, flagged.
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("config.toml"), "[mcp]\nenabled = true\n").unwrap();
+    let upgraded = f.json(&["mcp", "tools"]);
+    assert_eq!(upgraded["mcp_enabled"], true);
+    assert_eq!(upgraded["preset"], "basic");
+    assert_eq!(upgraded["defaulted_from_upgrade"], true);
+    assert_eq!(
+        f.json(&["mcp", "status"])["tools"]["defaulted_from_upgrade"],
+        true
+    );
+    // Saving any choice ends the notice.
+    let chosen = f.json(&["mcp", "tools", "set", "--preset", "basic"]);
+    assert_eq!(chosen["defaulted_from_upgrade"], false);
+
+    // A fresh enable saves Basic explicitly.
+    std::fs::write(data.join("config.toml"), "").unwrap();
+    assert_eq!(f.json(&["mcp", "enable"])["enabled"], true);
+    let saved = std::fs::read_to_string(data.join("config.toml")).unwrap();
+    assert!(saved.contains("tools = \"basic\""), "{saved}");
+    let tools = f.json(&["mcp", "tools"]);
+    assert_eq!(tools["defaulted_from_upgrade"], false);
+    assert_eq!(tools["enabled_count"], 12);
+    // A saved choice survives disable and enable.
+    f.json(&["mcp", "tools", "set", "--preset", "read"]);
+    f.json(&["mcp", "disable"]);
+    f.json(&["mcp", "enable"]);
+    assert_eq!(f.json(&["mcp", "tools"])["preset"], "read");
+}
+
+#[test]
+fn mcp_register_and_unregister_one_agent() {
+    let f = Fixture::new(&[("claude", STATEFUL), ("codex", STATEFUL)]);
+    let cli = f.cli();
+    let cli = cli.to_str().unwrap();
+
+    let on = f.json(&["mcp", "register", "codex"]);
+    assert_eq!(on["agent"], "codex");
+    assert_eq!(on["action"], "register");
+    assert_eq!(on["ok"], true);
+    assert_eq!(on["enabled"], false, "the MCP switch is unchanged");
+    assert_eq!(f.log("codex"), [format!("mcp add broscribe -- {cli} mcp")]);
+    assert!(f.log("claude").is_empty(), "other agents are untouched");
+    let last = f.json(&["mcp", "status"])["last"].clone();
+    assert_eq!(
+        last["agents"],
+        json!([{ "name": "codex", "ok": true, "error": null, "action": "register" }])
+    );
+
+    let off = f.json(&["mcp", "unregister", "codex"]);
+    assert_eq!(off["action"], "unregister");
+    assert_eq!(f.log("codex").last().unwrap(), "mcp remove broscribe");
+    let last = f.json(&["agents", "status"])["mcp"]["last"].clone();
+    assert_eq!(last["agents"].as_array().unwrap().len(), 1);
+    assert_eq!(last["agents"][0]["action"], "unregister");
+
+    let unknown = f.fails(&["mcp", "register", "nobody"]);
+    assert_eq!(unknown["error"]["code"], "invalid_input");
+    assert!(
+        unknown["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("claude"),
+        "{unknown}"
+    );
+    let missing = f.fails(&["mcp", "register", "gemini"]);
+    assert_eq!(missing["error"]["code"], "not_found");
 }

@@ -265,6 +265,7 @@ fn valid_config_strategy() -> impl Strategy<Value = Config> {
             };
             cfg.mcp = McpConfig {
                 enabled: mcp_enabled,
+                tools: None,
             };
             cfg.app = AppConfig {
                 open_at_login,

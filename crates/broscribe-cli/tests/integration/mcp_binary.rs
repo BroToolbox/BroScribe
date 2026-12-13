@@ -33,6 +33,13 @@ fn binary_answers_initialize_and_tools_list_over_stdio() {
         }
         broscribe_core::config::Config::update(&tmp.path().join("data"), |config| {
             config.mcp.enabled = Some(true);
+            // Tests reach every tool; the default set is Basic.
+            config
+                .mcp
+                .tools
+                .get_or_insert(broscribe_core::config::McpToolsConfig::Preset(
+                    broscribe_core::config::McpToolsPreset::All,
+                ));
             Ok(())
         })
         .unwrap();

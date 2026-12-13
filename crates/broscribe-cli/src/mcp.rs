@@ -1,7 +1,7 @@
 //! `broscribe mcp`: the MCP server on stdio (design §11, rmcp 3.9.0).
 //!
 //! The read tools are `search_meetings`, `search_utterances`, `get_meeting`, `generation_status`, `get_transcript`, `list_people`, `get_person`, `list_action_items`, `list_decisions`, `list_speaker_reviews`, `preview_short_speaker_reviews`, `people_review`, `speaker_voice_matches`, `recheck_identifications`, `speaker_duplicates`, `list_templates`, `get_template_result`, `search_templates`, `export_meeting`, `get_live_preview`, `get_diagnostics`, `get_recording_status`, `get_daemon_status`, `list_recording_prompts`, `get_queue_status`, `list_activity`, `get_identity_status`, `list_live_speaker_reviews`, `get_speaker_samples`, `list_person_samples`, `get_library_filters`, `get_library_disk_usage`, `check_library`, `get_meeting_timeline`, `list_meeting_review_notes`, `show_meeting_record`, `find_transcript`, `get_about`, `get_version`, `get_maintenance_status`, `get_app_permissions`, `get_detection_status`, `dump_reader_structure`, `list_audio_devices`, `get_microphone_pin`, `get_audio_check_status`, `list_models`, `check_models`, `get_setup_model_check`, `get_voice_enrollment_status`, `get_setup_status`, `get_voice_passage`, `get_setup_diagnostics`, `list_providers`, `list_provider_models`, `get_summary_instructions`, `get_template_definition`, `get_calendar_status`, `list_upcoming_calendar_events`, `list_calendar_accounts`, `list_calendars`, `get_calendar_login_attempt`, `search_directory`, `get_agent_tools_status`, `get_mcp_status`, `get_app_setting`, `get_app_language`, `get_text_size`, `get_theme`, `get_speaker_grouping`, `get_speaker_naming`, `get_library_folder`, `get_default_language`, `get_preferred_languages`, `get_word_list`, `get_window_settings`, `get_import_handling`, `get_consent_reminder`, `get_automatic_summaries`, `get_notification_settings`, `get_calendar_settings`, `preview_import`, `preview_index_repair`, `search_people`, `list_library_meetings`, `poll_daemon_events`, `preview_identity_reresolution`.
-//! The write tools are `edit_person`, `keep_identification`, `keep_sample_outlier`, `reopen_identification`, `remove_voice_sample`, `add_person`, `check_review_note`, `edit_action`, `cancel_generation`, `restore_generation`, `forget_person`, `forget_voice`, `reject_speaker`, `unconfirm_speaker`, `dismiss_speaker_review`, `restore_speaker_review`, `name_speaker`, `undo_live_speaker_name`, `tag_meeting`, `set_meeting_title`, `update_action_status`, `start_recording`, `pause_recording`, `resume_recording`, `stop_recording`, `process_recording_now`, `bookmark_recording`, `note_recording`, `set_recording_language`, `tag_recording`, `set_recording_participant`, `set_recording_title`, `set_recording_auto_stop`, `retry_recording`, `answer_recording_prompt`, `attribute_live_turn`, `dismiss_live_speaker_review`, `attribute_transcript_lines`, `edit_transcript_text`, `split_transcript_line`, `queue_reprocess_meeting`, `import_recording`, `repair_library_index`, `check_recording_file`, `prepare_meeting_audio`, `export_meeting_clip`, `export_person_clip`, `undo_person_edit`, `start_daemon`, `install_daemon`, `show_app`, `request_app_permission`, `set_app_setting`, `set_app_language`, `set_text_size`, `set_theme`, `set_speaker_grouping`, `set_speaker_naming`, `set_default_language`, `set_preferred_languages`, `add_words`, `replace_words`, `remove_word`, `set_import_handling`, `enable_consent_reminder`, `set_automatic_summaries`, `set_notification_settings`, `set_calendar_invitee_suggestions`, `set_microphone_pin`, `pull_model`, `use_model`, `configure_model_profile`, `import_contacts`, `set_self_person`, `enroll_voice`, `check_microphone`, `try_setup_transcription`, `set_setup_deferred`, `setup_recording_access`, `run_audio_check`, `complete_setup_step`, `create_template`, `edit_template`, `set_template_automatic`, `set_summary_instructions`, `clear_summary_instructions`, `configure_provider`, `disable_provider`, `test_provider`, `prefer_provider`, `cache_person_photo`, `configure_google_calendar`, `select_system_calendars`, `select_calendars`, `remove_selected_calendar`, `sync_calendars`, `sync_calendar_account`, `cancel_calendar_login`, `install_agent_tools`, `apply_directory_email`, `connect_system_calendar`, `answer_agent_notice`, `stop_daemon`, `export_meeting_file`, `edit_meeting_session`, `dismiss_failed_job`.
+//! The write tools are `edit_person`, `keep_identification`, `keep_sample_outlier`, `reopen_identification`, `remove_voice_sample`, `add_person`, `check_review_note`, `edit_action`, `cancel_generation`, `restore_generation`, `forget_person`, `forget_voice`, `reject_speaker`, `unconfirm_speaker`, `dismiss_speaker_review`, `restore_speaker_review`, `name_speaker`, `undo_live_speaker_name`, `tag_meeting`, `set_meeting_title`, `update_action_status`, `start_recording`, `pause_recording`, `resume_recording`, `stop_recording`, `process_recording_now`, `bookmark_recording`, `note_recording`, `set_recording_language`, `tag_recording`, `set_recording_participant`, `set_recording_title`, `set_recording_auto_stop`, `retry_recording`, `answer_recording_prompt`, `attribute_live_turn`, `dismiss_live_speaker_review`, `attribute_transcript_lines`, `edit_transcript_text`, `split_transcript_line`, `queue_reprocess_meeting`, `import_recording`, `repair_library_index`, `check_recording_file`, `prepare_meeting_audio`, `export_meeting_clip`, `export_person_clip`, `undo_person_edit`, `start_daemon`, `install_daemon`, `show_app`, `request_app_permission`, `set_app_setting`, `set_app_language`, `set_text_size`, `set_theme`, `set_speaker_grouping`, `set_speaker_naming`, `set_default_language`, `set_preferred_languages`, `add_words`, `replace_words`, `remove_word`, `set_import_handling`, `enable_consent_reminder`, `set_automatic_summaries`, `set_notification_settings`, `set_calendar_invitee_suggestions`, `set_microphone_pin`, `pull_model`, `use_model`, `configure_model_profile`, `import_contacts`, `set_self_person`, `enroll_voice`, `check_microphone`, `try_setup_transcription`, `set_setup_deferred`, `setup_recording_access`, `run_audio_check`, `complete_setup_step`, `create_template`, `edit_template`, `set_template_automatic`, `set_summary_instructions`, `clear_summary_instructions`, `configure_provider`, `disable_provider`, `test_provider`, `prefer_provider`, `cache_person_photo`, `configure_google_calendar`, `select_system_calendars`, `select_calendars`, `remove_selected_calendar`, `sync_calendars`, `sync_calendar_account`, `cancel_calendar_login`, `apply_directory_email`, `connect_system_calendar`, `answer_agent_notice`, `stop_daemon`, `export_meeting_file`, `edit_meeting_session`, `dismiss_failed_job`.
 //!
 //! The resource template `meeting://<id>/transcript.md` returns the rendered
 //! `meeting.md`. See design §11 for the scope of these tools.
@@ -38,9 +38,14 @@
 //! - `[mcp] enabled = false` in `config.toml` refuses startup and, re-read
 //!   on every tool call and resource read, a running server's requests
 //!   (`mcp_disabled`), before the library is touched.
+//! - `[mcp] tools` ([`catalog`]) chooses the tools listed and callable; a
+//!   call outside it is refused (`tool_not_enabled`) before its handler, and
+//!   the transcript resource needs `get_meeting` and `get_transcript`. Each
+//!   session re-reads it every [`TOOLS_POLL`] and sends
+//!   `notifications/tools/list_changed` when the served set changes.
 //! - stdout carries the protocol only; tracing goes to stderr.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -85,6 +90,7 @@ use crate::cmd::diagnostics::{self, DiagnosticsReport};
 use crate::cmd::{meeting_id, speaker_id};
 use crate::query::{self, ActionFilters, DecisionFilters};
 
+pub(crate) mod catalog;
 mod commands;
 
 /// Results returned when a search names no limit.
@@ -100,6 +106,13 @@ const URI_PREFIX: &str = "meeting://";
 const URI_SUFFIX: &str = "/transcript.md";
 const URI_TEMPLATE: &str = "meeting://{id}/transcript.md";
 const MARKDOWN: &str = "text/markdown";
+/// The tools whose data the transcript resource returns: the meeting's
+/// metadata (`get_meeting`) and its transcript (`get_transcript`).
+const RESOURCE_TOOLS: [&str; 2] = ["get_meeting", "get_transcript"];
+/// Error code of a tool, or resource, outside `[mcp] tools`.
+const TOOL_NOT_ENABLED: &str = "tool_not_enabled";
+/// How often a session re-reads `[mcp]` to announce tool list changes.
+const TOOLS_POLL: std::time::Duration = std::time::Duration::from_secs(2);
 
 #[derive(Clone, Copy)]
 pub(super) enum ServerRuntime {
@@ -1016,6 +1029,8 @@ struct Server {
     /// The wall clock relative date filters (`since 30d`) resolve against.
     clock: crate::WallClock,
     tool_router: ToolRouter<Self>,
+    /// Set once this session's tool-list watcher runs.
+    tools_watch: Arc<std::sync::atomic::AtomicBool>,
     command_slots: Arc<tokio::sync::Semaphore>,
     write_slots: Arc<tokio::sync::Semaphore>,
     edit_history: Arc<Mutex<crate::cmd::identity_review::EditHistory>>,
@@ -1066,6 +1081,7 @@ impl Server {
             query_vectors: Arc::default(),
             clock: deps.clock.clone(),
             tool_router: Self::read_tools() + Self::write_tools(),
+            tools_watch: Arc::default(),
             command_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             write_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             edit_history: Arc::default(),
@@ -1073,6 +1089,18 @@ impl Server {
             hooks: Hooks::default(),
         };
         (server, requests)
+    }
+
+    /// Starts this session's [`watch_served_tools`] once: from
+    /// `notifications/initialized`, or the first `tools/list` of a session
+    /// that has none.
+    fn watch_tools(&self, peer: &Peer<RoleServer>) {
+        if !self
+            .tools_watch
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            tokio::spawn(watch_served_tools(self.data_dir.clone(), peer.clone()));
+        }
     }
 
     /// When a read asks: the instant its first page resolves relative dates
@@ -1804,7 +1832,11 @@ impl Server {
 
     #[tool(
         description = "Mark a review note checked by stored position and revision.",
-        annotations(read_only_hint = false, open_world_hint = false)
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        )
     )]
     async fn check_review_note(
         &self,
@@ -1867,7 +1899,11 @@ impl Server {
 
     #[tool(
         description = "Cancel a queued or running generation job by job_id and run token.",
-        annotations(read_only_hint = false, open_world_hint = false)
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        )
     )]
     async fn cancel_generation(
         &self,
@@ -1892,7 +1928,11 @@ impl Server {
 
     #[tool(
         description = "Restore the previous version of a summary or template result.",
-        annotations(read_only_hint = false, open_world_hint = false)
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        )
     )]
     async fn restore_generation(
         &self,
@@ -2737,9 +2777,18 @@ impl ServerHandler for Server {
         request: rmcp::model::CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> std::result::Result<rmcp::model::CallToolResponse, ErrorData> {
-        let access = self.gated_local(&context, |_, _| Ok(())).await;
-        if let Err(error) = access {
-            return Ok(reply::<Value>(Err(error)).into());
+        // A name the router lacks gets the router's own answer.
+        let name = request.name.to_string();
+        let routed = self.tool_router.has_route(&name);
+        let access = self
+            .gated_local(&context, move |_, config| {
+                Ok(!routed || catalog::selection(&config).enabled.contains(name.as_str()))
+            })
+            .await;
+        match access {
+            Err(error) => return Ok(reply::<Value>(Err(error)).into()),
+            Ok(false) => return Err(protocol_error(&tool_not_enabled(&request.name))),
+            Ok(true) => {}
         }
         if !maintenance_tool(&request)
             && let Err(error) = self.require_normal()
@@ -2750,10 +2799,52 @@ impl ServerHandler for Server {
         self.tool_router.call(call).await
     }
 
+    /// Only the tools `[mcp] tools` selects (none while MCP is off), with
+    /// the cache hints `#[tool_handler]` would give.
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> std::result::Result<rmcp::model::ListToolsResult, ErrorData> {
+        self.watch_tools(&context.peer);
+        let data_dir = self.data_dir.clone();
+        let served = blocking(move || served_tools(&data_dir))
+            .await
+            .map_err(|e| protocol_error(&e))?;
+        let supports_cache_hints = context
+            .protocol_version()
+            .is_some_and(|version| version >= rmcp::model::ProtocolVersion::V_2026_07_28);
+        Ok(rmcp::model::ListToolsResult {
+            result_type: Some(rmcp::model::ResultType::COMPLETE),
+            tools: self
+                .tool_router
+                .list_all()
+                .into_iter()
+                .filter(|tool| served.contains(tool.name.as_ref()))
+                .collect(),
+            meta: None,
+            next_cursor: None,
+            ttl_ms: supports_cache_hints.then_some(0),
+            cache_scope: supports_cache_hints.then_some(rmcp::model::CacheScope::Public),
+        })
+    }
+
+    fn get_tool(&self, name: &str) -> Option<rmcp::model::Tool> {
+        served_tools(&self.data_dir)
+            .ok()
+            .filter(|served| served.contains(name))
+            .and_then(|_| self.tool_router.get(name).cloned())
+    }
+
+    async fn on_initialized(&self, context: rmcp::service::NotificationContext<RoleServer>) {
+        self.watch_tools(&context.peer);
+    }
+
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(
             ServerCapabilities::builder()
                 .enable_tools()
+                .enable_tool_list_changed()
                 .enable_resources()
                 .build(),
         )
@@ -2773,12 +2864,23 @@ impl ServerHandler for Server {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> std::result::Result<ListResourceTemplatesResult, ErrorData> {
-        Ok(ListResourceTemplatesResult::with_all_items(vec![
-            ResourceTemplate::new(URI_TEMPLATE, "meeting-transcript")
-                .with_title("Meeting transcript")
-                .with_description("The meeting's rendered meeting.md: frontmatter and transcript.")
-                .with_mime_type(MARKDOWN),
-        ]))
+        let data_dir = self.data_dir.clone();
+        let served = blocking(move || served_tools(&data_dir))
+            .await
+            .map_err(|e| protocol_error(&e))?;
+        let templates = if RESOURCE_TOOLS.iter().all(|tool| served.contains(tool)) {
+            vec![
+                ResourceTemplate::new(URI_TEMPLATE, "meeting-transcript")
+                    .with_title("Meeting transcript")
+                    .with_description(
+                        "The meeting's rendered meeting.md: frontmatter and transcript.",
+                    )
+                    .with_mime_type(MARKDOWN),
+            ]
+        } else {
+            Vec::new()
+        };
+        Ok(ListResourceTemplatesResult::with_all_items(templates))
     }
 
     async fn read_resource(
@@ -2789,7 +2891,11 @@ impl ServerHandler for Server {
         let uri = request.uri;
         let read_uri = uri.clone();
         match self
-            .gated_local(&context, move |lib, _| {
+            .gated_local(&context, move |lib, config| {
+                let enabled = catalog::selection(&config).enabled;
+                if let Some(tool) = RESOURCE_TOOLS.iter().find(|t| !enabled.contains(*t)) {
+                    return Err(tool_not_enabled(tool));
+                }
                 read_transcript_resource(&lib, &read_uri)
             })
             .await
@@ -2943,13 +3049,55 @@ fn protocol_error(e: &Error) -> ErrorData {
     let data = Some(crate::error_envelope(e));
     match e {
         Error::NotFound(_) => ErrorData::resource_not_found(message, data),
-        Error::InvalidInput(_) => ErrorData::invalid_params(message, data),
+        Error::InvalidInput(_)
+        | Error::Service {
+            code: TOOL_NOT_ENABLED,
+            ..
+        } => ErrorData::invalid_params(message, data),
         _ => ErrorData::internal_error(message, data),
     }
 }
 
 fn transcript_uri(id: &MeetingId) -> String {
     format!("{URI_PREFIX}{id}{URI_SUFFIX}")
+}
+
+/// A tool, or the resource backed by it, outside `[mcp] tools`.
+fn tool_not_enabled(tool: &str) -> Error {
+    Error::Service {
+        code: TOOL_NOT_ENABLED,
+        message: format!(
+            "{tool} is not among the tools agents can see; choose tools in Settings › AI tools \
+             or with `broscribe mcp tools set`"
+        ),
+    }
+}
+
+/// The tools this server lists and accepts now (none while MCP is off).
+fn served_tools(data_dir: &Path) -> Result<BTreeSet<&'static str>> {
+    Config::load(data_dir).map(|config| catalog::served(&config))
+}
+
+/// Re-reads `[mcp]` every [`TOOLS_POLL`] while the session's transport is
+/// open and sends `notifications/tools/list_changed` when the served set
+/// changes. An unreadable config keeps the last set it read.
+async fn watch_served_tools(data_dir: PathBuf, peer: Peer<RoleServer>) {
+    let read = |dir: PathBuf| async move { blocking(move || served_tools(&dir)).await.ok() };
+    let mut last = read(data_dir.clone()).await;
+    loop {
+        tokio::time::sleep(TOOLS_POLL).await;
+        if peer.is_transport_closed() {
+            return;
+        }
+        let now = read(data_dir.clone()).await;
+        if now.is_none() || now == last {
+            continue;
+        }
+        last = now;
+        if peer.notify_tool_list_changed().await.is_err() {
+            return;
+        }
+    }
 }
 
 /// The current config, or `mcp_disabled` unless `[mcp] enabled = true`. Read
@@ -3630,6 +3778,7 @@ mod tests {
             "set_provider_secret",
             "uninstall",
             "uninstall_broscribe",
+            "install_agent_tools",
             "uninstall_agent_tools",
             "uninstall_daemon",
             "remove_daemon",
@@ -3917,6 +4066,22 @@ mod tests {
             .await;
         }
 
+        /// Reads messages until a notification `method` arrives.
+        async fn notification(&mut self, method: &str) -> Value {
+            loop {
+                let line = tokio::time::timeout(BARRIER, self.lines.next_line())
+                    .await
+                    .expect("the server notifies in time")
+                    .unwrap()
+                    .expect("the server is still connected");
+                let message: Value = serde_json::from_str(&line).unwrap();
+                self.seen.push(message.clone());
+                if message["method"] == method {
+                    return message;
+                }
+            }
+        }
+
         /// Reads messages until the answer to request `id`.
         async fn answer(&mut self, id: i64) -> Value {
             loop {
@@ -3953,6 +4118,13 @@ mod tests {
     {
         Config::update(&server.data_dir, |config| {
             config.mcp.enabled = Some(true);
+            // Tests reach every tool; the default set is Basic.
+            config
+                .mcp
+                .tools
+                .get_or_insert(broscribe_core::config::McpToolsConfig::Preset(
+                    broscribe_core::config::McpToolsPreset::All,
+                ));
             Ok(())
         })
         .unwrap();
@@ -4404,6 +4576,173 @@ mod tests {
             schema["properties"]["tuple"]["prefixItems"][0]["$ref"],
             "#/$defs/Shared"
         );
+    }
+
+    #[test]
+    fn tool_selection_gates_lists_calls_and_resources() {
+        use broscribe_core::config::{McpToolsConfig, McpToolsPreset};
+        let tmp = tempfile::tempdir().unwrap();
+        let lib_dir = tmp.path().join("library");
+        let data_dir = tmp.path().join("data");
+        let id = seed(&lib_dir);
+        let deps = deps(tmp.path());
+        let lib = Library::open_existing(&lib_dir).unwrap();
+        // Enabled before tools were chosen: Basic.
+        Config::update(&data_dir, |config| {
+            config.mcp.enabled = Some(true);
+            config.mcp.tools = Some(McpToolsConfig::Preset(McpToolsPreset::Basic));
+            Ok(())
+        })
+        .unwrap();
+        let (server, requests) = Server::new(&deps, lib, data_dir.clone());
+        serve_script(&deps, server, requests, move |mut c| async move {
+            let init = c.seen.iter().find(|m| m["id"] == 0).unwrap().clone();
+            assert_eq!(
+                init["result"]["capabilities"]["tools"]["listChanged"],
+                json!(true)
+            );
+            c.send(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
+                .await;
+            let listed = c.answer(1).await;
+            let mut names: Vec<&str> = listed["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["name"].as_str().unwrap())
+                .collect();
+            names.sort_unstable();
+            let mut basic = catalog::BASIC.to_vec();
+            basic.sort_unstable();
+            assert_eq!(names, basic);
+
+            // A routed tool outside the set is refused before its handler.
+            c.call(2, "get_version", json!({})).await;
+            let refused = c.answer(2).await;
+            assert_eq!(refused["error"]["code"], json!(-32602), "{refused}");
+            assert!(
+                refused["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("tool_not_enabled: get_version"),
+                "{refused}"
+            );
+            assert_eq!(
+                refused["error"]["data"]["error"]["code"],
+                json!("tool_not_enabled")
+            );
+            c.call(3, "get_meeting", json!({"meeting_id": id.to_string()}))
+                .await;
+            c.ok(3).await;
+
+            c.send(json!({"jsonrpc": "2.0", "id": 4, "method": "resources/templates/list"}))
+                .await;
+            assert_eq!(
+                c.answer(4).await["result"]["resourceTemplates"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                1
+            );
+            let uri = transcript_uri(&id);
+            c.send(json!({"jsonrpc": "2.0", "id": 5, "method": "resources/read", "params": {"uri": uri}}))
+                .await;
+            assert!(c.answer(5).await.get("result").is_some());
+
+            // Without get_transcript, the resource is hidden and refused.
+            Config::update(&data_dir, |config| {
+                config.mcp.tools = Some(McpToolsConfig::List(vec!["get_meeting".into()]));
+                Ok(())
+            })
+            .unwrap();
+            c.send(json!({"jsonrpc": "2.0", "id": 6, "method": "resources/templates/list"}))
+                .await;
+            assert_eq!(c.answer(6).await["result"]["resourceTemplates"], json!([]));
+            c.send(json!({"jsonrpc": "2.0", "id": 7, "method": "resources/read", "params": {"uri": uri}}))
+                .await;
+            let refused = c.answer(7).await;
+            assert!(
+                refused["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("tool_not_enabled: get_transcript"),
+                "{refused}"
+            );
+            c.call(8, "get_transcript", json!({"meeting_id": id.to_string()}))
+                .await;
+            assert_eq!(c.answer(8).await["error"]["code"], json!(-32602));
+
+            // MCP off: nothing is listed and calls keep `mcp_disabled`.
+            Config::update(&data_dir, |config| {
+                config.mcp.enabled = Some(false);
+                Ok(())
+            })
+            .unwrap();
+            c.send(json!({"jsonrpc": "2.0", "id": 9, "method": "tools/list"}))
+                .await;
+            assert_eq!(c.answer(9).await["result"]["tools"], json!([]));
+            c.call(10, "get_meeting", json!({"meeting_id": id.to_string()}))
+                .await;
+            let disabled = c.answer(10).await;
+            assert_eq!(
+                disabled["result"]["structuredContent"]["error"]["code"],
+                json!("mcp_disabled"),
+                "{disabled}"
+            );
+        });
+    }
+
+    #[test]
+    fn changing_the_tool_selection_notifies_the_client() {
+        use broscribe_core::config::{McpToolsConfig, McpToolsPreset};
+        let tmp = tempfile::tempdir().unwrap();
+        let lib_dir = tmp.path().join("library");
+        let data_dir = tmp.path().join("data");
+        seed(&lib_dir);
+        let deps = deps(tmp.path());
+        let lib = Library::open_existing(&lib_dir).unwrap();
+        Config::update(&data_dir, |config| {
+            config.mcp.enabled = Some(true);
+            config.mcp.tools = Some(McpToolsConfig::Preset(McpToolsPreset::Basic));
+            Ok(())
+        })
+        .unwrap();
+        let (server, requests) = Server::new(&deps, lib, data_dir.clone());
+        serve_script(&deps, server, requests, move |mut c| async move {
+            // The watcher starts from notifications/initialized; a listing
+            // waits for it, so the change below happens after its first read.
+            c.send(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
+                .await;
+            c.answer(1).await;
+            tokio::time::sleep(TOOLS_POLL / 2).await;
+            Config::update(&data_dir, |config| {
+                config.mcp.tools = Some(McpToolsConfig::Preset(McpToolsPreset::Read));
+                Ok(())
+            })
+            .unwrap();
+            let changed = c.notification("notifications/tools/list_changed").await;
+            assert_eq!(changed["jsonrpc"], "2.0");
+            c.send(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))
+                .await;
+            let listed = c.answer(2).await;
+            assert_eq!(
+                listed["result"]["tools"].as_array().unwrap().len(),
+                catalog::entries()
+                    .iter()
+                    .filter(|e| e.access == catalog::Access::Reads)
+                    .count()
+            );
+            // An unchanged set sends nothing more.
+            tokio::time::sleep(TOOLS_POLL * 2).await;
+            c.send(json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}))
+                .await;
+            c.answer(3).await;
+            let notes = c
+                .seen
+                .iter()
+                .filter(|m| m["method"] == "notifications/tools/list_changed")
+                .count();
+            assert_eq!(notes, 1);
+        });
     }
 
     #[test]

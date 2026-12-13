@@ -2091,25 +2091,6 @@ impl Server {
     }
 
     #[tool(
-        description = "Install the BroScribe CLI link and skill for locally detected agent tools.",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = false,
-            open_world_hint = false
-        )
-    )]
-    async fn install_agent_tools(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
-        self.command_write(
-            &ctx,
-            Command::Agents {
-                action: AgentsCmd::Install,
-            },
-            None,
-        )
-        .await
-    }
-
-    #[tool(
         description = "Add a directory e-mail only while the source account is at the reviewed generation.",
         annotations(
             read_only_hint = false,
