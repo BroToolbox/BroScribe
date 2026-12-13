@@ -476,17 +476,21 @@ async fn run_job(s: &Arc<Shared>, job: Job) -> bool {
             );
             let settings = crate::daemon::config_or_default(&s2.cfg.data_dir).notifications;
             meeting.filter(|_| settings.transcript_ready).map(|m| {
-                ready_notification(
+                let shown = ready_notification(
                     &m,
                     &s2.cfg.data_dir,
                     s2.lib.root(),
                     settings.show_meeting_title,
-                )
+                );
+                let untitled = settings
+                    .show_meeting_title
+                    .then(|| ready_notification(&m, &s2.cfg.data_dir, s2.lib.root(), false));
+                (shown, untitled)
             })
         })
         .await;
-        if let Ok(Some(notification)) = ready {
-            s.notify(notification);
+        if let Ok(Some((notification, untitled))) = ready {
+            s.notify_titled(notification, untitled);
         }
     }
     s.publish_state();

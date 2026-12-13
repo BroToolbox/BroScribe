@@ -294,7 +294,9 @@ enum Pending {
         untitled: Option<NotificationRequest>,
         created: Instant,
     },
-    OpenMeeting(NotificationRequest, Instant),
+    /// The notice, its age, and the notice without the meeting title
+    /// when it has one.
+    OpenMeeting(NotificationRequest, Instant, Option<NotificationRequest>),
     OpenIntegration(NotificationRequest, String),
     /// The notice, its session, and the notice without the meeting title
     /// when it has one.
@@ -524,14 +526,13 @@ impl Shared {
                                 ..
                             }
                             | Pending::FailedRecording(n, _, untitled)
+                            | Pending::OpenMeeting(n, _, untitled)
                             | Pending::CalendarReminder {
                                 notification: n,
                                 untitled,
                                 ..
                             } => (n.clone(), untitled.clone()),
-                            Pending::OpenMeeting(n, _) | Pending::OpenIntegration(n, _) => {
-                                (n.clone(), None)
-                            }
+                            Pending::OpenIntegration(n, _) => (n.clone(), None),
                         })
                         .collect()
                 };
@@ -771,7 +772,7 @@ impl Shared {
             pending
                 .values()
                 .filter_map(|notice| match notice {
-                    Pending::OpenMeeting(n, at) => Some((n.clone(), *at)),
+                    Pending::OpenMeeting(n, at, _) => Some((n.clone(), *at)),
                     _ => None,
                 })
                 .collect()
@@ -790,7 +791,7 @@ impl Shared {
                 && matches!(lookup.load(&id), Err(Error::NotFound(_)))
             {
                 let mut pending = lock(&self.pending);
-                if matches!(pending.get(&n.id), Some(Pending::OpenMeeting(_, created)) if *created == at)
+                if matches!(pending.get(&n.id), Some(Pending::OpenMeeting(_, created, _)) if *created == at)
                 {
                     pending.remove(&n.id);
                     self.bus.publish(Event::NotificationDismissed { id: n.id });
@@ -893,7 +894,11 @@ impl Shared {
 
     /// [`Self::notify`] for a notice that shows a meeting title, with the
     /// same notice without it (replayed once titles are hidden).
-    fn notify_titled(&self, n: NotificationRequest, untitled: Option<NotificationRequest>) {
+    pub(crate) fn notify_titled(
+        &self,
+        n: NotificationRequest,
+        untitled: Option<NotificationRequest>,
+    ) {
         if let Some(session) = n.id.strip_prefix("failed-") {
             // Retry changes the stopped state before withdrawing the notice.
             // Serialize publishing with that withdrawal and check the state
@@ -919,12 +924,12 @@ impl Shared {
             let mut pending = lock(&self.pending);
             pending.insert(
                 n.id.clone(),
-                Pending::OpenMeeting(n.clone(), Instant::now()),
+                Pending::OpenMeeting(n.clone(), Instant::now(), untitled),
             );
             let mut meetings = pending
                 .iter()
                 .filter_map(|(id, notice)| match notice {
-                    Pending::OpenMeeting(_, at) => Some((*at, id)),
+                    Pending::OpenMeeting(_, at, _) => Some((*at, id)),
                     _ => None,
                 })
                 .collect::<Vec<_>>();
@@ -1753,7 +1758,7 @@ impl Daemon {
                     (None, _) => Err(IpcError::from_core(&Error::NotFound(format!(
                         "notification {notification_id}"
                     )))),
-                    (Some(Pending::OpenMeeting(notification, _)), "open") => {
+                    (Some(Pending::OpenMeeting(notification, _, _)), "open") => {
                         blocking(move || {
                             let id = notification.meeting_id.ok_or_else(|| {
                                 IpcError::new("invalid_input", "notification has no meeting")
@@ -6327,6 +6332,35 @@ pub(crate) mod tests {
             .outcome
             .unwrap();
 
+        // Final-transcript notices posted while titles are shown also replay
+        // without the title once titles are hidden.
+        Config::update(&d.shared.cfg.data_dir, |config| {
+            config.notifications.show_meeting_title = true;
+            Ok(())
+        })
+        .unwrap();
+        let mut final_shown = notice("final-synthetic-t");
+        final_shown.meeting_id = Some("m-000001".into());
+        final_shown.body = "1 speaker in “Synthetic sync” needs a name.".into();
+        let mut final_hidden = notice("final-synthetic-t");
+        final_hidden.meeting_id = Some("m-000001".into());
+        final_hidden.body = "1 speaker in “Untitled meeting” needs a name.".into();
+        d.shared
+            .notify_titled(final_shown.clone(), Some(final_hidden.clone()));
+        assert_eq!(d.state().pending_notifications[0].body, final_shown.body);
+        Config::update(&d.shared.cfg.data_dir, |config| {
+            config.notifications.show_meeting_title = false;
+            Ok(())
+        })
+        .unwrap();
+        let final_replayed = d.state().pending_notifications;
+        assert_eq!(final_replayed[0].body, final_hidden.body);
+        assert!(!format!("{final_replayed:?}").contains("Synthetic sync"));
+        answer("final-synthetic-t", "dismiss")
+            .await
+            .outcome
+            .unwrap();
+
         let data = d.shared.cfg.data_dir.clone();
         broscribe_integrations::upcoming::set_event_policy(
             &data,
@@ -6364,8 +6398,10 @@ pub(crate) mod tests {
 
         d.shared
             .remind_calendar(notice("calendar-reminder-h"), None, reminder(valid));
+        let mut stale_reminder = reminder(valid);
+        stale_reminder.title = Some("Stale sync".into());
         d.shared
-            .remind_calendar(notice("calendar-reminder-f"), None, reminder(valid));
+            .remind_calendar(notice("calendar-reminder-f"), None, stale_reminder);
         answer("calendar-reminder-f", "record")
             .await
             .outcome

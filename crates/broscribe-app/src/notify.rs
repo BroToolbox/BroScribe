@@ -108,6 +108,27 @@ impl FallbackState {
         self.dismissed.retain(|id| ids.contains(id.as_str()));
         stale
     }
+    /// Updates retained pending and fallback notices whose content changed
+    /// in a daemon snapshot (for example, when meeting titles are hidden),
+    /// without posting a duplicate notification.
+    pub fn refresh(&mut self, requests: &[NotificationRequest]) -> bool {
+        let mut updated = false;
+        for request in requests {
+            if let Some(existing) = self.pending.get_mut(&request.id)
+                && existing != request
+            {
+                *existing = request.clone();
+                updated = true;
+            }
+            if let Some(existing) = self.fallbacks.get_mut(&request.id)
+                && existing != request
+            {
+                *existing = request.clone();
+                updated = true;
+            }
+        }
+        updated
+    }
     pub fn dismiss_locally(&mut self, id: &str) -> bool {
         self.dismissed.insert(id.to_owned());
         self.dismiss(id)
@@ -294,7 +315,8 @@ impl NotificationHost {
                     }
                     DaemonEvent::Received(Event::State(state)) => {
                         let stale = this.state.reconcile(&state.pending_notifications);
-                        let changed = !stale.is_empty();
+                        let refreshed = this.state.refresh(&state.pending_notifications);
+                        let changed = !stale.is_empty() || refreshed;
                         for id in stale {
                             this.deliveries.remove(&id);
                             if let Err(error) = this.notifier.withdraw(&id) {
@@ -1931,5 +1953,19 @@ mod tests {
         assert!(FallbackState::accepts(&ready, "open"));
         assert!(state.dismiss_locally(&ready.id));
         assert!(state.pending.is_empty());
+    }
+    #[test]
+    fn refresh_updates_retained_pending_and_fallback_notices_without_reposting() {
+        let mut state = FallbackState::default();
+        let mut shown = prompt();
+        shown.body = "Meeting app started “Synthetic sync”.".into();
+        assert!(state.delivered(shown.clone(), NotificationDelivery::Denied));
+        assert!(!state.refresh(std::slice::from_ref(&shown)));
+
+        let mut hidden = shown;
+        hidden.body = "A meeting app is using the microphone.".into();
+        assert!(state.refresh(std::slice::from_ref(&hidden)));
+        assert_eq!(state.pending[&hidden.id].body, hidden.body);
+        assert_eq!(state.fallbacks[&hidden.id].body, hidden.body);
     }
 }

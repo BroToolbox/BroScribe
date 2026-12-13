@@ -305,14 +305,16 @@ fn app_off(s: &Shared, app: Option<&str>) -> bool {
 }
 
 /// The reminder's occurrence as the calendar cache has it now: same
-/// occurrence, same start. A cancelled occurrence has left the cache; a moved
-/// one starts elsewhere.
+/// occurrence, same start, not yet ended. A cancelled occurrence has left
+/// the cache; a moved one starts elsewhere.
 fn current_occurrence<'a>(
     events: &'a [CalendarEvent],
     reminder: &CalendarReminder,
+    now: DateTime<Utc>,
 ) -> Option<&'a CalendarEvent> {
     events.iter().find(|event| {
         event.start == reminder.start
+            && now < event.end
             && event.end > event.start
             && event.recording_policy_id().as_deref() == Some(reminder.event_id.as_str())
     })
@@ -418,7 +420,7 @@ pub(crate) fn admit_reminder_start(
             )
         })?
         .0;
-    let Some(event) = current_occurrence(&read.cache.events, reminder) else {
+    let Some(event) = current_occurrence(&read.cache.events, reminder, now) else {
         return Err(IpcError::new(
             "event_changed",
             "This meeting was cancelled or moved. Start the recording yourself.",
@@ -431,10 +433,10 @@ pub(crate) fn admit_reminder_start(
         ));
     }
     Ok(RecordStartParams {
-        title: reminder.title.clone(),
+        title: event.title.clone(),
         app: event.app.clone(),
         // A calendar title, not one the user typed.
-        title_detected: reminder.title.is_some(),
+        title_detected: event.title.is_some(),
         ..Default::default()
     })
 }
@@ -500,7 +502,7 @@ pub(crate) fn disk_low(s: &Shared, session: &str, free_bytes: u64, headroom_s: f
 fn cross_disk(marks: &mut Watermarks, session: &str) -> Option<u32> {
     let crossings = match &marks.disk_low {
         Some(low) if low.session == session && low.fired => return None,
-        Some(low) if low.session == session => low.crossings + 1,
+        Some(low) if low.session == session => low.crossings.saturating_add(1),
         _ => 1,
     };
     marks.disk_low = Some(DiskLow {
@@ -843,17 +845,23 @@ mod tests {
             start,
             expires_at: start + REMINDER_VALID,
         };
-        assert!(current_occurrence(std::slice::from_ref(&current), &reminder).is_some());
+        assert!(
+            current_occurrence(std::slice::from_ref(&current), &reminder, at(10, 5, 0)).is_some()
+        );
+        // Shortened to already ended: ignored as no longer active.
+        let mut shortened = current.clone();
+        shortened.end = start + TimeDelta::minutes(5);
+        assert!(current_occurrence(&[shortened], &reminder, at(10, 5, 0)).is_none());
         // Cancelled: gone from the cache.
-        assert!(current_occurrence(&[], &reminder).is_none());
+        assert!(current_occurrence(&[], &reminder, at(10, 5, 0)).is_none());
         // Moved: same occurrence, another start.
         let mut moved = current.clone();
         moved.start += TimeDelta::minutes(30);
         moved.end += TimeDelta::minutes(30);
-        assert!(current_occurrence(&[moved], &reminder).is_none());
+        assert!(current_occurrence(&[moved], &reminder, at(10, 5, 0)).is_none());
         // Another occurrence at the same time.
         let other = event("synthetic-b", start, 30);
-        assert!(current_occurrence(&[other], &reminder).is_none());
+        assert!(current_occurrence(&[other], &reminder, at(10, 5, 0)).is_none());
     }
 
     #[test]
