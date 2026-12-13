@@ -543,6 +543,14 @@ mod tests {
             }
         }
 
+        /// A timeline where Discord is explicitly set to `ask` (its built-in
+        /// default is `auto`).
+        fn with_discord_ask() -> Self {
+            let mut tl = Self::new();
+            tl.overrides.insert("discord".into(), Policy::Ask);
+            tl
+        }
+
         /// One poll at `secs` with `app` in the given state (others absent).
         fn at(&mut self, secs: u64, app: &str, s: Option<Sighting>) -> Vec<DetectEvent> {
             let mut map = BTreeMap::new();
@@ -674,7 +682,7 @@ mod tests {
 
     #[test]
     fn ask_then_record() {
-        let mut tl = Timeline::new();
+        let mut tl = Timeline::with_discord_ask();
         let e = tl.at(0, "discord", Some(held(TitleState::NotRequired)));
         assert!(matches!(&e[..], [DetectEvent::AskUser { app_id, .. }] if app_id == "discord"));
         assert_eq!(tl.machine.state("discord"), DetectState::Asking);
@@ -698,7 +706,7 @@ mod tests {
 
     #[test]
     fn open_detections_list_active_and_asking_apps() {
-        let mut tl = Timeline::new();
+        let mut tl = Timeline::with_discord_ask();
         let mut map = BTreeMap::new();
         map.insert("teams".to_owned(), held(TitleState::NotRequired));
         map.insert("discord".to_owned(), held(TitleState::NotRequired));
@@ -728,7 +736,7 @@ mod tests {
 
     /// Teams (`auto`, Active) and Discord (`ask`, Asking) both on the mic.
     fn teams_and_discord_open() -> Timeline {
-        let mut tl = Timeline::new();
+        let mut tl = Timeline::with_discord_ask();
         let mut map = BTreeMap::new();
         map.insert("teams".to_owned(), held(TitleState::NotRequired));
         map.insert("discord".to_owned(), held(TitleState::NotRequired));
@@ -770,17 +778,22 @@ mod tests {
     #[test]
     fn reclassify_ask_turns_an_auto_detection_into_a_prompt() {
         let mut tl = teams_and_discord_open();
-        let events = reclassify(&mut tl, &[("teams", Policy::Ask)], None);
+        let events = reclassify(
+            &mut tl,
+            &[("teams", Policy::Ask), ("discord", Policy::Ask)],
+            None,
+        );
         assert!(matches!(
             &events[..],
             [DetectEvent::AskUser { app_id, .. }] if app_id == "teams"
         ));
         assert_eq!(tl.machine.state("teams"), DetectState::Asking);
         // Applying the same policies again changes nothing.
-        assert!(reclassify(&mut tl, &[("teams", Policy::Ask)], None).is_empty());
+        let same = [("teams", Policy::Ask), ("discord", Policy::Ask)];
+        assert!(reclassify(&mut tl, &same, None).is_empty());
         // A start the user accepted under `ask` stays.
         tl.machine.answer("discord", Answer::Record);
-        assert!(reclassify(&mut tl, &[("teams", Policy::Ask)], None).is_empty());
+        assert!(reclassify(&mut tl, &same, None).is_empty());
         assert_eq!(tl.machine.state("discord"), DetectState::Active);
     }
 
@@ -801,17 +814,18 @@ mod tests {
     #[test]
     fn reclassify_leaves_unchanged_policies_and_the_recording_app() {
         let mut tl = teams_and_discord_open();
-        assert!(reclassify(&mut tl, &[], None).is_empty());
+        assert!(reclassify(&mut tl, &[("discord", Policy::Ask)], None).is_empty());
         assert_eq!(tl.machine.state("teams"), DetectState::Active);
         assert_eq!(tl.machine.state("discord"), DetectState::Asking);
         // Teams records: its detection stays so its end stops the recording.
-        assert!(reclassify(&mut tl, &[("teams", Policy::Off)], Some("teams")).is_empty());
+        let policies = [("teams", Policy::Off), ("discord", Policy::Ask)];
+        assert!(reclassify(&mut tl, &policies, Some("teams")).is_empty());
         assert_eq!(tl.machine.state("teams"), DetectState::Active);
     }
 
     #[test]
     fn ask_ignored_stays_quiet_until_release_and_cooldown() {
-        let mut tl = Timeline::new();
+        let mut tl = Timeline::with_discord_ask();
         assert_eq!(
             tl.at(0, "discord", Some(held(TitleState::NotRequired)))
                 .len(),
@@ -830,7 +844,7 @@ mod tests {
 
     #[test]
     fn unanswered_ask_expires() {
-        let mut tl = Timeline::new();
+        let mut tl = Timeline::with_discord_ask();
         let events = tl.run(0, 60, "discord", |t| {
             (t < 10).then(|| held(TitleState::NotRequired))
         });

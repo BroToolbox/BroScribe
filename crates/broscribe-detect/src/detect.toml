@@ -107,8 +107,7 @@ bundle_ids = [
     "com.discordapp.Discord", "com.discordapp.DiscordCanary",
     "discord.exe", "discordptb.exe", "discordcanary.exe",
 ]
-# Voice channels are often not meetings.
-policy = "ask"
+policy = "auto"
 
 [[apps]]
 id = "webex"
