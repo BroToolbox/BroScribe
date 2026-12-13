@@ -1201,6 +1201,36 @@ impl Render for SidebarRecordSlot {
                         .text_left(),
                 );
             slot = slot.child(open_controls(saving_button));
+        } else if style == SidebarSlotStyle::Rail
+            && let Some(seconds) = control
+                .snapshot
+                .connected
+                .then_some(control.snapshot.automatic_save)
+                .flatten()
+            && let Some(saving) = control.saving_display(locale)
+        {
+            let short = format::seconds_in(locale, seconds);
+            let saving_button = Button::new("sidebar-record-saving")
+                .ghost()
+                .small()
+                .w_full()
+                .justify_center()
+                .px(kit::SPACE_1)
+                .tooltip(saving.visible.clone())
+                .accessibility_label(i18n::fmt_in(
+                    locale,
+                    Key::RecordShowControlsSuffix,
+                    &[("status", &saving.visible)],
+                ))
+                .child(
+                    div()
+                        .id("sidebar-record-saving-status")
+                        .spoken(Role::Label, saving.visible)
+                        .text_role(TextRole::Caption)
+                        .whitespace_nowrap()
+                        .child(short),
+                );
+            slot = slot.child(open_controls(saving_button));
         }
         if style != SidebarSlotStyle::Rail
             && control.effective_card_placement() == CardPlacement::SidebarInline
@@ -2052,6 +2082,13 @@ mod tests {
             cx.notify();
         });
         assert_saving(cx, "Saving in 4 s", "Saving automatically");
+        control.update(cx, |control, cx| {
+            control.set_slot_style(SidebarSlotStyle::Rail, cx);
+        });
+        assert_saving(cx, "Saving in 4 s", "Saving automatically");
+        control.update(cx, |control, cx| {
+            control.set_slot_style(SidebarSlotStyle::Full, cx);
+        });
     }
 
     #[gpui::test]

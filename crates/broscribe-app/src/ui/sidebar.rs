@@ -21,7 +21,6 @@ use crate::ui::kit::{self, Button, InSet as _, SetSize as _};
 use crate::ui::type_scale::{TextRole, TextRoleExt as _, tabular};
 use crate::ui::{MainWindow, heading, text_line};
 use crate::views::activity::{ActivityCounts, counts_for, summary_text_in};
-use crate::views::import_sheet::ImportRuns;
 use crate::views::setup;
 
 pub(super) const SIDEBAR_FULL_WIDTH: Rems = rems(14.5);
@@ -196,14 +195,13 @@ type SidebarPlaceAction = Rc<dyn Fn(usize, &mut Window, &mut App)>;
 /// [`MainWindow`] or sibling surfaces.
 pub(super) struct SidebarActivity {
     state: Entity<AppState>,
-    imports: Entity<ImportRuns>,
     counts: ActivityCounts,
     selected: bool,
     tab_stop: bool,
     rail: bool,
     focus: FocusHandle,
     on_select: SidebarAction,
-    _subscriptions: [Subscription; 3],
+    _subscriptions: [Subscription; 2],
 }
 
 impl SidebarActivity {
@@ -215,17 +213,16 @@ impl SidebarActivity {
         on_select: SidebarAction,
         cx: &mut Context<Self>,
     ) -> Self {
-        let imports = ImportRuns::global(cx);
         let (feed, counts, selected) = {
             let app = state.read(cx);
-            let counts = counts_for(app, imports.read(cx), cx);
+            let counts = counts_for(app, cx);
             let selected =
                 SidebarPlace::for_route(app.route()) == Some(SidebarPlace::Activity as usize);
             (app.activity().clone(), counts, selected)
         };
         let sync = |this: &mut Self, cx: &mut Context<Self>| {
             let app = this.state.read(cx);
-            let next_counts = counts_for(app, this.imports.read(cx), cx);
+            let next_counts = counts_for(app, cx);
             let next_selected =
                 SidebarPlace::for_route(app.route()) == Some(SidebarPlace::Activity as usize);
             if next_counts != this.counts || next_selected != this.selected {
@@ -238,10 +235,8 @@ impl SidebarActivity {
             _subscriptions: [
                 cx.observe(&state, move |this, _, cx| sync(this, cx)),
                 cx.observe(&feed, move |this, _, cx| sync(this, cx)),
-                cx.observe(&imports, move |this, _, cx| sync(this, cx)),
             ],
             state,
-            imports,
             counts,
             selected,
             tab_stop,

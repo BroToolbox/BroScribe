@@ -2526,7 +2526,7 @@ impl Render for MainWindow {
                         return;
                     }
                     this.prune_stale_retry_confirmations(cx);
-                    let Some((id, plan, scope)) = this.retry_confirmations.front().cloned() else {
+                    let Some((id, plan, _scope)) = this.retry_confirmations.front().cloned() else {
                         return;
                     };
                     if this.state.read(cx).route().selected_meeting() != Some(&id) {
@@ -2537,17 +2537,27 @@ impl Render for MainWindow {
                         {
                             return;
                         }
+                        let transfer: Vec<bool> = {
+                            let state = this.state.read(cx);
+                            this.retry_confirmations
+                                .iter()
+                                .map(|(_, _, queued_scope)| {
+                                    !matches!(queued_scope, RetryConfirmationScope::Unscoped)
+                                        && queued_scope.is_live(state)
+                                })
+                                .collect()
+                        };
                         this.state
                             .update(cx, |state, cx| state.open_meeting(id.clone(), cx));
-                        if !matches!(scope, RetryConfirmationScope::Unscoped) {
-                            let next_scope = RetryConfirmationScope::MeetingVisit {
-                                id,
-                                visit: this.state.read(cx).route_visit(),
-                            };
-                            for (_, _, queued_scope) in &mut this.retry_confirmations {
-                                if *queued_scope == scope {
-                                    *queued_scope = next_scope.clone();
-                                }
+                        let next_scope = RetryConfirmationScope::MeetingVisit {
+                            id,
+                            visit: this.state.read(cx).route_visit(),
+                        };
+                        for ((_, _, queued_scope), should_transfer) in
+                            this.retry_confirmations.iter_mut().zip(transfer)
+                        {
+                            if should_transfer {
+                                *queued_scope = next_scope.clone();
                             }
                         }
                     }
@@ -9616,9 +9626,10 @@ mod tests {
         });
         visual.run_until_parked();
         runs.read_with(visual, |runs, _| assert_eq!(runs.runs().len(), 2));
-        if visual.debug_bounds("kit-popover-panel").is_none() {
-            open_activity(visual);
-        }
+        assert_eq!(
+            state.read_with(visual, |state, _| state.route().clone()),
+            Route::Activity
+        );
         visual.update(|window, cx| {
             let tree = a11y_tree::draw_and_read(window, cx);
             let row = tree.find(&format!("activity-job-import-sheet:{original}"));
@@ -10792,6 +10803,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let state = shell_state(cx, dir.path());
         let first = split_meeting(&state, "Synthetic first queued", cx);
+        let middle = split_meeting(&state, "Synthetic middle unscoped", cx);
         let second = split_meeting(&state, "Synthetic second queued", cx);
         let (_, visual) = super::u56_tests::root_shell(&state, cx);
         visual.simulate_resize(size(px(1200.), px(800.)));
@@ -10807,7 +10819,11 @@ mod tests {
                 ))
             });
             state.update(cx, |state, cx| {
-                for id in [&first, &second] {
+                for (id, entry_visit) in [
+                    (&first, Some(visit)),
+                    (&middle, None),
+                    (&second, Some(visit)),
+                ] {
                     let meeting = state.library().load_meeting(id).unwrap();
                     assert!(state.open_cleanup_retry_confirmation_for_visit(
                         &serde_json::json!({
@@ -10821,7 +10837,7 @@ mod tests {
                                 "meeting_started_at": meeting.started_at,
                             },
                         }),
-                        Some(visit),
+                        entry_visit,
                         cx,
                     ));
                 }
@@ -10836,6 +10852,7 @@ mod tests {
 
         for (id, title) in [
             (first, "Synthetic first queued"),
+            (middle, "Synthetic middle unscoped"),
             (second, "Synthetic second queued"),
         ] {
             visual.update(|window, cx| {
@@ -17013,6 +17030,13 @@ fn late() -> String { format!(\"{error}\") }\n";
             }))
             .unwrap()
         };
+        let take_recording_announcements = || {
+            announcer
+                .take()
+                .into_iter()
+                .filter(|(words, _)| words == "Recording" || words == "Paused")
+                .collect::<Vec<_>>()
+        };
         daemon.update(visual, |d, cx| {
             d.received(
                 broscribe_ipc::Event::State(Box::new(make_daemon_state("recording", 10.))),
@@ -17023,7 +17047,7 @@ fn late() -> String { format!(\"{error}\") }\n";
         kit::dialog_gate::draw(visual);
         visual.run_until_parked();
         assert_eq!(
-            announcer.take(),
+            take_recording_announcements(),
             vec![("Recording".to_owned(), AnnouncementPriority::Medium)]
         );
 
@@ -17067,40 +17091,58 @@ fn late() -> String { format!(\"{error}\") }\n";
 
         // Container switches across Hidden <-> Full <-> Rail <-> narrow Overlay and
         // Live <-> Identify must not re-announce the unchanged "Recording" status.
+        let assert_mode =
+            |visual: &mut gpui::VisualTestContext,
+             expected: (crate::ui::sidebar::SidebarMode, bool)| {
+                assert_eq!(
+                    main.read_with(visual, |shell, _| shell.resolved_sidebar_mode()),
+                    expected
+                );
+            };
         visual.dispatch_action(crate::menu::ToggleSidebar);
         visual.run_until_parked();
         kit::dialog_gate::draw(visual);
+        assert_mode(visual, (crate::ui::sidebar::SidebarMode::Full, false));
         visual.simulate_resize(size(px(840.), px(760.)));
         visual.run_until_parked();
         kit::dialog_gate::draw(visual);
+        assert_mode(visual, (crate::ui::sidebar::SidebarMode::Rail, false));
         visual.dispatch_action(crate::menu::ToggleSidebar);
         visual.run_until_parked();
         kit::dialog_gate::draw(visual);
+        assert_mode(visual, (crate::ui::sidebar::SidebarMode::Full, true));
         visual.simulate_keystrokes("escape");
         visual.run_until_parked();
         kit::dialog_gate::draw(visual);
+        assert_mode(visual, (crate::ui::sidebar::SidebarMode::Rail, false));
         visual.simulate_resize(size(px(1200.), px(760.)));
         visual.run_until_parked();
         kit::dialog_gate::draw(visual);
+        assert_mode(visual, (crate::ui::sidebar::SidebarMode::Full, false));
         visual.dispatch_action(crate::menu::ToggleSidebar);
         visual.run_until_parked();
         kit::dialog_gate::draw(visual);
+        assert_mode(visual, (crate::ui::sidebar::SidebarMode::Hidden, false));
         state.update(visual, |state, cx| {
             state.navigate(Route::Live, cx);
         });
         visual.run_until_parked();
         kit::dialog_gate::draw(visual);
+        assert_eq!(
+            state.read_with(visual, |s, _| s.route().clone()),
+            Route::Live
+        );
         state.update(visual, |state, cx| {
             state.navigate(Route::Identify { meeting: None }, cx);
         });
         visual.run_until_parked();
         kit::dialog_gate::draw(visual);
+        assert_eq!(
+            state.read_with(visual, |s, _| s.route().clone()),
+            Route::Identify { meeting: None }
+        );
         visual.run_until_parked();
-        let recorded_noise: Vec<_> = announcer
-            .take()
-            .into_iter()
-            .filter(|(words, _)| words == "Recording")
-            .collect();
+        let recorded_noise = take_recording_announcements();
         assert!(
             recorded_noise.is_empty(),
             "unexpected Recording re-announcements across shell transitions: {recorded_noise:?}"
@@ -17116,7 +17158,7 @@ fn late() -> String { format!(\"{error}\") }\n";
         kit::dialog_gate::draw(visual);
         visual.run_until_parked();
         assert_eq!(
-            announcer.take(),
+            take_recording_announcements(),
             vec![("Paused".to_owned(), AnnouncementPriority::Medium)]
         );
     }

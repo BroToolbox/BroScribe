@@ -30,10 +30,9 @@ pub struct ActivityCounts {
 }
 
 impl ActivityCounts {
-    pub(super) fn from_rows(rows: &[Row]) -> Self {
+    pub(super) fn from_items<'a>(items: impl IntoIterator<Item = &'a ActivityItem>) -> Self {
         let mut counts = Self::default();
-        for row in rows {
-            let item = &row.item;
+        for item in items {
             match item.state {
                 ActivityState::Failed if foreign_removal_needs_attention(item) => {
                     counts.partial += 1;
@@ -47,6 +46,10 @@ impl ActivityCounts {
             }
         }
         counts
+    }
+
+    pub(super) fn from_rows(rows: &[Row]) -> Self {
+        Self::from_items(rows.iter().map(|row| &row.item))
     }
 
     pub fn needs_attention(self) -> usize {

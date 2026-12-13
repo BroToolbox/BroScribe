@@ -243,12 +243,7 @@ fn transient(
     }
 }
 
-pub(super) fn rows_from(
-    state: &AppState,
-    imports: &ImportRuns,
-    events: &JobEvents,
-    cx: &App,
-) -> Vec<Row> {
+fn visible_items(state: &AppState, events: &JobEvents, cx: &App) -> Vec<ActivityItem> {
     let feed = state.activity().read(cx);
     let mut items = feed.items().to_vec();
     for job in &events.running_jobs {
@@ -324,14 +319,25 @@ pub(super) fn rows_from(
         item.failure_attempt.clone_from(&failure.attempt);
         items.push(item);
     }
+    items.retain(|item| {
+        !dismissible(item)
+            || item.holds_only_copy
+            || !state.job_failure_dismissed(&item.id, &failure_attempt(item))
+    });
+    items
+}
+
+pub(super) fn rows_from(
+    state: &AppState,
+    imports: &ImportRuns,
+    events: &JobEvents,
+    cx: &App,
+) -> Vec<Row> {
+    let feed = state.activity().read(cx);
+    let mut items = visible_items(state, events, cx);
     activity::sort(&mut items);
     items
         .into_iter()
-        .filter(|item| {
-            !dismissible(item)
-                || item.holds_only_copy
-                || !state.job_failure_dismissed(&item.id, &failure_attempt(item))
-        })
         .map(|mut item| {
             let failure = events.job_failure.as_ref().filter(|failure| {
                 item.state == ActivityState::Failed
@@ -407,14 +413,10 @@ pub(super) fn rows(view: &ActivityToolbar, cx: &App) -> Vec<Row> {
     rows_from(view.state.read(cx), view.imports.read(cx), &view.events, cx)
 }
 
-pub(crate) fn counts_for(
-    state: &AppState,
-    imports: &ImportRuns,
-    cx: &App,
-) -> super::ActivityCounts {
+pub(crate) fn counts_for(state: &AppState, cx: &App) -> super::ActivityCounts {
     let events = JobEvents::of(state);
-    let rows = rows_from(state, imports, &events, cx);
-    super::ActivityCounts::from_rows(&rows)
+    let items = visible_items(state, &events, cx);
+    super::ActivityCounts::from_items(&items)
 }
 
 #[cfg(test)]
