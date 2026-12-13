@@ -249,7 +249,7 @@
   "record.saving.retrying": "En attente de fin d’enregistrement",
   "record.saving.failed": "Impossible d’enregistrer la capture",
   "record.saving.automatic": "Sauvegarde automatique",
-  "record.saving.in_duration": "Enregistrement dans {duration}",
+  "record.saving.in_duration": "Sauvegarde dans {duration}",
   "record.sidebar.start": "Enregistrer",
   "record.sidebar.elapsed": "{status} · {elapsed}",
   "record.show_controls_suffix": "{status} · afficher les contrôles d’enregistrement",

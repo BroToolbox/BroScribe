@@ -19,7 +19,7 @@ use crate::launch::{AgentRecovery, AgentStartStatus, AgentStarter};
 use crate::menu::{BeginRecording, PauseOrResumeRecording, ShowRecordingControls};
 use crate::state::{AppEvent, AppState};
 
-use super::type_scale::{TextRole, TextRoleExt as _};
+use super::type_scale::{TextRole, TextRoleExt as _, tabular};
 use super::{Spoken as _, assets, brand, format, icons, kit, text_line};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -393,6 +393,10 @@ impl RecordControl {
 
     pub fn in_capture(&self) -> bool {
         self.snapshot.connected && self.snapshot.active.is_some()
+    }
+
+    pub(super) fn has_identify_controls(&self) -> bool {
+        self.in_capture() || self.saving_phase_key().is_some()
     }
 
     fn unavailable_status(&self, cx: &App) -> AgentStartStatus {
@@ -1222,14 +1226,14 @@ impl Render for SidebarRecordSlot {
                     Key::RecordShowControlsSuffix,
                     &[("status", &saving.visible)],
                 ))
-                .child(
+                .child(tabular(
                     div()
                         .id("sidebar-record-saving-status")
                         .spoken(Role::Label, saving.visible)
                         .text_role(TextRole::Caption)
                         .whitespace_nowrap()
                         .child(short),
-                );
+                ));
             slot = slot.child(open_controls(saving_button));
         }
         if style != SidebarSlotStyle::Rail
@@ -1512,6 +1516,23 @@ impl Render for IdentifyRecordControls {
                         locale,
                     )),
             );
+        }
+        if let Some(saving) = control.saving_display(locale) {
+            layout = layout.child(open_controls(
+                Button::new("identify-record-saving")
+                    .ghost()
+                    .small()
+                    .accessibility_label(i18n::fmt_in(
+                        locale,
+                        Key::RecordShowControlsSuffix,
+                        &[("status", &saving.visible)],
+                    ))
+                    .child(text_line(
+                        "identify-record-saving-status",
+                        Role::Label,
+                        saving.visible,
+                    )),
+            ));
         }
         layout
     }
@@ -2036,6 +2057,10 @@ mod tests {
                     ("Label", visible)
                 );
                 assert_eq!(
+                    tree.read(tree.find("identify-record-saving-status")),
+                    ("Label", visible)
+                );
+                assert_eq!(
                     tree.read(tree.find("sidebar-record-saving-phase")),
                     ("Status", phase)
                 );
@@ -2086,9 +2111,6 @@ mod tests {
             control.set_slot_style(SidebarSlotStyle::Rail, cx);
         });
         assert_saving(cx, "Saving in 4 s", "Saving automatically");
-        control.update(cx, |control, cx| {
-            control.set_slot_style(SidebarSlotStyle::Full, cx);
-        });
     }
 
     #[gpui::test]

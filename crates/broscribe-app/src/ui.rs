@@ -1587,12 +1587,17 @@ impl MainWindow {
         };
         let (mode, _) = self.resolved_sidebar_mode();
         let mut areas = Vec::new();
-        areas.push((
-            0,
-            self.toolbar_focus.clone(),
-            (self.shows_navigation() && mode == SidebarMode::Hidden)
-                .then(|| self.sidebar_toggle_focus.clone()),
-        ));
+        let toolbar_has_controls = self.shows_navigation()
+            || self.host != HostPlatform::MacOs
+            || self.recording_control.read(cx).has_identify_controls();
+        if toolbar_has_controls {
+            areas.push((
+                0,
+                self.toolbar_focus.clone(),
+                (self.shows_navigation() && mode == SidebarMode::Hidden)
+                    .then(|| self.sidebar_toggle_focus.clone()),
+            ));
+        }
         if self.shows_navigation() && mode != SidebarMode::Hidden {
             areas.push((
                 1,
