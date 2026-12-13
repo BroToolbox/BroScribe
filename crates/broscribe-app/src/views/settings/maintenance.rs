@@ -2,9 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use broscribe_core::activity::{
-    ActivityItem, ActivityKind, ActivityProgress, ActivityState, RECENT_FOR,
-};
+use broscribe_core::activity::{ActivityItem, ActivityKind, ActivityProgress, ActivityState};
 use gpui::component::WindowExt as _;
 use gpui::{BorrowAppContext as _, ClipboardItem};
 
@@ -164,6 +162,9 @@ fn activity_item(operation: Operation) -> Option<ActivityItem> {
         expires_at: None,
         import_path: None,
         related_meetings: Vec::new(),
+        session_id: None,
+        missing_model_id: None,
+        copy_meta: None,
     })
 }
 
@@ -1443,7 +1444,9 @@ impl SettingsView {
                     }
                     item.state = state;
                     item.progress.words = words;
-                    item.expires_at = Some(broscribe_core::schema::now() + RECENT_FOR);
+                    item.expires_at = Some(broscribe_core::activity::done_today_expiry(
+                        broscribe_core::schema::now(),
+                    ));
                     activity.update(cx, |feed, cx| {
                         feed.set_local_items_with_details(
                             operation.id(),

@@ -1632,12 +1632,7 @@ pub fn save_failure(
     }
 }
 
-pub(super) fn conflicting_folders(error: Option<&str>) -> Option<&str> {
-    let (_, paths) = error?
-        .strip_prefix(broscribe_ipc::recording_words::RECORDING_FOLDER_CONFLICT)?
-        .split_once('\n')?;
-    (!paths.trim().is_empty()).then_some(paths)
-}
+pub(super) use broscribe_ipc::recording_words::conflicting_folders;
 
 /// Only the known folder conflict reveals paths in local recovery.
 fn stopped_cause(error: Option<&str>) -> Option<Cow<'static, str>> {
@@ -9836,7 +9831,7 @@ mod tests {
             status,
             Some((
                 Role::Status,
-                "Couldn't transcribe. A model it needs isn't installed.".to_owned()
+                "Couldn't transcribe. A speech model it needs isn't installed.".to_owned()
             ))
         );
         assert!(countdown.is_some_and(|(_, text)| text == "30 seconds"));

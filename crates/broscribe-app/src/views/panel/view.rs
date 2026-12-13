@@ -184,7 +184,10 @@ impl RecordingPanel {
             ),
             cx.observe(&notifications, |_, _, cx| cx.notify()),
             cx.observe(&agent, |_, _, cx| cx.notify()),
-            cx.observe(&activity, |_, _, cx| cx.notify()),
+            cx.observe_in(&activity, window, |this, _, window, cx| {
+                this.sync_library_match(window, cx);
+                cx.notify();
+            }),
             cx.observe_window_activation(window, |this, window, cx| {
                 crate::menu::window_activation_changed(cx);
                 if window.is_window_active() {
@@ -2630,11 +2633,17 @@ impl RecordingPanel {
             // stopped row); a new recording drops finished results of
             // recordings no longer listed. Statuses of the active
             // recording's other controls end with it.
+            let known_sessions: std::collections::HashSet<&str> = model
+                .recording
+                .iter()
+                .map(|r| r.session_id.as_str())
+                .chain(model.stopped.iter().map(|s| s.session_id.as_str()))
+                .collect();
             self.controls.retain(|key, state| {
                 if key.control.per_recording() {
                     key.session
                         .as_deref()
-                        .is_some_and(|s| model.knows_session(s))
+                        .is_some_and(|s| known_sessions.contains(s))
                         || !started
                         || matches!(
                             state.status,
@@ -2700,8 +2709,10 @@ impl RecordingPanel {
             .title_targets()
             .map(|(s, t)| (s.to_owned(), t.map(str::to_owned)))
             .collect();
+        let target_ids: std::collections::HashSet<&str> =
+            targets.iter().map(|(s, _)| s.as_str()).collect();
         self.titles
-            .retain(|session, _| targets.iter().any(|(s, _)| s == session));
+            .retain(|session, _| target_ids.contains(session.as_str()));
         for (session, title) in targets {
             if let Some(editor) = self.titles.get_mut(&session) {
                 if editor.seen == title {

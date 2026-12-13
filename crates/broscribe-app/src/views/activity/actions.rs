@@ -83,7 +83,11 @@ pub(super) fn activate(
     view.feedback = None;
     view.feedback_details = None;
     match operation {
-        Operation::Item(action) if item.actions.contains(action) => {
+        Operation::Item(action)
+            if item.actions.contains(action)
+                && !(action.verb == ActivityVerb::Dismiss
+                    && row.daemon_managed_non_dismissible()) =>
+        {
             activate_item(view, item, action, window, cx);
         }
         Operation::ShowImport if row.show_import => {
@@ -127,7 +131,11 @@ pub(super) fn activate(
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(details));
             }
         }
-        Operation::Dismiss(attempt) if row.dismissible() && *attempt == row.failure_attempt() => {
+        Operation::Dismiss(attempt)
+            if !row.daemon_managed_non_dismissible()
+                && row.dismissible()
+                && *attempt == row.failure_attempt() =>
+        {
             view.state.update(cx, |state, cx| {
                 state.dismiss_job_failure(job_id.to_owned(), attempt.clone(), cx)
             });
@@ -180,6 +188,13 @@ fn activate_item(
             open_meeting(view, &meeting.id, cx);
         }
     } else if action.verb == ActivityVerb::Dismiss {
+        if item
+            .copy_meta
+            .as_ref()
+            .is_some_and(|meta| meta.daemon_managed_non_dismissible)
+        {
+            return;
+        }
         if let Ok(parsed_id) = JobId::parse(&item.id) {
             let attempt = action
                 .command
@@ -588,14 +603,17 @@ fn dismiss_queue_job(
     let app = state.read(cx);
     let visit = app.route_visit();
     let library = app.library().clone();
+    let library_root = library.root().to_path_buf();
     let feed = app.activity().clone();
-    if !feed.update(cx, |feed, cx| feed.begin_command(item, action, cx)) {
-        return;
-    }
     let job_id = item.id.clone();
     let fallback_attempt = expected_attempt
         .clone()
         .unwrap_or_else(|| model::failure_attempt(item));
+    if !feed.update(cx, |feed, cx| {
+        feed.begin_command_with_dismiss_attempt(item, action, Some(fallback_attempt.clone()), cx)
+    }) {
+        return;
+    }
     let keeps_unsaved_recording = item.actions.iter().any(|a| {
         matches!(a.verb, ActivityVerb::Discard) || a.command.as_deref().is_some_and(|args| {
             matches!(args, [record, retry, ..] if record == "record" && retry == "retry")
@@ -618,6 +636,16 @@ fn dismiss_queue_job(
         let result = write.await;
         let dismissed = matches!(&result, Ok(_) | Err(broscribe_core::Error::NotFound(_)));
         let kept_recording_notice = result.is_ok() && keeps_unsaved_recording;
+        // Record dismissal BEFORE finishing the command receipt to avoid a
+        // 1-cycle flicker, fenced on the same open library root.
+        let same_library = state.read_with(cx, |state, _| {
+            state.library().root() == library_root.as_path()
+        });
+        if same_library && dismissed {
+            state.update(cx, |state, cx| {
+                state.dismiss_job_failure(job_id.clone(), fallback_attempt.clone(), cx);
+            });
+        }
         feed.update(cx, |feed, cx| feed.finish_command(&job_id, dismissed, cx));
         let _ = view.update_in(cx, |view, window, cx| {
             if !same_activity_visit(view, visit, cx) {
@@ -649,12 +677,7 @@ fn dismiss_queue_job(
             }
             cx.notify();
         });
-        if dismissed {
-            state.update(cx, |state, cx| {
-                state.dismiss_job_failure(job_id.clone(), fallback_attempt.clone(), cx);
-                state.refresh_activity(cx);
-            });
-        } else {
+        if same_library {
             state.update(cx, |state, cx| state.refresh_activity(cx));
         }
     })

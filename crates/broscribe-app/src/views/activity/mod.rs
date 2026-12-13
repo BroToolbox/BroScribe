@@ -1,6 +1,6 @@
 //! Background-activity controller, page view, and accessible announcements leaf.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _,
@@ -20,6 +20,7 @@ pub(crate) use actions::{
     cleanup_result_details, confirm_cleanup_dismissal, dismissal_details, dismissal_title,
 };
 pub(crate) use model::counts_for;
+pub use model::{ActivityGroup, ActivitySummary, effective_core_ranks, summary};
 #[cfg(test)]
 pub(crate) use model::{failed_job_text, job_label};
 pub(crate) use render::{
@@ -176,18 +177,32 @@ impl ActivityToolbar {
         let imports = ImportRuns::global(cx);
         let app = state.read(cx);
         let route = app.route().clone();
-        let events = model::JobEvents::of(app);
         let feed = app.activity().clone();
+        let include_daemon = feed.read(cx).daemon_activity().is_some();
+        let events = model::JobEvents::of(app, include_daemon);
         Self {
             _subscriptions: [
                 cx.observe(&state, |toolbar, state, cx| {
-                    let next = model::JobEvents::of(state.read(cx));
+                    let include_daemon = state
+                        .read(cx)
+                        .activity()
+                        .read(cx)
+                        .daemon_activity()
+                        .is_some();
+                    let next = model::JobEvents::of(state.read(cx), include_daemon);
                     if next != toolbar.events {
                         toolbar.events = next;
                         cx.notify();
                     }
+                    toolbar.prefetch_missing_model_names(cx);
                 }),
-                cx.observe(&feed, |_, _, cx| cx.notify()),
+                cx.observe(&feed, |toolbar, feed, cx| {
+                    let include_daemon = feed.read(cx).daemon_activity().is_some();
+                    let next = model::JobEvents::of(toolbar.state.read(cx), include_daemon);
+                    toolbar.events = next;
+                    toolbar.prefetch_missing_model_names(cx);
+                    cx.notify();
+                }),
                 cx.observe(&imports, |_, _, cx| cx.notify()),
             ],
             state,
@@ -203,11 +218,40 @@ impl ActivityToolbar {
         }
     }
 
+    fn prefetch_missing_model_names(&self, cx: &mut Context<Self>) {
+        let missing_ids: Vec<String> = {
+            let state = self.state.read(cx);
+            let feed = state.activity().read(cx);
+            let mut ids = Vec::new();
+            for item in feed.items() {
+                if let Some(id) = item.missing_model_id.as_deref()
+                    && state.model_display_name(id).is_none()
+                {
+                    ids.push(id.to_owned());
+                }
+            }
+            if let Some(failure) = self.events.job_failure_missing_model_id()
+                && state.model_display_name(failure).is_none()
+            {
+                ids.push(failure.to_owned());
+            }
+            ids
+        };
+        if !missing_ids.is_empty() {
+            self.state.update(cx, |state, cx| {
+                for id in &missing_ids {
+                    state.ensure_model_display_name(id, cx);
+                }
+            });
+        }
+    }
+
     fn sync_row_focus_handles(&mut self, rows: &[model::Row], cx: &mut Context<Self>) {
+        let row_ids: HashSet<&str> = rows.iter().map(|row| row.item.id.as_str()).collect();
         self.dismissal_focus
-            .retain(|id, _| rows.iter().any(|row| row.item.id == *id));
+            .retain(|id, _| row_ids.contains(id.as_str()));
         self.discard_review_focus
-            .retain(|id, _| rows.iter().any(|row| row.item.id == *id));
+            .retain(|id, _| row_ids.contains(id.as_str()));
         if matches!(self.route, Route::Activity) {
             for row in rows {
                 if row.item.confirmation

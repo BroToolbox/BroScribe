@@ -27,12 +27,12 @@
 //! Cooperative commands ([`CliRunner::run_blocking_cooperative`]) are
 //! never killed: closing their stdin asks them to stop.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::io::{Read, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc as std_mpsc};
 use std::time::{Duration, Instant};
 
@@ -400,6 +400,55 @@ pub enum WorkerState {
     },
 }
 
+/// Shell/Activity notice derived from [`WorkerState`] (SHL-F85).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum WorkerNotice {
+    Restarting { attempt: u32 },
+    Unavailable { crashes: Option<u32> },
+}
+
+impl WorkerNotice {
+    pub(crate) fn from_worker_state(worker: &WorkerState) -> Option<Self> {
+        match worker {
+            WorkerState::Restarting { crashes } => Some(Self::Restarting {
+                attempt: crashes + 1,
+            }),
+            WorkerState::Unavailable { crashes, .. } => {
+                Some(Self::Unavailable { crashes: *crashes })
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Where a transient job progress or failure event originated.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum JobSource {
+    #[default]
+    LocalWorker,
+    Daemon,
+}
+
+/// Outcome of applying a progress event to [`JobsStatus`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApplyOutcome {
+    /// Event was a duplicate, unknown, or already retired; no UI change.
+    Ignored,
+    /// Untokened replay matched a retired failure; active jobs stay untouched
+    /// and the caller should reconcile against the queue/daemon.
+    ReconcileOnly,
+    /// Visible job status changed.
+    Changed,
+}
+
+impl ApplyOutcome {
+    pub fn changed(self) -> bool {
+        self == Self::Changed
+    }
+}
+
+const RETIRED_FAILURE_KEYS_MAX: usize = 256;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ActiveJob {
     pub job_id: String,
@@ -407,6 +456,7 @@ pub struct ActiveJob {
     pub meeting_id: Option<broscribe_core::MeetingId>,
     pub fraction: Option<f64>,
     pub message: Option<String>,
+    pub source: JobSource,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -416,10 +466,22 @@ pub struct FailedJob {
     pub meeting_id: Option<broscribe_core::MeetingId>,
     pub failure_attempt: Option<String>,
     pub message: Option<String>,
+    pub source: JobSource,
+    /// Monotonic sequence stamped by [`JobsStatus::record_failure`].
+    pub seq: u64,
+    /// `true` when the original event arrived without a durable `failure_attempt`
+    /// (so `record_failure` synthesized `event:N`).
+    pub untokened: bool,
 }
 
+type UntokenedSignature = (
+    Option<String>,
+    Option<String>,
+    Option<broscribe_core::MeetingId>,
+);
+
 /// Background processing as the UI shows it.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct JobsStatus {
     pub worker: WorkerState,
     /// Jobs the worker reported as started and not finished yet.
@@ -429,30 +491,193 @@ pub struct JobsStatus {
     /// Newest last, at most 20.
     pub recent_failures: VecDeque<FailedJob>,
     failure_events: u64,
+    /// Shared monotonic failure sequence counter (shared with `ActivityFeed`
+    /// so background queue reads capture `read_start_seq` lock-free).
+    failure_seq: Arc<AtomicU64>,
+    /// Durable `failure_attempt` tokens retired after a retry or superseding
+    /// failure was observed authoritatively on disk (bounded to 256 job keys).
+    retired_failure_attempts: HashMap<String, HashSet<String>>,
+    retired_attempt_order: VecDeque<String>,
+    /// Untokened failure signatures retired after retry/reconciliation (bounded
+    /// to 256 job keys).
+    retired_untokened_failures: HashMap<String, Vec<UntokenedSignature>>,
+    retired_untokened_order: VecDeque<String>,
     /// Status of the last crashed worker.
     pub last_crash: Option<String>,
     /// UI updates applied so far (each one is a coalesced batch).
     pub ui_updates: u64,
 }
 
+impl Default for JobsStatus {
+    fn default() -> Self {
+        Self::with_failure_seq(Arc::new(AtomicU64::new(0)))
+    }
+}
+
 impl JobsStatus {
-    /// Applies one progress event and returns whether anything the UI shows
-    /// changed (a repeated fraction or message does not), so callers notify
-    /// only then. Events without a `job_id` (other than `idle`) are ignored.
-    pub fn apply(&mut self, ev: ProgressEvent) -> bool {
+    pub fn with_failure_seq(failure_seq: Arc<AtomicU64>) -> Self {
+        Self {
+            worker: WorkerState::default(),
+            active: Vec::new(),
+            completed: 0,
+            recent_failures: VecDeque::new(),
+            failure_events: 0,
+            failure_seq,
+            retired_failure_attempts: HashMap::new(),
+            retired_attempt_order: VecDeque::new(),
+            retired_untokened_failures: HashMap::new(),
+            retired_untokened_order: VecDeque::new(),
+            last_crash: None,
+            ui_updates: 0,
+        }
+    }
+
+    pub fn failure_seq(&self) -> &Arc<AtomicU64> {
+        &self.failure_seq
+    }
+
+    pub fn next_failure_seq(&self) -> u64 {
+        self.failure_seq.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    pub fn latest_failure_seq(&self) -> u64 {
+        self.failure_seq.load(Ordering::Acquire)
+    }
+
+    pub fn is_retired_failure_attempt(&self, job_id: &str, attempt: &str) -> bool {
+        self.retired_failure_attempts
+            .get(job_id)
+            .is_some_and(|attempts| attempts.contains(attempt))
+    }
+
+    pub fn retire_failure_attempt(&mut self, job_id: &str, attempt: &str) {
+        if !self.retired_failure_attempts.contains_key(job_id) {
+            if self.retired_failure_attempts.len() >= RETIRED_FAILURE_KEYS_MAX
+                && let Some(oldest) = self.retired_attempt_order.pop_front()
+            {
+                self.retired_failure_attempts.remove(&oldest);
+            }
+            self.retired_attempt_order.push_back(job_id.to_owned());
+        }
+        self.retired_failure_attempts
+            .entry(job_id.to_owned())
+            .or_default()
+            .insert(attempt.to_owned());
+    }
+
+    pub fn retire_untokened_failure(
+        &mut self,
+        job_id: &str,
+        kind: Option<String>,
+        message: Option<String>,
+        meeting_id: Option<broscribe_core::MeetingId>,
+    ) {
+        if !self.retired_untokened_failures.contains_key(job_id) {
+            if self.retired_untokened_failures.len() >= RETIRED_FAILURE_KEYS_MAX
+                && let Some(oldest) = self.retired_untokened_order.pop_front()
+            {
+                self.retired_untokened_failures.remove(&oldest);
+            }
+            self.retired_untokened_order.push_back(job_id.to_owned());
+        }
+        let entries = self
+            .retired_untokened_failures
+            .entry(job_id.to_owned())
+            .or_default();
+        let sig = (kind, message, meeting_id);
+        if !entries.contains(&sig) {
+            entries.push(sig);
+        }
+    }
+
+    pub fn clear_retired_untokened(&mut self, job_id: &str) {
+        if self.retired_untokened_failures.remove(job_id).is_some() {
+            self.retired_untokened_order.retain(|id| id != job_id);
+        }
+    }
+
+    pub fn clear_retired_failures(&mut self) {
+        self.retired_failure_attempts.clear();
+        self.retired_attempt_order.clear();
+        self.retired_untokened_failures.clear();
+        self.retired_untokened_order.clear();
+    }
+
+    fn is_retired_untokened_failure(
+        &self,
+        job_id: &str,
+        eff_kind: Option<&str>,
+        message: Option<&str>,
+        eff_meeting: Option<&broscribe_core::MeetingId>,
+    ) -> bool {
+        self.retired_untokened_failures
+            .get(job_id)
+            .is_some_and(|entries| {
+                entries
+                    .iter()
+                    .any(|(stored_kind, stored_message, stored_meeting)| {
+                        (stored_kind.is_none()
+                            || eff_kind.is_none()
+                            || stored_kind.as_deref() == eff_kind)
+                            && stored_message.as_deref() == message
+                            && (stored_meeting.is_none()
+                                || eff_meeting.is_none()
+                                || stored_meeting.as_ref() == eff_meeting)
+                    })
+            })
+    }
+
+    /// Removes daemon-sourced active jobs without touching local-worker jobs.
+    pub fn clear_daemon_active(&mut self) -> bool {
+        let before = self.active.len();
+        self.active.retain(|j| j.source != JobSource::Daemon);
+        self.active.len() != before
+    }
+
+    /// Removes all daemon-sourced active jobs and recent failures without
+    /// touching local-worker jobs or retired-attempt history.
+    pub fn clear_daemon_all(&mut self) -> bool {
+        let active_before = self.active.len();
+        let failures_before = self.recent_failures.len();
+        self.active.retain(|j| j.source != JobSource::Daemon);
+        self.recent_failures
+            .retain(|f| f.source != JobSource::Daemon);
+        self.active.len() != active_before || self.recent_failures.len() != failures_before
+    }
+
+    /// Removes local-worker active jobs without touching daemon jobs.
+    pub fn clear_local_active(&mut self) -> bool {
+        let before = self.active.len();
+        self.active.retain(|j| j.source != JobSource::LocalWorker);
+        self.active.len() != before
+    }
+
+    /// Applies one progress event from `source` and returns whether anything
+    /// the UI shows changed (a repeated fraction or message does not), so
+    /// callers notify only then. Events without a `job_id` (other than `idle`)
+    /// are ignored.
+    pub fn apply(&mut self, ev: ProgressEvent, source: JobSource) -> ApplyOutcome {
         match ev.event {
             ProgressEventKind::Idle => {
-                let changed = !self.active.is_empty();
-                self.active.clear();
-                changed
+                let before = self.active.len();
+                self.active.retain(|j| j.source != source);
+                if self.active.len() != before {
+                    ApplyOutcome::Changed
+                } else {
+                    ApplyOutcome::Ignored
+                }
             }
-            ProgressEventKind::Unknown => false,
+            ProgressEventKind::Unknown => ApplyOutcome::Ignored,
             ProgressEventKind::JobStarted | ProgressEventKind::Progress => {
                 let Some(job_id) = ev.job_id else {
-                    return false;
+                    return ApplyOutcome::Ignored;
                 };
                 let fraction = ev.fraction.map(|f| f.clamp(0.0, 1.0));
-                match self.active.iter_mut().find(|j| j.job_id == job_id) {
+                match self
+                    .active
+                    .iter_mut()
+                    .find(|j| j.job_id == job_id && j.source == source)
+                {
                     Some(job) => {
                         let before = job.clone();
                         if ev.kind.is_some() {
@@ -467,7 +692,11 @@ impl JobsStatus {
                         if ev.message.is_some() || ev.event == ProgressEventKind::JobStarted {
                             job.message = ev.message;
                         }
-                        *job != before
+                        if *job != before {
+                            ApplyOutcome::Changed
+                        } else {
+                            ApplyOutcome::Ignored
+                        }
                     }
                     None => {
                         self.active.push(ActiveJob {
@@ -476,35 +705,75 @@ impl JobsStatus {
                             meeting_id: ev.meeting_id,
                             fraction,
                             message: ev.message,
+                            source,
                         });
-                        true
+                        ApplyOutcome::Changed
                     }
                 }
             }
-            ProgressEventKind::JobDone | ProgressEventKind::JobFailed => {
+            ProgressEventKind::JobDone => {
                 let Some(job_id) = ev.job_id else {
-                    return false;
+                    return ApplyOutcome::Ignored;
                 };
                 let previous = self
                     .active
                     .iter()
-                    .position(|j| j.job_id == job_id)
+                    .position(|j| j.job_id == job_id && j.source == source)
                     .map(|i| self.active.remove(i));
-                if ev.event == ProgressEventKind::JobDone {
-                    self.completed += 1;
-                    let done_kind = ev
+                self.completed += 1;
+                self.clear_retired_untokened(&job_id);
+                let done_kind = ev
+                    .kind
+                    .as_deref()
+                    .or_else(|| previous.as_ref().and_then(|p| p.kind.as_deref()));
+                self.recent_failures.retain(|f| {
+                    f.job_id != job_id
+                        && !(done_kind == Some(broscribe_core::queue::RECORD_FINAL_KIND)
+                            && f.kind.as_deref()
+                                == Some(broscribe_core::queue::RECORD_PROVISIONAL_KIND))
+                });
+                ApplyOutcome::Changed
+            }
+            ProgressEventKind::JobFailed => {
+                let Some(job_id) = ev.job_id else {
+                    return ApplyOutcome::Ignored;
+                };
+                // Check replay guards BEFORE removing any entry from `self.active`
+                // so a stale failure replay cannot knock out a newer running job.
+                if let Some(attempt) = ev.failure_attempt.as_deref()
+                    && self.is_retired_failure_attempt(&job_id, attempt)
+                {
+                    return ApplyOutcome::Ignored;
+                }
+                if ev.failure_attempt.is_none() {
+                    let active_entry = self
+                        .active
+                        .iter()
+                        .find(|j| j.job_id == job_id && j.source == source);
+                    let eff_kind = ev
                         .kind
                         .as_deref()
-                        .or_else(|| previous.as_ref().and_then(|p| p.kind.as_deref()));
-                    self.recent_failures.retain(|f| {
-                        f.job_id != job_id
-                            && !(done_kind == Some(broscribe_core::queue::RECORD_FINAL_KIND)
-                                && f.kind.as_deref()
-                                    == Some(broscribe_core::queue::RECORD_PROVISIONAL_KIND))
-                    });
-                    return true;
+                        .or_else(|| active_entry.and_then(|p| p.kind.as_deref()));
+                    let eff_meeting = ev
+                        .meeting_id
+                        .as_ref()
+                        .or_else(|| active_entry.and_then(|p| p.meeting_id.as_ref()));
+                    if self.is_retired_untokened_failure(
+                        &job_id,
+                        eff_kind,
+                        ev.message.as_deref(),
+                        eff_meeting,
+                    ) {
+                        return ApplyOutcome::ReconcileOnly;
+                    }
                 }
+                let previous = self
+                    .active
+                    .iter()
+                    .position(|j| j.job_id == job_id && j.source == source)
+                    .map(|i| self.active.remove(i));
                 let had_active = previous.is_some();
+                let untokened = ev.failure_attempt.is_none();
                 let failed = FailedJob {
                     job_id,
                     kind: ev
@@ -515,12 +784,15 @@ impl JobsStatus {
                         .or_else(|| previous.and_then(|p| p.meeting_id)),
                     failure_attempt: ev.failure_attempt,
                     message: ev.message,
+                    source,
+                    seq: 0,
+                    untokened,
                 };
                 let mut earlier = self
                     .recent_failures
                     .iter()
                     .rev()
-                    .filter(|f| f.job_id == failed.job_id);
+                    .filter(|f| f.job_id == failed.job_id && f.source == source);
                 let repeated = match &failed.failure_attempt {
                     Some(attempt) => {
                         earlier.any(|prior| prior.failure_attempt.as_ref() == Some(attempt))
@@ -535,18 +807,29 @@ impl JobsStatus {
                     }
                 };
                 if repeated {
-                    return had_active;
+                    return if had_active {
+                        ApplyOutcome::Changed
+                    } else {
+                        ApplyOutcome::Ignored
+                    };
+                }
+                if failed.failure_attempt.is_some() {
+                    self.clear_retired_untokened(&failed.job_id);
                 }
                 self.record_failure(failed);
-                true
+                ApplyOutcome::Changed
             }
         }
     }
 
-    /// Adds a failed job to [`Self::recent_failures`] (bounded).
+    /// Adds a failed job to [`Self::recent_failures`] (bounded), stamping its
+    /// monotonic sequence number and synthesizing an `event:N` token when none
+    /// was supplied.
     pub fn record_failure(&mut self, mut failed: FailedJob) {
+        failed.seq = self.next_failure_seq();
         if failed.failure_attempt.is_none() {
             // An older agent or a failure without a durable queue record.
+            failed.untokened = true;
             self.failure_events += 1;
             failed.failure_attempt = Some(format!("event:{}", self.failure_events));
         }
@@ -556,12 +839,38 @@ impl JobsStatus {
         self.recent_failures.push_back(failed);
     }
 
+    /// Records a crashed-job failure produced atomically by [`has_pending_jobs`].
+    /// Rejects untokened failures, retired attempts, and duplicate `(job_id, source, attempt)`
+    /// entries. Returns `true` when recorded.
+    pub fn record_exhausted_failure(&mut self, failed: FailedJob) -> bool {
+        if failed.untokened {
+            return false;
+        }
+        let Some(attempt) = failed.failure_attempt.as_deref() else {
+            return false;
+        };
+        if self.is_retired_failure_attempt(&failed.job_id, attempt) {
+            return false;
+        }
+        if self.recent_failures.iter().any(|prior| {
+            prior.job_id == failed.job_id
+                && prior.source == failed.source
+                && prior.failure_attempt.as_deref() == Some(attempt)
+        }) {
+            return false;
+        }
+        self.clear_retired_untokened(&failed.job_id);
+        self.record_failure(failed);
+        true
+    }
+
     /// The agent ended a run that left its job unfinished on purpose (a
     /// speaker recheck continuing in its next turn): no longer active,
     /// neither completed nor failed. Returns whether it was shown active.
-    pub fn left_waiting(&mut self, job_id: &str) -> bool {
+    pub fn left_waiting(&mut self, job_id: &str, source: JobSource) -> bool {
         let before = self.active.len();
-        self.active.retain(|j| j.job_id != job_id);
+        self.active
+            .retain(|j| !(j.job_id == job_id && j.source == source));
         self.active.len() != before
     }
 }
@@ -584,22 +893,11 @@ pub struct QueueCheck {
     pub wake_at: Option<DateTime<FixedOffset>>,
 }
 
-/// First retry delay of a failed job, doubled per attempt spent; the same
-/// policy as the agent's scheduler.
-pub const RETRY_BACKOFF: Duration = Duration::from_secs(10);
-/// Longest retry delay of a failed job.
-pub const MAX_RETRY_DELAY: Duration = Duration::from_secs(3600);
-
-/// The delay before a job that spent `attempts` runs again: none for a
-/// fresh job, then [`RETRY_BACKOFF`] doubled per further attempt, at most
-/// [`MAX_RETRY_DELAY`].
-pub fn retry_delay(attempts: u32) -> Duration {
-    if attempts == 0 {
-        return Duration::ZERO;
-    }
-    let factor = 1u32 << attempts.saturating_sub(1).min(16);
-    RETRY_BACKOFF.saturating_mul(factor).min(MAX_RETRY_DELAY)
-}
+/// First retry delay of a failed job, doubled per attempt spent; re-exported
+/// from [`broscribe_core::queue`] so app, Activity and agent share one policy.
+pub use broscribe_core::queue::{
+    DEFAULT_RETRY_BACKOFF as RETRY_BACKOFF, MAX_RETRY_DELAY, default_retry_delay as retry_delay,
+};
 
 /// Whether the queue holds work a worker could pick up at `now` (the app's
 /// clock), by the queue's own planner ([`QueueSnapshot::pending_work`]
@@ -634,24 +932,23 @@ pub fn has_pending_jobs(
     if !work.exhausted.is_empty() {
         // Bookkeeping only: a busy library must not hide pending work. An
         // exhausted job is never runnable, so the plan above stands.
-        match library.write(|tx| queue.fail_exhausted(tx, probe)) {
+        match library.write(|tx| queue.fail_exhausted_jobs(tx, probe)) {
             Ok(failed) => {
                 tracing::info!("queue: {} crashed job(s) out of attempts", failed.len());
-                for id in failed {
-                    let job = queue.get(&id).ok();
+                for job in failed {
+                    let Some(attempt) = job.failure_attempt() else {
+                        continue;
+                    };
+                    let meeting_id = job.meeting_id();
                     crashed.push(FailedJob {
-                        job_id: id.to_string(),
-                        kind: job.as_ref().map(|j| j.kind.clone()),
-                        meeting_id: job
-                            .as_ref()
-                            .and_then(broscribe_core::queue::Job::meeting_id),
-                        failure_attempt: job
-                            .as_ref()
-                            .and_then(broscribe_core::queue::Job::failure_attempt),
-                        message: Some(
-                            job.and_then(|j| j.error)
-                                .unwrap_or_else(|| "worker crashed".into()),
-                        ),
+                        job_id: job.id.to_string(),
+                        kind: Some(job.kind),
+                        meeting_id,
+                        failure_attempt: Some(attempt),
+                        message: Some(job.error.unwrap_or_else(|| "worker crashed".into())),
+                        source: JobSource::LocalWorker,
+                        seq: 0,
+                        untokened: false,
                     });
                 }
             }
@@ -1250,6 +1547,10 @@ fn without_paths(text: &str) -> String {
 /// own way, never raw.
 pub fn stored_error(stored: &str) -> Option<Error> {
     let stored = stored.trim();
+    let stored = stored
+        .strip_prefix("loading the models failed: ")
+        .unwrap_or(stored)
+        .trim();
     type Kind = fn(String) -> Error;
     let kinds: [(&str, Kind); 17] = [
         ("daemon unavailable: ", Error::DaemonUnavailable),
@@ -3400,7 +3701,7 @@ mod tests {
             let mut s = JobsStatus::default();
             for msg in msgs {
                 if let WorkerMsg::Progress(ev) = msg {
-                    s.apply(ev);
+                    s.apply(ev, JobSource::LocalWorker);
                 }
             }
             (s.active, s.completed, s.recent_failures)
@@ -3412,13 +3713,46 @@ mod tests {
     fn apply_reports_only_visible_changes() {
         let mut s = JobsStatus::default();
         let ev = |json: &str| parse_progress_line(json).unwrap();
-        assert!(s.apply(ev(r#"{"event":"job_started","job_id":"j-1"}"#)));
-        assert!(s.apply(ev(r#"{"event":"progress","job_id":"j-1","fraction":0.5}"#)));
-        assert!(!s.apply(ev(r#"{"event":"progress","job_id":"j-1","fraction":0.5}"#)));
-        assert!(!s.apply(ev(r#"{"event":"progress","job_id":"j-1"}"#)));
-        assert!(!s.apply(ev(r#"{"event":"something_new"}"#)));
-        assert!(s.apply(ev(r#"{"event":"idle"}"#)));
-        assert!(!s.apply(ev(r#"{"event":"idle"}"#)));
+        assert_eq!(
+            s.apply(
+                ev(r#"{"event":"job_started","job_id":"j-1"}"#),
+                JobSource::LocalWorker
+            ),
+            ApplyOutcome::Changed
+        );
+        assert_eq!(
+            s.apply(
+                ev(r#"{"event":"progress","job_id":"j-1","fraction":0.5}"#),
+                JobSource::LocalWorker
+            ),
+            ApplyOutcome::Changed
+        );
+        assert_eq!(
+            s.apply(
+                ev(r#"{"event":"progress","job_id":"j-1","fraction":0.5}"#),
+                JobSource::LocalWorker
+            ),
+            ApplyOutcome::Ignored
+        );
+        assert_eq!(
+            s.apply(
+                ev(r#"{"event":"progress","job_id":"j-1"}"#),
+                JobSource::LocalWorker
+            ),
+            ApplyOutcome::Ignored
+        );
+        assert_eq!(
+            s.apply(ev(r#"{"event":"something_new"}"#), JobSource::LocalWorker),
+            ApplyOutcome::Ignored
+        );
+        assert_eq!(
+            s.apply(ev(r#"{"event":"idle"}"#), JobSource::LocalWorker),
+            ApplyOutcome::Changed
+        );
+        assert_eq!(
+            s.apply(ev(r#"{"event":"idle"}"#), JobSource::LocalWorker),
+            ApplyOutcome::Ignored
+        );
     }
 
     #[test]
@@ -3888,28 +4222,38 @@ exit 3
     fn status_tracks_jobs() {
         let mut s = JobsStatus::default();
         let ev = |json: &str| parse_progress_line(json).unwrap();
-        s.apply(ev(
-            r#"{"event":"job_started","job_id":"j-1","kind":"import"}"#,
-        ));
-        s.apply(ev(
-            r#"{"event":"progress","job_id":"j-1","fraction":1.7,"message":"m"}"#,
-        ));
+        s.apply(
+            ev(r#"{"event":"job_started","job_id":"j-1","kind":"import"}"#),
+            JobSource::LocalWorker,
+        );
+        s.apply(
+            ev(r#"{"event":"progress","job_id":"j-1","fraction":1.7,"message":"m"}"#),
+            JobSource::LocalWorker,
+        );
         assert_eq!(s.active.len(), 1);
         assert_eq!(s.active[0].fraction, Some(1.0));
         assert_eq!(s.active[0].kind.as_deref(), Some("import"));
-        s.apply(ev(
-            r#"{"event":"job_started","job_id":"j-2","kind":"enrich"}"#,
-        ));
-        s.apply(ev(r#"{"event":"job_done","job_id":"j-1"}"#));
-        s.apply(ev(
-            r#"{"event":"job_failed","job_id":"j-2","message":"boom"}"#,
-        ));
+        s.apply(
+            ev(r#"{"event":"job_started","job_id":"j-2","kind":"enrich"}"#),
+            JobSource::LocalWorker,
+        );
+        s.apply(
+            ev(r#"{"event":"job_done","job_id":"j-1"}"#),
+            JobSource::LocalWorker,
+        );
+        s.apply(
+            ev(r#"{"event":"job_failed","job_id":"j-2","message":"boom"}"#),
+            JobSource::LocalWorker,
+        );
         assert!(s.active.is_empty());
         assert_eq!(s.completed, 1);
         assert_eq!(s.recent_failures.len(), 1);
         assert_eq!(s.recent_failures[0].kind.as_deref(), Some("enrich"));
-        s.apply(ev(r#"{"event":"job_started","job_id":"j-3"}"#));
-        s.apply(ev(r#"{"event":"idle"}"#));
+        s.apply(
+            ev(r#"{"event":"job_started","job_id":"j-3"}"#),
+            JobSource::LocalWorker,
+        );
+        s.apply(ev(r#"{"event":"idle"}"#), JobSource::LocalWorker);
         assert!(s.active.is_empty());
     }
 
@@ -4067,6 +4411,9 @@ exit 3
                 meeting_id: None,
                 failure_attempt: job.failure_attempt(),
                 message: Some("worker crashed".into()),
+                source: JobSource::LocalWorker,
+                seq: 0,
+                untokened: false,
             }]
         );
         assert_eq!(job.state, JobState::Failed);

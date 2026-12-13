@@ -839,8 +839,7 @@ impl RecordingPanel {
             .read(cx)
             .activity()
             .read(cx)
-            .pending_removals()
-            .any(|row| row.id == row_id)
+            .is_pending_removal(&row_id)
     }
 
     fn discard_phase(&self, entry: &StoppedRecording, cx: &App) -> (kit::Face, String) {
@@ -3293,13 +3292,16 @@ impl RecordingPanel {
         let since = model.since_state(Instant::now());
         let mut rows = Vec::new();
         let connected = self.daemon.read(cx).connected;
+        let issues_by_session: std::collections::HashMap<&str, &broscribe_ipc::JournalIssue> =
+            model
+                .journal_issues
+                .iter()
+                .map(|issue| (issue.session_id.as_str(), issue))
+                .collect();
         for stopped in &model.stopped {
             let title = meeting_title(stopped.title.as_deref());
             let session = stopped.session_id.as_str();
-            let issue = model
-                .journal_issues
-                .iter()
-                .find(|issue| issue.session_id == session);
+            let issue = issues_by_session.get(session).copied();
             let failure = save_failure(&stopped.state, issue);
             let mut row = kit::card(SharedString::from(format!("stopped-{session}")), cx)
                 .debug_selector({
@@ -3604,18 +3606,27 @@ impl RecordingPanel {
     /// a deleted meeting): shown on their own, never on another recording.
     pub(super) fn unlisted_statuses(&self, cx: &Context<Self>) -> Vec<AnyElement> {
         let model = self.model(cx);
+        let known_sessions: std::collections::HashSet<&str> = model
+            .recording
+            .iter()
+            .map(|r| r.session_id.as_str())
+            .chain(model.stopped.iter().map(|s| s.session_id.as_str()))
+            .collect();
+        let saved_sessions: std::collections::HashSet<&str> =
+            model.saved.iter().map(|r| r.session_id.as_str()).collect();
+        let issue_sessions: std::collections::HashSet<&str> = model
+            .journal_issues
+            .iter()
+            .map(|i| i.session_id.as_str())
+            .collect();
         self.controls
             .keys()
             .filter(|key| key.control.per_recording())
             .filter(|key| {
                 key.session.as_deref().is_none_or(|s| {
-                    !model.knows_session(s)
-                        && !model.saved.iter().any(|r| r.session_id == s)
-                        && !(key.control == Control::ResolveJournal
-                            && model
-                                .journal_issues
-                                .iter()
-                                .any(|issue| issue.session_id == s))
+                    !known_sessions.contains(s)
+                        && !saved_sessions.contains(s)
+                        && !(key.control == Control::ResolveJournal && issue_sessions.contains(s))
                 })
             })
             .filter_map(|key| self.status_line(key, cx))

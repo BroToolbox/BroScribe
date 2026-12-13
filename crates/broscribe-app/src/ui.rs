@@ -140,11 +140,7 @@ impl PaneLayout {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum WorkerNotice {
-    Restarting { attempt: u32 },
-    Unavailable { crashes: Option<u32> },
-}
+use crate::jobs::WorkerNotice;
 
 /// What the shell itself shows from the app state.
 #[derive(Clone, Debug, PartialEq)]
@@ -167,15 +163,7 @@ impl ShellSnapshot {
             review_count: state.review_count(),
             review_count_error: state.review_count_error().map(str::to_owned),
             index_upgrade_progress: state.index_upgrade().progress_key(),
-            worker_notice: match state.jobs().worker {
-                WorkerState::Restarting { crashes } => Some(WorkerNotice::Restarting {
-                    attempt: crashes + 1,
-                }),
-                WorkerState::Unavailable { crashes, .. } => {
-                    Some(WorkerNotice::Unavailable { crashes })
-                }
-                _ => None,
-            },
+            worker_notice: WorkerNotice::from_worker_state(&state.jobs().worker),
             setup_progress: state
                 .config()
                 .setup
@@ -8332,6 +8320,40 @@ mod tests {
         })
     }
 
+    fn authorize_daemon_for_tests(state: &Entity<AppState>, visual: &mut gpui::VisualTestContext) {
+        let feed = state.read_with(visual, |state, _| state.activity().clone());
+        feed.update(visual, |feed, cx| {
+            feed.authorize_daemon_for_tests(
+                crate::jobs::activity::DaemonActivitySnapshot::default(),
+                cx,
+            );
+            feed.set_queue_snapshot_state_for_tests(
+                crate::jobs::activity::QueueSnapshotState::Loaded {
+                    queue_unreadable: false,
+                    unreadable_job_ids: std::collections::HashSet::new(),
+                },
+                cx,
+            );
+        });
+    }
+
+    fn authorize_daemon_for_tests_app(state: &Entity<AppState>, cx: &mut TestAppContext) {
+        let feed = state.read_with(cx, |state, _| state.activity().clone());
+        feed.update(cx, |feed, cx| {
+            feed.authorize_daemon_for_tests(
+                crate::jobs::activity::DaemonActivitySnapshot::default(),
+                cx,
+            );
+            feed.set_queue_snapshot_state_for_tests(
+                crate::jobs::activity::QueueSnapshotState::Loaded {
+                    queue_unreadable: false,
+                    unreadable_job_ids: std::collections::HashSet::new(),
+                },
+                cx,
+            );
+        });
+    }
+
     fn open_activity(visual: &mut gpui::VisualTestContext) {
         kit::dialog_gate::draw(visual);
         let mut trigger = visual.debug_bounds("nav-activity").unwrap();
@@ -8662,6 +8684,7 @@ mod tests {
         });
         let (main, visual) = super::u56_tests::root_shell(&state, cx);
         kit::resize(visual, 1440., 900.);
+        authorize_daemon_for_tests(&state, visual);
         state.update(visual, |state, cx| {
             state.daemon_progress(
                 &broscribe_ipc::JobProgress {
@@ -9354,6 +9377,7 @@ mod tests {
                 ("ListItem", "Activity")
             );
         });
+        authorize_daemon_for_tests(&state, visual);
         for (idx, kind) in ["enrich", "refresh-vectors", "record-final"]
             .into_iter()
             .enumerate()
@@ -9457,6 +9481,9 @@ mod tests {
                         expires_at: None,
                         related_meetings: Vec::new(),
                         import_path: None,
+                        session_id: None,
+                        missing_model_id: None,
+                        copy_meta: None,
                     })
                     .collect();
                 feed.set_local_items("synthetic", rows, cx);
@@ -9530,6 +9557,9 @@ mod tests {
                         expires_at: None,
                         related_meetings: Vec::new(),
                         import_path: None,
+                        session_id: None,
+                        missing_model_id: None,
+                        copy_meta: None,
                     }],
                     cx,
                 );
@@ -9925,6 +9955,7 @@ mod tests {
             }
             assert_recovery(visual, heading);
 
+            authorize_daemon_for_tests(&state, visual);
             state.update(visual, |state, cx| {
                 state.daemon_progress(
                     &broscribe_ipc::JobProgress {
@@ -9979,6 +10010,7 @@ mod tests {
         lib.write(|tx| queue.enqueue(tx, PLAYBACK_KIND, "synthetic", serde_json::json!({})))
             .unwrap();
         let (_, visual) = split_shell(&state, cx);
+        authorize_daemon_for_tests(&state, visual);
         for (model, changed) in [("synthetic-no-changes", false), ("synthetic-changes", true)] {
             let request = lib.write(|tx| learning::request(tx, model, None)).unwrap();
             let row_id = format!("activity-job-{}", request.job_id);
@@ -10374,6 +10406,9 @@ mod tests {
                     expires_at: None,
                     related_meetings: Vec::new(),
                     import_path: None,
+                    session_id: None,
+                    missing_model_id: None,
+                    copy_meta: None,
                 })
                 .collect();
             items.push(ActivityItem {
@@ -10396,6 +10431,9 @@ mod tests {
                 expires_at: None,
                 related_meetings: Vec::new(),
                 import_path: Some("synthetic-busy.json".into()),
+                session_id: None,
+                missing_model_id: None,
+                copy_meta: None,
             });
             feed.set_local_items("activity-layout-fixture", items, cx);
         });
@@ -10494,6 +10532,9 @@ mod tests {
                     expires_at: None,
                     related_meetings: Vec::new(),
                     import_path: None,
+                    session_id: None,
+                    missing_model_id: None,
+                    copy_meta: None,
                 })
                 .collect();
             items.push(ActivityItem {
@@ -10516,6 +10557,9 @@ mod tests {
                 expires_at: None,
                 related_meetings: Vec::new(),
                 import_path: Some("synthetic-page-busy.json".into()),
+                session_id: None,
+                missing_model_id: None,
+                copy_meta: None,
             });
             feed.set_local_items("activity-page-fixture", items, cx);
         });
@@ -11215,6 +11259,7 @@ mod tests {
         let state = shell_state(cx, dir.path());
         let id = split_meeting(&state, "Synthetic orbit check", cx);
         let (_, visual) = split_shell(&state, cx);
+        authorize_daemon_for_tests(&state, visual);
         let publish =
             |visual: &mut gpui::VisualTestContext, meeting_id, message: Option<&str>, fraction| {
                 state.update(visual, |state, cx| {
@@ -11284,6 +11329,7 @@ mod tests {
         let state = shell_state(cx, dir.path());
         let id = split_meeting(&state, "Synthetic telescope review", cx);
         let (main, visual) = split_shell(&state, cx);
+        authorize_daemon_for_tests(&state, visual);
         let event = broscribe_ipc::JobProgress {
             job_id: "synthetic-failure".into(),
             kind: "enrich".into(),
@@ -11331,7 +11377,7 @@ mod tests {
             assert!(main.content_focus.contains_focused(window, cx));
             assert!(main.activity.page_focus(cx).is_focused(window));
         });
-        assert!(state.read_with(visual, |state, _| state.shown_job_failure().is_none()));
+        assert!(state.read_with(visual, |state, _| state.shown_job_failure(true).is_none()));
         state.update(visual, |state, cx| state.daemon_progress(&event, cx));
         visual.run_until_parked();
         let assert_dismissed = |visual: &mut gpui::VisualTestContext| {
@@ -11536,7 +11582,7 @@ mod tests {
             );
             assert_eq!(
                 tree.read(tree.find("job-failure")).1,
-                "A model it needs isn't installed."
+                "A speech model it needs isn't installed."
             );
             assert_eq!(tree.read(tree.find("job-try-again")).0, "Button");
             assert_eq!(tree.read(tree.find("job-discard-recording")).0, "Button");
@@ -11554,7 +11600,7 @@ mod tests {
             .unwrap_or_default();
         assert!(copied.contains(job.as_str()), "{copied}");
         assert!(
-            copied.contains("Cause: A model it needs isn't installed."),
+            copied.contains("Cause: A speech model it needs isn't installed."),
             "{copied}"
         );
         assert!(
@@ -12783,6 +12829,7 @@ mod tests {
         let request = lib
             .write(|tx| learning::request(tx, &model, Some(&s.meeting)))
             .unwrap();
+        authorize_daemon_for_tests_app(&state, cx);
         state.update(cx, |st, cx| st.recheck_requested(request.clone(), cx));
         cx.run_until_parked();
 
@@ -12980,6 +13027,10 @@ mod tests {
         progress("progress", Some(&counts(5)), cx);
         assert!(draw(cx).is_empty());
 
+        // Clear the corrupted job record so Activity can verify the queue
+        // snapshot before projecting the daemon-sourced failure alert.
+        std::fs::remove_file(&job_file).unwrap();
+
         // The job fails: the Activity's alert speaks once.
         progress("failed", Some("synthetic failure"), cx);
         assert_eq!(
@@ -13001,6 +13052,9 @@ mod tests {
             meeting_id: None,
             failure_attempt: None,
             message: Some("model missing: synthetic-model is not installed".into()),
+            source: crate::jobs::JobSource::LocalWorker,
+            seq: 0,
+            untokened: true,
         };
         fixture.state.read_with(cx, |state, _| {
             assert_eq!(
@@ -13319,6 +13373,7 @@ mod tests {
             }
         });
         let shell = shell.borrow().clone().expect("the main window's view");
+        authorize_daemon_for_tests_app(&state, cx);
         cx.run_until_parked();
         let draw = |cx: &mut TestAppContext| {
             cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
@@ -16628,6 +16683,7 @@ fn late() -> String { format!(\"{error}\") }\n";
         visual.run_until_parked();
 
         // Start a running job first so its count (1 running) is already settled.
+        authorize_daemon_for_tests(&state, visual);
         state.update(visual, |state, cx| {
             state.daemon_progress(
                 &broscribe_ipc::JobProgress {
@@ -17320,6 +17376,9 @@ fn late() -> String { format!(\"{error}\") }\n";
                         expires_at: None,
                         related_meetings: Vec::new(),
                         import_path: None,
+                        session_id: None,
+                        missing_model_id: None,
+                        copy_meta: None,
                     },
                     ActivityItem {
                         id: "fr-failed".into(),
@@ -17341,6 +17400,9 @@ fn late() -> String { format!(\"{error}\") }\n";
                         expires_at: None,
                         related_meetings: Vec::new(),
                         import_path: None,
+                        session_id: None,
+                        missing_model_id: None,
+                        copy_meta: None,
                     },
                 ],
                 cx,

@@ -15,7 +15,7 @@ use crate::ui::kit::Input;
 use broscribe_core::MeetingId;
 use broscribe_core::activity::{
     ActivityAction, ActivityItem, ActivityKind, ActivityMeeting, ActivityProgress, ActivityState,
-    ActivityVerb, RECENT_FOR,
+    ActivityVerb,
 };
 use broscribe_core::import_files::{MANIFEST_FORMAT, is_media};
 use broscribe_core::schema::Handling;
@@ -1043,9 +1043,12 @@ impl ActivityProvider for ImportRuns {
                                     ActivityState::DoneRecently | ActivityState::DoneWithProblems
                                 )
                         })
-                        .and_then(|time| time.checked_add_signed(RECENT_FOR)),
+                        .map(broscribe_core::activity::done_today_expiry),
                     related_meetings,
                     import_path: Some(run.path.clone()),
+                    session_id: None,
+                    missing_model_id: None,
+                    copy_meta: None,
                 }
             })
             .collect()

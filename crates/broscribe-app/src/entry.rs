@@ -1062,12 +1062,15 @@ fn launched(
     // The first snapshot after (re)connecting: the speaker recheck may have
     // finished or progressed while the app was not listening.
     let mut recheck_synced = false;
+    let mut daemon_library: Option<String> = None;
     cx.subscribe(&daemon, {
         let shell = shell.clone();
         let state = state.clone();
         move |_, event: &DaemonEvent, cx| {
             if matches!(event, DaemonEvent::Disconnected) {
                 recheck_synced = false;
+                daemon_library = None;
+                state.update(cx, |state, cx| state.daemon_disconnected(cx));
                 if let Some(shell) = shell.borrow_mut().as_mut()
                     && shell.pending_dock_recording.take().is_some()
                 {
@@ -1082,6 +1085,12 @@ fn launched(
                 shell.sync_taskbar(cx);
             }
             if let DaemonEvent::Received(broscribe_ipc::Event::State(snapshot)) = event {
+                if daemon_library.as_deref() != Some(snapshot.library.as_str()) {
+                    if daemon_library.is_some() {
+                        state.update(cx, |state, cx| state.daemon_disconnected(cx));
+                    }
+                    daemon_library = Some(snapshot.library.clone());
+                }
                 if let Some(shell) = shell.borrow_mut().as_mut()
                     && let Some((command, cold_launch)) = shell.pending_dock_recording.take()
                 {
@@ -1104,7 +1113,11 @@ fn launched(
                 session = next;
                 if let Some(progress) = &snapshot.jobs.running {
                     state.update(cx, |state, cx| state.daemon_progress(progress, cx));
+                } else {
+                    state.update(cx, |state, cx| state.daemon_clear_active(cx));
                 }
+            } else if let DaemonEvent::Received(broscribe_ipc::Event::Lagged { .. }) = event {
+                state.update(cx, |state, cx| state.daemon_clear_active(cx));
             } else if let DaemonEvent::Received(broscribe_ipc::Event::JobProgress(progress)) = event
             {
                 state.update(cx, |state, cx| state.daemon_progress(progress, cx));

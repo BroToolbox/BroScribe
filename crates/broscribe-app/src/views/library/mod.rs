@@ -375,7 +375,7 @@ fn project_rows(
     day: NaiveDate,
 ) -> Vec<LibraryRow> {
     let results = search.results();
-    let mut rows = if search.query().text.is_some() {
+    let rows = if search.query().text.is_some() {
         let mut rows = Vec::new();
         let metadata = search.metadata_count();
         for (label, range) in [
@@ -392,21 +392,32 @@ fn project_rows(
         group_by_day(results, day)
     };
     if let Some(now) = now {
-        rows.retain(|row| match row {
-            LibraryRow::Meeting(i) => {
-                search.recording_session(&results[*i].meeting_id) != Some(&now.session)
-            }
-            _ => true,
-        });
-        // A draft replaced by the Now row may have been its section's only row.
-        for i in (0..rows.len()).rev() {
-            if matches!(rows[i], LibraryRow::Day(_))
-                && !matches!(rows.get(i + 1), Some(LibraryRow::Meeting(_)))
-            {
-                rows.remove(i);
+        let mut projected = Vec::with_capacity(rows.len() + 2);
+        projected.push(LibraryRow::Day("Now".into()));
+        projected.push(LibraryRow::Now);
+        let mut pending_day: Option<LibraryRow> = None;
+        for row in rows {
+            match row {
+                LibraryRow::Day(_) => {
+                    pending_day = Some(row);
+                }
+                LibraryRow::Meeting(i) => {
+                    if search.recording_session(&results[i].meeting_id) != Some(&now.session) {
+                        if let Some(day_row) = pending_day.take() {
+                            projected.push(day_row);
+                        }
+                        projected.push(LibraryRow::Meeting(i));
+                    }
+                }
+                other => {
+                    if let Some(day_row) = pending_day.take() {
+                        projected.push(day_row);
+                    }
+                    projected.push(other);
+                }
             }
         }
-        rows.splice(0..0, [LibraryRow::Day("Now".into()), LibraryRow::Now]);
+        return projected;
     }
     rows
 }

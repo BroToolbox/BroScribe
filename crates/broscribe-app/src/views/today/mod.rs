@@ -81,14 +81,19 @@ impl Capture {
             status: recording.status,
             auto_stop: recording.auto_stop.clone(),
         });
+        let issues_by_session: std::collections::HashMap<&str, &broscribe_ipc::JournalIssue> =
+            model
+                .journal_issues
+                .iter()
+                .map(|issue| (issue.session_id.as_str(), issue))
+                .collect();
         let saving: Vec<_> = model
             .stopped
             .iter()
             .filter_map(|recording| {
-                let issue = model
-                    .journal_issues
-                    .iter()
-                    .find(|issue| issue.session_id == recording.session_id);
+                let issue = issues_by_session
+                    .get(recording.session_id.as_str())
+                    .copied();
                 let (phase, detail, conflict_paths) =
                     match panel::save_failure(&recording.state, issue) {
                         Some(failure) => {
@@ -435,9 +440,11 @@ impl TodayView {
         }
         let update = self.updates.read(cx).menu_state(capture.live.is_some());
         if self.capture != capture || self.update != update {
+            let saving_ids: std::collections::HashSet<&str> =
+                capture.saving.iter().map(|row| row.id.as_str()).collect();
             self.recording_feedback.retain(|id, _| {
                 capture.live.as_ref().is_some_and(|live| live.id == *id)
-                    || capture.saving.iter().any(|row| row.id == *id)
+                    || saving_ids.contains(id.as_str())
             });
             self.capture = capture;
             self.update = update;
