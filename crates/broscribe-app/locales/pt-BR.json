@@ -625,5 +625,69 @@
   "interim.import.choose_files": "Escolher arquivos…",
   "interim.import.choose_folder": "Importar pasta…",
   "interim.dictation.heading": "Ditado",
-  "interim.dictation.body": "O ditado por voz chega em uma próxima versão."
+  "interim.dictation.body": "O ditado por voz chega em uma próxima versão.",
+  "activity.group.needs_you": "Precisa de você",
+  "activity.group.in_progress": "Em andamento",
+  "activity.group.queued": "Na fila",
+  "activity.group.done_today": "Concluídas hoje",
+  "activity.summary.needs_you": {
+    "one": "{n} precisa de você",
+    "other": "{n} precisam de você"
+  },
+  "activity.summary.in_progress": {
+    "one": "{n} em andamento",
+    "other": "{n} em andamento"
+  },
+  "activity.summary.queued": {
+    "one": "{n} na fila",
+    "other": "{n} na fila"
+  },
+  "activity.summary.done_today": {
+    "one": "{n} concluída hoje",
+    "other": "{n} concluídas hoje"
+  },
+  "activity.badge.failed": "Falhou",
+  "activity.badge.attention": "Precisa de atenção",
+  "activity.badge.confirm": "Confirmação necessária",
+  "activity.badge.in_progress": "Em andamento",
+  "activity.badge.queued": "Na fila",
+  "activity.badge.done": "Concluída",
+  "activity.badge.stopped": "Interrompida",
+  "activity.queued.next": "Começa em seguida",
+  "activity.queued.ahead": {
+    "one": "Começa quando {n} tarefa terminar",
+    "other": "Começa quando {n} tarefas terminarem"
+  },
+  "activity.empty.title": "Nada em andamento agora",
+  "activity.empty.body": "Gravações em transcrição, resumos, importações e downloads de modelos aparecem aqui. Tarefas concluídas ficam até o fim do dia.",
+  "activity.list.aria": "Tarefas em segundo plano",
+  "activity.progress.aria": "Progresso de {title}",
+  "activity.request.sending": "Enviando solicitação…",
+  "activity.request.awaiting": "Aguardando atualização do status da tarefa…",
+  "activity.copied": "Copiado",
+  "activity.details_copied": "Detalhes copiados.",
+  "activity.action.ok": "OK",
+  "activity.action.open": "Abrir",
+  "activity.action.open_meeting_a11y": "Abrir reunião {title}",
+  "activity.action.open_related": "Abrir reunião relacionada {n}",
+  "activity.action.speech_models": "Modelos de fala…",
+  "activity.action.show_folder": "Mostrar pasta",
+  "activity.action.show_import": "Mostrar importação",
+  "activity.action.discard_recording": "Descartar gravação…",
+  "activity.action.review_discard": "Revisar descarte",
+  "activity.action.keep_recording": "Manter gravação",
+  "activity.action.dismiss_foreign": "Dispensar solicitação de outro perfil",
+  "activity.action.dismiss_legacy": "Dispensar solicitação antiga",
+  "activity.action.for_target": "{action} para {target}",
+  "activity.action.a11y_with_item": "{action}, {item}",
+  "activity.action.a11y_with_target": "{action}, {item} · {target}",
+  "activity.action.a11y_with_file": "{action} {file}",
+  "activity.row.a11y_with_status": "{title}, {status}",
+  "activity.announcement.failed_subject": "{label}: {subject}.",
+  "activity.announcement.failed_plain": "{label}.",
+  "activity.announcement.failed_subject_detail": "{label}: {subject}. {detail}",
+  "activity.announcement.failed_plain_detail": "{label}. {detail}",
+  "activity.announcement.running_detail": "{label} · {detail}",
+  "activity.feedback.dialog_blocked": "Feche a janela aberta e tente novamente.",
+  "activity.feedback.recording_changed": "Esta gravação mudou enquanto a confirmação estava aberta."
 }

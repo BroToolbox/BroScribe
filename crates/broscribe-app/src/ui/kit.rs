@@ -1278,6 +1278,9 @@ pub enum BadgeTone {
     /// Offered, not settled: *Suggested · Ana Example*. Dashed, like every
     /// unconfirmed mark.
     Suggested,
+    /// A failure pill on Activity rows and the sidebar failure count badge
+    /// (glyph-free soft danger fill, danger border and AA danger text).
+    Failed,
     /// A decision needs attention, or a line is undecided: *Unresolved*.
     /// The warning-soft fill with the attention triangle.
     Attention,
@@ -1311,6 +1314,7 @@ pub fn badge(tone: BadgeTone, text: impl Into<SharedString>, cx: &App) -> Div {
             colours.success_border,
         ),
         BadgeTone::Suggested => (gpui::transparent_black(), theme.foreground, theme.input),
+        BadgeTone::Failed => (colours.danger_soft, theme.danger, colours.danger_border),
         BadgeTone::Attention | BadgeTone::Unresolved => {
             (colours.warning_soft, theme.warning, theme.warning)
         }

@@ -625,5 +625,69 @@
   "interim.import.choose_files": "Choisir des fichiers…",
   "interim.import.choose_folder": "Importer un dossier…",
   "interim.dictation.heading": "Dictée",
-  "interim.dictation.body": "La dictée vocale arrive dans une prochaine version."
+  "interim.dictation.body": "La dictée vocale arrive dans une prochaine version.",
+  "activity.group.needs_you": "Vous attend",
+  "activity.group.in_progress": "En cours",
+  "activity.group.queued": "En file",
+  "activity.group.done_today": "Terminées aujourd’hui",
+  "activity.summary.needs_you": {
+    "one": "{n} vous attend",
+    "other": "{n} vous attendent"
+  },
+  "activity.summary.in_progress": {
+    "one": "{n} en cours",
+    "other": "{n} en cours"
+  },
+  "activity.summary.queued": {
+    "one": "{n} en file",
+    "other": "{n} en file"
+  },
+  "activity.summary.done_today": {
+    "one": "{n} terminée aujourd’hui",
+    "other": "{n} terminées aujourd’hui"
+  },
+  "activity.badge.failed": "Échec",
+  "activity.badge.attention": "Attention requise",
+  "activity.badge.confirm": "Confirmation requise",
+  "activity.badge.in_progress": "En cours",
+  "activity.badge.queued": "En file",
+  "activity.badge.done": "Terminée",
+  "activity.badge.stopped": "Arrêtée",
+  "activity.queued.next": "Démarre ensuite",
+  "activity.queued.ahead": {
+    "one": "Démarre après {n} tâche",
+    "other": "Démarre après {n} tâches"
+  },
+  "activity.empty.title": "Aucune tâche en cours",
+  "activity.empty.body": "Les enregistrements en cours de transcription, résumés, imports et téléchargements de modèles apparaissent ici. Les tâches terminées restent jusqu’à la fin de la journée.",
+  "activity.list.aria": "Tâches en arrière-plan",
+  "activity.progress.aria": "Progression de {title}",
+  "activity.request.sending": "Envoi de la demande…",
+  "activity.request.awaiting": "En attente de mise à jour du statut…",
+  "activity.copied": "Copié",
+  "activity.details_copied": "Détails copiés.",
+  "activity.action.ok": "OK",
+  "activity.action.open": "Ouvrir",
+  "activity.action.open_meeting_a11y": "Ouvrir la réunion {title}",
+  "activity.action.open_related": "Ouvrir la réunion associée {n}",
+  "activity.action.speech_models": "Modèles vocaux…",
+  "activity.action.show_folder": "Afficher le dossier",
+  "activity.action.show_import": "Voir l’import",
+  "activity.action.discard_recording": "Supprimer l’enregistrement…",
+  "activity.action.review_discard": "Vérifier la suppression",
+  "activity.action.keep_recording": "Conserver l’enregistrement",
+  "activity.action.dismiss_foreign": "Ignorer la demande d’un autre profil",
+  "activity.action.dismiss_legacy": "Ignorer l’ancienne demande",
+  "activity.action.for_target": "{action} pour {target}",
+  "activity.action.a11y_with_item": "{action}, {item}",
+  "activity.action.a11y_with_target": "{action}, {item} · {target}",
+  "activity.action.a11y_with_file": "{action} {file}",
+  "activity.row.a11y_with_status": "{title}, {status}",
+  "activity.announcement.failed_subject": "{label}\u00a0: {subject}.",
+  "activity.announcement.failed_plain": "{label}.",
+  "activity.announcement.failed_subject_detail": "{label}\u00a0: {subject}. {detail}",
+  "activity.announcement.failed_plain_detail": "{label}. {detail}",
+  "activity.announcement.running_detail": "{label} · {detail}",
+  "activity.feedback.dialog_blocked": "Fermez la boîte de dialogue ouverte, puis réessayez.",
+  "activity.feedback.recording_changed": "Cet enregistrement a changé pendant que la confirmation était ouverte."
 }

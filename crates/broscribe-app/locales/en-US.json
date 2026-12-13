@@ -781,5 +781,69 @@
   "interim.import.choose_files": "Choose files…",
   "interim.import.choose_folder": "Import folder…",
   "interim.dictation.heading": "Dictation",
-  "interim.dictation.body": "Voice dictation arrives in an upcoming release."
+  "interim.dictation.body": "Voice dictation arrives in an upcoming release.",
+  "activity.group.needs_you": "Needs you",
+  "activity.group.in_progress": "In progress",
+  "activity.group.queued": "Queued",
+  "activity.group.done_today": "Done today",
+  "activity.summary.needs_you": {
+    "one": "{n} needs you",
+    "other": "{n} need you"
+  },
+  "activity.summary.in_progress": {
+    "one": "{n} in progress",
+    "other": "{n} in progress"
+  },
+  "activity.summary.queued": {
+    "one": "{n} queued",
+    "other": "{n} queued"
+  },
+  "activity.summary.done_today": {
+    "one": "{n} done today",
+    "other": "{n} done today"
+  },
+  "activity.badge.failed": "Failed",
+  "activity.badge.attention": "Needs attention",
+  "activity.badge.confirm": "Needs confirmation",
+  "activity.badge.in_progress": "In progress",
+  "activity.badge.queued": "Queued",
+  "activity.badge.done": "Done",
+  "activity.badge.stopped": "Stopped",
+  "activity.queued.next": "Starts next",
+  "activity.queued.ahead": {
+    "one": "Starts when {n} task finishes",
+    "other": "Starts when {n} tasks finish"
+  },
+  "activity.empty.title": "Nothing running right now",
+  "activity.empty.body": "Recordings being transcribed, summaries, imports and model downloads appear here. Finished jobs stay through the end of the day.",
+  "activity.list.aria": "Background jobs",
+  "activity.progress.aria": "{title} progress",
+  "activity.request.sending": "Sending request…",
+  "activity.request.awaiting": "Waiting for the job status to update…",
+  "activity.copied": "Copied",
+  "activity.details_copied": "Details copied.",
+  "activity.action.ok": "OK",
+  "activity.action.open": "Open",
+  "activity.action.open_meeting_a11y": "Open meeting {title}",
+  "activity.action.open_related": "Open related meeting {n}",
+  "activity.action.speech_models": "Speech models…",
+  "activity.action.show_folder": "Show folder",
+  "activity.action.show_import": "Show import",
+  "activity.action.discard_recording": "Discard recording…",
+  "activity.action.review_discard": "Review discard",
+  "activity.action.keep_recording": "Keep recording",
+  "activity.action.dismiss_foreign": "Dismiss request from another profile",
+  "activity.action.dismiss_legacy": "Dismiss older request",
+  "activity.action.for_target": "{action} for {target}",
+  "activity.action.a11y_with_item": "{action}, {item}",
+  "activity.action.a11y_with_target": "{action}, {item} · {target}",
+  "activity.action.a11y_with_file": "{action} {file}",
+  "activity.row.a11y_with_status": "{title}, {status}",
+  "activity.announcement.failed_subject": "{label}: {subject}.",
+  "activity.announcement.failed_plain": "{label}.",
+  "activity.announcement.failed_subject_detail": "{label}: {subject}. {detail}",
+  "activity.announcement.failed_plain_detail": "{label}. {detail}",
+  "activity.announcement.running_detail": "{label} · {detail}",
+  "activity.feedback.dialog_blocked": "Close the open dialog, then try again.",
+  "activity.feedback.recording_changed": "This recording changed while the confirmation was open."
 }
