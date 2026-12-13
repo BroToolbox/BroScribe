@@ -97,7 +97,33 @@ jobs:
         run: python3 -m unittest discover -s scripts/tests
 
       - name: Localized release notes
-        run: python3 scripts/release-metadata.py release-notes --root release-notes
+        env:
+          CHECKOUT_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          args=(release-notes --root release-notes)
+          if [[ "$EVENT_NAME" == "pull_request" && -n "$BASE_SHA" ]]; then
+            auth="$(printf 'x-access-token:%s' "$CHECKOUT_TOKEN" | base64 | tr -d '\n')"
+            echo "::add-mask::${auth}"
+            for attempt in 1 2 3; do
+              if GIT_CONFIG_COUNT=1 \
+                GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
+                GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}" \
+                git fetch --quiet --no-tags --depth=1 origin "${BASE_SHA}"; then
+                break
+              fi
+              [[ "$attempt" -lt 3 ]] || exit 1
+              sleep $((attempt * 5))
+            done
+            head_ver="$(python3 -c 'import tomllib; from pathlib import Path; print(tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"])')"
+            base_ver="$(git show "${BASE_SHA}:Cargo.toml" | python3 -c 'import sys, tomllib; print(tomllib.loads(sys.stdin.read())["workspace"]["package"]["version"])')"
+            if [[ "$head_ver" != "$base_ver" ]]; then
+              args+=(--require-version "$head_ver")
+            fi
+          fi
+          python3 scripts/release-metadata.py "${args[@]}"
 
       - name: Install the pinned Rust toolchain
         run: |

@@ -340,11 +340,13 @@ MAX_RELEASE_NOTE_HIGHLIGHT_CHARS = 180
 MAX_RELEASE_NOTE_HIGHLIGHT_BYTES = 512
 MAX_RELEASE_NOTE_BODY_BYTES = 16 * 1024
 MAX_RELEASE_NOTES_TOTAL_BYTES = 64 * 1024
-LOCALE_TAG_RE = re.compile(r"[a-z]{2,3}(?:-[A-Za-z0-9]{1,8})*")
+LOCALE_TAG_RE = re.compile(r"[a-z]{2,3}(?:-[A-Z][a-z]{3})?(?:-(?:[A-Z]{2}|[0-9]{3}))?")
 PR_NUMBER_RE = re.compile(r"#\d+")
 NBR_TAG_RE = re.compile(r"\[NBR\]", re.IGNORECASE)
 BOLD_SCOPE_PREFIX_RE = re.compile(r"\*\*[^*\n]+:\*\*")
 MARKDOWN_LINK_RE = re.compile(r"\[[^\]\n]+\]\([^)\n]+\)")
+UNTRANSLATED_MARKER = "<!-- TODO: translate -->"
+UNTRANSLATED_MARKER_RE = re.compile(r"<!--\s*TODO:\s*translate\b.*?-->", re.IGNORECASE | re.DOTALL)
 
 
 def _has_disallowed_control(text: str, *, allow_multiline: bool) -> bool:
@@ -359,7 +361,12 @@ def _has_disallowed_control(text: str, *, allow_multiline: bool) -> bool:
     return False
 
 
-def parse_localized_release_note(text: str, *, label: str = "release notes") -> dict:
+def parse_localized_release_note(
+    text: str,
+    *,
+    label: str = "release notes",
+    allow_untranslated: bool = False,
+) -> dict:
     """Parse and validate one localized release notes Markdown file.
 
     Format: 1 to 3 leading highlight bullets (`- ` or `* `), optionally followed
@@ -375,6 +382,11 @@ def parse_localized_release_note(text: str, *, label: str = "release notes") -> 
         raise MetadataError(f"{label}: release notes file is empty")
     if len(body.encode("utf-8")) > MAX_RELEASE_NOTE_BODY_BYTES:
         raise MetadataError(f"{label}: release notes exceed {MAX_RELEASE_NOTE_BODY_BYTES} bytes")
+    if not allow_untranslated and UNTRANSLATED_MARKER_RE.search(body):
+        raise MetadataError(
+            f"{label}: contains untranslated placeholder marker ({UNTRANSLATED_MARKER}); "
+            "translate and remove the marker before releasing"
+        )
     if PR_NUMBER_RE.search(body):
         raise MetadataError(f"{label}: PR numbers (#123) are not allowed in localized release notes")
     if NBR_TAG_RE.search(body):
@@ -415,18 +427,40 @@ def parse_localized_release_note(text: str, *, label: str = "release notes") -> 
     return {"highlights": highlights, "body": body}
 
 
-def load_localized_release_notes(notes_dir: Path) -> tuple[dict[str, dict], str]:
+def load_localized_release_notes(
+    notes_dir: Path,
+    *,
+    allow_untranslated: bool = False,
+) -> tuple[dict[str, dict], str]:
     """Validate `en.md`, `pt-BR.md`, and `fr.md` inside `notes_dir` and return
     `(release_notes_i18n, english_body)`."""
-    if not notes_dir.is_dir():
-        raise MetadataError(f"localized release notes directory does not exist: {notes_dir}")
+    if notes_dir.is_symlink() or not notes_dir.is_dir():
+        raise MetadataError(f"localized release notes directory does not exist or is a symlink: {notes_dir}")
+    expected_names = {f"{locale}.md" for locale in RELEASE_NOTE_LOCALES}
+    actual_names = {p.name for p in notes_dir.iterdir() if not p.name.startswith(".")}
+    if actual_names != expected_names:
+        missing = sorted(expected_names - actual_names)
+        unexpected = sorted(actual_names - expected_names)
+        details: list[str] = []
+        if missing:
+            details.append("missing: " + ", ".join(missing))
+        if unexpected:
+            details.append("unexpected: " + ", ".join(unexpected))
+        raise MetadataError(
+            f"localized release notes directory {notes_dir} must contain exactly "
+            f"{', '.join(sorted(expected_names))} ({'; '.join(details)})"
+        )
     i18n: dict[str, dict] = {}
     for locale in RELEASE_NOTE_LOCALES:
         path = notes_dir / f"{locale}.md"
         if path.is_symlink() or not path.is_file():
             raise MetadataError(f"missing required localized release notes file: {path}")
         text = path.read_text(encoding="utf-8")
-        i18n[locale] = parse_localized_release_note(text, label=f"{notes_dir.name}/{locale}.md")
+        i18n[locale] = parse_localized_release_note(
+            text,
+            label=f"{notes_dir.name}/{locale}.md",
+            allow_untranslated=allow_untranslated,
+        )
     validate_release_notes_i18n(i18n, english_fallback=i18n["en"]["body"])
     return i18n, i18n["en"]["body"]
 
@@ -465,20 +499,26 @@ def validate_release_notes_i18n(i18n: object, *, english_fallback: str | None = 
     return cleaned
 
 
-def validate_release_notes_root(root: Path) -> list[str]:
+def validate_release_notes_root(root: Path, *, require_version: str | None = None) -> list[str]:
     """Validate every `<version>` directory under `root` (e.g. `release-notes/`)."""
+    if require_version is not None and not RELEASE_VERSION.fullmatch(require_version):
+        raise MetadataError(f"required release-notes version {require_version!r} is not MAJOR.MINOR.PATCH")
     if not root.exists():
+        if require_version is not None:
+            raise MetadataError(f"missing required localized release notes directory: {root / require_version}")
         return []
-    if not root.is_dir():
+    if root.is_symlink() or not root.is_dir():
         raise MetadataError(f"{root} is not a directory")
     validated: list[str] = []
     for entry in sorted(root.iterdir()):
         if entry.name.startswith("."):
             continue
-        if not entry.is_dir() or not RELEASE_VERSION.fullmatch(entry.name):
+        if entry.is_symlink() or not entry.is_dir() or not RELEASE_VERSION.fullmatch(entry.name):
             raise MetadataError(f"unexpected entry under {root}: {entry.name}")
         load_localized_release_notes(entry)
         validated.append(entry.name)
+    if require_version is not None and require_version not in validated:
+        raise MetadataError(f"missing required localized release notes directory: {root / require_version}")
     return validated
 
 
@@ -980,6 +1020,15 @@ def main(argv: list[str] | None = None) -> int:
     rel_notes_src = rel_notes.add_mutually_exclusive_group(required=True)
     rel_notes_src.add_argument("--dir", type=Path)
     rel_notes_src.add_argument("--root", type=Path)
+    rel_notes.add_argument(
+        "--allow-untranslated",
+        action="store_true",
+        help="Allow untranslated scaffold markers (for release-PR scaffolding only; requires --dir).",
+    )
+    rel_notes.add_argument(
+        "--require-version",
+        help="Require localized release notes for this MAJOR.MINOR.PATCH version under --root.",
+    )
 
     envelope = sub.add_parser("envelope")
     envelope.add_argument("--manifest", type=Path, required=True)
@@ -1010,10 +1059,17 @@ def main(argv: list[str] | None = None) -> int:
             write_manifest(args)
         elif args.command == "release-notes":
             if args.dir is not None:
-                i18n, _ = load_localized_release_notes(args.dir)
+                if args.require_version is not None:
+                    raise MetadataError("--require-version only applies with --root")
+                i18n, _ = load_localized_release_notes(
+                    args.dir,
+                    allow_untranslated=args.allow_untranslated,
+                )
                 print(f"ok: validated {len(i18n)} locales in {args.dir}")
             else:
-                versions = validate_release_notes_root(args.root)
+                if args.allow_untranslated:
+                    raise MetadataError("--allow-untranslated only applies with --dir")
+                versions = validate_release_notes_root(args.root, require_version=args.require_version)
                 print(f"ok: validated {len(versions)} release-notes version(s)")
         else:
             write_envelope(args)

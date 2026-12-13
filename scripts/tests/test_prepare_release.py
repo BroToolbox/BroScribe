@@ -214,6 +214,15 @@ class PrepareReleaseTests(unittest.TestCase):
             # Third-party crate with `source =` must keep its original version 0.4.0 untouched!
             self.assertIn('name = "serde"\nversion = "0.4.0"\nsource = ', cargo_lock)
 
+            # Untranslated starter notes block auto-tagging until localized.
+            untranslated = prepare.check_tag_readiness(repo)
+            self.assertFalse(untranslated["should_tag"])
+            self.assertIn("untranslated", untranslated["reason"])
+
+            notes_dir = repo / "release-notes" / "0.4.1"
+            (notes_dir / "pt-BR.md").write_text("- Correção de estabilidade.\n", encoding="utf-8")
+            (notes_dir / "fr.md").write_text("- Correction de stabilité.\n", encoding="utf-8")
+
             after = prepare.check_tag_readiness(repo)
             self.assertTrue(after["should_tag"])
             self.assertEqual(after["tag"], "v0.4.1")
@@ -302,6 +311,9 @@ class PrepareReleaseTests(unittest.TestCase):
 
             plan = prepare.build_release_plan(repo, bump="auto", release_date="2026-12-11")
             prepare.apply_release_plan(repo, plan)
+            notes_dir = repo / "release-notes" / str(plan.next_version)
+            (notes_dir / "pt-BR.md").write_text("- Correção de bug.\n", encoding="utf-8")
+            (notes_dir / "fr.md").write_text("- Correction de bug.\n", encoding="utf-8")
             _git(
                 repo,
                 "add",
@@ -493,7 +505,8 @@ class AutomationWorkflowInvariantsTests(unittest.TestCase):
         self.assertIn("scripts/release-auth.py mint", pr_job)
         self.assertIn("scripts/release-auth.py revoke", pr_job)
         self.assertIn("trap cleanup EXIT INT TERM", pr_job)
-        self.assertIn("LC_ALL=C sort", pr_job)
+        self.assertIn('required = {"CHANGELOG.md", "Cargo.lock", "Cargo.toml"}', pr_job)
+        self.assertIn("--allow-untranslated", pr_job)
         self.assertIn("--force-with-lease=", pr_job)
         self.assertIn("Refusing to publish ${RELEASE_BRANCH} from outdated main commit", pr_job)
         self.assertIn(
@@ -520,6 +533,9 @@ class AutomationWorkflowInvariantsTests(unittest.TestCase):
             jobs["preflight"],
         )
         self.assertIn("Inputs bump/version/overwrite_existing_branch only apply to channel=stable", jobs["preflight"])
+        self.assertIn("(rel_meta.MetadataError, OSError, UnicodeDecodeError)", jobs["preflight"])
+        ci_wf = (REPO / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        self.assertIn("--require-version", ci_wf)
 
     def test_tag_release_workflow_invariants(self):
         wf = (REPO / ".github/workflows/tag-release.yml").read_text(encoding="utf-8")
@@ -612,7 +628,15 @@ class AutomationWorkflowInvariantsTests(unittest.TestCase):
     def test_scaffold_localized_notes_gate_and_open_local_pr_uall(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
-            _init_synthetic_repo(repo, version="0.4.0")
+            _init_synthetic_repo(
+                repo,
+                version="0.4.0",
+                unreleased=(
+                    "### Added\n\n"
+                    "- **New interface.** Wrapped first line that continues\n"
+                    "  onto a second line with **Bold** text.\n"
+                ),
+            )
             (repo / "crates" / "broscribe-core" / "lib.rs").write_text("pub fn x() {}\n", encoding="utf-8")
             _git(repo, "add", ".")
             _git(repo, "commit", "-m", "feat(ui): [NBR] add [custom](https://example.invalid) theme (#701)")
@@ -621,36 +645,44 @@ class AutomationWorkflowInvariantsTests(unittest.TestCase):
             prepare.apply_release_plan(repo, plan)
 
             notes_dir = repo / "release-notes" / str(plan.next_version)
-            i18n, en_body = metadata.load_localized_release_notes(notes_dir)
-            self.assertEqual(set(i18n), {"en", "pt-BR", "fr"})
+            # Starter files pass structural validation with allow_untranslated=True.
+            i18n_starter, en_body = metadata.load_localized_release_notes(
+                notes_dir, allow_untranslated=True
+            )
+            self.assertEqual(set(i18n_starter), {"en", "pt-BR", "fr"})
+            self.assertIn("New interface. Wrapped first line that continues onto a second line with Bold text.", en_body)
+            self.assertNotIn("**New interface.**", en_body)
+            self.assertNotIn("**Bold**", en_body)
             self.assertNotIn("#701", en_body)
             self.assertNotIn("[NBR]", en_body)
             self.assertNotIn("**UI:**", en_body)
             self.assertNotIn("https://example.invalid", en_body)
-            self.assertTrue(prepare.check_tag_readiness(repo)["should_tag"])
+            self.assertNotIn(prepare.UNTRANSLATED_MARKER, (notes_dir / "en.md").read_text(encoding="utf-8"))
+            self.assertIn(prepare.UNTRANSLATED_MARKER, (notes_dir / "pt-BR.md").read_text(encoding="utf-8"))
+            self.assertIn(prepare.UNTRANSLATED_MARKER, (notes_dir / "fr.md").read_text(encoding="utf-8"))
 
-            # Invalid localized note blocks check_tag_readiness.
-            orig_fr = (notes_dir / "fr.md").read_text(encoding="utf-8")
-            (notes_dir / "fr.md").write_text("- Bad note (#701)\n", encoding="utf-8")
-            bad = prepare.check_tag_readiness(repo)
-            self.assertFalse(bad["should_tag"])
-            self.assertIn("Localized release notes invalid", bad["reason"])
-            (notes_dir / "fr.md").write_text(orig_fr, encoding="utf-8")
+            # Strict validation & check_tag_readiness reject untranslated starter files.
+            with self.assertRaisesRegex(metadata.MetadataError, "untranslated"):
+                metadata.load_localized_release_notes(notes_dir)
+            untranslated = prepare.check_tag_readiness(repo)
+            self.assertFalse(untranslated["should_tag"])
+            self.assertIn("untranslated", untranslated["reason"])
 
-            # Missing localized note blocks check_tag_readiness.
-            (notes_dir / "pt-BR.md").unlink()
-            missing = prepare.check_tag_readiness(repo)
-            self.assertFalse(missing["should_tag"])
-            (notes_dir / "pt-BR.md").write_text(orig_fr, encoding="utf-8")
+            # Stray file inside release-notes/<version>/ is rejected by localized notes validation.
+            stray_inside = notes_dir / "stray.md"
+            stray_inside.write_text("unexpected\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "unexpected: stray.md"):
+                prepare.open_local_pr(repo, plan)
+            stray_inside.unlink()
 
-            # open_local_pr uses --untracked-files=all and rejects a stray file inside release-notes/.
-            stray = notes_dir / "stray.md"
+            # open_local_pr uses --untracked-files=all and rejects a stray file outside release-notes/<version>/.
+            stray = repo / "release-notes" / "stray.md"
             stray.write_text("unexpected\n", encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "unrelated working-tree changes"):
                 prepare.open_local_pr(repo, plan)
             stray.unlink()
 
-            # With clean release files only, open_local_pr adds Cargo.toml, Cargo.lock, CHANGELOG.md and all 3 notes.
+            # open_local_pr succeeds with the untranslated starter files (PR CI blocks merge until translated).
             git_calls: list[list[str]] = []
             real_sub_run = subprocess.run
 
@@ -693,6 +725,25 @@ class AutomationWorkflowInvariantsTests(unittest.TestCase):
             for rel in ("Cargo.toml", "Cargo.lock", "CHANGELOG.md", *prepare.localized_release_note_paths(plan.next_version)):
                 self.assertIn(rel, add_call)
 
+            # Translating pt-BR.md and fr.md (removing TODO marker) makes check_tag_readiness pass.
+            (notes_dir / "pt-BR.md").write_text("- Nova interface.\n- Tema personalizado.\n", encoding="utf-8")
+            (notes_dir / "fr.md").write_text("- Nouvelle interface.\n- Thème personnalisé.\n", encoding="utf-8")
+            self.assertTrue(prepare.check_tag_readiness(repo)["should_tag"])
+
+            # Invalid localized note blocks check_tag_readiness.
+            orig_fr = (notes_dir / "fr.md").read_text(encoding="utf-8")
+            (notes_dir / "fr.md").write_text("- Bad note (#701)\n", encoding="utf-8")
+            bad = prepare.check_tag_readiness(repo)
+            self.assertFalse(bad["should_tag"])
+            self.assertIn("Localized release notes invalid", bad["reason"])
+            (notes_dir / "fr.md").write_text(orig_fr, encoding="utf-8")
+
+            # Missing localized note blocks check_tag_readiness.
+            (notes_dir / "pt-BR.md").unlink()
+            missing = prepare.check_tag_readiness(repo)
+            self.assertFalse(missing["should_tag"])
+            (notes_dir / "pt-BR.md").write_text("- Nova interface.\n", encoding="utf-8")
+
             # Verify GitHub slug parsing and CI check helper.
             self.assertEqual(
                 prepare._parse_github_slug("https://github.com/BroToolbox/BroScribe.git"),
@@ -703,6 +754,39 @@ class AutomationWorkflowInvariantsTests(unittest.TestCase):
                 "BroToolbox/BroScribe",
             )
             self.assertIsNone(prepare._parse_github_slug("/tmp/local-origin.git"))
+
+    def test_apply_release_plan_preserves_existing_valid_notes_and_caps_nightly_notes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _init_synthetic_repo(repo, version="0.4.0")
+            (repo / "crates" / "broscribe-core" / "lib.rs").write_text("pub fn y() {}\n", encoding="utf-8")
+            # Pre-author en.md and pt-BR.md for 0.5.0; leave fr.md missing.
+            notes_dir = repo / "release-notes" / "0.5.0"
+            notes_dir.mkdir(parents=True)
+            handwritten_en = "- Hand-written English highlight.\n"
+            handwritten_pt = "- Destaque escrito à mão em português.\n"
+            (notes_dir / "en.md").write_text(handwritten_en, encoding="utf-8")
+            (notes_dir / "pt-BR.md").write_text(handwritten_pt, encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "feat(app): add prewritten notes test")
+
+            plan = prepare.build_release_plan(repo, bump="minor", release_date="2026-12-13")
+            self.assertEqual(str(plan.next_version), "0.5.0")
+            prepare.apply_release_plan(repo, plan)
+
+            # Existing valid files are untouched; only missing fr.md is scaffolded.
+            self.assertEqual((notes_dir / "en.md").read_text(encoding="utf-8"), handwritten_en)
+            self.assertEqual((notes_dir / "pt-BR.md").read_text(encoding="utf-8"), handwritten_pt)
+            self.assertIn(prepare.UNTRANSLATED_MARKER, (notes_dir / "fr.md").read_text(encoding="utf-8"))
+
+            # Nightly notes cap keeps output <= MAX_NIGHTLY_NOTES_BYTES (32 KiB).
+            huge = "Nightly build 1 (version 0.5.0, commit 12345678, 2026-12-13).\n\n### Added\n\n" + (
+                "- " + ("A" * 100) + "\n"
+            ) * 500
+            capped = prepare._cap_nightly_notes(huge)
+            self.assertLessEqual(len(capped.encode("utf-8")), prepare.MAX_NIGHTLY_NOTES_BYTES)
+            self.assertIn("truncated", capped)
+            self.assertFalse(capped.rstrip().endswith("### Added"))
 
 
 if __name__ == "__main__":

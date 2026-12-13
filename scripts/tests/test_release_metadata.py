@@ -253,11 +253,20 @@ class ManifestTests(unittest.TestCase):
             ("missing blank line before body", "- Highlight one\nExtra paragraph directly underneath.\n"),
             ("too long highlight", "- " + ("a" * 181) + "\n"),
             ("oversized body", "- Short highlight\n\n" + ("b" * (16 * 1024 + 1)) + "\n"),
+            ("untranslated marker", "- Short highlight\n\n<!-- TODO: translate -->\n"),
         ]
         for label, content in bad_cases:
             with self.subTest(case=label):
                 with self.assertRaises(metadata.MetadataError):
                     metadata.parse_localized_release_note(content, label=label)
+
+        # Untranslated marker is accepted only when allow_untranslated=True.
+        parsed_starter = metadata.parse_localized_release_note(
+            "- Short highlight\n\n<!-- TODO: translate -->\n",
+            label="starter",
+            allow_untranslated=True,
+        )
+        self.assertEqual(parsed_starter["highlights"], ["Short highlight"])
 
         # Missing locale file fails closed.
         missing_dir = self.root / "release-notes-missing" / "0.2.0"
@@ -266,6 +275,92 @@ class ManifestTests(unittest.TestCase):
         (missing_dir / "pt-BR.md").write_text("- Um\n", encoding="utf-8")
         with self.assertRaises(metadata.MetadataError):
             metadata.load_localized_release_notes(missing_dir)
+
+        # Stray file and case mismatch fail closed.
+        stray_dir = self.root / "release-notes-stray" / "0.2.0"
+        stray_dir.mkdir(parents=True)
+        (stray_dir / "en.md").write_text("- One\n", encoding="utf-8")
+        (stray_dir / "pt-BR.md").write_text("- Um\n", encoding="utf-8")
+        (stray_dir / "fr.md").write_text("- Un\n", encoding="utf-8")
+        (stray_dir / "extra.md").write_text("- Extra\n", encoding="utf-8")
+        with self.assertRaisesRegex(metadata.MetadataError, "unexpected: extra.md"):
+            metadata.load_localized_release_notes(stray_dir)
+
+        case_dir = self.root / "release-notes-case" / "0.2.0"
+        case_dir.mkdir(parents=True)
+        (case_dir / "en.md").write_text("- One\n", encoding="utf-8")
+        (case_dir / "pt-br.md").write_text("- Um\n", encoding="utf-8")
+        (case_dir / "fr.md").write_text("- Un\n", encoding="utf-8")
+        with self.assertRaises(metadata.MetadataError):
+            metadata.load_localized_release_notes(case_dir)
+
+        # Symlinked notes_dir fails closed.
+        real_dir = self.root / "release-notes-real" / "0.2.0"
+        real_dir.mkdir(parents=True)
+        (real_dir / "en.md").write_text("- One\n", encoding="utf-8")
+        (real_dir / "pt-BR.md").write_text("- Um\n", encoding="utf-8")
+        (real_dir / "fr.md").write_text("- Un\n", encoding="utf-8")
+        symlink_dir = self.root / "release-notes-link"
+        symlink_dir.symlink_to(real_dir)
+        with self.assertRaisesRegex(metadata.MetadataError, "symlink"):
+            metadata.load_localized_release_notes(symlink_dir)
+
+        # --require-version fails if the version directory or root is missing.
+        with self.assertRaisesRegex(metadata.MetadataError, "missing required"):
+            metadata.validate_release_notes_root(self.root / "no-such-root", require_version="0.7.0")
+        with self.assertRaisesRegex(metadata.MetadataError, "missing required"):
+            metadata.validate_release_notes_root(self.root / "release-notes-real", require_version="0.7.0")
+        self.assertEqual(
+            metadata.validate_release_notes_root(self.root / "release-notes-real", require_version="0.2.0"),
+            ["0.2.0"],
+        )
+
+    def test_bcp47_locale_tag_validation_matches_rust_rules(self):
+        for valid in [
+            "en",
+            "pt-BR",
+            "fr",
+            "fil",
+            "es-419",
+            "zh-Hans",
+            "zh-Hant-TW",
+            "zh-Hans-419",
+            "sr-Cyrl-RS",
+        ]:
+            with self.subTest(valid=valid):
+                cleaned = metadata.validate_release_notes_i18n(
+                    {valid: {"highlights": ["One"], "body": "- One"}}
+                )
+                self.assertIn(valid, cleaned)
+
+        for invalid in [
+            "",
+            "e",
+            "engl",
+            "EN",
+            "en-",
+            "-en",
+            "en_US",
+            "en/US",
+            "en--US",
+            "en-x",
+            "en-1",
+            "en-12",
+            "en-1234",
+            "en-us",
+            "en-US-US",
+            "zh-hans",
+            "zh-HANS",
+            "zh-Hans-Hant",
+            "zh-TW-Hans",
+            "en-US-x-priv",
+            "en-123456789",
+        ]:
+            with self.subTest(invalid=invalid):
+                with self.assertRaises(metadata.MetadataError):
+                    metadata.validate_release_notes_i18n(
+                        {invalid: {"highlights": ["One"], "body": "- One"}}
+                    )
 
 
 class EnvelopeTests(unittest.TestCase):

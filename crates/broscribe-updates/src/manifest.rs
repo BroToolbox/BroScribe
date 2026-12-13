@@ -398,11 +398,11 @@ fn validate_release_notes(manifest: &ReleaseManifest, limits: &Limits) -> Result
     Ok(())
 }
 
-/// Validates a BCP 47-style locale tag (e.g. `en`, `pt-BR`, `fr`, `zh-Hans`).
+/// Validates a canonical BCP 47 locale tag (`language[-Script][-Region]`):
+/// - `language`: 2–3 lowercase ASCII letters (`en`, `pt`, `fr`, `fil`)
+/// - optional `Script`: 4 Title-case ASCII letters (`Hans`, `Hant`, `Latn`)
+/// - optional `Region`: 2 uppercase ASCII letters (`BR`, `US`) or 3 ASCII digits (`419`)
 fn valid_locale_tag(tag: &str) -> bool {
-    if tag.is_empty() || tag.len() > 35 {
-        return false;
-    }
     let mut parts = tag.split('-');
     let Some(lang) = parts.next() else {
         return false;
@@ -410,9 +410,28 @@ fn valid_locale_tag(tag: &str) -> bool {
     if !(2..=3).contains(&lang.len()) || !lang.bytes().all(|b| b.is_ascii_lowercase()) {
         return false;
     }
-    parts.all(|subtag| {
-        (1..=8).contains(&subtag.len()) && subtag.bytes().all(|b| b.is_ascii_alphanumeric())
-    })
+    let Some(next) = parts.next() else {
+        return true;
+    };
+    let is_script = |subtag: &str| {
+        let bytes = subtag.as_bytes();
+        bytes.len() == 4
+            && bytes[0].is_ascii_uppercase()
+            && bytes[1..].iter().all(u8::is_ascii_lowercase)
+    };
+    let is_region = |subtag: &str| {
+        let bytes = subtag.as_bytes();
+        (bytes.len() == 2 && bytes.iter().all(u8::is_ascii_uppercase))
+            || (bytes.len() == 3 && bytes.iter().all(u8::is_ascii_digit))
+    };
+    if is_script(next) {
+        match parts.next() {
+            None => true,
+            Some(region) => is_region(region) && parts.next().is_none(),
+        }
+    } else {
+        is_region(next) && parts.next().is_none()
+    }
 }
 
 /// One plain path component, safe on every platform.
@@ -437,4 +456,54 @@ pub(crate) fn digest_of(artifact: &Artifact) -> [u8; 32] {
 
 pub(crate) fn hex_digest(digest: &[u8]) -> String {
     hex(digest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::valid_locale_tag;
+
+    #[test]
+    fn valid_locale_tag_enforces_canonical_bcp47_shape() {
+        for valid in [
+            "en",
+            "pt-BR",
+            "fr",
+            "fil",
+            "es-419",
+            "zh-Hans",
+            "zh-Hant-TW",
+            "zh-Hans-419",
+            "sr-Cyrl-RS",
+        ] {
+            assert!(valid_locale_tag(valid), "expected valid tag {valid:?}");
+        }
+        for invalid in [
+            "",
+            "e",
+            "engl",
+            "EN",
+            "en-",
+            "-en",
+            "en_US",
+            "en/US",
+            "en--US",
+            "en-x",
+            "en-1",
+            "en-12",
+            "en-1234",
+            "en-us",
+            "en-US-US",
+            "zh-hans",
+            "zh-HANS",
+            "zh-Hans-Hant",
+            "zh-TW-Hans",
+            "en-US-x-priv",
+            "en-123456789",
+        ] {
+            assert!(
+                !valid_locale_tag(invalid),
+                "expected invalid tag {invalid:?}"
+            );
+        }
+    }
 }

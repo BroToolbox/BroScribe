@@ -43,6 +43,9 @@ DATED_HEADER_TEMPLATE = r"(?m)^## \[{version}\] - ([0-9]{{4}}-[0-9]{{2}}-[0-9]{{
 
 CANONICAL_SECTIONS = ("Added", "Changed", "Deprecated", "Removed", "Fixed", "Security")
 RELEASE_NOTE_LOCALES = ("en", "pt-BR", "fr")
+UNTRANSLATED_MARKER = "<!-- TODO: translate -->"
+MAX_NIGHTLY_NOTES_BYTES = 32 * 1024
+_NIGHTLY_TRUNCATION_NOTICE = "\n\n... (truncated; see full commit history on GitHub)\n"
 _METADATA_MODULE = None
 
 
@@ -63,14 +66,41 @@ def localized_release_note_paths(version: Version) -> tuple[str, ...]:
     return tuple(f"release-notes/{version}/{locale}.md" for locale in RELEASE_NOTE_LOCALES)
 
 
+def _extract_markdown_bullets(section_markdown: str) -> list[str]:
+    """Extract top-level Markdown bullets, joining wrapped continuation lines."""
+    bullets: list[str] = []
+    current: list[str] | None = None
+    for line in section_markdown.splitlines():
+        if line.startswith(("- ", "* ")):
+            if current is not None:
+                bullets.append(" ".join(current))
+            current = [line[2:].strip()]
+        elif current is not None:
+            stripped = line.strip()
+            if not stripped or line.startswith("#") or stripped.startswith(("- ", "* ")):
+                bullets.append(" ".join(current))
+                current = None
+            elif line[0].isspace():
+                current.append(stripped)
+            else:
+                bullets.append(" ".join(current))
+                current = None
+    if current is not None:
+        bullets.append(" ".join(current))
+    return bullets
+
+
 def _clean_highlight_line(raw: str) -> str:
     text = raw.strip()
     if text.startswith(("- ", "* ")):
         text = text[2:].strip()
     # Replace Markdown links [label](url) with plain label.
     text = re.sub(r"\[([^\]\n]+)\]\([^)\n]+\)", r"\1", text)
-    # Remove **Scope:** bold prefixes and [NBR] tags.
+    # Remove **Scope:** bold prefixes, then unwrap remaining **bold** spans
+    # (including **Bold.** lead-ins without a colon).
     text = re.sub(r"\*\*[^*\n]+:\*\*\s*", "", text)
+    text = re.sub(r"\*\*([^*\n]+)\*\*", r"\1", text)
+    # Remove [NBR] tags.
     text = re.sub(r"\[NBR\]\s*", "", text, flags=re.IGNORECASE)
     # Remove PR number references like `(#123)` or `#123`.
     text = re.sub(r"\s*\(#\d+\)", "", text)
@@ -82,24 +112,34 @@ def _clean_highlight_line(raw: str) -> str:
     if len(text) > 140:
         cut = text[:137].rsplit(" ", 1)[0].rstrip(" ,;:-")
         text = (cut or text[:137]) + "..."
+    while len(text.encode("utf-8")) > 512:
+        text = text[:-4].rstrip(" ,;:-") + "..."
     return text
 
 
 def scaffold_localized_release_notes(plan: ReleasePlan) -> dict[str, str]:
-    """Generate clean, validator-passing scaffold files for `release-notes/<version>/{en,pt-BR,fr}.md`."""
+    """Generate starter files for `release-notes/<version>/{en,pt-BR,fr}.md`.
+
+    Non-English starter copies derived from English highlights include an
+    explicit `<!-- TODO: translate -->` marker so PR CI and tag readiness checks
+    reject untranslated English copies until real translations are written.
+    """
     highlights: list[str] = []
-    for line in plan.section_markdown.splitlines():
-        if not (line.startswith("- ") or line.startswith("* ")):
-            continue
-        cleaned = _clean_highlight_line(line)
+    for bullet in _extract_markdown_bullets(plan.section_markdown):
+        cleaned = _clean_highlight_line(bullet)
         if cleaned and cleaned not in highlights:
             highlights.append(cleaned)
             if len(highlights) == 3:
                 break
 
     if highlights:
-        body = "\n".join(f"- {item}" for item in highlights) + "\n"
-        files = {locale: body for locale in RELEASE_NOTE_LOCALES}
+        en_body = "\n".join(f"- {item}" for item in highlights) + "\n"
+        starter_body = f"{en_body}\n{UNTRANSLATED_MARKER}\n"
+        files = {
+            "en": en_body,
+            "pt-BR": starter_body,
+            "fr": starter_body,
+        }
     else:
         files = {
             "en": f"- Stability improvements and bug fixes for BroScribe {plan.next_version}.\n",
@@ -109,7 +149,11 @@ def scaffold_localized_release_notes(plan: ReleasePlan) -> dict[str, str]:
 
     metadata = _release_metadata()
     for locale, content in files.items():
-        metadata.parse_localized_release_note(content, label=f"{plan.next_version}/{locale}.md")
+        metadata.parse_localized_release_note(
+            content,
+            label=f"{plan.next_version}/{locale}.md",
+            allow_untranslated=(locale != "en"),
+        )
     return files
 
 INTERNAL_TYPES = frozenset({
@@ -866,9 +910,9 @@ def format_pr_body(plan: ReleasePlan) -> str:
         "",
         "---",
         "",
-        "**Before merging:** edit `CHANGELOG.md` and localize `release-notes/"
-        f"{plan.next_version}/{{en,pt-BR,fr}}.md` in this PR if you want to refine any user-facing wording "
-        "(localized notes appear inside BroScribe's in-app updater). Once **BroScribe CI** is green and you "
+        "**Before merging:** review `CHANGELOG.md` and translate `release-notes/"
+        f"{plan.next_version}/{{pt-BR,fr}}.md` (removing `{UNTRANSLATED_MARKER}` — CI stays red until "
+        "localized notes are translated and valid; they appear inside BroScribe's in-app updater). Once **BroScribe CI** is green and you "
         "**Squash and merge**, `Auto-tag release` automatically creates tag `v"
         f"{plan.next_version}` after push CI passes on `main` and triggers `.github/workflows/release.yml` to build, sign, notarize, and stage the draft release.",
     ]
@@ -1041,18 +1085,37 @@ def apply_release_plan(repo: Path, plan: ReleasePlan, *, verify_cargo: bool = Fa
         plan.current_version,
         plan.next_version,
     )
+    metadata = _release_metadata()
+    if notes_dir.is_symlink():
+        raise ValueError(f"Release notes directory must not be a symlink: {notes_dir}")
     scaffold_notes = scaffold_localized_release_notes(plan)
-    old_notes: dict[Path, str | None] = {}
-    for locale in RELEASE_NOTE_LOCALES:
+    notes_to_write: dict[Path, str] = {}
+    for locale, content in scaffold_notes.items():
         path = notes_dir / f"{locale}.md"
-        old_notes[path] = path.read_text(encoding="utf-8") if path.is_file() else None
+        if path.is_symlink():
+            raise ValueError(f"Release notes file must not be a symlink: {path}")
+        if path.exists():
+            if not path.is_file():
+                raise ValueError(f"Expected a file at {path}")
+            existing_text = path.read_text(encoding="utf-8")
+            try:
+                metadata.parse_localized_release_note(
+                    existing_text,
+                    label=f"{plan.next_version}/{locale}.md",
+                    allow_untranslated=True,
+                )
+            except metadata.MetadataError as err:
+                raise ValueError(f"Existing localized release notes file is invalid: {err}") from None
+            continue
+        notes_to_write[path] = content
 
     cargo_toml_path.write_text(new_cargo_toml, encoding="utf-8")
     cargo_lock_path.write_text(new_cargo_lock, encoding="utf-8")
     changelog_path.write_text(plan.updated_changelog, encoding="utf-8")
-    notes_dir.mkdir(parents=True, exist_ok=True)
-    for locale, content in scaffold_notes.items():
-        (notes_dir / f"{locale}.md").write_text(content, encoding="utf-8")
+    if notes_to_write:
+        notes_dir.mkdir(parents=True, exist_ok=True)
+        for path, content in notes_to_write.items():
+            path.write_text(content, encoding="utf-8")
 
     if verify_cargo:
         try:
@@ -1066,11 +1129,8 @@ def apply_release_plan(repo: Path, plan: ReleasePlan, *, verify_cargo: bool = Fa
             cargo_toml_path.write_text(old_cargo_toml, encoding="utf-8")
             cargo_lock_path.write_text(old_cargo_lock, encoding="utf-8")
             changelog_path.write_text(old_changelog, encoding="utf-8")
-            for path, prior in old_notes.items():
-                if prior is None:
-                    path.unlink(missing_ok=True)
-                else:
-                    path.write_text(prior, encoding="utf-8")
+            for path in notes_to_write:
+                path.unlink(missing_ok=True)
             if not notes_dir_existed and notes_dir.is_dir():
                 try:
                     notes_dir.rmdir()
@@ -1089,8 +1149,11 @@ def open_local_pr(repo: Path, plan: ReleasePlan, *, base: str = "main", force: b
     note_paths = localized_release_note_paths(plan.next_version)
     metadata = _release_metadata()
     try:
-        metadata.load_localized_release_notes(repo / "release-notes" / str(plan.next_version))
-    except metadata.MetadataError as err:
+        metadata.load_localized_release_notes(
+            repo / "release-notes" / str(plan.next_version),
+            allow_untranslated=True,
+        )
+    except (metadata.MetadataError, OSError, UnicodeDecodeError) as err:
         raise ValueError(f"Localized release notes invalid: {err}") from None
 
     status = run_git(repo, ["status", "--porcelain", "--untracked-files=all"]).stdout.splitlines()
@@ -1426,6 +1489,31 @@ def cmd_tag(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cap_nightly_notes(text: str, max_bytes: int = MAX_NIGHTLY_NOTES_BYTES) -> str:
+    """Cap nightly notes to `max_bytes` UTF-8 bytes so signing never hits manifest limits."""
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    notice = _NIGHTLY_TRUNCATION_NOTICE
+    budget = max_bytes - len(notice.encode("utf-8"))
+    if budget <= 0:
+        return encoded[:max_bytes].decode("utf-8", errors="ignore")
+    kept: list[str] = []
+    used = 0
+    for line in text.splitlines():
+        line_bytes = len(line.encode("utf-8"))
+        sep = 1 if kept else 0
+        if used + sep + line_bytes > budget:
+            break
+        kept.append(line)
+        used += sep + line_bytes
+    if not kept:
+        return encoded[:budget].decode("utf-8", errors="ignore").rstrip() + notice
+    while kept and (not kept[-1].strip() or kept[-1].startswith("### ")):
+        kept.pop()
+    return "\n".join(kept).rstrip() + notice
+
+
 def render_nightly_notes(
     repo: Path,
     *,
@@ -1489,7 +1577,7 @@ def render_nightly_notes(
         )
         lines.extend(["", fallback])
 
-    return "\n".join(lines).rstrip() + "\n"
+    return _cap_nightly_notes("\n".join(lines).rstrip() + "\n")
 
 
 def cmd_nightly_notes(args: argparse.Namespace) -> int:

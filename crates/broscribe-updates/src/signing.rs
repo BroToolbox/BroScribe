@@ -1077,12 +1077,26 @@ mod tests {
         // > 16 locales
         let mut too_many_locales = serde_json::Map::new();
         for i in 0..17 {
-            let tag = format!("en-r{:02}", i);
+            let tag = format!("en-{:03}", 100 + i);
             too_many_locales.insert(tag, json!({"highlights": ["One"], "body": "- One"}));
         }
         reject(Value::Object(too_many_locales), "too many locales");
         // Invalid locale tags
-        for bad_tag in ["", "EN", "en_US", "a", "en--US", "en/US", "en-123456789"] {
+        for bad_tag in [
+            "",
+            "EN",
+            "en_US",
+            "a",
+            "en--US",
+            "en/US",
+            "en-x",
+            "en-1",
+            "en-us",
+            "en-US-US",
+            "zh-hans",
+            "zh-TW-Hans",
+            "en-123456789",
+        ] {
             reject(
                 json!({ bad_tag: { "highlights": ["One"], "body": "- One" } }),
                 bad_tag,
