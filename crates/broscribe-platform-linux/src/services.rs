@@ -467,6 +467,18 @@ fn plain_text(s: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
 }
+/// Desktop Notifications hints: `suppress-sound` asks the server to stay
+/// silent for this notification only.
+fn notification_hints(
+    notification: &Notification,
+) -> HashMap<&'static str, zbus::zvariant::Value<'static>> {
+    let mut hints = HashMap::new();
+    if !notification.sound {
+        hints.insert("suppress-sound", zbus::zvariant::Value::from(true));
+    }
+    hints
+}
+
 impl NotificationServer for ZbusServer {
     async fn capabilities(&mut self) -> Result<Vec<String>> {
         self.proxy
@@ -494,7 +506,7 @@ impl NotificationServer for ZbusServer {
             )
             .flatten()
             .collect();
-        let hints: HashMap<&str, zbus::zvariant::Value<'_>> = HashMap::new();
+        let hints = notification_hints(notification);
         self.proxy
             .call(
                 "Notify",
@@ -687,6 +699,7 @@ impl Notifier for LinuxNotifier {
             title: title.into(),
             body: body.into(),
             actions: Vec::new(),
+            sound: true,
         };
         self.notify_actionable(notification, Arc::new(|_| {}))
             .map(|_| ())
@@ -1703,7 +1716,21 @@ mod tests {
                 id: "record".into(),
                 label: "Record".into(),
             }],
+            sound: true,
         }
+    }
+
+    #[test]
+    fn only_a_silent_notification_asks_the_server_to_suppress_sound() {
+        assert!(notification_hints(&prompt("loud")).is_empty());
+        let silent = Notification {
+            sound: false,
+            ..prompt("silent")
+        };
+        assert_eq!(
+            notification_hints(&silent).get("suppress-sound"),
+            Some(&zbus::zvariant::Value::from(true))
+        );
     }
     fn recorder() -> (ActionCallback, mpsc::Receiver<NotificationAction>) {
         let (tx, rx) = mpsc::channel();
@@ -1771,6 +1798,7 @@ mod tests {
             body: "Synthetic body".into(),
             opens_on_click: true,
             actions: Vec::new(),
+            sound: true,
         };
         let thread = spawn_delivery(
             &registry,

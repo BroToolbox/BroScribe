@@ -96,6 +96,34 @@ pub fn mic_check(samples: &[f32]) -> (&'static str, Option<f32>) {
 }
 
 /// Whether there is insufficient space for a model download and its margin.
+/// Whether `a` and `b` (each through its nearest existing ancestor) are on
+/// one volume, so their free space is one number; `None` when unknown.
+/// Unix compares device IDs; Windows compares the drive or share prefix
+/// (a folder mounted into another volume reads as that drive's).
+pub fn same_volume(a: &std::path::Path, b: &std::path::Path) -> Option<bool> {
+    fn existing(path: &std::path::Path) -> Option<std::path::PathBuf> {
+        let path = std::path::absolute(path).ok()?;
+        path.ancestors()
+            .find(|ancestor| std::fs::symlink_metadata(ancestor).is_ok())
+            .map(std::path::Path::to_path_buf)
+    }
+    let (a, b) = (existing(a)?, existing(b)?);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        Some(std::fs::metadata(a).ok()?.dev() == std::fs::metadata(b).ok()?.dev())
+    }
+    #[cfg(not(unix))]
+    {
+        let prefix = |path: &std::path::Path| {
+            path.components()
+                .next()
+                .map(|root| root.as_os_str().to_ascii_lowercase())
+        };
+        Some(prefix(a.as_path())? == prefix(b.as_path())?)
+    }
+}
+
 pub fn model_download_low_disk(needed: u64, free: Option<u64>) -> bool {
     needed > 0 && free.is_some_and(|free| free < needed.saturating_add(needed / 10))
 }

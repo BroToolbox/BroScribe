@@ -867,6 +867,9 @@ pub(crate) fn snapshot_calendar(shared: &Shared) -> Result<(), IpcError> {
             None
         })
         .unwrap_or_default();
+    let invitees = crate::daemon::config_or_default(&shared.cfg.data_dir)
+        .calendar
+        .invitees_for_suggestions();
     let mut session = lock(&shared.session);
     let Some(active) = session.as_mut() else {
         return Ok(());
@@ -880,12 +883,18 @@ pub(crate) fn snapshot_calendar(shared: &Shared) -> Result<(), IpcError> {
         remote.cache.events,
         &mut active.calendar_mark,
     )?;
-    let expected = expected_roster(
-        &cache,
-        active.started_at.with_timezone(&chrono::Utc),
-        now,
-        active.app.as_deref(),
-    );
+    // Invitees off: the live expected roster names nobody; the journal's
+    // calendar copy above is still written for titles and recognition words.
+    let expected = if invitees {
+        expected_roster(
+            &cache,
+            active.started_at.with_timezone(&chrono::Utc),
+            now,
+            active.app.as_deref(),
+        )
+    } else {
+        Vec::new()
+    };
     let changed = active.expected_roster != expected;
     active.expected_roster = expected;
     drop(session);

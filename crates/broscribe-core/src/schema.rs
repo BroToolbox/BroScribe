@@ -292,14 +292,20 @@ impl Meeting {
         }
     }
 
-    /// People whose attendance is supported independently of voice/caption matching.
-    pub fn roster_person_ids(&self) -> std::collections::BTreeSet<PersonId> {
+    /// People whose attendance is supported independently of voice/caption
+    /// matching: the suggestion roster. Calendar invitations count only with
+    /// `invitees` (`[calendar] use_invitees_for_suggestions`); the stored
+    /// `calendar` evidence is kept either way, so turning it back on restores
+    /// them. A meeting-app roster or the user's confirmation always counts.
+    pub fn roster_person_ids(&self, invitees: bool) -> std::collections::BTreeSet<PersonId> {
         self.participants
             .iter()
             .filter(|p| {
-                p.evidence
-                    .iter()
-                    .any(|e| matches!(e.as_str(), "roster" | "calendar" | "user"))
+                p.evidence.iter().any(|e| match e.as_str() {
+                    "roster" | "user" => true,
+                    "calendar" => invitees,
+                    _ => false,
+                })
             })
             .filter_map(|p| p.person_id.clone())
             .collect()

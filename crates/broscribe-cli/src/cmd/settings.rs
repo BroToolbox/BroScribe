@@ -10,7 +10,8 @@ use serde_json::{Value, json};
 
 use crate::Ctx;
 use crate::cli::{
-    HandlingArg, OnOff, SettingsCmd, SpeakerGroupingCmd, SpeakerNamingCmd, TextSizeArg,
+    CalendarSettingsCmd, HandlingArg, NotificationsCmd, NotificationsSetArgs, OnOff, SettingsCmd,
+    SpeakerGroupingCmd, SpeakerNamingCmd, TextSizeArg,
 };
 
 pub(super) fn run(ctx: &mut Ctx<'_>, action: SettingsCmd) -> Result<()> {
@@ -299,7 +300,119 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: SettingsCmd) -> Result<()> {
                 writeln!(out, "Meeting-app visual/OCR fallback is {state}.")
             })
         }
+        SettingsCmd::Notifications { action } => notifications(ctx, action),
+        SettingsCmd::Calendar { action } => calendar(ctx, action),
     }
+}
+
+fn notifications(ctx: &mut Ctx<'_>, action: Option<NotificationsCmd>) -> Result<()> {
+    let config = match action {
+        None | Some(NotificationsCmd::Show) => ctx.config()?,
+        Some(NotificationsCmd::Set(args)) => {
+            let NotificationsSetArgs {
+                meeting_started_ask,
+                calendar_lead,
+                long_recording_reminder,
+                transcript_ready,
+                summary_ready,
+                voices_waiting,
+                actions_due_today,
+                sound,
+                show_meeting_title,
+            } = args;
+            let switches = [
+                meeting_started_ask,
+                long_recording_reminder,
+                transcript_ready,
+                summary_ready,
+                voices_waiting,
+                actions_due_today,
+                sound,
+                show_meeting_title,
+            ];
+            if calendar_lead.is_none() && switches.iter().all(Option::is_none) {
+                return Err(Error::InvalidInput(
+                    "Choose at least one notification setting to change.".into(),
+                ));
+            }
+            Config::update(ctx.data_dir(), |config| {
+                ctx.check_request_cancelled()?;
+                let n = &mut config.notifications;
+                if let Some(lead) = calendar_lead {
+                    n.set_calendar_lead_minutes(lead.minutes())?;
+                }
+                for (value, slot) in [
+                    (meeting_started_ask, &mut n.meeting_started_ask),
+                    (long_recording_reminder, &mut n.long_recording_reminder),
+                    (transcript_ready, &mut n.transcript_ready),
+                    (summary_ready, &mut n.summary_ready),
+                    (voices_waiting, &mut n.voices_waiting),
+                    (actions_due_today, &mut n.actions_due_today),
+                    (sound, &mut n.sound),
+                    (show_meeting_title, &mut n.show_meeting_title),
+                ] {
+                    if let Some(value) = value {
+                        *slot = value;
+                    }
+                }
+                Ok(())
+            })?
+            .0
+        }
+    };
+    let n = &config.notifications;
+    let mut payload = serde_json::to_value(n)
+        .map_err(|e| Error::Internal(format!("encoding notification settings: {e}")))?;
+    // Not a setting: the warning has no switch.
+    payload["low_disk_while_recording"] = json!(true);
+    ctx.emit(payload, |out| {
+        let on = |value: bool| if value { "on" } else { "off" };
+        let lead = n
+            .calendar_lead_minutes
+            .map_or_else(|| "off".to_owned(), |m| format!("{m} min before"));
+        writeln!(out, "Meeting about to start: {lead}")?;
+        writeln!(
+            out,
+            "Meeting app started a call: {}",
+            on(n.meeting_started_ask)
+        )?;
+        writeln!(out, "Transcript ready: {}", on(n.transcript_ready))?;
+        writeln!(out, "Summary ready: {}", on(n.summary_ready))?;
+        writeln!(out, "Voices waiting: {}", on(n.voices_waiting))?;
+        writeln!(out, "My actions due today: {}", on(n.actions_due_today))?;
+        writeln!(
+            out,
+            "Recording longer than 2 h: {}",
+            on(n.long_recording_reminder)
+        )?;
+        writeln!(out, "Low disk while recording: always on")?;
+        writeln!(out, "Sound: {}", on(n.sound))?;
+        writeln!(out, "Show the meeting title: {}", on(n.show_meeting_title))
+    })
+}
+
+fn calendar(ctx: &mut Ctx<'_>, action: Option<CalendarSettingsCmd>) -> Result<()> {
+    let config = match action {
+        None | Some(CalendarSettingsCmd::Show) => ctx.config()?,
+        Some(CalendarSettingsCmd::Set {
+            use_invitees_for_suggestions,
+        }) => {
+            Config::update(ctx.data_dir(), |config| {
+                ctx.check_request_cancelled()?;
+                config.calendar.use_invitees_for_suggestions = Some(use_invitees_for_suggestions);
+                Ok(())
+            })?
+            .0
+        }
+    };
+    let on = config.calendar.invitees_for_suggestions();
+    ctx.emit(json!({"use_invitees_for_suggestions": on}), |out| {
+        writeln!(
+            out,
+            "Calendar invitees for name suggestions: {}",
+            if on { "on" } else { "off" }
+        )
+    })
 }
 
 #[derive(Deserialize)]
@@ -470,21 +583,137 @@ fn speaker_grouping(ctx: &mut Ctx<'_>, preset: Option<SpeakerGroupingCmd>) -> Re
     )
 }
 
+/// Library files by kind, from one walk that never follows links.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct LibraryBreakdown {
+    /// Every file under the library root (the pre-breakdown `library_bytes`).
+    all_bytes: u64,
+    audio_bytes: u64,
+    /// Meeting records, transcripts, notes and the index.
+    transcripts_bytes: u64,
+    /// Files of the models folder when it sits inside the library.
+    nested_models_bytes: u64,
+}
+
+impl LibraryBreakdown {
+    /// The library's own files: everything but a nested models folder.
+    fn library_total_bytes(&self) -> u64 {
+        self.all_bytes.saturating_sub(self.nested_models_bytes)
+    }
+
+    /// What is neither audio nor transcripts; the three always sum to
+    /// [`Self::library_total_bytes`].
+    fn other_bytes(&self) -> u64 {
+        self.library_total_bytes()
+            .saturating_sub(self.audio_bytes)
+            .saturating_sub(self.transcripts_bytes)
+    }
+}
+
+const AUDIO_EXTENSIONS: &[&str] = &[
+    "aac", "aif", "aiff", "caf", "f32", "flac", "m4a", "m4v", "mkv", "mov", "mp3", "mp4", "oga",
+    "ogg", "opus", "pcm", "raw", "wav", "webm", "wma",
+];
+const TRANSCRIPT_EXTENSIONS: &[&str] = &["csv", "json", "jsonl", "md", "srt", "txt", "vtt"];
+
+fn library_breakdown(
+    root: &std::path::Path,
+    models: &std::path::Path,
+) -> std::io::Result<LibraryBreakdown> {
+    let index = root.join(broscribe_core::paths::INDEX_DIR);
+    let mut out = LibraryBreakdown::default();
+    let mut dirs = vec![(root.to_owned(), false, false)];
+    while let Some((dir, in_index, in_models)) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            let path = entry.path();
+            if kind.is_dir() {
+                dirs.push((
+                    path.clone(),
+                    in_index || path == index,
+                    in_models || broscribe_platform::same_path(&path, models),
+                ));
+                continue;
+            }
+            if !kind.is_file() {
+                continue;
+            }
+            let bytes = entry.metadata()?.len();
+            out.all_bytes = out.all_bytes.saturating_add(bytes);
+            let extension = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_default();
+            let slot = if in_models {
+                &mut out.nested_models_bytes
+            } else if in_index || TRANSCRIPT_EXTENSIONS.contains(&extension.as_str()) {
+                &mut out.transcripts_bytes
+            } else if AUDIO_EXTENSIONS.contains(&extension.as_str()) {
+                &mut out.audio_bytes
+            } else {
+                continue;
+            };
+            *slot = slot.saturating_add(bytes);
+        }
+    }
+    Ok(out)
+}
+
+/// `library disk-usage`: the library's bytes by kind and the models folder,
+/// each with the free space of its own volume. Separate volumes are never
+/// summed into one free-space figure.
 pub(super) fn disk_usage(ctx: &mut Ctx<'_>) -> Result<()> {
     let config = ctx.config()?;
     let (path, _) = ctx.library_path(&config);
-    let library_bytes = broscribe_core::fsutil::directory_bytes(&path)
-        .map_err(|e| broscribe_core::Error::io_at(&path, e))?;
-    let free_bytes =
-        broscribe_platform_native::NativePlatform::system_info().free_disk_bytes(&path)?;
+    let models = broscribe_models::ModelStore::new(ctx.data_dir())
+        .root()
+        .to_owned();
+    let breakdown =
+        library_breakdown(&path, &models).map_err(|e| broscribe_core::Error::io_at(&path, e))?;
+    let models_bytes = match broscribe_core::fsutil::directory_bytes(&models) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(error) => return Err(broscribe_core::Error::io_at(&models, error)),
+    };
+    let system = broscribe_platform_native::NativePlatform::system_info();
+    let free_bytes = system.free_disk_bytes(&path)?;
+    let models_free_bytes = system.free_disk_bytes(&models)?;
+    // Unknown counts as separate: never one denominator for two volumes.
+    let models_same_volume = broscribe_platform::same_volume(&path, &models).unwrap_or(false);
+    let library_total_bytes = breakdown.library_total_bytes();
     ctx.emit(
-        json!({"library": path, "library_bytes": library_bytes, "free_bytes": free_bytes}),
+        json!({
+            "library": path,
+            "library_bytes": breakdown.all_bytes,
+            "free_bytes": free_bytes,
+            "audio_bytes": breakdown.audio_bytes,
+            "transcripts_bytes": breakdown.transcripts_bytes,
+            "other_bytes": breakdown.other_bytes(),
+            "library_total_bytes": library_total_bytes,
+            "library_free_bytes": free_bytes,
+            "models": models,
+            "models_bytes": models_bytes,
+            "models_free_bytes": models_free_bytes,
+            "models_same_volume": models_same_volume,
+        }),
         |out| {
             writeln!(
                 out,
-                "{} bytes in the library, {} bytes free on this disk.",
-                library_bytes, free_bytes
-            )
+                "{library_total_bytes} bytes in the library ({} audio, {} transcripts, {} other), {free_bytes} bytes free on its disk.",
+                breakdown.audio_bytes,
+                breakdown.transcripts_bytes,
+                breakdown.other_bytes(),
+            )?;
+            if models_same_volume {
+                writeln!(out, "{models_bytes} bytes of models on the same disk.")
+            } else {
+                writeln!(
+                    out,
+                    "{models_bytes} bytes of models on another disk, {models_free_bytes} bytes free there."
+                )
+            }
         },
     )
 }
@@ -740,4 +969,44 @@ fn jobs_busy(state: &serde_json::Value) -> bool {
 
 fn library_switch_busy(state: &serde_json::Value) -> bool {
     !state["recording"].is_null() || !state["install"].is_null() || jobs_busy(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn library_breakdown_sorts_files_by_kind_and_sums_exactly() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("library");
+        let write = |relative: &str, bytes: usize| {
+            let path = root.join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, vec![0_u8; bytes]).unwrap();
+        };
+        write("2026/03/m-0000aa/audio.m4a", 1000);
+        write("2026/03/m-0000aa/mic.WAV", 10);
+        write("2026/03/m-0000aa/meeting.json", 200);
+        write("2026/03/m-0000aa/transcript.md", 30);
+        write(".index/index.sqlite", 400);
+        write("people/p-000001/sample.bin", 7);
+        write("models/synthetic/model.onnx", 5000);
+        let models = root.join("models");
+        let breakdown = library_breakdown(&root, &models).unwrap();
+        assert_eq!(breakdown.all_bytes, 6647);
+        assert_eq!(breakdown.audio_bytes, 1010);
+        assert_eq!(breakdown.transcripts_bytes, 630);
+        assert_eq!(breakdown.nested_models_bytes, 5000);
+        assert_eq!(breakdown.library_total_bytes(), 1647);
+        assert_eq!(breakdown.other_bytes(), 7);
+        assert_eq!(
+            breakdown.audio_bytes + breakdown.transcripts_bytes + breakdown.other_bytes(),
+            breakdown.library_total_bytes()
+        );
+        // Models elsewhere leave the library's own files whole.
+        let apart = library_breakdown(&root, &dir.path().join("models")).unwrap();
+        assert_eq!(apart.nested_models_bytes, 0);
+        assert_eq!(apart.other_bytes(), 5007);
+        assert_eq!(broscribe_platform::same_volume(&root, &models), Some(true));
+    }
 }

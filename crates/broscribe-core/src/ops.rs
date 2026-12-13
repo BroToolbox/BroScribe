@@ -1794,7 +1794,7 @@ pub fn reject_suggestion(
     }
 
     let people = load_person_samples(&lib, model)?;
-    let roster = meeting.roster_person_ids();
+    let roster = meeting.roster_person_ids(lib.invitees_for_suggestions());
     let mut rejections = effective_rejections(&meeting, speaker_id);
     if !rejections.contains(&rejected) {
         rejections.push(rejected.clone());
@@ -2922,7 +2922,7 @@ fn unconfirm_speaker_inner(
     // Re-resolve against the remaining non-rejected people (`previous` is
     // already in `rejections`, so it cannot be re-selected).
     let people = load_person_samples(&lib, model)?;
-    let roster = meeting.roster_person_ids();
+    let roster = meeting.roster_person_ids(lib.invitees_for_suggestions());
     let rejections = effective_rejections(&meeting, speaker_id);
     let centroid = match meeting
         .speaker(speaker_id)

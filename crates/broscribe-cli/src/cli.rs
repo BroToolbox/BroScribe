@@ -1434,6 +1434,102 @@ pub(crate) enum SettingsCmd {
     SpeakerActivity { value: Option<UiSpeakerNamingArg> },
     /// Report or set in-memory visual/OCR fallback for meeting-app tiles.
     VisualFallback { value: Option<OnOff> },
+    /// Report or change which system notifications BroScribe posts. The
+    /// low-disk warning while recording is always on.
+    Notifications {
+        #[command(subcommand)]
+        action: Option<NotificationsCmd>,
+    },
+    /// Report or change how calendar invitees are used beyond the agenda.
+    Calendar {
+        #[command(subcommand)]
+        action: Option<CalendarSettingsCmd>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum NotificationsCmd {
+    /// Report the notification settings.
+    Show,
+    /// Change the given notification settings; the others keep their value.
+    Set(NotificationsSetArgs),
+}
+
+#[derive(Debug, Default, clap::Args, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NotificationsSetArgs {
+    /// A meeting app on "Ask first" started a call (off: the prompt stays in the app).
+    #[arg(long, value_name = "BOOL", action = clap::ArgAction::Set)]
+    pub(crate) meeting_started_ask: Option<bool>,
+    /// Remind before calendar meetings, with a Record button.
+    #[arg(long, value_enum, value_name = "MINUTES")]
+    pub(crate) calendar_lead: Option<CalendarLeadArg>,
+    /// A recording passed 2 hours.
+    #[arg(long, value_name = "BOOL", action = clap::ArgAction::Set)]
+    pub(crate) long_recording_reminder: Option<bool>,
+    /// A final transcript is ready.
+    #[arg(long, value_name = "BOOL", action = clap::ArgAction::Set)]
+    pub(crate) transcript_ready: Option<bool>,
+    /// A summary or template result is ready.
+    #[arg(long, value_name = "BOOL", action = clap::ArgAction::Set)]
+    pub(crate) summary_ready: Option<bool>,
+    /// Daily digest of voices waiting for a name.
+    #[arg(long, value_name = "BOOL", action = clap::ArgAction::Set)]
+    pub(crate) voices_waiting: Option<bool>,
+    /// Daily digest, from 09:00, of your open actions due today.
+    #[arg(long, value_name = "BOOL", action = clap::ArgAction::Set)]
+    pub(crate) actions_due_today: Option<bool>,
+    /// Play the notification sound.
+    #[arg(long, value_name = "BOOL", action = clap::ArgAction::Set)]
+    pub(crate) sound: Option<bool>,
+    /// Show meeting titles in notifications.
+    #[arg(long, value_name = "BOOL", action = clap::ArgAction::Set)]
+    pub(crate) show_meeting_title: Option<bool>,
+}
+
+/// `[notifications] calendar_lead_minutes`.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, ValueEnum, serde::Deserialize, schemars::JsonSchema,
+)]
+pub(crate) enum CalendarLeadArg {
+    /// No calendar reminder.
+    #[value(name = "off")]
+    #[serde(rename = "off")]
+    Off,
+    /// At the start time.
+    #[value(name = "0")]
+    #[serde(rename = "0")]
+    AtStart,
+    #[value(name = "1")]
+    #[serde(rename = "1")]
+    One,
+    #[value(name = "5")]
+    #[serde(rename = "5")]
+    Five,
+}
+
+impl CalendarLeadArg {
+    pub(crate) fn minutes(self) -> Option<u8> {
+        match self {
+            Self::Off => None,
+            Self::AtStart => Some(0),
+            Self::One => Some(1),
+            Self::Five => Some(5),
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum CalendarSettingsCmd {
+    /// Report the calendar settings.
+    Show,
+    /// Change the calendar settings.
+    Set {
+        /// Count calendar invitees as likely attendees when suggesting names.
+        /// Off keeps stored invitees, titles, the agenda and recognition words.
+        #[arg(long, value_name = "BOOL", action = clap::ArgAction::Set)]
+        use_invitees_for_suggestions: bool,
+    },
 }
 
 /// `config::UiSpeakerNaming`.

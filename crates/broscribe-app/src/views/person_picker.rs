@@ -36,7 +36,7 @@
 
 use crate::ui::kit::{self, BadgeTone, button};
 use std::cmp::Reverse;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::ui::kit::Input;
@@ -380,8 +380,6 @@ pub fn voice_score(score: f32) -> String {
 pub struct VoiceTarget {
     pub meeting: Meeting,
     pub speaker_id: SpeakerId,
-    /// `Meeting::roster_person_ids`, as the resolver uses it.
-    pub roster: BTreeSet<PersonId>,
 }
 
 impl VoiceTarget {
@@ -391,7 +389,6 @@ impl VoiceTarget {
         Some(Self {
             meeting: meeting.clone(),
             speaker_id: speaker,
-            roster: meeting.roster_person_ids(),
         })
     }
 
@@ -403,12 +400,12 @@ impl VoiceTarget {
 
 /// The same target when everything the ranking reads is unchanged: the
 /// meeting, the speaker, its speakers and groups (rejections, merges) and
-/// the roster. Other meeting edits keep the scores shown.
+/// its participants (the roster). Other meeting edits keep the scores shown.
 impl PartialEq for VoiceTarget {
     fn eq(&self, other: &Self) -> bool {
         self.meeting.id == other.meeting.id
             && self.speaker_id == other.speaker_id
-            && self.roster == other.roster
+            && self.meeting.participants == other.meeting.participants
             && self.meeting.speakers == other.meeting.speakers
             && self.meeting.speaker_groups == other.meeting.speaker_groups
     }
@@ -518,13 +515,18 @@ pub struct PersonPicker {
 }
 
 /// What voice scores depend on besides the samples and the target.
-type VoiceSettings = (String, Option<Thresholds>);
+/// The model, its thresholds and `[calendar] use_invitees_for_suggestions`.
+type VoiceSettings = (String, Option<Thresholds>, bool);
 
 fn voice_settings(state: &AppState) -> VoiceSettings {
     let config = state.config();
     let model = config.profile.speaker_embedding.clone();
     let thresholds = config.thresholds(&model);
-    (model, thresholds)
+    (
+        model,
+        thresholds,
+        config.calendar.invitees_for_suggestions(),
+    )
 }
 
 impl EventEmitter<PersonPickerEvent> for PersonPicker {}
@@ -721,7 +723,7 @@ impl PersonPicker {
         let Some(target) = self.voice_target.clone() else {
             return;
         };
-        let (model, thresholds) = self.seen_voice_settings.clone();
+        let (model, thresholds, invitees) = self.seen_voice_settings.clone();
         let load = self.state.update(cx, |s, cx| s.people_samples(cx));
         let executor = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
@@ -729,11 +731,13 @@ impl PersonPicker {
                 Ok(people) => {
                     executor
                         .spawn(async move {
+                            // The roster as the resolver reads it.
+                            let roster = target.meeting.roster_person_ids(invitees);
                             ops::voice_matches(
                                 &people,
                                 &target.meeting,
                                 target.speaker_id,
-                                Some(&target.roster),
+                                Some(&roster),
                                 thresholds.as_ref(),
                                 &model,
                                 usize::MAX,
@@ -2515,7 +2519,6 @@ mod tests {
         Arc::new(VoiceTarget {
             meeting,
             speaker_id: super::fixtures::sid(1),
-            roster: BTreeSet::new(),
         })
     }
 
@@ -2549,7 +2552,7 @@ mod tests {
         window
             .update(cx, |picker, window, cx| {
                 let shown: Vec<&PersonId> = picker.candidates().map(|p| &p.id).collect();
-                let unique: BTreeSet<&PersonId> = shown.iter().copied().collect();
+                let unique: std::collections::BTreeSet<&PersonId> = shown.iter().copied().collect();
                 assert_eq!(unique.len(), shown.len(), "nobody listed twice");
                 let ix = picker.highlighted.unwrap();
                 assert_eq!(picker.candidates().nth(ix).unwrap().id, s.me);

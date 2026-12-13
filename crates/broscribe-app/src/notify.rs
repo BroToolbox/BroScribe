@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use broscribe_core::config::NotificationsSettings;
 use broscribe_ipc::{Call, Event, IpcError, NotificationRequest};
 use broscribe_platform::Notifier;
 use broscribe_platform::system::{
@@ -762,11 +763,26 @@ impl NotificationHost {
             cx,
         );
     }
+    /// The saved `[notifications]` switches: the open app's copy, else the
+    /// profile's file, else the defaults.
+    fn settings(&self, cx: &App) -> NotificationsSettings {
+        self.app_state
+            .as_ref()
+            .and_then(gpui::WeakEntity::upgrade)
+            .map(|state| state.read(cx).config().notifications.clone())
+            .unwrap_or_else(|| {
+                broscribe_core::config::Config::load(&self.data_dir)
+                    .map(|config| config.notifications)
+                    .unwrap_or_default()
+            })
+    }
+
     fn submit(
         &mut self,
         request: NotificationRequest,
         cx: &mut Context<Self>,
     ) -> NotificationDelivery {
+        let settings = self.settings(cx);
         self.delivery_serial += 1;
         let serial = self.delivery_serial;
         self.deliveries.insert(
@@ -798,21 +814,28 @@ impl NotificationHost {
                     label: button.label.clone(),
                 })
                 .collect(),
+            sound: settings.sound,
         };
-        let callbacks = self.callbacks.clone();
-        let delivery = self
-            .notifier
-            .notify_actionable(
-                notification,
-                Arc::new(move |action| {
-                    let _ = callbacks.unbounded_send((Some(serial), action));
-                }),
-            )
-            .unwrap_or_else(|error| {
-                tracing::warn!(%error, "notification unavailable");
-                NotificationDelivery::Denied
-            });
         let ask = request.is_recording_prompt();
+        // With "A meeting app started a call" off, the ask skips the system
+        // notification and waits in the app and the menu bar as an
+        // undelivered one does; nothing answers it for the user.
+        let delivery = if ask && !settings.meeting_started_ask {
+            NotificationDelivery::Denied
+        } else {
+            let callbacks = self.callbacks.clone();
+            self.notifier
+                .notify_actionable(
+                    notification,
+                    Arc::new(move |action| {
+                        let _ = callbacks.unbounded_send((Some(serial), action));
+                    }),
+                )
+                .unwrap_or_else(|error| {
+                    tracing::warn!(%error, "notification unavailable");
+                    NotificationDelivery::Denied
+                })
+        };
         if self.state.delivered(request, delivery) || ask {
             self.changed(cx);
         }
@@ -1224,6 +1247,76 @@ mod tests {
         });
         cx.run_until_parked();
         assert!(host.read_with(cx, |host, _| host.has_fallback_ask()));
+    }
+
+    /// "A meeting app started a call" off keeps the ask reachable in the app
+    /// and the menu bar without a system notification; sound off posts the
+    /// others silently.
+    #[gpui::test]
+    fn quiet_asks_stay_in_the_app_and_sound_off_posts_silently(cx: &mut gpui::TestAppContext) {
+        struct NoCalls;
+        impl crate::daemon::Transport for NoCalls {
+            fn subscribe(&self) -> Result<Box<dyn crate::daemon::EventStream>, IpcError> {
+                unreachable!("detached client")
+            }
+            fn call(&self, _: Call) -> Result<serde_json::Value, IpcError> {
+                panic!("posting never calls the agent")
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        broscribe_core::config::Config::update(dir.path(), |config| {
+            config.notifications.meeting_started_ask = false;
+            config.notifications.sound = false;
+            Ok(())
+        })
+        .unwrap();
+        let notifier = broscribe_platform::fakes::FakeNotifier::default();
+        *notifier.delivery.lock().unwrap() = Some(NotificationDelivery::Delivered);
+        let (host, daemon) = cx.update(|cx| {
+            let daemon = DaemonClient::detached(Arc::new(NoCalls), cx);
+            let host = NotificationHost::attach(
+                daemon.clone(),
+                Box::new(notifier.clone()),
+                dir.path().into(),
+                cx,
+            );
+            (host, daemon)
+        });
+        let request = |id: &str, actions: &[&str]| NotificationRequest {
+            id: id.into(),
+            title: "Synthetic notice".into(),
+            body: "Synthetic body".into(),
+            meeting_id: None,
+            actions: actions
+                .iter()
+                .map(|id| broscribe_ipc::NotificationButton {
+                    id: (*id).into(),
+                    label: (*id).into(),
+                })
+                .collect(),
+        };
+        for notice in [
+            request("ask-synthetic", &["record", "ignore"]),
+            request("calendar-reminder-synthetic", &["record", "dismiss"]),
+        ] {
+            daemon.update(cx, |daemon, cx| {
+                daemon.received(Event::Notification(notice), cx)
+            });
+        }
+        cx.run_until_parked();
+        let posted = notifier.actions.lock().unwrap().clone();
+        assert_eq!(posted.len(), 1, "only the reminder reaches the system");
+        assert_eq!(posted[0].id, "calendar-reminder-synthetic");
+        assert!(!posted[0].sound);
+        host.read_with(cx, |host, _| {
+            assert!(host.has_fallback_ask());
+            let asks: Vec<_> = host.pending_asks().map(|ask| ask.id.as_str()).collect();
+            assert_eq!(
+                asks,
+                ["ask-synthetic"],
+                "a reminder is never a detection ask"
+            );
+        });
     }
 
     #[gpui::test]

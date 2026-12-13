@@ -882,7 +882,7 @@ fn reprocess_published(
             ops::drop_member_auto_samples(tx, &done, &members)?;
             // A kept speaker never stays named as someone a member rejected.
             let people = ops::load_person_samples(tx.library(), &model)?;
-            let roster = done.roster_person_ids();
+            let roster = done.roster_person_ids(env.config.calendar.invitees_for_suggestions());
             ops::resolve_rejected_kept(
                 &mut done,
                 &model,

@@ -403,6 +403,10 @@ fn post_authorized(notification: Notification, callback: Callback) {
     content.setTitle(&NSString::from_str(&notification.title));
     content.setBody(&NSString::from_str(&notification.body));
     content.setCategoryIdentifier(&NSString::from_str(&category.identifier()));
+    // No sound object means a silent notification.
+    if notification.sound {
+        content.setSound(Some(&UNNotificationSound::defaultSound()));
+    }
     // A result of a newer run replaces the earlier row in Notification Center.
     let identifiers = NSArray::from_retained_slice(&[NSString::from_str(&notification.id)]);
     center.removeDeliveredNotificationsWithIdentifiers(&identifiers);
@@ -474,6 +478,7 @@ impl Notifier for MacNotifier {
             title: title.into(),
             body: body.into(),
             actions: Vec::new(),
+            sound: true,
         };
         self.notify_actionable(notification, Arc::new(|_| {}))
             .map(|_| ())

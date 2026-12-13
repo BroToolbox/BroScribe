@@ -25,7 +25,7 @@ objc2-user-notifications = { version = "0.3.2", default-features = false, featur
     "std", "block2", "UNUserNotificationCenter", "UNNotification",
     "UNNotificationAction", "UNNotificationCategory", "UNNotificationContent",
     "UNNotificationRequest", "UNNotificationResponse", "UNNotificationTrigger",
-    "UNNotificationSettings",
+    "UNNotificationSettings", "UNNotificationSound",
 ] }
 objc2-core-audio-types = { version = "0.3.2", default-features = false, features = ["std", "CoreAudioBaseTypes"] }
 # Helper-owned system calendar: read-only event queries and the full-access

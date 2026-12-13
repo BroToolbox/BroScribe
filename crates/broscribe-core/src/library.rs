@@ -182,6 +182,17 @@ impl Library {
         self.cleanup_data_dir.as_deref()
     }
 
+    /// `[calendar] use_invitees_for_suggestions` of the profile this library
+    /// is bound to, for library operations that rank speakers without a
+    /// config in hand. On (the default) when unbound or the config doesn't
+    /// load, as before the setting existed.
+    pub fn invitees_for_suggestions(&self) -> bool {
+        self.cleanup_data_dir
+            .as_deref()
+            .and_then(|data_dir| crate::config::Config::load(data_dir).ok())
+            .is_none_or(|config| config.calendar.invitees_for_suggestions())
+    }
+
     pub(crate) fn cleanup_profile(&self) -> Option<&Path> {
         self.cleanup_profile.as_deref()
     }

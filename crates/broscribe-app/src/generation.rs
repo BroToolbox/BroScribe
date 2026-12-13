@@ -250,15 +250,18 @@ pub struct GenerationSubmission {
 
 /// A finished job's notice puts the meeting title only in the body; opening
 /// it opens the meeting. Each meeting and generation target have one
-/// replacement ID, so a newer result replaces the older notice.
+/// replacement ID, so a newer result replaces the older notice. `show_title`
+/// false (`[notifications] show_meeting_title`) replaces the title before
+/// the notice is built.
 pub fn notification(
     watched: &WatchedJob,
     title: Option<&str>,
     outcome: &Outcome,
+    show_title: bool,
 ) -> NotificationRequest {
     let meeting = title
         .map(str::trim)
-        .filter(|t| !t.is_empty())
+        .filter(|t| show_title && !t.is_empty())
         .unwrap_or("Untitled meeting");
     let cause = |message: &str| match crate::jobs::sentence(message) {
         cause if cause.is_empty() => "Open the meeting to try again.".to_owned(),
@@ -686,7 +689,10 @@ mod tests {
             baseline: None,
             failures_before: 0,
         };
-        let ready = notification(&watched, Some("Synthetic sync"), &Outcome::Ready);
+        let ready = notification(&watched, Some("Synthetic sync"), &Outcome::Ready, true);
+        let hidden = notification(&watched, Some("Synthetic sync"), &Outcome::Ready, false);
+        assert!(!hidden.body.contains("Synthetic sync"));
+        assert!(hidden.body.contains("Untitled meeting"));
         assert_eq!(
             ready.title,
             broscribe_platform_native::NativePlatform::notification_title(
@@ -700,7 +706,7 @@ mod tests {
         );
         assert_eq!(ready.meeting_id.as_deref(), Some(m.as_str()));
         assert!(ready.actions.is_empty());
-        let failed = notification(&watched, None, &Outcome::Failed("boom".into()));
+        let failed = notification(&watched, None, &Outcome::Failed("boom".into()), true);
         assert_eq!(
             failed.title,
             broscribe_platform_native::NativePlatform::notification_title(
@@ -716,6 +722,7 @@ mod tests {
             &watched,
             None,
             &Outcome::Failed(broscribe_core::publication::TRANSCRIPT_CHANGED.into()),
+            true,
         );
         assert_eq!(
             transcript_changed.body,
@@ -724,7 +731,7 @@ mod tests {
         assert_eq!(ready.id, failed.id);
         assert_eq!(ready.id, format!("generation-{m}-template-synthetic-bant"));
         // An unknown cause says what to do, never "unknown error".
-        let unknown = notification(&watched, None, &Outcome::Failed(String::new()));
+        let unknown = notification(&watched, None, &Outcome::Failed(String::new()), true);
         assert_eq!(
             unknown.body,
             "BroScribe couldn't run “Synthetic BANT” for “Untitled meeting”. Open the meeting to try again."
@@ -733,7 +740,12 @@ mod tests {
             target: summary,
             ..watched.clone()
         };
-        let ready_summary = notification(&watched_summary, Some("Synthetic sync"), &Outcome::Ready);
+        let ready_summary = notification(
+            &watched_summary,
+            Some("Synthetic sync"),
+            &Outcome::Ready,
+            true,
+        );
         assert_eq!(
             ready_summary.title,
             broscribe_platform_native::NativePlatform::notification_title(
@@ -750,6 +762,7 @@ mod tests {
             &watched_summary,
             Some("Synthetic sync"),
             &Outcome::Failed("Try another provider.".into()),
+            true,
         );
         assert_eq!(
             failed_summary.title,

@@ -253,7 +253,10 @@ pub(crate) fn detection_cap(
     (cap, Some(id))
 }
 
-fn read_policy(shared: &Shared, id: &str) -> Result<Option<EventPolicy>, IntegrationError> {
+pub(crate) fn read_policy(
+    shared: &Shared,
+    id: &str,
+) -> Result<Option<EventPolicy>, IntegrationError> {
     event_policy(&shared.cfg.data_dir, id).inspect_err(|error| {
         tracing::warn!(
             code = error.code(),

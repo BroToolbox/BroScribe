@@ -1361,8 +1361,17 @@ impl AppState {
             if self.meeting_in_view(&watched.meeting_id, cx) {
                 continue;
             }
+            let settings = &self.config.notifications;
+            // "Summary ready" off silences results, never failures.
+            if matches!(outcome, Outcome::Ready) && !settings.summary_ready {
+                continue;
+            }
             if let Some(sink) = self.generation.sink() {
-                sink(notification(&watched, title.as_deref(), &outcome), cx);
+                let show_title = settings.show_meeting_title;
+                sink(
+                    notification(&watched, title.as_deref(), &outcome, show_title),
+                    cx,
+                );
             }
         }
         if std::mem::take(&mut self.generation.recheck) {
