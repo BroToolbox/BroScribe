@@ -1431,6 +1431,19 @@ impl WriteTx<'_> {
         self.save_meeting_keeping_templates(meeting, None)
     }
 
+    /// Only the non-indexed confirmation queue changed since the meeting
+    /// was saved. Preserve the index state, including any earlier failed upsert.
+    pub(crate) fn save_confirmation_queue(&mut self, meeting: &Meeting) -> Result<()> {
+        let item = IndexItem::Meeting(meeting.id.clone());
+        let synced = self.state().index_synced.contains(&item);
+        let newly_marked = self.index_changed(item.clone())?;
+        self.save_meeting(meeting)?;
+        if synced || newly_marked {
+            self.index_synced(&item);
+        }
+        Ok(())
+    }
+
     /// Collects conflicting template files into `kept` (or reports them in
     /// Activity when `kept` is `None`) and leaves their bytes in place.
     pub fn save_meeting_keeping_templates(

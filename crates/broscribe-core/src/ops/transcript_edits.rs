@@ -1904,18 +1904,24 @@ pub(crate) fn speaker_voice_is_forgotten(
     let Some(pid) = sp.named_person() else {
         return Ok(false);
     };
-    if live_identity::forget_fence(lib, pid.as_str())? == live_identity::NEVER_FORGOTTEN {
-        return Ok(false);
-    }
-    if had_voice_before {
+    let fence = live_identity::forget_fence(lib, pid.as_str())?;
+    if fence == live_identity::NEVER_FORGOTTEN || had_voice_before {
         return Ok(false);
     }
     let prints = lib.load_voiceprints(pid)?;
     validate_voiceprints_owner(pid, &prints)?;
-    Ok(!prints
+    if prints
         .embeddings
         .iter()
-        .any(|vp| sample_of_speaker(vp, meeting, sp.id, None)))
+        .any(|vp| sample_of_speaker(vp, meeting, sp.id, None))
+    {
+        return Ok(false);
+    }
+    // A previous merge may have withdrawn all the renewed evidence while
+    // the replacement centroid is still waiting for its worker.
+    Ok(!queue::pending_reconfirmation(
+        lib, meeting, sp.id, pid, &fence,
+    )?)
 }
 
 /// Whether `person`'s voice was forgotten and has not been renewed since on

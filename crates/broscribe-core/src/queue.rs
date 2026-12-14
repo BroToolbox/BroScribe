@@ -3565,6 +3565,54 @@ impl MergeVoiceFence {
     }
 }
 
+/// A pending refresh can carry a renewed confirmation through consecutive
+/// edits only while its original speaker, audio and forget checks still hold.
+pub(crate) fn pending_reconfirmation(
+    lib: &Library,
+    meeting: &crate::schema::Meeting,
+    speaker: crate::SpeakerId,
+    person: &crate::PersonId,
+    forget: &str,
+) -> Result<bool> {
+    let matches = |input: &serde_json::Value| -> Result<bool> {
+        let Some(fence) = input.get("merge_voice_fence") else {
+            return Ok(false);
+        };
+        let Ok(refresh) =
+            serde_json::from_value::<crate::ops::SpeakerCentroidsInput>(input.clone())
+        else {
+            return Ok(false);
+        };
+        if refresh.meeting_id != meeting.id
+            || refresh.speaker_namespace != meeting.speaker_namespace
+            || !refresh.speakers.contains(&speaker)
+            || !refresh
+                .reconfirm_speakers
+                .get(&speaker)
+                .is_some_and(|(pid, stamp)| pid == person && stamp == forget)
+        {
+            return Ok(false);
+        }
+        let Ok(fence) = serde_json::from_value::<MergeVoiceFence>(fence.clone()) else {
+            return Ok(false);
+        };
+        fence.matches(meeting, speaker)
+    };
+    for request in &meeting.pending_confirmations {
+        if request.profile.as_deref() == lib.job_profile() && matches(&request.input)? {
+            return Ok(true);
+        }
+    }
+    if let Some(queue) = Queue::open_existing(lib.root())? {
+        for job in queue.list(CONFIRM_KIND)? {
+            if job.claimable_state() && lib.can_run_job(&job) && matches(&job.input)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// The meeting is the durable source until every matching request has reached the queue.
 pub fn dispatch_confirmations(
     tx: &mut WriteTx<'_>,
@@ -3593,7 +3641,7 @@ pub fn dispatch_confirmations(
     }
     if remaining != meeting.pending_confirmations {
         let pending = std::mem::replace(&mut meeting.pending_confirmations, remaining);
-        if let Err(error) = tx.save_meeting(meeting) {
+        if let Err(error) = tx.save_confirmation_queue(meeting) {
             meeting.pending_confirmations = pending;
             return Err(error);
         }

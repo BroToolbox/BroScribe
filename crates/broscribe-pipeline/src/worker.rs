@@ -7447,6 +7447,7 @@ mod follow_up_tests {
         .unwrap();
         let mut edit = edit.unwrap();
         // Let the first refresh expire on Undo before processing Redo.
+        assert!(Index::health(fx.lib.root()).unwrap().is_current());
         let queue = Queue::open(fx.lib.root()).unwrap();
         let refresh = queue
             .list(CONFIRM_KIND)
@@ -7469,7 +7470,7 @@ mod follow_up_tests {
     fn successive_merges_refresh_only_the_remaining_voice_unless_forgotten() {
         use crate::import::{ImportOptions, import_file};
         use broscribe_core::ops;
-        for forget in [false, true] {
+        for (renew, forget) in [(false, false), (true, false), (true, true)] {
             let fx = Fixture::new();
             let cache = fx._tmp.path().join("cache");
             let model = fx.config.profile.speaker_embedding.clone();
@@ -7495,6 +7496,9 @@ mod follow_up_tests {
             ops::with_index(&fx.lib, |tx, idx| {
                 tx.save_person(&person)?;
                 idx.upsert_person(tx, &person)?;
+                if renew {
+                    ops::forget_voice(tx, idx, person.id.as_str())?;
+                }
                 let mut m = tx.load_meeting(&out.meeting_id)?;
                 set_test_turns(&mut m, &[1, 2, 1, 3, 1]);
                 let sp = m.speaker_mut(first).unwrap();
@@ -7504,7 +7508,11 @@ mod follow_up_tests {
                 centroid.ranges = vec![[0.0, 3.0], [6.0, 9.0], [12.0, 15.0]];
                 sp.centroid = Some(centroid);
                 tx.save_meeting(&m)?;
-                idx.upsert_meeting(tx, &m)
+                idx.upsert_meeting(tx, &m)?;
+                if renew {
+                    ops::name_speaker(tx, idx, &m.id, first, person.id.as_str(), vec![], &model)?;
+                }
+                Ok(())
             })
             .unwrap();
             for segment in [0, 2] {
