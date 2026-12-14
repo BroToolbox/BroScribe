@@ -90,19 +90,24 @@ fn speaker_identity(speaker: &Speaker) -> Speaker {
     identity
 }
 
-/// A voice match blocked by the saved lines leaves the speaker unnamed.
+/// A blocked voice match leaves the speaker unnamed or with a live suggestion.
 /// Check the reported conflict against the evidence before replay moves it.
-fn derived_voice_conflict(meeting: &Meeting, id: SpeakerId) -> bool {
+fn derived_voice_conflict(meeting: &Meeting, expected: &Speaker) -> bool {
+    let id = expected.id;
     let Some(speaker) = meeting.speaker(id) else {
         return false;
     };
     let Some(conflict) = &speaker.identity_conflict else {
         return false;
     };
-    speaker.assignment == Assignment::None
+    (speaker.assignment == Assignment::None
+        || (speaker.assignment == Assignment::Suggested && speaker.live_suggestion_lines.is_some()))
         && speaker.centroid.is_some()
         && !conflict.rejected
         && conflict.candidate.is_some()
+        && expected.identity_conflict.as_ref().is_none_or(|saved| {
+            !saved.rejected && saved.unlinked_caption.is_none() && saved.lines == conflict.lines
+        })
         && UserSpeakerEvidence::of(meeting)
             .conflict(meeting, id, conflict.candidate.as_ref())
             .as_ref()
@@ -266,6 +271,7 @@ struct MeetingChange {
     participants: Option<Change<Vec<Participant>>>,
     segments: BTreeMap<u32, Change<Option<Segment>>>,
     lines: Option<Change<Vec<UtterancePerson>>>,
+    unchanged_lines: Vec<UtterancePerson>,
     line_recording: Option<String>,
     pending_before: Vec<UtterancePerson>,
     pending_promotions: BTreeMap<SpeakerId, String>,
@@ -388,6 +394,7 @@ impl MeetingChange {
             participants: Change::between(before.participants, after.participants),
             segments,
             lines: Change::between(before.lines, after.lines),
+            unchanged_lines: Vec::new(),
             line_recording: None,
             pending_before: Vec::new(),
             pending_promotions: BTreeMap::new(),
@@ -590,36 +597,39 @@ impl MeetingChange {
         for change in &self.speakers {
             let speaker = meeting.speaker_mut(change.before.id).ok_or_else(changed)?;
             let mut identity = speaker_identity(speaker);
-            let keep_override = identity.live_speaker_override;
             let (expected, desired) = change.sides(redo);
-            // Confirming the same person manually replaces a recording-time
-            // promotion. Normalizing the override would hide that decision.
-            if merge_before.is_some()
-                && expected.live_promotion.is_some()
-                && keep_override
-                && identity.assignment == Assignment::Confirmed
-                && identity.live_promotion.is_none()
+            // A later override cannot turn a recording-time name into a
+            // manual confirmation or let replay erase a manual decision.
+            let keep_override = identity.live_speaker_override;
+            if keep_override
+                && !expected.live_speaker_override
+                && !desired.live_speaker_override
+                && (expected.live_promotion.is_some() || desired.live_promotion.is_some())
             {
                 return Err(changed());
             }
             let preserve_explicit_edit = |mut state: Speaker| {
-                if keep_override {
+                // Undoing the explicit decision itself restores the promotion
+                // it replaced. On unnamed speakers the override stays set.
+                if keep_override && state.live_promotion.is_none() {
                     state.live_speaker_override = true;
-                    state.live_promotion = None;
                 }
                 state
             };
             let expected = preserve_explicit_edit(expected.clone());
             let desired = preserve_explicit_edit(desired.clone());
             let restoring_live = super::live_speaker::live_name(&desired);
-            // The original line decisions are checked in full below.
-            if restoring_live.is_some()
-                && self.lines.is_some()
-                && expected.assignment == Assignment::None
-                && expected.identity_conflict.is_none()
-                && merge_before.is_some_and(|m| derived_voice_conflict(m, identity.id))
+            // Changed corrections are checked by replace below. A merge can
+            // also move a turn while leaving all the corrections in place.
+            if identity.identity_conflict != expected.identity_conflict
+                && merge_before.is_some_and(|m| {
+                    (self.lines.is_some() || self.unchanged_lines == m.utterance_people)
+                        && derived_voice_conflict(m, &expected)
+                })
             {
-                identity.identity_conflict = None;
+                identity
+                    .identity_conflict
+                    .clone_from(&expected.identity_conflict);
             }
             let identity_ok = identity == expected
                 || (retry && identity == desired)
@@ -1154,10 +1164,13 @@ impl ReviewCapture {
         let mut sidecars = BTreeMap::new();
         let lookup = lib.meeting_lookup()?;
         for (id, before) in &self.meetings {
-            if let Some(change) = MeetingChange::between(
+            if let Some(mut change) = MeetingChange::between(
                 MeetingState::of(before),
                 MeetingState::of(&lookup.load(id)?),
             ) {
+                if self.line_merge && change.lines.is_none() {
+                    change.unchanged_lines.clone_from(&before.utterance_people);
+                }
                 affected.extend(
                     change
                         .speakers
@@ -1343,6 +1356,44 @@ impl ReviewCapture {
 
 fn load_exclusions(lib: &Library) -> Result<BTreeSet<PersonPair>> {
     Ok(person_merge::read_optional(lib, person_merge::SEPARATE)?.unwrap_or_default())
+}
+
+/// A later confirmation can accept a caption profile whose flag was already
+/// clear. Only scan the library if Undo would send a profile back to review.
+fn preserve_accepted_profiles(
+    lib: &Library,
+    meetings: &BTreeMap<MeetingId, Meeting>,
+    people: &mut BTreeMap<PersonId, ProfileChange>,
+) -> Result<()> {
+    let mut pending = BTreeMap::new();
+    for (id, change) in people {
+        if let Some(details) = &mut change.details
+            && let (Some((before, _)), Some((after, _))) = (&mut details.before, &details.after)
+            && before.needs_review
+            && !after.needs_review
+        {
+            pending.insert(id.clone(), &mut before.needs_review);
+        }
+    }
+    if pending.is_empty() {
+        return Ok(());
+    }
+    for dir in lib.list_meeting_dirs()? {
+        let original = lib.load_meeting_at(&dir)?;
+        let meeting = meetings.get(&original.id).unwrap_or(&original);
+        for speaker in &meeting.speakers {
+            if speaker.assignment == Assignment::Confirmed
+                && let Some(id) = speaker.named_person()
+                && let Some(flag) = pending.remove(id)
+            {
+                *flag = false;
+            }
+        }
+        if pending.is_empty() {
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// A completed decision that can be reversed under the library writer lock.
@@ -1784,28 +1835,10 @@ impl ReviewEdit {
                             {
                                 // An intervening match is not part of the edit.
                                 // Redo must not restore its weak sample.
-                                if !redo
-                                    && is_split
-                                    && !restores_live
-                                    && let Some(profile) = people.get_mut(person)
-                                {
-                                    if let Some(sample) = profile.prints.get_mut(&print.id) {
-                                        sample.after = Some(print);
-                                    } else if !profile.known_prints.contains_key(&print.id) {
-                                        profile.prints.insert(
-                                            print.id.clone(),
-                                            Change {
-                                                before: None,
-                                                after: Some(print),
-                                            },
-                                        );
-                                    }
-                                } else {
-                                    extra_sample_withdrawals
-                                        .entry(person.clone())
-                                        .or_default()
-                                        .insert(print.id);
-                                }
+                                extra_sample_withdrawals
+                                    .entry(person.clone())
+                                    .or_default()
+                                    .insert(print.id);
                             }
                         }
                     }
@@ -1872,6 +1905,9 @@ impl ReviewEdit {
                     }
                 }
             }
+        }
+        if self.line_merge && !redo {
+            preserve_accepted_profiles(&lib, &meetings, &mut people)?;
         }
         let mut profiles = Vec::new();
         let mut models = BTreeSet::new();

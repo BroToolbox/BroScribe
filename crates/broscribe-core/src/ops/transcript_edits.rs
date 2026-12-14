@@ -1061,6 +1061,32 @@ pub fn plan_line_split(
     })
 }
 
+/// A moved line loses its previous correction. Settle every recording-time
+/// decision claiming its audio so a background recheck cannot add it back.
+fn clear_moved_lines(meeting: &mut Meeting, moved_fps: &[SegmentFingerprint]) {
+    let mut overridden: BTreeSet<u64> = BTreeSet::new();
+    meeting.utterance_people.retain(|up| {
+        if moved_fps.iter().any(|fp| utterance_matches_fp(up, fp)) {
+            overridden.extend(up.live_decision);
+            false
+        } else {
+            true
+        }
+    });
+    overridden.extend(
+        meeting
+            .live_attributions
+            .iter()
+            .filter(|a| super::attribution::claims_any_line(a, moved_fps))
+            .map(|a| a.decision),
+    );
+    for a in &mut meeting.live_attributions {
+        if overridden.contains(&a.decision) {
+            a.user_override = true;
+        }
+    }
+}
+
 /// Splits a speech turn into two segments/turns with separate speakers,
 /// isolating clean audio ranges, withdrawing contaminated voiceprints, and
 /// queuing background embedding refreshes.
@@ -1279,8 +1305,7 @@ pub fn split_transcript_line(
         }
     }
 
-    // Collect every person whose voiceprints could be inspected or modified,
-    // and preflight voiceprint ownership + review-edit capture before writing.
+    // Collect the people to preflight before writing voiceprints.
     let mut people_to_check: BTreeSet<PersonId> = BTreeSet::new();
     let mut candidate_speakers: BTreeSet<SpeakerId> = removed_by_speaker.keys().copied().collect();
     if let Some(shown) = orig_shown {
@@ -1314,14 +1339,6 @@ pub fn split_transcript_line(
             people_to_check.insert(up.person_id.clone());
         }
     }
-    for person in &people_to_check {
-        let prints = lib.load_voiceprints(person)?;
-        validate_voiceprints_owner(person, &prints)?;
-        if let Some(capture) = &mut tx.review_edit {
-            capture.person(&lib, person)?;
-        }
-    }
-
     // Apply segment mutations.
     let mut right_segment_ids = Vec::new();
     let left_segment_id = split_result.as_ref().map(|(_, _, left, _, _)| left.id);
@@ -1446,20 +1463,36 @@ pub fn split_transcript_line(
             }
         }
     }
-    if !spec.trailing_fingerprints.is_empty() {
-        meeting.utterance_people.retain(|up| {
-            !spec
-                .trailing_fingerprints
-                .iter()
-                .any(|fp| utterance_matches_fp(up, fp))
-        });
+    let mut moved_fps = spec.trailing_fingerprints.clone();
+    if let Some((_, _, _, right, _)) = &split_result {
+        moved_fps.push(segment_fingerprint(right));
     }
+    clear_moved_lines(&mut meeting, &moved_fps);
     meeting.utterance_people.sort_by(|a, b| {
         a.start
             .total_cmp(&b.start)
             .then(a.track.cmp(&b.track))
             .then(a.end.total_cmp(&b.end))
     });
+
+    if !meeting.live_attributions.is_empty() {
+        live_identity::recheck_meeting(&lib, &mut meeting)?;
+        // A shared decision can also retract another speaker's promotion.
+        let mut affected = BTreeSet::new();
+        live_speaker::include_changed_live_speakers(&before_meeting, &meeting, &mut affected);
+        for id in affected {
+            if let Some(person) = before_meeting.speaker(id).and_then(Speaker::named_person) {
+                people_to_check.insert(person.clone());
+            }
+        }
+    }
+    for person in &people_to_check {
+        let prints = lib.load_voiceprints(person)?;
+        validate_voiceprints_owner(person, &prints)?;
+        if let Some(capture) = &mut tx.review_edit {
+            capture.person(&lib, person)?;
+        }
+    }
 
     // Revalidate live promotions and speaker identity conflicts against the new lines.
     let _ = live_speaker::line_evidence_changed(tx, &mut meeting)?;
@@ -2388,27 +2421,7 @@ pub fn merge_transcript_lines(
     let before_utterance_people = meeting.utterance_people.clone();
     let mut added_lines: Vec<UtterancePerson> = Vec::new();
     if moved_person != kept_person {
-        let mut overridden: BTreeSet<u64> = BTreeSet::new();
-        meeting.utterance_people.retain(|up| {
-            if moved_fps.iter().any(|fp| utterance_matches_fp(up, fp)) {
-                overridden.extend(up.live_decision);
-                false
-            } else {
-                true
-            }
-        });
-        overridden.extend(
-            meeting
-                .live_attributions
-                .iter()
-                .filter(|a| super::attribution::claims_any_line(a, &moved_fps))
-                .map(|a| a.decision),
-        );
-        for a in &mut meeting.live_attributions {
-            if overridden.contains(&a.decision) {
-                a.user_override = true;
-            }
-        }
+        clear_moved_lines(&mut meeting, &moved_fps);
         if let Some(person) = &kept_person {
             let at = schema::now();
             for fp in &moved_fps {
