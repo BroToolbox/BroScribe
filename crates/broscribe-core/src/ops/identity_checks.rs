@@ -2203,7 +2203,7 @@ pub fn remove_voice_sample(
     let lib = tx.library().clone();
     let (mut vps, pos) = preflight_remove_voice_sample(&lib, person_id, sample_id)?;
     let removed = vps.embeddings.remove(pos);
-    if let Some(key) = removed.confirmation_key(person_id) {
+    if let Some(key) = removed.removal_key(person_id) {
         vps.mark_removed(key);
     }
     let sample_ids = BTreeSet::from([removed.id.clone()]);

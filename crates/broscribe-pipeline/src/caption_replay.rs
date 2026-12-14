@@ -690,22 +690,22 @@ pub(crate) mod tests {
         )
         .unwrap()
         .meeting_id;
+        write_saved_captions(fx, &id, saved_caption(speaker_name, 5.5));
+        id
+    }
+
+    pub(crate) fn saved_caption(speaker_name: &str, start_s: f64) -> String {
         let event = broscribe_readers::ReaderEvent::Caption(broscribe_readers::CaptionEvent {
-            caption_id: "synthetic-caption".into(),
+            caption_id: format!("synthetic-caption-{start_s}"),
             revision: 1,
             speaker_name: speaker_name.into(),
             is_self: false,
             text: WORDS.join(" "),
-            observed_s: 8.5,
-            start_s: 5.5,
-            end_s: 8.5,
+            observed_s: start_s + 3.0,
+            start_s,
+            end_s: start_s + 3.0,
         });
-        write_saved_captions(
-            fx,
-            &id,
-            format!("{}\n", serde_json::to_string(&event).unwrap()),
-        );
-        id
+        format!("{}\n", serde_json::to_string(&event).unwrap())
     }
 
     pub(crate) fn write_saved_captions(fx: &Fixture, id: &MeetingId, captions: String) {

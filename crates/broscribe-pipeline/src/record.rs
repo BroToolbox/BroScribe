@@ -2576,6 +2576,9 @@ pub(crate) fn write_caption_names(
     for (person, print) in &writes.prints {
         let model = print.model.clone();
         let mut prints = tx.library().load_voiceprints(person)?;
+        if prints.explicitly_removed(print) {
+            continue;
+        }
         prints.upsert(vec![print.clone()]);
         let mut between = Vec::new();
         for other in people.iter().filter(|p| p.id != *person) {

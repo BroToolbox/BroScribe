@@ -101,9 +101,9 @@ fn speaker_identity(speaker: &Speaker) -> Speaker {
     identity
 }
 
-/// A blocked voice match leaves the speaker unnamed or with a live suggestion.
+/// A blocked match leaves the speaker unnamed or with a live suggestion.
 /// Check the reported conflict against the evidence before replay moves it.
-fn derived_voice_conflict(meeting: &Meeting, expected: &Speaker) -> bool {
+fn derived_match_conflict(meeting: &Meeting, expected: &Speaker) -> bool {
     let id = expected.id;
     let Some(speaker) = meeting.speaker(id) else {
         return false;
@@ -113,9 +113,15 @@ fn derived_voice_conflict(meeting: &Meeting, expected: &Speaker) -> bool {
     };
     (speaker.assignment == Assignment::None
         || (speaker.assignment == Assignment::Suggested && speaker.live_suggestion_lines.is_some()))
-        && speaker.centroid.is_some()
-        && !conflict.rejected
-        && conflict.candidate.is_some()
+        // Saved captions can encounter an existing rejection on a new
+        // speaker. A later rejection still changes the speaker comparison.
+        && conflict.candidate.as_ref().is_some_and(|person| {
+            if conflict.rejected {
+                expected.rejected_person_ids.contains(person)
+            } else {
+                speaker.centroid.is_some()
+            }
+        })
         && expected.identity_conflict.as_ref().is_none_or(|saved| {
             !saved.rejected && saved.unlinked_caption.is_none() && saved.lines == conflict.lines
         })
@@ -665,7 +671,7 @@ impl MeetingChange {
             let desired = preserve_explicit_edit(desired.clone());
             let restoring_live = super::live_speaker::live_name(&desired);
             if identity.identity_conflict != expected.identity_conflict
-                && checked_speech.is_some_and(|m| derived_voice_conflict(m, &expected))
+                && checked_speech.is_some_and(|m| derived_match_conflict(m, &expected))
             {
                 identity
                     .identity_conflict
@@ -899,12 +905,19 @@ impl ProfileChange {
         prints: &mut Voiceprints,
     ) -> bool {
         let count = prints.embeddings.len();
-        for sample in self.known_prints.values() {
-            if sample.source.kind != VoiceprintKind::Auto
-                || sample.strength != Strength::Weak
+        // The worker can replace the post-edit order. Look for samples
+        // common to both snapshots in their original order.
+        for sample in self
+            .print_order
+            .before
+            .iter()
+            .filter_map(|id| self.known_prints.get(id))
+        {
+            if sample.strength != Strength::Weak
                 || sample.source.meeting_id.as_ref() != Some(&restored.id)
                 || sample.source.speaker_namespace != restored.speaker_namespace
                 || self.prints.contains_key(&sample.id)
+                || prints.explicitly_removed(sample)
             {
                 continue;
             }
@@ -917,16 +930,26 @@ impl ProfileChange {
                         && auto_person(s) == Some(&prints.person_id)
                 })
             };
-            if !matched(current)
-                && matched(restored)
-                && restored
+            if matched(current) || !matched(restored) {
+                continue;
+            }
+            let supported = match sample.source.kind {
+                VoiceprintKind::Auto => restored
                     .speaker(id)
                     .and_then(|s| s.centroid.as_ref())
                     .is_some_and(|c| {
                         c.model == sample.model
                             && c.vector_b64 == sample.vector_b64
                             && (c.ranges.is_empty() || c.ranges == sample.source.ranges)
-                    })
+                    }),
+                // Reader samples cover only the intervals that agreed with
+                // the meeting app, not necessarily the whole centroid.
+                VoiceprintKind::Captions | VoiceprintKind::UiActivity => {
+                    legacy_ranges_of_speaker(&sample.source, restored, id)
+                }
+                _ => false,
+            };
+            if supported
                 && !prints.embeddings.iter().any(|e| e.id == sample.id)
                 && prints
                     .embeddings
@@ -2096,6 +2119,7 @@ impl ReviewEdit {
             if let Some(replaced) = replaced_weak.get(id) {
                 profile.prints.embeddings.retain(|p| !replaced.contains(p));
             }
+            change.apply(&mut profile, redo, self)?;
             if self.merge.is_none() {
                 for (meeting_id, restored) in &meetings {
                     if self.meetings[meeting_id].split_or_merge(self.line_merge)
@@ -2109,7 +2133,6 @@ impl ReviewEdit {
                     }
                 }
             }
-            change.apply(&mut profile, redo, self)?;
             // The original edit may not have changed any line names. Check
             // samples the receipt would put back against later corrections
             // before writing any profile or meeting.

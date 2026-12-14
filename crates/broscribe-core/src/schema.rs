@@ -1516,7 +1516,7 @@ impl Voiceprints {
         if self.removed_confirmations.is_empty() {
             return None;
         }
-        let key = sample.confirmation_key(&self.person_id)?;
+        let key = sample.removal_key(&self.person_id)?;
         self.removed_confirmations
             .get(&key)
             .map(|r| r.stamp.as_str())
@@ -1561,6 +1561,19 @@ pub struct Voiceprint {
 }
 
 impl Voiceprint {
+    /// Captions and speaker activity are independently removable even on
+    /// the same audio. Replaying a name cannot renew either sample.
+    pub(crate) fn removal_key(&self, person: &PersonId) -> Option<String> {
+        match self.source.kind {
+            VoiceprintKind::Captions | VoiceprintKind::UiActivity => Some(self.source.id_for(
+                person,
+                &self.model,
+                VoiceprintOrigin::of_source(&self.source)?,
+            )),
+            _ => self.confirmation_key(person),
+        }
+    }
+
     /// Bind an explicit removal to the audio, independent of spelling edits
     /// and speaker renumbering. No audio, names or embeddings are retained.
     pub(crate) fn confirmation_key(&self, person: &PersonId) -> Option<String> {
