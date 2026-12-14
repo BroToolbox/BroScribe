@@ -938,7 +938,8 @@ impl Queue {
 
     /// Adds a job for `(kind, key)`, restarting failed work with fresh input
     /// and attempts. A playback request means the caller needs a usable cache,
-    /// so completed playback work can also be queued again.
+    /// so completed playback work can also be queued again. Repeating an
+    /// explicit name likewise requests fresh samples after a completed job.
     pub fn enqueue(
         &self,
         tx: &mut WriteTx<'_>,
@@ -954,7 +955,9 @@ impl Queue {
         let _q = self.lock(QueueLock::DEFAULT_WAIT)?;
         match self.existing(&id, kind, key)? {
             Some(mut job) => {
-                let rebuild = kind == PLAYBACK_KIND && job.state == JobState::Done;
+                let rebuild = job.state == JobState::Done
+                    && (kind == PLAYBACK_KIND
+                        || (kind == CONFIRM_KIND && input.get("naming_revision").is_some()));
                 if job.state != JobState::Done || rebuild {
                     require_job_profile(tx.library(), &job)?;
                 }
@@ -1017,6 +1020,10 @@ impl Queue {
             && input.get("live_promotion_at").is_none()
             && input["preserve_existing_samples"] != true
         {
+            let speaker =
+                crate::SpeakerId::parse(input["speaker_id"].as_str().unwrap_or_default())?;
+            let meeting = tx.load_meeting(revision.meeting())?;
+            input["naming_revision"] = naming_revision(&meeting, speaker)?.into();
             let digest = sha256_hex(input.to_string().as_bytes());
             return self.enqueue(tx, CONFIRM_KIND, &format!("{key}/explicit/{digest}"), input);
         }
@@ -3610,6 +3617,50 @@ impl MergeVoiceFence {
     }
 }
 
+/// Forgetting a different person on the same speaker does not change the
+/// named person's forget fence. Bind explicit names to both scopes.
+fn naming_revision(meeting: &crate::schema::Meeting, speaker: crate::SpeakerId) -> Result<String> {
+    // A later split or merge supplies its own refresh. The explicit request
+    // must not renew removals or evict samples for a different set of turns.
+    let shown = crate::ops::effective_speaker(meeting, speaker);
+    let turns: Vec<_> = meeting
+        .segments
+        .iter()
+        .filter(|s| {
+            s.speaker
+                .is_some_and(|id| crate::ops::effective_speaker(meeting, id) == shown)
+        })
+        .map(|s| {
+            (
+                &s.track,
+                s.speaker,
+                s.start.to_bits(),
+                s.end.to_bits(),
+                &s.speech_overlap,
+            )
+        })
+        .collect();
+    crate::config::ProviderConsent::fingerprint(&(
+        MergeVoiceFence::recording_revision(meeting)?,
+        speaker,
+        meeting.speaker_forget_revisions.get(&speaker),
+        shown,
+        turns,
+    ))
+}
+
+/// A legacy name cannot establish renewed consent after a local forget.
+pub fn matches_naming_revision(
+    meeting: &crate::schema::Meeting,
+    speaker: crate::SpeakerId,
+    revision: Option<&str>,
+) -> Result<bool> {
+    match revision {
+        Some(value) => Ok(value == naming_revision(meeting, speaker)?),
+        None => Ok(!meeting.speaker_forget_revisions.contains_key(&speaker)),
+    }
+}
+
 /// A pending refresh can carry a renewed confirmation through consecutive
 /// edits only while its original speaker, audio and forget checks still hold.
 pub(crate) fn pending_reconfirmation(
@@ -3660,7 +3711,14 @@ pub(crate) fn pending_reconfirmation(
                         input["live_promotion_at"] != serde_json::json!(p.at)
                             || input["live_speaker_namespace"] != meeting.speaker_namespace
                     }
-                    None => input.get("live_promotion_at").is_some(),
+                    None => {
+                        input.get("live_promotion_at").is_some()
+                            || !matches_naming_revision(
+                                meeting,
+                                speaker,
+                                input["naming_revision"].as_str(),
+                            )?
+                    }
                 }
             {
                 return Ok(false);

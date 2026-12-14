@@ -4975,6 +4975,7 @@ mod tests {
                 include_str!("worker.rs"),
                 &[
                     "pub fn confirm_stale_reason(",
+                    "fn confirm_stale_reason_for(",
                     "fn line_confirmation_meeting(",
                 ][..],
             ),

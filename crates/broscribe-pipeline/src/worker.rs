@@ -1647,6 +1647,15 @@ pub fn confirm_stale_reason(
     inp: &ConfirmInput,
     active_model: &str,
 ) -> Result<Option<&'static str>> {
+    confirm_stale_reason_for(lib, inp, active_model, false)
+}
+
+fn confirm_stale_reason_for(
+    lib: &Library,
+    inp: &ConfirmInput,
+    active_model: &str,
+    explicit_name: bool,
+) -> Result<Option<&'static str>> {
     if inp.model != active_model {
         return Ok(Some("the active speaker-embedding model changed"));
     }
@@ -1667,7 +1676,9 @@ pub fn confirm_stale_reason(
     {
         return Ok(Some("the speaker is no longer named as this person"));
     }
-    if speaker.centroid.is_none() && speaker.live_promotion.is_none() {
+    // A new explicit name can supply clean samples even if Forget removed
+    // the old centroid. A stale name must still fail after another Forget.
+    if !explicit_name && speaker.centroid.is_none() && speaker.live_promotion.is_none() {
         return Ok(Some("the person's voice was forgotten"));
     }
     Ok(None)
@@ -1682,6 +1693,7 @@ struct ConfirmationPublication {
     #[serde(default)]
     removal_stamps: HashSet<String>,
     forget_fence: Option<String>,
+    naming_revision: Option<String>,
     merge_voice_fence: Option<MergeVoiceFence>,
 }
 
@@ -1699,6 +1711,26 @@ impl ConfirmationPublication {
             .as_deref()
             .unwrap_or(broscribe_core::live_identity::NEVER_FORGOTTEN);
         if broscribe_core::live_identity::forget_fence(lib, person.as_str())? != fence {
+            return Ok(false);
+        }
+        let Some(current) = meeting.speaker(speaker) else {
+            return Ok(false);
+        };
+        if current.assignment != Assignment::Confirmed || current.person_id.as_ref() != Some(person)
+        {
+            return Ok(false);
+        }
+        if current.live_promotion.is_some() {
+            if self.naming_revision.is_some() {
+                return Ok(false);
+            }
+        } else if self.merge_voice_fence.is_none()
+            && !broscribe_core::queue::matches_naming_revision(
+                meeting,
+                speaker,
+                self.naming_revision.as_deref(),
+            )?
+        {
             return Ok(false);
         }
         self.matches_merge(meeting, speaker)
@@ -1781,7 +1813,12 @@ fn confirm_job(
         .0
         .profile
         .speaker_embedding;
-    if let Some(reason) = confirm_stale_reason(env.lib, &inp, &active)? {
+    if let Some(reason) = confirm_stale_reason_for(
+        env.lib,
+        &inp,
+        &active,
+        publication.naming_revision.is_some(),
+    )? {
         lease.commit(env.lib, JobState::Done, |_, _| Ok(()))?;
         return Ok((format!("skipped: {reason}"), None));
     }
@@ -2336,7 +2373,12 @@ fn commit_confirmation(
     publication: &ConfirmationPublication,
 ) -> Result<(String, Option<RetentionTarget>)> {
     let lib = tx.library().clone();
-    if let Some(reason) = confirm_stale_reason(&lib, inp, active_model)? {
+    if let Some(reason) = confirm_stale_reason_for(
+        &lib,
+        inp,
+        active_model,
+        publication.naming_revision.is_some(),
+    )? {
         return Ok((format!("skipped: {reason}"), None));
     }
     let meeting = lib.load_meeting(&inp.meeting_id)?;
@@ -7520,6 +7562,88 @@ mod follow_up_tests {
                 decision
             );
             edit.replay(&fx.lib, true).unwrap();
+        }
+    }
+
+    #[test]
+    fn renaming_after_forgetting_a_different_person_refreshes_the_speaker() {
+        use broscribe_core::ops;
+        for drain_before_split in [true, false] {
+            let (fx, id, person) = three_turns_with_confirmed_first();
+            let model = &fx.config.profile.speaker_embedding;
+            let first = SpeakerId::new(1).unwrap();
+            let queue = Queue::open(fx.lib.root()).unwrap();
+            let cache = fx._tmp.path().join("cache");
+            let name = || {
+                ops::with_index(&fx.lib, |tx, idx| {
+                    let named =
+                        ops::name_speaker(tx, idx, &id, first, person.as_str(), vec![], model)?;
+                    let input = ConfirmInput {
+                        meeting_id: id.clone(),
+                        speaker_id: named.speaker_id,
+                        person_id: named.person_id,
+                        model: model.clone(),
+                    };
+                    let revision = TranscriptRevision::capture(&tx.load_meeting(&id)?)?;
+                    queue.enqueue_confirmation(tx, &input.key(), input.to_json(), &revision)
+                })
+                .unwrap()
+            };
+            let old = name();
+            if drain_before_split {
+                let _ = super::tests::run(&fx, &cache);
+            } else {
+                // Simulate the interval between worker completion and cleanup.
+                fx.lib
+                    .write(|tx| queue.set_state(tx, &old, JobState::Done, None))
+                    .unwrap();
+            }
+            ops::with_index(&fx.lib, |tx, idx| {
+                let other = ops::name_speaker(tx, idx, &id, first, "Synthetic Bo", vec![], model)?;
+                ops::forget_person(tx, idx, other.person_id.as_str())
+            })
+            .unwrap();
+            let prints = || fx.lib.load_voiceprints(&person).unwrap().embeddings;
+            let renewed = name();
+            assert!(prints().is_empty());
+            if drain_before_split {
+                let _ = super::tests::run(&fx, &cache);
+                assert!(
+                    !prints().is_empty(),
+                    "a fresh name can learn without the old centroid"
+                );
+                assert_ne!(old, renewed);
+                // A new explicit request also restarts identical completed work.
+                let done = name();
+                fx.lib
+                    .write(|tx| queue.set_state(tx, &done, JobState::Done, None))
+                    .unwrap();
+                let repeated = name();
+                assert_eq!(queue.get(&repeated).unwrap().state, JobState::Queued);
+                let _ = super::tests::run(&fx, &cache);
+            }
+            ops::with_index(&fx.lib, |tx, idx| {
+                let mut spec = ops::plan_line_split(
+                    &tx.load_meeting(&id)?,
+                    &[0],
+                    1,
+                    ops::SplitSpeakerTarget::NewSpeaker,
+                )?;
+                spec.split_segment.as_mut().unwrap().split_at_s = Some(1.75);
+                ops::split_transcript_line(tx, idx, &id, &spec, model)
+            })
+            .unwrap();
+            let _ = super::tests::run(&fx, &cache);
+            assert!(
+                fx.lib
+                    .load_meeting(&id)
+                    .unwrap()
+                    .speaker(first)
+                    .unwrap()
+                    .centroid
+                    .is_some()
+            );
+            assert!(prints().iter().any(|vp| vp.source.end == 1.75));
         }
     }
 

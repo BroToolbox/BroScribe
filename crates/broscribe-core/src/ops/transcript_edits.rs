@@ -2868,7 +2868,10 @@ impl<'a> MergeSegmentIndices<'a> {
     }
 }
 
-fn find_segment_by_fingerprint(meeting: &Meeting, fp: &SegmentFingerprint) -> Option<usize> {
+pub(super) fn find_segment_by_fingerprint(
+    meeting: &Meeting,
+    fp: &SegmentFingerprint,
+) -> Option<usize> {
     meeting.segments.iter().position(|s| {
         s.track == fp.track
             && s.start.to_bits() == fp.start.to_bits()
@@ -5270,6 +5273,48 @@ mod tests {
                 .embeddings
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn undo_correction_only_merge_refuses_a_line_edited_since_the_merge() {
+        let ana = schema::Person::new(pid("p-a1a1a1"), "Synthetic Ana");
+        let m = test_meeting();
+        let fp = segment_fingerprint(&m.segments[1]);
+        let (_tmp, lib) = merge_library(&m, &[&ana]);
+        let corrected = super::super::with_index(&lib, |tx, idx| {
+            super::super::set_utterance_people(
+                tx,
+                idx,
+                &m.id,
+                std::slice::from_ref(&fp),
+                Some(ana.id.as_str()),
+                "nemo-titanet-large",
+            )
+        })
+        .unwrap();
+        let spec = plan_line_merge(&corrected, &[0], MergeKeep::First).unwrap();
+        let (_, mut edit) = recorded_merge(&lib, &m.id, &spec);
+        assert!(lib.load_meeting(&m.id).unwrap().utterance_people.is_empty());
+        super::super::with_index(&lib, |tx, idx| {
+            edit_transcript_text(
+                tx,
+                idx,
+                &m.id,
+                &[SegmentTextEdit {
+                    fingerprint: fp,
+                    text: "Revised sentence.".into(),
+                }],
+                None,
+                None,
+            )
+        })
+        .unwrap();
+        let revised = lib.load_meeting(&m.id).unwrap();
+        assert_eq!(
+            edit.replay(&lib, false).unwrap_err().code(),
+            "identity_edit_changed"
+        );
+        assert_eq!(lib.load_meeting(&m.id).unwrap(), revised);
     }
 
     #[test]

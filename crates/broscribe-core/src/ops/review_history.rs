@@ -590,6 +590,21 @@ impl MeetingChange {
         replace(&self.groups, &mut meeting.speaker_groups, redo, retry)?;
         replace(&self.separated, &mut meeting.not_same, redo, retry)?;
         replace(&self.participants, &mut meeting.participants, redo, retry)?;
+        // A correction-only merge may have changed no segment at all. Never
+        // restore a label whose segment was independently edited or removed.
+        if let Some(lines) = &self.lines {
+            let (before, after) = lines.sides(redo);
+            for line in after.iter().filter(|line| !before.contains(line)) {
+                if super::transcript_edits::find_segment_by_fingerprint(
+                    meeting,
+                    &SegmentFingerprint::from(line),
+                )
+                .is_none()
+                {
+                    return Err(changed());
+                }
+            }
+        }
         replace(&self.lines, &mut meeting.utterance_people, redo, retry)?;
         replace(&self.live, &mut meeting.live_attributions, redo, retry)?;
         if let Some(change) = &self.generated {
