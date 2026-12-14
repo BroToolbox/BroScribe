@@ -1718,18 +1718,10 @@ impl ConfirmationPublication {
         meeting: &'a Meeting,
         line: &UtterancePerson,
     ) -> Result<Option<&'a UtterancePerson>> {
-        let Some(current) = line.matching_attribution(&meeting.utterance_people) else {
-            return Ok(None);
-        };
         if let Some(fence) = &self.merge_voice_fence {
-            let Some(speaker) = MergeVoiceFence::line_speaker(meeting, current) else {
-                return Ok(None);
-            };
-            if !fence.matches(meeting, speaker)? {
-                return Ok(None);
-            }
+            return fence.current_line(meeting, line);
         }
-        Ok(Some(current))
+        Ok(line.matching_attribution(&meeting.utterance_people))
     }
 
     fn current_target(&self, meeting: &Meeting) -> Result<Option<RetentionTarget>> {
@@ -6809,6 +6801,87 @@ mod follow_up_tests {
                 .embeddings
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn chained_merges_keep_pending_line_confirmations() {
+        use crate::import::{ImportOptions, import_file};
+        use broscribe_core::ops;
+        let fx = Fixture::new();
+        let cache = fx._tmp.path().join("cache");
+        let model = fx.config.profile.speaker_embedding.clone();
+        let wav = fx.wav(
+            "chained.wav",
+            &[
+                (Some(0), 4.0),
+                (None, 1.0),
+                (Some(1), 4.0),
+                (None, 1.0),
+                (Some(2), 4.0),
+            ],
+        );
+        let out = import_file(
+            &fx.env(),
+            &mut crate::testutil::models(),
+            &wav,
+            &ImportOptions::default(),
+        )
+        .unwrap();
+        let meeting = fx.lib.load_meeting(&out.meeting_id).unwrap();
+        let person = schema::Person::new(fx.lib.new_person_id(), "Synthetic Ana");
+        let lines: Vec<_> = meeting
+            .segments
+            .iter()
+            .map(ops::segment_fingerprint)
+            .collect();
+        assert_eq!(lines.len(), 3);
+        ops::with_index(&fx.lib, |tx, idx| {
+            tx.save_person(&person)?;
+            idx.upsert_person(tx, &person)?;
+            ops::set_utterance_people(
+                tx,
+                idx,
+                &meeting.id,
+                &lines[..1],
+                Some(person.id.as_str()),
+                &model,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let _ = super::tests::run(&fx, &cache);
+        let merge_next = || {
+            ops::with_index(&fx.lib, |tx, idx| {
+                let current = tx.load_meeting(&meeting.id)?;
+                let spec = ops::plan_line_merge(&current, &[0], ops::MergeKeep::First)?;
+                ops::record_review_edit(tx, idx, &model, |tx, idx| {
+                    ops::merge_transcript_lines(tx, idx, &meeting.id, &spec, &model)
+                })
+            })
+            .unwrap()
+            .1
+            .unwrap()
+        };
+        let _first = merge_next();
+        let mut second = merge_next();
+        let check = |count| {
+            let _ = super::tests::run(&fx, &cache);
+            let learned = fx.lib.load_voiceprints(&person.id).unwrap();
+            assert_eq!(learned.embeddings.len(), count);
+            for line in &lines[..count] {
+                assert!(
+                    learned
+                        .embeddings
+                        .iter()
+                        .any(|vp| vp.source.line.as_ref() == Some(line))
+                );
+            }
+        };
+        check(3);
+        second.replay(&fx.lib, false).unwrap();
+        check(2);
+        second.replay(&fx.lib, true).unwrap();
+        check(3);
     }
 
     #[test]

@@ -3325,11 +3325,29 @@ impl ConfirmationRequest {
 
     /// Bind merge learning to the speakers whose audio it may use.
     pub fn bind_merge(
-        mut self,
+        self,
         meeting: &crate::schema::Meeting,
         speakers: impl IntoIterator<Item = crate::SpeakerId>,
     ) -> Result<Self> {
-        let fence = MergeVoiceFence::capture(meeting, speakers)?;
+        self.bind_voice(MergeVoiceFence::capture(meeting, speakers)?)
+    }
+
+    /// Adding another turn to a speaker does not change the audio or consent
+    /// for an already attributed line. Fence just that segment and its owner.
+    pub(crate) fn bind_lines(
+        self,
+        meeting: &crate::schema::Meeting,
+        lines: &[crate::schema::UtterancePerson],
+    ) -> Result<Self> {
+        let mut fence = MergeVoiceFence::capture(meeting, [])?;
+        fence.lines = lines
+            .iter()
+            .filter_map(|line| MergeVoiceFence::line_target(meeting, line))
+            .collect();
+        self.bind_voice(fence)
+    }
+
+    fn bind_voice(mut self, fence: MergeVoiceFence) -> Result<Self> {
         self.input["preserve_existing_samples"] = true.into();
         self.input["merge_voice_fence"] = serde_json::to_value(fence)
             .map_err(|error| Error::Internal(format!("serialising merge voice fence: {error}")))?;
@@ -3342,6 +3360,20 @@ impl ConfirmationRequest {
         };
         let fence: MergeVoiceFence = serde_json::from_value(value.clone())
             .map_err(|error| Error::Internal(format!("reading merge voice fence: {error}")))?;
+        if !fence.lines.is_empty() {
+            let input: crate::ops::LineConfirmationInput =
+                serde_json::from_value(self.input.clone()).map_err(|error| {
+                    Error::Internal(format!("reading line confirmation: {error}"))
+                })?;
+            for line in &input.lines {
+                if let Some(current) = fence.current_line(meeting, line)?
+                    && !input.clean_ranges(meeting, current).is_empty()
+                {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
         for &speaker in fence.speakers.keys() {
             if fence.matches(meeting, speaker)? {
                 return Ok(true);
@@ -3357,6 +3389,8 @@ impl ConfirmationRequest {
 pub struct MergeVoiceFence {
     recording: String,
     speakers: BTreeMap<crate::SpeakerId, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    lines: BTreeMap<u32, crate::SpeakerId>,
 }
 
 impl MergeVoiceFence {
@@ -3371,6 +3405,7 @@ impl MergeVoiceFence {
         Ok(Self {
             recording: Self::recording_revision(meeting)?,
             speakers,
+            lines: BTreeMap::new(),
         })
     }
 
@@ -3387,10 +3422,26 @@ impl MergeVoiceFence {
             && *expected == Self::speaker_revision(meeting, speaker)?)
     }
 
-    pub fn line_speaker(
+    pub fn current_line<'a>(
+        &self,
+        meeting: &'a crate::schema::Meeting,
+        line: &crate::schema::UtterancePerson,
+    ) -> Result<Option<&'a crate::schema::UtterancePerson>> {
+        let Some(current) = line.matching_attribution(&meeting.utterance_people) else {
+            return Ok(None);
+        };
+        let Some((id, speaker)) = Self::line_target(meeting, current) else {
+            return Ok(None);
+        };
+        Ok((self.lines.get(&id) == Some(&speaker)
+            && self.recording == Self::recording_revision(meeting)?)
+        .then_some(current))
+    }
+
+    fn line_target(
         meeting: &crate::schema::Meeting,
         line: &crate::schema::UtterancePerson,
-    ) -> Option<crate::SpeakerId> {
+    ) -> Option<(u32, crate::SpeakerId)> {
         let fingerprint = crate::schema::SegmentFingerprint::from(line);
         meeting
             .segments
@@ -3401,7 +3452,7 @@ impl MergeVoiceFence {
                     && segment.end.to_bits() == line.end.to_bits()
                     && crate::ops::segment_fingerprint(segment) == fingerprint
             })
-            .and_then(|segment| segment.speaker)
+            .and_then(|segment| Some((segment.id, segment.speaker?)))
     }
 
     fn recording_revision(meeting: &crate::schema::Meeting) -> Result<String> {

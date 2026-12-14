@@ -511,7 +511,7 @@ pub(super) fn line_confirmation_requests<'a>(
     meeting: &Meeting,
     model: &str,
     lines: impl Iterator<Item = &'a UtterancePerson>,
-    line_merge: bool,
+    preserve_samples: bool,
 ) -> Result<Vec<queue::ConfirmationRequest>> {
     if !meeting
         .recording
@@ -552,14 +552,8 @@ pub(super) fn line_confirmation_requests<'a>(
             .map_err(|e| Error::Internal(format!("line confirmation input: {e}")))?;
         let key = format!("{}/line/{:032x}", meeting.id, rand::random::<u128>());
         let request = queue::ConfirmationRequest::new(tx, key, value, revision.clone());
-        let request = if line_merge {
-            let speakers: BTreeSet<_> = input
-                .lines
-                .iter()
-                .filter_map(|line| clean_line_speaker(meeting, &SegmentFingerprint::from(line)))
-                .map(|speaker| speaker.id)
-                .collect();
-            request.bind_merge(meeting, speakers)?
+        let request = if preserve_samples {
+            request.bind_lines(meeting, &input.lines)?
         } else {
             request
         };

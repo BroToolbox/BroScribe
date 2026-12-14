@@ -1060,6 +1060,71 @@ impl ReviewEdit {
         with_index(lib, |tx, index| self.replay_locked(tx, index, redo))
     }
 
+    /// A delayed reconfirmation can fill a slot freed by this merge. Give
+    /// that slot back to the original sample on Undo. Never evict unrelated
+    /// evidence when an independent decision used the slot instead.
+    fn restore_merge_capacity(
+        &self,
+        change: &ProfileChange,
+        prints: &mut Voiceprints,
+        meetings: &BTreeMap<MeetingId, Meeting>,
+        withdrawals: &mut BTreeSet<String>,
+    ) -> Result<()> {
+        let models: BTreeSet<_> = change
+            .prints
+            .values()
+            .filter_map(|delta| delta.before.as_ref())
+            .filter(|print| print.strength == Strength::Confirmed)
+            .map(|print| &print.model)
+            .collect();
+        for model in models {
+            let mut count = 0;
+            let mut replacements = Vec::new();
+            for print in &prints.embeddings {
+                if &print.model != model
+                    || print.strength != Strength::Confirmed
+                    || withdrawals.contains(&print.id)
+                {
+                    continue;
+                }
+                let meeting = print
+                    .source
+                    .meeting_id
+                    .as_ref()
+                    .and_then(|id| meetings.get(id));
+                if print.source.line.is_some()
+                    && meeting.is_some_and(|m| !line_sample_supported(m, print, &prints.person_id))
+                {
+                    withdrawals.insert(print.id.clone());
+                    continue;
+                }
+                count += 1;
+                if !change.known_prints.contains_key(&print.id)
+                    && !change.prints.contains_key(&print.id)
+                    && matches!(
+                        print.source.kind,
+                        VoiceprintKind::Confirmation | VoiceprintKind::LiveConfirmation
+                    )
+                    && let Some(meeting) = meeting
+                    && self.merge_reconfirm.iter().any(|(&speaker, (person, _))| {
+                        person == &prints.person_id
+                            && sample_of_speaker(print, meeting, speaker, None)
+                    })
+                {
+                    replacements.push(&print.id);
+                }
+            }
+            while count > MAX_CONFIRMED {
+                withdrawals.insert(replacements.pop().ok_or_else(changed)?.clone());
+                count -= 1;
+            }
+        }
+        // Persist removals with the restored samples, even if a later
+        // write fails. The normal withdrawal pass also clears kept checks.
+        prints.embeddings.retain(|p| !withdrawals.contains(&p.id));
+        Ok(())
+    }
+
     fn replay_locked(
         &mut self,
         tx: &mut WriteTx<'_>,
@@ -1388,6 +1453,14 @@ impl ReviewEdit {
                 );
             }
             change.apply(&mut profile, redo, self.retrying)?;
+            if self.line_merge && !redo && !change.prints.is_empty() {
+                self.restore_merge_capacity(
+                    change,
+                    &mut profile.prints,
+                    &meetings,
+                    extra_sample_withdrawals.entry(id.clone()).or_default(),
+                )?;
+            }
             profiles.push(profile);
         }
         let store = self

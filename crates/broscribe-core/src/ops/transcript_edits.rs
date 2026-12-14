@@ -4736,6 +4736,54 @@ mod tests {
     }
 
     #[test]
+    fn undo_merge_at_capacity_restores_original_without_evicting_unrelated_samples() {
+        let person = schema::Person::new(pid("p-a1a1a1"), "Synthetic Ana");
+        let mut m = test_meeting();
+        m.recording = Some(available_recording());
+        m.speakers[0].assignment = Assignment::Confirmed;
+        m.speakers[0].person_id = Some(person.id.clone());
+        // S1 keeps an earlier turn when its second turn moves to S2.
+        m.segments[1].speaker = Some(sid(2));
+        m.segments[2].speaker = Some(sid(1));
+        m.speakers[0].clean_speech = vec![[1.0, 9.0], [15.0, 18.0]];
+        m.speakers[0].centroid.as_mut().unwrap().ranges = vec![[1.0, 9.0], [15.0, 18.0]];
+        m.speakers[1].clean_speech = vec![[12.0, 14.0]];
+        let (_tmp, lib) = merge_library(&m, &[&person]);
+        let mut prints = schema::Voiceprints::empty(person.id.clone());
+        for i in 1..crate::identity::MAX_CONFIRMED {
+            let mut other = confirmed_sample(&m, sid(1), &format!("other-{i}"), 1.0, 9.0);
+            other.source.meeting_id = Some(MeetingId::parse("m-999999").unwrap());
+            prints.embeddings.push(other);
+        }
+        prints
+            .embeddings
+            .push(confirmed_sample(&m, sid(1), "original", 15.0, 18.0));
+        lib.write(|tx| tx.save_voiceprints(&prints)).unwrap();
+        let spec = plan_line_merge(&m, &[1], MergeKeep::First).unwrap();
+        let (outcome, mut edit) = recorded_merge(&lib, &m.id, &spec);
+        assert_eq!(outcome.voiceprints_withdrawn, 1);
+        // A delayed confirmation uses the one free slot on S1's retained turn.
+        lib.write(|tx| {
+            let mut after = tx.library().load_voiceprints(&person.id)?;
+            after
+                .embeddings
+                .push(confirmed_sample(&m, sid(1), "replacement", 1.0, 9.0));
+            tx.save_voiceprints(&after)
+        })
+        .unwrap();
+        edit.replay(&lib, false).unwrap();
+        let restored = lib.load_voiceprints(&person.id).unwrap();
+        assert_eq!(restored.embeddings.len(), crate::identity::MAX_CONFIRMED);
+        assert_eq!(restored.embeddings, prints.embeddings);
+        edit.replay(&lib, true).unwrap();
+        edit.replay(&lib, false).unwrap();
+        assert_eq!(
+            lib.load_voiceprints(&person.id).unwrap().embeddings,
+            prints.embeddings
+        );
+    }
+
+    #[test]
     fn undo_text_edit_keeps_an_independent_speaker_confirmation() {
         let mut meeting = test_meeting();
         meeting.recording = Some(available_recording());
