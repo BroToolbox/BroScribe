@@ -107,6 +107,7 @@ struct Options {
     all: Vec<OptionItem>,
     shown: Vec<OptionItem>,
     language_codes: bool,
+    excluded: Vec<String>,
     /// The field's name, which names the open list.
     label: SharedString,
     locale: crate::i18n::Locale,
@@ -123,9 +124,15 @@ impl Options {
             shown: all.clone(),
             all,
             language_codes,
+            excluded: Vec::new(),
             label,
             locale,
         }
+    }
+
+    fn excluded(mut self, excluded: Vec<String>) -> Self {
+        self.excluded = excluded;
+        self
     }
 
     fn search(&mut self, query: &str) {
@@ -139,6 +146,10 @@ impl Options {
             .collect();
         if self.language_codes
             && let Some(canonical) = canonical_language_code(code)
+            && !self
+                .excluded
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&canonical))
             && !self
                 .shown
                 .iter()
@@ -358,6 +369,7 @@ type Choose = Rc<dyn Fn(&str, &mut Window, &mut App)>;
 struct PickerState {
     select: Entity<SelectState<Options>>,
     options: Vec<OptionItem>,
+    excluded: Vec<String>,
     selected: String,
     label: SharedString,
     locale: crate::i18n::Locale,
@@ -376,6 +388,7 @@ pub(crate) struct Picker {
     disabled: bool,
     searchable: bool,
     language_codes: bool,
+    excluded: Vec<String>,
     clearable: bool,
     compact: bool,
     placeholder: Option<SharedString>,
@@ -420,6 +433,7 @@ impl Picker {
             disabled: false,
             searchable: true,
             language_codes: false,
+            excluded: Vec::new(),
             clearable: false,
             compact: false,
             placeholder: None,
@@ -493,6 +507,27 @@ impl Picker {
         picker.language_codes = true;
         picker
     }
+
+    pub(crate) fn add_language<V: 'static>(
+        id: impl Into<ElementId>,
+        label: impl Into<SharedString>,
+        excluded: &[String],
+        cx: &Context<V>,
+        choose: impl Fn(&mut V, &str, &mut Window, &mut Context<V>) + 'static,
+    ) -> Self {
+        let label = label.into();
+        let excluded: Vec<String> = excluded
+            .iter()
+            .filter_map(|tag| canonical_language_code(tag))
+            .collect();
+        let options = add_language_options(&excluded);
+        let mut picker = Self::new(id, label.clone(), options, String::new(), cx, choose)
+            .placeholder(label)
+            .compact();
+        picker.language_codes = true;
+        picker.excluded = excluded;
+        picker
+    }
 }
 
 impl RenderOnce for Picker {
@@ -511,7 +546,8 @@ impl RenderOnce for Picker {
                         self.language_codes,
                         self.label.clone(),
                         locale,
-                    ),
+                    )
+                    .excluded(self.excluded.clone()),
                     initial,
                     window,
                     cx,
@@ -531,6 +567,7 @@ impl RenderOnce for Picker {
             PickerState {
                 select,
                 options: self.options.clone(),
+                excluded: self.excluded.clone(),
                 selected: self.selected.clone(),
                 label: self.label.clone(),
                 locale,
@@ -541,6 +578,7 @@ impl RenderOnce for Picker {
         let current = state.read(cx);
         *current.choose.borrow_mut() = self.choose;
         if current.options != self.options
+            || current.excluded != self.excluded
             || current.label != self.label
             || current.locale != locale
             || current.selected != self.selected
@@ -549,6 +587,7 @@ impl RenderOnce for Picker {
             state.update(cx, |state, cx| {
                 state.select.update(cx, |select, cx| {
                     if state.options != self.options
+                        || state.excluded != self.excluded
                         || state.label != self.label
                         || state.locale != locale
                     {
@@ -558,7 +597,8 @@ impl RenderOnce for Picker {
                                 self.language_codes,
                                 self.label.clone(),
                                 locale,
-                            ),
+                            )
+                            .excluded(self.excluded.clone()),
                             window,
                             cx,
                         );
@@ -566,6 +606,7 @@ impl RenderOnce for Picker {
                     select.set_selected_value(&self.selected, window, cx);
                 });
                 state.options = self.options;
+                state.excluded = self.excluded;
                 state.label = self.label.clone();
                 state.locale = locale;
                 state.selected = self.selected;
@@ -610,6 +651,18 @@ impl RenderOnce for Picker {
 
 const AUTO_LANGUAGE_TAG: &str = "auto";
 const AUTOMATIC_SEARCH_TERMS: [&str; 3] = ["auto", "automatic", "detect automatically"];
+
+fn add_language_options(excluded: &[String]) -> Vec<OptionItem> {
+    LANGUAGE_NAMES
+        .iter()
+        .filter(|(code, _)| {
+            !excluded
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(code))
+        })
+        .map(|(code, name)| OptionItem::new(*code, *name))
+        .collect()
+}
 
 fn language_options(
     preferred: &[String],
@@ -1240,5 +1293,136 @@ mod tests {
         });
         visual.run_until_parked();
         assert_eq!(read_list_name(visual), "Langue de l’application");
+    }
+
+    #[gpui::test]
+    fn add_language_picker_excludes_existing_and_resets_after_selection(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::Render;
+        struct Probe(Vec<String>);
+        impl Render for Probe {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                div().w(gpui::px(240.)).child(Picker::add_language(
+                    "test-add-lang",
+                    "Add a language…",
+                    &self.0,
+                    cx,
+                    |this, value, _, cx| {
+                        this.0.push(value.to_owned());
+                        cx.notify();
+                    },
+                ))
+            }
+        }
+
+        let excluded = vec!["pt".to_owned(), "en".to_owned()];
+        let initial_options = add_language_options(&excluded);
+        assert!(!initial_options.iter().any(|item| item.value.is_empty()));
+        assert!(!initial_options.iter().any(|item| item.value == "pt"));
+        assert!(!initial_options.iter().any(|item| item.value == "en"));
+        let mut search_options = Options::new(
+            initial_options,
+            true,
+            "Add a language…".into(),
+            crate::i18n::Locale::EnUs,
+        )
+        .excluded(excluded.clone());
+        search_options.search("pt");
+        assert_eq!(
+            search_options
+                .shown
+                .iter()
+                .map(|i| i.value.as_str())
+                .collect::<Vec<_>>(),
+            vec!["pt-BR", "pt-PT"],
+            "excluded exact code \"pt\" must not offer \"pt\" or custom code fallback"
+        );
+        search_options.search("EN");
+        assert!(
+            !search_options
+                .shown
+                .iter()
+                .any(|item| item.value.eq_ignore_ascii_case("en")),
+            "excluded exact code \"EN\" must not offer \"en\" or custom code fallback: {:?}",
+            search_options
+                .shown
+                .iter()
+                .map(|i| &i.value)
+                .collect::<Vec<_>>()
+        );
+        for blocked in ["auto", "und"] {
+            search_options.search(blocked);
+            assert!(
+                search_options.shown.is_empty(),
+                "excluded/invalid query {blocked:?} must stay empty: {:?}",
+                search_options
+                    .shown
+                    .iter()
+                    .map(|i| &i.value)
+                    .collect::<Vec<_>>()
+            );
+        }
+        let mut custom_excluded = Options::new(
+            add_language_options(&["yue-Hant".to_owned()]),
+            true,
+            "Add a language…".into(),
+            crate::i18n::Locale::EnUs,
+        )
+        .excluded(vec!["yue-Hant".to_owned()]);
+        custom_excluded.search("yue-hant");
+        assert!(custom_excluded.shown.is_empty());
+        search_options.search("pt-br");
+        assert_eq!(
+            search_options
+                .shown
+                .iter()
+                .map(|i| i.value.as_str())
+                .collect::<Vec<_>>(),
+            vec!["pt-BR"]
+        );
+        search_options.search("yue-hant");
+        assert_eq!(search_options.shown[0].value, "yue-Hant");
+        assert_eq!(
+            search_options.shown[0].title(),
+            "Use language code “yue-Hant”"
+        );
+
+        let (probe, visual) =
+            crate::ui::kit::root_window(cx, 800., 600., |_, cx| cx.new(|_| Probe(excluded)));
+        let trigger = visual.update(|window, cx| {
+            crate::ui::a11y_tree::draw_and_read(window, cx);
+            gpui::base::test_support::snapshots(window)
+                .into_iter()
+                .find(|node| node.role() == Some(gpui::Role::ComboBox))
+                .expect("add-language ComboBox")
+        });
+        assert_eq!(trigger.value(), Some("Add a language…"));
+
+        visual.simulate_click(
+            gpui::point(
+                trigger.bounds().center().x,
+                trigger.bounds().top() + gpui::px(12.),
+            ),
+            Default::default(),
+        );
+        visual.run_until_parked();
+        visual.simulate_keystrokes("Spanish");
+        visual.run_until_parked();
+        visual.simulate_keystrokes("enter");
+        visual.run_until_parked();
+
+        assert_eq!(
+            probe.read_with(visual, |p, _| p.0.clone()),
+            vec!["pt", "en", "es"]
+        );
+        visual.update(|window, cx| {
+            crate::ui::a11y_tree::draw_and_read(window, cx);
+            let value = gpui::base::test_support::snapshots(window)
+                .into_iter()
+                .find(|node| node.role() == Some(gpui::Role::ComboBox))
+                .and_then(|node| node.value().map(str::to_owned));
+            assert_eq!(value.as_deref(), Some("Add a language…"));
+        });
     }
 }

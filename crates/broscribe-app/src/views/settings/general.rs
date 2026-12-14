@@ -4,6 +4,7 @@ use broscribe_core::config::{AppLanguage, ReadingSize, ThemeChoice};
 use broscribe_platform_native::NativePlatform;
 
 use crate::i18n::{self, Key, Locale};
+use crate::ui::preferred_languages::{PreferredLanguageAction, PreferredLanguagesEditor};
 use crate::ui::select::{OptionItem, Picker};
 
 use super::render::{settings_group, switch_setting};
@@ -113,7 +114,8 @@ impl SettingsView {
                         "settings-app-language-group",
                         i18n::t_in(locale, Key::SettingsGeneralLanguageHeading),
                     ))
-                    .child(self.render_app_language(cx)),
+                    .child(self.render_app_language(cx))
+                    .child(self.render_your_languages(cx)),
             )
             .child(
                 settings_group(cx)
@@ -208,6 +210,70 @@ impl SettingsView {
                 )
             }))
             .children(self.setting_notice("app-language", cx))
+    }
+
+    pub(super) fn apply_preferred_language_action(
+        &mut self,
+        action: PreferredLanguageAction,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self.state.read(cx).config().effective_preferred_languages();
+        let noop = match &action {
+            PreferredLanguageAction::Add(raw) => {
+                let trimmed = raw.trim();
+                broscribe_core::config::normalize_language_tag(trimmed).is_some_and(|canonical| {
+                    current
+                        .iter()
+                        .any(|existing| existing.eq_ignore_ascii_case(&canonical))
+                })
+            }
+            PreferredLanguageAction::MoveEarlier(code) => current
+                .iter()
+                .position(|existing| existing.eq_ignore_ascii_case(code))
+                .is_none_or(|idx| idx == 0),
+            PreferredLanguageAction::Remove(code) => {
+                current.len() <= 1
+                    || !current
+                        .iter()
+                        .any(|existing| existing.eq_ignore_ascii_case(code))
+            }
+        };
+        if noop {
+            return;
+        }
+        self.try_apply_setting(
+            "preferred-languages",
+            move |config| {
+                crate::ui::preferred_languages::apply_preferred_language_action(config, &action)?;
+                Ok(())
+            },
+            cx,
+        );
+    }
+
+    pub(super) fn render_your_languages(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let locale = i18n::locale(cx);
+        let languages = self.state.read(cx).config().effective_preferred_languages();
+        let saving = self.saving.contains("preferred-languages");
+        kit::stack()
+            .items_stretch()
+            .child(kit::field(
+                "settings-your-languages",
+                i18n::t_in(locale, Key::PreferredLanguagesTitle),
+                Some((
+                    "settings-your-languages-help".into(),
+                    i18n::t_in(locale, Key::PreferredLanguagesHelp).into(),
+                )),
+                |_| {
+                    PreferredLanguagesEditor::new(&languages, saving)
+                        .id("settings-your-languages")
+                        .render(cx, |this, action, _, cx| {
+                            this.apply_preferred_language_action(action, cx);
+                        })
+                },
+                cx,
+            ))
+            .children(self.setting_notice("preferred-languages", cx))
     }
 
     fn render_text_size_shortcuts(&self, window: &Window, cx: &App) -> Div {
@@ -886,6 +952,260 @@ mod tests {
                 view.update(cx, |view, _| view.page_list_scroll.scroll_to_item(0));
                 window.draw(cx).clear(cx);
             });
+        }
+    }
+
+    #[gpui::test]
+    fn your_languages_editor_adds_reorders_removes_and_persists_without_touching_meeting_language(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let stopped = Arc::new(AtomicBool::new(true));
+        let mut initial = Config::default();
+        initial.default_language = Some("fr".into());
+        initial.setup.completed_steps = vec!["models".into()];
+        let (state, view, visual) =
+            settings_root_window_with(cx, dir.path(), initial, agent_ready_cli(stopped));
+        let data_dir = state.read_with(visual, |state, _| state.paths().data_dir.clone());
+        visual.simulate_resize(gpui::size(px(1280.), px(900.)));
+        visual.update(|window, cx| {
+            crate::ui::follow_reading_size(&state, cx);
+            view.update(cx, |view, cx| {
+                view.set_page(SettingsPage::General, window, cx);
+            });
+        });
+        visual.run_until_parked();
+
+        let is_disabled = |window: &mut Window, id: &str| {
+            gpui::base::test_support::snapshots(window)
+                .into_iter()
+                .find(|node| {
+                    node.path()
+                        .last()
+                        .is_some_and(|part| part.to_string() == id)
+                })
+                .and_then(|node| node.disabled())
+        };
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("settings-your-languages-chip-0")),
+                ("Label", "FR · Français · French")
+            );
+            assert!(tree.all("settings-your-languages-chip-1").is_empty());
+            assert_eq!(
+                is_disabled(window, "settings-your-languages-move-0"),
+                Some(true)
+            );
+            assert_eq!(
+                is_disabled(window, "settings-your-languages-remove-0"),
+                Some(true)
+            );
+            assert_eq!(
+                tree.nodes[tree.find("settings-your-languages-remove-0")].description,
+                "Keep at least one language."
+            );
+        });
+
+        let add_bounds = visual.update(|window, cx| {
+            crate::ui::a11y_tree::draw_and_read(window, cx);
+            gpui::base::test_support::snapshots(window)
+                .into_iter()
+                .find(|node| {
+                    node.role() == Some(Role::ComboBox) && node.value() == Some("Add a language…")
+                })
+                .expect("Add a language… ComboBox")
+                .bounds()
+        });
+        visual.simulate_click(
+            gpui::point(add_bounds.center().x, add_bounds.top() + px(12.)),
+            Default::default(),
+        );
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            let list_ix = tree
+                .nodes
+                .iter()
+                .position(|node| node.role == "List" && node.name == "Add a language…")
+                .expect("Add a language… open list");
+            let names: Vec<&str> = tree
+                .subtree(list_ix)
+                .into_iter()
+                .filter(|&ix| tree.nodes[ix].role == "ListItem")
+                .map(|ix| tree.nodes[ix].name.as_str())
+                .collect();
+            assert!(!names.contains(&"Automatic"));
+            assert!(!names.contains(&"Français · French"));
+        });
+        visual.simulate_input("pt-br");
+        visual.run_until_parked();
+        visual.simulate_keystrokes("enter");
+        visual.run_until_parked();
+
+        let saved = Config::load(&data_dir).unwrap();
+        assert_eq!(saved.effective_preferred_languages(), vec!["fr", "pt-BR"]);
+        assert_eq!(saved.default_language.as_deref(), Some("fr"));
+        assert_eq!(saved.setup.completed_steps, vec!["models"]);
+
+        // Add a custom tag "ja" and move it earlier twice so it promotes to index 0.
+        let add_bounds = visual.update(|window, cx| {
+            crate::ui::a11y_tree::draw_and_read(window, cx);
+            gpui::base::test_support::snapshots(window)
+                .into_iter()
+                .find(|node| {
+                    node.role() == Some(Role::ComboBox) && node.value() == Some("Add a language…")
+                })
+                .expect("Add a language… ComboBox after pt-BR")
+                .bounds()
+        });
+        visual.simulate_click(
+            gpui::point(add_bounds.center().x, add_bounds.top() + px(12.)),
+            Default::default(),
+        );
+        visual.run_until_parked();
+        visual.simulate_input("ja");
+        visual.run_until_parked();
+        visual.simulate_keystrokes("enter");
+        visual.run_until_parked();
+        assert_eq!(
+            Config::load(&data_dir)
+                .unwrap()
+                .effective_preferred_languages(),
+            vec!["fr", "pt-BR", "ja"]
+        );
+
+        kit::dialog_gate::click(visual, "settings-your-languages-move-2", Role::Button);
+        visual.run_until_parked();
+        assert_eq!(
+            Config::load(&data_dir)
+                .unwrap()
+                .effective_preferred_languages(),
+            vec!["fr", "ja", "pt-BR"]
+        );
+
+        kit::dialog_gate::click(visual, "settings-your-languages-remove-0", Role::Button);
+        visual.run_until_parked();
+        kit::dialog_gate::click(visual, "settings-your-languages-remove-1", Role::Button);
+        visual.run_until_parked();
+        assert_eq!(
+            Config::load(&data_dir)
+                .unwrap()
+                .effective_preferred_languages(),
+            vec!["ja"]
+        );
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("settings-your-languages-chip-0")),
+                ("Label", "JA · 日本語 · Japanese")
+            );
+            assert_eq!(
+                is_disabled(window, "settings-your-languages-remove-0"),
+                Some(true)
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn your_languages_fits_across_locales_themes_text_sizes_and_widths(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let stopped = Arc::new(AtomicBool::new(true));
+        let mut initial = Config::default();
+        initial
+            .set_preferred_languages(["pt-BR", "fr-CA", "yue-Hant", "en"])
+            .unwrap();
+        let (state, view, visual) =
+            settings_root_window_with(cx, dir.path(), initial, agent_ready_cli(stopped));
+        visual.update(|window, cx| {
+            crate::ui::follow_reading_size(&state, cx);
+            view.update(cx, |view, cx| {
+                view.set_page(SettingsPage::General, window, cx);
+            });
+        });
+
+        for (locale, expected_title, expected_add) in [
+            (Locale::EnUs, "Your languages", "Add a language…"),
+            (Locale::FrFr, "Vos langues", "Ajouter une langue…"),
+        ] {
+            for theme in [ThemeChoice::Light, ThemeChoice::Dark] {
+                for size in [ReadingSize::Standard, ReadingSize::Largest] {
+                    for width in [px(880.), px(1280.)] {
+                        visual.simulate_resize(gpui::size(width, px(900.)));
+                        visual.update(|window, cx| {
+                            state.update(cx, |state, cx| {
+                                let mut config = state.config().clone();
+                                config.app.language = AppLanguage::Fixed(locale);
+                                config.appearance.theme = theme;
+                                config.appearance.reading_size = size;
+                                state.set_config(config, cx);
+                            });
+                            crate::ui::apply_reading_size(size, cx);
+                            crate::ui::theme::apply_theme_choice(theme, cx);
+                            window.set_rem_size(cx.theme().font_size);
+                        });
+                        visual.run_until_parked();
+                        visual.update(|window, cx| {
+                            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                            assert_eq!(
+                                tree.read(tree.find("settings-your-languages")),
+                                ("Label", expected_title)
+                            );
+                            let add_combo = gpui::base::test_support::snapshots(window)
+                                .into_iter()
+                                .find(|node| {
+                                    node.role() == Some(Role::ComboBox)
+                                        && node.value() == Some(expected_add)
+                                });
+                            assert!(
+                                add_combo.is_some(),
+                                "{locale:?}/{theme:?}/{size:?}/{width:?}: missing {expected_add:?}"
+                            );
+                        });
+                        let content = visual.debug_bounds("settings-page-content").unwrap();
+                        let chips = visual
+                            .debug_bounds("settings-your-languages-chips")
+                            .unwrap();
+                        assert!(
+                            chips.left() >= content.left()
+                                && chips.right() <= content.right()
+                                && chips.size.width > px(0.)
+                                && chips.size.height > px(0.),
+                            "{locale:?}/{theme:?}/{size:?}/{width:?}: chips {chips:?} overflow {content:?}"
+                        );
+                        for (idx, selector) in [
+                            "settings-your-languages-chip-box-0",
+                            "settings-your-languages-chip-box-1",
+                            "settings-your-languages-chip-box-2",
+                            "settings-your-languages-chip-box-3",
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            let chip = visual.debug_bounds(selector).unwrap();
+                            assert!(
+                                chip.left() >= content.left()
+                                    && chip.right() <= content.right()
+                                    && chip.size.width > px(0.)
+                                    && chip.size.height > px(0.),
+                                "{locale:?}/{theme:?}/{size:?}/{width:?}: chip {idx} {chip:?} overflow {content:?}"
+                            );
+                        }
+                        let add_wrap = visual
+                            .debug_bounds("settings-your-languages-add-wrap")
+                            .unwrap();
+                        assert!(
+                            add_wrap.left() >= content.left()
+                                && add_wrap.right() <= content.right()
+                                && add_wrap.size.width > px(0.)
+                                && add_wrap.size.height > px(0.),
+                            "{locale:?}/{theme:?}/{size:?}/{width:?}: add picker {add_wrap:?} overflow {content:?}"
+                        );
+                    }
+                }
+            }
         }
     }
 }

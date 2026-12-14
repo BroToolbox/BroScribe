@@ -36,6 +36,7 @@ pub(crate) mod once;
 // make it differ from what `--check-generated` expects.
 #[rustfmt::skip]
 mod palette_gen;
+pub(crate) mod preferred_languages;
 pub mod record_control;
 pub(crate) mod rich_text;
 pub(crate) mod select;

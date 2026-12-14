@@ -209,15 +209,7 @@ pub(super) fn measured_models_disk_usage(list: &ModelsList) -> (u64, bool) {
 
 impl SettingsView {
     pub(super) fn configured_speech_languages(&self, cx: &App) -> Vec<String> {
-        self.state
-            .read(cx)
-            .config()
-            .default_language
-            .as_deref()
-            .map(str::trim)
-            .filter(|lang| !lang.is_empty())
-            .map(|lang| vec![lang.to_owned()])
-            .unwrap_or_default()
+        self.state.read(cx).config().effective_preferred_languages()
     }
 
     pub(super) fn effective_speech_filter(&self, langs: &[String]) -> SpeechModelFilter {
@@ -616,14 +608,14 @@ impl SettingsView {
         active_filter: SpeechModelFilter,
         cx: &mut Context<Self>,
     ) -> Div {
-        let has_language = !langs.is_empty();
-        let lang_display = langs.first().map_or_else(
-            || i18n::t(Key::SpeechModelsDetectAutomatically, cx).to_owned(),
-            |tag| crate::ui::format::language_name(tag).to_owned(),
-        );
-        let lang_summary = i18n::fmt(
-            Key::SpeechModelsMeetingLanguage,
-            &[("language", &lang_display)],
+        let codes_joined = langs
+            .iter()
+            .map(|tag| tag.to_ascii_uppercase())
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let summary_a11y = i18n::fmt(
+            Key::SpeechModelsYourLanguagesSummary,
+            &[("languages", &codes_joined)],
             cx,
         );
 
@@ -663,7 +655,6 @@ impl SettingsView {
                     cx.notify();
                 }
             }));
-        let rec_reason = i18n::t(Key::SpeechModelsFilterRecommendedDisabled, cx);
         let rec_focus =
             self.speech_card_focus(ROLE_ASR, SpeechCardFocusKind::FilterRecommended, cx);
         let recommended_btn = Button::new("settings-speech-filter-recommended")
@@ -678,7 +669,6 @@ impl SettingsView {
                     b.ghost()
                 }
             })
-            .map(|b| kit::disable_with_reason(b, !has_language, rec_reason, cx))
             .on_click(cx.listener(|this, _, _, cx| {
                 if this.models.filter != SpeechModelFilter::Recommended {
                     this.models.filter = SpeechModelFilter::Recommended;
@@ -707,7 +697,48 @@ impl SettingsView {
                     .child(downloaded_btn)
                     .child(recommended_btn),
             )
-            .child(muted("settings-speech-languages-summary", lang_summary, cx))
+            .child(
+                div()
+                    .debug_selector(|| "settings-speech-your-languages".into())
+                    .min_w_0()
+                    .max_w_full()
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .id("settings-speech-languages-summary")
+                            .spoken(Role::Label, summary_a11y)
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap_1p5()
+                            .text_role(TextRole::Caption)
+                            .child(
+                                div()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(i18n::t(Key::SpeechModelsYourLanguagesLabel, cx)),
+                            )
+                            .child(
+                                div()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_color(cx.theme().foreground)
+                                    .child(codes_joined),
+                            ),
+                    )
+                    .child(
+                        Button::new("settings-speech-change-languages")
+                            .xsmall()
+                            .ghost()
+                            .label(i18n::t(Key::SpeechModelsChangeLanguages, cx))
+                            .accessibility_label(i18n::t(Key::SpeechModelsChangeLanguagesAria, cx))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.set_page(SettingsPage::General, window, cx);
+                            })),
+                    ),
+            )
     }
 
     fn hidden_speech_feedback(
@@ -866,7 +897,7 @@ impl SettingsView {
             badges = badges.child(kit::state_badge(
                 format!("speech-card-{key}-badge-recommended"),
                 kit::BadgeTone::Strong,
-                i18n::t(Key::SpeechRecommended, cx),
+                i18n::t(Key::SpeechModelsBestForYou, cx),
                 cx,
             ));
         }
@@ -1139,7 +1170,13 @@ impl SettingsView {
         }
 
         // Per-language fit row (rendered whenever langs is non-empty, even if all unmeasured)
-        let lang_fit_row = (!langs.is_empty()).then(|| {
+        let dedup_langs = crate::model_catalog::dedup_normalized_langs(langs);
+        let lang_fit_row = (!dedup_langs.is_empty()).then(|| {
+            let for_key = if dedup_langs.len() == 1 {
+                Key::SpeechModelsForYourLanguage
+            } else {
+                Key::SpeechModelsForYourLanguages
+            };
             let mut fit_row = div()
                 .w_full()
                 .min_w_0()
@@ -1152,7 +1189,7 @@ impl SettingsView {
                 .gap_2()
                 .child(muted(
                     format!("speech-card-{key}-for-lang"),
-                    i18n::t(Key::SpeechModelsForYourLanguage, cx),
+                    i18n::t(for_key, cx),
                     cx,
                 ));
             if let Some(score) = avg_fit {
@@ -1173,7 +1210,7 @@ impl SettingsView {
                         .text_color(color),
                 );
             }
-            for (index, lang) in langs.iter().enumerate() {
+            for (index, lang) in dedup_langs.iter().enumerate() {
                 let (tone, badge_label) = language_score_badge_parts(row, lang, cx);
                 fit_row = fit_row.child(
                     div()
@@ -1983,7 +2020,7 @@ mod tests {
             assert!(tree.all("speech-card-custom-unmeasured-speed").is_empty());
             assert!(tree.nodes.iter().any(|n| n.name == "PT unmeasured"));
             let (_, summary) = tree.read(tree.find("settings-speech-languages-summary"));
-            assert!(summary.contains("Portuguese"), "{summary}");
+            assert!(summary.contains("PT-BR"), "{summary}");
         });
 
         // Recommended filter shows both qualifying models (fast-eu + balanced), hides custom-unmeasured.
@@ -2553,6 +2590,234 @@ mod tests {
             assert!(!custom.name.contains("Accuracy"), "{}", custom.name);
             assert!(!custom.name.contains("Speed"), "{}", custom.name);
             assert!(custom.name.contains("PT unmeasured"), "{}", custom.name);
+        });
+    }
+
+    #[gpui::test]
+    fn p6_3_speech_models_uses_preferred_languages_badges_dimming_and_layout(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::i18n::Locale;
+        use broscribe_core::config::{AppLanguage, ReadingSize, ThemeChoice};
+
+        let dir = tempfile::tempdir().unwrap();
+        let listing = serde_json::json!({
+            "models": [
+                {
+                    "id": "best-multi",
+                    "display_name": "Best Multi",
+                    "roles": ["asr"],
+                    "runtime": "onnx",
+                    "bytes": 600_000_000,
+                    "accuracy": 5,
+                    "speed": 4,
+                    "languages": ["pt", "en"],
+                    "language_scores": { "pt": 5, "en": 5 },
+                    "state": "not_installed",
+                    "license": "Apache-2.0",
+                    "license_verified": true,
+                    "platform_supported": true
+                },
+                {
+                    "id": "ja-only",
+                    "display_name": "Japanese Only",
+                    "roles": ["asr"],
+                    "runtime": "whisper",
+                    "bytes": 200_000_000,
+                    "accuracy": 4,
+                    "speed": 4,
+                    "languages": ["ja"],
+                    "language_scores": { "ja": 5 },
+                    "state": "installed",
+                    "active_for": [],
+                    "license": "MIT",
+                    "license_verified": true,
+                    "platform_supported": true
+                },
+                {
+                    "id": "active-en",
+                    "display_name": "English Active",
+                    "roles": ["asr"],
+                    "runtime": "whisper",
+                    "bytes": 300_000_000,
+                    "accuracy": 4,
+                    "speed": 5,
+                    "languages": ["en"],
+                    "language_scores": { "en": 5 },
+                    "state": "installed",
+                    "active_for": ["asr"],
+                    "license": "MIT",
+                    "license_verified": true,
+                    "platform_supported": true
+                }
+            ]
+        });
+        let list_for_cli = listing.clone();
+        let cli = TestCli::fake(move |req, _| {
+            if req.full_joined().contains("models list") {
+                return Ok(list_for_cli.clone());
+            }
+            Ok(serde_json::json!({}))
+        });
+
+        let mut cfg = Config::default();
+        cfg.profile.asr = "active-en".into();
+        cfg.default_language = None;
+        cfg.set_preferred_languages(["pt-BR", "pt-PT", "en"])
+            .unwrap();
+        let (state, view, vcx) = settings_root_window_with(cx, dir.path(), cfg, cli);
+        vcx.update(|window, cx| {
+            crate::ui::follow_reading_size(&state, cx);
+            view.update(cx, |this, cx| {
+                this.set_page(SettingsPage::Transcription, window, cx);
+                let list = parse_models_list(&listing);
+                this.state
+                    .read(cx)
+                    .model_catalog()
+                    .clone()
+                    .update(cx, |c, cx| c.set_list_for_tests(list, cx));
+            });
+        });
+
+        for (
+            locale,
+            expected_summary,
+            expected_best,
+            expected_for,
+            expected_score,
+            expected_unsupported,
+        ) in [
+            (
+                Locale::EnUs,
+                "Your languages: PT-BR · PT-PT · EN",
+                "Best for you",
+                "For your languages",
+                "0.0 of 5",
+                "PT not supported",
+            ),
+            (
+                Locale::FrFr,
+                "Vos langues\u{00a0}: PT-BR · PT-PT · EN",
+                "Le meilleur pour vous",
+                "Pour vos langues",
+                "0,0 sur 5",
+                "PT non pris en charge",
+            ),
+        ] {
+            for theme in [ThemeChoice::Light, ThemeChoice::Dark] {
+                for size in [ReadingSize::Standard, ReadingSize::Largest] {
+                    for width in [px(880.), px(1280.)] {
+                        vcx.simulate_resize(gpui::size(width, px(900.)));
+                        vcx.update(|window, cx| {
+                            state.update(cx, |s, cx| {
+                                let mut next = s.config().clone();
+                                next.app.language = AppLanguage::Fixed(locale);
+                                next.appearance.theme = theme;
+                                next.appearance.reading_size = size;
+                                s.set_config(next, cx);
+                            });
+                            crate::ui::apply_reading_size(size, cx);
+                            crate::ui::theme::apply_theme_choice(theme, cx);
+                            window.set_rem_size(cx.theme().font_size);
+                        });
+                        vcx.run_until_parked();
+                        vcx.update(|window, cx| {
+                            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                            assert_eq!(
+                                tree.read(tree.find("settings-speech-languages-summary")).1,
+                                expected_summary
+                            );
+                            assert_eq!(
+                                tree.read(tree.find("speech-card-best-multi-badge-recommended"))
+                                    .1,
+                                expected_best
+                            );
+                            assert_eq!(
+                                tree.read(tree.find("speech-card-best-multi-for-lang")).1,
+                                expected_for
+                            );
+                            // Regional pt-BR + pt-PT deduplicate to one PT badge alongside EN.
+                            assert_eq!(
+                                tree.read(tree.find("speech-card-best-multi-lang-0")).1,
+                                "PT 5/5"
+                            );
+                            assert_eq!(
+                                tree.read(tree.find("speech-card-best-multi-lang-1")).1,
+                                "EN 5/5"
+                            );
+                            assert!(tree.all("speech-card-best-multi-lang-2").is_empty());
+
+                            // Low-scoring (< 2.0) model keeps Use enabled while showing not-supported badges.
+                            assert_eq!(
+                                tree.read(tree.find("speech-card-ja-only-score")).1,
+                                expected_score
+                            );
+                            assert_eq!(
+                                tree.read(tree.find("speech-card-ja-only-lang-0")).1,
+                                expected_unsupported
+                            );
+                            let use_disabled = gpui::base::test_support::snapshots(window)
+                                .into_iter()
+                                .find(|node| {
+                                    node.path().last().is_some_and(|part| {
+                                        part.to_string() == "speech-card-ja-only-use"
+                                    })
+                                })
+                                .and_then(|node| node.disabled());
+                            assert_ne!(use_disabled, Some(true));
+                        });
+                        let content = vcx.debug_bounds("settings-page-content").unwrap();
+                        let summary_row =
+                            vcx.debug_bounds("settings-speech-your-languages").unwrap();
+                        assert!(
+                            summary_row.left() >= content.left()
+                                && summary_row.right() <= content.right()
+                                && summary_row.size.width > px(0.)
+                                && summary_row.size.height > px(0.),
+                            "{locale:?}/{theme:?}/{size:?}/{width:?}: summary row {summary_row:?} overflow {content:?}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Reset to English and update preferred_languages live to ["ja"].
+        state.update(vcx, |s, cx| {
+            let mut next = s.config().clone();
+            next.app.language = AppLanguage::Fixed(Locale::EnUs);
+            next.appearance.theme = ThemeChoice::Light;
+            next.appearance.reading_size = ReadingSize::Standard;
+            next.set_preferred_languages(["ja"]).unwrap();
+            s.set_config(next, cx);
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("settings-speech-languages-summary")).1,
+                "Your languages: JA"
+            );
+            assert_eq!(
+                tree.read(tree.find("speech-card-ja-only-badge-recommended"))
+                    .1,
+                "Best for you"
+            );
+            assert_eq!(
+                tree.read(tree.find("speech-card-ja-only-for-lang")).1,
+                "For your language"
+            );
+            assert_eq!(
+                tree.read(tree.find("speech-card-ja-only-lang-0")).1,
+                "JA 5/5"
+            );
+        });
+
+        // Clicking "Change" navigates straight to Settings › General's Your languages section.
+        click_button(vcx, "settings-speech-change-languages");
+        draw_twice(vcx);
+        vcx.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert!(!tree.all("settings-your-languages").is_empty());
         });
     }
 }

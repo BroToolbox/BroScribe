@@ -104,17 +104,24 @@ fn ssd_caveat_for(host: broscribe_platform::HostPlatform) -> String {
 // Shared helpers (also used by the setup assistant)
 // ---------------------------------------------------------------------------
 
-/// Applies `edit` to a fresh `config.toml` and saves it as the next
+#[cfg(test)]
+pub(crate) fn edit_config(data_dir: &Path, edit: impl FnOnce(&mut Config)) -> Result<Config> {
+    try_edit_config(data_dir, |config| {
+        edit(config);
+        Ok(())
+    })
+}
+
+/// Applies fallible `edit` to a fresh `config.toml` and saves it as the next
 /// revision under the data directory's config lock (`Config::update`;
 /// blocking, call off the main thread). Returns the saved config. `edit`
 /// takes no other lock; read-only, lock-free `models.toml` reads via
 /// `effective_profile(&data_dir)` are permitted.
-pub(crate) fn edit_config(data_dir: &Path, edit: impl FnOnce(&mut Config)) -> Result<Config> {
-    Config::update(data_dir, |config| {
-        edit(config);
-        Ok(())
-    })
-    .map(|(config, ())| config.into_effective(data_dir))
+pub(crate) fn try_edit_config(
+    data_dir: &Path,
+    edit: impl FnOnce(&mut Config) -> Result<()>,
+) -> Result<Config> {
+    Config::update(data_dir, edit).map(|(config, ())| config.into_effective(data_dir))
 }
 
 pub(crate) fn update_config_cause(
@@ -122,12 +129,27 @@ pub(crate) fn update_config_cause(
     edit: impl FnOnce(&mut Config) + Send + 'static,
     cx: &mut App,
 ) -> Task<std::result::Result<(), String>> {
+    try_update_config_cause(
+        state,
+        move |config| {
+            edit(config);
+            Ok(())
+        },
+        cx,
+    )
+}
+
+pub(crate) fn try_update_config_cause(
+    state: &Entity<AppState>,
+    edit: impl FnOnce(&mut Config) -> Result<()> + Send + 'static,
+    cx: &mut App,
+) -> Task<std::result::Result<(), String>> {
     let data_dir = state.read(cx).paths().data_dir.clone();
     let task = state
         .read(cx)
         .cli()
         .spawn(cx.background_executor(), async move {
-            edit_config(&data_dir, edit)
+            try_edit_config(&data_dir, edit)
         });
     let state = state.clone();
     cx.spawn(async move |cx| {
@@ -140,7 +162,7 @@ pub(crate) fn update_config_cause(
     })
 }
 
-/// [`edit_config`] on the background executor, then hands the saved config
+/// [`try_edit_config`] on the background executor, then hands the saved config
 /// to [`AppState`] (which drops it if a newer revision is already applied).
 /// Resolves to the failure line on failure ("Couldn't save the settings.
 /// {Cause}."), the error itself going to the log.
@@ -1979,10 +2001,26 @@ impl SettingsView {
         edit: impl FnOnce(&mut Config) + Send + 'static,
         cx: &mut Context<Self>,
     ) {
+        self.try_apply_setting(
+            control,
+            move |config| {
+                edit(config);
+                Ok(())
+            },
+            cx,
+        );
+    }
+
+    fn try_apply_setting(
+        &mut self,
+        control: &'static str,
+        edit: impl FnOnce(&mut Config) -> Result<()> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
         if !self.begin_save(control, cx) {
             return;
         }
-        let task = update_config_cause(&self.state, edit, cx);
+        let task = try_update_config_cause(&self.state, edit, cx);
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| this.finish_save_cause(control, result, cx));
