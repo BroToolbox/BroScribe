@@ -1290,7 +1290,11 @@ fn leased_job(
             Ok(Outcome::Done(message))
         }
         Err(e) => {
-            let _ = lease.fail(env.lib, e.to_string());
+            if e.code() == CENTROID_REVIEW_REQUIRED {
+                let _ = lease.fail_terminal(env.lib, e.to_string());
+            } else {
+                let _ = lease.fail(env.lib, e.to_string());
+            }
             let _ = lease.release(env.lib);
             Err(e)
         }
@@ -2170,6 +2174,8 @@ fn confirm_centroids_job(
     })
 }
 
+const CENTROID_REVIEW_REQUIRED: &str = "centroid_review_required";
+
 fn commit_speaker_centroids(
     tx: &mut broscribe_core::WriteTx<'_>,
     data_dir: &Path,
@@ -2211,6 +2217,23 @@ fn commit_speaker_centroids(
             Index::repair_meeting(tx, &meeting, &tx.meeting_dir(&meeting.id)?)?;
         }
         broscribe_core::queue::dispatch_confirmations(tx, &mut meeting)?;
+        // A pre-upgrade request cannot prove which turns it was given
+        // after any transcript change. Repeating it cannot recover that
+        // proof. Leave a visible failure only if work is still needed.
+        if publication.merge_voice_fence.is_none() {
+            for &id in &inp.speakers {
+                if meeting.speaker(id).is_some_and(|s| s.centroid.is_none())
+                    && !publication.matches_centroid(&meeting, id)?
+                    && !centroid_speaker_forgotten(&lib, inp, &meeting, id)?
+                    && !speaker_centroid_turns(&meeting, id).is_empty()
+                {
+                    return Err(Error::Service {
+                        code: CENTROID_REVIEW_REQUIRED,
+                        message: "The transcript changed after this voice refresh was queued. Review the speakers and reprocess the meeting to refresh their voices.".into(),
+                    });
+                }
+            }
+        }
         return Ok(("no speaker centroids updated".into(), None));
     }
     let target = publication.current_target(&meeting)?;
@@ -7120,6 +7143,47 @@ mod follow_up_tests {
             assert!(prints.embeddings.is_empty());
             assert!(!kept.exists());
         }
+    }
+
+    #[test]
+    fn stale_legacy_centroid_request_surfaces_for_review_after_a_bookmark() {
+        let (fx, id, _) = three_turns_with_confirmed_first();
+        let speaker = SpeakerId::new(2).unwrap();
+        let queue = Queue::open(fx.lib.root()).unwrap();
+        let job = fx
+            .lib
+            .write(|tx| {
+                let mut meeting = tx.load_meeting(&id)?;
+                let input = serde_json::json!({
+                    "meeting_id": id,
+                    "model": fx.config.profile.speaker_embedding,
+                    "speaker_namespace": meeting.speaker_namespace,
+                    "speakers": [speaker],
+                    "publication_revision": TranscriptRevision::capture(&meeting)?,
+                });
+                let job =
+                    queue.enqueue(tx, CONFIRM_KIND, &format!("{id}/centroids/legacy"), input)?;
+                meeting.bookmarks.push(schema::Bookmark {
+                    at_s: 2.0,
+                    label: None,
+                });
+                tx.save_meeting(&meeting)?;
+                Ok(job)
+            })
+            .unwrap();
+        run_job(&fx, &job);
+        let job = queue.get(&job).unwrap();
+        assert_eq!(job.state, JobState::Failed);
+        assert!(!job.claimable_state());
+        assert!(
+            fx.lib
+                .load_meeting(&id)
+                .unwrap()
+                .speaker(speaker)
+                .unwrap()
+                .centroid
+                .is_none()
+        );
     }
 
     fn run_centroid_refresh(fx: &Fixture) {

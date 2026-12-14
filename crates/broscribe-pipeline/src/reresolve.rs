@@ -1724,6 +1724,55 @@ mod tests {
         assert_eq!(load(), after);
     }
 
+    #[test]
+    fn repaired_reader_profile_cannot_teach_speech_moved_while_unreadable() {
+        let (fx, id, other) = promoted_reader_meetings(VoiceprintKind::UiActivity, false);
+        let model = caption_models().embedder.model_id().to_owned();
+        let person = niko(&fx).id;
+        let second = second_voice(&fx, &id).id;
+        // A later voice check no longer matches anyone. The cross-meeting
+        // promotion survives even though the speaker no longer names Niko.
+        fx.lib
+            .write(|tx| {
+                let mut meeting = tx.load_meeting(&id)?;
+                ops::apply_resolution(
+                    meeting.speaker_mut(second).unwrap(),
+                    &broscribe_core::identity::Resolution {
+                        assignment: Assignment::None,
+                        person_id: None,
+                        score: None,
+                        runner_up_score: None,
+                    },
+                );
+                tx.save_meeting(&meeting)
+            })
+            .unwrap();
+        let evidence = |exclude: &MeetingId| {
+            ops::load_person_samples(&fx.lib, &model)
+                .unwrap()
+                .for_benchmark(exclude)
+                .all()
+                .iter()
+                .find(|p| p.person_id == person)
+                .map_or(0, |p| p.confirmed.len())
+        };
+        assert_eq!(evidence(&other), 1);
+        let path = fx
+            .lib
+            .person_dir(&person)
+            .join(broscribe_core::paths::VOICEPRINTS_JSON);
+        let original = std::fs::read(&path).unwrap();
+        std::fs::write(&path, b"{").unwrap();
+        let mut merge = merge_captioned(&fx, &id, &model);
+        std::fs::write(&path, &original).unwrap();
+        assert_eq!(evidence(&other), 0);
+        assert_eq!(evidence(&id), 1);
+        merge.replay(&fx.lib, false).unwrap();
+        assert_eq!(evidence(&other), 1);
+        merge.replay(&fx.lib, true).unwrap();
+        assert_eq!(evidence(&other), 0);
+    }
+
     fn check_promoted_reader_transfer(kind: VoiceprintKind) {
         use broscribe_core::{config::UiSpeakerNaming, schema::Strength};
 

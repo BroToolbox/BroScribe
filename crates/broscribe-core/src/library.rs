@@ -2459,6 +2459,46 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_merge_waits_for_a_partial_folder_but_releases_a_deleted_meeting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = Library::open(tmp.path()).unwrap();
+        let meeting = sample_meeting();
+        let person = ana();
+        let mut prints = Voiceprints::empty(person.id.clone());
+        prints.embeddings.push(vp(&person.id, 0.0));
+        let dir = lib
+            .write(|tx| {
+                let dir = tx.create_meeting_dir(&meeting)?;
+                tx.save_meeting(&meeting)?;
+                tx.save_person(&person)?;
+                tx.save_voiceprints(&prints)?;
+                tx.begin_transcript_merge(&meeting.id)?;
+                tx.save_voiceprints(&Voiceprints::empty(person.id.clone()))?;
+                fs::remove_file(dir.join(paths::MEETING_JSON)).unwrap();
+                let error = tx
+                    .finish_transcript_merge::<()>(Err(Error::InvalidInput("merge stopped".into())))
+                    .unwrap_err();
+                assert_eq!(error.code(), "invalid_input");
+                assert!(error.to_string().contains("merge stopped"));
+                assert!(error.to_string().contains(".pending-line-merge.json"));
+                Ok(dir)
+            })
+            .unwrap();
+        let receipt = lib.root().join(".pending-line-merge.json");
+        assert!(lib.write(|_| Ok(())).is_err());
+        assert!(receipt.is_file());
+        fs::remove_dir_all(dir).unwrap();
+        lib.write(|tx| tx.save_person(&person)).unwrap();
+        assert!(!receipt.exists());
+        assert!(
+            lib.load_voiceprints(&person.id)
+                .unwrap()
+                .embeddings
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn r41_recognizes_storage_from_durable_library_evidence() {
         let tmp = tempfile::tempdir().unwrap();
         let source = Library::open(tmp.path().join("source")).unwrap();

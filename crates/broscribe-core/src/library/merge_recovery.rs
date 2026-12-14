@@ -52,8 +52,16 @@ impl WriteTx<'_> {
         if let Some(pending) = pending
             && !pending.writes.is_empty()
         {
-            if result.is_err() {
-                recover(self)?;
+            if let Err(operation) = &result {
+                if let Err(rollback) = recover(self) {
+                    return Err(Error::Service {
+                        code: operation.code(),
+                        message: format!(
+                            "{operation}. Merge recovery also failed ({rollback}). Recovery file: {}",
+                            self.root().join(PENDING).display()
+                        ),
+                    });
+                }
             } else if let Err(error) = clear(self, &pending.meeting) {
                 tracing::warn!(
                     code = error.code(),
@@ -92,6 +100,10 @@ impl WriteTx<'_> {
 fn clear(tx: &WriteTx<'_>, meeting: &MeetingId) -> Result<()> {
     // A rename may have succeeded even when its directory sync failed.
     fsutil::sync_dir(&tx.meeting_dir(meeting)?)?;
+    remove_receipt(tx)
+}
+
+fn remove_receipt(tx: &WriteTx<'_>) -> Result<()> {
     let path = tx.root().join(PENDING);
     fs::remove_file(&path).map_err(|e| Error::io_at(&path, e))?;
     fsutil::sync_dir(tx.root())
@@ -102,7 +114,15 @@ pub(super) fn recover(tx: &WriteTx<'_>) -> Result<()> {
         Err(Error::NotFound(_)) => return Ok(()),
         result => result?,
     };
-    if meeting_hash(tx, &pending.meeting)? == pending.original {
+    let current = match meeting_hash(tx, &pending.meeting) {
+        // A missing meeting.json alone can mean a restore is in progress.
+        // Never restore samples from a meeting that really was deleted.
+        Err(Error::NotFound(_)) if tx.lib.meeting_folder_absent(&pending.meeting)? => {
+            return remove_receipt(tx);
+        }
+        result => result?,
+    };
+    if current == pending.original {
         for write in pending.writes.into_iter().rev() {
             if !matches!(
                 write.file.as_str(),
@@ -117,6 +137,11 @@ pub(super) fn recover(tx: &WriteTx<'_>) -> Result<()> {
             // The write may not have happened, or a previous recovery may
             // already have undone it. Leave independent changes alone.
             if read_profile(&path)?.map(|s| schema::sha256_hex(s.as_bytes())) != write.after_hash {
+                // A previous recovery may have stopped between the rename
+                // (or unlink) and its directory sync.
+                if dir.try_exists().map_err(|e| Error::io_at(&dir, e))? {
+                    fsutil::sync_dir(&dir)?;
+                }
                 continue;
             }
             if write.file == paths::PERSON_MD {

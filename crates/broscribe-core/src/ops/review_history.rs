@@ -310,28 +310,7 @@ fn speaker_sample_supported(
         {
             return false;
         }
-        // A legacy centroid can have neither segments nor time bounds.
-        // Require the original centroid itself when we cannot verify ranges.
-        if print.source.ranges.is_empty() && print.source.start >= print.source.end {
-            return sp
-                .centroid
-                .as_ref()
-                .is_some_and(|c| c.model == print.model && c.vector_b64 == print.vector_b64);
-        }
-        // A confirmed centroid can include clean diarization intervals that
-        // extend beyond the words in the transcript.
-        let mut runs = Vec::new();
-        for id in sample_speakers(meeting, sp.id, print.source.kind) {
-            let Some(member) = meeting.speaker(id) else {
-                continue;
-            };
-            runs.extend(speaker_runs(meeting, id, false));
-            runs.extend(member.clean_speech.iter().map(|&[a, b]| (a, b)));
-        }
-        print
-            .source
-            .audio_ranges()
-            .all(|[start, end]| sample_in_runs(&runs, start, end))
+        sample_matches_speech(meeting, sp, print)
     })
 }
 

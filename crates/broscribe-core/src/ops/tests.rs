@@ -2215,7 +2215,8 @@ fn caption_only_people_surface_in_review_even_when_speaker_is_confirmed() {
 
 #[test]
 fn benchmark_pool_excludes_all_samples_from_held_out_meeting() {
-    let m = meeting(MA, 10, Vec::new());
+    let mut m = meeting(MA, 10, vec![spk(1, None)]);
+    m.segments[0].end = 10.0;
     let (_tmp, lib) = setup(
         vec![(Person::new(pid(ANA), "Ana Example"), vec![basis(1)])],
         vec![m.clone()],
@@ -4066,11 +4067,12 @@ fn a_line_only_correction_requests_no_reevaluation() {
 fn likely_and_resolution_follow_the_confirmed_evidence_gate() {
     let s = spk(1, Some(basis(0)));
     let m = meeting(MA, 10, vec![s.clone()]);
+    let mut other = meeting(MB, 11, vec![spk(1, None)]);
+    other.segments[0].end = 5.0;
     let (_tmp, lib) = setup(
         vec![(Person::new(pid(ANA), "Ana Example"), Vec::new())],
-        Vec::new(),
+        vec![other.clone()],
     );
-    let other = meeting(MB, 11, Vec::new());
     let weak: Vec<Voiceprint> = [0.0, 3.0]
         .into_iter()
         .map(|start| {

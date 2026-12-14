@@ -769,14 +769,8 @@ fn apply_with(
                     if !opts.dry_run && !meeting.pending_confirmations.is_empty() {
                         meeting = writer.write(|tx| {
                             let mut latest = tx.load_meeting(&meeting.id)?;
-                            if source.accepts(&latest)?
-                                && let Err(error) =
-                                    broscribe_core::queue::dispatch_confirmations(tx, &mut latest)
-                            {
-                                tracing::warn!(
-                                    code = error.code(),
-                                    "confirmation requests still pending"
-                                );
+                            if source.accepts(&latest)? {
+                                dispatch_before_cleanup(tx, &mut latest);
                             }
                             Ok(Box::new(latest))
                         })?;
@@ -1177,6 +1171,12 @@ fn restart_failed_final_save(tx: &mut WriteTx<'_>, meeting: &Meeting) -> Result<
     }
 }
 
+fn dispatch_before_cleanup(tx: &mut WriteTx<'_>, meeting: &mut Meeting) {
+    if let Err(error) = broscribe_core::queue::dispatch_confirmations(tx, meeting) {
+        tracing::warn!(code = error.code(), "confirmation requests still pending");
+    }
+}
+
 /// Re-plan a pending retention target inside its admitted transaction.
 pub fn retry_pending(
     tx: &mut WriteTx<'_>,
@@ -1191,6 +1191,11 @@ pub fn retry_pending(
         let now = schema::now();
         match &entry.target {
             Target::Recording(id) => {
+                // Dispatch can create the queue. Open it afterwards so the
+                // planner sees any jobs that just took over the audio hold.
+                if let Some(Candidate::Meeting(_, mut meeting)) = Candidate::for_id(&lib, id)? {
+                    dispatch_before_cleanup(tx, &mut meeting);
+                }
                 let queue = Queue::open_existing(lib.root())?;
                 let planner = Planner::new(
                     &lib,
@@ -1489,6 +1494,13 @@ enum Candidate {
 }
 
 impl Candidate {
+    fn for_id(lib: &Library, id: &MeetingId) -> Result<Option<Self>> {
+        Ok(Self::from_folders(
+            id.clone(),
+            lifecycle::meeting_record_folders(lib, id)?,
+        ))
+    }
+
     fn from_folders(id: MeetingId, mut folders: Vec<(PathBuf, Result<Meeting>)>) -> Option<Self> {
         if folders.len() == 1 && folders[0].1.is_ok() {
             let (dir, meeting) = folders.pop().expect("one folder");
@@ -1972,9 +1984,7 @@ fn plan_target(
     planner: &Planner<'_>,
     id: &MeetingId,
 ) -> Result<Option<Decision>> {
-    let candidate =
-        Candidate::from_folders(id.clone(), lifecycle::meeting_record_folders(lib, id)?);
-    Ok(match candidate {
+    Ok(match Candidate::for_id(lib, id)? {
         Some(Candidate::Meeting(dir, meeting)) if source.accepts(&meeting)? => Some(
             Decision::Plan(Box::new(planner.plan_meeting(config, dir, *meeting, false))),
         ),
@@ -5468,6 +5478,50 @@ mod tests {
         assert!(matches!(retry_recording(&fx, &id), RetryOutcome::Deleted));
         assert!(!wav.exists());
         assert!(Index::health(fx.lib.root()).unwrap().is_current());
+    }
+
+    #[test]
+    fn retry_dispatches_a_pending_confirmation_and_keeps_its_audio() {
+        use broscribe_core::{publication::TranscriptRevision, queue::ConfirmationRequest};
+
+        let mut fx = Fixture::new();
+        let id = import(&fx, "held.wav", 0, Handling::Copy, None);
+        fx.config.retention = Retention::DeleteImmediately {
+            wait_until_named: false,
+        };
+        let blocker = fx.lib.root().join(".index/pending.json");
+        fs::create_dir(&blocker).unwrap();
+        assert_eq!(trigger(&fx, &id).pending.len(), 1);
+        fs::remove_dir(&blocker).unwrap();
+        fx.lib
+            .write(|tx| {
+                let mut meeting = tx.load_meeting(&id)?;
+                meeting.pending_confirmations.push(ConfirmationRequest::new(
+                    tx,
+                    format!("{id}/centroids/deferred"),
+                    serde_json::json!({"meeting_id": id}),
+                    TranscriptRevision::capture(&meeting)?,
+                ));
+                tx.save_meeting(&meeting)
+            })
+            .unwrap();
+        assert!(matches!(retry_recording(&fx, &id), RetryOutcome::InUse));
+        assert!(
+            fx.lib
+                .load_meeting(&id)
+                .unwrap()
+                .pending_confirmations
+                .is_empty()
+        );
+        assert!(audio(&fx, &id).is_file());
+        assert_eq!(
+            Queue::open(fx.lib.root())
+                .unwrap()
+                .list(broscribe_core::queue::CONFIRM_KIND)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]

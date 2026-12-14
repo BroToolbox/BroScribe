@@ -727,6 +727,7 @@ pub(crate) fn validate_voiceprints_owner(person: &PersonId, prints: &Voiceprints
 /// of the library.
 pub fn load_person_samples(lib: &Library, model: &str) -> Result<PeopleSamples> {
     let mut out = PeopleSamples::default();
+    let sources = std::cell::LazyCell::new(|| lib.meeting_lookup_tolerant());
     for person in lib.list_people()? {
         let vps = lib.load_voiceprints(&person.id)?;
         if vps.person_id != person.id {
@@ -746,6 +747,25 @@ pub fn load_person_samples(lib: &Library, model: &str) -> Result<PeopleSamples> 
         let mut confirmed_origin = Vec::new();
         let mut weak_meeting = Vec::new();
         for vp in vps.embeddings.iter().filter(|v| v.model == model) {
+            // A profile may have been unreadable when a split, merge or
+            // replay moved the audio. Check its reader evidence against
+            // the published meeting even when the automatic name is gone.
+            if matches!(
+                vp.source.kind,
+                VoiceprintKind::Captions | VoiceprintKind::UiActivity
+            ) && let Some(id) = &vp.source.meeting_id
+            {
+                let Some(meeting) = sources
+                    .as_ref()
+                    .ok()
+                    .and_then(|lookup| lookup.load(id).ok())
+                else {
+                    continue;
+                };
+                if !UserSpeakerEvidence::of(&meeting).allows_voiceprint(&meeting, vp, &person.id) {
+                    continue;
+                }
+            }
             let Some(v) = identity::usable_vector(&vp.vector_b64, vp.dim)? else {
                 continue;
             };
@@ -5395,6 +5415,33 @@ fn sample_speakers(
         g.kept == speaker && matches!(kind, VoiceprintKind::Captions | VoiceprintKind::UiActivity)
     });
     std::iter::once(speaker).chain(group.into_iter().flat_map(|g| g.members.iter().copied()))
+}
+
+/// A reader sample can cover a folded group. A speaker must still own
+/// every contributing range, including the parts outside recognized words.
+fn sample_matches_speech(meeting: &Meeting, sp: &Speaker, print: &Voiceprint) -> bool {
+    // A legacy centroid can have neither segments nor time bounds.
+    // Require the original centroid itself when we cannot verify ranges.
+    if print.source.ranges.is_empty() && print.source.start >= print.source.end {
+        return sp
+            .centroid
+            .as_ref()
+            .is_some_and(|c| c.model == print.model && c.vector_b64 == print.vector_b64);
+    }
+    // A confirmed centroid can include clean diarization intervals that
+    // extend beyond the words in the transcript.
+    let mut runs = Vec::new();
+    for id in sample_speakers(meeting, sp.id, print.source.kind) {
+        let Some(member) = meeting.speaker(id) else {
+            continue;
+        };
+        runs.extend(speaker_runs(meeting, id, false));
+        runs.extend(member.clean_speech.iter().map(|&[a, b]| (a, b)));
+    }
+    print
+        .source
+        .audio_ranges()
+        .all(|[start, end]| sample_in_runs(&runs, start, end))
 }
 
 fn sample_in_runs(runs: &[(f64, f64)], start: f32, end: f32) -> bool {
