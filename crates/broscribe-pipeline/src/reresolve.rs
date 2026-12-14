@@ -1479,7 +1479,17 @@ mod tests {
         );
     }
 
+    #[test]
+    fn undo_merge_with_an_earlier_group_name_conflict_leaves_the_sample_out() {
+        check_grouped_reader_removal(
+            VoiceprintKind::UiActivity,
+            ReaderWithdrawal::MergeLastTurn,
+            GroupChange::NamedBeforeMerge,
+        );
+    }
+
     enum GroupChange {
+        NamedBeforeMerge,
         Rename,
         Unconfirm,
         Forget,
@@ -1549,7 +1559,12 @@ mod tests {
             })
             .unwrap()
         };
-        name(person.as_str());
+        let group_name = if matches!(change, GroupChange::NamedBeforeMerge) {
+            &bo
+        } else {
+            &person
+        };
+        name(group_name.as_str());
         let fence = ops::SpeakerFence::of(&load());
         ops::with_index(&fx.lib, |tx, idx| {
             ops::group_speakers(
@@ -1567,8 +1582,12 @@ mod tests {
         .unwrap();
         // Confirm the group before removal so a later rename leaves the
         // member's recording-time override unchanged.
-        name(person.as_str());
+        name(group_name.as_str());
         let grouped = load();
+        assert_eq!(
+            grouped.speaker(first).unwrap().named_person(),
+            Some(group_name)
+        );
         assert_eq!(ops::effective_speaker(&grouped, member), first);
         assert_eq!(grouped.speaker(member).unwrap().assignment, expected);
         let samples = || fx.lib.load_voiceprints(&person).unwrap();
@@ -1602,15 +1621,28 @@ mod tests {
         .unwrap()
         .1
         .unwrap();
-        assert!(!samples().embeddings.contains(&sample));
+        let sample_absent = || !samples().embeddings.iter().any(|p| p.id == sample.id);
+        assert!(sample_absent());
+        let withdrawn = load();
         removal.replay(&fx.lib, false).unwrap();
+        if matches!(change, GroupChange::NamedBeforeMerge) {
+            assert_ne!(person, bo);
+            assert!(grouped.utterance_people.is_empty());
+            assert_eq!(load().segments, grouped.segments);
+            assert_eq!(load().speakers, grouped.speakers);
+            assert!(sample_absent());
+            removal.replay(&fx.lib, true).unwrap();
+            assert_eq!(load().segments, withdrawn.segments);
+            assert!(sample_absent());
+            return;
+        }
         assert!(samples().embeddings.contains(&sample));
         removal.replay(&fx.lib, true).unwrap();
         let before_rename = load();
         name(bo.as_str());
         assert_eq!(load().speaker(first).unwrap().named_person(), Some(&bo));
         match change {
-            GroupChange::Rename => {}
+            GroupChange::NamedBeforeMerge | GroupChange::Rename => {}
             GroupChange::Unconfirm => {
                 ops::with_index(&fx.lib, |tx, idx| {
                     ops::unconfirm_speaker(tx, idx, &id, first, Some(bo.as_str()), &model, None)

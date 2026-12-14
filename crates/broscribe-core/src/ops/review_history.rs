@@ -926,6 +926,11 @@ struct ProfileChange {
     kept_checks: BTreeMap<String, Change<Option<identity_checks::KeptValue>>>,
 }
 
+// Capture and replay must consider the same sources of conflicting names.
+fn has_attribution_constraints(meeting: &Meeting) -> bool {
+    !meeting.utterance_people.is_empty() || !meeting.speaker_groups.is_empty()
+}
+
 impl ProfileChange {
     fn between(before: ProfileState, after: ProfileState, merge: bool) -> Self {
         let old_keys = &before.prints.removed_confirmations;
@@ -1513,15 +1518,15 @@ impl ReviewCapture {
                 ProfileState::load_capture(lib, &id)?,
                 self.merge.is_some(),
             );
-            // A withdrawn sample may already have conflicted with an older
-            // correction. Retire that evidence with its Keep decision instead
-            // of making the transcript edit impossible to undo.
+            // A withdrawn sample may already have conflicted with a line
+            // correction or group name. Retire it with its Keep decision
+            // so the transcript edit can still be undone.
             if self.merge.is_none() && !change.prints.is_empty() {
                 let mut retired = BTreeSet::new();
                 for m in self
                     .meetings
                     .values()
-                    .filter(|m| !m.utterance_people.is_empty())
+                    .filter(|m| has_attribution_constraints(m))
                 {
                     let evidence = UserSpeakerEvidence::of(m);
                     change.prints.retain(|key, delta| {
@@ -2334,10 +2339,7 @@ impl ReviewEdit {
             // A later line correction or group rename can contradict a
             // sample even if this edit left the displayed name untouched.
             if self.merge.is_none() && !change.prints.is_empty() {
-                for meeting in meetings
-                    .values()
-                    .filter(|m| !m.utterance_people.is_empty() || !m.speaker_groups.is_empty())
-                {
+                for meeting in meetings.values().filter(|m| has_attribution_constraints(m)) {
                     let evidence = UserSpeakerEvidence::of(meeting);
                     if profile.prints.embeddings.iter().any(|print| {
                         print.source.meeting_id.as_ref() == Some(&meeting.id)
