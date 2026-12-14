@@ -39,6 +39,24 @@ fn cli_args<'a>(items: impl IntoIterator<Item = &'a str>) -> Vec<OsString> {
 // Registry view types & JSON parsing
 // ---------------------------------------------------------------------------
 
+pub(crate) const ROLE_VAD: &str = "vad";
+pub(crate) const ROLE_ASR: &str = "asr";
+pub(crate) const ROLE_DIARIZATION: &str = "diarization";
+pub(crate) const ROLE_SPEAKER_EMBEDDING: &str = "speaker_embedding";
+pub(crate) const ROLE_LIVE: &str = "live";
+pub(crate) const ROLE_TEXT_EMBEDDING: &str = "text_embedding";
+
+/// Display order for Helper Models by category inside Settings › Transcription.
+/// Kept separate from `MODEL_ROLES` so `role_usable("live")` stays false.
+pub(crate) const HELPER_MODEL_ROLE_ORDER: [&str; 6] = [
+    ROLE_VAD,
+    ROLE_DIARIZATION,
+    ROLE_SPEAKER_EMBEDDING,
+    ROLE_LIVE,
+    ROLE_TEXT_EMBEDDING,
+    ROLE_ASR,
+];
+
 /// One registered model, from `broscribe models list --json`.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ModelRow {
@@ -72,6 +90,18 @@ pub(crate) struct ModelRow {
 impl ModelRow {
     pub fn installed(&self) -> bool {
         self.state == "installed"
+    }
+
+    pub(crate) fn is_corrupt(&self) -> bool {
+        self.state.starts_with("corrupt:")
+    }
+
+    pub(crate) fn is_incomplete(&self) -> bool {
+        self.state == "missing" && self.has_model_files
+    }
+
+    pub(crate) fn has_role(&self, role: &str) -> bool {
+        self.roles.iter().any(|r| r == role)
     }
 
     pub(crate) fn state_label(&self) -> &'static str {
@@ -131,6 +161,7 @@ pub(crate) struct ModelsList {
     pub orphaned_models_error: Option<String>,
     pub migrations: Vec<ModelMigration>,
     pub speech_profile_fingerprint: Option<String>,
+    pub models_dir: Option<std::path::PathBuf>,
 }
 
 type DoctorRowSnapshot = (String, String, bool, Option<u64>, Vec<String>);
@@ -162,6 +193,27 @@ impl ModelsList {
             .map(str::trim)
             .filter(|name| !name.is_empty())
             .unwrap_or("Unnamed model")
+            .to_owned()
+    }
+
+    /// Like [`Self::model_name`], but falls back to `id` when `id` is not in
+    /// the registry or profiles (for example, an orphaned model directory).
+    pub(crate) fn model_name_or_id(&self, id: &str) -> String {
+        self.rows
+            .iter()
+            .find(|row| row.id == id)
+            .and_then(|row| row.display_name.as_deref())
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .or_else(|| {
+                self.profiles
+                    .iter()
+                    .find(|p| p.asr == id)
+                    .map(|p| p.description.as_str())
+            })
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .unwrap_or(id)
             .to_owned()
     }
 
@@ -253,6 +305,7 @@ impl Default for ModelsList {
             orphaned_models_error: None,
             migrations: Vec::new(),
             speech_profile_fingerprint: None,
+            models_dir: None,
         }
     }
 }
@@ -366,6 +419,10 @@ pub(crate) fn parse_models_list(v: &Value) -> ModelsList {
         .as_str()
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
+    let models_dir = v["models_dir"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from);
     ModelsList {
         rows,
         profiles,
@@ -374,6 +431,7 @@ pub(crate) fn parse_models_list(v: &Value) -> ModelsList {
         orphaned_models_error,
         migrations,
         speech_profile_fingerprint,
+        models_dir,
     }
 }
 
@@ -547,6 +605,22 @@ pub(crate) fn rank_speech_models<'a>(rows: &[&'a ModelRow], langs: &[String]) ->
             .then_with(|| ra.id.cmp(&rb.id))
     });
     ranked.into_iter().map(|(r, _, _)| r).collect()
+}
+
+/// Returns the single top-ranked platform-supported recommended speech model
+/// for `langs`, shared by Setup Step 1 and Settings › Transcription.
+pub(crate) fn recommended_speech_model<'a>(
+    ranked: &[&'a ModelRow],
+    langs: &[String],
+) -> Option<&'a str> {
+    let norm_langs = dedup_normalized_langs(langs);
+    if norm_langs.is_empty() {
+        return None;
+    }
+    ranked
+        .iter()
+        .find(|row| row.platform_supported && is_recommended(row, &norm_langs))
+        .map(|row| row.id.as_str())
 }
 
 // ---------------------------------------------------------------------------
@@ -772,6 +846,7 @@ pub(crate) fn run_pull(
 pub(crate) struct AsrTestResult {
     pub model: String,
     pub transcript: String,
+    pub transcribe_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1595,7 +1670,7 @@ impl ModelCatalog {
         }
         self.removing = Some(id.clone());
         self.removal = None;
-        let name = self.list.model_name(&id);
+        let name = self.list.model_name_or_id(&id);
         let wait_reap = if self.asr_test_running_for(&id) {
             self.cancel_asr_test(false, cx)
         } else {
@@ -1737,6 +1812,7 @@ impl ModelCatalog {
                         out.map(|v| AsrTestResult {
                             model: v["model"].as_str().unwrap_or("").to_owned(),
                             transcript: v["transcript"].as_str().unwrap_or("").to_owned(),
+                            transcribe_ms: v["transcribe_ms"].as_u64(),
                         })
                     })
                     .await

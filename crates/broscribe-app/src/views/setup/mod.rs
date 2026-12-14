@@ -9139,6 +9139,7 @@ mod tests {
                     &AsrTestState::Done(Ok(crate::model_catalog::AsrTestResult {
                         model: asr.clone(),
                         transcript: "synthetic example words".into(),
+                        transcribe_ms: None,
                     }))
                 );
                 assert!(this.capture.is_none());
@@ -9189,6 +9190,7 @@ mod tests {
                         AsrTestState::Done(Ok(crate::model_catalog::AsrTestResult {
                             model: "old-asr".into(),
                             transcript: "previous model's example".into(),
+                            transcribe_ms: None,
                         })),
                         cx,
                     );

@@ -73,6 +73,7 @@ mod render;
 mod render_maintenance;
 mod speaker_grouping;
 mod speaker_naming;
+mod speech_models;
 mod uninstall;
 use general::LoginError;
 use speaker_grouping::SpeakerGroupingEditor;
@@ -1232,11 +1233,13 @@ struct BatchDownload {
 #[derive(Default)]
 struct ModelsModel {
     advanced: bool,
+    filter: speech_models::SpeechModelFilter,
     details: Option<String>,
     row_focus: RefCell<BTreeMap<String, FocusHandle>>,
     batch: Option<BatchDownload>,
     batch_status: Option<(String, StatusKind, String)>,
     seen_profile_fingerprint: String,
+    seen_text_embedding: String,
 }
 
 #[derive(Default)]
@@ -1361,6 +1364,7 @@ pub struct SettingsView {
     disk_use_generation: u64,
     models: ModelsModel,
     download_all_focus: FocusHandle,
+    models_reveal_focus: FocusHandle,
     search_model_focus: FocusHandle,
     enrollment: EnrollmentModel,
     enrollment_delete_focus: FocusHandle,
@@ -1404,6 +1408,7 @@ impl SettingsView {
     ) -> Self {
         let config = state.read(cx).config().clone();
         let seen_profile_fingerprint = config.profile.speech_profile_fingerprint();
+        let seen_text_embedding = config.profile.text_embedding.clone();
         let speaker_grouping = SpeakerGroupingEditor::new(&config, window, cx);
         let speaker_naming = SpeakerNamingEditor::new(&config, window, cx);
         let seen_language = language_text(&config);
@@ -1512,16 +1517,25 @@ impl SettingsView {
                 }
             }),
             cx.observe(&state, |this, state, cx| {
-                let (revision, fp) = {
+                let (revision, fp, text_embedding) = {
                     let s = state.read(cx);
                     (
                         s.people_revision(),
                         s.config().profile.speech_profile_fingerprint(),
+                        s.config().profile.text_embedding.clone(),
                     )
                 };
                 if revision != this.people_revision {
                     this.people_revision = revision;
                     this.load_enrollment(cx);
+                }
+                if text_embedding != this.models.seen_text_embedding {
+                    this.models.seen_text_embedding = text_embedding.clone();
+                    if this.window_page == Some(SettingsPage::Transcription)
+                        && !broscribe_core::config::is_text_embedding_off(&text_embedding)
+                    {
+                        this.search_providers.update(cx, |view, cx| view.reload(cx));
+                    }
                 }
                 if fp != this.models.seen_profile_fingerprint {
                     this.models.seen_profile_fingerprint = fp.clone();
@@ -1639,9 +1653,11 @@ impl SettingsView {
             disk_use_generation: 0,
             models: ModelsModel {
                 seen_profile_fingerprint,
+                seen_text_embedding,
                 ..Default::default()
             },
             download_all_focus: cx.focus_handle(),
+            models_reveal_focus: cx.focus_handle(),
             search_model_focus: cx.focus_handle(),
             enrollment: EnrollmentModel::default(),
             enrollment_delete_focus: cx.focus_handle(),
@@ -2054,6 +2070,12 @@ impl SettingsView {
                         .is_empty()
                 {
                     self.load_models(cx);
+                }
+            }
+            SettingsPage::Transcription => {
+                let active_search = self.state.read(cx).config().profile.text_embedding.clone();
+                if !broscribe_core::config::is_text_embedding_off(&active_search) {
+                    self.search_providers.update(cx, |view, cx| view.reload(cx));
                 }
             }
             SettingsPage::Storage => self.measure_disk_use(cx),
@@ -4098,14 +4120,7 @@ pub(crate) fn speech_model_choices<V: 'static>(
         .map(|lang| vec![lang.to_owned()])
         .unwrap_or_default();
     let ranked = crate::model_catalog::rank_speech_models(&candidates, &langs);
-    let recommended_id = (!langs.is_empty())
-        .then(|| {
-            ranked
-                .first()
-                .filter(|row| crate::model_catalog::is_recommended(row, &langs))
-                .map(|row| row.id.as_str())
-        })
-        .flatten();
+    let recommended_id = crate::model_catalog::recommended_speech_model(&ranked, &langs);
     for row in ranked {
         let name = list.model_name(&row.id);
         let selected = row.id == active_asr;
@@ -4127,6 +4142,17 @@ pub(crate) fn speech_model_choices<V: 'static>(
         if row.bytes > 0 {
             facts.push(crate::ui::format::bytes_in(i18n::locale(cx), row.bytes));
         }
+        let runtime_label = row
+            .runtime_label
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| (!row.runtime.is_empty()).then_some(row.runtime.as_str()));
+        if let Some(runtime) = runtime_label {
+            facts.push(runtime.to_owned());
+        }
+        let lang_badge = langs
+            .first()
+            .map(|lang| speech_models::language_score_badge_parts(row, lang, cx));
         if let Some(lang) = langs.first()
             && crate::model_catalog::language_score(row, lang)
                 == crate::model_catalog::LanguageSupport::Unsupported
@@ -4161,14 +4187,67 @@ pub(crate) fn speech_model_choices<V: 'static>(
             a11y_parts.push(i18n::t(Key::SpeechRecommended, cx).to_owned());
         }
         if !facts.is_empty() {
+            a11y_parts.push(facts.join(" · "));
+        }
+        if let Some(acc) = row.accuracy {
+            let score_s = acc.to_string();
+            a11y_parts.push(i18n::fmt(
+                Key::SpeechModelsAccuracyAria,
+                &[("score", &score_s)],
+                cx,
+            ));
+        }
+        if let Some(spd) = row.speed {
+            let score_s = spd.to_string();
+            a11y_parts.push(i18n::fmt(
+                Key::SpeechModelsSpeedAria,
+                &[("score", &score_s)],
+                cx,
+            ));
+        }
+        if let Some((_, ref badge_label)) = lang_badge {
+            a11y_parts.push(badge_label.clone());
+        }
+        let has_metrics = row.accuracy.is_some() || row.speed.is_some() || lang_badge.is_some();
+        if !facts.is_empty() || has_metrics {
             let facts_text = facts.join(" · ");
-            a11y_parts.push(facts_text.clone());
-            option = option.details(
-                div()
-                    .text_role(TextRole::Caption)
-                    .text_color(cx.theme().muted_foreground)
-                    .child(facts_text),
-            );
+            let mut details = kit::stack().w_full().min_w_0().gap_1();
+            if !facts_text.is_empty() {
+                details = details.child(
+                    div()
+                        .text_role(TextRole::Caption)
+                        .text_color(cx.theme().muted_foreground)
+                        .child(facts_text),
+                );
+            }
+            if has_metrics {
+                let mut meter_row = div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_2();
+                if let Some(acc) = row.accuracy {
+                    meter_row = meter_row.child(speech_models::compact_five_bar_visual(
+                        i18n::t(Key::SpeechModelsAccuracy, cx),
+                        acc,
+                        cx,
+                    ));
+                }
+                if let Some(spd) = row.speed {
+                    meter_row = meter_row.child(speech_models::compact_five_bar_visual(
+                        i18n::t(Key::SpeechModelsSpeed, cx),
+                        spd,
+                        cx,
+                    ));
+                }
+                if let Some((tone, badge_label)) = lang_badge {
+                    meter_row = meter_row.child(kit::badge(tone, badge_label, cx));
+                }
+                details = details.child(meter_row);
+            }
+            option = option.details(details);
         }
         if a11y_parts.len() > 1 {
             option = option.accessibility_label(a11y_parts.join(" · "));
@@ -6104,11 +6183,10 @@ mod tests {
                 gpui::base::test_support::snapshots(window)
                     .into_iter()
                     .any(|node| {
-                        node.focused() == Some(true)
-                            && node
-                                .path()
-                                .last()
-                                .is_some_and(|part| part.to_string() == id)
+                        node.path()
+                            .last()
+                            .is_some_and(|part| part.to_string() == id)
+                            && node.focused() == Some(true)
                     })
             })
         };
@@ -8814,7 +8892,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
         cli_log(dir).matches("retention apply --dry-run").count()
     }
 
-    fn draw_twice(vcx: &mut gpui::VisualTestContext) {
+    pub(super) fn draw_twice(vcx: &mut gpui::VisualTestContext) {
         vcx.update(|window, cx| window.draw(cx).clear(cx));
         vcx.update(|window, cx| window.draw(cx).clear(cx));
     }
@@ -8869,7 +8947,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
         })
     }
 
-    fn click_button(vcx: &mut gpui::VisualTestContext, id: &str) {
+    pub(super) fn click_button(vcx: &mut gpui::VisualTestContext, id: &str) {
         draw_twice(vcx);
         let center = retention_button_center(vcx, id);
         vcx.simulate_click(center, gpui::Modifiers::none());

@@ -764,6 +764,7 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
     LocalizedScope::WholeFile("ui/sidebar.rs"),
     LocalizedScope::WholeFile("views/interim.rs"),
     LocalizedScope::WholeFile("views/settings/general.rs"),
+    LocalizedScope::WholeFile("views/settings/speech_models.rs"),
     LocalizedScope::WholeFile("views/settings/window.rs"),
     LocalizedScope::WholeFile("ui/record_control.rs"),
     LocalizedScope::Items(
@@ -2222,6 +2223,8 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                             | "text_action"
                             | "progress"
                             | "heading"
+                            | "subheading"
+                            | "state_badge"
                             | "section"
                             | "section_divider"
                             | "disclosure"

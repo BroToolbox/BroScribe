@@ -868,6 +868,7 @@ impl SettingsView {
             })
             .map(|(_, kind, text)| (*kind, text.clone()));
         let all_ready = confirmed_ready && shown_batch_status.is_none() && !running;
+        let visible_asr_cards = self.visible_speech_card_ids(cx);
         let active_pulls: Vec<(String, String, PullState)> = catalog
             .pulls()
             .iter()
@@ -883,6 +884,9 @@ impl SettingsView {
                             "asr" | "speaker_embedding" | "text_embedding"
                         )
                     {
+                        return None;
+                    }
+                    if visible_asr_cards.iter().any(|visible| visible == id) {
                         return None;
                     }
                     if let Some(row) = catalog.list().rows.iter().find(|r| r.id == *id) {
@@ -1017,13 +1021,7 @@ impl SettingsView {
     }
 
     fn render_speech_models(&self, cx: &mut Context<Self>) -> Div {
-        self.render_local_model_picker(
-            "settings-speech-models",
-            crate::i18n::t(crate::i18n::Key::SpeechModel, cx),
-            "asr",
-            &self.state.read(cx).config().profile.asr.clone(),
-            cx,
-        )
+        self.render_speech_models_section(cx)
     }
 
     fn local_model_option(
@@ -1159,7 +1157,11 @@ impl SettingsView {
             .children(self.render_model_switch(role, cx))
     }
 
-    fn render_model_switch(&self, role: &str, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+    pub(super) fn render_model_switch(
+        &self,
+        role: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement> {
         let catalog = self.state.read(cx).model_catalog().read(cx);
         let pending = catalog.using().filter(|(target, _)| target == role);
         if pending.is_none() && !catalog.outcomes().keys().any(|(target, _)| target == role) {
@@ -1245,12 +1247,17 @@ impl SettingsView {
                 catalog.list().clone(),
             )
         };
-        let mut roles: Vec<String> = MODEL_ROLES.iter().map(|r| (*r).to_owned()).collect();
+        let mut roles: Vec<String> = crate::model_catalog::HELPER_MODEL_ROLE_ORDER
+            .iter()
+            .map(|r| (*r).to_owned())
+            .collect();
         for r in list.rows.iter().flat_map(|r| r.roles.iter()) {
             if !roles.contains(r) {
                 roles.push(r.clone());
             }
         }
+        let busy = loading || self.model_actions_busy(cx);
+        let active_text_embedding = self.state.read(cx).config().profile.text_embedding.clone();
         let mut el = kit::stack()
             .w_full()
             .min_w_0()
@@ -1282,7 +1289,11 @@ impl SettingsView {
                 .iter()
                 .filter(|r| r.roles.contains(&role))
                 .collect();
-            if rows.is_empty() {
+            let is_search_role = role == "text_embedding";
+            let show_search_role = is_search_role
+                && (!rows.is_empty()
+                    || !broscribe_core::config::is_text_embedding_off(&active_text_embedding));
+            if rows.is_empty() && !show_search_role {
                 continue;
             }
             let mut group =
@@ -1295,15 +1306,27 @@ impl SettingsView {
                         SharedString::from(format!("settings-models-role-{role}")),
                         role_label(&role),
                     ));
+            if let Some(desc) = speech_models::helper_category_description(&role, cx) {
+                group = group.child(muted(format!("settings-models-role-{role}-desc"), desc, cx));
+            }
+            if is_search_role {
+                group = group.child(self.render_helper_search_header(&rows, busy, cx));
+            }
             for (index, model) in rows.into_iter().enumerate() {
-                if index > 0 {
+                if index > 0 || is_search_role {
                     group =
                         group.child(div().w_full().border_t_1().border_color(cx.theme().border));
                 }
                 group = group.child(kit::focus_target(self.model_row(model, &role, cx)));
             }
+            if is_search_role {
+                group = group.children(self.render_model_switch("text_embedding", cx));
+            }
             el = el.child(group);
         }
+        el = el
+            .children(self.render_orphaned_models_section(&list, busy, cx))
+            .child(self.render_models_disk_footer(&list, cx));
         el = el.child(
             row().mt_2().child(
                 Button::new("models-doctor")
@@ -1372,13 +1395,32 @@ impl SettingsView {
         el
     }
 
-    fn model_row_focus(&self, key: String, cx: &App) -> FocusHandle {
+    pub(super) fn model_row_focus(&self, key: String, cx: &App) -> FocusHandle {
         self.models
             .row_focus
             .borrow_mut()
             .entry(key)
             .or_insert_with(|| cx.focus_handle())
             .clone()
+    }
+
+    pub(super) fn speech_card_focus(
+        &self,
+        id: &str,
+        action: speech_models::SpeechCardFocusKind,
+        cx: &App,
+    ) -> FocusHandle {
+        let suffix = match action {
+            speech_models::SpeechCardFocusKind::Use => "use",
+            speech_models::SpeechCardFocusKind::Download => "download",
+            speech_models::SpeechCardFocusKind::Delete => "delete",
+            speech_models::SpeechCardFocusKind::OrphanDelete => "orphan-remove",
+            speech_models::SpeechCardFocusKind::Test5s => "test-5s",
+            speech_models::SpeechCardFocusKind::FilterAll => "filter-all",
+            speech_models::SpeechCardFocusKind::FilterRecommended => "filter-recommended",
+            speech_models::SpeechCardFocusKind::SearchOff => "search-off",
+        };
+        self.model_row_focus(format!("speech-card-{id}-{suffix}"), cx)
     }
 
     fn model_row(&self, r: &ModelRow, role: &str, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1444,19 +1486,22 @@ impl SettingsView {
             }
             let label = if !r.platform_supported {
                 "Unavailable on this computer"
+            } else if r.is_built_in {
+                "Built in"
             } else if r.state == "missing" && r.has_model_files {
                 "Incomplete download"
             } else {
                 r.state_label()
             };
-            if !(active && r.installed() && r.platform_supported) {
+            if !(active && r.installed() && r.platform_supported && !r.is_built_in) {
                 state = state.child(muted(format!("{key}-state"), label, cx));
             }
-            if r.platform_supported && (!r.installed() || (!active && role_usable(role))) {
+            let needs_download = !r.is_built_in && !r.installed();
+            if r.platform_supported && (needs_download || (!active && role_usable(role))) {
                 let id = r.id.clone();
                 let use_for = (!active && role_usable(role)).then(|| role.to_owned());
                 let action = match (
-                    r.installed(),
+                    r.is_built_in || r.installed(),
                     use_for.is_some(),
                     r.state.starts_with("corrupt:"),
                 ) {
@@ -1492,7 +1537,7 @@ impl SettingsView {
                         })),
                 );
             }
-            if r.has_model_files && r.active_for.is_empty() {
+            if !r.is_built_in && r.has_model_files && r.active_for.is_empty() {
                 let id = r.id.clone();
                 let opener = self.model_row_focus(format!("{key}-delete"), cx);
                 let success = details_focus.clone();
@@ -1576,11 +1621,13 @@ impl SettingsView {
             .gap_y_1()
             .py_1()
             .child(identity)
-            .child(state.child(muted(
-                format!("model-{role}-{}-size", r.id),
-                bytes(r.bytes),
-                cx,
-            )))
+            .child(state.when(!r.is_built_in, |state| {
+                state.child(muted(
+                    format!("model-{role}-{}-size", r.id),
+                    bytes(r.bytes),
+                    cx,
+                ))
+            }))
             .child(actions);
         kit::stack()
             .w_full()
