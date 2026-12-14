@@ -378,6 +378,45 @@ impl MeetingChange {
         .then_some(change)
     }
 
+    fn previous_spelling(
+        &self,
+        line: &UtterancePerson,
+        before: &[UtterancePerson],
+    ) -> Option<SegmentFingerprint> {
+        if self.segments.is_empty() {
+            return None;
+        }
+        line.matching_attribution(before)
+            .filter(|old| old.text_sha256 != line.text_sha256)
+            .map(SegmentFingerprint::from)
+    }
+
+    // Capacity preflight runs before any profile writes. Check the same
+    // fingerprint the spelling replay will give this sample and its Keep.
+    fn supports_rekeyed_sample(
+        &self,
+        redo: bool,
+        meeting: &Meeting,
+        print: &Voiceprint,
+        person: &PersonId,
+    ) -> bool {
+        let Some(lines) = &self.lines else {
+            return false;
+        };
+        let (before, after) = lines.sides(redo);
+        after.iter().any(|line| {
+            &line.person_id == person
+                && line.live_decision.is_none()
+                && self.previous_spelling(line, before) == print.source.line
+                && super::attribution::line_sample_supported_at(
+                    meeting,
+                    print,
+                    person,
+                    &SegmentFingerprint::from(line),
+                )
+        })
+    }
+
     fn affects_identity(&self) -> bool {
         !self.speakers.is_empty()
             || !self.speakers_added.is_empty()
@@ -1280,7 +1319,14 @@ impl ReviewEdit {
                     .as_ref()
                     .and_then(|id| meetings.get(id));
                 if print.source.line.is_some()
-                    && meeting.is_some_and(|m| !line_sample_supported(m, print, &prints.person_id))
+                    && let Some(m) = meeting
+                    && !line_sample_supported(m, print, &prints.person_id)
+                    && !self.meetings[&m.id].supports_rekeyed_sample(
+                        redo,
+                        m,
+                        print,
+                        &prints.person_id,
+                    )
                 {
                     withdrawals.insert(print.id.clone());
                     continue;
@@ -1847,14 +1893,11 @@ impl ReviewEdit {
                     let person = &line.person_id;
                     // Pending confirmations already follow the same attribution.
                     // Move any completed evidence in place without learning again.
-                    if !change.segments.is_empty()
-                        && let Some(previous) = line.matching_attribution(before)
-                        && previous.text_sha256 != line.text_sha256
-                    {
+                    if let Some(previous) = change.previous_spelling(line, before) {
                         if line.live_decision.is_none() {
                             rekeyed.push((
                                 person.clone(),
-                                SegmentFingerprint::from(previous),
+                                previous,
                                 SegmentFingerprint::from(line),
                             ));
                         }

@@ -136,7 +136,7 @@ const SCRUB_SETTLE: Duration = Duration::from_millis(400);
 
 // ---- pure helpers (tested) ----
 
-/// Queue key of the `confirm-samples` job for one naming.
+/// Base key of a naming request, before the queue binds its authorization.
 pub fn confirm_samples_key(
     meeting: &MeetingId,
     speaker: SpeakerId,
@@ -6471,7 +6471,7 @@ mod tests {
         let jobs = Queue::open(lib.root()).unwrap().list(CONFIRM_KIND).unwrap();
         assert_eq!(jobs.len(), 1);
         assert_eq!(
-            jobs[0].key,
+            jobs[0].key.split_once("/explicit/").unwrap().0,
             confirm_samples_key(&m.id, sid(1), &person, MODEL)
         );
         assert_eq!(jobs[0].input["speaker_id"], "S1");

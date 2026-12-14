@@ -1602,7 +1602,7 @@ pub struct ConfirmInput {
 }
 
 impl ConfirmInput {
-    /// The job's queue key: `<meeting>/<speaker>/<person>/<model>`.
+    /// Base queue key. Explicit names also bind the request's authorization at enqueue time.
     pub fn key(&self) -> String {
         format!(
             "{}/{}/{}/{}",
@@ -7467,6 +7467,63 @@ mod follow_up_tests {
     }
 
     #[test]
+    fn undo_shortening_a_displayed_line_preserves_both_samples_and_keep() {
+        use broscribe_core::ops;
+        let (fx, id, _) = three_turns_with_confirmed_first();
+        let model = &fx.config.profile.speaker_embedding;
+        let cache = fx._tmp.path().join("cache");
+        let person = ops::with_index(&fx.lib, |tx, idx| {
+            let mut m = tx.load_meeting(&id)?;
+            set_test_turns(&mut m, &[1, 1, 3]);
+            tx.save_meeting(&m)?;
+            let fps = m.segments[..2]
+                .iter()
+                .map(ops::segment_fingerprint)
+                .collect::<Vec<_>>();
+            ops::set_utterance_people(tx, idx, &id, &fps, Some("Synthetic Bo"), model)
+        })
+        .unwrap()
+        .utterance_people[0]
+            .person_id
+            .clone();
+        let _ = super::tests::run(&fx, &cache);
+        let prints = || fx.lib.load_voiceprints(&person).unwrap().embeddings;
+        let original = prints();
+        assert_eq!(original.len(), 2);
+        let first = original
+            .iter()
+            .find(|p| p.source.line.as_ref().unwrap().start == 0.0)
+            .unwrap();
+        let kept = fx.lib.person_dir(&person).join("identity-checks.json");
+        let entry = format!("sample/{}/{model}", first.id);
+        let decision = serde_json::json!({entry: "kept"});
+        fsutil::write_json_atomic(&kept, &decision).unwrap();
+        let mut edit = ops::with_index(&fx.lib, |tx, idx| {
+            let edits = ops::plan_line_text_edits(&tx.load_meeting(&id)?, &[0, 1], "Shortened")?;
+            ops::record_review_edit(tx, idx, model, |tx, idx| {
+                ops::edit_transcript_text(tx, idx, &id, &edits, None, Some(model))
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap();
+        for _ in 0..2 {
+            let _ = super::tests::run(&fx, &cache);
+            assert_eq!(prints().len(), 1);
+            edit.replay(&fx.lib, false).unwrap();
+            let restored = prints();
+            assert_eq!(restored.len(), 2);
+            assert!(original.iter().all(|sample| restored.contains(sample)));
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&std::fs::read(&kept).unwrap())
+                    .unwrap(),
+                decision
+            );
+            edit.replay(&fx.lib, true).unwrap();
+        }
+    }
+
+    #[test]
     fn split_respects_a_pending_session_name_and_a_later_forget() {
         use broscribe_core::ops;
         for forget_again in [true, false] {
@@ -7474,6 +7531,21 @@ mod follow_up_tests {
             let model = &fx.config.profile.speaker_embedding;
             let first = SpeakerId::new(1).unwrap();
             ops::with_index(&fx.lib, |tx, idx| {
+                // The first queued request loses its authorization at Forget.
+                // The new explicit name uses the same meeting, speaker and person.
+                let old = ConfirmInput {
+                    meeting_id: id.clone(),
+                    speaker_id: first,
+                    person_id: person.clone(),
+                    model: model.clone(),
+                };
+                let revision = TranscriptRevision::capture(&tx.load_meeting(&id)?)?;
+                Queue::open(tx.root())?.enqueue_confirmation(
+                    tx,
+                    &old.key(),
+                    old.to_json(),
+                    &revision,
+                )?;
                 ops::forget_voice(tx, idx, person.as_str())?;
                 let named = ops::name_speaker(tx, idx, &id, first, person.as_str(), vec![], model)?;
                 let input = ConfirmInput {

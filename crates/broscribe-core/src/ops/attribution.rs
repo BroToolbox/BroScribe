@@ -567,6 +567,15 @@ pub fn line_sample_supported(meeting: &Meeting, print: &Voiceprint, person: &Per
     let Some(fingerprint) = &print.source.line else {
         return false;
     };
+    line_sample_supported_at(meeting, print, person, fingerprint)
+}
+
+pub(super) fn line_sample_supported_at(
+    meeting: &Meeting,
+    print: &Voiceprint,
+    person: &PersonId,
+    fingerprint: &SegmentFingerprint,
+) -> bool {
     let Some(line) = matching_line(meeting, fingerprint)
         .filter(|line| &line.person_id == person && line.live_decision.is_none())
     else {

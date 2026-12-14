@@ -1011,6 +1011,15 @@ impl Queue {
         if let Some(approval) = &tx.learning_search_confirmation {
             input["search_confirmation"] = approval.clone().into();
         }
+        // A repeated explicit name can authorize learning again after Forget
+        // or a sample removal. Deduplicate only identical stamped requests.
+        if input.get("speaker_id").is_some()
+            && input.get("live_promotion_at").is_none()
+            && input["preserve_existing_samples"] != true
+        {
+            let digest = sha256_hex(input.to_string().as_bytes());
+            return self.enqueue(tx, CONFIRM_KIND, &format!("{key}/explicit/{digest}"), input);
+        }
         self.enqueue(tx, CONFIRM_KIND, key, input)
     }
 
