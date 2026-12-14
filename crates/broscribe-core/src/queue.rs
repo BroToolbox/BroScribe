@@ -978,6 +978,16 @@ impl Queue {
         revision: &crate::publication::TranscriptRevision,
     ) -> Result<JobId> {
         bind_confirmation_revision(&mut input, revision)?;
+        // Immediate speaker confirmations (including splits) must keep the
+        // authorization from enqueue time even if reanalysis restores a centroid.
+        if input.get("speaker_id").is_some()
+            && input.get("forget_fence").is_none()
+            && let Some(person) = input["person_id"].as_str()
+        {
+            let person = crate::PersonId::parse(person)?;
+            input["forget_fence"] =
+                crate::live_identity::forget_fence(tx.library(), person.as_str())?.into();
+        }
         if let Some(approval) = &tx.learning_search_confirmation {
             input["search_confirmation"] = approval.clone().into();
         }
@@ -3558,6 +3568,7 @@ impl MergeVoiceFence {
         crate::config::ProviderConsent::fingerprint(&(
             group,
             related_pairs,
+            meeting.speaker_forget_revisions.get(&id),
             identity_and_turns(id),
             (shown != id).then(|| identity_and_turns(shown)),
             relevant,
@@ -3578,23 +3589,36 @@ pub(crate) fn pending_reconfirmation(
         let Some(fence) = input.get("merge_voice_fence") else {
             return Ok(false);
         };
-        let Ok(refresh) =
-            serde_json::from_value::<crate::ops::SpeakerCentroidsInput>(input.clone())
-        else {
-            return Ok(false);
-        };
-        if refresh.meeting_id != meeting.id
-            || refresh.speaker_namespace != meeting.speaker_namespace
-            || !refresh.speakers.contains(&speaker)
-            || refresh.speaker_forget_revisions.get(&speaker)
-                != meeting.speaker_forget_revisions.get(&speaker)
-            || !refresh
-                .reconfirm_speakers
-                .get(&speaker)
-                .is_some_and(|(pid, stamp)| pid == person && stamp == forget)
+        if input["meeting_id"] != meeting.id.as_str() || input["preserve_existing_samples"] != true
         {
             return Ok(false);
         }
+        if input.get("speakers").is_some() {
+            let Ok(refresh) =
+                serde_json::from_value::<crate::ops::SpeakerCentroidsInput>(input.clone())
+            else {
+                return Ok(false);
+            };
+            if refresh.speaker_namespace != meeting.speaker_namespace
+                || !refresh.speakers.contains(&speaker)
+                || refresh.speaker_forget_revisions.get(&speaker)
+                    != meeting.speaker_forget_revisions.get(&speaker)
+                || !refresh
+                    .reconfirm_speakers
+                    .get(&speaker)
+                    .is_some_and(|(pid, stamp)| pid == person && stamp == forget)
+            {
+                return Ok(false);
+            }
+        } else if input.get("lines").is_some()
+            || input["speaker_id"] != speaker.to_string()
+            || input["person_id"] != person.as_str()
+            || input["forget_fence"] != forget
+        {
+            return Ok(false);
+        }
+        // Once a centroid is saved its child confirmation carries the same
+        // authority until the recording, speaker, promotion or turns change.
         let Ok(fence) = serde_json::from_value::<MergeVoiceFence>(fence.clone()) else {
             return Ok(false);
         };

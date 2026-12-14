@@ -1691,9 +1691,12 @@ impl ConfirmationPublication {
         person: &PersonId,
         speaker: SpeakerId,
     ) -> Result<bool> {
-        if let Some(fence) = &self.forget_fence
-            && broscribe_core::live_identity::forget_fence(lib, person.as_str())? != *fence
-        {
+        // A legacy job without a fence cannot establish consent after a forget.
+        let fence = self
+            .forget_fence
+            .as_deref()
+            .unwrap_or(broscribe_core::live_identity::NEVER_FORGOTTEN);
+        if broscribe_core::live_identity::forget_fence(lib, person.as_str())? != fence {
             return Ok(false);
         }
         self.matches_merge(meeting, speaker)
@@ -7426,6 +7429,54 @@ mod follow_up_tests {
     }
 
     #[test]
+    fn split_confirmation_cannot_relearn_after_forget_and_reprocessing() {
+        use broscribe_core::ops;
+        let (fx, id, person) = three_turns_with_confirmed_first();
+        let first = SpeakerId::new(1).unwrap();
+        let model = &fx.config.profile.speaker_embedding;
+        ops::with_index(&fx.lib, |tx, idx| {
+            let target = ops::SplitSpeakerTarget::Speaker { speaker_id: first };
+            let spec = ops::plan_line_split(&tx.load_meeting(&id)?, &[2], 2, target)?;
+            ops::split_transcript_line(tx, idx, &id, &spec, model)
+        })
+        .unwrap();
+        let request = Queue::open(fx.lib.root())
+            .unwrap()
+            .list(CONFIRM_KIND)
+            .unwrap()
+            .into_iter()
+            .find(|job| job.input["speaker_id"] == first.to_string())
+            .unwrap();
+        assert_eq!(
+            request.input["forget_fence"],
+            broscribe_core::live_identity::forget_fence(&fx.lib, person.as_str()).unwrap()
+        );
+        ops::with_index(&fx.lib, |tx, idx| {
+            ops::forget_voice(tx, idx, person.as_str())
+        })
+        .unwrap();
+        crate::reprocess::reprocess(
+            &fx.env(),
+            &mut crate::testutil::models(),
+            &id,
+            Default::default(),
+        )
+        .unwrap();
+        let meeting = fx.lib.load_meeting(&id).unwrap();
+        let speaker = meeting.speaker(first).unwrap();
+        assert_eq!(speaker.named_person(), Some(&person));
+        assert!(speaker.centroid.is_some());
+        run_job(&fx, &request.id);
+        assert!(
+            fx.lib
+                .load_voiceprints(&person)
+                .unwrap()
+                .embeddings
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn reprocessing_a_forgotten_voice_does_not_authorize_merge_learning() {
         use broscribe_core::ops;
         let (fx, id, person) = three_turns_with_confirmed_first();
@@ -7628,7 +7679,13 @@ mod follow_up_tests {
     fn successive_merges_refresh_only_the_remaining_voice_unless_forgotten() {
         use crate::import::{ImportOptions, import_file};
         use broscribe_core::ops;
-        for (renew, forget) in [(false, false), (true, false), (true, true)] {
+        for (renew, refresh_first, forget) in [
+            (false, false, false),
+            (true, false, false),
+            (true, false, true),
+            (true, true, false),
+            (true, true, true),
+        ] {
             let fx = Fixture::new();
             let cache = fx._tmp.path().join("cache");
             let model = fx.config.profile.speaker_embedding.clone();
@@ -7674,6 +7731,25 @@ mod follow_up_tests {
             })
             .unwrap();
             for segment in [0, 2] {
+                if segment == 2 && refresh_first {
+                    // Finish the centroid refresh, leaving its confirmation queued.
+                    let queue = Queue::open(fx.lib.root()).unwrap();
+                    let parent = queue
+                        .list(CONFIRM_KIND)
+                        .unwrap()
+                        .into_iter()
+                        .find(|job| job.key.contains("/centroids/"))
+                        .unwrap();
+                    run_job(&fx, &parent.id);
+                    assert!(
+                        queue
+                            .list(CONFIRM_KIND)
+                            .unwrap()
+                            .iter()
+                            .any(|job| job.input["speaker_id"] == first.to_string()
+                                && job.state == JobState::Queued)
+                    );
+                }
                 ops::with_index(&fx.lib, |tx, idx| {
                     if segment == 2 && forget {
                         ops::forget_voice(tx, idx, person.id.as_str())?;
