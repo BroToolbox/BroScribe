@@ -6917,6 +6917,30 @@ mod follow_up_tests {
                 .1
                 .unwrap();
                 replay(&mut clear, 1);
+                // A separate decision in People must survive both the
+                // receipt and the worker scheduled by attribution replay.
+                clear.replay(&fx.lib, false).unwrap();
+                check(2);
+                let removed = fx
+                    .lib
+                    .load_voiceprints(&person.id)
+                    .unwrap()
+                    .embeddings
+                    .into_iter()
+                    .find(|p| p.source.line.as_ref() == Some(&lines[1]))
+                    .unwrap();
+                fx.lib
+                    .write(|tx| ops::remove_voice_sample(tx, &person.id, &removed.id))
+                    .unwrap();
+                clear.replay(&fx.lib, true).unwrap();
+                clear.replay(&fx.lib, false).unwrap();
+                check(1);
+                assert!(
+                    fx.lib
+                        .load_voiceprints(&person.id)
+                        .unwrap()
+                        .explicitly_removed(&removed)
+                );
                 continue;
             }
             let mut second = merge_next(0, ops::MergeKeep::First);

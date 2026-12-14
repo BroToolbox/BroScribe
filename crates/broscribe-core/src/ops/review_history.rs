@@ -673,6 +673,14 @@ impl ProfileChange {
                 keys.remove(key);
             }
         }
+        let from_edited_meeting = |sample: &Voiceprint| {
+            edit.merge.is_none()
+                && sample
+                    .source
+                    .meeting_id
+                    .as_ref()
+                    .is_some_and(|id| edit.meetings.contains_key(id))
+        };
         for (id, change) in &self.prints {
             let at = state
                 .prints
@@ -680,6 +688,19 @@ impl ProfileChange {
                 .iter()
                 .position(|print| &print.id == id);
             let mut value = at.map(|at| state.prints.embeddings[at].clone());
+            // A sample deleted independently in People is not pending.
+            // Merge and line replay respect that removal in both directions.
+            // Other edits must not take over a conflicting profile change.
+            if value.is_none()
+                && let Some(removed) = change.before.iter().chain(&change.after).find(|sample| {
+                    from_edited_meeting(sample) && state.prints.explicitly_removed(sample)
+                })
+            {
+                if edit.line_merge || removed.source.line.is_some() {
+                    continue;
+                }
+                return Err(changed());
+            }
             // After redoing an earlier merge, its confirmation may still be
             // queued or have a fresh timestamp. Only tolerate this for a
             // meeting whose edit passed preflight, or a manual removal with
@@ -688,12 +709,7 @@ impl ProfileChange {
                 && change.after.is_none()
                 && let Some(original) = &change.before
                 && let Some(key) = original.confirmation_key(&state.prints.person_id)
-                && ((edit.merge.is_none()
-                    && original
-                        .source
-                        .meeting_id
-                        .as_ref()
-                        .is_some_and(|id| edit.meetings.contains_key(id)))
+                && (from_edited_meeting(original)
                     || self
                         .removed_confirmations
                         .get(&key)
@@ -703,18 +719,6 @@ impl ProfileChange {
                     continue;
                 };
                 current.created_at = original.created_at;
-            }
-            // A moved range may keep its sample ID under a different speaker.
-            // Leave an independent removal in place in both directions.
-            if edit.line_merge
-                && value.is_none()
-                && change
-                    .before
-                    .iter()
-                    .chain(&change.after)
-                    .any(|sample| state.prints.explicitly_removed(sample))
-            {
-                continue;
             }
             change.replace(&mut value, redo, retry)?;
             match (at, value) {
@@ -1706,12 +1710,14 @@ impl ReviewEdit {
                     )?;
                     meeting.pending_confirmations.extend(requests);
                 } else {
+                    // Replaying attribution is not fresh permission to
+                    // recreate a sample independently removed in People.
                     super::attribution::queue_line_confirmations(
                         tx,
                         &meeting,
                         &self.model,
                         lines_to_confirm.into_iter(),
-                        !change.segments.is_empty(),
+                        true,
                     )?;
                 }
                 let revision = crate::publication::TranscriptRevision::capture(&meeting)?;
