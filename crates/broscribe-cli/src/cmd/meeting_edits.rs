@@ -58,6 +58,45 @@ pub(super) fn review_notes(
     })
 }
 
+/// `meeting notes <meeting> (--stdin | --clear) [--expect <revision>]`:
+/// Saved Notes never pass in argv and never go to a provider.
+pub(super) fn notes(
+    ctx: &mut Ctx<'_>,
+    meeting: &str,
+    from_stdin: bool,
+    expect: Option<&str>,
+) -> Result<()> {
+    let lib = ctx.library_existing(&ctx.config()?)?;
+    let id = meeting_id(meeting)?;
+    let body = if from_stdin {
+        let bytes = ctx.input_bytes("notes", ops::NOTES_BODY_MAX_BYTES as u64)?;
+        Some(
+            String::from_utf8(bytes)
+                .map_err(|_| Error::InvalidInput("Notes must be valid UTF-8.".into()))?,
+        )
+    } else {
+        None
+    };
+    let saved = ops::with_index(&lib, |tx, index| {
+        ops::set_meeting_notes(tx, index, &id, body.as_deref(), expect)
+    })?;
+    let set = saved.notes_body.is_some();
+    ctx.emit(
+        json!({
+            "meeting_id": id,
+            "notes_set": set,
+            "notes_revision": ops::notes_body_revision(&saved),
+        }),
+        |out| {
+            if set {
+                writeln!(out, "Saved the notes for {id}.")
+            } else {
+                writeln!(out, "Cleared the notes for {id}.")
+            }
+        },
+    )
+}
+
 pub(super) fn add_person(ctx: &mut Ctx<'_>, spec: NewPersonSpec) -> Result<()> {
     let lib = ctx.library_existing(&ctx.config()?)?;
     let person = ops::with_index(&lib, |tx, index| ops::add_person(tx, index, &spec))?;

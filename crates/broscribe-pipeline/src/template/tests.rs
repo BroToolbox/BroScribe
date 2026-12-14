@@ -213,6 +213,33 @@ fn a_template_runs_without_an_enrichment_and_is_stored_and_rendered() {
 }
 
 #[test]
+fn saved_notes_never_reach_the_provider_or_make_a_result_stale() {
+    const TOKEN: &str = "LOCAL-ONLY-SAVED-NOTES-TOKEN";
+    let fx = Fixture::new();
+    let id = add_meeting(&fx, Vec::new());
+    ops::with_index(&fx.lib, |tx, index| {
+        ops::set_meeting_notes(tx, index, &id, Some(&format!("{TOKEN} one")), None)
+    })
+    .unwrap();
+    let llm = FakeLlm::new("fake");
+    llm.push_reply(md("## Next steps\n- {{S2}} writes the release notes."));
+    let template = builtin(&fx, "meeting-notes");
+    run_template(&fx.env(), &[&llm], &id, &template, None, DEFAULT_TIMEOUT).unwrap();
+    assert!(!llm.prompts().is_empty());
+    assert!(llm.prompts().iter().all(|p| !p.contains(TOKEN)));
+
+    ops::with_index(&fx.lib, |tx, index| {
+        ops::set_meeting_notes(tx, index, &id, Some("changed afterwards"), None)
+    })
+    .unwrap();
+    let m = fx.lib.load_meeting(&id).unwrap();
+    assert!(!ops::template_is_stale(
+        &m,
+        m.template_result("meeting-notes").unwrap()
+    ));
+}
+
+#[test]
 fn per_run_instructions_join_the_template_and_are_validated() {
     let fx = Fixture::new();
     let id = add_meeting(&fx, Vec::new());

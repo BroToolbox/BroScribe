@@ -477,7 +477,7 @@ pub(super) fn show(ctx: &mut Ctx<'_>, meeting: &str) -> Result<()> {
     let review_notes: Vec<_> = ops::visible_review_notes(&m, &people)
         .map(|(_, note)| note)
         .collect();
-    let value = json!({
+    let mut value = json!({
         "id": m.id,
         "title": m.title,
         "source": m.source,
@@ -505,6 +505,10 @@ pub(super) fn show(ctx: &mut Ctx<'_>, meeting: &str) -> Result<()> {
         "enrichment": enrichment_view(&m),
         "path": dir,
     });
+    if let Some(body) = &m.notes_body {
+        value["notes_body"] = json!(body);
+        value["notes_revision"] = json!(ops::notes_body_revision(&m));
+    }
     ctx.emit(value, |out| {
         writeln!(
             out,
@@ -562,6 +566,12 @@ pub(super) fn show(ctx: &mut Ctx<'_>, meeting: &str) -> Result<()> {
             )?;
             if let Some(instructions) = &e.instructions {
                 writeln!(out, "summary instructions: {instructions}")?;
+            }
+        }
+        if let Some(body) = &m.notes_body {
+            writeln!(out, "notes:")?;
+            for line in body.lines() {
+                writeln!(out, "  {line}")?;
             }
         }
         writeln!(out, "speakers:")?;

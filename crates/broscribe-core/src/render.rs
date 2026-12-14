@@ -785,6 +785,11 @@ fn render_meeting_md_as(meeting: &Meeting, people: &PeopleLookup, pending: bool)
         }
         out.push('\n');
     }
+    if let Some(body) = &meeting.notes_body {
+        out.push_str("## Saved notes\n\n");
+        out.push_str(body);
+        out.push_str("\n\n");
+    }
     out.push_str("## Transcript\n\n");
     for turn in transcript_turns(meeting, &attribution, people) {
         out.push_str(&format!(
@@ -862,7 +867,6 @@ pub(crate) fn transcript_turns_as(
     let mut i = 0;
     while i < segments.len() {
         let (first, who) = segments[i];
-        let overlapping_speech = !first.speech_overlap.is_empty();
         let mut text = first.text.trim().to_owned();
         let mut end = first.end;
         let mut j = i + 1;
@@ -876,38 +880,54 @@ pub(crate) fn transcript_turns_as(
             end = end.max(segments[j].0.end);
             j += 1;
         }
-        let name = who
-            .line_person()
-            .and_then(|p| people.display_name(p))
-            .map_or_else(
-                || {
-                    if overlapping_speech {
-                        crate::transcript::OVERLAP_LABEL.to_owned()
-                    } else {
-                        speaker_label_as(meeting, first.speaker, people, style)
-                    }
-                },
-                |name| style.apply(name),
-            );
-        let speaker = shown(first);
-        let person_id = who.line_person().cloned().or_else(|| {
-            speaker
-                .and_then(|s| meeting.speaker(s))
-                .and_then(|s| s.named_person())
-                .cloned()
-        });
-        out.push(Turn {
-            start: first.start,
-            end,
-            speaker,
-            person_id,
-            overlapping_speech,
-            name,
-            text,
-        });
+        out.push(turn_for(meeting, first, who, people, style, text, end));
         i = j;
     }
     out
+}
+
+/// The turn `first` starts, with `text` and `end` covering its merged run.
+pub(crate) fn turn_for(
+    meeting: &Meeting,
+    first: &crate::schema::Segment,
+    who: &crate::ops::SegmentAttribution,
+    people: &PeopleLookup,
+    style: NameStyle,
+    text: String,
+    end: f64,
+) -> Turn {
+    let overlapping_speech = !first.speech_overlap.is_empty();
+    let name = who
+        .line_person()
+        .and_then(|p| people.display_name(p))
+        .map_or_else(
+            || {
+                if overlapping_speech {
+                    crate::transcript::OVERLAP_LABEL.to_owned()
+                } else {
+                    speaker_label_as(meeting, first.speaker, people, style)
+                }
+            },
+            |name| style.apply(name),
+        );
+    let speaker = first
+        .speaker
+        .map(|id| crate::ops::effective_speaker(meeting, id));
+    let person_id = who.line_person().cloned().or_else(|| {
+        speaker
+            .and_then(|s| meeting.speaker(s))
+            .and_then(|s| s.named_person())
+            .cloned()
+    });
+    Turn {
+        start: first.start,
+        end,
+        speaker,
+        person_id,
+        overlapping_speech,
+        name,
+        text,
+    }
 }
 
 /// A template result's Markdown with its placeholders resolved through the
