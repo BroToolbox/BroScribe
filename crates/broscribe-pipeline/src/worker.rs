@@ -8872,6 +8872,92 @@ mod follow_up_tests {
     }
 
     #[test]
+    fn undo_merge_after_rechecking_a_surviving_live_promotion() {
+        use crate::import::{ImportOptions, import_file};
+        use broscribe_core::ops;
+        let fx = Fixture::new();
+        let model = &fx.config.profile.speaker_embedding;
+        let wav = fx.wav("live-survivor.wav", &[(Some(0), 12.0)]);
+        let id = import_file(
+            &fx.env(),
+            &mut crate::testutil::models(),
+            &wav,
+            &ImportOptions::default(),
+        )
+        .unwrap()
+        .meeting_id;
+        let first = SpeakerId::new(1).unwrap();
+        let person = schema::Person::new(fx.lib.new_person_id(), "Synthetic Iris");
+        ops::with_index(&fx.lib, |tx, idx| {
+            tx.save_person(&person)?;
+            idx.upsert_person(tx, &person)?;
+            let mut meeting = tx.load_meeting(&id)?;
+            set_test_turns(&mut meeting, &[1, 1, 2, 1]);
+            mark_live_lines(&mut meeting, 0..2, &person.id);
+            mark_live_lines(&mut meeting, 3..4, &person.id);
+            ops::reconcile_live_speakers(tx.library(), &mut meeting, &fx.config.live)?;
+            ops::sync_live_promotions(tx, None, &meeting, model)?;
+            tx.save_meeting(&meeting)?;
+            idx.upsert_meeting(tx, &meeting)
+        })
+        .unwrap();
+        let cache = fx._tmp.path().join("cache");
+        let _ = super::tests::run(&fx, &cache);
+        let last_sample = || {
+            fx.lib
+                .load_voiceprints(&person.id)
+                .unwrap()
+                .embeddings
+                .iter()
+                .any(|vp| {
+                    vp.source.kind == VoiceprintKind::LiveConfirmation && vp.source.start >= 9.0
+                })
+        };
+        assert!(last_sample());
+        let promotion = || {
+            fx.lib
+                .load_meeting(&id)
+                .unwrap()
+                .speaker(first)
+                .unwrap()
+                .live_promotion
+                .clone()
+                .unwrap()
+        };
+        let original = promotion();
+        assert_eq!(original.decision_ids, [1, 2, 4]);
+        let mut edit = ops::with_index(&fx.lib, |tx, idx| {
+            let spec = ops::plan_line_merge(&tx.load_meeting(&id)?, &[2], ops::MergeKeep::First)?;
+            ops::record_review_edit(tx, idx, model, |tx, idx| {
+                ops::merge_transcript_lines(tx, idx, &id, &spec, model)
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap();
+        assert!(!last_sample());
+        let edited = promotion();
+        fx.lib
+            .write(|tx| {
+                let mut meeting = tx.load_meeting(&id)?;
+                ops::reconcile_live_speakers(tx.library(), &mut meeting, &fx.config.live)?;
+                tx.save_meeting(&meeting)
+            })
+            .unwrap();
+        let checked = promotion();
+        assert_eq!(checked.line_count, 2);
+        assert_eq!(checked.decision_ids, [1, 2]);
+        assert_eq!(checked.at, original.at);
+        edit.replay(&fx.lib, false).unwrap();
+        assert_eq!(promotion(), original);
+        assert!(last_sample());
+        edit.replay(&fx.lib, true).unwrap();
+        assert_eq!(promotion(), checked);
+        assert!(!last_sample());
+        assert_eq!(edited, checked);
+    }
+
+    #[test]
     fn pending_recording_time_name_survives_asr_realignment() {
         use crate::import::{ImportOptions, import_file};
         use crate::reprocess::{ReprocessOptions, reprocess};

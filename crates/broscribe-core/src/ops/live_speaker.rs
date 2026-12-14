@@ -10,7 +10,7 @@ use crate::queue::{self, CONFIRM_KIND, Queue, VECTORS_KIND};
 use crate::schema::{
     self, Assignment, Meeting, ProcessingStatus, Speaker, Suggestion, VoiceprintKind,
 };
-use crate::{Error, Library, MeetingId, PersonId, Result, WriteTx};
+use crate::{Error, Library, MeetingId, PersonId, Result, SpeakerId, WriteTx};
 
 /// Keep an explicit speaker edit across a split or renumbering even when
 /// the normal one-to-one confirmation mapping has no single successor.
@@ -91,23 +91,7 @@ pub fn reconcile_live_speakers(
         }
         let group: Vec<_> =
             group_of(meeting, id).map_or_else(|| vec![id], |group| group.speakers().collect());
-        let mut lines = Vec::new();
-        let mut most_on_one_speaker = 0;
-        for raw in &group {
-            let named: Vec<_> = evidence
-                .raw_lines(*raw)
-                .iter()
-                .filter(|line| {
-                    line.live_decision
-                        .and_then(|decision| records.get(&decision))
-                        .is_some_and(|record| {
-                            record.outcome == LiveOutcome::Applied && !record.user_override
-                        })
-                })
-                .collect();
-            most_on_one_speaker = most_on_one_speaker.max(named.len());
-            lines.extend(named);
-        }
+        let (lines, most_on_one_speaker) = supporting_lines(&evidence, &records, &group);
         if let Some(first) = lines.first() {
             let person = &first.person_id;
             let conflict = evidence.conflict(meeting, id, Some(person));
@@ -202,6 +186,29 @@ fn live_person(lib: &Library, person: &PersonId) -> Result<Option<schema::Person
     }
 }
 
+/// A group shares its live evidence, but at least one original speaker
+/// must independently meet the promotion threshold.
+fn supporting_lines<'a>(
+    evidence: &'a UserSpeakerEvidence,
+    records: &BTreeMap<u64, &live_identity::LiveAttribution>,
+    group: &[SpeakerId],
+) -> (Vec<&'a super::identity_conflict::NamedLine>, usize) {
+    let mut lines = Vec::new();
+    let mut most = 0;
+    for raw in group {
+        let start = lines.len();
+        lines.extend(evidence.raw_lines(*raw).iter().filter(|line| {
+            line.live_decision
+                .and_then(|decision| records.get(&decision))
+                .is_some_and(|record| {
+                    record.outcome == LiveOutcome::Applied && !record.user_override
+                })
+        }));
+        most = most.max(lines.len() - start);
+    }
+    (lines, most)
+}
+
 fn supporting_decisions(
     records: &BTreeMap<u64, &live_identity::LiveAttribution>,
     lines: &[&super::identity_conflict::NamedLine],
@@ -240,6 +247,17 @@ fn clear_name(speaker: &mut Speaker) {
 
 fn same_promotion(a: &LivePromotion, b: &LivePromotion) -> bool {
     a.at == b.at && a.person_id == b.person_id
+}
+
+/// A recording-time name can still be a suggestion below the threshold.
+pub(super) fn live_name(speaker: &Speaker) -> Option<&PersonId> {
+    if let Some(promotion) = &speaker.live_promotion {
+        return Some(&promotion.person_id);
+    }
+    if speaker.assignment == Assignment::Suggested && speaker.live_suggestion_lines.is_some() {
+        return speaker.suggestion.as_ref().map(|s| &s.person_id);
+    }
+    None
 }
 
 /// Queue the ordinary clean-sample job, fenced to this particular promotion.
@@ -443,34 +461,49 @@ pub(super) fn line_evidence_changed(
     meeting: &mut Meeting,
 ) -> Result<LineEvidenceChange> {
     let evidence = UserSpeakerEvidence::of(meeting);
+    let records = meeting
+        .live_attributions
+        .iter()
+        .map(|record| (record.decision, record))
+        .collect();
     let mut retracted = Vec::new();
-    for naming in live_identity::speaker_namings(meeting) {
-        if super::is_grouped_member(meeting, naming.speaker_id) {
+    for i in 0..meeting.speakers.len() {
+        let current = &meeting.speakers[i];
+        let Some(person) = live_name(current) else {
+            continue;
+        };
+        let id = current.id;
+        if super::is_grouped_member(meeting, id) {
             continue;
         }
-        let conflict = evidence.conflict(
-            meeting,
-            naming.speaker_id,
-            Some(&naming.promotion.person_id),
-        );
-        let live_count = |speaker| {
-            evidence
-                .raw_lines(speaker)
-                .iter()
-                .filter(|line| line.live_decision.is_some())
-                .count()
+        let conflict = evidence.conflict(meeting, id, Some(person));
+        let group: Vec<_> =
+            group_of(meeting, id).map_or_else(|| vec![id], |group| group.speakers().collect());
+        let (lines, most_on_one_speaker) = supporting_lines(&evidence, &records, &group);
+        let speaker = &mut meeting.speakers[i];
+        let Some(mut promotion) = speaker.live_promotion.take() else {
+            if lines.is_empty() || conflict.is_some() {
+                clear_name(speaker);
+            } else {
+                speaker.live_suggestion_lines = Some(lines.len());
+            }
+            continue;
         };
-        let most_on_one_speaker = group_of(meeting, naming.speaker_id)
-            .map(|group| group.speakers().map(live_count).max().unwrap_or_default())
-            .unwrap_or_else(|| live_count(naming.speaker_id));
-        if conflict.is_some() || most_on_one_speaker < naming.promotion.required_lines {
-            let speaker = meeting
-                .speaker_mut(naming.speaker_id)
-                .expect("existing speaker");
-            speaker.live_promotion = None;
+        if conflict.is_some() || most_on_one_speaker < promotion.required_lines {
             speaker.identity_conflict = conflict;
             clear_name(speaker);
-            retracted.push(naming);
+            retracted.push(LiveSpeakerNaming {
+                speaker_id: id,
+                promotion,
+            });
+        } else {
+            // Snapshot the remaining evidence before the edit captures its
+            // Undo receipt and binds learning to this speaker.
+            promotion.line_count = lines.len();
+            promotion.decision_ids = supporting_decisions(&records, &lines, &promotion.person_id)
+                .into_iter()
+                .collect();
+            speaker.live_promotion = Some(promotion);
         }
     }
     let changes = super::guard_automatic_names(meeting);

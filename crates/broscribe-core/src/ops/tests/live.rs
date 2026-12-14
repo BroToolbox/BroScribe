@@ -654,6 +654,44 @@ fn grouping_and_ungrouping_preserve_a_members_live_promotion_and_voiceprint() {
 }
 
 #[test]
+fn merging_away_the_only_live_suggestion_is_reversible_after_reevaluation() {
+    let mut m = speaker_lines(&[ANA]);
+    let mut other = spk(2, None);
+    other.track = "system".into();
+    m.speakers.push(other);
+    let mut second = seg(1, 2, 4.0, "Other voice");
+    second.track = "system".into();
+    m.segments.push(second);
+    let (_tmp, lib) = setup(live_people(), vec![m.clone()]);
+    reconcile_live_speakers(&lib, &mut m, &LiveConfig::default()).unwrap();
+    assert_eq!(m.speakers[0].live_suggestion_lines, Some(1));
+    let mut edit = with_index(&lib, |tx, index| {
+        save_and_index(tx, index, &mut m)?;
+        let spec = plan_line_merge(&m, &[0], MergeKeep::Second)?;
+        record_review_edit(tx, index, MODEL, |tx, index| {
+            merge_transcript_lines(tx, index, &m.id, &spec, MODEL)
+        })
+    })
+    .unwrap()
+    .1
+    .unwrap();
+    let mut merged = lib.load_meeting(&m.id).unwrap();
+    reconcile_live_speakers(&lib, &mut merged, &LiveConfig::default()).unwrap();
+    lib.write(|tx| tx.save_meeting(&merged)).unwrap();
+    edit.replay(&lib, false).unwrap();
+    assert_eq!(
+        lib.load_meeting(&m.id).unwrap().speakers[0].live_suggestion_lines,
+        Some(1)
+    );
+    edit.replay(&lib, true).unwrap();
+    assert!(
+        lib.load_meeting(&m.id).unwrap().speakers[0]
+            .suggestion
+            .is_none()
+    );
+}
+
+#[test]
 fn grouped_promotion_still_requires_enough_lines_on_one_raw_speaker() {
     let mut m = speaker_lines(&[ANA, ANA, ANA]);
     let mut member = spk(2, None);

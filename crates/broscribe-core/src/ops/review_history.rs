@@ -578,7 +578,7 @@ impl MeetingChange {
             let desired = preserve_explicit_edit(desired.clone());
             // A correction-only merge can retract a promotion without
             // moving any segments. Its line changes are checked below.
-            let restoring_live = desired.live_promotion.as_ref().map(|p| &p.person_id);
+            let restoring_live = super::live_speaker::live_name(&desired);
             let identity_ok = identity == expected
                 || (retry && identity == desired)
                 || ((allow_reidentify || restoring_live.is_some())
@@ -1692,7 +1692,7 @@ impl ReviewEdit {
                     || change
                         .speakers
                         .iter()
-                        .any(|s| s.sides(redo).1.live_promotion.is_some())
+                        .any(|s| super::live_speaker::live_name(s.sides(redo).1).is_some())
                 {
                     for orig_sp in &meeting.speakers {
                         if orig_sp.assignment != Assignment::Auto
@@ -1704,7 +1704,8 @@ impl ReviewEdit {
                             continue;
                         };
                         let restored = after_replay.speaker(orig_sp.id);
-                        let restores_live = restored.is_some_and(|s| s.live_promotion.is_some());
+                        let restores_live =
+                            restored.and_then(super::live_speaker::live_name).is_some();
                         let still_same_auto = restored.is_some_and(|s| {
                             s.assignment == Assignment::Auto
                                 && s.auto_source == Some(schema::AutoNameSource::Voice)
