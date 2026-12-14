@@ -689,17 +689,13 @@ impl ProfileChange {
                 .position(|print| &print.id == id);
             let mut value = at.map(|at| state.prints.embeddings[at].clone());
             // A sample deleted independently in People is not pending.
-            // Merge and line replay respect that removal in both directions.
-            // Other edits must not take over a conflicting profile change.
+            // Replaying the meeting edit must leave it absent in both directions.
             if value.is_none()
-                && let Some(removed) = change.before.iter().chain(&change.after).find(|sample| {
+                && change.before.iter().chain(&change.after).any(|sample| {
                     from_edited_meeting(sample) && state.prints.explicitly_removed(sample)
                 })
             {
-                if edit.line_merge || removed.source.line.is_some() {
-                    continue;
-                }
-                return Err(changed());
+                continue;
             }
             // After redoing an earlier merge, its confirmation may still be
             // queued or have a fresh timestamp. Only tolerate this for a
@@ -1723,7 +1719,7 @@ impl ReviewEdit {
                 let revision = crate::publication::TranscriptRevision::capture(&meeting)?;
                 let _ = super::withdraw_line_samples(tx, before, &meeting, Some(&revision))?;
             }
-            let mut centroid_request = None;
+            let mut dispatch_confirmations = self.line_merge;
             let audio_available = meeting
                 .recording
                 .as_ref()
@@ -1739,6 +1735,7 @@ impl ReviewEdit {
                         && sp.named_person() == Some(person)
                         && sp.live_promotion.as_ref().map(|promo| promo.at) == *promotion_at
                         && super::effective_speaker(&meeting, id) == id
+                        && meeting.segments.iter().any(|s| s.speaker == Some(id))
                     {
                         authorized_reconfirm.insert(id);
                         if sp.centroid.is_some()
@@ -1822,13 +1819,12 @@ impl ReviewEdit {
                         Error::Internal(format!("speaker centroids input: {error}"))
                     })?;
                     let key = format!("{}/centroids/{:032x}", meeting.id, rand::random::<u128>());
-                    if self.line_merge {
-                        let request = queue::ConfirmationRequest::new(tx, key, value, revision)
-                            .bind_merge(&meeting, input.speakers)?;
-                        meeting.pending_confirmations.push(request);
-                    } else {
-                        centroid_request = Some((key, value, revision));
-                    }
+                    // A replayed centroid can itself spawn a confirmation.
+                    // Keep the same removal and capacity rules on that job.
+                    let request = queue::ConfirmationRequest::new(tx, key, value, revision)
+                        .bind_merge(&meeting, input.speakers)?;
+                    meeting.pending_confirmations.push(request);
+                    dispatch_confirmations = true;
                 }
             }
             save_and_index(tx, index, &mut meeting)?;
@@ -1837,10 +1833,7 @@ impl ReviewEdit {
             {
                 followup_error.get_or_insert(error);
             }
-            if let Some((key, value, revision)) = centroid_request {
-                queue.enqueue_confirmation(tx, &key, value, &revision)?;
-            }
-            if self.line_merge
+            if dispatch_confirmations
                 && let Err(error) = queue::dispatch_confirmations(tx, &mut meeting)
             {
                 followup_error.get_or_insert(error);

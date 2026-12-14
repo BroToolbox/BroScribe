@@ -2422,17 +2422,24 @@ pub fn merge_transcript_lines(
         let Some(previous) = before_meeting.speaker(id) else {
             continue;
         };
+        if speaker_voice_is_forgotten(&lib, &before_meeting, previous, previous.centroid.is_some())?
+        {
+            continue;
+        }
         if !meeting
             .segments
             .iter()
             .any(|s| s.speaker == Some(id) && s.speech_overlap.is_empty())
-            || speaker_voice_is_forgotten(
-                &lib,
-                &before_meeting,
-                previous,
-                previous.centroid.is_some(),
-            )?
         {
+            // Moving the last turn invalidates any queued confirmation, even
+            // when no sample has been learned yet. Undo restores those turns.
+            if previous.assignment == Assignment::Confirmed
+                && let Some(pid) = previous.named_person()
+                && let Some(capture) = &mut tx.review_edit
+            {
+                let promotion = previous.live_promotion.as_ref().map(|promo| promo.at);
+                capture.merge_reconfirm.insert(id, (pid.clone(), promotion));
+            }
             continue;
         }
         if sp.centroid.is_none() {

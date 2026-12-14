@@ -6952,13 +6952,11 @@ mod follow_up_tests {
         }
     }
 
-    #[test]
-    fn chained_merge_replay_reissues_confirmation_for_the_restored_audio() {
+    fn three_turns_with_confirmed_first() -> (Fixture, MeetingId, PersonId) {
         use crate::import::{ImportOptions, import_file};
         use broscribe_core::ops;
 
         let fx = Fixture::new();
-        let cache = fx._tmp.path().join("cache");
         let model = fx.config.profile.speaker_embedding.clone();
         let wav = fx.wav(
             "redo-merge.wav",
@@ -6996,12 +6994,106 @@ mod follow_up_tests {
         })
         .unwrap()
         .person_id;
+        (fx, out.meeting_id, person)
+    }
+
+    #[test]
+    fn replay_unconfirm_preserves_a_sample_removed_in_people() {
+        use broscribe_core::ops;
+        let (fx, id, person) = three_turns_with_confirmed_first();
+        let model = &fx.config.profile.speaker_embedding;
+        let original = fx.lib.load_voiceprints(&person).unwrap().embeddings[0].clone();
+        let mut edit = ops::with_index(&fx.lib, |tx, idx| {
+            ops::record_review_edit(tx, idx, model, |tx, idx| {
+                ops::unconfirm_speaker(
+                    tx,
+                    idx,
+                    &id,
+                    SpeakerId::new(1).unwrap(),
+                    Some(person.as_str()),
+                    model,
+                    None,
+                )
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap();
+        edit.replay(&fx.lib, false).unwrap();
+        fx.lib
+            .write(|tx| ops::remove_voice_sample(tx, &person, &original.id))
+            .unwrap();
+        for redo in [true, false] {
+            edit.replay(&fx.lib, redo).unwrap();
+            let _ = super::tests::run(&fx, &fx._tmp.path().join("cache"));
+            let prints = fx.lib.load_voiceprints(&person).unwrap();
+            assert!(prints.explicitly_removed(&original));
+            assert!(prints.embeddings.is_empty());
+        }
+    }
+
+    #[test]
+    fn chained_merge_replay_restores_pending_work_for_an_emptied_speaker() {
+        use broscribe_core::ops;
+        let (fx, id, person) = three_turns_with_confirmed_first();
+        let model = &fx.config.profile.speaker_embedding;
+        let cache = fx._tmp.path().join("cache");
+        let original = fx.lib.load_voiceprints(&person).unwrap().embeddings[0].clone();
+        fx.lib
+            .write(|tx| ops::remove_voice_sample(tx, &person, &original.id))
+            .unwrap();
+        let merge = |keep| {
+            ops::with_index(&fx.lib, |tx, idx| {
+                let spec = ops::plan_line_merge(&tx.load_meeting(&id)?, &[0], keep)?;
+                ops::record_review_edit(tx, idx, model, |tx, idx| {
+                    ops::merge_transcript_lines(tx, idx, &id, &spec, model)
+                })
+            })
+            .unwrap()
+            .1
+            .unwrap()
+        };
+        let mut first = merge(ops::MergeKeep::First);
+        let mut second = merge(ops::MergeKeep::Second);
+        let _ = super::tests::run(&fx, &cache);
+        assert!(
+            fx.lib
+                .load_voiceprints(&person)
+                .unwrap()
+                .embeddings
+                .is_empty()
+        );
+        second.replay(&fx.lib, false).unwrap();
+        let _ = super::tests::run(&fx, &cache);
+        let prints = fx.lib.load_voiceprints(&person).unwrap();
+        assert!(prints.explicitly_removed(&original));
+        assert!(
+            prints.embeddings.iter().any(|vp| vp.source.end > 3.5),
+            "Undo refreshes AB"
+        );
+        first.replay(&fx.lib, false).unwrap();
+        let _ = super::tests::run(&fx, &cache);
+        assert!(
+            fx.lib
+                .load_voiceprints(&person)
+                .unwrap()
+                .embeddings
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn chained_merge_replay_reissues_confirmation_for_the_restored_audio() {
+        use broscribe_core::ops;
+        let (fx, id, person) = three_turns_with_confirmed_first();
+        let cache = fx._tmp.path().join("cache");
+        let model = fx.config.profile.speaker_embedding.clone();
         let original = fx.lib.load_voiceprints(&person).unwrap().embeddings[0]
             .id
             .clone();
         let merge_next = || {
             ops::with_index(&fx.lib, |tx, idx| {
-                let meeting = tx.load_meeting(&out.meeting_id)?;
+                let meeting = tx.load_meeting(&id)?;
                 let spec = ops::plan_line_merge(&meeting, &[0], ops::MergeKeep::First)?;
                 ops::record_review_edit(tx, idx, &model, |tx, idx| {
                     ops::merge_transcript_lines(tx, idx, &meeting.id, &spec, &model)
