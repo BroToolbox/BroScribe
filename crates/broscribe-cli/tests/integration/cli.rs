@@ -1097,13 +1097,14 @@ fn queue_work_runs_jobs_with_json_progress_and_status() {
         .profile
         .speaker_embedding;
     lib.write(|tx| {
-        queue.enqueue(
+        let meeting = tx.load_meeting(&MeetingId::parse(&id)?)?;
+        queue.enqueue_confirmation(
             tx,
-            "confirm-samples",
             &format!("{id}/S1/{person}/{model}"),
             serde_json::json!({
                 "meeting_id": id, "speaker_id": "S1", "person_id": person, "model": model,
             }),
+            &broscribe_core::publication::TranscriptRevision::capture(&meeting)?,
         )?;
         queue.enqueue(
             tx,
@@ -4647,13 +4648,13 @@ fn confirm_embedding_child_abort_never_partially_confirms() {
         .speaker_embedding;
     let job = lib
         .write(|tx| {
-            queue.enqueue(
+            queue.enqueue_confirmation(
                 tx,
-                "confirm-samples",
                 "aborting",
                 serde_json::json!({
                     "meeting_id": id, "speaker_id": "S1", "person_id": person, "model": model,
                 }),
+                &broscribe_core::publication::TranscriptRevision::capture(&meeting)?,
             )
         })
         .unwrap();

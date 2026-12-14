@@ -1290,7 +1290,10 @@ fn leased_job(
             Ok(Outcome::Done(message))
         }
         Err(e) => {
-            if e.code() == CENTROID_REVIEW_REQUIRED {
+            if matches!(
+                e.code(),
+                CENTROID_REVIEW_REQUIRED | PROMOTION_REVIEW_REQUIRED
+            ) {
                 let _ = lease.fail_terminal(env.lib, e.to_string());
             } else {
                 let _ = lease.fail(env.lib, e.to_string());
@@ -1690,6 +1693,8 @@ fn confirm_stale_reason_for(
 
 #[derive(Default, Deserialize)]
 struct ConfirmationPublication {
+    live_promotion_at: Option<chrono::DateTime<chrono::FixedOffset>>,
+    live_speaker_namespace: Option<String>,
     publication_revision: Option<TranscriptRevision>,
     search_confirmation: Option<String>,
     #[serde(default)]
@@ -1702,62 +1707,71 @@ struct ConfirmationPublication {
 }
 
 impl ConfirmationPublication {
-    fn still_authorized(
+    /// Check the same grant before decoding and again under the write lock.
+    /// The matching decision also determines which Undo owns the samples.
+    fn speaker_sample_kind(
         &self,
         lib: &Library,
         meeting: &Meeting,
         person: &PersonId,
         speaker: SpeakerId,
-    ) -> Result<bool> {
+    ) -> Result<Option<VoiceprintKind>> {
         // A legacy job without a fence cannot establish consent after a forget.
         let fence = self
             .forget_fence
             .as_deref()
             .unwrap_or(broscribe_core::live_identity::NEVER_FORGOTTEN);
         if broscribe_core::live_identity::forget_fence(lib, person.as_str())? != fence {
-            return Ok(false);
+            return Ok(None);
         }
         let Some(current) = meeting.speaker(speaker) else {
-            return Ok(false);
+            return Ok(None);
         };
         if current.assignment != Assignment::Confirmed || current.person_id.as_ref() != Some(person)
         {
-            return Ok(false);
+            return Ok(None);
         }
-        if self.merge_voice_fence.is_none()
-            && !broscribe_core::queue::matches_naming_revision(
-                meeting,
-                speaker,
-                self.naming_revision.as_deref(),
-            )?
-        {
-            return Ok(false);
+        if !self.matches_speech(meeting, speaker)? {
+            return Ok(None);
         }
-        self.matches_merge(meeting, speaker)
-    }
-
-    // Older centroid requests have no per-turn binding. A merge can free
-    // a speaker number for a later split in the same namespace.
-    fn matches_centroid(&self, meeting: &Meeting, speaker: SpeakerId) -> Result<bool> {
-        if let Some(fence) = &self.merge_voice_fence {
-            return fence.matches(meeting, speaker);
-        }
-        match &self.publication_revision {
-            Some(original) => original.matches(meeting),
-            None => Ok(false),
+        match (&current.live_promotion, self.live_promotion_at) {
+            (None, None) => Ok(Some(VoiceprintKind::Confirmation)),
+            (Some(promotion), Some(at))
+                if promotion.at == at
+                    && promotion.person_id == *person
+                    && self.live_speaker_namespace.as_deref()
+                        == Some(&meeting.speaker_namespace) =>
+            {
+                Ok(Some(VoiceprintKind::LiveConfirmation))
+            }
+            (Some(_), None) => Err(missing_promotion()),
+            _ => Ok(None),
         }
     }
 
-    fn matches_merge(&self, meeting: &Meeting, speaker: SpeakerId) -> Result<bool> {
+    // Older requests have no per-turn binding. They cannot acquire a
+    // different speaker's audio just because the speaker number still fits.
+    fn matches_speech(&self, meeting: &Meeting, speaker: SpeakerId) -> Result<bool> {
         if let Some(fence) = &self.merge_voice_fence {
             return fence.matches(meeting, speaker);
         }
-        if self.preserve_existing_samples
-            && let Some(revision) = &self.publication_revision
-        {
-            return revision.matches(meeting);
+        if !broscribe_core::queue::matches_naming_revision(
+            meeting,
+            speaker,
+            self.naming_revision.as_deref(),
+        )? {
+            return Ok(false);
         }
-        Ok(true)
+        if self.naming_revision.is_some() {
+            return Ok(true);
+        }
+        let Some(original) = &self.publication_revision else {
+            return Ok(false);
+        };
+        match original.retention_target() {
+            Some(target) => target.matches(meeting),
+            None => original.matches(meeting),
+        }
     }
 
     /// A spelling edit changes the fingerprint, not the original attribution.
@@ -1819,7 +1833,6 @@ fn confirm_job(
         return confirm_lines_job(env, provider, lease, job, data_dir, emit, &publication);
     }
     let inp = ConfirmInput::from_json(job)?;
-    let live: LiveConfirmationFence = input(job)?;
     // The active model as configured now, not when the worker started.
     let active = broscribe_core::config::Config::load_effective(data_dir)?
         .0
@@ -1837,11 +1850,12 @@ fn confirm_job(
     // The speaker IDs the samples are taken under; read before sampling, so
     // a reanalysis that lands meanwhile shows as a different namespace.
     let meeting = env.lib.load_meeting(&inp.meeting_id)?;
-    if !live.matches(&meeting, inp.speaker_id)
-        || !publication.still_authorized(env.lib, &meeting, &inp.person_id, inp.speaker_id)?
+    if publication
+        .speaker_sample_kind(env.lib, &meeting, &inp.person_id, inp.speaker_id)?
+        .is_none()
     {
         lease.commit(env.lib, JobState::Done, |_, _| Ok(()))?;
-        return Ok(("skipped: the recording-time name changed".into(), None));
+        return Ok(("skipped: the speaker or recording changed".into(), None));
     }
     emit(&WorkerEvent::job(
         WorkerEventKind::Progress,
@@ -1877,7 +1891,6 @@ fn confirm_job(
             &active,
             &meeting.speaker_namespace,
             &samples,
-            &live,
             &publication,
         )
     })
@@ -2089,7 +2102,7 @@ fn confirm_centroids_job(
             continue;
         };
         if sp.centroid.is_some()
-            || !publication.matches_centroid(&snapshot, id)?
+            || !publication.matches_speech(&snapshot, id)?
             || centroid_speaker_forgotten(env.lib, &inp, &snapshot, id)?
         {
             continue;
@@ -2175,6 +2188,14 @@ fn confirm_centroids_job(
 }
 
 const CENTROID_REVIEW_REQUIRED: &str = "centroid_review_required";
+const PROMOTION_REVIEW_REQUIRED: &str = "promotion_review_required";
+
+fn missing_promotion() -> Error {
+    Error::Service {
+        code: PROMOTION_REVIEW_REQUIRED,
+        message: "This older voice request cannot verify the recording-time name. Confirm the speaker again to learn from this recording.".into(),
+    }
+}
 
 fn commit_speaker_centroids(
     tx: &mut broscribe_core::WriteTx<'_>,
@@ -2199,7 +2220,7 @@ fn commit_speaker_centroids(
     let lib = tx.library().clone();
     let mut updates = Vec::new();
     for (id, c) in centroids {
-        if !publication.matches_centroid(&meeting, *id)?
+        if !publication.matches_speech(&meeting, *id)?
             || centroid_speaker_forgotten(&lib, inp, &meeting, *id)?
         {
             continue;
@@ -2223,7 +2244,7 @@ fn commit_speaker_centroids(
         if publication.merge_voice_fence.is_none() {
             for &id in &inp.speakers {
                 if meeting.speaker(id).is_some_and(|s| s.centroid.is_none())
-                    && !publication.matches_centroid(&meeting, id)?
+                    && !publication.matches_speech(&meeting, id)?
                     && !centroid_speaker_forgotten(&lib, inp, &meeting, id)?
                     && !speaker_centroid_turns(&meeting, id).is_empty()
                 {
@@ -2249,6 +2270,7 @@ fn commit_speaker_centroids(
     if let Some(approval) = &publication.search_confirmation {
         tx.bind_learning_search(approval);
     }
+    let mut missing_live_proof = false;
     // Publish the clean centroid and its deferred confirmation together.
     if !inp.reconfirm_speakers.is_empty() {
         for &(sp_id, _) in &updates {
@@ -2280,6 +2302,7 @@ fn commit_speaker_centroids(
                 payload["live_promotion_at"] = serde_json::json!(promo_at);
                 payload["live_speaker_namespace"] = serde_json::json!(meeting.speaker_namespace);
             } else if sp.live_promotion.is_some() {
+                missing_live_proof = true;
                 continue;
             }
             let key = format!("{}/reconfirm/{parent}/{sp_id}", meeting.id);
@@ -2304,6 +2327,11 @@ fn commit_speaker_centroids(
     let mut index = Index::open(tx.root())?;
     index.upsert_meeting(tx, &meeting)?;
     broscribe_core::queue::dispatch_confirmations(tx, &mut meeting)?;
+    // Keep clean centroids and other speakers' work. A retry cannot
+    // recover a promotion timestamp that the split never recorded.
+    if missing_live_proof {
+        return Err(missing_promotion());
+    }
     Ok((format!("{updated} speaker centroids refreshed"), None))
 }
 
@@ -2366,32 +2394,6 @@ fn commit_line_confirmation(
     )
 }
 
-#[derive(Default, Deserialize)]
-struct LiveConfirmationFence {
-    live_promotion_at: Option<chrono::DateTime<chrono::FixedOffset>>,
-    live_speaker_namespace: Option<String>,
-}
-
-impl LiveConfirmationFence {
-    fn matches(&self, meeting: &broscribe_core::schema::Meeting, speaker: SpeakerId) -> bool {
-        self.live_promotion_at.is_none_or(|at| {
-            self.live_speaker_namespace.as_deref() == Some(&meeting.speaker_namespace)
-                && meeting
-                    .speaker(speaker)
-                    .and_then(|s| s.live_promotion.as_ref())
-                    .is_some_and(|promotion| promotion.at == at)
-        })
-    }
-
-    fn kind(&self) -> VoiceprintKind {
-        if self.live_promotion_at.is_some() {
-            VoiceprintKind::LiveConfirmation
-        } else {
-            VoiceprintKind::Confirmation
-        }
-    }
-}
-
 /// Inside the commit: revalidates, replaces the centroid voiceprint naming
 /// added for this meeting with one confirmed voiceprint per sample (the IDs
 /// `speakers name` gives them), caps the person's samples and updates the
@@ -2404,7 +2406,6 @@ fn commit_confirmation(
     active_model: &str,
     namespace: &str,
     samples: &[ConfirmationSample],
-    live: &LiveConfirmationFence,
     publication: &ConfirmationPublication,
 ) -> Result<(String, Option<RetentionTarget>)> {
     let lib = tx.library().clone();
@@ -2423,11 +2424,11 @@ fn commit_confirmation(
             None,
         ));
     }
-    if !live.matches(&meeting, inp.speaker_id)
-        || !publication.still_authorized(&lib, &meeting, &inp.person_id, inp.speaker_id)?
-    {
-        return Ok(("skipped: the recording-time name changed".into(), None));
-    }
+    let Some(kind) =
+        publication.speaker_sample_kind(&lib, &meeting, &inp.person_id, inp.speaker_id)?
+    else {
+        return Ok(("skipped: the speaker or recording changed".into(), None));
+    };
     if samples.is_empty() {
         return Ok((
             "no audio to sample: the centroid voiceprint stays".into(),
@@ -2462,7 +2463,7 @@ fn commit_confirmation(
                 inp.speaker_id,
                 namespace,
                 s,
-                live.kind(),
+                kind,
             )
         })
         .collect();
@@ -2473,7 +2474,7 @@ fn commit_confirmation(
     let mut vps = lib.load_voiceprints(&inp.person_id)?;
     let before = vps.clone();
     if !publication.preserve_existing_samples
-        && live.kind() == VoiceprintKind::Confirmation
+        && kind == VoiceprintKind::Confirmation
         && let Some(centroid) =
             broscribe_core::ops::confirmation_centroid(&meeting, inp.speaker_id, &inp.person_id)?
         && centroid.model == inp.model
@@ -2837,6 +2838,16 @@ mod tests {
         assert_eq!(line, r#"{"event":"idle"}"#);
     }
 
+    fn queue_name(tx: &mut broscribe_core::WriteTx<'_>, confirm: &ConfirmInput) -> Result<JobId> {
+        let revision = TranscriptRevision::capture(&tx.load_meeting(&confirm.meeting_id)?)?;
+        Queue::open(tx.root())?.enqueue_confirmation(
+            tx,
+            &confirm.key(),
+            confirm.to_json(),
+            &revision,
+        )
+    }
+
     #[test]
     fn playback_cache_and_confirm_samples_run_and_are_removed() {
         let fx = Fixture::new();
@@ -2868,7 +2879,7 @@ mod tests {
         let queue = Queue::open(fx.lib.root()).unwrap();
         fx.lib
             .write(|tx| {
-                queue.enqueue(tx, CONFIRM_KIND, &confirm.key(), confirm.to_json())?;
+                queue_name(tx, &confirm)?;
                 queue.enqueue(
                     tx,
                     PLAYBACK_KIND,
@@ -2917,9 +2928,7 @@ mod tests {
         assert!(from_meeting[0].source.end > from_meeting[0].source.start + 1.5);
 
         // Running the same job again changes nothing (deterministic IDs).
-        fx.lib
-            .write(|tx| queue.enqueue(tx, CONFIRM_KIND, &confirm.key(), confirm.to_json()))
-            .unwrap();
+        fx.lib.write(|tx| queue_name(tx, &confirm)).unwrap();
         run(&fx, &cache);
         assert_eq!(fx.lib.load_voiceprints(&named.person_id).unwrap(), vps);
     }
@@ -3501,19 +3510,19 @@ endpoint = "embeddings"
                 tx.save_meeting(&meeting)
             })
             .unwrap();
+        let publication = ConfirmationPublication {
+            publication_revision: Some(
+                TranscriptRevision::capture(&fx.lib.load_meeting(&out.meeting_id).unwrap())
+                    .unwrap()
+                    .search_only(),
+            ),
+            ..Default::default()
+        };
         let before = fx.lib.load_voiceprints(&named.person_id).unwrap();
         let (message, target) = fx
             .lib
             .write(|tx| {
-                commit_confirmation(
-                    tx,
-                    &confirm,
-                    &model,
-                    &sampled_under,
-                    &samples,
-                    &LiveConfirmationFence::default(),
-                    &ConfirmationPublication::default(),
-                )
+                commit_confirmation(tx, &confirm, &model, &sampled_under, &samples, &publication)
             })
             .unwrap();
         assert!(message.starts_with("skipped"), "{message}");
@@ -3524,15 +3533,7 @@ endpoint = "embeddings"
         let (message, target) = fx
             .lib
             .write(|tx| {
-                commit_confirmation(
-                    tx,
-                    &confirm,
-                    &model,
-                    reanalysed,
-                    &samples,
-                    &LiveConfirmationFence::default(),
-                    &ConfirmationPublication::default(),
-                )
+                commit_confirmation(tx, &confirm, &model, reanalysed, &samples, &publication)
             })
             .unwrap();
         assert!(message.ends_with("voice samples confirmed"), "{message}");
@@ -3588,10 +3589,7 @@ endpoint = "embeddings"
             person_id: named.person_id.clone(),
             model: "another-embedder".into(),
         };
-        let queue = Queue::open(fx.lib.root()).unwrap();
-        fx.lib
-            .write(|tx| queue.enqueue(tx, CONFIRM_KIND, &confirm.key(), confirm.to_json()))
-            .unwrap();
+        fx.lib.write(|tx| queue_name(tx, &confirm)).unwrap();
         let (summary, events) = run(&fx, &fx._tmp.path().join("cache"));
         // The old model's reevaluation ends, the new samples request one
         // for the new model.
@@ -4369,10 +4367,13 @@ endpoint = "embeddings"
         let job = fx
             .lib
             .write(|tx| {
-                if legacy {
-                    return queue.enqueue(tx, CONFIRM_KIND, &input.key(), input.to_json());
-                }
                 let revision = TranscriptRevision::capture(&tx.load_meeting(&out.meeting_id)?)?;
+                if legacy {
+                    // Pre-assignment jobs carry the transcript but cannot authorize retention.
+                    let mut payload = input.to_json();
+                    payload["publication_revision"] = serde_json::json!(revision.search_only());
+                    return queue.enqueue(tx, CONFIRM_KIND, &input.key(), payload);
+                }
                 queue.enqueue_confirmation(tx, &input.key(), input.to_json(), &revision)
             })
             .unwrap();
@@ -4441,6 +4442,7 @@ endpoint = "embeddings"
             );
             return;
         }
+        assert_eq!(completion.as_deref(), Some("1 voice samples confirmed"));
         let prints = fx.lib.load_voiceprints(&named.person_id).unwrap();
         assert!(
             prints
@@ -6762,21 +6764,31 @@ mod follow_up_tests {
                 tx.save_meeting(&m)
             })
             .unwrap();
-        let (msg, _) = fx
-            .lib
-            .write(|tx| {
-                commit_confirmation(
-                    tx,
-                    &confirm,
-                    &model,
-                    &ns,
-                    &pre_split_samples,
-                    &LiveConfirmationFence::default(),
-                    &ConfirmationPublication::default(),
-                )
-            })
-            .unwrap();
-        assert_eq!(msg, "no eligible audio to sample");
+        let commit = |publication_revision| {
+            fx.lib
+                .write(|tx| {
+                    commit_confirmation(
+                        tx,
+                        &confirm,
+                        &model,
+                        &ns,
+                        &pre_split_samples,
+                        &ConfirmationPublication {
+                            publication_revision,
+                            ..Default::default()
+                        },
+                    )
+                })
+                .unwrap()
+                .0
+        };
+        let original = TranscriptRevision::capture(&before_split).unwrap();
+        assert!(commit(None).starts_with("skipped"));
+        assert!(commit(Some(original)).starts_with("skipped"));
+        // Even a current revision cannot authorize the old combined audio.
+        let current =
+            TranscriptRevision::capture(&fx.lib.load_meeting(&out.meeting_id).unwrap()).unwrap();
+        assert_eq!(commit(Some(current)), "no eligible audio to sample");
         // Restore centroid to None, then run forget-voice for Ana BEFORE queue work runs.
         fx.lib
             .write(|tx| {
@@ -7143,6 +7155,39 @@ mod follow_up_tests {
             assert!(prints.embeddings.is_empty());
             assert!(!kept.exists());
         }
+    }
+
+    #[test]
+    fn legacy_centroid_without_promotion_time_keeps_the_centroid_and_requests_review() {
+        use broscribe_core::{live_identity, ops};
+        let (fx, id, person) = three_turns_with_confirmed_first();
+        let speaker = SpeakerId::new(2).unwrap();
+        let queue = Queue::open(fx.lib.root()).unwrap();
+        let job = fx.lib.write(|tx| {
+            let mut meeting = tx.load_meeting(&id)?;
+            set_test_turns(&mut meeting, &[1, 2, 2]);
+            mark_live_lines(&mut meeting, 1..3, &person);
+            ops::reconcile_live_speakers(tx.library(), &mut meeting, &fx.config.live)?;
+            assert!(meeting.speaker(speaker).unwrap().live_promotion.is_some());
+            tx.save_meeting(&meeting)?;
+            let input = serde_json::json!({
+                "meeting_id": id, "model": fx.config.profile.speaker_embedding,
+                "speaker_namespace": meeting.speaker_namespace, "speakers": [speaker],
+                "reconfirm_speakers": { (speaker.to_string()): [person, live_identity::NEVER_FORGOTTEN] },
+                "publication_revision": TranscriptRevision::capture(&meeting)?,
+            });
+            queue.enqueue(tx, CONFIRM_KIND, &format!("{id}/centroids/legacy"), input)
+        }).unwrap();
+        let before = fx.lib.load_voiceprints(&person).unwrap();
+        run_job(&fx, &job);
+        let job = queue.get(&job).unwrap();
+        assert_eq!(job.state, JobState::Failed);
+        assert!(!job.claimable_state());
+        let meeting = fx.lib.load_meeting(&id).unwrap();
+        assert!(meeting.speaker(speaker).unwrap().centroid.is_some());
+        assert!(meeting.pending_confirmations.is_empty());
+        assert_eq!(queue.list(CONFIRM_KIND).unwrap().len(), 1);
+        assert_eq!(fx.lib.load_voiceprints(&person).unwrap(), before);
     }
 
     #[test]
@@ -10840,6 +10885,19 @@ mod follow_up_tests {
                 .unwrap();
             }
             let before_merge = fx.lib.load_meeting(&out.meeting_id).unwrap();
+            // A split queued by the previous version carried a publication
+            // revision, but no timestamp for the recording-time name.
+            let legacy = |meeting: &Meeting| {
+                let input = serde_json::json!({
+                    "meeting_id": meeting.id, "speaker_id": s1, "person_id": profile.id,
+                    "model": model, "publication_revision": TranscriptRevision::capture(meeting).unwrap(),
+                });
+                let key = ops::reconfirm_job_key(&meeting.id, s1, &profile.id, &model);
+                fx.lib
+                    .write(|tx| Queue::open(tx.root())?.enqueue(tx, CONFIRM_KIND, &key, input))
+                    .unwrap()
+            };
+            let old_job = (!clear_centroid_for_deferred_path).then(|| legacy(&before_merge));
             let spec = ops::plan_line_merge(&before_merge, &[0], ops::MergeKeep::First).unwrap();
             ops::with_index(&fx.lib, |tx, idx| {
                 ops::merge_transcript_lines(
@@ -10853,7 +10911,25 @@ mod follow_up_tests {
             })
             .unwrap();
 
-            if clear_centroid_for_deferred_path {
+            if let Some(job) = old_job {
+                // Neither the old revision nor an unchanged revision can
+                // turn a live promotion into a manual confirmation.
+                let before = fx.lib.load_voiceprints(&profile.id).unwrap();
+                let (stale, _) = run_job(&fx, &job);
+                assert_eq!(stale.done, 1);
+                assert_eq!(fx.lib.load_voiceprints(&profile.id).unwrap(), before);
+                let current = legacy(&fx.lib.load_meeting(&out.meeting_id).unwrap());
+                let (unproven, _) = run_job(&fx, &current);
+                assert_eq!(unproven.failed, 1);
+                assert!(
+                    !Queue::open(fx.lib.root())
+                        .unwrap()
+                        .get(&current)
+                        .unwrap()
+                        .claimable_state()
+                );
+                assert_eq!(fx.lib.load_voiceprints(&profile.id).unwrap(), before);
+            } else {
                 let queue = Queue::open(fx.lib.root()).unwrap();
                 let parent = queue
                     .list(CONFIRM_KIND)
