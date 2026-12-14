@@ -1213,12 +1213,6 @@ pub fn split_transcript_line(
         }
     };
 
-    // Moving speech to an existing speaker does not renew a forgotten voice.
-    let target_forgotten = match before_meeting.speaker(target_speaker_id) {
-        Some(sp) => speaker_voice_is_forgotten(&lib, &before_meeting, sp, sp.centroid.is_some())?,
-        None => false,
-    };
-
     // Perform pure split calculation before preflighting people/writes.
     let next_seg_id = meeting
         .segments
@@ -1292,6 +1286,14 @@ pub fn split_transcript_line(
     if let Some(shown) = orig_shown {
         candidate_speakers.insert(shown);
     }
+    let forgotten = forgotten_speakers(
+        &lib,
+        &before_meeting,
+        candidate_speakers
+            .iter()
+            .copied()
+            .chain([target_speaker_id]),
+    )?;
     for &sp in &candidate_speakers {
         if let Some(person) = meeting.speaker(sp).and_then(Speaker::named_person) {
             people_to_check.insert(person.clone());
@@ -1409,7 +1411,7 @@ pub fn split_transcript_line(
         combined.extend(carved_clean);
         target_sp.clean_speech = merge_ranges(combined);
         target_sp.talk_s += gained_talk_s;
-        if target_sp.centroid.is_none() && !target_forgotten {
+        if target_sp.centroid.is_none() {
             speakers_to_reembed.insert(target_speaker_id);
         }
     }
@@ -1509,13 +1511,16 @@ pub fn split_transcript_line(
 
     // If an existing confirmed target speaker gained new clean speech, refresh
     // its confirmation samples so it can learn from the newly assigned audio too.
-    if !target_forgotten
+    if !speaker_created
         && let Some(target_sp) = meeting.speaker(target_speaker_id)
         && target_sp.assignment == Assignment::Confirmed
         && let Some(pid) = target_sp.named_person()
     {
         reconfirm_speakers.insert((target_speaker_id, pid.clone()));
     }
+
+    speakers_to_reembed.retain(|id| !forgotten.contains(id));
+    reconfirm_speakers.retain(|(id, _)| !forgotten.contains(id));
 
     // Mark generated content stale and save meeting + SQLite index.
     meeting.set_generated_stale();
@@ -1908,29 +1913,43 @@ fn max_referenced_speaker_number(meeting: &Meeting) -> u32 {
     max
 }
 
-/// A forget can remove the name too. Only renewed evidence for this
-/// speaker can authorize learning again, even under a different person ID.
+/// Check before any samples are withdrawn. A reanalysis can regenerate a
+/// centroid, but only confirmed samples or their authorized replacement
+/// request can renew learning after a forget.
+fn forgotten_speakers(
+    lib: &Library,
+    meeting: &Meeting,
+    speakers: impl IntoIterator<Item = SpeakerId>,
+) -> Result<BTreeSet<SpeakerId>> {
+    let mut forgotten = BTreeSet::new();
+    for id in speakers {
+        if let Some(sp) = meeting.speaker(id)
+            && speaker_voice_is_forgotten(lib, meeting, sp)?
+        {
+            forgotten.insert(id);
+        }
+    }
+    Ok(forgotten)
+}
+
 pub(crate) fn speaker_voice_is_forgotten(
     lib: &Library,
     meeting: &Meeting,
     sp: &Speaker,
-    had_voice_before: bool,
 ) -> Result<bool> {
     let forgotten_here = meeting.speaker_forget_revisions.contains_key(&sp.id);
     let Some(pid) = sp.named_person() else {
         return Ok(forgotten_here);
     };
     let fence = live_identity::forget_fence(lib, pid.as_str())?;
-    if had_voice_before || (!forgotten_here && fence == live_identity::NEVER_FORGOTTEN) {
+    if !forgotten_here && fence == live_identity::NEVER_FORGOTTEN {
         return Ok(false);
     }
     let prints = lib.load_voiceprints(pid)?;
     validate_voiceprints_owner(pid, &prints)?;
-    if prints
-        .embeddings
-        .iter()
-        .any(|vp| sample_of_speaker(vp, meeting, sp.id, None))
-    {
+    if prints.embeddings.iter().any(|vp| {
+        vp.strength == schema::Strength::Confirmed && sample_of_speaker(vp, meeting, sp.id, None)
+    }) {
         return Ok(false);
     }
     // A previous merge may have withdrawn all the renewed evidence while
@@ -2261,7 +2280,7 @@ pub fn merge_transcript_lines(
     let mut people_to_check: BTreeSet<PersonId> = BTreeSet::new();
     let mut candidate_speakers: BTreeSet<SpeakerId> = removed_by_speaker.keys().copied().collect();
     candidate_speakers.insert(moved_shown);
-    for sp in candidate_speakers
+    let affected: BTreeSet<_> = candidate_speakers
         .iter()
         .copied()
         .chain(std::iter::once(kept_shown))
@@ -2270,7 +2289,9 @@ pub fn merge_transcript_lines(
                 .iter()
                 .filter_map(|&idx| meeting.segments[idx].speaker),
         )
-    {
+        .collect();
+    let forgotten = forgotten_speakers(&lib, &before_meeting, affected.iter().copied())?;
+    for sp in affected {
         if let Some(person) = meeting.speaker(sp).and_then(Speaker::named_person) {
             people_to_check.insert(person.clone());
         }
@@ -2331,20 +2352,12 @@ pub fn merge_transcript_lines(
             }
         }
     }
-    let kept_had_centroid = before_meeting
-        .speaker(kept_shown)
-        .is_some_and(|s| s.centroid.is_some());
-    let kept_voice_forgotten = before_meeting
-        .speaker(kept_shown)
-        .map(|s| speaker_voice_is_forgotten(&lib, &before_meeting, s, kept_had_centroid))
-        .transpose()?
-        .unwrap_or(false);
     if let Some(kept) = meeting.speaker_mut(kept_shown) {
         let mut combined = std::mem::take(&mut kept.clean_speech);
         combined.extend(carved_clean);
         kept.clean_speech = merge_ranges(combined);
         kept.talk_s += gained_talk_s;
-        if !reassigned.is_empty() && kept.centroid.is_none() && !kept_voice_forgotten {
+        if !reassigned.is_empty() && kept.centroid.is_none() {
             speakers_to_reembed.insert(kept_shown);
         }
     }
@@ -2444,8 +2457,7 @@ pub fn merge_transcript_lines(
         let Some(previous) = before_meeting.speaker(id) else {
             continue;
         };
-        if speaker_voice_is_forgotten(&lib, &before_meeting, previous, previous.centroid.is_some())?
-        {
+        if forgotten.contains(&id) {
             continue;
         }
         if !meeting
@@ -2529,7 +2541,6 @@ pub fn merge_transcript_lines(
     }
     // A confirmed kept speaker learns from the newly joined clean audio unless its voice was forgotten.
     if !reassigned.is_empty()
-        && !kept_voice_forgotten
         && let Some(kept) = meeting.speaker(kept_shown)
         && kept.assignment == Assignment::Confirmed
         && let Some(pid) = kept.named_person()
@@ -2537,6 +2548,8 @@ pub fn merge_transcript_lines(
         reconfirm_speakers.insert((kept_shown, pid.clone()));
     }
 
+    speakers_to_reembed.retain(|id| !forgotten.contains(id));
+    reconfirm_speakers.retain(|(id, _)| !forgotten.contains(id));
     meeting.set_generated_stale();
     let mut requests = Vec::new();
     let audio_available = meeting
@@ -4630,6 +4643,26 @@ mod tests {
         assert_eq!(lib.load_voiceprints(&ana.id).unwrap().embeddings.len(), 2);
         assert_eq!(evidence(&lib.load_meeting(&m.id).unwrap()), evidence(&m));
         edit.replay(&lib, true).unwrap();
+        assert!(lib.load_voiceprints(&ana.id).unwrap().embeddings.is_empty());
+
+        // A separate correction must not be contradicted by a restored sample.
+        let line = segment_fingerprint(&merged.segments[0]);
+        let corrected = super::super::with_index(&lib, |tx, idx| {
+            super::super::set_utterance_people(
+                tx,
+                idx,
+                &m.id,
+                &[line],
+                Some("Synthetic Bo"),
+                "nemo-titanet-large",
+            )
+        })
+        .unwrap();
+        assert_eq!(
+            edit.replay(&lib, false).unwrap_err().code(),
+            "identity_edit_changed"
+        );
+        assert_eq!(lib.load_meeting(&m.id).unwrap(), corrected);
         assert!(lib.load_voiceprints(&ana.id).unwrap().embeddings.is_empty());
     }
 

@@ -1566,6 +1566,22 @@ impl ReviewEdit {
                 );
             }
             change.apply(&mut profile, redo, self)?;
+            // The original merge may not have changed any line names. Check
+            // samples the receipt would put back against later corrections
+            // before writing any profile or meeting.
+            if self.line_merge && !change.prints.is_empty() {
+                for meeting in meetings.values().filter(|m| !m.utterance_people.is_empty()) {
+                    let evidence = UserSpeakerEvidence::of(meeting);
+                    if profile.prints.embeddings.iter().any(|print| {
+                        print.source.meeting_id.as_ref() == Some(&meeting.id)
+                            && print.source.line.is_none()
+                            && change.prints.contains_key(&print.id)
+                            && !evidence.allows_voiceprint(meeting, print, id)
+                    }) {
+                        return Err(changed());
+                    }
+                }
+            }
             if self.line_merge && !redo && !change.prints.is_empty() {
                 self.restore_merge_capacity(
                     change,
@@ -1806,14 +1822,11 @@ impl ReviewEdit {
                     // Replay can withdraw the only sample and clear the centroid
                     // together. Use the same evidence as the forward edit, after
                     // checking that no subsequent forget changed the receipt.
-                    let renewed = authorized_reconfirm.contains(&id)
-                        || originals[&meeting.id].speaker(id).is_some_and(|prior| {
-                            prior.centroid.is_some() && prior.named_person() == sp.named_person()
-                        });
                     if sp.centroid.is_some()
-                        || super::transcript_edits::speaker_voice_is_forgotten(
-                            &lib, &meeting, sp, renewed,
-                        )?
+                        || (!authorized_reconfirm.contains(&id)
+                            && super::transcript_edits::speaker_voice_is_forgotten(
+                                &lib, &meeting, sp,
+                            )?)
                     {
                         continue;
                     }

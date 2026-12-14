@@ -7426,6 +7426,59 @@ mod follow_up_tests {
     }
 
     #[test]
+    fn reprocessing_a_forgotten_voice_does_not_authorize_merge_learning() {
+        use broscribe_core::ops;
+        let (fx, id, person) = three_turns_with_confirmed_first();
+        ops::with_index(&fx.lib, |tx, idx| {
+            ops::forget_voice(tx, idx, person.as_str())
+        })
+        .unwrap();
+        crate::reprocess::reprocess(
+            &fx.env(),
+            &mut crate::testutil::models(),
+            &id,
+            Default::default(),
+        )
+        .unwrap();
+        let before = fx.lib.load_meeting(&id).unwrap();
+        let speaker = before.speaker(before.segments[0].speaker.unwrap()).unwrap();
+        assert_eq!(speaker.named_person(), Some(&person));
+        assert!(before.speaker_forget_revisions.contains_key(&speaker.id));
+        assert!(
+            fx.lib
+                .load_voiceprints(&person)
+                .unwrap()
+                .embeddings
+                .is_empty()
+        );
+        let spec =
+            ops::plan_line_merge(&before, &[before.segments[0].id], ops::MergeKeep::First).unwrap();
+        let model = &fx.config.profile.speaker_embedding;
+        let mut edit = ops::with_index(&fx.lib, |tx, idx| {
+            ops::record_review_edit(tx, idx, model, |tx, idx| {
+                ops::merge_transcript_lines(tx, idx, &id, &spec, model)
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap();
+        for redo in [None, Some(false), Some(true)] {
+            if let Some(redo) = redo {
+                edit.replay(&fx.lib, redo).unwrap();
+            }
+            let _ = super::tests::run(&fx, &fx._tmp.path().join("cache"));
+            assert!(
+                fx.lib
+                    .load_voiceprints(&person)
+                    .unwrap()
+                    .embeddings
+                    .is_empty(),
+                "replay={redo:?}"
+            );
+        }
+    }
+
+    #[test]
     fn forget_person_blocks_centroid_refresh_before_and_after_a_merge() {
         use broscribe_core::ops;
         for forget_first in [false, true] {

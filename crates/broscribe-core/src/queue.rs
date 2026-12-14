@@ -3586,6 +3586,8 @@ pub(crate) fn pending_reconfirmation(
         if refresh.meeting_id != meeting.id
             || refresh.speaker_namespace != meeting.speaker_namespace
             || !refresh.speakers.contains(&speaker)
+            || refresh.speaker_forget_revisions.get(&speaker)
+                != meeting.speaker_forget_revisions.get(&speaker)
             || !refresh
                 .reconfirm_speakers
                 .get(&speaker)
