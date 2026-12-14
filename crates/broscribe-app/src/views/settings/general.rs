@@ -1172,10 +1172,46 @@ mod tests {
             );
         });
 
-        kit::dialog_gate::click(visual, "settings-your-languages-remove-fr", Role::Button);
-        visual.run_until_parked();
-        kit::dialog_gate::click(visual, "settings-your-languages-remove-pt-BR", Role::Button);
-        visual.run_until_parked();
+        // Removing chips via keyboard preserves focus on the neighbor chip and then moves to Add.
+        for _ in 0..32 {
+            let focused = visual.update(|window, cx| {
+                crate::ui::a11y_tree::draw_and_read(window, cx);
+                button_snapshot(window, "settings-your-languages-remove-fr")
+                    .and_then(|n| n.focused())
+                    == Some(true)
+            });
+            if focused {
+                break;
+            }
+            visual.simulate_keystrokes("tab");
+            visual.run_until_parked();
+        }
+        visual.update(|window, cx| {
+            crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                button_snapshot(window, "settings-your-languages-remove-fr")
+                    .and_then(|n| n.focused()),
+                Some(true),
+                "tab navigation should reach Remove French"
+            );
+        });
+        press_enter(visual);
+        assert_eq!(
+            Config::load(&data_dir)
+                .unwrap()
+                .effective_preferred_languages(),
+            vec!["yue-Hant", "pt-BR"]
+        );
+        visual.update(|window, cx| {
+            crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                button_snapshot(window, "settings-your-languages-remove-pt-BR")
+                    .and_then(|n| n.focused()),
+                Some(true),
+                "keyboard focus must transfer to the neighbor Remove button after removing fr"
+            );
+        });
+        press_enter(visual);
         assert_eq!(
             Config::load(&data_dir)
                 .unwrap()
@@ -1192,6 +1228,21 @@ mod tests {
                 button_snapshot(window, "settings-your-languages-remove-yue-Hant")
                     .and_then(|n| n.disabled()),
                 Some(true)
+            );
+            let add_combo = gpui::base::test_support::snapshots(window)
+                .into_iter()
+                .find(|node| {
+                    node.role() == Some(Role::ComboBox)
+                        && node
+                            .path()
+                            .last()
+                            .is_some_and(|part| part.to_string() == "settings-your-languages-add")
+                })
+                .expect("settings-your-languages-add ComboBox");
+            assert_eq!(
+                add_combo.focused(),
+                Some(true),
+                "keyboard focus must land on the Add language picker when one language remains"
             );
         });
     }

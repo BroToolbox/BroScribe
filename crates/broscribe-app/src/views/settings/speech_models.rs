@@ -2813,7 +2813,7 @@ mod tests {
             );
         });
 
-        // Clicking "Change" navigates straight to Settings › General's Your languages section
+        // Clicking "Change" navigates to Settings › General (which contains Your languages)
         // and keeps keyboard focus inside the newly opened page instead of dropping it.
         click_button(vcx, "settings-speech-change-languages");
         draw_twice(vcx);

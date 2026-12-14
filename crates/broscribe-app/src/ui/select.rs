@@ -1422,8 +1422,7 @@ mod tests {
             visual.run_until_parked();
         };
 
-        // Typing "es" confirms Spanish ("es"), not Portuguese ("pt" is excluded anyway, and with
-        // only "en" excluded earlier "pt" substring-matched "es"). Verify keyboard Enter commits "es".
+        // Exact code "es" ranks Spanish first; Enter commits it.
         click_add(visual);
         visual.simulate_input("es");
         visual.run_until_parked();
