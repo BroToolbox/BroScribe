@@ -43,7 +43,7 @@
 //! a later job). `done` jobs of the confirm, playback and vectors kinds are
 //! removed right away, so enqueueing the same key later runs it again.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -1679,8 +1679,6 @@ struct ConfirmationPublication {
     search_confirmation: Option<String>,
     #[serde(default)]
     preserve_existing_samples: bool,
-    #[serde(default)]
-    excluded_sample_ids: BTreeSet<String>,
     forget_fence: Option<String>,
     merge_voice_fence: Option<MergeVoiceFence>,
 }
@@ -2205,8 +2203,7 @@ fn commit_speaker_centroids(
                 continue;
             }
             let key = format!("{}/reconfirm/{parent}/{sp_id}", meeting.id);
-            let mut request = ConfirmationRequest::new(tx, key, payload, revision.clone());
-            request.exclude_samples(&publication.excluded_sample_ids);
+            let request = ConfirmationRequest::new(tx, key, payload, revision.clone());
             let request = if publication.preserve_existing_samples {
                 request.bind_merge(&meeting, [sp_id])?
             } else {
@@ -2439,9 +2436,10 @@ fn save_confirmed_samples(
         if slots == 0 {
             break;
         }
-        if !publication.excluded_sample_ids.contains(&p.id)
-            && !vps.embeddings.iter().any(|e| e.id == p.id)
-        {
+        if publication.preserve_existing_samples && vps.explicitly_removed(&p) {
+            continue;
+        }
+        if !vps.embeddings.iter().any(|e| e.id == p.id) {
             vps.embeddings.push(p);
             slots -= 1;
         }
@@ -6995,6 +6993,135 @@ mod follow_up_tests {
         second.replay(&fx.lib, true).unwrap();
         let _ = super::tests::run(&fx, &cache);
         assert!(learned_after(6.5), "Redo refreshes ABC");
+
+        // This sample did not exist in either merge receipt.
+        let abc = fx
+            .lib
+            .load_voiceprints(&person)
+            .unwrap()
+            .embeddings
+            .into_iter()
+            .find(|sample| sample.source.end > 6.5)
+            .unwrap()
+            .id;
+        let mut removal = ops::with_index(&fx.lib, |tx, idx| {
+            ops::record_review_edit(tx, idx, &model, |tx, _| {
+                ops::remove_voice_sample(tx, &person, &abc)
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap();
+        let has_abc = || {
+            fx.lib
+                .load_voiceprints(&person)
+                .unwrap()
+                .embeddings
+                .iter()
+                .any(|vp| vp.id == abc)
+        };
+        assert!(!has_abc());
+        removal.replay(&fx.lib, false).unwrap();
+        assert!(has_abc());
+        removal.replay(&fx.lib, true).unwrap();
+        second.replay(&fx.lib, false).unwrap();
+        let _ = super::tests::run(&fx, &cache);
+        second.replay(&fx.lib, true).unwrap();
+        let _ = super::tests::run(&fx, &cache);
+        assert!(
+            !has_abc(),
+            "Redo must not relearn a later sample removed in People"
+        );
+    }
+
+    #[test]
+    fn replay_distinguishes_moved_samples_from_manual_removals() {
+        use crate::import::{ImportOptions, import_file};
+        use broscribe_core::ops;
+        let fx = Fixture::new();
+        let cache = fx._tmp.path().join("cache");
+        let model = fx.config.profile.speaker_embedding.clone();
+        let wav = fx.wav("same-person.wav", &[(Some(0), 6.0)]);
+        let mut models = crate::testutil::models();
+        let out = import_file(&fx.env(), &mut models, &wav, &ImportOptions::default()).unwrap();
+        let id = &out.meeting_id;
+        let first = SpeakerId::new(1).unwrap();
+        let second = SpeakerId::new(2).unwrap();
+        let person = schema::Person::new(fx.lib.new_person_id(), "Synthetic Ana");
+        fx.lib
+            .write(|tx| {
+                tx.save_person(&person)?;
+                let mut m = tx.load_meeting(id)?;
+                let centroid = m.speaker(first).unwrap().centroid.clone().unwrap();
+                set_test_turns(&mut m, &[1, 2]);
+                m.segments[0].end = 2.5;
+                m.speakers[0].clean_speech = vec![[0.0, 2.5]];
+                m.speakers[0].talk_s = 2.5;
+                // Empty text is hidden in the transcript. The unassigned
+                // interval still separates the worker's two audio ranges.
+                let mut gap = m.segments[0].clone();
+                gap.id = 2;
+                gap.start = 2.5;
+                gap.end = 3.0;
+                gap.speaker = None;
+                gap.text.clear();
+                m.segments.insert(1, gap);
+                for sp in &mut m.speakers {
+                    sp.centroid = Some(centroid.clone());
+                    sp.assignment = Assignment::Confirmed;
+                    sp.person_id = Some(person.id.clone());
+                }
+                tx.save_meeting(&m)?;
+                let samples = confirmation_samples(
+                    tx.library(),
+                    &fx.chain,
+                    models.embedder.as_ref(),
+                    id,
+                    second,
+                )?;
+                let sample = sample_voiceprint(
+                    &person.id,
+                    &model,
+                    &m,
+                    second,
+                    &m.speaker_namespace,
+                    &samples[0],
+                    VoiceprintKind::Confirmation,
+                );
+                tx.upsert_voiceprints(&person.id, vec![sample])?;
+                Ok(())
+            })
+            .unwrap();
+        let prints = || fx.lib.load_voiceprints(&person.id).unwrap().embeddings;
+        let moved = prints()[0].id.clone();
+        let mut edit = ops::with_index(&fx.lib, |tx, idx| {
+            let spec = ops::plan_line_merge(&tx.load_meeting(id)?, &[0], ops::MergeKeep::First)?;
+            ops::record_review_edit(tx, idx, &model, |tx, idx| {
+                ops::merge_transcript_lines(tx, idx, id, &spec, &model)
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap();
+        edit.replay(&fx.lib, false).unwrap();
+        edit.replay(&fx.lib, true).unwrap();
+        let _ = super::tests::run(&fx, &cache);
+        assert!(
+            prints()
+                .iter()
+                .any(|vp| vp.id == moved && vp.source.speaker_id == Some(first))
+        );
+        fx.lib
+            .write(|tx| ops::remove_voice_sample(tx, &person.id, &moved))
+            .unwrap();
+        edit.replay(&fx.lib, false).unwrap();
+        assert!(
+            !prints().iter().any(|vp| vp.id == moved),
+            "Undo must respect a manual removal after a speaker change"
+        );
+        edit.replay(&fx.lib, true).unwrap();
+        let _ = super::tests::run(&fx, &cache);
+        assert!(!prints().iter().any(|vp| vp.id == moved));
     }
 
     fn correct_segment(

@@ -2252,17 +2252,9 @@ pub fn merge_transcript_lines(
             people_to_check.insert(up.person_id.clone());
         }
     }
-    let mut existing_samples = BTreeSet::new();
     for person in &people_to_check {
         let prints = lib.load_voiceprints(person)?;
         validate_voiceprints_owner(person, &prints)?;
-        existing_samples.extend(
-            prints
-                .embeddings
-                .into_iter()
-                .filter(|p| p.model == model && p.source.meeting_id.as_ref() == Some(&meeting.id))
-                .map(|p| p.id),
-        );
         let _ = live_identity::forget_fence(&lib, person.as_str())?;
         if let Some(capture) = &mut tx.review_edit {
             capture.person(&lib, person)?;
@@ -2479,9 +2471,6 @@ pub fn merge_transcript_lines(
             let contaminated = (moved_audio || conflicting_line)
                 && sample_of_speaker(vp, &before_meeting, sp_id, auto_id.as_ref());
             if contaminated {
-                // This edit withdrew it. The same person can learn the range
-                // under its new speaker number without changing the sample ID.
-                existing_samples.remove(&vp.id);
                 removed_ids.insert(vp.id.clone());
                 affected_models.insert(vp.model.clone());
             }
@@ -2596,9 +2585,6 @@ pub fn merge_transcript_lines(
     }
 
     let has_requests = !requests.is_empty();
-    for request in &mut requests {
-        request.exclude_samples(&existing_samples);
-    }
     meeting.pending_confirmations.extend(requests);
     meeting.updated_at = schema::now();
     tx.save_meeting(&meeting)?;

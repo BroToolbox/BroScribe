@@ -2198,6 +2198,9 @@ pub fn remove_voice_sample(
     let lib = tx.library().clone();
     let (mut vps, pos) = preflight_remove_voice_sample(&lib, person_id, sample_id)?;
     let removed = vps.embeddings.remove(pos);
+    if let Some(key) = removed.confirmation_key(person_id) {
+        vps.removed_confirmations.insert(key);
+    }
     let sample_ids = BTreeSet::from([removed.id.clone()]);
     let updated_kept = read_kept_or_warn(&lib, person_id).and_then(|kept| {
         let mut next = kept.clone();

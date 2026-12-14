@@ -5167,6 +5167,7 @@ fn unconfirm_refuses_mismatched_candidate_owner_leaving_three_profiles_and_meeti
     let tampered_bia = Voiceprints {
         schema_version: schema::VOICEPRINTS_SCHEMA_VERSION,
         person_id: cai.clone(),
+        removed_confirmations: Default::default(),
         embeddings: vec![Voiceprint {
             id: "vp-bia-tampered".into(),
             model: MODEL.into(),
@@ -5292,6 +5293,7 @@ fn load_person_samples_skips_mismatched_owner_and_still_ranks_other_people() {
     let tampered_bia = Voiceprints {
         schema_version: schema::VOICEPRINTS_SCHEMA_VERSION,
         person_id: cai.clone(),
+        removed_confirmations: Default::default(),
         embeddings: vec![Voiceprint {
             id: "vp-bia-tampered".into(),
             model: MODEL.into(),

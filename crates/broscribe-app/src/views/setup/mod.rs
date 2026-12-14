@@ -9702,6 +9702,7 @@ mod tests {
                     schema_version: schema::VOICEPRINTS_SCHEMA_VERSION,
                     person_id: me.id.clone(),
                     embeddings: vec![print],
+                    removed_confirmations: Default::default(),
                 })?;
                 let cancellation = std::thread::spawn(move || {
                     started.send(()).unwrap();

@@ -562,11 +562,26 @@ struct ProfileChange {
     prints: BTreeMap<String, Change<Option<Voiceprint>>>,
     print_order: Change<Vec<String>>,
     known_prints: BTreeMap<String, Voiceprint>,
+    removed_confirmations: BTreeMap<String, Change<bool>>,
     kept_checks: BTreeMap<String, Change<Option<identity_checks::KeptValue>>>,
 }
 
 impl ProfileChange {
     fn between(before: ProfileState, after: ProfileState, merge: bool) -> Self {
+        let old_keys = &before.prints.removed_confirmations;
+        let new_keys = &after.prints.removed_confirmations;
+        let removed_confirmations = old_keys
+            .symmetric_difference(new_keys)
+            .map(|key| {
+                (
+                    key.clone(),
+                    Change {
+                        before: old_keys.contains(key),
+                        after: new_keys.contains(key),
+                    },
+                )
+            })
+            .collect();
         let print_order = Change {
             before: before.print_order(),
             after: after.print_order(),
@@ -635,17 +650,34 @@ impl ProfileChange {
             prints,
             print_order,
             known_prints,
+            removed_confirmations,
             kept_checks,
         }
     }
 
-    fn apply(&self, state: &mut ProfileState, redo: bool, retry: bool) -> Result<()> {
+    fn apply(
+        &self,
+        state: &mut ProfileState,
+        redo: bool,
+        retry: bool,
+        line_merge: bool,
+    ) -> Result<()> {
         let exists = state.details.is_some();
         replace(&self.details, &mut state.details, redo, retry)?;
         if !exists && self.details.is_none() {
             return Err(changed());
         }
         let (_, order) = self.print_order.sides(redo);
+        for (key, change) in &self.removed_confirmations {
+            let keys = &mut state.prints.removed_confirmations;
+            let mut removed = keys.contains(key);
+            change.replace(&mut removed, redo, retry)?;
+            if removed {
+                keys.insert(key.clone());
+            } else {
+                keys.remove(key);
+            }
+        }
         for (id, change) in &self.prints {
             let at = state
                 .prints
@@ -653,6 +685,18 @@ impl ProfileChange {
                 .iter()
                 .position(|print| &print.id == id);
             let mut value = at.map(|at| state.prints.embeddings[at].clone());
+            // A moved range may keep its sample ID under a different speaker.
+            // Leave an independent removal in place in both directions.
+            if line_merge
+                && value.is_none()
+                && change
+                    .before
+                    .iter()
+                    .chain(&change.after)
+                    .any(|sample| state.prints.explicitly_removed(sample))
+            {
+                continue;
+            }
             change.replace(&mut value, redo, retry)?;
             match (at, value) {
                 (Some(at), Some(print)) => state.prints.embeddings[at] = print,
@@ -939,9 +983,12 @@ impl ReviewCapture {
             );
         }
         if meetings.is_empty()
-            && people
-                .values()
-                .all(|p| p.details.is_none() && p.prints.is_empty() && p.kept_checks.is_empty())
+            && people.values().all(|p| {
+                p.details.is_none()
+                    && p.prints.is_empty()
+                    && p.removed_confirmations.is_empty()
+                    && p.kept_checks.is_empty()
+            })
             && exclusions.is_none()
             && sidecars.is_empty()
         {
@@ -1453,7 +1500,7 @@ impl ReviewEdit {
                         .map(|print| print.model.clone()),
                 );
             }
-            change.apply(&mut profile, redo, self.retrying)?;
+            change.apply(&mut profile, redo, self.retrying, self.line_merge)?;
             if self.line_merge && !redo && !change.prints.is_empty() {
                 self.restore_merge_capacity(
                     change,
@@ -1522,7 +1569,7 @@ impl ReviewEdit {
                 tx.save_person_with_notes(person, notes)?;
                 index.upsert_person(tx, person)?;
             }
-            if !change.prints.is_empty() {
+            if !change.prints.is_empty() || !change.removed_confirmations.is_empty() {
                 tx.save_voiceprints(&profile.prints)?;
             }
             if !change.kept_checks.is_empty() {
@@ -1572,7 +1619,6 @@ impl ReviewEdit {
                 // after Undo from audio that stays with the same speaker.
                 super::retract_live_samples(tx, &originals[&meeting.id], &meeting)?;
             }
-            let pending_before = meeting.pending_confirmations.len();
             if change.lines.is_some() && self.merge.is_none() {
                 let before = &originals[&meeting.id].utterance_people;
                 let mut rekeyed = Vec::new();
@@ -1744,22 +1790,6 @@ impl ReviewEdit {
                     } else {
                         centroid_request = Some((key, value, revision));
                     }
-                }
-            }
-            // Use the receipt, not today's profile. A sample present at merge
-            // time may since have been deliberately removed in People.
-            if self.line_merge && meeting.pending_confirmations.len() > pending_before {
-                let excluded = self
-                    .people
-                    .values()
-                    .flat_map(|profile| profile.known_prints.values())
-                    .filter(|p| {
-                        p.model == self.model && p.source.meeting_id.as_ref() == Some(&meeting.id)
-                    })
-                    .map(|p| p.id.clone())
-                    .collect();
-                for request in &mut meeting.pending_confirmations[pending_before..] {
-                    request.exclude_samples(&excluded);
                 }
             }
             save_and_index(tx, index, &mut meeting)?;

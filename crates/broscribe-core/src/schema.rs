@@ -5,7 +5,7 @@
 //! retention fields. v1 files are read as is (every new field has a default)
 //! and migrated in memory by [`migrate_meeting`]; saving writes v2.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use base64::Engine as _;
@@ -1470,6 +1470,9 @@ pub struct Voiceprints {
     pub person_id: PersonId,
     #[serde(default)]
     pub embeddings: Vec<Voiceprint>,
+    /// Opaque keys for meeting samples explicitly removed in People.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub removed_confirmations: BTreeSet<String>,
 }
 
 impl Voiceprints {
@@ -1478,7 +1481,15 @@ impl Voiceprints {
             schema_version: VOICEPRINTS_SCHEMA_VERSION,
             person_id,
             embeddings: Vec::new(),
+            removed_confirmations: BTreeSet::new(),
         }
+    }
+
+    pub fn explicitly_removed(&self, sample: &Voiceprint) -> bool {
+        !self.removed_confirmations.is_empty()
+            && sample
+                .confirmation_key(&self.person_id)
+                .is_some_and(|key| self.removed_confirmations.contains(&key))
     }
 
     /// Inserts each voiceprint, replacing one with the same ID.
@@ -1507,6 +1518,26 @@ pub struct Voiceprint {
 }
 
 impl Voiceprint {
+    /// Bind an explicit removal to the audio, independent of spelling edits
+    /// and speaker renumbering. No audio, names or embeddings are retained.
+    pub(crate) fn confirmation_key(&self, person: &PersonId) -> Option<String> {
+        let source = &self.source;
+        if !matches!(
+            source.kind,
+            VoiceprintKind::Confirmation | VoiceprintKind::LiveConfirmation
+        ) {
+            return None;
+        }
+        Some(voiceprint_id(
+            person,
+            &self.model,
+            VoiceprintOrigin::of_source(source)?,
+            source.start,
+            source.end,
+            source.kind,
+        ))
+    }
+
     pub fn vector(&self) -> Result<Vec<f32>> {
         decode_vector(&self.vector_b64, self.dim)
     }

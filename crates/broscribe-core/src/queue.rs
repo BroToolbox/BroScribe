@@ -3323,13 +3323,6 @@ impl ConfirmationRequest {
         }
     }
 
-    /// A retry must not recreate evidence since removed in People.
-    pub fn exclude_samples(&mut self, ids: &BTreeSet<String>) {
-        if !ids.is_empty() {
-            self.input["excluded_sample_ids"] = serde_json::json!(ids);
-        }
-    }
-
     /// Bind merge learning to the speakers whose audio it may use.
     pub fn bind_merge(
         self,
