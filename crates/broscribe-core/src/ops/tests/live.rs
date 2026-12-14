@@ -654,6 +654,28 @@ fn grouping_and_ungrouping_preserve_a_members_live_promotion_and_voiceprint() {
 }
 
 #[test]
+fn undo_manual_name_restores_the_live_suggestion_after_rechecking() {
+    let mut m = speaker_lines(&[ANA]);
+    let (_tmp, lib) = setup(live_people(), vec![m.clone()]);
+    reconcile_live_speakers(&lib, &mut m, &LiveConfig::default()).unwrap();
+    let mut edit = with_index(&lib, |tx, index| {
+        save_and_index(tx, index, &mut m)?;
+        record_review_edit(tx, index, MODEL, |tx, index| {
+            name_speaker(tx, index, &m.id, sid(1), BIA, Vec::new(), MODEL)
+        })
+    })
+    .unwrap()
+    .1
+    .unwrap();
+    edit.replay(&lib, false).unwrap();
+    let mut restored = lib.load_meeting(&m.id).unwrap();
+    reconcile_live_speakers(&lib, &mut restored, &LiveConfig::default()).unwrap();
+    assert_eq!(restored.speakers[0], m.speakers[0]);
+    lib.write(|tx| tx.save_meeting(&restored)).unwrap();
+    edit.replay(&lib, true).unwrap();
+}
+
+#[test]
 fn merging_away_the_only_live_suggestion_is_reversible_after_reevaluation() {
     let mut m = speaker_lines(&[ANA]);
     let mut other = spk(2, None);
@@ -689,6 +711,22 @@ fn merging_away_the_only_live_suggestion_is_reversible_after_reevaluation() {
             .suggestion
             .is_none()
     );
+    let mut name = with_index(&lib, |tx, index| {
+        record_review_edit(tx, index, MODEL, |tx, index| {
+            name_speaker(tx, index, &m.id, sid(1), BIA, Vec::new(), MODEL)
+        })
+    })
+    .unwrap()
+    .1
+    .unwrap();
+    name.replay(&lib, false).unwrap();
+    let unnamed = lib.load_meeting(&m.id).unwrap();
+    assert!(unnamed.speakers[0].live_speaker_override);
+    assert_eq!(
+        edit.replay(&lib, false).unwrap_err().code(),
+        "identity_edit_changed"
+    );
+    assert_eq!(lib.load_meeting(&m.id).unwrap(), unnamed);
 }
 
 #[test]

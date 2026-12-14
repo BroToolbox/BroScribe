@@ -604,14 +604,15 @@ impl MeetingChange {
             if keep_override
                 && !expected.live_speaker_override
                 && !desired.live_speaker_override
-                && (expected.live_promotion.is_some() || desired.live_promotion.is_some())
+                && (super::live_speaker::live_name(expected).is_some()
+                    || super::live_speaker::live_name(desired).is_some())
             {
                 return Err(changed());
             }
             let preserve_explicit_edit = |mut state: Speaker| {
-                // Undoing the explicit decision itself restores the promotion
-                // it replaced. On unnamed speakers the override stays set.
-                if keep_override && state.live_promotion.is_none() {
+                // Undoing the explicit decision itself restores the live name
+                // or suggestion it replaced. Unnamed speakers keep the override.
+                if keep_override && super::live_speaker::live_name(&state).is_none() {
                     state.live_speaker_override = true;
                 }
                 state
@@ -1073,6 +1074,7 @@ impl MergeFiles {
 
 #[derive(Default)]
 pub(crate) struct ReviewCapture {
+    pub(crate) manual_confirmations: Vec<queue::ConfirmationRequest>,
     pub(super) line_merge: bool,
     pub(super) refresh_centroids: BTreeSet<SpeakerId>,
     pub(super) refresh_confirmations:
@@ -1336,6 +1338,7 @@ impl ReviewCapture {
             }
         }
         Ok(Some(ReviewEdit {
+            manual_confirmations: self.manual_confirmations,
             meetings,
             people,
             sidecars,
@@ -1349,6 +1352,7 @@ impl ReviewCapture {
             explicit_line_consent: self.explicit_line_consent,
             model: model.to_owned(),
             pending_sample_withdrawals: BTreeMap::new(),
+            pending_weak_replacements: BTreeMap::new(),
             retrying: false,
         }))
     }
@@ -1399,6 +1403,7 @@ fn preserve_accepted_profiles(
 /// A completed decision that can be reversed under the library writer lock.
 #[derive(Clone)]
 pub struct ReviewEdit {
+    manual_confirmations: Vec<queue::ConfirmationRequest>,
     meetings: BTreeMap<MeetingId, MeetingChange>,
     people: BTreeMap<PersonId, ProfileChange>,
     sidecars: BTreeMap<String, Change<LiveSidecar>>,
@@ -1412,6 +1417,7 @@ pub struct ReviewEdit {
     explicit_line_consent: BTreeMap<PersonId, String>,
     model: String,
     pending_sample_withdrawals: BTreeMap<PersonId, BTreeSet<String>>,
+    pending_weak_replacements: BTreeMap<PersonId, Vec<Voiceprint>>,
     retrying: bool,
 }
 
@@ -1633,6 +1639,7 @@ impl ReviewEdit {
         // Likewise, background `reidentify` after a split may have auto-named
         // a split speaker and written a weak `Auto` sample. Include those in Undo.
         let mut people = self.people.clone();
+        let mut replaced_weak = self.pending_weak_replacements.clone();
         let mut extra_sample_withdrawals = if self.retrying {
             self.pending_sample_withdrawals.clone()
         } else {
@@ -1842,6 +1849,7 @@ impl ReviewEdit {
                             s.assignment == Assignment::Auto
                                 && s.auto_source == Some(schema::AutoNameSource::Voice)
                                 && s.named_person() == Some(person)
+                                && s.centroid == orig_sp.centroid
                         });
                         if still_same_auto || (!can_reidentify && !restores_live) {
                             continue;
@@ -1851,8 +1859,29 @@ impl ReviewEdit {
                         super::validate_voiceprints_owner(person, &vps)?;
                         for print in vps.embeddings {
                             if print.source.kind == VoiceprintKind::Auto
+                                && print.strength == Strength::Weak
                                 && sample_of_speaker(&print, meeting, orig_sp.id, auto_id.as_ref())
                             {
+                                // Moving an interior turn can preserve the sample
+                                // ID (same start and end) but change its ranges.
+                                // Replace the intervening match during preflight
+                                // so the later cleanup leaves the original intact.
+                                if let Some((None, Some(old))) = people
+                                    .get(person)
+                                    .and_then(|profile| profile.prints.get(&print.id))
+                                    .map(|delta| delta.sides(redo))
+                                    && old.source.kind == VoiceprintKind::Auto
+                                    && old.strength == Strength::Weak
+                                    && sample_of_speaker(
+                                        old,
+                                        after_replay,
+                                        orig_sp.id,
+                                        auto_id.as_ref(),
+                                    )
+                                {
+                                    replaced_weak.entry(person.clone()).or_default().push(print);
+                                    continue;
+                                }
                                 // An intervening match is not part of the edit.
                                 // Redo must not restore its weak sample.
                                 extra_sample_withdrawals
@@ -1947,6 +1976,9 @@ impl ReviewEdit {
                         .map(|print| print.model.clone()),
                 );
             }
+            if let Some(replaced) = replaced_weak.get(id) {
+                profile.prints.embeddings.retain(|p| !replaced.contains(p));
+            }
             change.apply(&mut profile, redo, self)?;
             // The original edit may not have changed any line names. Check
             // samples the receipt would put back against later corrections
@@ -2023,8 +2055,22 @@ impl ReviewEdit {
             }
         }
 
+        // A completed confirmation is already represented by its samples.
+        // Only unfinished work can expire while the decision is undone.
+        if !redo && !self.retrying && !self.manual_confirmations.is_empty() {
+            let mut pending = Vec::new();
+            for request in &self.manual_confirmations {
+                if let Some(meeting) = originals.get(request.revision.meeting())
+                    && request.still_pending(&queue, meeting)?
+                {
+                    pending.push(request.clone());
+                }
+            }
+            self.manual_confirmations = pending;
+        }
         self.people = people;
         self.pending_sample_withdrawals = extra_sample_withdrawals;
+        self.pending_weak_replacements = replaced_weak;
         self.retrying = true;
         for profile in profiles.iter().filter(|p| p.details.is_some()) {
             let (person, notes) = profile.details.as_ref().expect("existing profile");
@@ -2161,6 +2207,16 @@ impl ReviewEdit {
                 .recording
                 .as_ref()
                 .is_some_and(|r| r.state == RecordingState::Available);
+            if redo && audio_available {
+                for request in &self.manual_confirmations {
+                    if request.revision.meeting() == &meeting.id {
+                        if !meeting.pending_confirmations.contains(request) {
+                            meeting.pending_confirmations.push(request.clone());
+                        }
+                        dispatch_confirmations = true;
+                    }
+                }
+            }
             // Undo of a split or merge can withdraw the only new sample
             // after the previous edit's confirmation has already expired.
             let mut authorized_reconfirm = BTreeSet::new();
@@ -2343,6 +2399,7 @@ impl ReviewEdit {
             merge.clean_keep(&lib)?;
         }
         self.pending_sample_withdrawals.clear();
+        self.pending_weak_replacements.clear();
         self.retrying = false;
         Ok(followup_error)
     }

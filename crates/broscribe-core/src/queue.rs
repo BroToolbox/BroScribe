@@ -1027,7 +1027,19 @@ impl Queue {
             let meeting = tx.load_meeting(revision.meeting())?;
             input["naming_revision"] = naming_revision(&meeting, speaker)?.into();
             let digest = sha256_hex(input.to_string().as_bytes());
-            return self.enqueue(tx, CONFIRM_KIND, &format!("{key}/explicit/{digest}"), input);
+            let key = format!("{key}/explicit/{digest}");
+            let profile = tx.library().job_profile().map(str::to_owned);
+            if let Some(edit) = &mut tx.review_edit {
+                // Redo must reuse the original authorization, including the
+                // removal stamps. It must not stamp consent a second time.
+                edit.manual_confirmations.push(ConfirmationRequest {
+                    key: key.clone(),
+                    input: input.clone(),
+                    revision: revision.clone(),
+                    profile,
+                });
+            }
+            return self.enqueue(tx, CONFIRM_KIND, &key, input);
         }
         self.enqueue(tx, CONFIRM_KIND, key, input)
     }
@@ -3408,7 +3420,33 @@ impl ConfirmationRequest {
         Ok(self)
     }
 
+    pub(crate) fn still_pending(
+        &self,
+        queue: &Queue,
+        meeting: &crate::schema::Meeting,
+    ) -> Result<bool> {
+        if meeting.pending_confirmations.contains(self) {
+            return Ok(true);
+        }
+        match queue.get(&JobId::for_key(CONFIRM_KIND, &self.key)) {
+            Ok(job) => {
+                Ok(job.claimable_state() && job.profile == self.profile && job.input == self.input)
+            }
+            Err(Error::NotFound(_)) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
     fn is_current(&self, meeting: &crate::schema::Meeting) -> Result<bool> {
+        if let Some(revision) = self.input["naming_revision"].as_str() {
+            let id =
+                crate::SpeakerId::parse(self.input["speaker_id"].as_str().unwrap_or_default())?;
+            return Ok(meeting.speaker(id).is_some_and(|s| {
+                s.assignment == crate::schema::Assignment::Confirmed
+                    && s.named_person()
+                        .is_some_and(|p| self.input["person_id"] == p.as_str())
+            }) && matches_naming_revision(meeting, id, Some(revision))?);
+        }
         let Some(value) = self.input.get("merge_voice_fence") else {
             return self.revision.matches(meeting);
         };

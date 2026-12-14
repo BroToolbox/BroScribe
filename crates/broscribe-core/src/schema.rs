@@ -1571,9 +1571,10 @@ impl Voiceprint {
         ) {
             return None;
         }
-        // A speaker sample and a line sample can cover identical audio.
-        // Retiring or renewing one must leave the other's decision intact.
+        // A speaker turn keeps one removal decision when a recording-time
+        // name becomes manual or vice versa. Line samples stay independent.
         let mut stable = source.clone();
+        stable.kind = VoiceprintKind::Confirmation;
         if let Some(line) = &mut stable.line {
             line.text_sha256.clear();
         }

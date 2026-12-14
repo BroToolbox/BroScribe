@@ -9063,17 +9063,38 @@ mod follow_up_tests {
 
     #[test]
     fn undo_merge_after_a_competing_voice_matches_a_retained_line() {
-        check_voice_after_moving_a_turn(true);
+        check_voice_after_moving_a_turn(TurnMatch::Corrected);
     }
 
     #[test]
     fn undo_merge_after_auto_naming_does_not_restore_weak_evidence_on_redo() {
-        check_voice_after_moving_a_turn(false);
+        check_voice_after_moving_a_turn(TurnMatch::FirstMatch);
     }
 
-    fn check_voice_after_moving_a_turn(corrected: bool) {
+    #[test]
+    fn undo_merge_after_rematching_the_same_voice_with_a_shorter_span() {
+        check_voice_after_moving_a_turn(TurnMatch::Rematch { moved: 1 });
+    }
+
+    #[test]
+    fn undo_merge_after_rematching_the_same_voice_with_a_gap() {
+        check_voice_after_moving_a_turn(TurnMatch::Rematch { moved: 3 });
+    }
+
+    enum TurnMatch {
+        FirstMatch,
+        Corrected,
+        Rematch { moved: u32 },
+    }
+
+    fn check_voice_after_moving_a_turn(case: TurnMatch) {
         use crate::import::{ImportOptions, import_file};
         use broscribe_core::ops;
+        let corrected = matches!(case, TurnMatch::Corrected);
+        let moved = match case {
+            TurnMatch::Rematch { moved } => moved,
+            _ => 1,
+        };
         let (fx, _, person) = three_turns_with_confirmed_first();
         let model = &fx.config.profile.speaker_embedding;
         let wav = fx.wav("remaining-turn.wav", &[(Some(0), 18.0)]);
@@ -9089,8 +9110,14 @@ mod follow_up_tests {
         let second = SpeakerId::new(2).unwrap();
         ops::with_index(&fx.lib, |tx, idx| {
             let mut meeting = tx.load_meeting(&id)?;
+            let mut centroid = meeting.speaker(first).unwrap().centroid.clone().unwrap();
             // Even with a corrected line, S2 has a separate clean turn to match.
             set_test_turns(&mut meeting, &[1, 2, 3, 2, 3, 2]);
+            if matches!(case, TurnMatch::Rematch { .. }) {
+                let sp = meeting.speaker_mut(second).unwrap();
+                centroid.ranges = vec![[3.0, 6.0], [9.0, 12.0], [15.0, 18.0]];
+                sp.centroid = Some(centroid);
+            }
             tx.save_meeting(&meeting)?;
             idx.upsert_meeting(tx, &meeting)?;
             ops::name_speaker(tx, idx, &id, first, person.as_str(), Vec::new(), model)?;
@@ -9110,8 +9137,30 @@ mod follow_up_tests {
                 .write(|tx| ops::remove_voice_sample(tx, other, sample))
                 .unwrap();
         }
+        let weak = || {
+            fx.lib
+                .load_voiceprints(&person)
+                .unwrap()
+                .embeddings
+                .into_iter()
+                .filter(|vp| {
+                    vp.source.kind == VoiceprintKind::Auto
+                        && vp.source.meeting_id.as_ref() == Some(&id)
+                        && vp.source.speaker_id == Some(second)
+                })
+                .collect::<Vec<_>>()
+        };
+        if matches!(case, TurnMatch::Rematch { .. }) {
+            recheck_matching_voice(&fx);
+        }
+        let original = weak();
+        assert_eq!(
+            original.len(),
+            usize::from(matches!(case, TurnMatch::Rematch { .. }))
+        );
         let mut edit = ops::with_index(&fx.lib, |tx, idx| {
-            let spec = ops::plan_line_merge(&tx.load_meeting(&id)?, &[0], ops::MergeKeep::First)?;
+            let spec =
+                ops::plan_line_merge(&tx.load_meeting(&id)?, &[moved - 1], ops::MergeKeep::First)?;
             ops::record_review_edit(tx, idx, model, |tx, idx| {
                 ops::merge_transcript_lines(tx, idx, &id, &spec, model, &fx.config.live)
             })
@@ -9119,18 +9168,7 @@ mod follow_up_tests {
         .unwrap()
         .1
         .unwrap();
-        let weak = || {
-            fx.lib
-                .load_voiceprints(&person)
-                .unwrap()
-                .embeddings
-                .iter()
-                .any(|vp| {
-                    vp.source.kind == VoiceprintKind::Auto
-                        && vp.source.meeting_id.as_ref() == Some(&id)
-                        && vp.source.speaker_id == Some(second)
-                })
-        };
+        assert!(weak().is_empty());
         let _ = super::tests::run(&fx, &fx._tmp.path().join("cache"));
         recheck_matching_voice(&fx);
         let checked = fx.lib.load_meeting(&id).unwrap();
@@ -9142,16 +9180,21 @@ mod follow_up_tests {
             );
         } else {
             assert_eq!(ops::auto_person(speaker), Some(&person));
-            assert!(weak());
+            assert_eq!(weak().len(), 1);
+            if let Some(old) = original.first() {
+                let current = &weak()[0];
+                assert_ne!(old.source.ranges, current.source.ranges);
+                assert_eq!(old.id == current.id, moved == 3);
+            }
         }
         edit.replay(&fx.lib, false).unwrap();
-        assert!(!weak());
+        assert_eq!(weak(), original);
         edit.replay(&fx.lib, true).unwrap();
         assert_eq!(
             ops::auto_person(fx.lib.load_meeting(&id).unwrap().speaker(second).unwrap()),
             None
         );
-        assert!(!weak());
+        assert!(weak().is_empty());
         if corrected {
             // A new manual correction can yield the same competing voice.
             // Its changed line evidence must still block the original Undo.
@@ -9379,17 +9422,29 @@ mod follow_up_tests {
 
     #[test]
     fn undo_merge_after_a_shared_conflict_unlocks_another_live_name() {
-        check_shared_promotion(false);
+        check_shared_promotion(SharedPromotion::Manual);
     }
 
     #[test]
     fn undo_merge_after_another_meeting_accepted_the_profile() {
-        check_shared_promotion(true);
+        check_shared_promotion(SharedPromotion::AcceptedElsewhere);
     }
 
-    fn check_shared_promotion(accepted_elsewhere: bool) {
+    #[test]
+    fn redo_manual_confirmation_after_the_original_job_expired() {
+        check_shared_promotion(SharedPromotion::Pending);
+    }
+
+    enum SharedPromotion {
+        Manual,
+        Pending,
+        AcceptedElsewhere,
+    }
+
+    fn check_shared_promotion(case: SharedPromotion) {
         use crate::import::{ImportOptions, import_file};
         use broscribe_core::ops;
+        let accepted_elsewhere = matches!(case, SharedPromotion::AcceptedElsewhere);
         let fx = Fixture::new();
         let model = &fx.config.profile.speaker_embedding;
         let wav = fx.wav("shared-conflict.wav", &[(Some(0), 15.0)]);
@@ -9521,8 +9576,30 @@ mod follow_up_tests {
         .unwrap()
         .1
         .unwrap();
-        let _ = super::tests::run(&fx, &fx._tmp.path().join("cache"));
+        let cache = fx._tmp.path().join("cache");
+        if matches!(case, SharedPromotion::Pending) {
+            confirmation.replay(&fx.lib, false).unwrap();
+            let _ = super::tests::run(&fx, &cache);
+            assert_eq!(samples(), live_samples);
+            assert_eq!(live_samples.len(), 2);
+            // Redo resumes the original request, without renewing a removal
+            // made while the manual confirmation was undone.
+            fx.lib
+                .write(|tx| ops::remove_voice_sample(tx, &b.id, &live_samples[0].id))
+                .unwrap();
+            confirmation.replay(&fx.lib, true).unwrap();
+            let _ = super::tests::run(&fx, &cache);
+            let restored = samples();
+            assert_eq!(restored.len(), 1);
+            assert_eq!(restored[0].source.kind, VoiceprintKind::Confirmation);
+            assert_eq!(restored[0].source.ranges, live_samples[1].source.ranges);
+            confirmation.replay(&fx.lib, false).unwrap();
+            assert_eq!(samples(), live_samples[1..]);
+            return;
+        }
+        let _ = super::tests::run(&fx, &cache);
         let manual_samples = samples();
+        assert_eq!(manual_samples.len(), 2);
         assert!(!learned());
         assert!(
             manual_samples
@@ -9558,6 +9635,16 @@ mod follow_up_tests {
             fx.lib.load_meeting(&id).unwrap().speaker(first),
             confirmed.speaker(first)
         );
+        // Removing a turn in People also retires its recording-time version.
+        let removed = &manual_samples[0];
+        fx.lib
+            .write(|tx| ops::remove_voice_sample(tx, &b.id, &removed.id))
+            .unwrap();
+        confirmation.replay(&fx.lib, false).unwrap();
+        let remaining = samples();
+        assert_eq!(remaining.len(), 1);
+        assert!(live_samples.contains(&remaining[0]));
+        assert_ne!(remaining[0].source.ranges, removed.source.ranges);
     }
 
     #[test]
