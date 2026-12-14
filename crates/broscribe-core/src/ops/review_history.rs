@@ -655,13 +655,8 @@ impl ProfileChange {
         }
     }
 
-    fn apply(
-        &self,
-        state: &mut ProfileState,
-        redo: bool,
-        retry: bool,
-        line_merge: bool,
-    ) -> Result<()> {
+    fn apply(&self, state: &mut ProfileState, redo: bool, edit: &ReviewEdit) -> Result<()> {
+        let retry = edit.retrying;
         let exists = state.details.is_some();
         replace(&self.details, &mut state.details, redo, retry)?;
         if !exists && self.details.is_none() {
@@ -686,14 +681,19 @@ impl ProfileChange {
                 .position(|print| &print.id == id);
             let mut value = at.map(|at| state.prints.embeddings[at].clone());
             // After redoing an earlier merge, its confirmation may still be
-            // queued or have a fresh timestamp. A later merge invalidates the
-            // pending attribution, and a manual removal sets its key above.
-            // For a present sample still require every other field to match.
+            // queued or have a fresh timestamp. Only tolerate this for a
+            // meeting whose edit passed preflight, or a manual removal with
+            // its own key. Profile merges and unrelated samples stay strict.
             if redo
                 && change.after.is_none()
                 && let Some(original) = &change.before
                 && let Some(key) = original.confirmation_key(&state.prints.person_id)
-                && (line_merge
+                && ((edit.merge.is_none()
+                    && original
+                        .source
+                        .meeting_id
+                        .as_ref()
+                        .is_some_and(|id| edit.meetings.contains_key(id)))
                     || self
                         .removed_confirmations
                         .get(&key)
@@ -706,7 +706,7 @@ impl ProfileChange {
             }
             // A moved range may keep its sample ID under a different speaker.
             // Leave an independent removal in place in both directions.
-            if line_merge
+            if edit.line_merge
                 && value.is_none()
                 && change
                     .before
@@ -1533,7 +1533,7 @@ impl ReviewEdit {
                         .map(|print| print.model.clone()),
                 );
             }
-            change.apply(&mut profile, redo, self.retrying, self.line_merge)?;
+            change.apply(&mut profile, redo, self)?;
             if self.line_merge && !redo && !change.prints.is_empty() {
                 self.restore_merge_capacity(
                     change,

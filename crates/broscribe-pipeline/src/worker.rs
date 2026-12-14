@@ -6887,22 +6887,36 @@ mod follow_up_tests {
                 }
             };
             if drop_correction {
-                // B's new sample is part of the second merge's withdrawal.
-                // Redo that withdrawal both before and after B is relearned.
+                // B was learned between two edits. Redo its withdrawal both
+                // before and after the first merge's worker learns B again.
+                let mut replay = |second: &mut ops::ReviewEdit, remaining| {
+                    check(remaining);
+                    for finish_first in [false, true] {
+                        second.replay(&fx.lib, false).unwrap();
+                        first.replay(&fx.lib, false).unwrap();
+                        check(1);
+                        first.replay(&fx.lib, true).unwrap();
+                        if finish_first {
+                            check(2);
+                        }
+                        second.replay(&fx.lib, true).unwrap();
+                        check(remaining);
+                    }
+                };
                 check(2);
                 let mut second = merge_next(0, ops::MergeKeep::Second);
-                check(0);
-                for finish_first in [false, true] {
-                    second.replay(&fx.lib, false).unwrap();
-                    first.replay(&fx.lib, false).unwrap();
-                    check(1);
-                    first.replay(&fx.lib, true).unwrap();
-                    if finish_first {
-                        check(2);
-                    }
-                    second.replay(&fx.lib, true).unwrap();
-                    check(0);
-                }
+                replay(&mut second, 0);
+                second.replay(&fx.lib, false).unwrap();
+                check(2);
+                let mut clear = ops::with_index(&fx.lib, |tx, idx| {
+                    ops::record_review_edit(tx, idx, &model, |tx, idx| {
+                        ops::set_utterance_people(tx, idx, &meeting.id, &lines[1..2], None, &model)
+                    })
+                })
+                .unwrap()
+                .1
+                .unwrap();
+                replay(&mut clear, 1);
                 continue;
             }
             let mut second = merge_next(0, ops::MergeKeep::First);
