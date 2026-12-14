@@ -649,6 +649,7 @@ pub(super) fn models(ctx: &mut Ctx<'_>, action: ModelsCmd) -> Result<()> {
             let active = SpeechProfile::from(&config.profile);
             let mut value = json!({
                 "models": rows,
+                "models_dir": store.root().display().to_string(),
                 "orphaned_models": orphaned_models,
                 "migrations": migrations,
                 "profiles": profiles,

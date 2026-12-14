@@ -147,6 +147,7 @@ const SURFACES: &[Surface] = &[
     ("views/settings/templates.rs", "mount_editor", Dialog, 1, Component),
     ("views/settings/templates.rs", "open_editor", Field, 4, In("template editor dialog")),
     ("views/settings/templates.rs", "render", Menu, 1, Component),
+    ("views/settings/speech_models.rs", "confirm_orphan_removal", Confirm, 1, SharedConfirmation),
     ("views/settings/templates.rs", "request_editor_close", Confirm, 1, SharedConfirmation),
     ("views/settings/update.rs", "open_replacement", Confirm, 1, SharedConfirmation),
 ];
