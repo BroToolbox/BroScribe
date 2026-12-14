@@ -1810,6 +1810,9 @@ fn carry_review(
     meeting
         .speaker_namespace
         .clone_from(&earlier.speaker_namespace);
+    meeting
+        .speaker_forget_revisions
+        .clone_from(&earlier.speaker_forget_revisions);
     let published: Vec<_> = earlier.speakers.iter().map(|s| s.id).collect();
     ops::migrate_sample_speakers(tx, meeting, &published, |old| {
         let mut new = carried.iter().filter(|(o, _)| *o == old).map(|l| l.1);

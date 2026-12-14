@@ -7426,43 +7426,105 @@ mod follow_up_tests {
     }
 
     #[test]
-    fn forget_person_invalidates_unnamed_refresh_and_centroid_undo() {
+    fn forget_person_blocks_centroid_refresh_before_and_after_a_merge() {
         use broscribe_core::ops;
-        let (fx, id, _) = three_turns_with_confirmed_first();
-        let model = &fx.config.profile.speaker_embedding;
-        let moved = SpeakerId::new(2).unwrap();
-        let kept = SpeakerId::new(3).unwrap();
-        let mut edit = ops::with_index(&fx.lib, |tx, idx| {
-            let mut meeting = tx.load_meeting(&id)?;
-            set_test_turns(&mut meeting, &[2, 3, 2]);
-            let mut centroid = schema::Centroid::new(model, &[0.6, 0.8], 1);
-            centroid.ranges = vec![[0.0, 3.0]];
-            meeting.speaker_mut(moved).unwrap().centroid = Some(centroid);
-            tx.save_meeting(&meeting)?;
-            idx.upsert_meeting(tx, &meeting)?;
-            let spec = ops::plan_line_merge(&meeting, &[0], ops::MergeKeep::Second)?;
-            ops::record_review_edit(tx, idx, model, |tx, idx| {
-                ops::merge_transcript_lines(tx, idx, &id, &spec, model)
+        for forget_first in [false, true] {
+            let (fx, id, _) = three_turns_with_confirmed_first();
+            let model = &fx.config.profile.speaker_embedding;
+            let moved = SpeakerId::new(2).unwrap();
+            let kept = SpeakerId::new(3).unwrap();
+            ops::with_index(&fx.lib, |tx, idx| {
+                let mut meeting = tx.load_meeting(&id)?;
+                set_test_turns(&mut meeting, &[2, 3, 2]);
+                let mut centroid = schema::Centroid::new(model, &[0.6, 0.8], 1);
+                centroid.ranges = vec![[0.0, 3.0]];
+                meeting.speaker_mut(moved).unwrap().centroid = Some(centroid);
+                tx.save_meeting(&meeting)?;
+                idx.upsert_meeting(tx, &meeting)
             })
-        })
-        .unwrap()
-        .1
-        .unwrap();
-        ops::with_index(&fx.lib, |tx, idx| {
-            let name = ops::name_speaker(tx, idx, &id, moved, "Synthetic Bo", vec![], model)?;
-            ops::forget_person(tx, idx, name.person_id.as_str())
-        })
-        .unwrap();
-        let _ = super::tests::run(&fx, &fx._tmp.path().join("cache"));
-        let meeting = fx.lib.load_meeting(&id).unwrap();
-        assert!(meeting.speaker(kept).unwrap().centroid.is_some());
-        assert!(meeting.speaker(moved).unwrap().centroid.is_none());
-        assert_eq!(
-            edit.replay(&fx.lib, false).unwrap_err().code(),
-            "identity_edit_changed"
-        );
-        let after = fx.lib.load_meeting(&id).unwrap();
-        assert!(after.speaker(moved).unwrap().centroid.is_none());
+            .unwrap();
+            let forget = || {
+                ops::with_index(&fx.lib, |tx, idx| {
+                    let name =
+                        ops::name_speaker(tx, idx, &id, moved, "Synthetic Bo", vec![], model)?;
+                    ops::forget_person(tx, idx, name.person_id.as_str())
+                })
+                .unwrap();
+            };
+            if forget_first {
+                forget();
+            }
+            let mut edit = ops::with_index(&fx.lib, |tx, idx| {
+                let spec =
+                    ops::plan_line_merge(&tx.load_meeting(&id)?, &[0], ops::MergeKeep::Second)?;
+                ops::record_review_edit(tx, idx, model, |tx, idx| {
+                    ops::merge_transcript_lines(tx, idx, &id, &spec, model)
+                })
+            })
+            .unwrap()
+            .1
+            .unwrap();
+            if !forget_first {
+                forget();
+            }
+            let drain = || {
+                let _ = super::tests::run(&fx, &fx._tmp.path().join("cache"));
+                let meeting = fx.lib.load_meeting(&id).unwrap();
+                assert!(
+                    meeting.speaker(moved).unwrap().centroid.is_none(),
+                    "forget_first={forget_first}"
+                );
+                meeting
+            };
+            assert!(drain().speaker(kept).unwrap().centroid.is_some());
+            if forget_first {
+                for redo in [false, true] {
+                    edit.replay(&fx.lib, redo).unwrap();
+                    drain();
+                }
+                // Returning a turn to this same anonymous speaker is not consent.
+                ops::with_index(&fx.lib, |tx, idx| {
+                    let target = ops::SplitSpeakerTarget::Speaker { speaker_id: moved };
+                    let spec = ops::plan_line_split(&tx.load_meeting(&id)?, &[0, 1], 3, target)?;
+                    ops::split_transcript_line(tx, idx, &id, &spec, model)
+                })
+                .unwrap();
+                drain();
+                // A new confirmation with samples authorizes this speaker again.
+                let samples = confirmation_samples(
+                    &fx.lib,
+                    &fx.chain,
+                    crate::testutil::models().embedder.as_ref(),
+                    &id,
+                    moved,
+                )
+                .unwrap();
+                assert!(!samples.is_empty());
+                ops::with_index(&fx.lib, |tx, idx| {
+                    ops::name_speaker(tx, idx, &id, moved, "Synthetic Cy", samples, model)?;
+                    let spec =
+                        ops::plan_line_merge(&tx.load_meeting(&id)?, &[0], ops::MergeKeep::Second)?;
+                    ops::merge_transcript_lines(tx, idx, &id, &spec, model)
+                })
+                .unwrap();
+                let _ = super::tests::run(&fx, &fx._tmp.path().join("cache"));
+                assert!(
+                    fx.lib
+                        .load_meeting(&id)
+                        .unwrap()
+                        .speaker(moved)
+                        .unwrap()
+                        .centroid
+                        .is_some()
+                );
+            } else {
+                assert_eq!(
+                    edit.replay(&fx.lib, false).unwrap_err().code(),
+                    "identity_edit_changed"
+                );
+                drain();
+            }
+        }
     }
 
     #[test]

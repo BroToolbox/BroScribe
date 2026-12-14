@@ -3118,7 +3118,8 @@ fn correction_attributes_stale_and_legacy_speaker_ids_by_ranges() {
 
 #[test]
 fn remapping_moves_every_persons_meeting_samples_and_clears_unmapped_speakers() {
-    let m = interleaved();
+    let mut m = interleaved();
+    m.speaker_forget_revisions.insert(sid(1), "reset".into());
     let other = meeting(MB, 11, vec![spk(1, Some(basis(0)))]);
     let (_tmp, lib) = setup(
         vec![
@@ -3187,6 +3188,10 @@ fn remapping_moves_every_persons_meeting_samples_and_clears_unmapped_speakers() 
         })
         .unwrap();
     assert_eq!(changed, 4);
+    assert_eq!(
+        migrated.speaker_forget_revisions,
+        BTreeMap::from([(sid(2), "reset".into())])
+    );
     assert!(!migrated.speaker_namespace.is_empty());
     let migrated_namespace = migrated.speaker_namespace.clone();
     // Publication did not happen. Retrying from the still-published meeting
@@ -3206,6 +3211,10 @@ fn remapping_moves_every_persons_meeting_samples_and_clears_unmapped_speakers() 
         .unwrap();
     assert_eq!(changed_again, 0);
     assert_eq!(retry.speaker_namespace, migrated_namespace);
+    assert_eq!(
+        retry.speaker_forget_revisions,
+        migrated.speaker_forget_revisions
+    );
     for person in [ANA, BIA] {
         for vp in lib.load_voiceprints(&pid(person)).unwrap().embeddings {
             if vp.source.meeting_id.as_ref() == Some(&m.id)

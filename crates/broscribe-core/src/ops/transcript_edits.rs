@@ -1213,6 +1213,12 @@ pub fn split_transcript_line(
         }
     };
 
+    // Moving speech to an existing speaker does not renew a forgotten voice.
+    let target_forgotten = match before_meeting.speaker(target_speaker_id) {
+        Some(sp) => speaker_voice_is_forgotten(&lib, &before_meeting, sp, sp.centroid.is_some())?,
+        None => false,
+    };
+
     // Perform pure split calculation before preflighting people/writes.
     let next_seg_id = meeting
         .segments
@@ -1403,7 +1409,7 @@ pub fn split_transcript_line(
         combined.extend(carved_clean);
         target_sp.clean_speech = merge_ranges(combined);
         target_sp.talk_s += gained_talk_s;
-        if speaker_created || target_sp.centroid.is_none() {
+        if target_sp.centroid.is_none() && !target_forgotten {
             speakers_to_reembed.insert(target_speaker_id);
         }
     }
@@ -1503,7 +1509,7 @@ pub fn split_transcript_line(
 
     // If an existing confirmed target speaker gained new clean speech, refresh
     // its confirmation samples so it can learn from the newly assigned audio too.
-    if !speaker_created
+    if !target_forgotten
         && let Some(target_sp) = meeting.speaker(target_speaker_id)
         && target_sp.assignment == Assignment::Confirmed
         && let Some(pid) = target_sp.named_person()
@@ -1854,12 +1860,18 @@ pub(crate) fn speaker_referenced_in_generated(meeting: &Meeting, id: SpeakerId) 
 }
 
 /// Highest speaker number still referenced anywhere in `meeting` (active speakers,
-/// segments, groups, separations, or current/previous generated content).
+/// forget revisions, segments, groups, separations or generated content).
 fn max_referenced_speaker_number(meeting: &Meeting) -> u32 {
     let mut max = meeting
         .speakers
         .iter()
         .map(|s| s.id.number())
+        .chain(
+            meeting
+                .speaker_forget_revisions
+                .keys()
+                .map(|id| id.number()),
+        )
         .chain(
             meeting
                 .segments
@@ -1896,20 +1908,20 @@ fn max_referenced_speaker_number(meeting: &Meeting) -> u32 {
     max
 }
 
-/// Whether `sp`'s voice was forgotten (`forget_voice` clears centroids and
-/// deletes voiceprints while leaving the speaker name intact) and has not
-/// been renewed since on this speaker.
+/// A forget can remove the name too. Only renewed evidence for this
+/// speaker can authorize learning again, even under a different person ID.
 pub(crate) fn speaker_voice_is_forgotten(
     lib: &Library,
     meeting: &Meeting,
     sp: &Speaker,
     had_voice_before: bool,
 ) -> Result<bool> {
+    let forgotten_here = meeting.speaker_forget_revisions.contains_key(&sp.id);
     let Some(pid) = sp.named_person() else {
-        return Ok(false);
+        return Ok(forgotten_here);
     };
     let fence = live_identity::forget_fence(lib, pid.as_str())?;
-    if fence == live_identity::NEVER_FORGOTTEN || had_voice_before {
+    if had_voice_before || (!forgotten_here && fence == live_identity::NEVER_FORGOTTEN) {
         return Ok(false);
     }
     let prints = lib.load_voiceprints(pid)?;

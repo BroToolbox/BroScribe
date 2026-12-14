@@ -5188,6 +5188,16 @@ pub fn migrate_sample_speakers(
     meeting.speaker_namespace = if published.iter().all(|&s| new_speaker(s) == Some(s)) {
         old.clone()
     } else {
+        // A forget belongs to the old voice, not to the next occupant of
+        // its number. The new namespace invalidates all older job snapshots.
+        let revisions = std::mem::take(&mut meeting.speaker_forget_revisions);
+        for (id, revision) in revisions {
+            if published.contains(&id)
+                && let Some(next) = new_speaker(id)
+            {
+                meeting.speaker_forget_revisions.insert(next, revision);
+            }
+        }
         successor_namespace(&old, published, &new_speaker)
     };
     let meeting = &*meeting;
