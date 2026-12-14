@@ -307,6 +307,17 @@ impl UserSpeakerEvidence {
             .iter()
             .filter(|s| super::sample_of_speaker(print, meeting, s.id, None));
         for speaker in speakers {
+            // A member's own name is frozen. Even a suggested member can
+            // hold a reader sample promoted by agreement across meetings.
+            if matches!(kind, VoiceprintKind::Captions | VoiceprintKind::UiActivity)
+                && is_grouped_member(meeting, speaker.id)
+                && meeting
+                    .speaker(effective_speaker(meeting, speaker.id))
+                    .and_then(Speaker::named_person)
+                    .is_some_and(|shown| shown != person)
+            {
+                return false;
+            }
             if matches!(
                 kind,
                 VoiceprintKind::Auto

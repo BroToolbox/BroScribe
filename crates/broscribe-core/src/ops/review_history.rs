@@ -1864,6 +1864,7 @@ impl ReviewEdit {
             }
         }
         let lookup = lib.meeting_lookup()?;
+        let mut grouped_sources = Vec::new();
         for (id, saved) in &self.sample_meetings {
             let source = lookup.load(id).map_err(missing_as_changed)?;
             if source.speaker_namespace != saved.namespace {
@@ -1890,6 +1891,9 @@ impl ReviewEdit {
                             return Err(changed());
                         }
                     }
+                }
+                if !source.speaker_groups.is_empty() {
+                    grouped_sources.push(source);
                 }
             }
         }
@@ -1938,8 +1942,7 @@ impl ReviewEdit {
                     .split_or_merge(self.line_merge)
                     .then(|| &originals[id]),
             )?;
-            check_overlay(&meeting, Some(&caption_proven(&lib, &meeting)?))
-                .map_err(|_| changed())?;
+            check_overlay(&meeting, None).map_err(|_| changed())?;
             meetings.insert(id.clone(), meeting);
         }
         // The confirmation worker may have learned from a fresh sample of
@@ -2261,7 +2264,7 @@ impl ReviewEdit {
         if self.line_merge && !redo {
             preserve_accepted_profiles(&lib, &meetings, &mut people)?;
         }
-        let mut profiles = Vec::new();
+        let mut profiles = BTreeMap::new();
         let mut restored_weak = BTreeSet::new();
         let mut models = BTreeSet::new();
         for (id, change) in &mut people {
@@ -2297,23 +2300,26 @@ impl ReviewEdit {
                     }
                 }
             }
-            // The original edit may not have changed any line names. Check
-            // samples the receipt would put back against later corrections
-            // before writing any profile or meeting.
+            // A later line correction or group rename can contradict a
+            // sample even if this edit left the displayed name untouched.
             if self.merge.is_none() && !change.prints.is_empty() {
-                for meeting in meetings.values().filter(|m| !m.utterance_people.is_empty()) {
+                for meeting in meetings
+                    .values()
+                    .filter(|m| !m.utterance_people.is_empty() || !m.speaker_groups.is_empty())
+                {
                     let evidence = UserSpeakerEvidence::of(meeting);
                     if profile.prints.embeddings.iter().any(|print| {
                         print.source.meeting_id.as_ref() == Some(&meeting.id)
                             && print.source.line.is_none()
                             && change.prints.contains_key(&print.id)
+                            && !extra_sample_withdrawals
+                                .get(id)
+                                .is_some_and(|ids| ids.contains(&print.id))
                             && !evidence.allows_voiceprint(meeting, print, id)
                     }) {
                         return Err(changed());
                     }
                 }
-            }
-            if self.merge.is_none() && !change.prints.is_empty() {
                 self.restore_confirmation_capacity(
                     redo,
                     change,
@@ -2322,7 +2328,28 @@ impl ReviewEdit {
                     extra_sample_withdrawals.entry(id.clone()).or_default(),
                 )?;
             }
-            profiles.push(profile);
+            profiles.insert(id.clone(), profile);
+        }
+        // A restored caption can make a group member count as confirmed.
+        // Validate the profiles replay will publish, including withdrawals,
+        // before writing any of them.
+        for meeting in meetings
+            .values()
+            .chain(&grouped_sources)
+            .filter(|m| !m.speaker_groups.is_empty())
+        {
+            let proven = grouping::caption_proven_with(meeting, |id| {
+                let mut prints = match profiles.get(id) {
+                    Some(p) if p.details.is_none() => Voiceprints::empty(id.clone()),
+                    Some(p) => p.prints.clone(),
+                    None => lib.load_voiceprints(id)?,
+                };
+                if let Some(drop_ids) = extra_sample_withdrawals.get(id) {
+                    prints.embeddings.retain(|p| !drop_ids.contains(&p.id));
+                }
+                Ok(prints)
+            })?;
+            check_overlay(meeting, Some(&proven)).map_err(|_| changed())?;
         }
         let store = self
             .merge
@@ -2389,7 +2416,7 @@ impl ReviewEdit {
         self.pending_sample_withdrawals = extra_sample_withdrawals;
         self.pending_weak_replacements = replaced_weak;
         self.retrying = true;
-        for profile in profiles.iter().filter(|p| p.details.is_some()) {
+        for profile in profiles.values().filter(|p| p.details.is_some()) {
             let (person, notes) = profile.details.as_ref().expect("existing profile");
             let change = &self.people[&person.id];
             if change.details.is_some() {
@@ -2694,7 +2721,7 @@ impl ReviewEdit {
                 person_merge::remove_merge_redirect(tx, &merge.source)?;
             }
         }
-        for profile in profiles.into_iter().filter(|p| p.details.is_none()) {
+        for profile in profiles.into_values().filter(|p| p.details.is_none()) {
             let id = profile.prints.person_id;
             let listed: Vec<_> = self
                 .merge

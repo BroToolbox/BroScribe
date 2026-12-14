@@ -80,6 +80,13 @@ pub fn effective_talk_s(meeting: &Meeting, id: SpeakerId) -> f64 {
 /// caption sample learned from that speaker in this meeting: for grouping
 /// they count like confirmed speakers.
 pub fn caption_proven(lib: &Library, meeting: &Meeting) -> Result<BTreeMap<SpeakerId, PersonId>> {
+    caption_proven_with(meeting, |person| lib.load_voiceprints(person))
+}
+
+pub(super) fn caption_proven_with(
+    meeting: &Meeting,
+    mut load: impl FnMut(&PersonId) -> Result<Voiceprints>,
+) -> Result<BTreeMap<SpeakerId, PersonId>> {
     let mut out = BTreeMap::new();
     let mut prints: BTreeMap<PersonId, Voiceprints> = BTreeMap::new();
     for s in &meeting.speakers {
@@ -87,7 +94,7 @@ pub fn caption_proven(lib: &Library, meeting: &Meeting) -> Result<BTreeMap<Speak
             continue;
         };
         if !prints.contains_key(person) {
-            prints.insert(person.clone(), lib.load_voiceprints(person)?);
+            prints.insert(person.clone(), load(person)?);
         }
         if prints[person].embeddings.iter().any(|e| {
             matches!(
