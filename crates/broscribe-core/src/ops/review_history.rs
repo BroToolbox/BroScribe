@@ -876,8 +876,9 @@ impl MergeFiles {
 #[derive(Default)]
 pub(crate) struct ReviewCapture {
     pub(super) line_merge: bool,
-    pub(super) merge_centroids: BTreeSet<SpeakerId>,
-    pub(super) merge_reconfirm: BTreeMap<SpeakerId, (PersonId, Option<DateTime<FixedOffset>>)>,
+    pub(super) refresh_centroids: BTreeSet<SpeakerId>,
+    pub(super) refresh_confirmations:
+        BTreeMap<SpeakerId, (PersonId, Option<DateTime<FixedOffset>>)>,
     pub(super) incomplete_baseline: bool,
     explicit_line_consent: BTreeMap<PersonId, String>,
     meetings: BTreeMap<MeetingId, MeetingState>,
@@ -1072,8 +1073,8 @@ impl ReviewCapture {
             sample_meetings,
             merge: self.merge,
             line_merge: self.line_merge,
-            merge_centroids: self.merge_centroids,
-            merge_reconfirm: self.merge_reconfirm,
+            refresh_centroids: self.refresh_centroids,
+            refresh_confirmations: self.refresh_confirmations,
             explicit_line_consent: self.explicit_line_consent,
             model: model.to_owned(),
             pending_sample_withdrawals: BTreeMap::new(),
@@ -1097,8 +1098,8 @@ pub struct ReviewEdit {
     sample_meetings: BTreeMap<MeetingId, String>,
     merge: Option<MergeFiles>,
     line_merge: bool,
-    merge_centroids: BTreeSet<SpeakerId>,
-    merge_reconfirm: BTreeMap<SpeakerId, (PersonId, Option<DateTime<FixedOffset>>)>,
+    refresh_centroids: BTreeSet<SpeakerId>,
+    refresh_confirmations: BTreeMap<SpeakerId, (PersonId, Option<DateTime<FixedOffset>>)>,
     explicit_line_consent: BTreeMap<PersonId, String>,
     model: String,
     pending_sample_withdrawals: BTreeMap<PersonId, BTreeSet<String>>,
@@ -1197,10 +1198,13 @@ impl ReviewEdit {
                         VoiceprintKind::Confirmation | VoiceprintKind::LiveConfirmation
                     )
                     && let Some(meeting) = meeting
-                    && self.merge_reconfirm.iter().any(|(&speaker, (person, _))| {
-                        person == &prints.person_id
-                            && sample_of_speaker(print, meeting, speaker, None)
-                    })
+                    && self
+                        .refresh_confirmations
+                        .iter()
+                        .any(|(&speaker, (person, _))| {
+                            person == &prints.person_id
+                                && sample_of_speaker(print, meeting, speaker, None)
+                        })
                 {
                     replacements.push(&print.id);
                 }
@@ -1263,7 +1267,7 @@ impl ReviewEdit {
                         .map(|s| &s.id),
                 )
                 .chain(change.speakers.iter().map(|s| &s.before.id))
-                .chain(&self.merge_centroids)
+                .chain(&self.refresh_centroids)
                 .any(|id| {
                     change.speaker_forget_revisions.get(id)
                         != meeting.speaker_forget_revisions.get(id)
@@ -1566,10 +1570,10 @@ impl ReviewEdit {
                 );
             }
             change.apply(&mut profile, redo, self)?;
-            // The original merge may not have changed any line names. Check
+            // The original edit may not have changed any line names. Check
             // samples the receipt would put back against later corrections
             // before writing any profile or meeting.
-            if self.line_merge && !change.prints.is_empty() {
+            if self.merge.is_none() && !change.prints.is_empty() {
                 for meeting in meetings.values().filter(|m| !m.utterance_people.is_empty()) {
                     let evidence = UserSpeakerEvidence::of(meeting);
                     if profile.prints.embeddings.iter().any(|print| {
@@ -1775,9 +1779,12 @@ impl ReviewEdit {
             // Undo can withdraw a sample spanning multiple merged lines. The
             // previous request may already have expired when the next merge ran.
             let mut authorized_reconfirm = BTreeSet::new();
-            if audio_available && !self.merge_reconfirm.is_empty() {
+            if audio_available
+                && (self.line_merge || redo)
+                && !self.refresh_confirmations.is_empty()
+            {
                 let revision = crate::publication::TranscriptRevision::capture(&meeting)?;
-                for (&id, (person, promotion_at)) in &self.merge_reconfirm {
+                for (&id, (person, promotion_at)) in &self.refresh_confirmations {
                     if let Some(sp) = meeting.speaker(id)
                         && sp.assignment == Assignment::Confirmed
                         && sp.named_person() == Some(person)
@@ -1787,17 +1794,20 @@ impl ReviewEdit {
                     {
                         authorized_reconfirm.insert(id);
                         if sp.centroid.is_some()
-                            || (sp.live_promotion.is_some() && !self.merge_centroids.contains(&id))
+                            || (sp.live_promotion.is_some()
+                                && !self.refresh_centroids.contains(&id))
                         {
-                            let request = super::transcript_edits::merge_reconfirm_request(
+                            let request = super::transcript_edits::reconfirm_request(
                                 tx,
                                 &meeting,
                                 id,
                                 person,
                                 &self.model,
                                 &revision,
+                                true,
                             )?;
                             meeting.pending_confirmations.push(request);
+                            dispatch_confirmations = true;
                         }
                     }
                 }
@@ -1813,7 +1823,7 @@ impl ReviewEdit {
                     .chain(&change.speakers_removed)
                     .map(|s| s.id)
                     .chain(change.speaker_centroids.keys().copied())
-                    .chain(self.merge_centroids.iter().copied().filter(|_| redo))
+                    .chain(self.refresh_centroids.iter().copied().filter(|_| redo))
                     .collect::<BTreeSet<_>>()
                 {
                     let Some(sp) = meeting.speaker(id) else {
@@ -1875,7 +1885,7 @@ impl ReviewEdit {
                     // A replayed centroid can itself spawn a confirmation.
                     // Keep the same removal and capacity rules on that job.
                     let request = queue::ConfirmationRequest::new(tx, key, value, revision)
-                        .bind_merge(&meeting, input.speakers)?;
+                        .bind_speakers(&meeting, input.speakers, true)?;
                     meeting.pending_confirmations.push(request);
                     dispatch_confirmations = true;
                 }

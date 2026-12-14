@@ -3333,14 +3333,19 @@ impl ConfirmationRequest {
         }
     }
 
-    /// Bind merge learning to the speakers whose audio it may use.
-    pub fn bind_merge(
+    /// Bind split or merge learning to the speakers whose audio it may use.
+    /// Ordinary splits can replace samples. Merges and replay only fill free slots.
+    pub fn bind_speakers(
         self,
         meeting: &crate::schema::Meeting,
         speakers: impl IntoIterator<Item = crate::SpeakerId>,
+        preserve_existing_samples: bool,
     ) -> Result<Self> {
         let centroids = self.input.get("speakers").is_some();
-        self.bind_voice(MergeVoiceFence::capture(meeting, speakers, centroids)?)
+        self.bind_voice(
+            MergeVoiceFence::capture(meeting, speakers, centroids)?,
+            preserve_existing_samples,
+        )
     }
 
     /// A manual attribution belongs to the audio segment. Two corrected
@@ -3355,11 +3360,15 @@ impl ConfirmationRequest {
             .iter()
             .filter_map(|line| MergeVoiceFence::line_target(meeting, line))
             .collect();
-        self.bind_voice(fence)
+        self.bind_voice(fence, true)
     }
 
-    fn bind_voice(mut self, fence: MergeVoiceFence) -> Result<Self> {
-        self.input["preserve_existing_samples"] = true.into();
+    fn bind_voice(
+        mut self,
+        fence: MergeVoiceFence,
+        preserve_existing_samples: bool,
+    ) -> Result<Self> {
+        self.input["preserve_existing_samples"] = preserve_existing_samples.into();
         self.input["merge_voice_fence"] = serde_json::to_value(fence)
             .map_err(|error| Error::Internal(format!("serialising merge voice fence: {error}")))?;
         Ok(self)
@@ -3589,8 +3598,7 @@ pub(crate) fn pending_reconfirmation(
         let Some(fence) = input.get("merge_voice_fence") else {
             return Ok(false);
         };
-        if input["meeting_id"] != meeting.id.as_str() || input["preserve_existing_samples"] != true
-        {
+        if input["meeting_id"] != meeting.id.as_str() {
             return Ok(false);
         }
         if input.get("speakers").is_some() {

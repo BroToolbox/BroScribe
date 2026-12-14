@@ -1498,25 +1498,31 @@ pub fn split_transcript_line(
             }
             tx.save_voiceprints(&prints)?;
             identity_checks::clear_sample_kept_checks(tx, person_id, &removed_ids)?;
-            // If this speaker is still Confirmed, refresh its confirmed samples
-            // from its remaining clean turns.
-            if let Some(after_sp) = meeting.speaker(sp_id)
-                && after_sp.assignment == Assignment::Confirmed
-                && let Some(pid) = after_sp.named_person()
-            {
-                reconfirm_speakers.insert((sp_id, pid.clone()));
-            }
         }
     }
 
-    // If an existing confirmed target speaker gained new clean speech, refresh
-    // its confirmation samples so it can learn from the newly assigned audio too.
-    if !speaker_created
-        && let Some(target_sp) = meeting.speaker(target_speaker_id)
-        && target_sp.assignment == Assignment::Confirmed
-        && let Some(pid) = target_sp.named_person()
+    // A previous edit can still be waiting for either stage of learning.
+    // Replace the stale request even when this split withdrew no sample itself.
+    for id in candidate_speakers
+        .iter()
+        .copied()
+        .chain([target_speaker_id])
     {
-        reconfirm_speakers.insert((target_speaker_id, pid.clone()));
+        if let Some(sp) = meeting.speaker(id)
+            && meeting
+                .segments
+                .iter()
+                .any(|s| s.speaker == Some(id) && s.speech_overlap.is_empty())
+        {
+            if sp.centroid.is_none() {
+                speakers_to_reembed.insert(id);
+            }
+            if sp.assignment == Assignment::Confirmed
+                && let Some(pid) = sp.named_person()
+            {
+                reconfirm_speakers.insert((id, pid.clone()));
+            }
+        }
     }
 
     speakers_to_reembed.retain(|id| !forgotten.contains(id));
@@ -1534,57 +1540,16 @@ pub fn split_transcript_line(
         .is_some_and(|r| r.state == RecordingState::Available);
     if audio_available {
         let queue = Queue::open(tx.root())?;
-        let mut deferred_reconfirm = BTreeMap::new();
-        let mut reconfirm_live_promotions = BTreeMap::new();
-        let mut immediate_reconfirm = Vec::new();
-        for (sp_id, pid) in reconfirm_speakers {
-            // Only queue confirmation for shown speakers (grouped members stay frozen).
-            let shown = effective_speaker(&meeting, sp_id);
-            if shown != sp_id && group_of(&meeting, sp_id).is_some() {
-                continue;
-            }
-            if speakers_to_reembed.contains(&sp_id) {
-                let fence = live_identity::forget_fence(&lib, pid.as_str())?;
-                deferred_reconfirm.insert(sp_id, (pid, fence));
-                if let Some(promo) = meeting
-                    .speaker(sp_id)
-                    .and_then(|s| s.live_promotion.as_ref())
-                {
-                    reconfirm_live_promotions.insert(sp_id, promo.at);
-                }
-            } else {
-                immediate_reconfirm.push((sp_id, pid));
-            }
-        }
-        if !speakers_to_reembed.is_empty() {
-            let mut forget_fences = BTreeMap::new();
-            for &sp_id in &speakers_to_reembed {
-                if let Some(pid) = meeting.speaker(sp_id).and_then(Speaker::named_person) {
-                    let fence = live_identity::forget_fence(&lib, pid.as_str())?;
-                    forget_fences.insert(sp_id, (pid.clone(), fence));
-                }
-            }
-            let input = SpeakerCentroidsInput {
-                meeting_id: meeting.id.clone(),
-                model: model.to_owned(),
-                speaker_namespace: meeting.speaker_namespace.clone(),
-                speakers: speakers_to_reembed.into_iter().collect(),
-                speaker_forget_revisions: meeting.speaker_forget_revisions.clone(),
-                forget_fences,
-                person_forget_fences: live_identity::forget_fences(&lib)?,
-                reconfirm_speakers: deferred_reconfirm,
-                reconfirm_live_promotions,
-            };
-            let value = serde_json::to_value(&input)
-                .map_err(|e| Error::Internal(format!("speaker centroids input: {e}")))?;
-            let key = format!("{}/centroids/{:032x}", meeting.id, rand::random::<u128>());
-            queue.enqueue_confirmation(tx, &key, value, &revision)?;
-            reembed_queued = true;
-        }
-        for (sp_id, pid) in immediate_reconfirm {
-            // Unique key so an already-running pre-split confirmation job cannot swallow it.
-            let key = reconfirm_job_key(&meeting.id, sp_id, &pid, model);
-            queue_reconfirm_speaker(tx, &queue, &meeting, sp_id, &pid, model, &key, &revision)?;
+        for request in speaker_refresh_requests(
+            tx,
+            &meeting,
+            model,
+            &revision,
+            speakers_to_reembed,
+            reconfirm_speakers,
+            false,
+        )? {
+            queue.enqueue_confirmation(tx, &request.key, request.input, &revision)?;
             reembed_queued = true;
         }
         if let Some(left_up) = &left_attributed {
@@ -1947,8 +1912,12 @@ pub(crate) fn speaker_voice_is_forgotten(
     }
     let prints = lib.load_voiceprints(pid)?;
     validate_voiceprints_owner(pid, &prints)?;
+    // An automatic match in another meeting has no confirmed local sample.
+    // An explicit renewal elsewhere can support it, but never erase a local forget.
+    let automatic_match = !forgotten_here && sp.assignment == Assignment::Auto;
     if prints.embeddings.iter().any(|vp| {
-        vp.strength == schema::Strength::Confirmed && sample_of_speaker(vp, meeting, sp.id, None)
+        vp.strength == schema::Strength::Confirmed
+            && (automatic_match || sample_of_speaker(vp, meeting, sp.id, None))
     }) {
         return Ok(false);
     }
@@ -1982,32 +1951,106 @@ fn line_voice_is_forgotten(
     }))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn queue_reconfirm_speaker(
+/// Capture authorization while the edit still owns the original evidence.
+/// A later edit can follow either the centroid request or its confirmation.
+fn speaker_refresh_requests(
     tx: &mut WriteTx<'_>,
-    queue: &Queue,
     meeting: &Meeting,
-    sp_id: SpeakerId,
-    pid: &PersonId,
     model: &str,
-    key: &str,
     revision: &TranscriptRevision,
-) -> Result<()> {
-    queue.enqueue_confirmation(
-        tx,
-        key,
-        reconfirm_payload(meeting, sp_id, pid, model),
-        revision,
-    )?;
-    Ok(())
+    speakers_to_reembed: BTreeSet<SpeakerId>,
+    reconfirm_speakers: BTreeSet<(SpeakerId, PersonId)>,
+    preserve_samples: bool,
+) -> Result<Vec<queue::ConfirmationRequest>> {
+    let mut requests = Vec::new();
+    if let Some(capture) = &mut tx.review_edit {
+        capture.refresh_centroids.clone_from(&speakers_to_reembed);
+    }
+    let mut deferred_reconfirm = BTreeMap::new();
+    let mut reconfirm_live_promotions = BTreeMap::new();
+    let mut immediate_reconfirm = Vec::new();
+    for (sp_id, pid) in reconfirm_speakers {
+        let Some(speaker) = meeting.speaker(sp_id) else {
+            continue;
+        };
+        let shown = effective_speaker(meeting, sp_id);
+        if shown != sp_id && group_of(meeting, sp_id).is_some() {
+            continue;
+        }
+        if let Some(capture) = &mut tx.review_edit {
+            let promotion_at = speaker.live_promotion.as_ref().map(|promo| promo.at);
+            capture
+                .refresh_confirmations
+                .insert(sp_id, (pid.clone(), promotion_at));
+        }
+        if speakers_to_reembed.contains(&sp_id) {
+            let fence = live_identity::forget_fence(tx.library(), pid.as_str())?;
+            deferred_reconfirm.insert(sp_id, (pid, fence));
+            if let Some(promo) = meeting
+                .speaker(sp_id)
+                .and_then(|s| s.live_promotion.as_ref())
+            {
+                reconfirm_live_promotions.insert(sp_id, promo.at);
+            }
+        } else {
+            immediate_reconfirm.push((sp_id, pid));
+        }
+    }
+    if !speakers_to_reembed.is_empty() {
+        let mut forget_fences = BTreeMap::new();
+        for &sp_id in &speakers_to_reembed {
+            if let Some(pid) = meeting.speaker(sp_id).and_then(Speaker::named_person) {
+                let fence = live_identity::forget_fence(tx.library(), pid.as_str())?;
+                forget_fences.insert(sp_id, (pid.clone(), fence));
+            }
+        }
+        let input = SpeakerCentroidsInput {
+            meeting_id: meeting.id.clone(),
+            model: model.to_owned(),
+            speaker_namespace: meeting.speaker_namespace.clone(),
+            speakers: speakers_to_reembed.into_iter().collect(),
+            speaker_forget_revisions: meeting.speaker_forget_revisions.clone(),
+            forget_fences,
+            person_forget_fences: live_identity::forget_fences(tx.library())?,
+            reconfirm_speakers: deferred_reconfirm,
+            reconfirm_live_promotions,
+        };
+        let value = serde_json::to_value(&input)
+            .map_err(|e| Error::Internal(format!("speaker centroids input: {e}")))?;
+        let key = format!("{}/centroids/{:032x}", meeting.id, rand::random::<u128>());
+        let targets = input.speakers.iter().copied();
+        requests.push(
+            queue::ConfirmationRequest::new(tx, key, value, revision.clone()).bind_speakers(
+                meeting,
+                targets,
+                preserve_samples,
+            )?,
+        );
+    }
+    for (sp_id, pid) in immediate_reconfirm {
+        requests.push(reconfirm_request(
+            tx,
+            meeting,
+            sp_id,
+            &pid,
+            model,
+            revision,
+            preserve_samples,
+        )?);
+    }
+    Ok(requests)
 }
 
-pub(super) fn reconfirm_payload(
+pub(super) fn reconfirm_request(
+    tx: &WriteTx<'_>,
     meeting: &Meeting,
     sp_id: SpeakerId,
     pid: &PersonId,
     model: &str,
-) -> serde_json::Value {
+    revision: &TranscriptRevision,
+    preserve_samples: bool,
+) -> Result<queue::ConfirmationRequest> {
+    let key = reconfirm_job_key(&meeting.id, sp_id, pid, model);
     let mut payload = serde_json::json!({
         "meeting_id": meeting.id,
         "speaker_id": sp_id,
@@ -2021,21 +2064,12 @@ pub(super) fn reconfirm_payload(
         payload["live_promotion_at"] = serde_json::json!(promo.at);
         payload["live_speaker_namespace"] = serde_json::json!(meeting.speaker_namespace);
     }
-    payload
-}
-
-pub(super) fn merge_reconfirm_request(
-    tx: &WriteTx<'_>,
-    meeting: &Meeting,
-    sp_id: SpeakerId,
-    pid: &PersonId,
-    model: &str,
-    revision: &TranscriptRevision,
-) -> Result<queue::ConfirmationRequest> {
-    let key = reconfirm_job_key(&meeting.id, sp_id, pid, model);
-    let mut input = reconfirm_payload(meeting, sp_id, pid, model);
-    input["forget_fence"] = live_identity::forget_fence(tx.library(), pid.as_str())?.into();
-    queue::ConfirmationRequest::new(tx, key, input, revision.clone()).bind_merge(meeting, [sp_id])
+    payload["forget_fence"] = live_identity::forget_fence(tx.library(), pid.as_str())?.into();
+    queue::ConfirmationRequest::new(tx, key, payload, revision.clone()).bind_speakers(
+        meeting,
+        [sp_id],
+        preserve_samples,
+    )
 }
 
 /// An emptied speaker may be removed only when nothing else refers to it and
@@ -2472,7 +2506,9 @@ pub fn merge_transcript_lines(
                 && let Some(capture) = &mut tx.review_edit
             {
                 let promotion = previous.live_promotion.as_ref().map(|promo| promo.at);
-                capture.merge_reconfirm.insert(id, (pid.clone(), promotion));
+                capture
+                    .refresh_confirmations
+                    .insert(id, (pid.clone(), promotion));
             }
             continue;
         }
@@ -2557,72 +2593,15 @@ pub fn merge_transcript_lines(
         .as_ref()
         .is_some_and(|r| r.state == RecordingState::Available);
     if audio_available {
-        if let Some(capture) = &mut tx.review_edit {
-            capture.merge_centroids.clone_from(&speakers_to_reembed);
-        }
-        let mut deferred_reconfirm = BTreeMap::new();
-        let mut reconfirm_live_promotions = BTreeMap::new();
-        let mut immediate_reconfirm = Vec::new();
-        for (sp_id, pid) in reconfirm_speakers {
-            let Some(speaker) = meeting.speaker(sp_id) else {
-                continue;
-            };
-            let shown = effective_speaker(&meeting, sp_id);
-            if shown != sp_id && group_of(&meeting, sp_id).is_some() {
-                continue;
-            }
-            if let Some(capture) = &mut tx.review_edit {
-                let promotion_at = speaker.live_promotion.as_ref().map(|promo| promo.at);
-                capture
-                    .merge_reconfirm
-                    .insert(sp_id, (pid.clone(), promotion_at));
-            }
-            if speakers_to_reembed.contains(&sp_id) {
-                let fence = live_identity::forget_fence(&lib, pid.as_str())?;
-                deferred_reconfirm.insert(sp_id, (pid, fence));
-                if let Some(promo) = meeting
-                    .speaker(sp_id)
-                    .and_then(|s| s.live_promotion.as_ref())
-                {
-                    reconfirm_live_promotions.insert(sp_id, promo.at);
-                }
-            } else {
-                immediate_reconfirm.push((sp_id, pid));
-            }
-        }
-        if !speakers_to_reembed.is_empty() {
-            let mut forget_fences = BTreeMap::new();
-            for &sp_id in &speakers_to_reembed {
-                if let Some(pid) = meeting.speaker(sp_id).and_then(Speaker::named_person) {
-                    let fence = live_identity::forget_fence(&lib, pid.as_str())?;
-                    forget_fences.insert(sp_id, (pid.clone(), fence));
-                }
-            }
-            let input = SpeakerCentroidsInput {
-                meeting_id: meeting.id.clone(),
-                model: model.to_owned(),
-                speaker_namespace: meeting.speaker_namespace.clone(),
-                speakers: speakers_to_reembed.into_iter().collect(),
-                speaker_forget_revisions: meeting.speaker_forget_revisions.clone(),
-                forget_fences,
-                person_forget_fences: live_identity::forget_fences(&lib)?,
-                reconfirm_speakers: deferred_reconfirm,
-                reconfirm_live_promotions,
-            };
-            let value = serde_json::to_value(&input)
-                .map_err(|e| Error::Internal(format!("speaker centroids input: {e}")))?;
-            let key = format!("{}/centroids/{:032x}", meeting.id, rand::random::<u128>());
-            let targets = input.speakers.iter().copied();
-            requests.push(
-                queue::ConfirmationRequest::new(tx, key, value, revision.clone())
-                    .bind_merge(&meeting, targets)?,
-            );
-        }
-        for (sp_id, pid) in immediate_reconfirm {
-            requests.push(merge_reconfirm_request(
-                tx, &meeting, sp_id, &pid, model, &revision,
-            )?);
-        }
+        requests = speaker_refresh_requests(
+            tx,
+            &meeting,
+            model,
+            &revision,
+            speakers_to_reembed,
+            reconfirm_speakers,
+            true,
+        )?;
         if kept_line_consented {
             requests.extend(super::attribution::line_confirmation_requests(
                 tx,
