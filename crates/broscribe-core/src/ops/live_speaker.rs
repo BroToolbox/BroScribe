@@ -279,6 +279,7 @@ pub fn sync_live_promotions(
         queue.enqueue_confirmation(tx, &format!("{}/{speaker}/{person}/{model}/live/{}/{stamp}", meeting.id, meeting.speaker_namespace), serde_json::json!({
             "meeting_id": meeting.id, "speaker_id": speaker, "person_id": person, "model": model,
             "live_promotion_at": new.promotion.at, "live_speaker_namespace": meeting.speaker_namespace,
+            "naming_revision": crate::queue::naming_revision(meeting, speaker)?,
         }), publication.as_ref().expect("promotion publication captured"))?;
     }
     if let Some(publication) = publication {

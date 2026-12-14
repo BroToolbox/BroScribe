@@ -957,7 +957,9 @@ impl Queue {
             Some(mut job) => {
                 let rebuild = job.state == JobState::Done
                     && (kind == PLAYBACK_KIND
-                        || (kind == CONFIRM_KIND && input.get("naming_revision").is_some()));
+                        || (kind == CONFIRM_KIND
+                            && input.get("naming_revision").is_some()
+                            && input.get("live_promotion_at").is_none()));
                 if job.state != JobState::Done || rebuild {
                     require_job_profile(tx.library(), &job)?;
                 }
@@ -3618,8 +3620,11 @@ impl MergeVoiceFence {
 }
 
 /// Forgetting a different person on the same speaker does not change the
-/// named person's forget fence. Bind explicit names to both scopes.
-fn naming_revision(meeting: &crate::schema::Meeting, speaker: crate::SpeakerId) -> Result<String> {
+/// named person's forget fence. Bind session and live names to both scopes.
+pub(crate) fn naming_revision(
+    meeting: &crate::schema::Meeting,
+    speaker: crate::SpeakerId,
+) -> Result<String> {
     // A later split or merge supplies its own refresh. The explicit request
     // must not renew removals or evict samples for a different set of turns.
     let shown = crate::ops::effective_speaker(meeting, speaker);
@@ -3644,6 +3649,10 @@ fn naming_revision(meeting: &crate::schema::Meeting, speaker: crate::SpeakerId) 
         MergeVoiceFence::recording_revision(meeting)?,
         speaker,
         meeting.speaker_forget_revisions.get(&speaker),
+        meeting
+            .speaker(speaker)
+            .and_then(|s| s.live_promotion.as_ref())
+            .map(|p| p.at),
         shown,
         turns,
     ))
@@ -3698,9 +3707,8 @@ pub(crate) fn pending_reconfirmation(
         {
             return Ok(false);
         } else if input.get("merge_voice_fence").is_none() {
-            // An explicit session name or live promotion can still be waiting
-            // for its first sample. Require the exact publication, including
-            // the speaker assignments and namespace, before carrying it on.
+            // Use the same evidence as the worker for a pending first sample.
+            // A spelling edit changes the publication, but not the voice.
             let Some(sp) = meeting.speaker(speaker) else {
                 return Ok(false);
             };
@@ -3711,18 +3719,19 @@ pub(crate) fn pending_reconfirmation(
                         input["live_promotion_at"] != serde_json::json!(p.at)
                             || input["live_speaker_namespace"] != meeting.speaker_namespace
                     }
-                    None => {
-                        input.get("live_promotion_at").is_some()
-                            || !matches_naming_revision(
-                                meeting,
-                                speaker,
-                                input["naming_revision"].as_str(),
-                            )?
-                    }
+                    None => input.get("live_promotion_at").is_some(),
                 }
             {
                 return Ok(false);
             }
+            let naming = input["naming_revision"].as_str();
+            if !matches_naming_revision(meeting, speaker, naming)? {
+                return Ok(false);
+            }
+            if naming.is_some() {
+                return Ok(true);
+            }
+            // Older requests have no independent recording and turn proof.
             let Ok(revision) = serde_json::from_value::<crate::publication::TranscriptRevision>(
                 input["publication_revision"].clone(),
             ) else {

@@ -1720,11 +1720,7 @@ impl ConfirmationPublication {
         {
             return Ok(false);
         }
-        if current.live_promotion.is_some() {
-            if self.naming_revision.is_some() {
-                return Ok(false);
-            }
-        } else if self.merge_voice_fence.is_none()
+        if self.merge_voice_fence.is_none()
             && !broscribe_core::queue::matches_naming_revision(
                 meeting,
                 speaker,
@@ -7648,9 +7644,11 @@ mod follow_up_tests {
     }
 
     #[test]
-    fn split_respects_a_pending_session_name_and_a_later_forget() {
+    fn split_or_merge_respects_a_pending_session_name_and_a_later_forget() {
         use broscribe_core::ops;
-        for forget_again in [true, false] {
+        for (merge_after_spelling, forget_again) in
+            [(false, true), (false, false), (true, true), (true, false)]
+        {
             let (fx, id, person) = three_turns_with_confirmed_first();
             let model = &fx.config.profile.speaker_embedding;
             let first = SpeakerId::new(1).unwrap();
@@ -7689,9 +7687,28 @@ mod follow_up_tests {
                 Ok(())
             })
             .unwrap();
+            if merge_after_spelling {
+                // Editing the third speaker changes the transcript revision
+                // without changing the first speaker's recording or turns.
+                ops::with_index(&fx.lib, |tx, idx| {
+                    let edits = ops::plan_line_text_edits(
+                        &tx.load_meeting(&id)?,
+                        &[2],
+                        "Revised sentence.",
+                    )?;
+                    ops::edit_transcript_text(tx, idx, &id, &edits, None, Some(model))
+                })
+                .unwrap();
+            }
             ops::with_index(&fx.lib, |tx, idx| {
                 if forget_again {
                     ops::forget_voice(tx, idx, person.as_str())?;
+                }
+                if merge_after_spelling {
+                    let spec =
+                        ops::plan_line_merge(&tx.load_meeting(&id)?, &[0], ops::MergeKeep::First)?;
+                    ops::merge_transcript_lines(tx, idx, &id, &spec, model)?;
+                    return Ok(());
                 }
                 let mut spec = ops::plan_line_split(
                     &tx.load_meeting(&id)?,
@@ -7700,7 +7717,8 @@ mod follow_up_tests {
                     ops::SplitSpeakerTarget::NewSpeaker,
                 )?;
                 spec.split_segment.as_mut().unwrap().split_at_s = Some(1.75);
-                ops::split_transcript_line(tx, idx, &id, &spec, model)
+                ops::split_transcript_line(tx, idx, &id, &spec, model)?;
+                Ok(())
             })
             .unwrap();
             let _ = super::tests::run(&fx, &fx._tmp.path().join("cache"));
@@ -9000,6 +9018,13 @@ mod follow_up_tests {
                 seg2.id = 2;
                 meeting.segments = vec![seg0, seg1, seg2];
                 mark_live_lines(&mut meeting, 0..2, &profile.id);
+                if clear_centroid_for_deferred_path {
+                    ops::forget_voice(tx, index, profile.id.as_str())?;
+                    let fence = live_identity::forget_fence(tx.library(), profile.id.as_str())?;
+                    for decision in &mut meeting.live_attributions {
+                        decision.forget_fence = Some(fence.clone());
+                    }
+                }
                 ops::reconcile_live_speakers(tx.library(), &mut meeting, &fx.config.live)?;
                 assert_eq!(
                     live_identity::speaker_namings(&meeting).len(),
@@ -9008,12 +9033,24 @@ mod follow_up_tests {
                 );
                 if clear_centroid_for_deferred_path {
                     meeting.speaker_mut(s1).unwrap().centroid = None;
+                    ops::sync_live_promotions(tx, None, &meeting, &model)?;
                 }
                 tx.save_meeting(&meeting)?;
                 index.upsert_meeting(tx, &meeting)
             })
             .unwrap();
 
+            if clear_centroid_for_deferred_path {
+                ops::with_index(&fx.lib, |tx, idx| {
+                    let edits = ops::plan_line_text_edits(
+                        &tx.load_meeting(&out.meeting_id)?,
+                        &[2],
+                        "Edited second voice.",
+                    )?;
+                    ops::edit_transcript_text(tx, idx, &out.meeting_id, &edits, None, Some(&model))
+                })
+                .unwrap();
+            }
             let before_merge = fx.lib.load_meeting(&out.meeting_id).unwrap();
             let spec = ops::plan_line_merge(&before_merge, &[0], ops::MergeKeep::First).unwrap();
             ops::with_index(&fx.lib, |tx, idx| {
