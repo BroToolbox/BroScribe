@@ -63,6 +63,8 @@ fn seed(lib_dir: &Path) {
         line_people: Default::default(),
         summary: "{{S1}} met {{S2}}.".into(),
         instructions: None,
+        template_id: None,
+        template_name: None,
         topics: vec!["pricing".into()],
         keywords: Vec::new(),
         tags: Vec::new(),
