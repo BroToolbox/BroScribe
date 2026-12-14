@@ -2174,6 +2174,14 @@ pub(super) fn sample_overlaps_merge_lines(
 /// and any voice-derived name or suggestion built on it.
 fn drop_contaminated_identity(sp: &mut Speaker) {
     sp.centroid = None;
+    // The old voice can survive as a blocked match. Recheck the remaining
+    // lines without that candidate, retaining rejections and caption evidence.
+    if let Some(conflict) = &mut sp.identity_conflict
+        && !conflict.rejected
+        && conflict.unlinked_caption.is_none()
+    {
+        conflict.candidate = None;
+    }
     if (sp.assignment == Assignment::Auto && sp.auto_source == Some(AutoNameSource::Voice))
         || (sp.assignment == Assignment::Suggested && sp.live_suggestion_lines.is_none())
     {

@@ -357,26 +357,21 @@ impl MeetingChange {
                         } else {
                             false
                         };
-                    if old.centroid.is_none()
-                        && new.centroid.is_none()
-                        && (clean_changed
-                            || old.talk_s.to_bits() != new.talk_s.to_bits()
-                            || speaker_segments_changed(old.id))
+                    // A previous split may still be waiting for identification
+                    // on Redo. Keep the centroid that was valid on both sides
+                    // of a move, even when it belonged to the kept speaker.
+                    if old.centroid != new.centroid
+                        || clean_changed
+                        || old.talk_s.to_bits() != new.talk_s.to_bits()
+                        || (old.centroid.is_none() && speaker_segments_changed(old.id))
                     {
-                        // A background worker may populate this speaker's centroid from
-                        // the post-edit clean_speech/segments before Undo/Redo runs;
-                        // record the `None` centroid so replay clears any worker-computed
-                        // centroid and queues re-embedding from the restored state.
                         speaker_centroids.insert(
                             old.id,
                             Change {
-                                before: None,
-                                after: None,
+                                before: old.centroid,
+                                after: new.centroid,
                             },
                         );
-                    }
-                    if let Some(c) = Change::between(old.centroid, new.centroid) {
-                        speaker_centroids.insert(old.id, c);
                     }
                 }
                 None => speakers_removed.push(old),
@@ -694,6 +689,9 @@ impl MeetingChange {
         for (id, change) in &self.speaker_centroids {
             let speaker = meeting.speaker_mut(*id).ok_or_else(changed)?;
             let (_, desired) = change.sides(redo);
+            if speaker.centroid.is_some() && desired.is_some() && change.before == change.after {
+                continue;
+            }
             // Background centroid refresh may have populated a cleared centroid;
             // restore the exact saved centroid when segments & clean_speech matched.
             speaker.centroid.clone_from(desired);
@@ -886,14 +884,15 @@ impl ProfileChange {
         }
     }
 
-    // Reidentification drops the weak sample along with a lost match. The
-    // snapshot still holds the exact sample that survived the merge.
+    // Reidentification or Undo of a previous split can drop a weak sample
+    // that survived this edit. Recover it only with its original voice.
     fn restore_lost_matches(
         &self,
         current: &Meeting,
         restored: &Meeting,
         prints: &mut Voiceprints,
-    ) {
+    ) -> bool {
+        let count = prints.embeddings.len();
         for sample in self.known_prints.values() {
             if sample.source.kind != VoiceprintKind::Auto
                 || sample.strength != Strength::Weak
@@ -914,6 +913,14 @@ impl ProfileChange {
             };
             if !matched(current)
                 && matched(restored)
+                && restored
+                    .speaker(id)
+                    .and_then(|s| s.centroid.as_ref())
+                    .is_some_and(|c| {
+                        c.model == sample.model
+                            && c.vector_b64 == sample.vector_b64
+                            && (c.ranges.is_empty() || c.ranges == sample.source.ranges)
+                    })
                 && !prints.embeddings.iter().any(|e| e.id == sample.id)
                 && prints
                     .embeddings
@@ -921,10 +928,16 @@ impl ProfileChange {
                     .filter(|e| e.model == sample.model && e.strength == Strength::Weak)
                     .count()
                     < MAX_WEAK
+                && UserSpeakerEvidence::of(restored).allows_voiceprint(
+                    restored,
+                    sample,
+                    &prints.person_id,
+                )
             {
                 prints.embeddings.push(sample.clone());
             }
         }
+        prints.embeddings.len() != count
     }
 
     fn apply(&self, state: &mut ProfileState, redo: bool, edit: &ReviewEdit) -> Result<()> {
@@ -2055,6 +2068,7 @@ impl ReviewEdit {
             preserve_accepted_profiles(&lib, &meetings, &mut people)?;
         }
         let mut profiles = Vec::new();
+        let mut restored_weak = BTreeSet::new();
         let mut models = BTreeSet::new();
         for (id, change) in &mut people {
             let mut profile =
@@ -2075,13 +2089,17 @@ impl ReviewEdit {
             if let Some(replaced) = replaced_weak.get(id) {
                 profile.prints.embeddings.retain(|p| !replaced.contains(p));
             }
-            if !redo && self.line_merge {
+            if self.merge.is_none() {
                 for (meeting_id, restored) in &meetings {
-                    change.restore_lost_matches(
-                        &originals[meeting_id],
-                        restored,
-                        &mut profile.prints,
-                    );
+                    if self.meetings[meeting_id].split_or_merge(self.line_merge)
+                        && change.restore_lost_matches(
+                            &originals[meeting_id],
+                            restored,
+                            &mut profile.prints,
+                        )
+                    {
+                        restored_weak.insert(id.clone());
+                    }
                 }
             }
             change.apply(&mut profile, redo, self)?;
@@ -2184,7 +2202,10 @@ impl ReviewEdit {
                 tx.save_person_with_notes(person, notes)?;
                 index.upsert_person(tx, person)?;
             }
-            if !change.prints.is_empty() || !change.removed_confirmations.is_empty() {
+            if !change.prints.is_empty()
+                || !change.removed_confirmations.is_empty()
+                || restored_weak.contains(&person.id)
+            {
                 tx.save_voiceprints(&profile.prints)?;
             }
             if !change.kept_checks.is_empty() {
