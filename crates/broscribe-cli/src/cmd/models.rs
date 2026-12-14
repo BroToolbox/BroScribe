@@ -827,8 +827,7 @@ pub(super) fn models(ctx: &mut Ctx<'_>, action: ModelsCmd) -> Result<()> {
             entry.check_license(allow_unverified_license && preselect_asr_from.is_none())?;
             let mut next = config.clone();
             let slot = role_slot(&mut next, role)?;
-            let previous = std::mem::replace(slot, id.clone());
-            let changed = previous != id;
+            let mut previous = std::mem::replace(slot, id.clone());
             // The new embedder loads, and the install state is read, before
             // anything is saved: once the role is saved the command reports
             // it.
@@ -845,7 +844,7 @@ pub(super) fn models(ctx: &mut Ctx<'_>, action: ModelsCmd) -> Result<()> {
             // its preflight state.
             let live = if role == Role::Asr {
                 let live = registry.live_model(&next.profile)?;
-                if ctx.request_library.is_some() {
+                if preselect_asr_from.is_some() || ctx.request_library.is_some() {
                     live.check_license(false)?;
                 }
                 Some((
@@ -877,7 +876,7 @@ pub(super) fn models(ctx: &mut Ctx<'_>, action: ModelsCmd) -> Result<()> {
                     .iter()
                     .any(|step| step == "models");
             if role == Role::Asr
-                || changed
+                || previous != id
                 || library.is_some()
                 || require_installed
                 || reconcile_models_step
@@ -896,7 +895,9 @@ pub(super) fn models(ctx: &mut Ctx<'_>, action: ModelsCmd) -> Result<()> {
                         c.setup.asr_chosen = true;
                     }
                     options.check_install(&store, entry)?;
-                    role_slot(c, role).map(|slot| *slot = id.clone())?;
+                    // Report what this write replaced, even if another writer
+                    // changed the selection after preflight.
+                    previous = std::mem::replace(role_slot(c, role)?, id.clone());
                     if speech_role && c.setup.completed_steps.iter().any(|step| step == "models") {
                         c.setup.completed_steps.retain(|step| step != "models");
                         let effective = c.effective_profile(&data_dir);
@@ -924,6 +925,7 @@ pub(super) fn models(ctx: &mut Ctx<'_>, action: ModelsCmd) -> Result<()> {
                     );
                 }
             }
+            let changed = previous != id;
             let reembed = embedder
                 .zip(library)
                 .map(|(e, lib)| reembed_in(ctx, &lib, &config, e.as_ref()))
@@ -1283,10 +1285,10 @@ mod tests {
     /// `models use <role> <id>` as the CLI runs it, with `--library` on a
     /// path that does not exist; its JSON output.
     fn use_model(root: &Path, role: &str, id: &str) -> Value {
-        select_model(root, role, id, None)
+        select_model(root, role, id, None).unwrap()
     }
 
-    fn select_model(root: &Path, role: &str, id: &str, from: Option<&str>) -> Value {
+    fn select_model(root: &Path, role: &str, id: &str, from: Option<&str>) -> Result<Value> {
         let deps = deps(root);
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let paths = resolve_paths(deps.paths.as_ref()).unwrap();
@@ -1311,9 +1313,8 @@ mod tests {
                     },
                 )
             },
-        )
-        .unwrap();
-        serde_json::from_slice(&out).unwrap()
+        )?;
+        Ok(serde_json::from_slice(&out).unwrap())
     }
 
     #[test]
@@ -1463,7 +1464,7 @@ endpoint = "embeddings"
         let data = resolve_paths(deps(root).paths.as_ref()).unwrap().data_dir;
         let default = Profile::default().asr;
         let whisper = "whisper-large-v3-turbo";
-        let recommend = || select_model(root, "asr", whisper, Some(&default));
+        let recommend = || select_model(root, "asr", whisper, Some(&default)).unwrap();
         assert_eq!(recommend()["changed"], true);
         let automatic = Config::load(&data).unwrap();
         assert_eq!(automatic.profile.asr, whisper);
@@ -1474,6 +1475,36 @@ endpoint = "embeddings"
         assert!(explicit.setup.asr_chosen);
         assert_eq!(recommend()["skipped"], "selection_changed");
         assert_eq!(Config::load(&data).unwrap(), explicit);
+    }
+
+    #[test]
+    fn automatic_selection_requires_a_verified_live_model() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let data = resolve_paths(deps(root).paths.as_ref()).unwrap().data_dir;
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(
+            data.join("models.toml"),
+            r#"[[model]]
+id = "test-asr"
+roles = ["asr"]
+runtime = "onnx"
+license = "Apache-2.0"
+license_verified = true
+live_model = "test-live"
+[[model]]
+id = "test-live"
+roles = ["live"]
+runtime = "onnx"
+license = "Apache-2.0"
+license_verified = false
+"#,
+        )
+        .unwrap();
+        let before = Config::load(&data).unwrap();
+        let err = select_model(root, "asr", "test-asr", Some(&before.profile.asr)).unwrap_err();
+        assert!(err.to_string().contains("licence of test-live"), "{err}");
+        assert_eq!(Config::load(&data).unwrap(), before);
     }
 
     #[test]

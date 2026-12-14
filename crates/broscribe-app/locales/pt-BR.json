@@ -664,7 +664,7 @@
   "settings.agent.confirm.stop_changes": "Gravação e transcrição aguardam até o BroScribe Agent executar novamente.",
   "settings.agent.confirm.stays": "Reuniões salvas, gravações e tarefas na fila.",
   "settings.agent.confirm.caveat": "O BroScribe Agent verifica se há gravação ou processamento ativo antes de parar.",
-  "select.search_language_placeholder": "Digite o nome ou código de um idioma, como nl ou ja",
+  "select.search_language_placeholder": "Nome ou código do idioma, como nl",
   "select.search_placeholder": "Pesquisar…",
   "select.language_automatic": "Automático",
   "select.language_in_your_languages": "Nos seus idiomas",

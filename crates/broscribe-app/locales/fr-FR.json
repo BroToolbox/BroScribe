@@ -664,7 +664,7 @@
   "settings.agent.confirm.stop_changes": "L’enregistrement et la transcription attendent que BroScribe Agent s’exécute de nouveau.",
   "settings.agent.confirm.stays": "Réunions enregistrées, enregistrements et tâches en file d’attente.",
   "settings.agent.confirm.caveat": "BroScribe Agent vérifie qu’aucun enregistrement ni traitement n’est actif avant de s’arrêter.",
-  "select.search_language_placeholder": "Saisissez le nom ou le code d’une langue, comme nl ou ja",
+  "select.search_language_placeholder": "Nom ou code de langue, comme nl",
   "select.search_placeholder": "Rechercher…",
   "select.language_automatic": "Automatique",
   "select.language_in_your_languages": "Dans vos langues",

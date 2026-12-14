@@ -820,7 +820,7 @@
   "settings.agent.confirm.stop_changes": "Recording and transcription wait until BroScribe Agent runs again.",
   "settings.agent.confirm.stays": "Saved meetings, recordings, and queued jobs.",
   "settings.agent.confirm.caveat": "BroScribe Agent checks for active recording and processing before it stops.",
-  "select.search_language_placeholder": "Type a language name or code, such as nl or ja",
+  "select.search_language_placeholder": "Language name or code, such as nl",
   "select.search_placeholder": "Search…",
   "select.language_automatic": "Automatic",
   "select.language_in_your_languages": "In Your languages",

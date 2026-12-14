@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use broscribe_core::names::folded_name;
@@ -103,10 +103,18 @@ impl SearchableListItem for OptionItem {
     // Rows are drawn by `option_row` (each list's `render_item`).
 }
 
+#[derive(Default)]
+struct PickerSearch {
+    query: RefCell<String>,
+    /// Only during set_items, let the select look up a filtered-out
+    /// selection at the index it will restore when the search closes.
+    hidden_selection: Cell<Option<IndexPath>>,
+}
+
 struct Options {
     all: Vec<OptionItem>,
     shown: Vec<OptionItem>,
-    query: Rc<RefCell<String>>,
+    search: Rc<PickerSearch>,
     language_codes: bool,
     excluded: Vec<String>,
     /// The field's name, which names the open list.
@@ -123,7 +131,7 @@ impl Options {
     ) -> Self {
         Self {
             shown: all.clone(),
-            query: Rc::default(),
+            search: Rc::default(),
             all,
             language_codes,
             excluded: Vec::new(),
@@ -138,6 +146,7 @@ impl Options {
     }
 
     fn search(&mut self, query: &str) {
+        query.clone_into(&mut self.search.query.borrow_mut());
         let code = query.trim();
         let folded = folded_name(code);
         self.shown = self
@@ -194,6 +203,9 @@ impl SearchableListDelegate for Options {
     }
 
     fn item(&self, index: IndexPath) -> Option<&OptionItem> {
+        if self.search.hidden_selection.get() == Some(index) {
+            return self.all.get(index.row);
+        }
         self.shown.get(index.row)
     }
 
@@ -202,6 +214,11 @@ impl SearchableListDelegate for Options {
         OptionItem: SearchableListItem<Value = V>,
         V: PartialEq,
     {
+        if let Some(ix) = self.search.hidden_selection.get()
+            && SearchableListItem::value(&self.all[ix.row]) == value
+        {
+            return Some(ix);
+        }
         self.shown
             .iter()
             .position(|item| SearchableListItem::value(item) == value)
@@ -209,7 +226,6 @@ impl SearchableListDelegate for Options {
     }
 
     fn perform_search(&mut self, query: &str, _: &mut Window, _: &mut App) -> Task<()> {
-        query.clone_into(&mut self.query.borrow_mut());
         self.search(query);
         Task::ready(())
     }
@@ -381,7 +397,7 @@ type Choose = Rc<dyn Fn(&str, &mut Window, &mut App)>;
 
 struct PickerState {
     select: Entity<SelectState<Options>>,
-    query: Rc<RefCell<String>>,
+    search: Rc<PickerSearch>,
     options: Vec<OptionItem>,
     excluded: Vec<String>,
     selected: String,
@@ -560,7 +576,7 @@ impl RenderOnce for Picker {
                 locale,
             )
             .excluded(self.excluded.clone());
-            let query = items.query.clone();
+            let search = items.search.clone();
             let select = cx
                 .new(|cx| SelectState::new(items, initial, window, cx).searchable(self.searchable));
             let choose = Rc::new(RefCell::new(self.choose.clone()));
@@ -575,7 +591,7 @@ impl RenderOnce for Picker {
             });
             PickerState {
                 select,
-                query,
+                search,
                 options: self.options.clone(),
                 excluded: self.excluded.clone(),
                 selected: self.selected.clone(),
@@ -591,10 +607,10 @@ impl RenderOnce for Picker {
             || current.excluded != self.excluded
             || current.label != self.label
             || current.locale != locale;
-        // set_selected_value clears the search. A filtered list can omit the
-        // committed value temporarily, so reconcile it after the search ends.
+        // set_selected_value clears the search. Only reset a pending choice
+        // when the owner changes the value or the search ends.
         let sync_selection = current.selected != self.selected
-            || (current.query.borrow().is_empty()
+            || (current.search.query.borrow().is_empty()
                 && current.select.read(cx).selected_value() != initial.map(|_| &self.selected));
         if items_changed || sync_selection {
             state.update(cx, |state, cx| {
@@ -607,12 +623,15 @@ impl RenderOnce for Picker {
                             locale,
                         )
                         .excluded(self.excluded.clone());
-                        items.query = state.query.clone();
-                        let query = state.query.borrow();
-                        if !query.is_empty() {
-                            items.search(&query);
+                        if !state.search.query.borrow().is_empty() && !sync_selection {
+                            items.search(&state.search.query.borrow());
+                            if items.position(&self.selected).is_none() {
+                                items.search.hidden_selection.set(initial);
+                            }
                         }
+                        state.search = items.search.clone();
                         select.set_items(items, window, cx);
+                        state.search.hidden_selection.set(None);
                     }
                     if sync_selection {
                         select.set_selected_value(&self.selected, window, cx);
@@ -1189,14 +1208,17 @@ mod tests {
         });
         visual.run_until_parked();
 
-        let trigger = visual.update(|window, cx| {
-            crate::ui::a11y_tree::draw_and_read(window, cx);
-            let combo = gpui::base::test_support::snapshots(window)
+        let combo = |window: &Window| {
+            gpui::base::test_support::snapshots(window)
                 .into_iter()
                 .find(|node| node.role() == Some(Role::ComboBox))
-                .unwrap();
-            assert_eq!(combo.value(), Some("yue-Hant"));
-            combo.bounds()
+                .unwrap()
+        };
+        let trigger = visual.update(|window, cx| {
+            crate::ui::a11y_tree::draw_and_read(window, cx);
+            let trigger = combo(window);
+            assert_eq!(trigger.value(), Some("yue-Hant"));
+            trigger.bounds()
         });
         visual.simulate_click(
             gpui::point(trigger.center().x, trigger.top() + gpui::px(12.)),
@@ -1213,6 +1235,7 @@ mod tests {
         visual.run_until_parked();
         visual.update(|window, cx| {
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(combo(window).value(), Some("yue-Hant"), "while filtering");
             assert!(
                 tree.nodes.iter().any(|n| n.role == "ListItem"
                     && n.name == "Utiliser le code de langue «\u{00a0}gsw\u{00a0}»"),
@@ -1227,11 +1250,7 @@ mod tests {
         visual.run_until_parked();
         visual.update(|window, cx| {
             crate::ui::a11y_tree::draw_and_read(window, cx);
-            let combo = gpui::base::test_support::snapshots(window)
-                .into_iter()
-                .find(|node| node.role() == Some(Role::ComboBox))
-                .unwrap();
-            assert_eq!(combo.value(), Some("yue-Hant"));
+            assert_eq!(combo(window).value(), Some("yue-Hant"));
         });
 
         // Reset selection to Automatic so rows 0..=2 sit at the top of the virtualized list.
@@ -1273,6 +1292,21 @@ mod tests {
                 ("Français · French".into(), "Dans vos langues".into())
             );
         });
+
+        // Automatic and the search result both occupy row zero. Enter must
+        // confirm the visible result, even after a refresh.
+        visual.simulate_input("gsw");
+        visual.run_until_parked();
+        view.update(visual, |probe, cx| {
+            probe.preferred.reverse();
+            cx.notify();
+        });
+        visual.run_until_parked();
+        visual.simulate_keystrokes("enter");
+        assert_eq!(
+            view.read_with(visual, |probe, _| probe.selected.clone()),
+            "gsw"
+        );
     }
 
     #[gpui::test]
