@@ -39,6 +39,7 @@ class AccessibilityLookupTests(unittest.TestCase):
         app.get_process_id.return_value = 42
         app.getRoleName.side_effect = [
             GLibError("atspi_error: The application no longer exists (0)"),
+            GLibError("atspi_error: /org/a11y/atspi/accessible/0/123456789 (1)"),
             "button", "button",
         ]
         app.name = "Open Observatory Night"
@@ -57,7 +58,7 @@ class AccessibilityLookupTests(unittest.TestCase):
               mock.patch("builtins.print") as output, self.assertRaises(SystemExit) as result):
             runpy.run_path(script, run_name="__main__")
         self.assertEqual(result.exception.code, 0)
-        self.assertEqual(registry.getDesktop.call_count, 2)
+        self.assertEqual(registry.getDesktop.call_count, 3)
         self.assertEqual(json.loads(output.call_args.args[0])["name"], app.name)
 
     def test_walk_skips_none_children_from_concurrent_redraw(self):
