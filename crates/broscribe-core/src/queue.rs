@@ -3443,7 +3443,16 @@ impl MergeVoiceFence {
                         && p.speaker == segment.speaker
                         && p.speech_overlap.is_empty()
                 });
-                relevant.push((segment, attribution, joins_previous));
+                // Spelling and word alignment can change without moving any audio.
+                relevant.push((
+                    &segment.track,
+                    segment.speaker,
+                    segment.start.to_bits(),
+                    segment.end.to_bits(),
+                    &segment.speech_overlap,
+                    attribution,
+                    joins_previous,
+                ));
             }
             previous = Some(segment);
         }

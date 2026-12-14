@@ -666,7 +666,15 @@ fn apply_transcript_text_edits_inner(
                             old_fp.clone(),
                             new_fp.clone(),
                         ));
-                        rekeyed_utterances.push(up.clone());
+                        // Editing text preserves the name, but cannot renew voice consent.
+                        if !line_voice_is_forgotten(
+                            &lib,
+                            meeting_id,
+                            std::slice::from_ref(&old_fp),
+                            &up.person_id,
+                        )? {
+                            rekeyed_utterances.push(up.clone());
+                        }
                     }
                 }
             }
@@ -1395,7 +1403,14 @@ pub fn split_transcript_line(
                 up.start = left_fp.start;
                 up.end = left_fp.end;
                 up.text_sha256.clone_from(&left_fp.text_sha256);
-                if up.live_decision.is_none() {
+                if up.live_decision.is_none()
+                    && !line_voice_is_forgotten(
+                        &lib,
+                        meeting_id,
+                        std::slice::from_ref(&orig_fp),
+                        &up.person_id,
+                    )?
+                {
                     left_attributed = Some(up.clone());
                 }
             }
@@ -1890,10 +1905,10 @@ pub(crate) fn speaker_voice_is_forgotten(
 }
 
 /// Whether `person`'s voice was forgotten and has not been renewed since on
-/// any of `source_fps` in `meeting`.
-pub(crate) fn line_voice_is_forgotten(
+/// any of `source_fps` in the same meeting.
+fn line_voice_is_forgotten(
     lib: &Library,
-    meeting: &Meeting,
+    meeting_id: &MeetingId,
     source_fps: &[SegmentFingerprint],
     person: &PersonId,
 ) -> Result<bool> {
@@ -1903,7 +1918,7 @@ pub(crate) fn line_voice_is_forgotten(
     let prints = lib.load_voiceprints(person)?;
     validate_voiceprints_owner(person, &prints)?;
     Ok(!prints.embeddings.iter().any(|vp| {
-        vp.source.meeting_id.as_ref() == Some(&meeting.id)
+        vp.source.meeting_id.as_ref() == Some(meeting_id)
             && vp
                 .source
                 .line
@@ -2369,7 +2384,7 @@ pub fn merge_transcript_lines(
     let kept_line_consented = if !added_lines.is_empty()
         && let Some(person) = &kept_person
     {
-        !line_voice_is_forgotten(&lib, &before_meeting, &kept_fps, person)?
+        !line_voice_is_forgotten(&lib, meeting_id, &kept_fps, person)?
     } else {
         false
     };

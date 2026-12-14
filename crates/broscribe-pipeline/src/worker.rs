@@ -6857,6 +6857,19 @@ mod follow_up_tests {
         );
     }
 
+    fn correct_first_segment(fx: &Fixture, id: &MeetingId, model: &str) {
+        use broscribe_core::ops;
+        ops::with_index(&fx.lib, |tx, idx| {
+            let meeting = tx.load_meeting(id)?;
+            let edits = [ops::SegmentTextEdit {
+                fingerprint: ops::segment_fingerprint(&meeting.segments[0]),
+                text: "Updated spelling.".into(),
+            }];
+            ops::edit_transcript_text(tx, idx, id, &edits, None, Some(model))
+        })
+        .unwrap();
+    }
+
     #[test]
     fn independent_merge_keeps_queued_speaker_and_centroid_work() {
         use crate::import::{ImportOptions, import_file};
@@ -6928,6 +6941,8 @@ mod follow_up_tests {
                 })
                 .unwrap();
             }
+            // Correcting a word does not move the audio being learned.
+            correct_first_segment(&fx, &out.meeting_id, &model);
             let _ = super::tests::run(&fx, &cache);
             let meeting = fx.lib.load_meeting(&out.meeting_id).unwrap();
             assert!(
@@ -7336,6 +7351,18 @@ mod follow_up_tests {
                     .is_empty(),
                 "{case}: Redo must never recreate forgotten voice"
             );
+            if case != "drop-then-undo" {
+                correct_first_segment(&fx, &out.meeting_id, &model);
+                let _ = super::tests::run(&fx, &cache);
+                assert!(
+                    fx.lib
+                        .load_voiceprints(&ana.id)
+                        .unwrap()
+                        .embeddings
+                        .is_empty(),
+                    "{case}: correcting text does not renew consent for inherited speech"
+                );
+            }
         }
 
         // Unrelated renewed line in the same meeting must not grant Undo/Redo consent
