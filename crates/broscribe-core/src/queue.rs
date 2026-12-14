@@ -3678,9 +3678,10 @@ pub(crate) fn pending_reconfirmation(
     speaker: crate::SpeakerId,
     person: &crate::PersonId,
     forget: &str,
+    model: &str,
 ) -> Result<bool> {
     let matches = |input: &serde_json::Value| -> Result<bool> {
-        if input["meeting_id"] != meeting.id.as_str() {
+        if input["meeting_id"] != meeting.id.as_str() || input["model"] != model {
             return Ok(false);
         }
         if input.get("speakers").is_some() {

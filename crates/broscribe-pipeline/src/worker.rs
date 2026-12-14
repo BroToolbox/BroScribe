@@ -8872,6 +8872,84 @@ mod follow_up_tests {
     }
 
     #[test]
+    fn undo_merge_reissues_a_live_confirmation_that_expired_before_undo() {
+        use crate::import::{ImportOptions, import_file};
+        use broscribe_core::ops;
+        let fx = Fixture::new();
+        let cache = fx._tmp.path().join("cache");
+        let model = &fx.config.profile.speaker_embedding;
+        let wav = fx.wav("live-undo.wav", &[(Some(0), 9.0)]);
+        let id = import_file(
+            &fx.env(),
+            &mut crate::testutil::models(),
+            &wav,
+            &ImportOptions::default(),
+        )
+        .unwrap()
+        .meeting_id;
+        let first = SpeakerId::new(1).unwrap();
+        let person = schema::Person::new(fx.lib.new_person_id(), "Synthetic Iris");
+        let mut edit = ops::with_index(&fx.lib, |tx, idx| {
+            tx.save_person(&person)?;
+            idx.upsert_person(tx, &person)?;
+            let mut meeting = tx.load_meeting(&id)?;
+            let centroid = meeting.speaker(first).unwrap().centroid.clone().unwrap();
+            set_test_turns(&mut meeting, &[1, 1, 1]);
+            meeting.speaker_mut(first).unwrap().centroid = Some(centroid);
+            mark_live_lines(&mut meeting, 1..3, &person.id);
+            ops::reconcile_live_speakers(tx.library(), &mut meeting, &fx.config.live)?;
+            assert!(meeting.speaker(first).unwrap().live_promotion.is_some());
+            ops::sync_live_promotions(tx, None, &meeting, model)?;
+            tx.save_meeting(&meeting)?;
+            idx.upsert_meeting(tx, &meeting)?;
+            let spec = ops::plan_line_merge(&meeting, &[0], ops::MergeKeep::First)?;
+            ops::record_review_edit(tx, idx, model, |tx, idx| {
+                ops::merge_transcript_lines(tx, idx, &id, &spec, model)
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap();
+        let samples = || fx.lib.load_voiceprints(&person.id).unwrap().embeddings;
+        let drain = || {
+            let _ = super::tests::run(&fx, &cache);
+        };
+        drain();
+        assert!(samples().is_empty());
+        edit.replay(&fx.lib, false).unwrap();
+        drain();
+        let learned = samples();
+        let live = learned
+            .iter()
+            .find(|vp| vp.source.kind == VoiceprintKind::LiveConfirmation)
+            .unwrap();
+        edit.replay(&fx.lib, true).unwrap();
+        drain();
+        assert!(samples().is_empty());
+        edit.replay(&fx.lib, false).unwrap();
+        drain();
+        assert!(samples().iter().any(|vp| vp.id == live.id));
+        fx.lib
+            .write(|tx| ops::remove_voice_sample(tx, &person.id, &live.id))
+            .unwrap();
+        edit.replay(&fx.lib, true).unwrap();
+        edit.replay(&fx.lib, false).unwrap();
+        drain();
+        assert!(samples().iter().all(|vp| vp.id != live.id));
+        edit.replay(&fx.lib, true).unwrap();
+        ops::with_index(&fx.lib, |tx, idx| {
+            ops::forget_voice(tx, idx, person.id.as_str())
+        })
+        .unwrap();
+        assert_eq!(
+            edit.replay(&fx.lib, false).unwrap_err().code(),
+            "identity_edit_changed"
+        );
+        drain();
+        assert!(samples().is_empty());
+    }
+
+    #[test]
     fn redo_split_retracts_live_samples_outside_the_moved_turn() {
         check_live_retraction(false);
     }

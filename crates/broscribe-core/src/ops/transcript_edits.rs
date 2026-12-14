@@ -1289,6 +1289,7 @@ pub fn split_transcript_line(
     let forgotten = forgotten_speakers(
         &lib,
         &before_meeting,
+        model,
         candidate_speakers
             .iter()
             .copied()
@@ -1887,12 +1888,13 @@ fn max_referenced_speaker_number(meeting: &Meeting) -> u32 {
 fn forgotten_speakers(
     lib: &Library,
     meeting: &Meeting,
+    model: &str,
     speakers: impl IntoIterator<Item = SpeakerId>,
 ) -> Result<BTreeSet<SpeakerId>> {
     let mut forgotten = BTreeSet::new();
     for id in speakers {
         if let Some(sp) = meeting.speaker(id)
-            && speaker_voice_is_forgotten(lib, meeting, sp)?
+            && speaker_voice_is_forgotten(lib, meeting, sp, model)?
         {
             forgotten.insert(id);
         }
@@ -1904,6 +1906,7 @@ pub(crate) fn speaker_voice_is_forgotten(
     lib: &Library,
     meeting: &Meeting,
     sp: &Speaker,
+    model: &str,
 ) -> Result<bool> {
     let forgotten_here = meeting.speaker_forget_revisions.contains_key(&sp.id);
     let Some(pid) = sp.named_person() else {
@@ -1927,7 +1930,7 @@ pub(crate) fn speaker_voice_is_forgotten(
     // A previous merge may have withdrawn all the renewed evidence while
     // the replacement centroid is still waiting for its worker.
     Ok(!queue::pending_reconfirmation(
-        lib, meeting, sp.id, pid, &fence,
+        lib, meeting, sp.id, pid, &fence, model,
     )?)
 }
 
@@ -2332,7 +2335,7 @@ pub fn merge_transcript_lines(
                 .filter_map(|&idx| meeting.segments[idx].speaker),
         )
         .collect();
-    let forgotten = forgotten_speakers(&lib, &before_meeting, affected.iter().copied())?;
+    let forgotten = forgotten_speakers(&lib, &before_meeting, model, affected.iter().copied())?;
     for sp in affected {
         if let Some(person) = meeting.speaker(sp).and_then(Speaker::named_person) {
             people_to_check.insert(person.clone());

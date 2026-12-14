@@ -240,6 +240,7 @@ struct MeetingChange {
     lines: Option<Change<Vec<UtterancePerson>>>,
     line_recording: Option<String>,
     pending_before: Vec<UtterancePerson>,
+    pending_promotions: BTreeMap<SpeakerId, String>,
     live: Option<Change<Vec<LiveAttribution>>>,
     generated: Option<Change<LineMaps>>,
 }
@@ -361,6 +362,7 @@ impl MeetingChange {
             lines: Change::between(before.lines, after.lines),
             line_recording: None,
             pending_before: Vec::new(),
+            pending_promotions: BTreeMap::new(),
             live: Change::between(before.live, after.live),
             generated: Change::between(before.generated, after.generated),
         };
@@ -1217,12 +1219,29 @@ impl ReviewCapture {
                 ))
             })
             .collect::<Result<_>>()?;
-        // A removed attribution can lose its queued confirmation while the edit
-        // is active. Only a past Forget requires proof of a later renewal.
+        // A removed attribution or speaker name can lose its queued
+        // confirmation while the edit is active.
         if self.merge.is_none() {
             for (id, change) in &mut meetings {
-                let Some(lines) = &change.lines else { continue };
                 let before = &self.meetings[id];
+                for delta in &change.speakers {
+                    let Some(promotion) = &delta.before.live_promotion else {
+                        continue;
+                    };
+                    if delta.after.live_promotion == delta.before.live_promotion {
+                        continue;
+                    }
+                    let speaker = delta.before.id;
+                    let person = &promotion.person_id;
+                    let forget = live_identity::forget_fence(lib, person.as_str())?;
+                    if queue::pending_reconfirmation(lib, before, speaker, person, &forget, model)?
+                    {
+                        change
+                            .pending_promotions
+                            .insert(speaker, queue::naming_revision(before, speaker)?);
+                    }
+                }
+                let Some(lines) = &change.lines else { continue };
                 if lines.before.iter().any(|line| {
                     tombstones[&line.person_id].is_some() && !lines.after.contains(line)
                 }) {
@@ -1464,6 +1483,7 @@ impl ReviewEdit {
                 )
                 .chain(change.speakers.iter().map(|s| &s.before.id))
                 .chain(&self.refresh_centroids)
+                .chain(self.refresh_confirmations.keys())
                 .any(|id| {
                     change.speaker_forget_revisions.get(id)
                         != meeting.speaker_forget_revisions.get(id)
@@ -2000,9 +2020,22 @@ impl ReviewEdit {
             // Undo of a split or merge can withdraw the only new sample
             // after the previous edit's confirmation has already expired.
             let mut authorized_reconfirm = BTreeSet::new();
-            if audio_available && !self.refresh_confirmations.is_empty() {
+            let mut refresh = self.refresh_confirmations.clone();
+            if audio_available && !redo {
+                // The original job may have expired while the name was absent,
+                // even if the speaker kept every turn and its centroid.
+                for (&id, revision) in &change.pending_promotions {
+                    if let Some(promotion) =
+                        meeting.speaker(id).and_then(|s| s.live_promotion.as_ref())
+                        && *revision == queue::naming_revision(&meeting, id)?
+                    {
+                        refresh.insert(id, (promotion.person_id.clone(), Some(promotion.at)));
+                    }
+                }
+            }
+            if audio_available && !refresh.is_empty() {
                 let revision = crate::publication::TranscriptRevision::capture(&meeting)?;
-                for (&id, (person, promotion_at)) in &self.refresh_confirmations {
+                for (&id, (person, promotion_at)) in &refresh {
                     if let Some(sp) = meeting.speaker(id)
                         && sp.assignment == Assignment::Confirmed
                         && sp.named_person() == Some(person)
@@ -2052,7 +2085,10 @@ impl ReviewEdit {
                     if sp.centroid.is_some()
                         || (!authorized_reconfirm.contains(&id)
                             && super::transcript_edits::speaker_voice_is_forgotten(
-                                &lib, &meeting, sp,
+                                &lib,
+                                &meeting,
+                                sp,
+                                &self.model,
                             )?)
                     {
                         continue;
