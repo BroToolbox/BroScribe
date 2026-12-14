@@ -245,7 +245,7 @@ pub fn run_template_interactive(
         Queue::open(tx.root())?.restart_finished(tx, TEMPLATE_KIND, &key, value)
     })?;
     let what = format!("template {template_id} of {meeting_id}");
-    let ran = claim_and_run(env, &job, TEMPLATE_KIND, &what, cancelled, |lease| {
+    let ran = claim_and_run(env, &job, None, TEMPLATE_KIND, &what, cancelled, |lease| {
         let config = Config::load(data_dir)?;
         let registry = ProviderRegistry::load(data_dir)?;
         let template = templates::get(data_dir, &input.template_id)?;

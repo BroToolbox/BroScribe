@@ -15,11 +15,19 @@ pub const SEARCH_APPROVAL_CHANGED: &str =
 
 pub const STALE_TRANSCRIPT: &str = "stale_transcript";
 pub const TRANSCRIPT_CHANGED: &str = "The transcript changed. Summarise again.";
+pub const TRANSLATION_TRANSCRIPT_CHANGED: &str = "The transcript changed. Translate again.";
 
 pub fn stale_transcript() -> Error {
     Error::Service {
         code: STALE_TRANSCRIPT,
         message: TRANSCRIPT_CHANGED.into(),
+    }
+}
+
+pub fn stale_translation() -> Error {
+    Error::Service {
+        code: STALE_TRANSCRIPT,
+        message: TRANSLATION_TRANSCRIPT_CHANGED.into(),
     }
 }
 

@@ -2729,7 +2729,7 @@ const OPERATIONS: &[(&str, &[&str])] = &[
         ],
     ),
     ("title", &[]),
-    ("transcript", &["attribute"]),
+    ("transcript", &["attribute", "translate"]),
     (
         "update",
         &[
@@ -3266,6 +3266,16 @@ mod tests {
                 "--cancel-on-stdin-eof"
             ])),
             "models pull"
+        );
+        assert_eq!(
+            operation_name(&args(&[
+                "transcript",
+                "translate",
+                "m-00000a",
+                "--to=pt-BR",
+                "--queue",
+            ])),
+            "transcript translate"
         );
         assert_eq!(operation_name(&args(&["show", "m-00000a"])), "show");
         assert_eq!(

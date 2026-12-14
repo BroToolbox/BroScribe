@@ -38,8 +38,9 @@ pub use registry::{
     ProviderRuntime, ReportedModel, StderrHeader,
 };
 pub use reply::{
-    EnrichmentReply, ReplyContext, TemplateReply, check_enrichment, check_template,
-    enrichment_schema, template_schema,
+    EnrichmentReply, ReplyContext, TemplateReply, TranslatedSegmentReply, TranslationExpectation,
+    TranslationReply, check_enrichment, check_template, check_translation, enrichment_schema,
+    template_schema, translation_schema,
 };
 
 /// Default time allowed for one provider call.

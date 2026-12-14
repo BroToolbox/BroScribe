@@ -561,7 +561,7 @@ pub fn run_enrich_interactive(
     )?;
     let meeting_id = revision.meeting();
     let what = format!("enrichment of {meeting_id}");
-    let ran = claim_and_run(env, &job, ENRICH_KIND, &what, cancelled, |lease| {
+    let ran = claim_and_run(env, &job, None, ENRICH_KIND, &what, cancelled, |lease| {
         let config = Config::load(data_dir)?;
         let registry = ProviderRegistry::load(data_dir)?;
         run_with_providers(
@@ -657,19 +657,27 @@ fn reserve_current(
 }
 
 /// Claims `job` (of `kind`) and runs it with `run`; `None` when a worker
-/// claimed it first and keeps it. Failures (and interruptions) are recorded
+/// claimed it first or already cleaned up the reserved run. Failures (and interruptions) are recorded
 /// on the job; a success removes the kind's finished jobs. `what` names the
 /// run in the interruption error.
 pub(crate) fn claim_and_run<T>(
     env: &Env<'_>,
     job: &JobId,
+    expected_run: Option<&str>,
     kind: &str,
     what: &str,
     cancelled: &AtomicBool,
     run: impl FnOnce(&LeaseHandle) -> Result<T>,
 ) -> Result<Option<T>> {
     let queue = Queue::open(env.lib.root())?;
-    let Some(lease) = queue.claim(env.lib, job, env.probe)? else {
+    let lease = match expected_run {
+        Some(run) => match queue.claim_generation(env.lib, job, run, env.probe) {
+            Err(Error::NotFound(_)) => return Ok(None),
+            result => result?,
+        },
+        None => queue.claim(env.lib, job, env.probe)?,
+    };
+    let Some(lease) = lease else {
         return Ok(None);
     };
     let result = if cancelled.load(Ordering::SeqCst) {
@@ -1889,61 +1897,30 @@ const MAX_WRAPPER_TAG_SCAN_BYTES: usize = 64;
 
 /// Keeps data from closing its wrapper early: wrapper tags
 /// ([`WRAPPER_TAGS`]) inside it (any case, spaces allowed: `</Transcript >`)
-/// lose their angle brackets, including nested reconstructions such as
-/// `<</template>>` or `</<template> >`.
+/// lose their angle brackets, including when nested (`<</segments>>`).
 pub(crate) fn neutralise_tags(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(open) = rest.find('<') {
-        out.push_str(&rest[..open]);
-        let after = &rest[open + 1..];
-        match wrapper_tag_end(after) {
-            Some(close) => {
-                out.push_str(&after[..close]);
-                rest = &after[close + 1..];
-                collapse_outer_wrapper_tags(&mut out, &mut rest);
-            }
-            None => {
+    let mut opens = Vec::new();
+    for ch in text.chars() {
+        match ch {
+            '<' => {
+                opens.push(out.len());
                 out.push('<');
-                rest = after;
             }
+            '>' => {
+                if let Some(pos) = opens.pop() {
+                    let inner = &out[pos + 1..];
+                    if inner.len() <= MAX_WRAPPER_TAG_SCAN_BYTES && is_wrapper_tag(inner) {
+                        out.remove(pos);
+                        continue;
+                    }
+                }
+                out.push('>');
+            }
+            _ => out.push(ch),
         }
     }
-    out.push_str(rest);
     out
-}
-
-/// Strips any outer wrapper tag reconstructed across `out`'s unclosed trailing
-/// `<` and `rest`'s leading `>` right after an inner wrapper tag was stripped.
-fn collapse_outer_wrapper_tags(out: &mut String, rest: &mut &str) {
-    loop {
-        let tail_start =
-            out.ceil_char_boundary(out.len().saturating_sub(MAX_WRAPPER_TAG_SCAN_BYTES));
-        let tail = &out[tail_start..];
-        let Some(rel_open) = tail.rfind('<') else {
-            break;
-        };
-        let open_idx = tail_start + rel_open;
-        let prefix = &out[open_idx + 1..];
-        if prefix.contains('>') {
-            break;
-        }
-        let remaining_budget = MAX_WRAPPER_TAG_SCAN_BYTES.saturating_sub(prefix.len());
-        if remaining_budget == 0 {
-            break;
-        }
-        let rest_window = &rest[..rest.floor_char_boundary(remaining_budget)];
-        let Some(close) = rest_window.find('>') else {
-            break;
-        };
-        let candidate = format!("{prefix}{}", &rest_window[..close]);
-        if !is_wrapper_tag_name(&candidate) {
-            break;
-        }
-        out.remove(open_idx);
-        out.push_str(&rest_window[..close]);
-        *rest = &rest[close + 1..];
-    }
 }
 
 /// Tags that delimit blocks of a prompt; data never carries them.
@@ -1954,20 +1931,13 @@ const WRAPPER_TAGS: &[&str] = &[
     "template",
     "instructions",
     "parts",
+    "segments",
 ];
 
-fn is_wrapper_tag_name(inner: &str) -> bool {
-    let trimmed = inner.trim();
-    let name = trimmed.strip_prefix('/').unwrap_or(trimmed).trim();
+fn is_wrapper_tag(inner: &str) -> bool {
+    let inner = inner.trim();
+    let name = inner.strip_prefix('/').unwrap_or(inner).trim();
     WRAPPER_TAGS.iter().any(|t| name.eq_ignore_ascii_case(t))
-}
-
-/// The offset of the `>` closing a wrapper tag that starts `s` (just after
-/// its `<`), if `s` starts one. Tags are short: only a bounded prefix is
-/// searched.
-fn wrapper_tag_end(s: &str) -> Option<usize> {
-    let close = s[..s.floor_char_boundary(MAX_WRAPPER_TAG_SCAN_BYTES)].find('>')?;
-    is_wrapper_tag_name(&s[..close]).then_some(close)
 }
 
 fn status_of(s: ReplyStatus) -> ActionStatus {
@@ -3993,6 +3963,10 @@ endpoint = "chat/completions"
         }];
         let red_p = reduce_prompt(&parts, Reduce::Final, None, None, Some(body)).unwrap();
         assert_eq!(red_p.matches("</template>").count(), 1, "{red_p}");
+        assert_eq!(
+            neutralise_tags("a <</segments>> b </<segments> > c < b </segments> > d"),
+            "a /segments b /segments  c < b /segments > d"
+        );
     }
 
     #[test]
@@ -4349,7 +4323,8 @@ endpoint = "chat/completions"
         // Runs here and publishes through the lease.
         let job = reserve_current(&fx.env(), &id, Some("fake"), None, None, false, None).unwrap();
         assert!(queue.get(&job).unwrap().is_interactive());
-        let ran = claim_and_run(&fx.env(), &job, ENRICH_KIND, "run", &never, run_fake).unwrap();
+        let ran =
+            claim_and_run(&fx.env(), &job, None, ENRICH_KIND, "run", &never, run_fake).unwrap();
         assert!(ran.is_some());
         assert!(fx.lib.load_meeting(&id).unwrap().enrichment.is_some());
         assert!(
@@ -4368,7 +4343,7 @@ endpoint = "chat/completions"
             .claim(&fx.lib, &job, &FakeProcessProbe::new(std::process::id()))
             .unwrap()
             .unwrap();
-        let out = claim_and_run(&fx.env(), &job, ENRICH_KIND, "run", &never, |_| {
+        let out = claim_and_run(&fx.env(), &job, None, ENRICH_KIND, "run", &never, |_| {
             panic!("the worker's job never runs here")
         })
         .unwrap();
@@ -4413,36 +4388,44 @@ endpoint = "chat/completions"
         let cancelled = AtomicBool::new(false);
         let job = reserve_current(&fx.env(), &id, None, None, None, false, None).unwrap();
         let what = format!("enrichment of {id}");
-        let err = claim_and_run(&fx.env(), &job, ENRICH_KIND, &what, &cancelled, |lease| {
-            // Ctrl-C arrives while the provider works.
-            struct Interrupting<'a>(&'a AtomicBool, FakeLlm);
-            impl LlmProvider for Interrupting<'_> {
-                fn id(&self) -> &str {
-                    self.1.id()
+        let err = claim_and_run(
+            &fx.env(),
+            &job,
+            None,
+            ENRICH_KIND,
+            &what,
+            &cancelled,
+            |lease| {
+                // Ctrl-C arrives while the provider works.
+                struct Interrupting<'a>(&'a AtomicBool, FakeLlm);
+                impl LlmProvider for Interrupting<'_> {
+                    fn id(&self) -> &str {
+                        self.1.id()
+                    }
+                    fn model(&self) -> Option<&str> {
+                        None
+                    }
+                    fn complete_json(&self, p: &str, s: &Value, t: Duration) -> Result<Completion> {
+                        self.0.store(true, Ordering::SeqCst);
+                        self.1.complete_json(p, s, t)
+                    }
                 }
-                fn model(&self) -> Option<&str> {
-                    None
-                }
-                fn complete_json(&self, p: &str, s: &Value, t: Duration) -> Result<Completion> {
-                    self.0.store(true, Ordering::SeqCst);
-                    self.1.complete_json(p, s, t)
-                }
-            }
-            let llm = FakeLlm::new("fake");
-            llm.push_reply(reply("{{S2}} writes notes", "S2", &[]));
-            let provider = Interrupting(&cancelled, llm);
-            enrich_published(
-                &fx.env(),
-                &[&provider],
-                &id,
-                None,
-                None,
-                DEFAULT_TIMEOUT,
-                Some(lease),
-                Some(&cancelled),
-                AutoApproval::Manual,
-            )
-        })
+                let llm = FakeLlm::new("fake");
+                llm.push_reply(reply("{{S2}} writes notes", "S2", &[]));
+                let provider = Interrupting(&cancelled, llm);
+                enrich_published(
+                    &fx.env(),
+                    &[&provider],
+                    &id,
+                    None,
+                    None,
+                    DEFAULT_TIMEOUT,
+                    Some(lease),
+                    Some(&cancelled),
+                    AutoApproval::Manual,
+                )
+            },
+        )
         .unwrap_err();
         assert_eq!(err.code(), "interrupted");
         assert!(fx.lib.load_meeting(&id).unwrap().enrichment.is_none());

@@ -59,6 +59,78 @@ fn every_worker_command_refuses_before_config_library_models_or_replay_files() {
 }
 
 #[test]
+fn published_translation_worker_repairs_with_unreadable_provider_settings() {
+    use broscribe_core::Library;
+    use broscribe_core::index::Index;
+    use broscribe_core::queue::{Queue, TRANSLATE_KIND, translate_job_key};
+    use broscribe_core::schema::{Meeting, Source, TranscriptTranslation, now};
+    use broscribe_core::translation::source_fingerprint;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    std::fs::create_dir(&data).unwrap();
+    let lib = Library::open(tmp.path().join("library"))
+        .unwrap()
+        .with_cleanup_profile(&data);
+    let queue = Queue::open(lib.root()).unwrap();
+    let id = lib.new_meeting_id().unwrap();
+    let mut meeting = Meeting::new(id.clone(), Source::Import, now());
+    let job = lib
+        .write(|tx| {
+            let fingerprint = source_fingerprint(&meeting);
+            let job = queue.restart_finished(
+                tx,
+                TRANSLATE_KIND,
+                &translate_job_key(&id, "es"),
+                serde_json::json!({
+                    "meeting_id": id, "lang": "es", "provider": "synthetic",
+                    "source_fingerprint": fingerprint,
+                }),
+            )?;
+            let run = queue.get(&job)?.generation_run.unwrap();
+            meeting
+                .published_generation_runs
+                .insert(job.to_string(), run);
+            meeting.translations.insert(
+                "es".into(),
+                TranscriptTranslation {
+                    target_lang: "es".into(),
+                    provider: "synthetic".into(),
+                    model: None,
+                    translated_at: now(),
+                    source_fingerprint: fingerprint,
+                    segments: Vec::new(),
+                },
+            );
+            tx.create_meeting_dir(&meeting)?;
+            tx.save_meeting(&meeting)?;
+            Ok(job)
+        })
+        .unwrap();
+    assert!(!Index::health(lib.root()).unwrap().is_current());
+    std::fs::write(data.join("config.toml"), b"[").unwrap();
+    std::fs::write(data.join("models.toml"), b"[").unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_broscribe-worker"))
+        .arg("--library")
+        .arg(lib.root())
+        .args(["run-one", job.as_str()])
+        .env("BROSCRIBE_DATA_DIR", &data)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let events = String::from_utf8(output.stdout).unwrap();
+    assert!(events.contains("\"event\":\"job_done\""), "{events}");
+    assert!(Index::health(lib.root()).unwrap().is_current());
+    assert_eq!(lib.load_meeting(&id).unwrap(), meeting);
+}
+
+#[test]
 fn independently_admitted_live_child_keeps_profile_fenced_after_parent_crashes() {
     let tmp = tempfile::tempdir().unwrap();
     let data = tmp.path().join("data");

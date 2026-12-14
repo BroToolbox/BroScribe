@@ -87,12 +87,13 @@ use crate::import::{
 use crate::record::{self, RecordInput};
 use crate::reidentify::{MEETINGS_PER_RUN, REIDENTIFY_KIND};
 use crate::template::TEMPLATE_KIND;
+use crate::translate::TRANSLATE_KIND;
 use broscribe_core::queue::{
     RECORD_FINAL_KIND as FINALIZE_KIND, RECORD_PROVISIONAL_KIND as PROVISIONAL_KIND,
 };
 
 /// Every kind the worker runs, in no particular order (jobs run oldest first).
-pub const WORKER_KINDS: [&str; 11] = [
+pub const WORKER_KINDS: [&str; 12] = [
     IMPORT_KIND,
     MANIFEST_KIND,
     CONFIRM_KIND,
@@ -102,6 +103,7 @@ pub const WORKER_KINDS: [&str; 11] = [
     PROVISIONAL_KIND,
     ENRICH_KIND,
     TEMPLATE_KIND,
+    TRANSLATE_KIND,
     REPROCESS_KIND,
     REIDENTIFY_KIND,
 ];
@@ -480,7 +482,7 @@ fn dispatch(
         FINALIZE_KIND | PROVISIONAL_KIND => {
             record_job(env, provider, opts, models, queue, job, summary)
         }
-        ENRICH_KIND | TEMPLATE_KIND | REPROCESS_KIND => {
+        ENRICH_KIND | TEMPLATE_KIND | TRANSLATE_KIND | REPROCESS_KIND => {
             processing_job(env, provider, opts, queue, job, emit, &mut meeting, summary)
         }
         REIDENTIFY_KIND => reidentify_job(env, opts, queue, job, emit, tried, summary),
@@ -760,6 +762,14 @@ fn processing_job(
             Some(&lease),
         )
         .map(|run| review_of(run, |o| o.needs_review)),
+        TRANSLATE_KIND => crate::translate::run_translate_job(
+            env,
+            &claimed_input,
+            &opts.data_dir,
+            opts.secrets.as_ref(),
+            Some(&lease),
+        )
+        .map(|_| QueuedRun::Ran(Vec::new())),
         _ => crate::reprocess::run_reprocess_job_leased(env, &claimed_input, provider, &lease).map(
             |out| {
                 if let Some(publication) = out.publication {
@@ -843,7 +853,7 @@ fn processing_job(
             Ok(Outcome::Done(message))
         }
         Err(error) => {
-            if matches!(kind.as_str(), ENRICH_KIND | TEMPLATE_KIND)
+            if matches!(kind.as_str(), ENRICH_KIND | TEMPLATE_KIND | TRANSLATE_KIND)
                 && matches!(
                     error.code(),
                     "consent_required" | broscribe_core::publication::STALE_TRANSCRIPT

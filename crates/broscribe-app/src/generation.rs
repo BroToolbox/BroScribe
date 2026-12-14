@@ -13,6 +13,7 @@
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
+use broscribe_core::activity::ActivityKind;
 use broscribe_core::config::NotificationsSettings;
 use broscribe_core::queue::{ENRICH_KIND, JobId, JobState, Queue, TEMPLATE_KIND, template_job_key};
 use broscribe_core::schema::Meeting;
@@ -163,9 +164,12 @@ pub fn generation_cause(stored: &str) -> String {
     if stored.is_empty() {
         return String::new();
     }
-    let queue_words = match stored {
+    let queue_words = match stored.strip_suffix(" (stale_transcript)").unwrap_or(stored) {
         broscribe_core::publication::TRANSCRIPT_CHANGED => {
             Some(broscribe_core::publication::TRANSCRIPT_CHANGED)
+        }
+        broscribe_core::publication::TRANSLATION_TRANSCRIPT_CHANGED => {
+            Some(broscribe_core::publication::TRANSLATION_TRANSCRIPT_CHANGED)
         }
         "interrupted" => Some("It was stopped before it finished."),
         "worker crashed" | "worker exited without completing the job" => {
@@ -190,11 +194,15 @@ pub fn generation_cause(stored: &str) -> String {
     }
 }
 
-pub(crate) fn generation_recovery(cause: &str, template: bool) -> &str {
-    if template && cause == broscribe_core::publication::TRANSCRIPT_CHANGED {
-        "The transcript changed. Run the template again."
-    } else {
-        cause
+pub(crate) fn generation_recovery(cause: &str, kind: ActivityKind) -> &str {
+    match (cause, kind) {
+        (broscribe_core::publication::TRANSCRIPT_CHANGED, ActivityKind::Template) => {
+            "The transcript changed. Run the template again."
+        }
+        (broscribe_core::publication::TRANSCRIPT_CHANGED, ActivityKind::Translation) => {
+            broscribe_core::publication::TRANSLATION_TRANSCRIPT_CHANGED
+        }
+        _ => cause,
     }
 }
 
@@ -292,7 +300,7 @@ pub fn notification(
             "Template result not generated",
             format!(
                 "BroScribe couldn't run “{name}” for “{meeting}”. {}",
-                cause(generation_recovery(message, true))
+                cause(generation_recovery(message, ActivityKind::Template))
             ),
         ),
     };
@@ -883,6 +891,17 @@ mod stored_error_tests {
                 "The transcript changed. Summarise again.",
             ),
             (
+                broscribe_core::publication::stale_translation().to_string(),
+                "The transcript changed. Translate again.",
+            ),
+            (
+                {
+                    let error = broscribe_core::publication::stale_translation();
+                    format!("{error} ({})", error.code())
+                },
+                "The transcript changed. Translate again.",
+            ),
+            (
                 Error::ConsentRequired(
                     broscribe_core::publication::PROVIDER_APPROVAL_CHANGED.into(),
                 )
@@ -937,6 +956,27 @@ mod stored_error_tests {
                 assert!(!text.contains(raw), "{raw} shown for {stored}: {text}");
             }
         }
+        assert_eq!(
+            generation_recovery(
+                broscribe_core::publication::TRANSCRIPT_CHANGED,
+                ActivityKind::Summary
+            ),
+            broscribe_core::publication::TRANSCRIPT_CHANGED
+        );
+        assert_eq!(
+            generation_recovery(
+                broscribe_core::publication::TRANSCRIPT_CHANGED,
+                ActivityKind::Template
+            ),
+            "The transcript changed. Run the template again."
+        );
+        assert_eq!(
+            generation_recovery(
+                broscribe_core::publication::TRANSCRIPT_CHANGED,
+                ActivityKind::Translation
+            ),
+            broscribe_core::publication::TRANSLATION_TRANSCRIPT_CHANGED
+        );
     }
 }
 

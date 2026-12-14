@@ -16,7 +16,7 @@ use crate::process::ProcessProbe;
 use crate::queue::{
     CONFIRM_KIND, ENRICH_KIND, GENERATION_CANCELLED, IMPORT_KIND, Job, JobId, JobState,
     MANIFEST_KIND, MAX_ATTEMPTS, PLAYBACK_KIND, Queue, QueueSnapshot, RECORD_FINAL_KIND,
-    RECORD_PROVISIONAL_KIND, REPROCESS_KIND, REVOKED, TEMPLATE_KIND, VECTORS_KIND,
+    RECORD_PROVISIONAL_KIND, REPROCESS_KIND, REVOKED, TEMPLATE_KIND, TRANSLATE_KIND, VECTORS_KIND,
     default_retry_delay, kind_label,
 };
 use crate::schema::{Meeting, ProcessingStatus};
@@ -63,6 +63,7 @@ pub enum ActivityKind {
     Import,
     Summary,
     Template,
+    Translation,
     SpeakerRecheck,
     ModelDownload,
     PlaybackPreparation,
@@ -78,6 +79,7 @@ impl ActivityKind {
             IMPORT_KIND | MANIFEST_KIND => Self::Import,
             ENRICH_KIND => Self::Summary,
             TEMPLATE_KIND => Self::Template,
+            TRANSLATE_KIND => Self::Translation,
             REIDENTIFY_KIND => Self::SpeakerRecheck,
             PLAYBACK_KIND => Self::PlaybackPreparation,
             CONFIRM_KIND => Self::VoiceLearning,
@@ -105,6 +107,7 @@ impl ActivityKind {
                     || "Template failed".into(),
                     |name| format!("Template failed · {name}"),
                 ),
+            Self::Translation => "Translation failed".into(),
             Self::SpeakerRecheck => "Speaker recheck failed".into(),
             Self::ModelDownload => format!("Download failed · {label}"),
             Self::PlaybackPreparation => "Playback preparation failed".into(),
@@ -145,6 +148,7 @@ impl ActivityKind {
                     || "Template complete".into(),
                     |name| format!("Template complete · {name}"),
                 ),
+            Self::Translation => "Translation complete".into(),
             Self::SpeakerRecheck => "Speaker recheck complete".into(),
             Self::ModelDownload => format!("Downloaded · {label}"),
             Self::PlaybackPreparation => "Playback ready".into(),
@@ -245,6 +249,8 @@ pub struct ActivityCopyMeta {
     pub job_kind: Option<String>,
     /// Concise plain-English cause sentence when present.
     pub cause: Option<String>,
+    /// Kept when the app adds a more specific cause from a worker event.
+    pub profile_explanation: Option<&'static str>,
     /// Underlying queue job `updated_at` timestamp (for daemon completion fences).
     pub updated_at: Option<DateTime<FixedOffset>>,
     /// 0-based runnable position among all local runnable jobs (scheduler order).
@@ -583,6 +589,11 @@ fn retry<'a>(
     }
     let input = |key| job.input.get(key).and_then(serde_json::Value::as_str);
     let id = meeting.map(|m| m.id.as_str());
+    // One argument per value (`--to=<lang>`, etc.), so values starting with `-`
+    // or matching global flags never read as options.
+    let to_arg;
+    let provider_arg;
+    let expect_arg;
     let mut args: Vec<String> = match job.kind.as_str() {
         RECORD_FINAL_KIND if state == ActivityState::Failed => {
             let session = input("session_id")
@@ -608,6 +619,32 @@ fn retry<'a>(
         }
         ENRICH_KIND => vec!["enrich", id?, "--queue"],
         TEMPLATE_KIND => vec!["templates", "run", id?, input("template_id")?, "--queue"],
+        TRANSLATE_KIND => {
+            if let Some(run) = job.generation_run.as_deref()
+                && let Some(meeting) = meeting.filter(|meeting| job.generation_published(meeting))
+            {
+                // A superseded translation has no result left to repair.
+                meeting.translations.get(input("lang")?)?;
+                return Some(ActivityAction::cli(
+                    ActivityVerb::Retry,
+                    ["queue", "repair-translation", job.id.as_str(), "--run", run],
+                ));
+            }
+            to_arg = format!(
+                "--to={}",
+                crate::translation::normalize_lang(input("lang")?).ok()?
+            );
+            let mut args = vec!["transcript", "translate", id?, &to_arg, "--queue"];
+            if let Some(provider) = input("provider") {
+                provider_arg = format!("--provider={provider}");
+                args.push(&provider_arg);
+            }
+            if let Some(expected) = input("provider_confirmation") {
+                expect_arg = format!("--expect-providers={expected}");
+                args.push(&expect_arg);
+            }
+            args
+        }
         _ => return None,
     }
     .into_iter()
@@ -1544,13 +1581,12 @@ fn queue_activity<'a>(
         let mut actions = Vec::new();
         if local
             && matches!(state, ActivityState::Queued | ActivityState::Running)
-            && matches!(job.kind.as_str(), ENRICH_KIND | TEMPLATE_KIND)
+            && matches!(
+                job.kind.as_str(),
+                ENRICH_KIND | TEMPLATE_KIND | TRANSLATE_KIND
+            )
             && let Some(run) = job.generation_run.as_deref()
-            && !meeting.is_some_and(|m| {
-                m.published_generation_runs
-                    .get(job.id.as_str())
-                    .is_some_and(|published| published == run)
-            })
+            && !meeting.is_some_and(|m| job.generation_published(m))
         {
             actions.push(ActivityAction::cli(
                 ActivityVerb::Cancel,
@@ -1668,20 +1704,25 @@ fn queue_activity<'a>(
             }
             None => words,
         };
+        let profile_explanation =
+            (!local).then_some("This job belongs to another or unconfirmed BroScribe profile.");
         let words = if local && let Some((prefix, cause)) = final_save {
             format!("{words}. {prefix} {cause}")
-        } else if local {
-            words
-        } else {
+        } else if let Some(explanation) = profile_explanation {
             let prefix = if words.ends_with(['.', '!', '?']) {
                 words
             } else {
                 format!("{words}.")
             };
-            format!("{prefix} This job belongs to another or unconfirmed BroScribe profile.")
+            format!("{prefix} {explanation}")
+        } else {
+            words
         };
         if state == ActivityState::Failed
-            && matches!(job.kind.as_str(), ENRICH_KIND | TEMPLATE_KIND)
+            && matches!(
+                job.kind.as_str(),
+                ENRICH_KIND | TEMPLATE_KIND | TRANSLATE_KIND
+            )
             && let Some(error) = &job.error
         {
             generation_failures.insert(job.id.to_string(), error.clone());
@@ -1789,6 +1830,7 @@ fn queue_activity<'a>(
             copy_meta: Some(ActivityCopyMeta {
                 job_kind: Some(job.kind),
                 cause,
+                profile_explanation,
                 updated_at: Some(job.updated_at),
                 local_runnable_rank,
                 local_provisional_rank,
@@ -2853,6 +2895,66 @@ mod tests {
         // Invalid stored template IDs are omitted safely rather than injecting flags.
         assert_eq!(retry_args(Some("Bad Id")), base);
         assert_eq!(retry_args(Some("../escape")), base);
+    }
+
+    #[test]
+    fn a_failed_translation_retries_with_its_language_as_one_argument() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(temp.path().join(crate::paths::PEOPLE_DIR)).unwrap();
+        let lib = Library::open_existing(temp.path()).unwrap();
+        let queue = Queue::open(lib.root()).unwrap();
+        let meeting = Meeting::new(MeetingId::parse("m-123abc").unwrap(), Source::Import, now());
+        let probe = Probe(true);
+        let job = lib
+            .write(|tx| {
+                tx.create_meeting_dir(&meeting)?;
+                tx.save_meeting(&meeting)?;
+                queue.enqueue(
+                    tx,
+                    TRANSLATE_KIND,
+                    &crate::queue::translate_job_key(&meeting.id, "pt-BR"),
+                    json!({
+                        "meeting_id": meeting.id,
+                        "lang": "pt-BR",
+                        "provider": "synthetic",
+                        "provider_confirmation": "synthetic-confirm"
+                    }),
+                )
+            })
+            .unwrap();
+        // Queued: it can be cancelled with its run token.
+        let items = snapshot(&lib, &probe, now()).unwrap().items;
+        let row = items.iter().find(|i| i.id == job.as_str()).unwrap();
+        assert_eq!(row.kind, ActivityKind::Translation);
+        assert_eq!(row.label, "Translating to pt-BR");
+        assert_eq!(row.actions[0].verb, ActivityVerb::Cancel);
+        let lease = queue.claim(&lib, &job, &probe).unwrap().unwrap();
+        lease
+            .fail_terminal(&lib, crate::publication::TRANSCRIPT_CHANGED)
+            .unwrap();
+        lease.release(&lib).unwrap();
+        let snap = snapshot(&lib, &probe, now()).unwrap();
+        let row = snap.items.iter().find(|i| i.id == job.as_str()).unwrap();
+        assert_eq!(row.state, ActivityState::Failed);
+        assert_eq!(row.label, "Translation failed");
+        let retry = row
+            .actions
+            .iter()
+            .find(|a| a.verb == ActivityVerb::Retry)
+            .unwrap();
+        assert_eq!(
+            retry.command.as_deref().unwrap(),
+            [
+                "transcript",
+                "translate",
+                "m-123abc",
+                "--to=pt-BR",
+                "--queue",
+                "--provider=synthetic",
+                "--expect-providers=synthetic-confirm",
+            ]
+        );
+        assert!(snap.generation_failures.contains_key(job.as_str()));
     }
 
     #[test]

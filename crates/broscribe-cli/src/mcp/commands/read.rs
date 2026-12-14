@@ -301,6 +301,7 @@ impl Server {
                     to: p.to,
                     find_stdin: true,
                     words: false,
+                    translation: None,
                 },
             },
             Some(p.query),
