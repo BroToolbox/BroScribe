@@ -3095,19 +3095,33 @@ impl SetupAssistant {
                                 .read(cx)
                                 .running_for_speech_profile(&profile);
                             if !running_speech {
-                                let matches = this
-                                    .state
-                                    .read(cx)
-                                    .model_catalog()
-                                    .read(cx)
-                                    .list_matches_profile(&profile);
-                                if !matches {
-                                    cx.notify();
-                                    return;
-                                }
-                                if this.wants_download(cx) && !this.download_profile(cx) {
-                                    cx.notify();
-                                    return;
+                                let required = {
+                                    let catalog = this.state.read(cx).model_catalog().read(cx);
+                                    if !catalog.list_matches_profile(&profile) {
+                                        None
+                                    } else {
+                                        Some(required_profile_models(catalog.list()).map(|rows| {
+                                            rows.into_iter().any(|row| !row.installed())
+                                        }))
+                                    }
+                                };
+                                match required {
+                                    None => {
+                                        cx.notify();
+                                        return;
+                                    }
+                                    Some(Err(err)) => {
+                                        this.progress_error = Some(err);
+                                        cx.notify();
+                                        return;
+                                    }
+                                    Some(Ok(true)) => {
+                                        if !this.download_profile(cx) {
+                                            cx.notify();
+                                            return;
+                                        }
+                                    }
+                                    Some(Ok(false)) => {}
                                 }
                             }
                         }
@@ -12173,6 +12187,72 @@ mod tests {
         assert!(
             !disk2.setup.completed_steps.iter().any(|s| s == "models"),
             "fresh refresh_checked must prevent completing models when live_model is missing"
+        );
+    }
+
+    #[gpui::test]
+    fn setup_models_stays_on_step_when_refreshed_profile_cannot_resolve(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let fp = Config::default().profile.speech_profile_fingerprint();
+        let fp_c = fp.clone();
+        let list_calls = Arc::new(AtomicUsize::new(0));
+        let calls_c = Arc::clone(&list_calls);
+        let state = state_with_fake_cli(cx, dir.path(), move |req, _| {
+            if req.full_joined().contains("models list") {
+                let n = calls_c.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 1 {
+                    return Ok(serde_json::json!({
+                        "active_speech_profile": { "speech_profile_fingerprint": fp_c },
+                        "profile_models": ["acorn"],
+                        "models": [{"id": "acorn", "display_name": "Acorn", "roles": ["asr"], "state": "installed", "bytes": 1000}]
+                    }));
+                }
+                return Ok(serde_json::json!({
+                    "active_speech_profile": { "speech_profile_fingerprint": fp_c },
+                    "profile_models_error": "Selected VAD model 'custom-vad' is missing from models.toml.",
+                    "models": [{"id": "acorn", "display_name": "Acorn", "roles": ["asr"], "state": "installed", "bytes": 1000}]
+                }));
+            }
+            Ok(serde_json::json!({}))
+        });
+
+        cx.update(gpui::init);
+        let win = cx.add_window(|window, cx| {
+            let mut view = SetupAssistant::new(state.clone(), fake_deps(), window, cx);
+            view.step = Step::Models;
+            view
+        });
+        state.update(cx, |s, cx| {
+            s.model_catalog().update(cx, |c, cx| c.refresh(cx))
+        });
+        cx.run_until_parked();
+        assert_eq!(list_calls.load(Ordering::SeqCst), 1);
+
+        win.update(cx, |this, _, cx| this.save_language(true, cx))
+            .unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(list_calls.load(Ordering::SeqCst), 2);
+        win.read_with(cx, |this, _| {
+            assert_eq!(
+                this.step,
+                Step::Models,
+                "resolution error on refreshed profile must keep Setup on Models"
+            );
+            assert!(
+                this.progress_error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("custom-vad")),
+                "resolution error must be surfaced: {:?}",
+                this.progress_error
+            );
+        })
+        .unwrap();
+        let data_dir = state.read_with(cx, |s, _| s.paths().data_dir.clone());
+        let disk = Config::load(&data_dir).unwrap();
+        assert!(
+            !disk.setup.completed_steps.iter().any(|s| s == "models"),
+            "models step must not be marked complete when profile resolution failed"
         );
     }
 
