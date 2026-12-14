@@ -805,7 +805,15 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
             "NotificationHost::post_update_if_ready",
         ],
     ),
-    LocalizedScope::Items("ui/select.rs", &["no_matches", "Picker::render"]),
+    LocalizedScope::Items(
+        "ui/select.rs",
+        &[
+            "no_matches",
+            "Picker::render",
+            "option_row",
+            "Options::search",
+        ],
+    ),
     LocalizedScope::Items(
         "launch.rs",
         &[

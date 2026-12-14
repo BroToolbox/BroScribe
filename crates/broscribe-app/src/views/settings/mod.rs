@@ -1099,11 +1099,13 @@ pub(crate) fn row() -> Div {
 // ---- models (shared in crate::model_catalog) ----
 
 pub(crate) use crate::model_catalog::{
-    ModelRow, ModelsList, ProfileChoice, PullCancel, PullState, hotword_note, model_state_label,
+    ModelRow, ModelsList, PullCancel, PullState, hotword_note, model_state_label,
     parse_models_list, required_profile_models, spawn_pull, transcription_block, verify_failure,
 };
 #[cfg(test)]
-pub(crate) use crate::model_catalog::{PullProgress, download_failure, parse_pull_line, run_pull};
+pub(crate) use crate::model_catalog::{
+    ProfileChoice, PullProgress, download_failure, parse_pull_line, run_pull,
+};
 
 /// “Couldn't open that folder as a library. {Cause}.” (SET-64, WRT-08).
 pub(crate) fn library_open_failure(cause: &str) -> String {
@@ -11116,5 +11118,120 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
         assert!(!state.read_with(cx, |s, cx| {
             s.model_catalog().read(cx).any_pull_in_progress()
         }));
+    }
+
+    #[gpui::test]
+    fn transcription_language_picker_reorders_live_and_keeps_model_warning(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.profile.asr = "parakeet-en".into();
+        cfg.default_language = Some("fr".into());
+        let listing = serde_json::json!({
+            "models": [
+                {
+                    "id": "parakeet-en",
+                    "display_name": "Parakeet English",
+                    "roles": ["asr"],
+                    "languages": ["en"],
+                    "state": "installed",
+                    "active_for": ["asr"],
+                    "license": "CC-BY-4.0",
+                    "license_verified": true,
+                    "platform_supported": true
+                }
+            ],
+            "profiles": [
+                {
+                    "id": "parakeet-en",
+                    "description": "Parakeet English",
+                    "asr": "parakeet-en",
+                    "languages": ["en"],
+                    "active": true
+                }
+            ]
+        });
+        let list_for_cli = listing.clone();
+        let cli = TestCli::fake(move |req, _| {
+            if req.full_joined().contains("models list") {
+                return Ok(list_for_cli.clone());
+            }
+            Ok(serde_json::json!({}))
+        });
+        let (state, view, visual) = settings_root_window_with(cx, dir.path(), cfg, cli);
+        visual.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.set_page(SettingsPage::Transcription, window, cx);
+                let list = parse_models_list(&listing);
+                this.state
+                    .read(cx)
+                    .model_catalog()
+                    .clone()
+                    .update(cx, |c, cx| c.set_list_for_tests(list, cx));
+            });
+        });
+        visual.run_until_parked();
+
+        // Update preferred_languages live and verify the warning stays and the picker reorders.
+        state.update(visual, |s, cx| {
+            let mut next = s.config().clone();
+            next.set_preferred_languages(["fr", "ja"]).unwrap();
+            s.set_config(next, cx);
+        });
+        visual.run_until_parked();
+
+        let trigger = visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            let (_, warning) = tree.read(tree.find("settings-language-support"));
+            assert!(
+                warning.contains("doesn't list Français · French"),
+                "expected SET-F25 warning to survive P6-2: {warning:?}"
+            );
+            let picker_ix = tree.find("settings-language-picker");
+            gpui::base::test_support::snapshots(window)
+                .into_iter()
+                .find(|node| {
+                    node.role() == Some(gpui::Role::ComboBox)
+                        && node.value().is_some()
+                        && tree.nodes[picker_ix].name == "Meeting language"
+                })
+                .expect("settings-language-picker ComboBox")
+                .bounds()
+        });
+        visual.simulate_click(
+            gpui::point(trigger.center().x, trigger.top() + gpui::px(12.)),
+            Default::default(),
+        );
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            let list_ix = tree
+                .nodes
+                .iter()
+                .position(|node| node.role == "List")
+                .expect("open settings language list");
+            let items: Vec<_> = tree
+                .subtree(list_ix)
+                .into_iter()
+                .filter(|&ix| tree.nodes[ix].role == "ListItem")
+                .map(|ix| {
+                    (
+                        tree.nodes[ix].name.clone(),
+                        tree.nodes[ix].description.clone(),
+                    )
+                })
+                .collect();
+            assert_eq!(items[0], ("Automatic".into(), String::new()));
+            assert_eq!(
+                items[1],
+                ("Français · French".into(), "In Your languages".into())
+            );
+            assert_eq!(
+                items[2],
+                ("日本語 · Japanese".into(), "In Your languages".into())
+            );
+            assert_eq!(items[3].1, "");
+        });
     }
 }

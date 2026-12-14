@@ -225,18 +225,40 @@ pub(crate) const LANGUAGE_NAMES: &[(&str, &str)] = &[
     ("ca", "Català · Catalan"),
 ];
 
+fn known_language_name(code: &str) -> Option<&'static str> {
+    LANGUAGE_NAMES
+        .iter()
+        .find(|(known, _)| known.eq_ignore_ascii_case(code))
+        .map(|(_, name)| *name)
+}
+
 pub(crate) fn language_name(tag: &str) -> &'static str {
     if tag.is_empty() || tag.eq_ignore_ascii_case("auto") {
         return "Detect automatically";
     }
     let base = tag.split('-').next().unwrap_or(tag);
-    let name = |code: &str| {
-        LANGUAGE_NAMES
-            .iter()
-            .find(|(known, _)| known.eq_ignore_ascii_case(code))
-            .map(|(_, name)| *name)
-    };
-    name(tag).or_else(|| name(base)).unwrap_or("Other language")
+    known_language_name(tag)
+        .or_else(|| known_language_name(base))
+        .unwrap_or("Other language")
+}
+
+/// Human-readable display name for a language tag in pickers.
+/// Known tags resolve from `LANGUAGE_NAMES`, unlisted regional variants preserve
+/// their canonical tag (e.g. `"Français · French (fr-CA)"`), and unknown BCP 47
+/// tags keep their canonical code instead of collapsing into `"Other language"`.
+pub(crate) fn language_display_name(tag: &str) -> String {
+    let trimmed = tag.trim();
+    let canonical = broscribe_core::config::normalize_language_tag(trimmed)
+        .unwrap_or_else(|| trimmed.to_owned());
+    if let Some(exact) = known_language_name(&canonical).or_else(|| known_language_name(trimmed)) {
+        return exact.to_owned();
+    }
+    if let Some((base, _)) = canonical.split_once('-')
+        && let Some(base_name) = known_language_name(base)
+    {
+        return format!("{base_name} ({canonical})");
+    }
+    canonical
 }
 
 /// Spoken countdown value in seconds (`"1 second"`, `"8 seconds"`).
@@ -1130,5 +1152,21 @@ mod localized_tests {
         assert!(pt.starts_with("Gravação de "));
         assert!(fr.starts_with("Enregistrement du "));
         assert!(!fr.contains('\u{202f}'));
+    }
+
+    #[test]
+    fn language_display_name_preserves_variants_and_custom_tags() {
+        assert_eq!(language_display_name("en"), "English");
+        assert_eq!(
+            language_display_name("pt-BR"),
+            "Português (Brasil) · Portuguese (Brazil)"
+        );
+        assert_eq!(
+            language_display_name("pt-br"),
+            "Português (Brasil) · Portuguese (Brazil)"
+        );
+        assert_eq!(language_display_name("fr-CA"), "Français · French (fr-CA)");
+        assert_eq!(language_display_name("yue-hant"), "yue-Hant");
+        assert_eq!(language_display_name("yue-Hant"), "yue-Hant");
     }
 }

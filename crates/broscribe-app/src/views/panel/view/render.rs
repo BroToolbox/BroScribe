@@ -4507,19 +4507,13 @@ impl Render for RecordingPanel {
                         "Language",
                         None,
                         |label| {
-                            let config = self.state.read(cx).config();
-                            let preferred = self
-                                .language_profiles
-                                .iter()
-                                .find(|profile| profile.asr == config.profile.asr)
-                                .map_or(&[][..], |profile| profile.languages.as_slice());
                             let selected = self.shown_language(cx);
                             let shown = selected.to_owned();
                             let target = session.clone();
                             crate::ui::select::Picker::languages(
                                 SharedString::from(format!("panel-language-{session}")),
                                 label,
-                                preferred,
+                                &self.preferred_languages,
                                 selected,
                                 cx,
                                 move |this, value, window, cx| {

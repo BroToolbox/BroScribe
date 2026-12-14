@@ -58,10 +58,12 @@ impl SetupAssistant {
                         i18n::t(Key::SpeechLanguageNote, cx).into(),
                     )),
                     |label| {
+                        let preferred =
+                            self.state.read(cx).config().effective_preferred_languages();
                         crate::ui::select::Picker::languages(
                             "setup-language-picker",
                             label,
-                            &[],
+                            &preferred,
                             &self.language.read(cx).value(),
                             cx,
                             |this, value, window, cx| {

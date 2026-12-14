@@ -234,11 +234,16 @@ impl RecordingPanel {
                 let config = state.config();
                 let reminder = config.consent_reminder;
                 let excluded = config.app.hide_controls_from_screen_sharing;
+                let effective_languages = config.effective_preferred_languages();
                 let local_job_running = Self::local_worker_running(state);
                 this.sync_live_reviews(cx);
                 let mut notify = false;
                 if this.consent_reminder != reminder {
                     this.consent_reminder = reminder;
+                    notify = true;
+                }
+                if this.preferred_languages != effective_languages {
+                    this.preferred_languages = effective_languages;
                     notify = true;
                 }
                 if this.local_worker_job_running != local_job_running {
@@ -268,23 +273,9 @@ impl RecordingPanel {
             let panel = cx.entity().downgrade();
             cx.new(|_| TranscriptView::new(panel))
         };
-        let profiles = state.read(cx).run_cli(
-            crate::views::settings::args(["models", "list"]),
-            crate::jobs::ChildKind::Command,
-            cx,
-        );
-        cx.spawn(async move |panel, cx| {
-            if let Ok(value) = profiles.await {
-                let _ = panel.update(cx, |panel, cx| {
-                    panel.language_profiles =
-                        crate::views::settings::parse_models_list(&value).profiles;
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
         let details_scroll = gpui::ScrollHandle::new();
         let live_scroll = gpui::ScrollHandle::new();
+        let preferred_languages = state.read(cx).config().effective_preferred_languages();
         let exclusion_setting = state
             .read(cx)
             .config()
@@ -320,7 +311,7 @@ impl RecordingPanel {
             notice_focus: cx.focus_handle(),
             consent_dismissed: None,
             agent,
-            language_profiles: Vec::new(),
+            preferred_languages,
             titles: BTreeMap::new(),
             drafts,
             picker: None,
