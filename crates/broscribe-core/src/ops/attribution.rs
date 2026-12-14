@@ -369,7 +369,7 @@ pub fn set_utterance_people(
                     line.text_sha256.clone(),
                 ))
         });
-        queue_line_confirmations(tx, &meeting, model, lines)?;
+        queue_line_confirmations(tx, &meeting, model, lines, false)?;
     }
     if !changed {
         return Ok(meeting);
@@ -472,8 +472,9 @@ pub(super) fn queue_line_confirmations<'a>(
     meeting: &Meeting,
     model: &str,
     lines: impl Iterator<Item = &'a UtterancePerson>,
+    preserve_samples: bool,
 ) -> Result<bool> {
-    let requests = line_confirmation_requests(tx, meeting, model, lines, false)?;
+    let requests = line_confirmation_requests(tx, meeting, model, lines, preserve_samples)?;
     if requests.is_empty() {
         return Ok(false);
     }

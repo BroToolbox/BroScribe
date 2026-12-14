@@ -1711,14 +1711,39 @@ impl ConfirmationPublication {
         Ok(true)
     }
 
-    fn matches_line_merge(&self, meeting: &Meeting, line: &UtterancePerson) -> Result<bool> {
-        let Some(fence) = &self.merge_voice_fence else {
-            return Ok(true);
+    /// A spelling edit changes the fingerprint, not the original attribution.
+    /// Resolve it again at commit under the same forget and recording fences.
+    fn current_line<'a>(
+        &self,
+        meeting: &'a Meeting,
+        line: &UtterancePerson,
+    ) -> Result<Option<&'a UtterancePerson>> {
+        let mut candidates = meeting.utterance_people.iter().filter(|current| {
+            current.track == line.track
+                && current.start.to_bits() == line.start.to_bits()
+                && current.end.to_bits() == line.end.to_bits()
+                && current.person_id == line.person_id
+                && current.at == line.at
+                && current.live_decision == line.live_decision
+        });
+        // A shared time span needs an exact fingerprint to disambiguate.
+        let current = match candidates.next() {
+            None => return Ok(None),
+            Some(first) if first == line || candidates.next().is_none() => first,
+            Some(_) => match meeting.utterance_people.iter().find(|c| *c == line) {
+                Some(exact) => exact,
+                None => return Ok(None),
+            },
         };
-        let Some(speaker) = MergeVoiceFence::line_speaker(meeting, line) else {
-            return Ok(false);
-        };
-        fence.matches(meeting, speaker)
+        if let Some(fence) = &self.merge_voice_fence {
+            let Some(speaker) = MergeVoiceFence::line_speaker(meeting, current) else {
+                return Ok(None);
+            };
+            if !fence.matches(meeting, speaker)? {
+                return Ok(None);
+            }
+        }
+        Ok(Some(current))
     }
 
     fn current_target(&self, meeting: &Meeting) -> Result<Option<RetentionTarget>> {
@@ -1893,8 +1918,11 @@ fn confirm_lines_job(
     };
     let mut lines = Vec::new();
     for line in &inp.lines {
+        let Some(line) = publication.current_line(meeting, line)? else {
+            continue;
+        };
         let turns = inp.clean_ranges(meeting, line);
-        if !turns.is_empty() && publication.matches_line_merge(meeting, line)? {
+        if !turns.is_empty() {
             lines.push((line, turns));
         }
     }
@@ -2238,9 +2266,10 @@ fn commit_line_confirmation(
     }
     let mut prints = Vec::new();
     for (line, sample) in samples {
-        if inp.clean_ranges(&meeting, line).is_empty()
-            || !publication.matches_line_merge(&meeting, line)?
-        {
+        let Some(line) = publication.current_line(&meeting, line)? else {
+            continue;
+        };
+        if inp.clean_ranges(&meeting, line).is_empty() {
             continue;
         }
         let source = VoiceprintSource {
@@ -2255,7 +2284,7 @@ fn commit_line_confirmation(
             ranges: vec![[sample.start, sample.end]],
             speaker_id: None,
             speaker_namespace: String::new(),
-            line: Some(SegmentFingerprint::from(*line)),
+            line: Some(SegmentFingerprint::from(line)),
         };
         let print = confirmation_voiceprint(&inp.person_id, &inp.model, &meeting, source, sample);
         if line_sample_supported(&meeting, &print, &inp.person_id) {
@@ -6857,12 +6886,12 @@ mod follow_up_tests {
         );
     }
 
-    fn correct_first_segment(fx: &Fixture, id: &MeetingId, model: &str) {
+    fn correct_segment(fx: &Fixture, id: &MeetingId, model: &str, index: usize) {
         use broscribe_core::ops;
         ops::with_index(&fx.lib, |tx, idx| {
             let meeting = tx.load_meeting(id)?;
             let edits = [ops::SegmentTextEdit {
-                fingerprint: ops::segment_fingerprint(&meeting.segments[0]),
+                fingerprint: ops::segment_fingerprint(&meeting.segments[index]),
                 text: "Updated spelling.".into(),
             }];
             ops::edit_transcript_text(tx, idx, id, &edits, None, Some(model))
@@ -6942,7 +6971,7 @@ mod follow_up_tests {
                 .unwrap();
             }
             // Correcting a word does not move the audio being learned.
-            correct_first_segment(&fx, &out.meeting_id, &model);
+            correct_segment(&fx, &out.meeting_id, &model, 0);
             let _ = super::tests::run(&fx, &cache);
             let meeting = fx.lib.load_meeting(&out.meeting_id).unwrap();
             assert!(
@@ -7352,7 +7381,7 @@ mod follow_up_tests {
                 "{case}: Redo must never recreate forgotten voice"
             );
             if case != "drop-then-undo" {
-                correct_first_segment(&fx, &out.meeting_id, &model);
+                correct_segment(&fx, &out.meeting_id, &model, 0);
                 let _ = super::tests::run(&fx, &cache);
                 assert!(
                     fx.lib
@@ -7490,11 +7519,18 @@ mod follow_up_tests {
             );
 
             edit.replay(&fx.lib, true).unwrap();
+            if case == "renewed-line-merges-and-replays" {
+                // Correct the moved segment before the authorized job has run.
+                correct_segment(&fx, &out.meeting_id, &model, 1);
+            }
             let _ = super::tests::run(&fx, &cache);
             if case == "renewed-line-merges-and-replays" {
                 let sources = line_sources();
                 assert_eq!(sources.len(), 2, "{case}: Redo re-creates sample for seg 1");
-                assert!(sources.contains(&Some(fp1)));
+                let updated = fx.lib.load_meeting(&out.meeting_id).unwrap();
+                let corrected = ops::segment_fingerprint(&updated.segments[1]);
+                assert_ne!(corrected, fp1);
+                assert!(sources.contains(&Some(corrected)));
                 assert!(sources.contains(&Some(fp2)));
             } else {
                 assert_eq!(

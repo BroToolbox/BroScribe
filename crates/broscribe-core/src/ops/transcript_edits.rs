@@ -742,12 +742,11 @@ fn apply_transcript_text_edits_inner(
     mark_generated_stale(&mut meeting);
     save_and_index(tx, index, &mut meeting)?;
 
-    // Re-queue eligible line confirmations so an in-flight confirmation holding
-    // the pre-edit fingerprint doesn't silently drop voice learning for this line.
+    // A replacement job must not bypass the sample cap on pending merge work.
     if let Some(model) = model
         && !rekeyed_utterances.is_empty()
     {
-        let _ = queue_line_confirmations(tx, &meeting, model, rekeyed_utterances.iter())?;
+        let _ = queue_line_confirmations(tx, &meeting, model, rekeyed_utterances.iter(), true)?;
     }
 
     Ok(EditTextOutcome {
@@ -1560,7 +1559,7 @@ pub fn split_transcript_line(
         }
         if let Some(left_up) = &left_attributed {
             reembed_queued |=
-                queue_line_confirmations(tx, &meeting, model, std::iter::once(left_up))?;
+                queue_line_confirmations(tx, &meeting, model, std::iter::once(left_up), false)?;
         }
     }
 

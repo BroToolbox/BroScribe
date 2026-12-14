@@ -1540,6 +1540,7 @@ impl ReviewEdit {
                         &meeting,
                         &self.model,
                         lines_to_confirm.into_iter(),
+                        false,
                     )?;
                 }
                 let revision = crate::publication::TranscriptRevision::capture(&meeting)?;
