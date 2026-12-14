@@ -1173,14 +1173,38 @@ mod tests {
         .unwrap()
     }
 
-    #[test]
-    fn undo_sample_removal_after_moving_captioned_speech() {
-        check_captioned_sample_removal(VoiceprintKind::Captions, true);
-        check_captioned_sample_removal(VoiceprintKind::Captions, false);
-        check_captioned_sample_removal(VoiceprintKind::Auto, true);
+    fn with_captioned_turns(fx: &Fixture, turns: &[(Option<usize>, f64)]) -> MeetingId {
+        use crate::caption_replay::tests::{caption_embeddings, import_captioned_turns};
+        use broscribe_core::config::UiSpeakerNaming;
+
+        let id = import_captioned_turns(fx, "Niko Example", turns);
+        let embeddings = caption_embeddings(fx, &id);
+        ops::with_index(&fx.lib, |tx, idx| {
+            crate::caption_replay::realign(tx, idx, &id, &embeddings, &[], UiSpeakerNaming::Auto)
+        })
+        .unwrap();
+        id
     }
 
-    fn check_captioned_sample_removal(kind: VoiceprintKind, confirm: bool) {
+    #[test]
+    fn undo_sample_removal_after_moving_captioned_speech() {
+        check_captioned_sample_removal(VoiceprintKind::Captions, Promotion::Manual);
+        check_captioned_sample_removal(VoiceprintKind::Captions, Promotion::None);
+        check_captioned_sample_removal(VoiceprintKind::Auto, Promotion::Manual);
+    }
+
+    #[test]
+    fn undo_sample_removal_after_captions_agree_across_meetings() {
+        check_captioned_sample_removal(VoiceprintKind::Captions, Promotion::Agreement);
+    }
+
+    enum Promotion {
+        None,
+        Manual,
+        Agreement,
+    }
+
+    fn check_captioned_sample_removal(kind: VoiceprintKind, promotion: Promotion) {
         use broscribe_core::schema::Strength;
 
         let fx = Fixture::new();
@@ -1188,19 +1212,34 @@ mod tests {
         let person = niko(&fx).id;
         let second = second_voice(&fx, &id).id;
         let model = caption_models().embedder.model_id().to_owned();
-        if confirm {
+        if matches!(promotion, Promotion::Manual) {
             ops::with_index(&fx.lib, |tx, idx| {
                 ops::name_speaker(tx, idx, &id, second, person.as_str(), vec![], &model)
             })
             .unwrap();
+        } else if matches!(promotion, Promotion::Agreement) {
+            // The first voice supplies the comparison for agreement between
+            // the two meetings' captioned turns of the second voice.
+            let first = first_voice(&fx, &id);
+            ops::with_index(&fx.lib, |tx, idx| {
+                ops::name_speaker(tx, idx, &id, first, "Synthetic Bo", vec![], &model)
+            })
+            .unwrap();
+            let other = with_captioned_turns(&fx, &[(Some(0), 3.0), (None, 2.0), (Some(1), 4.0)]);
+            for meeting in [&id, &other] {
+                assert_eq!(second_voice(&fx, meeting).assignment, Assignment::Auto);
+            }
         }
         let samples = || fx.lib.load_voiceprints(&person).unwrap();
         let sample = samples()
             .embeddings
             .into_iter()
-            .find(|s| s.source.kind == kind)
+            .find(|s| s.source.kind == kind && s.source.meeting_id.as_ref() == Some(&id))
             .unwrap();
-        assert_eq!(sample.strength == Strength::Confirmed, confirm);
+        assert_eq!(
+            sample.strength == Strength::Weak,
+            matches!(promotion, Promotion::None)
+        );
         let mut removal = ops::with_index(&fx.lib, |tx, idx| {
             ops::record_review_edit(tx, idx, &model, |tx, _| {
                 ops::remove_voice_sample(tx, &person, &sample.id)
@@ -1331,16 +1370,57 @@ mod tests {
 
     #[test]
     fn undo_merge_after_previously_rejected_caption_is_replayed() {
+        check_rejected_caption(false);
+        check_rejected_caption(true);
+    }
+
+    fn check_rejected_caption(grouped: bool) {
         let fx = Fixture::new();
-        let id = caption_named_meeting(&fx);
+        let id = if grouped {
+            with_captioned_turns(
+                &fx,
+                &[
+                    (Some(0), 4.0),
+                    (None, 1.0),
+                    (Some(1), 4.0),
+                    (None, 1.0),
+                    (Some(2), 2.5),
+                ],
+            )
+        } else {
+            caption_named_meeting(&fx)
+        };
         let person = niko(&fx).id;
         let first = first_voice(&fx, &id);
         let model = caption_models().embedder.model_id().to_owned();
+        let load = || fx.lib.load_meeting(&id).unwrap();
+        let target = if grouped {
+            load().segments.last().unwrap().speaker.unwrap()
+        } else {
+            first
+        };
         ops::with_index(&fx.lib, |tx, idx| {
-            ops::reject_suggestion(tx, idx, &id, first, Some(person.as_str()), &model, None)
+            ops::reject_suggestion(tx, idx, &id, target, Some(person.as_str()), &model, None)
         })
         .unwrap();
-        let load = || fx.lib.load_meeting(&id).unwrap();
+        if grouped {
+            let fence = ops::SpeakerFence::of(&load());
+            ops::with_index(&fx.lib, |tx, idx| {
+                ops::group_speakers(
+                    tx,
+                    idx,
+                    &id,
+                    first,
+                    &[target],
+                    broscribe_core::schema::GroupOrigin::User,
+                    &fence,
+                    &model,
+                    None,
+                )
+            })
+            .unwrap();
+            assert_eq!(ops::effective_speaker(&load(), target), first);
+        }
         let before = load();
         let mut merge = merge_captioned(&fx, &id, &model);
         re_resolve(&fx.lib, &model, Some(&strict())).unwrap();

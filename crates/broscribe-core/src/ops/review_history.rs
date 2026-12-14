@@ -103,7 +103,11 @@ fn speaker_identity(speaker: &Speaker) -> Speaker {
 
 /// A blocked match leaves the speaker unnamed or with a live suggestion.
 /// Check the reported conflict against the evidence before replay moves it.
-fn derived_match_conflict(meeting: &Meeting, expected: &Speaker) -> bool {
+fn derived_match_conflict(
+    meeting: &Meeting,
+    expected: &Speaker,
+    prior_rejections: &[PersonId],
+) -> bool {
     let id = expected.id;
     let Some(speaker) = meeting.speaker(id) else {
         return false;
@@ -133,9 +137,9 @@ fn derived_match_conflict(meeting: &Meeting, expected: &Speaker) -> bool {
     let Some(person) = &conflict.candidate else {
         return false;
     };
-    // A rejection must predate the edit. The speaker comparison still
-    // checks the full rejection list and the other manual decisions.
-    (!conflict.rejected || expected.rejected_person_ids.contains(person))
+    // A rejection must predate the edit, including one inherited from
+    // another member of this group. Keep later decisions intact.
+    (!conflict.rejected || prior_rejections.contains(person))
         && evidence.conflict(meeting, id, Some(person)).as_ref() == Some(conflict)
 }
 
@@ -214,13 +218,14 @@ fn requires_current_attribution(print: &Voiceprint) -> bool {
 
 fn speaker_sample_supported(meeting: &Meeting, print: &Voiceprint, person: &PersonId) -> bool {
     meeting.speakers.iter().any(|sp| {
-        let weak_reader = print.strength == Strength::Weak
-            && matches!(
-                print.source.kind,
-                VoiceprintKind::Captions | VoiceprintKind::UiActivity
-            );
+        // Agreement across meetings promotes reader samples while leaving
+        // the speaker's name automatic. Both still have to own the same audio.
+        let reader = matches!(
+            print.source.kind,
+            VoiceprintKind::Captions | VoiceprintKind::UiActivity
+        );
         if sp.named_person() != Some(person)
-            || (!weak_reader && sp.assignment != Assignment::Confirmed)
+            || (!reader && sp.assignment != Assignment::Confirmed)
             || (print.source.kind == VoiceprintKind::LiveConfirmation
                 && sp
                     .live_promotion
@@ -337,6 +342,7 @@ struct MeetingChange {
     segments: BTreeMap<u32, Change<Option<Segment>>>,
     lines: Option<Change<Vec<UtterancePerson>>>,
     unchanged_lines: Vec<UtterancePerson>,
+    group_rejections: BTreeMap<SpeakerId, Vec<PersonId>>,
     line_recording: Option<String>,
     pending_before: Vec<UtterancePerson>,
     pending_promotions: BTreeMap<SpeakerId, String>,
@@ -459,6 +465,7 @@ impl MeetingChange {
             segments,
             lines: Change::between(before.lines, after.lines),
             unchanged_lines: Vec::new(),
+            group_rejections: BTreeMap::new(),
             line_recording: None,
             pending_before: Vec::new(),
             pending_promotions: BTreeMap::new(),
@@ -697,7 +704,13 @@ impl MeetingChange {
             let desired = preserve_explicit_edit(desired.clone());
             let restoring_live = super::live_speaker::live_name(&desired);
             if identity.identity_conflict != expected.identity_conflict
-                && checked_speech.is_some_and(|m| derived_match_conflict(m, &expected))
+                && checked_speech.is_some_and(|m| {
+                    let prior = self
+                        .group_rejections
+                        .get(&expected.id)
+                        .unwrap_or(&expected.rejected_person_ids);
+                    derived_match_conflict(m, &expected, prior)
+                })
             {
                 identity
                     .identity_conflict
@@ -1337,8 +1350,17 @@ impl ReviewCapture {
                 MeetingState::of(before),
                 MeetingState::of(&lookup.load(id)?),
             ) {
-                if change.lines.is_none() && change.split_or_merge(self.line_merge) {
-                    change.unchanged_lines.clone_from(&before.utterance_people);
+                if change.split_or_merge(self.line_merge) {
+                    if change.lines.is_none() {
+                        change.unchanged_lines.clone_from(&before.utterance_people);
+                    }
+                    for group in &before.speaker_groups {
+                        if change.speakers.iter().any(|s| s.before.id == group.kept) {
+                            change
+                                .group_rejections
+                                .insert(group.kept, effective_rejections(before, group.kept));
+                        }
+                    }
                 }
                 affected.extend(
                     change
