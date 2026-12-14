@@ -685,17 +685,19 @@ impl ProfileChange {
                 .iter()
                 .position(|print| &print.id == id);
             let mut value = at.map(|at| state.prints.embeddings[at].clone());
-            // After Undo removal → Undo merge → Redo merge, the same sample
-            // may still be queued or have a fresh creation time. The removal
-            // key above also covers the queued case. Check all other fields.
+            // After redoing an earlier merge, its confirmation may still be
+            // queued or have a fresh timestamp. A later merge invalidates the
+            // pending attribution, and a manual removal sets its key above.
+            // For a present sample still require every other field to match.
             if redo
                 && change.after.is_none()
                 && let Some(original) = &change.before
                 && let Some(key) = original.confirmation_key(&state.prints.person_id)
-                && self
-                    .removed_confirmations
-                    .get(&key)
-                    .is_some_and(|c| c.after)
+                && (line_merge
+                    || self
+                        .removed_confirmations
+                        .get(&key)
+                        .is_some_and(|c| c.after))
             {
                 let Some(current) = &mut value else {
                     continue;

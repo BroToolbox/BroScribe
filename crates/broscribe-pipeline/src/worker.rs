@@ -6816,7 +6816,7 @@ mod follow_up_tests {
         use broscribe_core::ops;
         // Join from the left, or from the right when both earlier lines
         // already carry the same explicit correction on different speakers.
-        for first_join in [0, 1] {
+        for (first_join, drop_correction) in [(0, false), (1, false), (0, true)] {
             let fx = Fixture::new();
             let cache = fx._tmp.path().join("cache");
             let model = fx.config.profile.speaker_embedding.clone();
@@ -6860,10 +6860,10 @@ mod follow_up_tests {
             })
             .unwrap();
             let _ = super::tests::run(&fx, &cache);
-            let merge_next = |segment| {
+            let merge_next = |segment, keep| {
                 ops::with_index(&fx.lib, |tx, idx| {
                     let current = tx.load_meeting(&meeting.id)?;
-                    let spec = ops::plan_line_merge(&current, &[segment], ops::MergeKeep::First)?;
+                    let spec = ops::plan_line_merge(&current, &[segment], keep)?;
                     ops::record_review_edit(tx, idx, &model, |tx, idx| {
                         ops::merge_transcript_lines(tx, idx, &meeting.id, &spec, &model)
                     })
@@ -6872,8 +6872,7 @@ mod follow_up_tests {
                 .1
                 .unwrap()
             };
-            let _first = merge_next(first_join as u32);
-            let mut second = merge_next(0);
+            let mut first = merge_next(first_join as u32, ops::MergeKeep::First);
             let check = |count| {
                 let _ = super::tests::run(&fx, &cache);
                 let learned = fx.lib.load_voiceprints(&person.id).unwrap();
@@ -6887,6 +6886,26 @@ mod follow_up_tests {
                     );
                 }
             };
+            if drop_correction {
+                // B's new sample is part of the second merge's withdrawal.
+                // Redo that withdrawal both before and after B is relearned.
+                check(2);
+                let mut second = merge_next(0, ops::MergeKeep::Second);
+                check(0);
+                for finish_first in [false, true] {
+                    second.replay(&fx.lib, false).unwrap();
+                    first.replay(&fx.lib, false).unwrap();
+                    check(1);
+                    first.replay(&fx.lib, true).unwrap();
+                    if finish_first {
+                        check(2);
+                    }
+                    second.replay(&fx.lib, true).unwrap();
+                    check(0);
+                }
+                continue;
+            }
+            let mut second = merge_next(0, ops::MergeKeep::First);
             check(3);
             second.replay(&fx.lib, false).unwrap();
             check(2 + first_join);
