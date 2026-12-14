@@ -3334,18 +3334,14 @@ impl ConfirmationRequest {
     }
 
     /// Bind split or merge learning to the speakers whose audio it may use.
-    /// Ordinary splits can replace samples. Merges and replay only fill free slots.
+    /// These edits only fill free slots and cannot renew a removed sample.
     pub fn bind_speakers(
         self,
         meeting: &crate::schema::Meeting,
         speakers: impl IntoIterator<Item = crate::SpeakerId>,
-        preserve_existing_samples: bool,
     ) -> Result<Self> {
         let centroids = self.input.get("speakers").is_some();
-        self.bind_voice(
-            MergeVoiceFence::capture(meeting, speakers, centroids)?,
-            preserve_existing_samples,
-        )
+        self.bind_voice(MergeVoiceFence::capture(meeting, speakers, centroids)?)
     }
 
     /// A manual attribution belongs to the audio segment. Two corrected
@@ -3360,15 +3356,11 @@ impl ConfirmationRequest {
             .iter()
             .filter_map(|line| MergeVoiceFence::line_target(meeting, line))
             .collect();
-        self.bind_voice(fence, true)
+        self.bind_voice(fence)
     }
 
-    fn bind_voice(
-        mut self,
-        fence: MergeVoiceFence,
-        preserve_existing_samples: bool,
-    ) -> Result<Self> {
-        self.input["preserve_existing_samples"] = preserve_existing_samples.into();
+    fn bind_voice(mut self, fence: MergeVoiceFence) -> Result<Self> {
+        self.input["preserve_existing_samples"] = true.into();
         self.input["merge_voice_fence"] = serde_json::to_value(fence)
             .map_err(|error| Error::Internal(format!("serialising merge voice fence: {error}")))?;
         Ok(self)
@@ -3595,9 +3587,6 @@ pub(crate) fn pending_reconfirmation(
     forget: &str,
 ) -> Result<bool> {
     let matches = |input: &serde_json::Value| -> Result<bool> {
-        let Some(fence) = input.get("merge_voice_fence") else {
-            return Ok(false);
-        };
         if input["meeting_id"] != meeting.id.as_str() {
             return Ok(false);
         }
@@ -3624,10 +3613,39 @@ pub(crate) fn pending_reconfirmation(
             || input["forget_fence"] != forget
         {
             return Ok(false);
+        } else if input.get("merge_voice_fence").is_none() {
+            // An explicit session name or live promotion can still be waiting
+            // for its first sample. Require the exact publication, including
+            // the speaker assignments and namespace, before carrying it on.
+            let Some(sp) = meeting.speaker(speaker) else {
+                return Ok(false);
+            };
+            if sp.assignment != crate::schema::Assignment::Confirmed
+                || sp.named_person() != Some(person)
+                || match &sp.live_promotion {
+                    Some(p) => {
+                        input["live_promotion_at"] != serde_json::json!(p.at)
+                            || input["live_speaker_namespace"] != meeting.speaker_namespace
+                    }
+                    None => input.get("live_promotion_at").is_some(),
+                }
+            {
+                return Ok(false);
+            }
+            let Ok(revision) = serde_json::from_value::<crate::publication::TranscriptRevision>(
+                input["publication_revision"].clone(),
+            ) else {
+                return Ok(false);
+            };
+            return revision
+                .retention_target()
+                .map_or(Ok(false), |target| target.matches(meeting));
         }
         // Once a centroid is saved its child confirmation carries the same
         // authority until the recording, speaker, promotion or turns change.
-        let Ok(fence) = serde_json::from_value::<MergeVoiceFence>(fence.clone()) else {
+        let Ok(fence) =
+            serde_json::from_value::<MergeVoiceFence>(input["merge_voice_fence"].clone())
+        else {
             return Ok(false);
         };
         fence.matches(meeting, speaker)

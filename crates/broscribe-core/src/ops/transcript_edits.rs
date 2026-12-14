@@ -1547,14 +1547,13 @@ pub fn split_transcript_line(
             &revision,
             speakers_to_reembed,
             reconfirm_speakers,
-            false,
         )? {
             queue.enqueue_confirmation(tx, &request.key, request.input, &revision)?;
             reembed_queued = true;
         }
         if let Some(left_up) = &left_attributed {
             reembed_queued |=
-                queue_line_confirmations(tx, &meeting, model, std::iter::once(left_up), false)?;
+                queue_line_confirmations(tx, &meeting, model, std::iter::once(left_up), true)?;
         }
     }
 
@@ -1960,7 +1959,6 @@ fn speaker_refresh_requests(
     revision: &TranscriptRevision,
     speakers_to_reembed: BTreeSet<SpeakerId>,
     reconfirm_speakers: BTreeSet<(SpeakerId, PersonId)>,
-    preserve_samples: bool,
 ) -> Result<Vec<queue::ConfirmationRequest>> {
     let mut requests = Vec::new();
     if let Some(capture) = &mut tx.review_edit {
@@ -2020,22 +2018,13 @@ fn speaker_refresh_requests(
         let key = format!("{}/centroids/{:032x}", meeting.id, rand::random::<u128>());
         let targets = input.speakers.iter().copied();
         requests.push(
-            queue::ConfirmationRequest::new(tx, key, value, revision.clone()).bind_speakers(
-                meeting,
-                targets,
-                preserve_samples,
-            )?,
+            queue::ConfirmationRequest::new(tx, key, value, revision.clone())
+                .bind_speakers(meeting, targets)?,
         );
     }
     for (sp_id, pid) in immediate_reconfirm {
         requests.push(reconfirm_request(
-            tx,
-            meeting,
-            sp_id,
-            &pid,
-            model,
-            revision,
-            preserve_samples,
+            tx, meeting, sp_id, &pid, model, revision,
         )?);
     }
     Ok(requests)
@@ -2048,7 +2037,6 @@ pub(super) fn reconfirm_request(
     pid: &PersonId,
     model: &str,
     revision: &TranscriptRevision,
-    preserve_samples: bool,
 ) -> Result<queue::ConfirmationRequest> {
     let key = reconfirm_job_key(&meeting.id, sp_id, pid, model);
     let mut payload = serde_json::json!({
@@ -2065,11 +2053,8 @@ pub(super) fn reconfirm_request(
         payload["live_speaker_namespace"] = serde_json::json!(meeting.speaker_namespace);
     }
     payload["forget_fence"] = live_identity::forget_fence(tx.library(), pid.as_str())?.into();
-    queue::ConfirmationRequest::new(tx, key, payload, revision.clone()).bind_speakers(
-        meeting,
-        [sp_id],
-        preserve_samples,
-    )
+    queue::ConfirmationRequest::new(tx, key, payload, revision.clone())
+        .bind_speakers(meeting, [sp_id])
 }
 
 /// An emptied speaker may be removed only when nothing else refers to it and
@@ -2600,7 +2585,6 @@ pub fn merge_transcript_lines(
             &revision,
             speakers_to_reembed,
             reconfirm_speakers,
-            true,
         )?;
         if kept_line_consented {
             requests.extend(super::attribution::line_confirmation_requests(
@@ -4459,11 +4443,19 @@ mod tests {
             strength: Strength::Confirmed,
             created_at: schema::now(),
         });
-        lib.write(|tx| tx.save_voiceprints(&prints)).unwrap();
+        // An older spanning sample already conflicts with Bob's first line.
+        // Undo must restore the second line alone, without reviving that sample.
+        let mut spanning = prints.embeddings[0].clone();
+        spanning.id = "vp-both-lines".into();
+        spanning.source.start = 1.0;
+        spanning.source.ranges.insert(0, [1.0, 9.0]);
+        let mut before = prints.clone();
+        before.embeddings.push(spanning);
+        lib.write(|tx| tx.save_voiceprints(&before)).unwrap();
 
         let spec = plan_line_merge(&meeting, &[0], MergeKeep::First).unwrap();
         let (outcome, mut edit) = recorded_merge(&lib, &meeting.id, &spec);
-        assert_eq!(outcome.voiceprints_withdrawn, 1);
+        assert_eq!(outcome.voiceprints_withdrawn, 2);
         assert!(lib.load_voiceprints(&ana.id).unwrap().embeddings.is_empty());
         edit.replay(&lib, false).unwrap();
         assert_eq!(lib.load_voiceprints(&ana.id).unwrap(), prints);

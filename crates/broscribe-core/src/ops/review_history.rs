@@ -119,6 +119,41 @@ fn speaker_matches_allowing_reidentify(current: &Speaker, expected: &Speaker) ->
     stripped == exp_id
 }
 
+fn speaker_sample_supported(meeting: &Meeting, print: &Voiceprint, person: &PersonId) -> bool {
+    meeting.speakers.iter().any(|sp| {
+        if sp.assignment != Assignment::Confirmed
+            || sp.named_person() != Some(person)
+            || (print.source.kind == VoiceprintKind::LiveConfirmation
+                && sp
+                    .live_promotion
+                    .as_ref()
+                    .is_none_or(|p| &p.person_id != person))
+            || !sample_of_speaker(print, meeting, sp.id, None)
+        {
+            return false;
+        }
+        // A legacy centroid can have neither segments nor time bounds.
+        // Require the original centroid itself when we cannot verify ranges.
+        if print.source.ranges.is_empty() && print.source.start >= print.source.end {
+            return sp
+                .centroid
+                .as_ref()
+                .is_some_and(|c| c.model == print.model && c.vector_b64 == print.vector_b64);
+        }
+        // A confirmed centroid can include clean diarization intervals that
+        // extend beyond the words in the transcript.
+        let mut runs = speaker_runs(meeting, sp.id);
+        runs.extend(sp.clean_speech.iter().map(|&[a, b]| (a, b)));
+        let rounding = live_identity::ROUNDING_S;
+        print.source.audio_ranges().all(|[start, end]| {
+            runs.iter().any(|&(from, to)| {
+                f64::from(start.next_up()) >= from - rounding
+                    && f64::from(end.next_down()) <= to + rounding
+            })
+        })
+    })
+}
+
 fn line_maps(meeting: &Meeting) -> LineMaps {
     meeting
         .generated()
@@ -388,6 +423,24 @@ impl MeetingChange {
             let pos = meeting.segments.iter().position(|s| s.id == *seg_id);
             let mut current = pos.map(|i| meeting.segments[i].clone());
             change.replace(&mut current, redo, retry)?;
+            // A split or spelling edit with no line decisions in its receipt
+            // must not orphan a correction made later on either piece.
+            if self.lines.is_none()
+                && !meeting.utterance_people.is_empty()
+                && let Some(i) = pos
+            {
+                let old = segment_fingerprint(&meeting.segments[i]);
+                if current
+                    .as_ref()
+                    .is_none_or(|s| segment_fingerprint(s) != old)
+                    && meeting
+                        .utterance_people
+                        .iter()
+                        .any(|line| SegmentFingerprint::from(line) == old)
+                {
+                    return Err(changed());
+                }
+            }
             match (pos, current) {
                 (Some(i), Some(seg)) => meeting.segments[i] = seg,
                 (Some(i), None) => {
@@ -881,7 +934,7 @@ pub(crate) struct ReviewCapture {
         BTreeMap<SpeakerId, (PersonId, Option<DateTime<FixedOffset>>)>,
     pub(super) incomplete_baseline: bool,
     explicit_line_consent: BTreeMap<PersonId, String>,
-    meetings: BTreeMap<MeetingId, MeetingState>,
+    meetings: BTreeMap<MeetingId, Meeting>,
     people: BTreeMap<PersonId, ProfileState>,
     merge: Option<MergeFiles>,
     sidecars: BTreeMap<String, LiveSidecar>,
@@ -911,8 +964,7 @@ impl ReviewCapture {
 
     pub(crate) fn meeting(&mut self, lib: &Library, id: &MeetingId, dir: &Path) -> Result<()> {
         if !self.meetings.contains_key(id) {
-            self.meetings
-                .insert(id.clone(), MeetingState::of(&lib.load_meeting_at(dir)?));
+            self.meetings.insert(id.clone(), lib.load_meeting_at(dir)?);
         }
         Ok(())
     }
@@ -966,10 +1018,11 @@ impl ReviewCapture {
         let mut affected = BTreeSet::new();
         let mut sidecars = BTreeMap::new();
         let lookup = lib.meeting_lookup()?;
-        for (id, before) in self.meetings {
-            if let Some(change) =
-                MeetingChange::between(before, MeetingState::of(&lookup.load(&id)?))
-            {
+        for (id, before) in &self.meetings {
+            if let Some(change) = MeetingChange::between(
+                MeetingState::of(before),
+                MeetingState::of(&lookup.load(id)?),
+            ) {
                 affected.extend(
                     change
                         .speakers
@@ -995,15 +1048,43 @@ impl ReviewCapture {
                             .map(|line| line.person_id.clone()),
                     );
                 }
-                meetings.insert(id, change);
+                meetings.insert(id.clone(), change);
             }
         }
         for (id, before) in self.people {
-            let change = ProfileChange::between(
+            let mut change = ProfileChange::between(
                 before,
                 ProfileState::load_capture(lib, &id)?,
                 self.merge.is_some(),
             );
+            // A withdrawn sample may already have conflicted with an older
+            // correction. Retire that evidence with its Keep decision instead
+            // of making the transcript edit impossible to undo.
+            if self.merge.is_none() && !change.prints.is_empty() {
+                let mut retired = BTreeSet::new();
+                for m in self
+                    .meetings
+                    .values()
+                    .filter(|m| !m.utterance_people.is_empty())
+                {
+                    let evidence = UserSpeakerEvidence::of(m);
+                    change.prints.retain(|key, delta| {
+                        if delta.after.is_none()
+                            && let Some(print) = &delta.before
+                            && print.source.meeting_id.as_ref() == Some(&m.id)
+                            && print.source.line.is_none()
+                            && !evidence.allows_voiceprint(m, print, &id)
+                        {
+                            retired.insert(key.clone());
+                            return false;
+                        }
+                        true
+                    });
+                }
+                change
+                    .kept_checks
+                    .retain(|key, _| !identity_checks::sample_key_matches(key, &retired));
+            }
             affected.insert(id.clone());
             people.insert(id, change);
         }
@@ -1239,13 +1320,30 @@ impl ReviewEdit {
         }
         let lookup = lib.meeting_lookup()?;
         for (id, namespace) in &self.sample_meetings {
-            if lookup
-                .load(id)
-                .map_err(missing_as_changed)?
-                .speaker_namespace
-                != *namespace
-            {
+            let source = lookup.load(id).map_err(missing_as_changed)?;
+            if source.speaker_namespace != *namespace {
                 return Err(changed());
+            }
+            // A profile-only edit has no meeting delta to validate. Moving a
+            // turn or clearing a correction leaves the namespace unchanged.
+            if self.merge.is_none() {
+                let evidence = UserSpeakerEvidence::of(&source);
+                for (person, profile) in &self.people {
+                    for delta in profile.prints.values() {
+                        if let Some(print) = delta.sides(redo).1
+                            && print.source.meeting_id.as_ref() == Some(id)
+                            && matches!(
+                                print.source.kind,
+                                VoiceprintKind::Confirmation | VoiceprintKind::LiveConfirmation
+                            )
+                            && (!evidence.allows_voiceprint(&source, print, person)
+                                || (print.source.line.is_none()
+                                    && !speaker_sample_supported(&source, print, person)))
+                        {
+                            return Err(changed());
+                        }
+                    }
+                }
             }
         }
         let queue = Queue::open(tx.root())?;
@@ -1776,13 +1874,10 @@ impl ReviewEdit {
                 .recording
                 .as_ref()
                 .is_some_and(|r| r.state == RecordingState::Available);
-            // Undo can withdraw a sample spanning multiple merged lines. The
-            // previous request may already have expired when the next merge ran.
+            // Undo of a split or merge can withdraw the only new sample
+            // after the previous edit's confirmation has already expired.
             let mut authorized_reconfirm = BTreeSet::new();
-            if audio_available
-                && (self.line_merge || redo)
-                && !self.refresh_confirmations.is_empty()
-            {
+            if audio_available && !self.refresh_confirmations.is_empty() {
                 let revision = crate::publication::TranscriptRevision::capture(&meeting)?;
                 for (&id, (person, promotion_at)) in &self.refresh_confirmations {
                     if let Some(sp) = meeting.speaker(id)
@@ -1804,7 +1899,6 @@ impl ReviewEdit {
                                 person,
                                 &self.model,
                                 &revision,
-                                true,
                             )?;
                             meeting.pending_confirmations.push(request);
                             dispatch_confirmations = true;
@@ -1823,7 +1917,7 @@ impl ReviewEdit {
                     .chain(&change.speakers_removed)
                     .map(|s| s.id)
                     .chain(change.speaker_centroids.keys().copied())
-                    .chain(self.refresh_centroids.iter().copied().filter(|_| redo))
+                    .chain(self.refresh_centroids.iter().copied())
                     .collect::<BTreeSet<_>>()
                 {
                     let Some(sp) = meeting.speaker(id) else {
@@ -1885,7 +1979,7 @@ impl ReviewEdit {
                     // A replayed centroid can itself spawn a confirmation.
                     // Keep the same removal and capacity rules on that job.
                     let request = queue::ConfirmationRequest::new(tx, key, value, revision)
-                        .bind_speakers(&meeting, input.speakers, true)?;
+                        .bind_speakers(&meeting, input.speakers)?;
                     meeting.pending_confirmations.push(request);
                     dispatch_confirmations = true;
                 }
