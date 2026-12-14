@@ -2395,11 +2395,6 @@ fn commit_confirmation(
             None,
         ));
     }
-    let centroid = meeting
-        .speaker(inp.speaker_id)
-        .and_then(|s| s.centroid.as_ref())
-        .map(|c| c.vector())
-        .transpose()?;
     let user = broscribe_core::ops::UserSpeakerEvidence::of(&meeting);
     let shown_speaker = broscribe_core::ops::effective_speaker(&meeting, inp.speaker_id);
     let current_runs =
@@ -2436,24 +2431,24 @@ fn commit_confirmation(
     if n == 0 {
         return Ok(("no eligible audio to sample".into(), None));
     }
-    let new_ids: HashSet<String> = prints.iter().map(|p| p.id.clone()).collect();
     let mut vps = lib.load_voiceprints(&inp.person_id)?;
     let before = vps.clone();
     if !publication.preserve_existing_samples
-        && let Some(c) = &centroid
+        && live.kind() == VoiceprintKind::Confirmation
+        && let Some(centroid) =
+            broscribe_core::ops::confirmation_centroid(&meeting, inp.speaker_id, &inp.person_id)?
+        && centroid.model == inp.model
+        && !prints.iter().any(|p| p.id == centroid.id)
     {
-        let mut kept = Vec::with_capacity(vps.embeddings.len());
-        for e in vps.embeddings.drain(..) {
-            let is_centroid = !new_ids.contains(&e.id)
-                && e.model == inp.model
-                && e.source.kind == live.kind()
-                && e.source.meeting_id.as_ref() == Some(&inp.meeting_id)
-                && identity::cosine(&e.vector()?, c) > 0.9999;
-            if !is_centroid {
-                kept.push(e);
-            }
-        }
-        vps.embeddings = kept;
+        // A line or another speaker can have the same voice vector. The
+        // same centroid may still carry the previous analysis namespace.
+        vps.embeddings.retain(|p| {
+            p.id != centroid.id
+                || p.source.meeting_id != centroid.source.meeting_id
+                || p.source.speaker_id != centroid.source.speaker_id
+                || p.source.ranges != centroid.source.ranges
+                || p.vector_b64 != centroid.vector_b64
+        });
     }
     save_confirmed_samples(tx, &meeting, &inp.model, vps, &before, prints, publication)
 }
@@ -9417,7 +9412,10 @@ mod follow_up_tests {
                 idx.upsert_person(tx, person)?;
             }
             let mut meeting = tx.load_meeting(&id)?;
+            let mut centroid = meeting.speaker(first).unwrap().centroid.clone().unwrap();
             set_test_turns(&mut meeting, &[1, 2, 3, 1, 1]);
+            centroid.ranges = vec![[0.0, 3.0], [9.0, 15.0]];
+            meeting.speaker_mut(first).unwrap().centroid = Some(centroid);
             // The first decision names both S1 and S2. A manual correction on
             // S3 will override it, leaving only the last two names on S1.
             mark_live_lines(&mut meeting, 0..1, &a.id);
@@ -9500,14 +9498,37 @@ mod follow_up_tests {
 
         // The user explicitly confirms the same person the merge promoted.
         let promoted = fx.lib.load_meeting(&id).unwrap();
+        let samples = || fx.lib.load_voiceprints(&b.id).unwrap().embeddings;
+        let live_samples = samples();
         let mut confirmation = ops::with_index(&fx.lib, |tx, idx| {
             ops::record_review_edit(tx, idx, model, |tx, idx| {
-                ops::name_speaker(tx, idx, &id, first, b.id.as_str(), Vec::new(), model)
+                let named =
+                    ops::name_speaker(tx, idx, &id, first, b.id.as_str(), Vec::new(), model)?;
+                let input = ConfirmInput {
+                    meeting_id: id.clone(),
+                    speaker_id: named.speaker_id,
+                    person_id: named.person_id,
+                    model: model.clone(),
+                };
+                Queue::open(tx.root())?.enqueue_confirmation(
+                    tx,
+                    &input.key(),
+                    input.to_json(),
+                    &TranscriptRevision::capture(&tx.load_meeting(&id)?)?,
+                )
             })
         })
         .unwrap()
         .1
         .unwrap();
+        let _ = super::tests::run(&fx, &fx._tmp.path().join("cache"));
+        let manual_samples = samples();
+        assert!(!learned());
+        assert!(
+            manual_samples
+                .iter()
+                .any(|p| p.source.kind == VoiceprintKind::Confirmation)
+        );
         let confirmed = fx.lib.load_meeting(&id).unwrap();
         assert!(confirmed.speaker(first).unwrap().live_promotion.is_none());
         assert_eq!(
@@ -9518,14 +9539,21 @@ mod follow_up_tests {
         assert!(!fx.lib.load_person(&b.id).unwrap().needs_review);
 
         confirmation.replay(&fx.lib, false).unwrap();
+        assert_eq!(samples(), live_samples);
         assert_eq!(
             fx.lib.load_meeting(&id).unwrap().speaker(first),
             promoted.speaker(first)
         );
+        confirmation.replay(&fx.lib, true).unwrap();
+        assert_eq!(samples(), manual_samples);
+        confirmation.replay(&fx.lib, false).unwrap();
+        assert_eq!(samples(), live_samples);
         edit.replay(&fx.lib, false).unwrap();
+        assert!(samples().is_empty());
         assert!(fx.lib.load_person(&b.id).unwrap().needs_review);
         edit.replay(&fx.lib, true).unwrap();
         confirmation.replay(&fx.lib, true).unwrap();
+        assert_eq!(samples(), manual_samples);
         assert_eq!(
             fx.lib.load_meeting(&id).unwrap().speaker(first),
             confirmed.speaker(first)

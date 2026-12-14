@@ -1700,6 +1700,22 @@ impl ReviewEdit {
                         let current_embeddings = lib.load_voiceprints(person)?.embeddings;
                         let current_ids: BTreeSet<String> =
                             current_embeddings.iter().map(|p| p.id.clone()).collect();
+                        // The worker can replace a temporary centroid with
+                        // separate turn samples. Replay the completed result.
+                        if !check_evicted
+                            && let Some(centroid) = confirmation_centroid(meeting, sp_id, person)?
+                            && !current_ids.contains(&centroid.id)
+                            && let Some(change) = profile.prints.get_mut(&centroid.id)
+                            && change
+                                .after
+                                .as_ref()
+                                .is_some_and(|p| p.source == centroid.source)
+                        {
+                            change.after = None;
+                            if change.before.is_none() {
+                                profile.prints.remove(&centroid.id);
+                            }
+                        }
                         let mut added_replacement_sample = false;
                         for print in current_embeddings {
                             if print.strength == Strength::Confirmed
@@ -1769,9 +1785,13 @@ impl ReviewEdit {
                         let Some(person) = sp_change.after.named_person() else {
                             continue;
                         };
+                        // Manual confirmation of a recording-time name starts a
+                        // new sampling job even when it names the same person.
                         let newly_confirmed = sp_change.after.assignment == Assignment::Confirmed
                             && (sp_change.before.assignment != Assignment::Confirmed
-                                || sp_change.before.person_id != sp_change.after.person_id);
+                                || sp_change.before.person_id != sp_change.after.person_id
+                                || (sp_change.before.live_promotion.is_some()
+                                    && sp_change.after.live_promotion.is_none()));
                         let segment_confirmed = is_split
                             && sp_change.after.assignment == Assignment::Confirmed
                             && (change

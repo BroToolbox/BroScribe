@@ -4734,10 +4734,9 @@ mod tests {
         far.second = vec![segment_fingerprint(&m.segments[2])];
         assert!(try_merge(&far).to_string().contains("adjacent"));
 
-        // A displayed line must be given complete.
-        let mut partial = good.clone();
-        partial.second.clear();
-        assert!(try_merge(&partial).to_string().contains("Give both lines"));
+        let mut empty = good.clone();
+        empty.second.clear();
+        assert!(try_merge(&empty).to_string().contains("Give both lines"));
         let mut stale_text = good.clone();
         stale_text.second[0].text_sha256 = "00".repeat(32);
         assert!(try_merge(&stale_text).to_string().contains("changed"));
@@ -4759,6 +4758,14 @@ mod tests {
         assert_eq!(try_merge(&revision).code(), "speaker_changed");
 
         assert_eq!(lib.load_meeting(&m.id).unwrap(), before);
+
+        // The first segment alone is a valid fingerprint but only part of S1's line.
+        let multi = test_meeting();
+        lib.write(|tx| tx.save_meeting(&multi)).unwrap();
+        let mut partial = plan_line_merge(&multi, &[0, 1], MergeKeep::First).unwrap();
+        partial.first.pop();
+        assert_eq!(partial.first.len(), 1);
+        assert!(try_merge(&partial).to_string().contains("changed"));
 
         // Overlapping speech.
         let mut overlap = m.clone();

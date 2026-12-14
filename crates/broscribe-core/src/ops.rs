@@ -1212,6 +1212,26 @@ pub fn weak_sample(
     Ok(Some(sample))
 }
 
+/// The temporary sample used when a manual name precedes turn extraction.
+/// The worker and Undo use the same source and ID to identify it.
+pub fn confirmation_centroid(
+    meeting: &Meeting,
+    speaker: SpeakerId,
+    person: &PersonId,
+) -> Result<Option<Voiceprint>> {
+    let Some(mut sample) = weak_sample(meeting, speaker, person)? else {
+        return Ok(None);
+    };
+    sample.source.kind = VoiceprintKind::Confirmation;
+    sample.strength = Strength::Confirmed;
+    sample.id = sample.source.id_for(
+        person,
+        &sample.model,
+        schema::VoiceprintOrigin::of_meeting(meeting),
+    );
+    Ok(Some(sample))
+}
+
 /// Applies the weak-sample side of `changes` on `meeting`: a speaker that
 /// became `auto` for a person adds its [`weak_sample`] to that person; one
 /// that stopped being `auto` for a person removes it (weak only). Keeps at
@@ -1513,19 +1533,8 @@ pub fn name_speaker(
             prints.push(print);
         }
     } else if !conflicting_lines
-        && let Some(c) = speaker.centroid.as_ref()
-        && let Some(mut sample) = weak_sample(&meeting, speaker_id, &pid)?
+        && let Some(sample) = confirmation_centroid(&meeting, speaker_id, &pid)?
     {
-        sample.source.kind = VoiceprintKind::Confirmation;
-        sample.strength = Strength::Confirmed;
-        sample.id = schema::voiceprint_id(
-            &pid,
-            &c.model,
-            schema::VoiceprintOrigin::of_meeting(&meeting),
-            sample.source.start,
-            sample.source.end,
-            VoiceprintKind::Confirmation,
-        );
         prints.push(sample);
     }
 
@@ -1538,7 +1547,7 @@ pub fn name_speaker(
     s.score = None;
     s.suggestion = None;
     s.live_suggestion_lines = None;
-    s.live_promotion = None;
+    let replaces_promotion = s.live_promotion.take().is_some_and(|p| p.person_id == pid);
     s.live_speaker_override = true;
     s.identity_conflict = None;
     s.rejected_person_ids.retain(|r| *r != pid);
@@ -1587,6 +1596,15 @@ pub fn name_speaker(
 
     // Promote only samples attributable to the speaker being confirmed.
     let before = vps.clone();
+    // Like Redo, replace the recording-time evidence even when the name
+    // stays the same. Undo can then restore exactly those original samples.
+    if replaces_promotion {
+        for model in live_speaker::withdraw_promotion_samples(&mut vps, &meeting, speaker_id) {
+            if model != embedder_model {
+                learning::request_for_publication(tx, &model, &revision)?;
+            }
+        }
+    }
     let mut promoted = 0;
     let auto_id = unique_weak_sample_id(&meeting, speaker_id, &pid)?;
     for e in &mut vps.embeddings {

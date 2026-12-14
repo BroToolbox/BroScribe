@@ -379,29 +379,36 @@ fn remove_samples(
     let person = &naming.promotion.person_id;
     let mut prints = tx.library().load_voiceprints(person)?;
     let before_count = prints.embeddings.len();
+    let models = withdraw_promotion_samples(&mut prints, meeting, naming.speaker_id);
+    if !models.is_empty() {
+        let revision = crate::publication::TranscriptRevision::capture(published)?;
+        for model in models {
+            crate::learning::request_for_publication(tx, &model, &revision)?;
+        }
+        tx.save_voiceprints(&prints)?;
+    }
+    Ok(before_count.saturating_sub(prints.embeddings.len()))
+}
+
+/// Remove only the recording-time evidence for this speaker. Naming can
+/// then save its replacement samples in the same profile write.
+pub(super) fn withdraw_promotion_samples(
+    prints: &mut schema::Voiceprints,
+    meeting: &Meeting,
+    speaker: SpeakerId,
+) -> BTreeSet<String> {
     let mut models = BTreeSet::new();
     prints.embeddings.retain(|print| {
         let remove = print.source.kind == VoiceprintKind::LiveConfirmation
             && print.source.meeting_id.as_ref() == Some(&meeting.id)
             && print.source.speaker_namespace == meeting.speaker_namespace
-            && print.source.speaker_id == Some(naming.speaker_id);
+            && print.source.speaker_id == Some(speaker);
         if remove {
             models.insert(print.model.clone());
         }
         !remove
     });
-    let removed = before_count.saturating_sub(prints.embeddings.len());
-    if !models.is_empty() {
-        for model in models {
-            crate::learning::request_for_publication(
-                tx,
-                &model,
-                &crate::publication::TranscriptRevision::capture(published)?,
-            )?;
-        }
-        tx.save_voiceprints(&prints)?;
-    }
-    Ok(removed)
+    models
 }
 
 /// Undo from speaker history. The independently named lines remain.
