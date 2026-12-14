@@ -113,7 +113,7 @@ use super::settings::{
     ChoiceGroup, ModelRow, PullCancel, PullState, RetentionGuard, RetentionTrigger, args, choice,
     error_line, hotword_note, mark_setup_completed, mark_step, muted, reload_config,
     request_retention_change, required_profile_models, row, spawn_pull, storage_section,
-    update_config, valid_language_tag,
+    update_config,
 };
 use crate::daemon::DaemonEvent;
 use crate::jobs::activity::{ActivityProvider, DownloadActivity, download_item};
@@ -429,6 +429,14 @@ pub fn resume_step(config: &Config) -> Step {
         // Storage is available on demand while setting up.
         .find(|step| *step != Step::Storage && !step.completed(config))
         .unwrap_or(Step::Overview)
+}
+
+fn effective_default_passage_language(config: &Config) -> Option<String> {
+    config
+        .default_language
+        .clone()
+        .filter(|tag| broscribe_core::config::valid_preferred_language_tag(tag))
+        .or_else(|| config.preferred_languages().first().cloned())
 }
 
 #[derive(Clone, Copy)]
@@ -2490,7 +2498,11 @@ pub struct SetupAssistant {
     visible: bool,
 
     // 1 Languages
-    language: Entity<InputState>,
+    preferred_languages_saving: bool,
+    speech_model_manually_chosen: bool,
+    auto_preselected_asrs: BTreeSet<String>,
+    last_auto_preselect_attempt: Option<(Vec<String>, String)>,
+    last_effective_passage_lang: Option<String>,
     progress_error: Option<String>,
     language_error: Option<String>,
     capture_error: Option<String>,
@@ -2609,11 +2621,7 @@ impl SetupAssistant {
         cx: &mut Context<Self>,
     ) -> Self {
         let config = state.read(cx).config().clone();
-        let language = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("en")
-                .default_value(config.default_language.clone().unwrap_or_default())
-        });
+        let initial_passage_lang = effective_default_passage_language(&config);
         let name = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Your name")
@@ -2642,7 +2650,10 @@ impl SetupAssistant {
         let model_catalog = state.read(cx).model_catalog().clone();
         let mut subscriptions = vec![
             cx.observe(&downloads, |_, _, cx| cx.notify()),
-            cx.observe(&model_catalog, |_, _, cx| cx.notify()),
+            cx.observe(&model_catalog, |this, _, cx| {
+                this.maybe_preselect_best_speech_model(cx);
+                cx.notify();
+            }),
             cx.subscribe_in(&retention_days, window, |this, _, event, window, cx| {
                 if this.step == Step::Storage
                     && matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur)
@@ -2650,7 +2661,11 @@ impl SetupAssistant {
                     this.save_retention_days(window, cx);
                 }
             }),
-            cx.observe(&state, |_, _, cx| cx.notify()),
+            cx.observe(&state, |this, _, cx| {
+                this.sync_passage_language_from_config(cx);
+                this.maybe_preselect_best_speech_model(cx);
+                cx.notify();
+            }),
             // Quitting: invalidate an enrollment token under the lock, then
             // kill the setup children (plan item 22). `AppState::on_quit`
             // leaves the setup children alone while an assistant is alive.
@@ -2818,7 +2833,11 @@ impl SetupAssistant {
             state,
             deps,
             system_settings: Arc::new(NativePlatform::system_settings()),
-            language,
+            preferred_languages_saving: false,
+            speech_model_manually_chosen: false,
+            auto_preselected_asrs: BTreeSet::new(),
+            last_auto_preselect_attempt: None,
+            last_effective_passage_lang: initial_passage_lang,
             progress_error: None,
             language_error: None,
             capture_error: None,
@@ -2986,6 +3005,7 @@ impl SetupAssistant {
             Step::Languages | Step::Models => {
                 self.load_machine(cx);
                 self.ensure_models_loaded(cx);
+                self.maybe_preselect_best_speech_model(cx);
             }
             Step::Voice => {
                 self.load_devices(cx);
@@ -3235,17 +3255,60 @@ impl SetupAssistant {
 
     // ---- 1 Languages ----
 
-    fn save_language(&mut self, advance: bool, cx: &mut Context<Self>) {
-        let text = self.language.read(cx).value().trim().to_owned();
-        if !text.is_empty() && !valid_language_tag(&text) {
-            self.language_error = Some(format!(
-                "\u{201c}{text}\u{201d} is not a language tag. Use a tag like pt-BR."
-            ));
+    pub(in crate::views::setup) fn apply_preferred_language_action(
+        &mut self,
+        action: crate::ui::preferred_languages::PreferredLanguageAction,
+        cx: &mut Context<Self>,
+    ) {
+        if self.preferred_languages_saving || self.advancing || self.busy {
+            return;
+        }
+        let mut preview = self.state.read(cx).config().clone();
+        if matches!(
+            crate::ui::preferred_languages::apply_preferred_language_action(&mut preview, &action),
+            Ok(false)
+        ) {
+            self.language_error = None;
             cx.notify();
             return;
         }
+        self.preferred_languages_saving = true;
         self.language_error = None;
-        let value = (!text.is_empty()).then_some(text);
+        cx.notify();
+        let task = super::settings::try_update_config(
+            &self.state,
+            move |config| {
+                crate::ui::preferred_languages::apply_preferred_language_action(config, &action)?;
+                Ok(())
+            },
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                this.preferred_languages_saving = false;
+                match result {
+                    Ok(()) => {
+                        this.language_error = None;
+                        this.sync_passage_language_from_config(cx);
+                        this.maybe_preselect_best_speech_model(cx);
+                    }
+                    Err(err) => {
+                        this.language_error = Some(err);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn save_language(&mut self, advance: bool, cx: &mut Context<Self>) {
+        if self.preferred_languages_saving {
+            return;
+        }
+        self.language_error = None;
         let config = self.state.read(cx).config().clone();
         let needs_models_completion = self.step == Step::Models && !Step::Models.completed(&config);
         let cached_ready_fp = if needs_models_completion {
@@ -3288,7 +3351,10 @@ impl SetupAssistant {
                 update_config(
                     &state,
                     move |c| {
-                        c.default_language = value;
+                        if c.preferred_languages().is_empty() {
+                            let effective = c.effective_preferred_languages();
+                            let _ = c.set_preferred_languages(effective);
+                        }
                         mark_setup_completed(c, Step::Languages.id());
                         if let Some(expected_fp) = ready_fingerprint.as_deref()
                             && c.effective_profile(&data_dir).speech_profile_fingerprint()
@@ -3303,13 +3369,7 @@ impl SetupAssistant {
             let result = saved.await;
             if result.is_ok() {
                 this.update(cx, |this, cx| {
-                    // A manual reading-language choice is independent of meetings.
-                    if this.passage_language.is_none() {
-                        this.invalidate_passage();
-                        if this.step == Step::Voice {
-                            this.load_passage(cx);
-                        }
-                    }
+                    this.sync_passage_language_from_config(cx);
                     cx.notify();
                 })
                 .ok();
@@ -4286,8 +4346,15 @@ impl SetupAssistant {
     }
 
     fn choose_speech_model(&mut self, model_id: String, cx: &mut Context<Self>) {
-        if self.busy {
-            return;
+        if self.start_speech_model_use(model_id, cx) {
+            self.speech_model_manually_chosen = true;
+            self.auto_preselected_asrs.clear();
+        }
+    }
+
+    fn start_speech_model_use(&mut self, model_id: String, cx: &mut Context<Self>) -> bool {
+        if self.busy || self.preferred_languages_saving || self.advancing {
+            return false;
         }
         self.profile_notice = None;
         let catalog = self.state.read(cx).model_catalog().clone();
@@ -4310,6 +4377,68 @@ impl SetupAssistant {
                 self.chain_pending_cancel(pending, cx);
             }
             cx.notify();
+        }
+        started
+    }
+
+    fn maybe_preselect_best_speech_model(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.step, Step::Languages | Step::Models)
+            || self.speech_model_manually_chosen
+            || self.busy
+            || self.advancing
+            || self.preferred_languages_saving
+        {
+            return;
+        }
+        let state = self.state.read(cx);
+        let config = state.config();
+        if Step::Models.completed(config) || Step::Languages.completed(config) {
+            return;
+        }
+        let default_asr = broscribe_core::config::Profile::default().asr;
+        if config.profile.asr != default_asr
+            && !self.auto_preselected_asrs.contains(&config.profile.asr)
+        {
+            return;
+        }
+        let catalog = state.model_catalog().read(cx);
+        if catalog.is_busy(cx)
+            || catalog.error().is_some()
+            || !catalog.loaded()
+            || !catalog.list_matches_profile(&config.profile)
+        {
+            return;
+        }
+        let candidates: Vec<&ModelRow> = catalog
+            .list()
+            .rows
+            .iter()
+            .filter(|row| row.has_role(crate::model_catalog::ROLE_ASR) && row.platform_supported)
+            .collect();
+        let langs = config.effective_preferred_languages();
+        let ranked = crate::model_catalog::rank_speech_models(&candidates, &langs);
+        let Some(recommended_id) = crate::model_catalog::recommended_speech_model(&ranked, &langs)
+        else {
+            return;
+        };
+        let is_verified = candidates
+            .iter()
+            .any(|row| row.id == recommended_id && row.license_verified);
+        if !is_verified {
+            return;
+        }
+        let recommended_id = recommended_id.to_owned();
+        if recommended_id == config.profile.asr {
+            self.last_auto_preselect_attempt = None;
+            return;
+        }
+        let key = (langs, recommended_id.clone());
+        if self.last_auto_preselect_attempt.as_ref() == Some(&key) {
+            return;
+        }
+        if self.start_speech_model_use(recommended_id.clone(), cx) {
+            self.last_auto_preselect_attempt = Some(key);
+            self.auto_preselected_asrs.insert(recommended_id);
         }
     }
 
@@ -4500,15 +4629,32 @@ impl SetupAssistant {
         cx.notify();
     }
 
+    fn sync_passage_language_from_config(&mut self, cx: &mut Context<Self>) {
+        let next = effective_default_passage_language(self.state.read(cx).config());
+        if next == self.last_effective_passage_lang {
+            return;
+        }
+        if self.passage_language.is_some() {
+            self.last_effective_passage_lang = next;
+            return;
+        }
+        if !self.can_change_passage_language(cx) {
+            return;
+        }
+        self.last_effective_passage_lang = next;
+        self.invalidate_passage();
+        if self.step == Step::Voice {
+            self.load_passage(cx);
+        }
+    }
+
     fn load_passage(&mut self, cx: &mut Context<Self>) {
         self.invalidate_passage();
         let generation = self.passage_generation;
+        let effective_default = effective_default_passage_language(self.state.read(cx).config());
+        self.last_effective_passage_lang = effective_default.clone();
         let mut a = args(["setup", "voice", "--show-passage"]);
-        if let Some(lang) = self
-            .passage_language
-            .clone()
-            .or_else(|| self.state.read(cx).config().default_language.clone())
-        {
+        if let Some(lang) = self.passage_language.clone().or(effective_default) {
             a.push("--lang".into());
             a.push(lang.into());
         }
@@ -5793,6 +5939,7 @@ impl SetupAssistant {
         model_can_continue
             && (self.step != Step::Permissions || self.recording_access_can_continue(cx))
             && !self.advancing
+            && !self.preferred_languages_saving
             && !(self.step == Step::AudioCheck
                 && (self.model_action_busy(cx) || self.audio_checking))
     }
@@ -7459,8 +7606,8 @@ mod tests {
         });
         window
             .update(cx, |this, window, cx| {
-                this.language
-                    .update(cx, |input, cx| input.set_value("pt-BR", window, cx));
+                this.name
+                    .update(cx, |input, cx| input.set_value("Ana", window, cx));
                 this.go_to(Step::Summaries, cx);
             })
             .unwrap();
@@ -7522,7 +7669,7 @@ mod tests {
         window
             .update(cx, |this, window, cx| {
                 assert_eq!(this.step(), Step::Summaries);
-                assert_eq!(this.language.read(cx).value().to_string(), "pt-BR");
+                assert_eq!(this.name.read(cx).value().to_string(), "Ana");
                 this.providers.update(cx, |p, cx| {
                     p.open_key_form("remote".into(), window, cx);
                     p.request_consent("remote".into(), cx);
@@ -8477,39 +8624,59 @@ mod tests {
             .unwrap();
         cx.run_until_parked();
         window
-            .update(cx, |this, window, cx| {
+            .update(cx, |this, _, cx| {
                 assert_eq!(
                     this.passage.as_ref().unwrap().as_ref().unwrap().lang,
                     "pt-BR"
                 );
                 assert_eq!(this.state.read(cx).config().default_language, None);
-                this.language
-                    .update(cx, |input, cx| input.set_value("en", window, cx));
-                this.save_language(false, cx);
+                this.apply_preferred_language_action(
+                    crate::ui::preferred_languages::PreferredLanguageAction::Add("fr".into()),
+                    cx,
+                );
             })
             .unwrap();
         cx.run_until_parked();
         window
-            .update(cx, |this, window, cx| {
-                assert_eq!(
-                    this.state.read(cx).config().default_language.as_deref(),
-                    Some("en")
+            .update(cx, |this, _, cx| {
+                this.apply_preferred_language_action(
+                    crate::ui::preferred_languages::PreferredLanguageAction::Remove("en".into()),
+                    cx,
                 );
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |this, _, cx| {
+                assert_eq!(
+                    this.state.read(cx).config().effective_preferred_languages(),
+                    vec!["fr"]
+                );
+                assert_eq!(this.state.read(cx).config().default_language, None);
                 assert_eq!(
                     this.passage.as_ref().unwrap().as_ref().unwrap().lang,
                     "pt-BR"
                 );
-                // Without a manual choice, a changed meeting default invalidates
-                // in-flight replies and loads the new default.
+                // Without a manual choice, a changed first preferred language invalidates
+                // in-flight replies and loads the new fallback language.
                 this.passage_language = None;
                 this.load_passage(cx);
-                this.language
-                    .update(cx, |input, cx| input.set_value("pt-PT", window, cx));
-                this.save_language(false, cx);
+                this.apply_preferred_language_action(
+                    crate::ui::preferred_languages::PreferredLanguageAction::Add("pt-PT".into()),
+                    cx,
+                );
             })
             .unwrap();
+        cx.run_until_parked();
         let old = window
-            .update(cx, |this, _, _| this.passage_generation)
+            .update(cx, |this, _, cx| {
+                let generation = this.passage_generation;
+                this.apply_preferred_language_action(
+                    crate::ui::preferred_languages::PreferredLanguageAction::Remove("fr".into()),
+                    cx,
+                );
+                generation
+            })
             .unwrap();
         cx.run_until_parked();
         window
@@ -8529,13 +8696,9 @@ mod tests {
                 assert!(this.capture.is_none());
             })
             .unwrap();
-        assert_eq!(
-            Config::load(&dir.path().join("data"))
-                .unwrap()
-                .default_language
-                .as_deref(),
-            Some("pt-PT")
-        );
+        let saved = Config::load(&dir.path().join("data")).unwrap();
+        assert_eq!(saved.default_language, None);
+        assert_eq!(saved.effective_preferred_languages(), vec!["pt-PT"]);
     }
 
     #[gpui::test]
@@ -8756,13 +8919,16 @@ mod tests {
                     .find(|(id, ..)| id == "setup-intro")
                     .expect("the language section heading is read");
                 assert_eq!(*role, Role::Heading);
-                assert_eq!(first, "What language are most of your meetings in?");
+                assert_eq!(first, "Which languages do you speak?");
                 let (_, role, help) = named
                     .iter()
                     .find(|(id, ..)| id == "setup-language-note")
                     .expect("the language hint is read");
                 assert_eq!(*role, Role::Label);
-                assert_eq!(help, "BroScribe uses it when a recording doesn't say, and for the text you read in Your voice. Choose Detect automatically to detect each recording's language.");
+                assert_eq!(
+                    help,
+                    "In order of use. They score speech models, appear first in language pickers, and pick the reading text in Your voice. Kept in Settings › General."
+                );
                 assert!(named.iter().all(|(id, ..)| id != "setup-message"));
             })
             .unwrap();
@@ -10723,10 +10889,8 @@ mod tests {
         // An unwritable config: the progress write fails.
         std::fs::create_dir_all(data.join("config.toml")).unwrap();
         window
-            .update(cx, |this, window, cx| {
+            .update(cx, |this, _, cx| {
                 this.go_to(Step::Languages, cx);
-                this.language
-                    .update(cx, |input, cx| input.set_value("pt-BR", window, cx));
                 this.continue_step(cx);
                 assert!(this.advancing);
                 // A second Continue while saving does nothing.
@@ -10755,7 +10919,8 @@ mod tests {
                 // Saved, but the late answer never moves Storage on.
                 assert_eq!(this.step, Step::Storage);
                 let config = this.state.read(cx).config();
-                assert_eq!(config.default_language.as_deref(), Some("pt-BR"));
+                assert_eq!(config.default_language, None);
+                assert_eq!(config.effective_preferred_languages(), vec!["en"]);
                 assert!(
                     config
                         .setup
@@ -12672,9 +12837,10 @@ mod tests {
 
         // Populate catalog with 3 ASR models (1 strong pt-BR, 1 English-only, 1 custom unverified).
         setup_vcx.update(|window, cx| {
-            setup.update(cx, |this, cx| {
-                this.language
-                    .update(cx, |input, cx| input.set_value("pt-BR", window, cx));
+            state.update(cx, |s, cx| {
+                let mut c = s.config().clone();
+                c.set_preferred_languages(["pt-BR"]).unwrap();
+                s.set_config(c, cx);
             });
             let list = parse_models_list(&serde_json::json!({
                 "active_speech_profile": { "speech_profile_fingerprint": fp },
@@ -12718,11 +12884,11 @@ mod tests {
                 .update(cx, |c, cx| c.set_list_for_tests(list, cx));
 
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
-            // Recommended badge + a11y label on top pt-BR choice.
+            // Best for you badge + a11y label on top pt-BR choice.
             let rec_node = &tree.nodes[tree.find(&format!("speech-model-{}", profile.asr))];
             assert!(
-                rec_node.name.contains("Recommended"),
-                "top pt-BR choice must carry Recommended in accessibility label: {}",
+                rec_node.name.contains("Best for you"),
+                "top pt-BR choice must carry Best for you in accessibility label: {}",
                 rec_node.name
             );
             // Custom unverified ASR option is disabled with Settings › Transcription guidance.
@@ -12769,5 +12935,636 @@ mod tests {
             assert!(!state.read(cx).model_catalog().read(cx).batch_active());
             assert!(!setup.read(cx).model_action_busy(cx));
         });
+    }
+
+    #[gpui::test]
+    fn p6_4_setup_step1_your_languages_preselects_best_model_and_preserves_automatic_default(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::ui::preferred_languages::PreferredLanguageAction;
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = resolve_paths(&FakePaths::new(dir.path())).unwrap().data_dir;
+        let log = dir.path().join("args.log");
+        let log_for_fake = log.clone();
+        let data_for_fake = data.clone();
+        let make_models_json = |active_asr: &str| {
+            serde_json::json!({
+                "models": [
+                    {
+                        "id": "parakeet-tdt-0.6b-v3",
+                        "display_name": "Parakeet TDT",
+                        "roles": ["asr"],
+                        "languages": ["en", "pt"],
+                        "language_scores": {"en": 5, "pt": 5, "ja": 0},
+                        "accuracy": 4,
+                        "speed": 5,
+                        "bytes": 487_000_000,
+                        "license_verified": true,
+                        "platform_supported": true,
+                        "state": "installed",
+                        "active_for": if active_asr == "parakeet-tdt-0.6b-v3" { serde_json::json!(["asr"]) } else { serde_json::json!([]) }
+                    },
+                    {
+                        "id": "whisper-large-v3",
+                        "display_name": "Whisper large-v3",
+                        "roles": ["asr"],
+                        "languages": ["*"],
+                        "language_scores": {"en": 5, "pt": 5, "ja": 5, "fr": 4},
+                        "accuracy": 5,
+                        "speed": 2,
+                        "bytes": 1_081_000_000,
+                        "license_verified": true,
+                        "platform_supported": true,
+                        "state": "installed",
+                        "active_for": if active_asr == "whisper-large-v3" { serde_json::json!(["asr"]) } else { serde_json::json!([]) }
+                    },
+                    {
+                        "id": "whisper-small",
+                        "display_name": "Whisper small",
+                        "roles": ["asr"],
+                        "languages": ["*"],
+                        "language_scores": {"en": 4, "pt": 4, "ja": 3, "fr": 2},
+                        "accuracy": 3,
+                        "speed": 4,
+                        "bytes": 190_000_000,
+                        "license_verified": true,
+                        "platform_supported": true,
+                        "state": "installed",
+                        "active_for": if active_asr == "whisper-small" { serde_json::json!(["asr"]) } else { serde_json::json!([]) }
+                    }
+                ],
+                "profiles": [
+                    {
+                        "id": "default",
+                        "asr": active_asr,
+                        "active": true
+                    }
+                ]
+            })
+        };
+        let state = state_with_fake_cli(cx, dir.path(), move |req, _| {
+            append_line(&log_for_fake, &req.joined());
+            let words = req.words();
+            if words.first().map(AsRef::<str>::as_ref) == Some("models")
+                && words.get(1).map(AsRef::<str>::as_ref) == Some("use")
+                && words.get(2).map(AsRef::<str>::as_ref) == Some("asr")
+                && let Some(target) = words.get(3)
+            {
+                let target = target.to_string();
+                let mut cfg = Config::load(&data_for_fake).unwrap_or_default();
+                cfg.profile.asr = target.clone();
+                cfg.save(&data_for_fake).unwrap();
+                return Ok(make_models_json(&target));
+            }
+            let current_asr = Config::load(&data_for_fake).unwrap_or_default().profile.asr;
+            Ok(make_models_json(&current_asr))
+        });
+
+        cx.update(crate::ui::theme::init);
+        let setup_slot: Rc<RefCell<Option<Entity<SetupAssistant>>>> = Rc::default();
+        let slot = setup_slot.clone();
+        let state_for_win = state.clone();
+        let (_, visual) = cx.add_window_view(move |window, cx| {
+            let view = cx.new(|cx| SetupAssistant::new(state_for_win, fake_deps(), window, cx));
+            *slot.borrow_mut() = Some(view.clone());
+            gpui::component::Root::new(view, window, cx)
+        });
+        let setup = setup_slot.borrow().clone().unwrap();
+
+        setup.update(visual, |this, cx| this.go_to(Step::Models, cx));
+        visual.run_until_parked();
+
+        // With default ["en"], parakeet-tdt-0.6b-v3 already wins; zero unprompted `models use`.
+        let initial_log = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(
+            !initial_log.contains("models use asr"),
+            "must not spawn `models use` when default already matches Best for you: {initial_log}"
+        );
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("setup-your-languages-chip-en")),
+                ("Label", "EN · English")
+            );
+            let parakeet = &tree.nodes[tree.find("speech-model-parakeet-tdt-0.6b-v3")];
+            assert!(parakeet.name.contains("Best for you"), "{}", parakeet.name);
+            assert!(parakeet.name.contains("EN 5/5"), "{}", parakeet.name);
+        });
+
+        // Adding "ja" persists ["en", "ja"], keeps default_language == None, and auto-preselects whisper-large-v3.
+        setup.update(visual, |this, cx| {
+            this.apply_preferred_language_action(PreferredLanguageAction::Add("ja".into()), cx);
+        });
+        visual.run_until_parked();
+        let cfg_after_ja = Config::load(&data).unwrap();
+        assert_eq!(
+            cfg_after_ja.effective_preferred_languages(),
+            vec!["en", "ja"]
+        );
+        assert_eq!(cfg_after_ja.default_language, None);
+        assert_eq!(cfg_after_ja.profile.asr, "whisper-large-v3");
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            let whisper = &tree.nodes[tree.find("speech-model-whisper-large-v3")];
+            assert!(whisper.name.contains("Best for you"), "{}", whisper.name);
+            let parakeet = &tree.nodes[tree.find("speech-model-parakeet-tdt-0.6b-v3")];
+            assert!(
+                parakeet.name.contains("JA not supported"),
+                "{}",
+                parakeet.name
+            );
+        });
+
+        // A manual selection must never be overwritten by subsequent chip edits.
+        setup.update(visual, |this, cx| {
+            this.choose_speech_model("whisper-small".into(), cx);
+        });
+        visual.run_until_parked();
+        assert_eq!(Config::load(&data).unwrap().profile.asr, "whisper-small");
+        setup.update(visual, |this, cx| {
+            this.apply_preferred_language_action(PreferredLanguageAction::Add("fr".into()), cx);
+        });
+        visual.run_until_parked();
+        let cfg_after_fr = Config::load(&data).unwrap();
+        assert_eq!(
+            cfg_after_fr.effective_preferred_languages(),
+            vec!["en", "ja", "fr"]
+        );
+        assert_eq!(cfg_after_fr.profile.asr, "whisper-small");
+        assert_eq!(cfg_after_fr.default_language, None);
+
+        // Continuing completes the languages step while leaving default_language unset (Automatic).
+        setup.update(visual, |this, cx| {
+            this.save_language(false, cx);
+        });
+        visual.run_until_parked();
+        let cfg_final = Config::load(&data).unwrap();
+        assert!(
+            cfg_final
+                .setup
+                .completed_steps
+                .iter()
+                .any(|s| s == "languages")
+        );
+        assert_eq!(cfg_final.default_language, None);
+    }
+
+    #[gpui::test]
+    fn p6_4_setup_never_overwrites_existing_model_or_completed_step_or_active_download(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::ui::preferred_languages::PreferredLanguageAction;
+
+        let catalog_json = serde_json::json!({
+            "models": [
+                {
+                    "id": "parakeet-tdt-0.6b-v3",
+                    "display_name": "Parakeet TDT",
+                    "roles": ["asr"],
+                    "languages": ["en"],
+                    "language_scores": {"en": 5, "ja": 0},
+                    "accuracy": 4,
+                    "speed": 5,
+                    "bytes": 487_000_000,
+                    "license_verified": true,
+                    "platform_supported": true,
+                    "state": "installed"
+                },
+                {
+                    "id": "whisper-large-v3",
+                    "display_name": "Whisper large-v3",
+                    "roles": ["asr"],
+                    "languages": ["*"],
+                    "language_scores": {"en": 5, "ja": 5},
+                    "accuracy": 5,
+                    "speed": 2,
+                    "bytes": 1_081_000_000,
+                    "license_verified": true,
+                    "platform_supported": true,
+                    "state": "installed"
+                },
+                {
+                    "id": "whisper-small",
+                    "display_name": "Whisper small",
+                    "roles": ["asr"],
+                    "languages": ["*"],
+                    "language_scores": {"en": 4, "ja": 3},
+                    "accuracy": 3,
+                    "speed": 4,
+                    "bytes": 190_000_000,
+                    "license_verified": true,
+                    "platform_supported": true,
+                    "state": "installed"
+                }
+            ],
+            "profiles": []
+        });
+
+        // Case A: pre-configured non-default speech model must never be overwritten.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let log = dir.path().join("args.log");
+            let log_for_fake = log.clone();
+            let catalog_payload = catalog_json.clone();
+            let mut initial = Config::default();
+            initial.profile.asr = "whisper-small".into();
+            initial.set_preferred_languages(["en", "ja"]).unwrap();
+            let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+            initial.save(&paths.data_dir).unwrap();
+            let library = Library::open(dir.path().join("lib")).unwrap();
+            let state = cx.new(|cx| {
+                AppState::new(
+                    crate::test_support::app_init_fake(paths, initial, library, move |req, _| {
+                        append_line(&log_for_fake, &req.joined());
+                        Ok(catalog_payload.clone())
+                    }),
+                    cx,
+                )
+            });
+            cx.update(gpui::init);
+            let window = cx.add_window(|window, cx| {
+                let mut view = SetupAssistant::new(state.clone(), fake_deps(), window, cx);
+                view.go_to(Step::Models, cx);
+                view
+            });
+            cx.run_until_parked();
+            let recorded = std::fs::read_to_string(&log).unwrap_or_default();
+            assert!(!recorded.contains("models use"), "{recorded}");
+            assert_eq!(
+                window
+                    .read_with(cx, |v, cx| v.state.read(cx).config().profile.asr.clone())
+                    .unwrap(),
+                "whisper-small"
+            );
+        }
+
+        // Case B: completed `languages` step must never re-run auto-preselect.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let log = dir.path().join("args.log");
+            let log_for_fake = log.clone();
+            let catalog_payload = catalog_json.clone();
+            let mut initial = Config::default();
+            initial.setup.completed_steps = vec!["languages".into()];
+            initial.set_preferred_languages(["en", "ja"]).unwrap();
+            let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+            initial.save(&paths.data_dir).unwrap();
+            let library = Library::open(dir.path().join("lib")).unwrap();
+            let state = cx.new(|cx| {
+                AppState::new(
+                    crate::test_support::app_init_fake(paths, initial, library, move |req, _| {
+                        append_line(&log_for_fake, &req.joined());
+                        Ok(catalog_payload.clone())
+                    }),
+                    cx,
+                )
+            });
+            cx.update(gpui::init);
+            let window = cx.add_window(|window, cx| {
+                let mut view = SetupAssistant::new(state.clone(), fake_deps(), window, cx);
+                view.go_to(Step::Models, cx);
+                view
+            });
+            cx.run_until_parked();
+            let recorded = std::fs::read_to_string(&log).unwrap_or_default();
+            assert!(!recorded.contains("models use"), "{recorded}");
+            assert_eq!(
+                window
+                    .read_with(cx, |v, cx| v.state.read(cx).config().profile.asr.clone())
+                    .unwrap(),
+                "parakeet-tdt-0.6b-v3"
+            );
+        }
+
+        // Case C: active model download blocks auto-preselect.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let log = dir.path().join("args.log");
+            let log_for_fake = log.clone();
+            let catalog_payload = catalog_json;
+            let state = state_with_fake_cli(cx, dir.path(), move |req, _| {
+                append_line(&log_for_fake, &req.joined());
+                Ok(catalog_payload.clone())
+            });
+            cx.update(gpui::init);
+            let window = cx.add_window(|window, cx| {
+                SetupAssistant::new(state.clone(), fake_deps(), window, cx)
+            });
+            window
+                .update(cx, |this, _, cx| {
+                    this.go_to(Step::Models, cx);
+                    let fp = this
+                        .state
+                        .read(cx)
+                        .config()
+                        .profile
+                        .speech_profile_fingerprint();
+                    this.download(cx).clone().update(cx, |d, cx| {
+                        d.purpose = Some(DownloadPurpose::SpeechProfile { fingerprint: fp });
+                        d.status = DownloadStatus::Running {
+                            percent: 25,
+                            total: 1000,
+                        };
+                        cx.notify();
+                    });
+                    this.apply_preferred_language_action(
+                        PreferredLanguageAction::Add("ja".into()),
+                        cx,
+                    );
+                })
+                .unwrap();
+            cx.run_until_parked();
+            let recorded = std::fs::read_to_string(&log).unwrap_or_default();
+            assert!(!recorded.contains("models use"), "{recorded}");
+            assert_eq!(
+                state.read_with(cx, |s, _| s.config().profile.asr.clone()),
+                "parakeet-tdt-0.6b-v3"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn p6_4_setup_step3_reading_passage_syncs_from_first_preferred_language_and_respects_guards(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let data = resolve_paths(&FakePaths::new(dir.path())).unwrap().data_dir;
+        let log = dir.path().join("args.log");
+        let log_for_fake = log.clone();
+        let mut initial = Config::default();
+        initial.set_preferred_languages(["pt-BR", "en"]).unwrap();
+        let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+        initial.save(&paths.data_dir).unwrap();
+        let library = Library::open(dir.path().join("lib")).unwrap();
+        let state = cx.new(|cx| {
+            AppState::new(
+                crate::test_support::app_init_fake(paths, initial, library, move |req, _| {
+                    append_line(&log_for_fake, &req.joined());
+                    let words = req.words();
+                    let lang = words
+                        .get(4)
+                        .map(AsRef::<str>::as_ref)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("en");
+                    Ok(serde_json::json!({
+                        "lang": lang,
+                        "passage": format!("synthetic reading ({lang})"),
+                        "confirmation_phrase": "synthetic phrase",
+                    }))
+                }),
+                cx,
+            )
+        });
+        cx.update(gpui::init);
+        let window =
+            cx.add_window(|window, cx| SetupAssistant::new(state.clone(), fake_deps(), window, cx));
+
+        // Step 3 loads passage for preferred_languages[0] ("pt-BR") when default_language is None.
+        window
+            .update(cx, |this, _, cx| {
+                this.go_to(Step::Voice, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |this, _, _| {
+                assert_eq!(
+                    this.passage.as_ref().unwrap().as_ref().unwrap().lang,
+                    "pt-BR"
+                );
+            })
+            .unwrap();
+
+        // Reloading config with a new first preferred language refreshes the idle Step 3 passage.
+        Config::update(&data, |c| {
+            c.set_preferred_languages(["fr", "en"]).map(|_| ())
+        })
+        .unwrap();
+        let reloaded = Config::load(&data).unwrap();
+        state.update(cx, |s, cx| s.set_config(reloaded, cx));
+        cx.run_until_parked();
+        window
+            .update(cx, |this, _, _| {
+                assert_eq!(this.passage.as_ref().unwrap().as_ref().unwrap().lang, "fr");
+            })
+            .unwrap();
+
+        // Explicit manual reading choice is untouched by config changes.
+        window
+            .update(cx, |this, _, cx| {
+                this.choose_passage_language("pt-BR", cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        Config::update(&data, |c| c.set_preferred_languages(["en"]).map(|_| ())).unwrap();
+        let reloaded = Config::load(&data).unwrap();
+        state.update(cx, |s, cx| s.set_config(reloaded, cx));
+        cx.run_until_parked();
+        window
+            .update(cx, |this, _, _| {
+                assert_eq!(
+                    this.passage.as_ref().unwrap().as_ref().unwrap().lang,
+                    "pt-BR"
+                );
+            })
+            .unwrap();
+
+        // When clearing manual choice and starting capture, config changes must NOT interrupt capture.
+        Config::update(&data, |c| {
+            c.set_preferred_languages(["fr", "en"]).map(|_| ())
+        })
+        .unwrap();
+        window
+            .update(cx, |this, _, cx| {
+                this.passage_language = None;
+                this.last_effective_passage_lang = Some("en".into());
+                installed_voice_models(this, cx);
+                this.helper = Some(Ok(HelperRoute::Native));
+                this.start_capture(CapturePurpose::Passage, cx);
+                assert!(!this.can_change_passage_language(cx));
+                let reloaded = Config::load(&data).unwrap();
+                this.state.update(cx, |s, cx| s.set_config(reloaded, cx));
+                assert_eq!(
+                    this.passage.as_ref().unwrap().as_ref().unwrap().lang,
+                    "pt-BR",
+                    "active capture must fence automatic passage invalidation"
+                );
+                this.cancel_capture(cx);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn p6_4_setup_step1_layout_matrix_en_fr_light_dark_standard_largest_880_1280(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::i18n::Locale;
+        use broscribe_core::config::{AppLanguage, ReadingSize, ThemeChoice};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut initial = Config::default();
+        initial.profile.asr = "whisper-large-v3".into();
+        initial
+            .set_preferred_languages(["pt-BR", "fr-CA", "yue-Hant"])
+            .unwrap();
+        let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+        initial.save(&paths.data_dir).unwrap();
+        let library = Library::open(dir.path().join("lib")).unwrap();
+        let state = cx.new(|cx| {
+            AppState::new(
+                crate::test_support::app_init_fake(paths, initial, library, |_, _| {
+                    Ok(serde_json::json!({
+                        "models": [
+                            {
+                                "id": "whisper-large-v3",
+                                "display_name": "Whisper large-v3",
+                                "roles": ["asr"],
+                                "languages": ["*"],
+                                "language_scores": {"pt": 5, "fr": 4},
+                                "accuracy": 5,
+                                "speed": 2,
+                                "bytes": 1_081_000_000,
+                                "license_verified": true,
+                                "platform_supported": true,
+                                "state": "installed"
+                            },
+                            {
+                                "id": "parakeet-tdt-0.6b-v3",
+                                "display_name": "Parakeet TDT",
+                                "roles": ["asr"],
+                                "languages": ["en"],
+                                "language_scores": {"pt": 1, "fr": 0},
+                                "accuracy": 4,
+                                "speed": 5,
+                                "bytes": 487_000_000,
+                                "license_verified": true,
+                                "platform_supported": true,
+                                "state": "installed"
+                            }
+                        ],
+                        "profiles": [{"id": "default", "asr": "whisper-large-v3", "active": true}]
+                    }))
+                }),
+                cx,
+            )
+        });
+
+        cx.update(crate::ui::theme::init);
+        let setup_slot: Rc<RefCell<Option<Entity<SetupAssistant>>>> = Rc::default();
+        let slot = setup_slot.clone();
+        let state_for_win = state.clone();
+        let (_, visual) = cx.add_window_view(move |window, cx| {
+            let entity = cx.new(|cx| SetupAssistant::new(state_for_win, fake_deps(), window, cx));
+            *slot.borrow_mut() = Some(entity.clone());
+            gpui::component::Root::new(entity, window, cx)
+        });
+        let setup = setup_slot.borrow().clone().unwrap();
+        setup.update(visual, |view, cx| {
+            crate::ui::follow_reading_size(&state, cx);
+            view.go_to(Step::Models, cx);
+            let catalog = state.read(cx).model_catalog().clone();
+            catalog.update(cx, |c, cx| {
+                let list = parse_models_list(&serde_json::json!({
+                    "models": [
+                        {
+                            "id": "whisper-large-v3",
+                            "display_name": "Whisper large-v3",
+                            "roles": ["asr"],
+                            "languages": ["*"],
+                            "language_scores": {"pt": 5, "fr": 4},
+                            "accuracy": 5,
+                            "speed": 2,
+                            "bytes": 1_081_000_000,
+                            "license_verified": true,
+                            "platform_supported": true,
+                            "state": "installed"
+                        },
+                        {
+                            "id": "parakeet-tdt-0.6b-v3",
+                            "display_name": "Parakeet TDT",
+                            "roles": ["asr"],
+                            "languages": ["en"],
+                            "language_scores": {"pt": 1, "fr": 0},
+                            "accuracy": 4,
+                            "speed": 5,
+                            "bytes": 487_000_000,
+                            "license_verified": true,
+                            "platform_supported": true,
+                            "state": "installed"
+                        }
+                    ],
+                    "profiles": [{"id": "default", "asr": "whisper-large-v3", "active": true}]
+                }));
+                c.set_list_for_tests(list, cx);
+            });
+        });
+
+        for (locale, expected_title, expected_best) in [
+            (Locale::EnUs, "Your languages", "Best for you"),
+            (Locale::FrFr, "Vos langues", "Le meilleur pour vous"),
+        ] {
+            for theme in [ThemeChoice::Light, ThemeChoice::Dark] {
+                for size in [ReadingSize::Standard, ReadingSize::Largest] {
+                    for width in [px(880.), px(1280.)] {
+                        visual.simulate_resize(gpui::size(width, px(760.)));
+                        visual.update(|window, cx| {
+                            state.update(cx, |state, cx| {
+                                let mut config = state.config().clone();
+                                config.app.language = AppLanguage::Fixed(locale);
+                                config.appearance.theme = theme;
+                                config.appearance.reading_size = size;
+                                state.set_config(config, cx);
+                            });
+                            crate::ui::apply_reading_size(size, cx);
+                            crate::ui::theme::apply_theme_choice(theme, cx);
+                            window.set_rem_size(cx.theme().font_size);
+                        });
+                        visual.run_until_parked();
+                        visual.update(|window, cx| {
+                            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                            assert_eq!(
+                                tree.read(tree.find("setup-language-label")),
+                                ("Label", expected_title),
+                                "{locale:?}/{theme:?}/{size:?}/{width:?}"
+                            );
+                            let best = &tree.nodes[tree.find("speech-model-whisper-large-v3")];
+                            assert!(
+                                best.name.contains(expected_best),
+                                "{locale:?}/{theme:?}/{size:?}/{width:?}: {}",
+                                best.name
+                            );
+                        });
+                        let body = visual.debug_bounds("setup-step-body").unwrap();
+                        let footer = visual.debug_bounds("setup-footer").unwrap();
+                        let chips = visual.debug_bounds("setup-your-languages-chips").unwrap();
+                        let choices = visual.update(|window, _| {
+                            gpui::base::test_support::snapshots(window)
+                                .into_iter()
+                                .find(|node| {
+                                    node.role() == Some(Role::RadioGroup)
+                                        && node.path().last().is_some_and(|part| {
+                                            part.to_string() == "setup-profile-choices"
+                                        })
+                                })
+                                .expect("setup-profile-choices RadioGroup")
+                                .bounds()
+                        });
+                        assert!(
+                            chips.left() >= body.left() && chips.right() <= body.right(),
+                            "{locale:?}/{theme:?}/{size:?}/{width:?}: chips {chips:?} overflow {body:?}"
+                        );
+                        assert!(
+                            choices.left() >= body.left() && choices.right() <= body.right(),
+                            "{locale:?}/{theme:?}/{size:?}/{width:?}: choices {choices:?} overflow {body:?}"
+                        );
+                        assert!(
+                            body.bottom() <= footer.top() && footer.bottom() <= px(760.),
+                            "{locale:?}/{theme:?}/{size:?}/{width:?}: footer overlap {body:?} vs {footer:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

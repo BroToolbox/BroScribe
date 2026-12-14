@@ -181,6 +181,7 @@ pub(crate) struct ChoiceOption {
     checked: bool,
     accessibility_label: Option<SharedString>,
     disabled: bool,
+    dimmed: bool,
     focus: Option<FocusHandle>,
     choose: ChooseRadio,
     trailing: Option<AnyElement>,
@@ -208,6 +209,11 @@ impl ChoiceOption {
         self
     }
 
+    pub(crate) fn dimmed(mut self, dimmed: bool) -> Self {
+        self.dimmed = dimmed;
+        self
+    }
+
     pub(crate) fn track_focus(mut self, focus: &FocusHandle) -> Self {
         self.focus = Some(focus.clone());
         self
@@ -226,6 +232,7 @@ pub(crate) fn choice(
         checked,
         accessibility_label: None,
         disabled: false,
+        dimmed: false,
         focus: None,
         choose: std::rc::Rc::new(move |window, cx| choose(&true, window, cx)),
         trailing: None,
@@ -349,6 +356,7 @@ impl RenderOnce for ChoiceGroup {
                     if self.segmented {
                         return segmented_choice(option, &focus, index, size, tab_stop, cx);
                     }
+                    let dimmed = option.dimmed;
                     let radio = choice_radio(
                         option.id.clone(),
                         &mut option,
@@ -359,20 +367,31 @@ impl RenderOnce for ChoiceGroup {
                         cx,
                     );
                     let radio = focus_target(radio).into_any_element();
-                    if let Some(trailing) = option.trailing {
+                    let row = if let Some(trailing) = option.trailing {
                         // No wider than the group: the label wraps before the
                         // trailing control runs past the surface's edge.
                         div()
                             .flex()
                             .items_center()
                             .gap(CONTROL_GAP)
+                            .w_full()
                             .min_w_0()
-                            .max_w_full()
-                            .child(radio)
+                            .child(div().min_w_0().flex_shrink(1.).child(radio))
                             .child(trailing)
                             .into_any_element()
                     } else {
                         radio
+                    };
+                    if dimmed {
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .max_w_full()
+                            .opacity(0.75)
+                            .child(row)
+                            .into_any_element()
+                    } else {
+                        row
                     }
                 })
                 .collect::<Vec<_>>()

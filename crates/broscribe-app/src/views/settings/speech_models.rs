@@ -2545,7 +2545,7 @@ mod tests {
         with_metrics.accuracy = Some(4);
         with_metrics.speed = Some(5);
         with_metrics.runtime_label = Some("ONNX · int8".into());
-        with_metrics.language_scores = [("pt".into(), 5)].into_iter().collect();
+        with_metrics.language_scores = [("pt".into(), 5), ("ja".into(), 4)].into_iter().collect();
 
         let mut custom_no_metrics = sample_asr_row("custom-asr", "Custom ASR");
         custom_no_metrics.accuracy = None;
@@ -2554,13 +2554,20 @@ mod tests {
         custom_no_metrics.runtime = String::new();
         custom_no_metrics.language_scores.clear();
 
+        let mut low_fit = sample_asr_row("low-fit", "Low Fit ASR");
+        low_fit.accuracy = Some(3);
+        low_fit.speed = Some(4);
+        low_fit.language_scores = [("pt".into(), 1), ("ja".into(), 0)].into_iter().collect();
+
         let list = ModelsList {
-            rows: vec![with_metrics, custom_no_metrics],
+            rows: vec![with_metrics, low_fit, custom_no_metrics],
             ..ModelsList::default()
         };
 
         struct ProbeView {
             list: ModelsList,
+            languages: Vec<String>,
+            picked: Option<String>,
         }
         impl Render for ProbeView {
             fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2568,30 +2575,93 @@ mod tests {
                     "setup-probe-choices",
                     &self.list,
                     "parakeet",
-                    Some("pt-BR"),
+                    &self.languages,
                     false,
                     cx,
-                    |_, _, _| {},
+                    |this, id, cx| {
+                        this.picked = Some(id);
+                        cx.notify();
+                    },
                 )
             }
         }
 
         cx.update(gpui::init);
-        let (_, vcx) = cx.add_window_view(|_, _| ProbeView { list });
+        let (view, vcx) = cx.add_window_view(|_, _| ProbeView {
+            list,
+            languages: vec!["pt-BR".into(), "pt-PT".into(), "ja".into()],
+            picked: None,
+        });
         vcx.update(|window, cx| {
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
             let parakeet = &tree.nodes[tree.find("speech-model-parakeet")];
-            assert!(parakeet.name.contains("Recommended"), "{}", parakeet.name);
+            assert!(parakeet.name.contains("Best for you"), "{}", parakeet.name);
             assert!(parakeet.name.contains("ONNX · int8"), "{}", parakeet.name);
             assert!(parakeet.name.contains("Accuracy 4/5"), "{}", parakeet.name);
             assert!(parakeet.name.contains("Speed 5/5"), "{}", parakeet.name);
+            assert!(
+                parakeet.name.contains("For your languages 4.5 of 5"),
+                "{}",
+                parakeet.name
+            );
             assert!(parakeet.name.contains("PT 5/5"), "{}", parakeet.name);
+            assert!(parakeet.name.contains("JA 4/5"), "{}", parakeet.name);
+            assert_eq!(
+                parakeet.name.matches("PT 5/5").count(),
+                1,
+                "regional variants must collapse to one PT badge: {}",
+                parakeet.name
+            );
 
             let custom = &tree.nodes[tree.find("speech-model-custom-asr")];
             assert!(!custom.name.contains("Accuracy"), "{}", custom.name);
             assert!(!custom.name.contains("Speed"), "{}", custom.name);
+            assert!(
+                custom.name.contains("For your languages"),
+                "{}",
+                custom.name
+            );
             assert!(custom.name.contains("PT unmeasured"), "{}", custom.name);
+            assert!(custom.name.contains("JA unmeasured"), "{}", custom.name);
+
+            let low = &tree.nodes[tree.find("speech-model-low-fit")];
+            assert!(
+                low.name.contains("For your languages 0.5 of 5"),
+                "{}",
+                low.name
+            );
+            assert!(low.name.contains("JA not supported"), "{}", low.name);
+            let low_snap = gpui::base::test_support::snapshots(window)
+                .into_iter()
+                .find(|n| {
+                    n.path()
+                        .last()
+                        .is_some_and(|p| p.to_string() == "speech-model-low-fit")
+                })
+                .expect("speech-model-low-fit radio snapshot");
+            assert_ne!(
+                low_snap.disabled(),
+                Some(true),
+                "dimmed < 2.0 option must stay selectable"
+            );
         });
+        let low_bounds = vcx.update(|window, _| {
+            gpui::base::test_support::snapshots(window)
+                .into_iter()
+                .find(|n| {
+                    n.path()
+                        .last()
+                        .is_some_and(|p| p.to_string() == "speech-model-low-fit")
+                })
+                .unwrap()
+                .bounds()
+        });
+        vcx.simulate_click(low_bounds.center(), Default::default());
+        vcx.run_until_parked();
+        assert_eq!(
+            view.read_with(vcx, |v, _| v.picked.clone()).as_deref(),
+            Some("low-fit")
+        );
     }
 
     #[gpui::test]

@@ -129,13 +129,14 @@ impl<'a> PreferredLanguagesEditor<'a> {
         self
     }
 
-    pub(crate) fn render<V: 'static>(
+    pub(crate) fn render<
+        V: 'static,
+        F: Fn(&mut V, PreferredLanguageAction, &mut Window, &mut Context<V>) + Clone + 'static,
+    >(
         self,
         cx: &Context<V>,
-        on_action: impl Fn(&mut V, PreferredLanguageAction, &mut Window, &mut Context<V>)
-        + Clone
-        + 'static,
-    ) -> impl IntoElement {
+        on_action: F,
+    ) -> impl IntoElement + use<V, F> {
         let locale = i18n::locale(cx);
         let at_limit = self.languages.len() >= MAX_PREFERRED_LANGUAGES;
         let add_label = i18n::t_in(locale, Key::PreferredLanguagesAdd);

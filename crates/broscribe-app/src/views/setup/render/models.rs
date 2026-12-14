@@ -76,9 +76,7 @@ impl SetupAssistant {
         }
         let list = catalog.list();
         let download = state.model_downloads().read(cx);
-        let language_value = self.language.read(cx).value();
-        let language_filter =
-            (!language_value.trim().is_empty()).then_some(language_value.as_ref());
+        let preferred_languages = state.config().effective_preferred_languages();
         let profile_status = if let Some(notice) = &self.profile_notice {
             Some(outcome_line(
                 "setup-profile-status",
@@ -115,23 +113,30 @@ impl SetupAssistant {
             })
         };
         body = body
-            .child(kit::field(
-                "setup-profiles-caption",
-                i18n::t(Key::SpeechModel, cx),
-                None,
-                |_| {
-                    crate::views::settings::speech_model_choices(
-                        "setup-profile-choices",
-                        list,
-                        &profile.asr,
-                        language_filter,
-                        self.busy || catalog.is_busy(cx),
-                        cx,
-                        |this, model_id, cx| this.choose_speech_model(model_id, cx),
-                    )
-                },
-                cx,
-            ))
+            .child(
+                kit::field(
+                    "setup-profiles-caption",
+                    i18n::t(Key::SpeechModel, cx),
+                    None,
+                    |_| {
+                        crate::views::settings::speech_model_choices(
+                            "setup-profile-choices",
+                            list,
+                            &profile.asr,
+                            &preferred_languages,
+                            self.busy
+                                || self.preferred_languages_saving
+                                || self.advancing
+                                || catalog.is_busy(cx),
+                            cx,
+                            |this, model_id, cx| this.choose_speech_model(model_id, cx),
+                        )
+                    },
+                    cx,
+                )
+                .w_full()
+                .min_w_0(),
+            )
             .child(muted(
                 "setup-profiles-note",
                 i18n::t(Key::SpeechKeepsVoices, cx),
