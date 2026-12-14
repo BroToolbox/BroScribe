@@ -9148,6 +9148,112 @@ mod follow_up_tests {
     }
 
     #[test]
+    fn redo_merge_before_the_split_speaker_suggestion_returns() {
+        check_split_speaker_redo(Assignment::Suggested);
+    }
+
+    #[test]
+    fn redo_merge_before_the_split_speaker_auto_match_returns() {
+        check_split_speaker_redo(Assignment::Auto);
+    }
+
+    fn check_split_speaker_redo(assignment: Assignment) {
+        use crate::import::{ImportOptions, import_file};
+        use broscribe_core::ops;
+        let (fx, _, person) = three_turns_with_confirmed_first();
+        let model = &fx.config.profile.speaker_embedding;
+        let wav = fx.wav("split-again.wav", &[(Some(1), 3.0), (Some(0), 3.0)]);
+        let id = import_file(
+            &fx.env(),
+            &mut crate::testutil::models(),
+            &wav,
+            &ImportOptions::default(),
+        )
+        .unwrap()
+        .meeting_id;
+        let load = || fx.lib.load_meeting(&id).unwrap();
+        let (out, split) = ops::with_index(&fx.lib, |tx, idx| {
+            let mut m = tx.load_meeting(&id)?;
+            set_test_turns(&mut m, &[1, 1]);
+            tx.save_meeting(&m)?;
+            idx.upsert_meeting(tx, &m)?;
+            let spec = ops::plan_line_split(&m, &[0, 1], 3, ops::SplitSpeakerTarget::NewSpeaker)?;
+            ops::record_review_edit(tx, idx, model, |tx, idx| {
+                ops::split_transcript_line(tx, idx, &id, &spec, model)
+            })
+        })
+        .unwrap();
+        let mut split = split.unwrap();
+        let new = out.new_speaker;
+        let weak = || {
+            fx.lib
+                .load_voiceprints(&person)
+                .unwrap()
+                .embeddings
+                .into_iter()
+                .filter(|vp| {
+                    vp.source.kind == VoiceprintKind::Auto
+                        && vp.source.meeting_id.as_ref() == Some(&id)
+                        && vp.source.speaker_id == Some(new)
+                })
+                .collect::<Vec<_>>()
+        };
+        let identify = || {
+            let _ = super::tests::run(&fx, &fx._tmp.path().join("cache"));
+            if assignment == Assignment::Auto {
+                recheck_matching_voice(&fx);
+            } else {
+                crate::reresolve::re_resolve(&fx.lib, model, None).unwrap();
+            }
+            assert_eq!(load().speaker(new).unwrap().assignment, assignment);
+        };
+        identify();
+        let original = weak();
+        assert_eq!(original.len(), usize::from(assignment == Assignment::Auto));
+        let mut merge = ops::with_index(&fx.lib, |tx, idx| {
+            let spec = ops::plan_line_merge(&tx.load_meeting(&id)?, &[0], ops::MergeKeep::First)?;
+            ops::record_review_edit(tx, idx, model, |tx, idx| {
+                ops::merge_transcript_lines(tx, idx, &id, &spec, model, &fx.config.live)
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap();
+        let merged = load();
+        assert!(merged.speaker(new).is_none());
+        assert!(weak().is_empty());
+        for refresh in [false, true] {
+            merge.replay(&fx.lib, false).unwrap();
+            assert_eq!(weak(), original);
+            split.replay(&fx.lib, false).unwrap();
+            assert!(weak().is_empty());
+            split.replay(&fx.lib, true).unwrap();
+            assert_eq!(load().speaker(new).unwrap().assignment, Assignment::None);
+            if refresh {
+                identify();
+            }
+            merge.replay(&fx.lib, true).unwrap();
+            let redone = load();
+            assert_eq!(redone.segments, merged.segments);
+            assert!(redone.speaker(new).is_none());
+            assert!(weak().is_empty());
+        }
+        // A rejection is independent of the refresh and must keep the speaker.
+        merge.replay(&fx.lib, false).unwrap();
+        ops::with_index(&fx.lib, |tx, idx| {
+            ops::reject_suggestion(tx, idx, &id, new, Some(person.as_str()), model, None)
+        })
+        .unwrap();
+        let rejected = load();
+        assert_eq!(
+            merge.replay(&fx.lib, true).unwrap_err().code(),
+            "identity_edit_changed"
+        );
+        assert_eq!(load(), rejected);
+        assert!(weak().is_empty());
+    }
+
+    #[test]
     fn undo_merge_after_the_kept_voice_loses_its_only_reference() {
         use crate::import::{ImportOptions, import_file};
         use broscribe_core::ops;

@@ -140,9 +140,22 @@ fn speaker_matches_allowing_reidentify(
     current: &Speaker,
     expected: &Speaker,
     restoring_live: Option<&PersonId>,
+    allow_lost_match: bool,
 ) -> bool {
     let mut cur_id = speaker_identity(current);
-    let exp_id = speaker_identity(expected);
+    let mut exp_id = speaker_identity(expected);
+    // The reference may have disappeared, or the preceding split may still
+    // be waiting for identification. Compare only the user's decisions.
+    if allow_lost_match
+        && exp_id.auto_source == Some(schema::AutoNameSource::Voice)
+        && cur_id
+            .auto_source
+            .is_none_or(|source| source == schema::AutoNameSource::Voice)
+        && matches!(exp_id.assignment, Assignment::Auto | Assignment::Suggested)
+        && exp_id.live_suggestion_lines.is_none()
+    {
+        clear_match_for_comparison(&mut exp_id);
+    }
     if exp_id.assignment != Assignment::None {
         return cur_id == exp_id;
     }
@@ -564,6 +577,11 @@ impl MeetingChange {
             }
         }
         let allow_reidentify = speech_before.is_some() || !self.segments.is_empty();
+        // A split or merge can move speech without changing the corrections.
+        // In that case check the saved labels here. Changed labels are checked
+        // by replace below before any writes.
+        let checked_speech = speech_before
+            .filter(|m| self.lines.is_some() || self.unchanged_lines == m.utterance_people);
         let (to_add, to_remove) = if redo {
             (&self.speakers_added, &self.speakers_removed)
         } else {
@@ -582,7 +600,13 @@ impl MeetingChange {
                     expected_removed.live_speaker_override = true;
                 }
                 let identity_ok = if allow_reidentify {
-                    speaker_matches_allowing_reidentify(current, &expected_removed, None)
+                    speaker_matches_allowing_reidentify(
+                        current,
+                        &expected_removed,
+                        None,
+                        checked_speech.is_some()
+                            && current.live_speaker_override == removed.live_speaker_override,
+                    )
                 } else {
                     speaker_identity(current) == speaker_identity(&expected_removed)
                 };
@@ -612,11 +636,6 @@ impl MeetingChange {
                 meeting.speakers.insert(at, added.clone());
             }
         }
-        // A split or merge can move speech without changing the corrections.
-        // In that case check the saved labels here. Changed labels are checked
-        // by replace below before any writes.
-        let checked_speech = speech_before
-            .filter(|m| self.lines.is_some() || self.unchanged_lines == m.utterance_people);
         for change in &self.speakers {
             let speaker = meeting.speaker_mut(change.before.id).ok_or_else(changed)?;
             let mut identity = speaker_identity(speaker);
@@ -641,7 +660,7 @@ impl MeetingChange {
                 state
             };
             let same_override = expected.live_speaker_override == keep_override;
-            let mut expected = preserve_explicit_edit(expected.clone());
+            let expected = preserve_explicit_edit(expected.clone());
             let desired = preserve_explicit_edit(desired.clone());
             let restoring_live = super::live_speaker::live_name(&desired);
             if identity.identity_conflict != expected.identity_conflict
@@ -651,27 +670,15 @@ impl MeetingChange {
                     .identity_conflict
                     .clone_from(&expected.identity_conflict);
             }
-            // A merge can withdraw the only reference for the kept speaker.
-            // Compare voice matches in both directions against the same
-            // unnamed state, retaining every user decision on that speaker.
-            if checked_speech.is_some()
-                && same_override
-                && expected.auto_source == Some(schema::AutoNameSource::Voice)
-                && identity
-                    .auto_source
-                    .is_none_or(|source| source == schema::AutoNameSource::Voice)
-                && matches!(
-                    expected.assignment,
-                    Assignment::Auto | Assignment::Suggested
-                )
-                && expected.live_suggestion_lines.is_none()
-            {
-                clear_match_for_comparison(&mut expected);
-            }
             let identity_ok = identity == expected
                 || (retry && identity == desired)
                 || ((allow_reidentify || restoring_live.is_some())
-                    && speaker_matches_allowing_reidentify(&identity, &expected, restoring_live));
+                    && speaker_matches_allowing_reidentify(
+                        &identity,
+                        &expected,
+                        restoring_live,
+                        checked_speech.is_some() && same_override,
+                    ));
             if !identity_ok {
                 return Err(changed());
             }
@@ -944,13 +951,11 @@ impl ProfileChange {
                 state.prints.removed_confirmations.remove(key);
             }
         }
-        let from_edited_meeting = |sample: &Voiceprint| {
-            edit.merge.is_none()
-                && sample
-                    .source
-                    .meeting_id
-                    .as_ref()
-                    .is_some_and(|id| edit.meetings.contains_key(id))
+        let edited_meeting = |sample: &Voiceprint| {
+            if edit.merge.is_some() {
+                return None;
+            }
+            edit.meetings.get(sample.source.meeting_id.as_ref()?)
         };
         let mut removed_samples = BTreeSet::new();
         for (id, change) in &self.prints {
@@ -964,11 +969,28 @@ impl ProfileChange {
             // Replaying the meeting edit must leave it absent in both directions.
             if value.is_none()
                 && change.before.iter().chain(&change.after).any(|sample| {
-                    from_edited_meeting(sample) && state.prints.explicitly_removed(sample)
+                    edited_meeting(sample).is_some() && state.prints.explicitly_removed(sample)
                 })
             {
                 removed_samples.insert(id.clone());
                 continue;
+            }
+            // After redoing a split the automatic match may not have run
+            // yet. If it has, require the same weak sample except for time.
+            if redo
+                && change.after.is_none()
+                && let Some(original) = &change.before
+                && original.source.kind == VoiceprintKind::Auto
+                && original.strength == Strength::Weak
+                && edited_meeting(original).is_some_and(|m| {
+                    m.namespace == original.source.speaker_namespace
+                        && m.split_or_merge(edit.line_merge)
+                })
+            {
+                let Some(current) = &mut value else {
+                    continue;
+                };
+                current.created_at = original.created_at;
             }
             // After redoing an earlier merge, its confirmation may still be
             // queued or have a fresh timestamp. Only tolerate this for a
@@ -978,7 +1000,7 @@ impl ProfileChange {
                 && change.after.is_none()
                 && let Some(original) = &change.before
                 && let Some(key) = original.confirmation_key(&state.prints.person_id)
-                && (from_edited_meeting(original)
+                && (edited_meeting(original).is_some()
                     || self
                         .removed_confirmations
                         .get(&key)
