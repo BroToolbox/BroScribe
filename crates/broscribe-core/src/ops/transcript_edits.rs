@@ -1436,6 +1436,9 @@ pub fn split_transcript_line(
                         &up.person_id,
                     )?
                 {
+                    if let Some(capture) = &mut tx.review_edit {
+                        capture.mark_explicit_line_consent(&lib, &up.person_id)?;
+                    }
                     left_attributed = Some(up.clone());
                 }
             }
@@ -3761,6 +3764,22 @@ mod tests {
         let after_vps = lib.load_voiceprints(&bruno.id).unwrap();
         assert_eq!(after_vps.embeddings.len(), 1);
         assert_eq!(after_vps.embeddings[0].id, "vp-bruno-orig");
+
+        // Independent confirmations can occupy the slot released by Undo.
+        let mut filled = after_vps;
+        for i in 1..crate::identity::MAX_CONFIRMED {
+            let mut sample = confirmed_sample(&m, sid(2), &format!("other-{i}"), 1.0, 3.0);
+            sample.source.meeting_id = Some(MeetingId::parse("m-999999").unwrap());
+            filled.embeddings.push(sample);
+        }
+        lib.write(|tx| tx.save_voiceprints(&filled)).unwrap();
+        let before = lib.load_meeting(&m.id).unwrap();
+        assert_eq!(
+            edit.replay(&lib, true).unwrap_err().code(),
+            "identity_edit_changed"
+        );
+        assert_eq!(lib.load_voiceprints(&bruno.id).unwrap(), filled);
+        assert_eq!(lib.load_meeting(&m.id).unwrap(), before);
     }
 
     #[test]

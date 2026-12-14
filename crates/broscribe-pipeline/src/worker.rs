@@ -1679,6 +1679,8 @@ struct ConfirmationPublication {
     search_confirmation: Option<String>,
     #[serde(default)]
     preserve_existing_samples: bool,
+    #[serde(default)]
+    removal_stamps: HashSet<String>,
     forget_fence: Option<String>,
     merge_voice_fence: Option<MergeVoiceFence>,
 }
@@ -2444,11 +2446,11 @@ fn save_confirmed_samples(
         if slots == 0 {
             break;
         }
-        if publication.preserve_existing_samples {
-            if vps.explicitly_removed(&p) {
+        if let Some(stamp) = vps.removal_stamp(&p) {
+            if publication.preserve_existing_samples || !publication.removal_stamps.contains(stamp)
+            {
                 continue;
             }
-        } else {
             vps.renew_confirmation(&p);
         }
         if !vps.embeddings.iter().any(|e| e.id == p.id) {
@@ -7068,6 +7070,100 @@ mod follow_up_tests {
     }
 
     #[test]
+    fn queued_line_confirmation_cannot_reverse_a_later_removal() {
+        use broscribe_core::ops;
+        let (fx, id, _) = three_turns_with_confirmed_first();
+        let model = &fx.config.profile.speaker_embedding;
+        let cache = fx._tmp.path().join("cache");
+        let confirm = || {
+            ops::with_index(&fx.lib, |tx, idx| {
+                let fp = ops::segment_fingerprint(&tx.load_meeting(&id)?.segments[1]);
+                ops::set_utterance_people(tx, idx, &id, &[fp], Some("Synthetic Bo"), model)
+            })
+            .unwrap()
+            .utterance_people[0]
+                .person_id
+                .clone()
+        };
+        let person = confirm();
+        let _ = super::tests::run(&fx, &cache);
+        let sample = fx.lib.load_voiceprints(&person).unwrap().embeddings[0].clone();
+        confirm();
+        fx.lib
+            .write(|tx| ops::remove_voice_sample(tx, &person, &sample.id))
+            .unwrap();
+        correct_segment(&fx, &id, model, 1);
+        let _ = super::tests::run(&fx, &cache);
+        let removed = fx.lib.load_voiceprints(&person).unwrap();
+        assert!(removed.explicitly_removed(&sample));
+        assert!(removed.embeddings.is_empty());
+
+        confirm();
+        let _ = super::tests::run(&fx, &cache);
+        let renewed = fx.lib.load_voiceprints(&person).unwrap();
+        assert!(!renewed.explicitly_removed(&sample));
+        assert_eq!(renewed.embeddings.len(), 1);
+    }
+
+    #[test]
+    fn redo_split_keeps_renewed_line_learning_until_another_forget() {
+        use broscribe_core::ops;
+        let (fx, id, person) = three_turns_with_confirmed_first();
+        let model = &fx.config.profile.speaker_embedding;
+        let cache = fx._tmp.path().join("cache");
+        ops::with_index(&fx.lib, |tx, idx| {
+            ops::forget_voice(tx, idx, person.as_str())?;
+            let fp = ops::segment_fingerprint(&tx.load_meeting(&id)?.segments[1]);
+            ops::set_utterance_people(tx, idx, &id, &[fp], Some(person.as_str()), model)
+        })
+        .unwrap();
+        let check = |end| {
+            let _ = super::tests::run(&fx, &cache);
+            let prints = fx.lib.load_voiceprints(&person).unwrap();
+            assert_eq!(prints.embeddings.len(), 1);
+            assert_eq!(prints.embeddings[0].source.line.as_ref().unwrap().end, end);
+        };
+        check(6.0);
+        let mut edit = ops::with_index(&fx.lib, |tx, idx| {
+            let mut spec = ops::plan_line_split(
+                &tx.load_meeting(&id)?,
+                &[1],
+                1,
+                ops::SplitSpeakerTarget::NewSpeaker,
+            )?;
+            spec.split_segment.as_mut().unwrap().split_at_s = Some(5.0);
+            ops::record_review_edit(tx, idx, model, |tx, idx| {
+                ops::split_transcript_line(tx, idx, &id, &spec, model)
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap();
+        check(5.0);
+        edit.replay(&fx.lib, false).unwrap();
+        check(6.0);
+        edit.replay(&fx.lib, true).unwrap();
+        check(5.0);
+        edit.replay(&fx.lib, false).unwrap();
+        ops::with_index(&fx.lib, |tx, idx| {
+            ops::forget_voice(tx, idx, person.as_str())
+        })
+        .unwrap();
+        assert_eq!(
+            edit.replay(&fx.lib, true).unwrap_err().code(),
+            "identity_edit_changed"
+        );
+        let _ = super::tests::run(&fx, &cache);
+        assert!(
+            fx.lib
+                .load_voiceprints(&person)
+                .unwrap()
+                .embeddings
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn redo_split_withdraws_only_audio_transferred_after_undo() {
         use broscribe_core::ops;
         // Split at a segment boundary and inside the second segment.
@@ -8431,6 +8527,15 @@ mod follow_up_tests {
 
     #[test]
     fn redo_split_retracts_live_samples_outside_the_moved_turn() {
+        check_live_retraction(false);
+    }
+
+    #[test]
+    fn redo_line_clear_retracts_live_samples_without_moving_audio() {
+        check_live_retraction(true);
+    }
+
+    fn check_live_retraction(clear_line: bool) {
         use crate::import::{ImportOptions, import_file};
         use broscribe_core::ops;
         let fx = Fixture::new();
@@ -8447,7 +8552,7 @@ mod follow_up_tests {
         .unwrap()
         .meeting_id;
         let person = schema::Person::new(fx.lib.new_person_id(), "Synthetic Iris");
-        let mut split = ops::with_index(&fx.lib, |tx, idx| {
+        let mut edit = ops::with_index(&fx.lib, |tx, idx| {
             tx.save_person(&person)?;
             idx.upsert_person(tx, &person)?;
             let mut meeting = tx.load_meeting(&id)?;
@@ -8459,14 +8564,21 @@ mod follow_up_tests {
             idx.upsert_meeting(tx, &meeting)?;
             let merge = ops::plan_line_merge(&meeting, &[0], ops::MergeKeep::First)?;
             ops::merge_transcript_lines(tx, idx, &id, &merge, model)?;
-            let spec = ops::plan_line_split(
-                &tx.load_meeting(&id)?,
-                &[3, 4],
-                3,
-                ops::SplitSpeakerTarget::NewSpeaker,
-            )?;
+            let merged = tx.load_meeting(&id)?;
             ops::record_review_edit(tx, idx, model, |tx, idx| {
-                ops::split_transcript_line(tx, idx, &id, &spec, model)
+                if clear_line {
+                    let line = ops::segment_fingerprint(&merged.segments[4]);
+                    ops::set_utterance_people(tx, idx, &id, &[line], None, model)?;
+                } else {
+                    let spec = ops::plan_line_split(
+                        &merged,
+                        &[3, 4],
+                        3,
+                        ops::SplitSpeakerTarget::NewSpeaker,
+                    )?;
+                    ops::split_transcript_line(tx, idx, &id, &spec, model)?;
+                }
+                Ok(())
             })
         })
         .unwrap()
@@ -8481,10 +8593,10 @@ mod follow_up_tests {
                 .filter(|p| p.source.kind == VoiceprintKind::LiveConfirmation)
                 .collect::<Vec<_>>()
         };
-        split.replay(&fx.lib, false).unwrap();
+        edit.replay(&fx.lib, false).unwrap();
         let _ = super::tests::run(&fx, &cache);
         assert!(live_samples().iter().any(|p| p.source.end <= 6.0));
-        split.replay(&fx.lib, true).unwrap();
+        edit.replay(&fx.lib, true).unwrap();
         assert!(
             fx.lib
                 .load_meeting(&id)

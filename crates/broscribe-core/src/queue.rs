@@ -978,6 +978,25 @@ impl Queue {
         revision: &crate::publication::TranscriptRevision,
     ) -> Result<JobId> {
         bind_confirmation_revision(&mut input, revision)?;
+        // Only a new naming or line confirmation can renew a removal that
+        // already existed when it was requested. A later removal wins, even
+        // when the same audio was confirmed and removed several times.
+        if input["preserve_existing_samples"] != true
+            && input.get("live_promotion_at").is_none()
+            && let Some(person) = input["person_id"].as_str()
+        {
+            let prints = tx
+                .library()
+                .load_voiceprints(&crate::PersonId::parse(person)?)?;
+            if !prints.removed_confirmations.is_empty() {
+                input["removal_stamps"] = serde_json::json!(
+                    prints
+                        .removed_confirmations
+                        .into_values()
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
         // Immediate speaker confirmations (including splits) must keep the
         // authorization from enqueue time even if reanalysis restores a centroid.
         if input.get("speaker_id").is_some()

@@ -628,15 +628,11 @@ impl ProfileChange {
         let old_keys = &before.prints.removed_confirmations;
         let new_keys = &after.prints.removed_confirmations;
         let removed_confirmations = old_keys
-            .symmetric_difference(new_keys)
-            .map(|key| {
-                (
-                    key.clone(),
-                    Change {
-                        before: old_keys.contains(key),
-                        after: new_keys.contains(key),
-                    },
-                )
+            .keys()
+            .chain(new_keys.keys())
+            .filter_map(|key| {
+                Change::between(old_keys.contains_key(key), new_keys.contains_key(key))
+                    .map(|change| (key.clone(), change))
             })
             .collect();
         let print_order = Change {
@@ -721,13 +717,12 @@ impl ProfileChange {
         }
         let (_, order) = self.print_order.sides(redo);
         for (key, change) in &self.removed_confirmations {
-            let keys = &mut state.prints.removed_confirmations;
-            let mut removed = keys.contains(key);
+            let mut removed = state.prints.removed_confirmations.contains_key(key);
             change.replace(&mut removed, redo, retry)?;
             if removed {
-                keys.insert(key.clone());
+                state.prints.mark_removed(key.clone());
             } else {
-                keys.remove(key);
+                state.prints.removed_confirmations.remove(key);
             }
         }
         let from_edited_meeting = |sample: &Voiceprint| {
@@ -1233,11 +1228,11 @@ impl ReviewEdit {
         with_index(lib, |tx, index| self.replay_locked(tx, index, redo))
     }
 
-    /// A delayed reconfirmation can fill a slot freed by this split or merge. Give
-    /// that slot back to the original sample on Undo. Never evict unrelated
-    /// evidence when an independent decision used the slot instead.
+    /// Reclaim slots filled by delayed reconfirmation in either direction.
+    /// Never evict independent evidence to make room for a restored sample.
     fn restore_confirmation_capacity(
         &self,
+        redo: bool,
         change: &ProfileChange,
         prints: &mut Voiceprints,
         meetings: &BTreeMap<MeetingId, Meeting>,
@@ -1246,7 +1241,7 @@ impl ReviewEdit {
         let models: BTreeSet<_> = change
             .prints
             .values()
-            .filter_map(|delta| delta.before.as_ref())
+            .filter_map(|delta| delta.sides(redo).1.as_ref())
             .filter(|print| print.strength == Strength::Confirmed)
             .map(|print| &print.model)
             .collect();
@@ -1702,11 +1697,11 @@ impl ReviewEdit {
                     }
                 }
             }
-            if (self.line_merge || !self.refresh_confirmations.is_empty())
-                && !redo
+            if (self.line_merge || self.meetings.values().any(|m| !m.segments.is_empty()))
                 && !change.prints.is_empty()
             {
                 self.restore_confirmation_capacity(
+                    redo,
                     change,
                     &mut profile.prints,
                     &meetings,
@@ -1818,9 +1813,9 @@ impl ReviewEdit {
             if change.affects_identity() || !change.segments.is_empty() {
                 meeting.set_generated_stale();
             }
-            if self.line_merge || !change.segments.is_empty() {
+            if self.merge.is_none() {
                 // A promotion covers every turn, including samples learned
-                // after Undo from audio that stays with the same speaker.
+                // after Undo. A line correction can revoke it without moving audio.
                 super::retract_live_samples(tx, &originals[&meeting.id], &meeting)?;
             }
             if change.lines.is_some() && self.merge.is_none() {

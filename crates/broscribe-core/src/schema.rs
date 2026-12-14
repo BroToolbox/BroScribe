@@ -5,7 +5,7 @@
 //! retention fields. v1 files are read as is (every new field has a default)
 //! and migrated in memory by [`migrate_meeting`]; saving writes v2.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use base64::Engine as _;
@@ -1475,9 +1475,9 @@ pub struct Voiceprints {
     pub person_id: PersonId,
     #[serde(default)]
     pub embeddings: Vec<Voiceprint>,
-    /// Opaque keys for meeting samples explicitly removed in People.
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub removed_confirmations: BTreeSet<String>,
+    /// Opaque sample key to a fresh stamp for each explicit removal in People.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub removed_confirmations: BTreeMap<String, String>,
 }
 
 impl Voiceprints {
@@ -1486,15 +1486,26 @@ impl Voiceprints {
             schema_version: VOICEPRINTS_SCHEMA_VERSION,
             person_id,
             embeddings: Vec::new(),
-            removed_confirmations: BTreeSet::new(),
+            removed_confirmations: BTreeMap::new(),
         }
     }
 
+    pub(crate) fn mark_removed(&mut self, key: String) {
+        self.removed_confirmations
+            .entry(key)
+            .or_insert_with(|| format!("{:032x}", rand::random::<u128>()));
+    }
+
+    pub fn removal_stamp(&self, sample: &Voiceprint) -> Option<&str> {
+        if self.removed_confirmations.is_empty() {
+            return None;
+        }
+        let key = sample.confirmation_key(&self.person_id)?;
+        self.removed_confirmations.get(&key).map(String::as_str)
+    }
+
     pub fn explicitly_removed(&self, sample: &Voiceprint) -> bool {
-        !self.removed_confirmations.is_empty()
-            && sample
-                .confirmation_key(&self.person_id)
-                .is_some_and(|key| self.removed_confirmations.contains(&key))
+        self.removal_stamp(sample).is_some()
     }
 
     /// A fresh confirmation renews only the audio it actually supplied.
