@@ -7068,6 +7068,59 @@ mod follow_up_tests {
     }
 
     #[test]
+    fn redo_split_withdraws_only_audio_transferred_after_undo() {
+        use broscribe_core::ops;
+        // Split at a segment boundary and inside the second segment.
+        for (words, boundary) in [(3, 3.0), (4, 4.5)] {
+            let (fx, id, person) = three_turns_with_confirmed_first();
+            let cache = fx._tmp.path().join("cache");
+            let model = &fx.config.profile.speaker_embedding;
+            let samples = || fx.lib.load_voiceprints(&person).unwrap().embeddings;
+            let original = samples()[0].id.clone();
+            let mut split = ops::with_index(&fx.lib, |tx, idx| {
+                let merge =
+                    ops::plan_line_merge(&tx.load_meeting(&id)?, &[0], ops::MergeKeep::First)?;
+                ops::merge_transcript_lines(tx, idx, &id, &merge, model)?;
+                let mut spec = ops::plan_line_split(
+                    &tx.load_meeting(&id)?,
+                    &[0, 1],
+                    words,
+                    ops::SplitSpeakerTarget::NewSpeaker,
+                )?;
+                if let Some(part) = &mut spec.split_segment {
+                    part.split_at_s = Some(boundary);
+                }
+                ops::record_review_edit(tx, idx, model, |tx, idx| {
+                    ops::split_transcript_line(tx, idx, &id, &spec, model)
+                })
+            })
+            .unwrap()
+            .1
+            .unwrap();
+            split.replay(&fx.lib, false).unwrap();
+            let _ = super::tests::run(&fx, &cache);
+            assert!(
+                samples()
+                    .iter()
+                    .any(|p| p.source.start == 0.0 && p.source.end == 6.0)
+            );
+
+            split.replay(&fx.lib, true).unwrap();
+            let check = || {
+                let current = samples();
+                assert!(
+                    current.iter().all(|p| p.source.end <= boundary),
+                    "split at {boundary}"
+                );
+                assert!(current.iter().any(|p| p.id == original));
+            };
+            check();
+            let _ = super::tests::run(&fx, &cache);
+            check();
+        }
+    }
+
+    #[test]
     fn split_refresh_survives_redo_and_a_second_edit_after_renewal() {
         use broscribe_core::ops;
         enum Next {

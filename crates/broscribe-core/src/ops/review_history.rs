@@ -1568,7 +1568,9 @@ impl ReviewEdit {
                 }
             }
         }
-        if self.line_merge && !self.retrying {
+        // A worker can learn the joined audio after a split is undone.
+        // Redo must withdraw that evidence just as a line merge does.
+        if self.merge.is_none() && !self.retrying && (self.line_merge || redo) {
             for (id, change) in &self.meetings {
                 let current = &originals[id];
                 let desired = &meetings[id];
@@ -1579,24 +1581,32 @@ impl ReviewEdit {
                     };
                     let Some(raw) = from.speaker else { continue };
                     let shown = super::effective_speaker(current, raw);
-                    if to
+                    let start = if to
                         .speaker
                         .is_some_and(|speaker| super::effective_speaker(desired, speaker) == shown)
                     {
+                        // An in-segment split keeps the left half's ID.
+                        // Only the tail moved to the new right segment.
+                        to.end
+                    } else {
+                        from.start
+                    };
+                    if start >= from.end {
                         continue;
                     }
                     lost_ranges
                         .entry(shown)
                         .or_default()
-                        .push((from.start, from.end));
+                        .push((start, from.end));
                     if raw != shown {
-                        lost_ranges
-                            .entry(raw)
-                            .or_default()
-                            .push((from.start, from.end));
+                        lost_ranges.entry(raw).or_default().push((start, from.end));
                     }
                 }
-                let conflicts = super::transcript_edits::merge_line_conflicts(current, desired);
+                let conflicts = if self.line_merge {
+                    super::transcript_edits::merge_line_conflicts(current, desired)
+                } else {
+                    BTreeMap::new()
+                };
                 for &speaker in lost_ranges
                     .keys()
                     .chain(conflicts.keys())
