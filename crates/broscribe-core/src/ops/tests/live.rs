@@ -669,7 +669,7 @@ fn merging_away_the_only_live_suggestion_is_reversible_after_reevaluation() {
         save_and_index(tx, index, &mut m)?;
         let spec = plan_line_merge(&m, &[0], MergeKeep::Second)?;
         record_review_edit(tx, index, MODEL, |tx, index| {
-            merge_transcript_lines(tx, index, &m.id, &spec, MODEL)
+            merge_transcript_lines(tx, index, &m.id, &spec, MODEL, &Default::default())
         })
     })
     .unwrap()

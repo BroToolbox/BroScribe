@@ -2319,7 +2319,14 @@ mod tests {
         let spec = crate::ops::plan_line_merge(&m, &[0], crate::ops::MergeKeep::First).unwrap();
         let (outcome, edit) = crate::ops::with_index(&lib, |tx, index| {
             record_review_edit(tx, index, "model", |tx, index| {
-                crate::ops::merge_transcript_lines(tx, index, &m.id, &spec, "model")
+                crate::ops::merge_transcript_lines(
+                    tx,
+                    index,
+                    &m.id,
+                    &spec,
+                    "model",
+                    &Default::default(),
+                )
             })
         })
         .unwrap();

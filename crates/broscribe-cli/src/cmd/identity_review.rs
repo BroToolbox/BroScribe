@@ -508,8 +508,14 @@ fn session_command(
                         speaker_revisions,
                         fence,
                     );
-                    let mut outcome =
-                        ops::merge_transcript_lines(tx, index, &meeting, &spec, model)?;
+                    let mut outcome = ops::merge_transcript_lines(
+                        tx,
+                        index,
+                        &meeting,
+                        &spec,
+                        model,
+                        &config.live,
+                    )?;
                     publication = Some(outcome.publication.clone());
                     if let Err(error) = vectors(tx, &meeting) {
                         tracing::warn!(

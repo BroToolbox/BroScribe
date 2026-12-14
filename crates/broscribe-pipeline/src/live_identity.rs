@@ -34,8 +34,9 @@ mod tracker;
 mod tests;
 
 pub use broscribe_capture::anchors::{Placement, journal_point, placements};
+pub use broscribe_core::live_identity::recheck_meeting;
 pub use driver::{Driver, Step};
-pub use finalize::{apply_session_decisions, map_point, map_range, recheck_meeting};
+pub use finalize::{apply_session_decisions, map_point, map_range};
 pub use replay::{ReplayOptions, ReplaySummary, replay};
 pub use tail::{Polled, TrackTail};
 pub use tracker::{

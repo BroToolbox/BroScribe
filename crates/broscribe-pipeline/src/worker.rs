@@ -6816,7 +6816,14 @@ mod follow_up_tests {
         let spec = ops::plan_line_merge(&before_merge, &[0], ops::MergeKeep::First).unwrap();
         let (_outcome, edit) = ops::with_index(&fx.lib, |tx, idx| {
             ops::record_review_edit(tx, idx, &model, |tx, idx| {
-                ops::merge_transcript_lines(tx, idx, &out.meeting_id, &spec, &model)
+                ops::merge_transcript_lines(
+                    tx,
+                    idx,
+                    &out.meeting_id,
+                    &spec,
+                    &model,
+                    &fx.config.live,
+                )
             })
         })
         .unwrap();
@@ -6914,7 +6921,14 @@ mod follow_up_tests {
                     let current = tx.load_meeting(&meeting.id)?;
                     let spec = ops::plan_line_merge(&current, &[segment], keep)?;
                     ops::record_review_edit(tx, idx, &model, |tx, idx| {
-                        ops::merge_transcript_lines(tx, idx, &meeting.id, &spec, &model)
+                        ops::merge_transcript_lines(
+                            tx,
+                            idx,
+                            &meeting.id,
+                            &spec,
+                            &model,
+                            &fx.config.live,
+                        )
                     })
                 })
                 .unwrap()
@@ -7238,7 +7252,7 @@ mod follow_up_tests {
         fx.lib.write(|tx| tx.save_voiceprints(&full)).unwrap();
         let mut removal = ops::with_index(&fx.lib, |tx, idx| {
             let spec = ops::plan_line_merge(&tx.load_meeting(&id)?, &[0], ops::MergeKeep::First)?;
-            ops::merge_transcript_lines(tx, idx, &id, &spec, model)?;
+            ops::merge_transcript_lines(tx, idx, &id, &spec, model, &fx.config.live)?;
             ops::record_review_edit(tx, idx, model, |tx, _| {
                 ops::remove_voice_sample(tx, &person, &original.id)
             })
@@ -7328,7 +7342,7 @@ mod follow_up_tests {
             let mut split = ops::with_index(&fx.lib, |tx, idx| {
                 let merge =
                     ops::plan_line_merge(&tx.load_meeting(&id)?, &[0], ops::MergeKeep::First)?;
-                ops::merge_transcript_lines(tx, idx, &id, &merge, model)?;
+                ops::merge_transcript_lines(tx, idx, &id, &merge, model, &fx.config.live)?;
                 let mut spec = ops::plan_line_split(
                     &tx.load_meeting(&id)?,
                     &[0, 1],
@@ -7377,7 +7391,7 @@ mod follow_up_tests {
         let first = SpeakerId::new(1).unwrap();
         let mut split = ops::with_index(&fx.lib, |tx, idx| {
             let merge = ops::plan_line_merge(&tx.load_meeting(&id)?, &[0], ops::MergeKeep::First)?;
-            ops::merge_transcript_lines(tx, idx, &id, &merge, model)?;
+            ops::merge_transcript_lines(tx, idx, &id, &merge, model, &fx.config.live)?;
             let mut spec = ops::plan_line_split(
                 &tx.load_meeting(&id)?,
                 &[2],
@@ -7488,7 +7502,7 @@ mod follow_up_tests {
                     }
                     let spec =
                         ops::plan_line_merge(&tx.load_meeting(&id)?, &[0], ops::MergeKeep::Second)?;
-                    ops::merge_transcript_lines(tx, idx, &id, &spec, model)
+                    ops::merge_transcript_lines(tx, idx, &id, &spec, model, &fx.config.live)
                 })
                 .unwrap();
             }
@@ -7707,7 +7721,7 @@ mod follow_up_tests {
                 if merge_after_spelling {
                     let spec =
                         ops::plan_line_merge(&tx.load_meeting(&id)?, &[0], ops::MergeKeep::First)?;
-                    ops::merge_transcript_lines(tx, idx, &id, &spec, model)?;
+                    ops::merge_transcript_lines(tx, idx, &id, &spec, model, &fx.config.live)?;
                     return Ok(());
                 }
                 let mut spec = ops::plan_line_split(
@@ -7823,7 +7837,7 @@ mod follow_up_tests {
                     &[u32::from(line)],
                     ops::MergeKeep::Second,
                 )?;
-                ops::merge_transcript_lines(tx, idx, &id, &spec, model)
+                ops::merge_transcript_lines(tx, idx, &id, &spec, model, &fx.config.live)
             })
             .unwrap();
             assert_eq!(
@@ -7965,7 +7979,7 @@ mod follow_up_tests {
         let cache = fx._tmp.path().join("cache");
         ops::with_index(&fx.lib, |tx, idx| {
             let spec = ops::plan_line_merge(&tx.load_meeting(&id)?, &[1], ops::MergeKeep::First)?;
-            ops::merge_transcript_lines(tx, idx, &id, &spec, model)
+            ops::merge_transcript_lines(tx, idx, &id, &spec, model, &fx.config.live)
         })
         .unwrap();
         let _ = super::tests::run(&fx, &cache);
@@ -8026,7 +8040,7 @@ mod follow_up_tests {
             ops::with_index(&fx.lib, |tx, idx| {
                 let spec = ops::plan_line_merge(&tx.load_meeting(&id)?, &[0], keep)?;
                 ops::record_review_edit(tx, idx, model, |tx, idx| {
-                    ops::merge_transcript_lines(tx, idx, &id, &spec, model)
+                    ops::merge_transcript_lines(tx, idx, &id, &spec, model, &fx.config.live)
                 })
             })
             .unwrap()
@@ -8076,7 +8090,14 @@ mod follow_up_tests {
                 let meeting = tx.load_meeting(&id)?;
                 let spec = ops::plan_line_merge(&meeting, &[0], ops::MergeKeep::First)?;
                 ops::record_review_edit(tx, idx, &model, |tx, idx| {
-                    ops::merge_transcript_lines(tx, idx, &meeting.id, &spec, &model)
+                    ops::merge_transcript_lines(
+                        tx,
+                        idx,
+                        &meeting.id,
+                        &spec,
+                        &model,
+                        &fx.config.live,
+                    )
                 })
             })
             .unwrap()
@@ -8243,7 +8264,7 @@ mod follow_up_tests {
         let mut edit = ops::with_index(&fx.lib, |tx, idx| {
             let spec = ops::plan_line_merge(&tx.load_meeting(id)?, &[0], ops::MergeKeep::First)?;
             ops::record_review_edit(tx, idx, &model, |tx, idx| {
-                ops::merge_transcript_lines(tx, idx, id, &spec, &model)
+                ops::merge_transcript_lines(tx, idx, id, &spec, &model, &fx.config.live)
             })
         })
         .unwrap()
@@ -8437,7 +8458,7 @@ mod follow_up_tests {
         let model = &fx.config.profile.speaker_embedding;
         let mut edit = ops::with_index(&fx.lib, |tx, idx| {
             ops::record_review_edit(tx, idx, model, |tx, idx| {
-                ops::merge_transcript_lines(tx, idx, &id, &spec, model)
+                ops::merge_transcript_lines(tx, idx, &id, &spec, model, &fx.config.live)
             })
         })
         .unwrap()
@@ -8492,7 +8513,7 @@ mod follow_up_tests {
                 let spec =
                     ops::plan_line_merge(&tx.load_meeting(&id)?, &[0], ops::MergeKeep::Second)?;
                 ops::record_review_edit(tx, idx, model, |tx, idx| {
-                    ops::merge_transcript_lines(tx, idx, &id, &spec, model)
+                    ops::merge_transcript_lines(tx, idx, &id, &spec, model, &fx.config.live)
                 })
             })
             .unwrap()
@@ -8538,7 +8559,7 @@ mod follow_up_tests {
                     ops::name_speaker(tx, idx, &id, moved, "Synthetic Cy", samples, model)?;
                     let spec =
                         ops::plan_line_merge(&tx.load_meeting(&id)?, &[0], ops::MergeKeep::Second)?;
-                    ops::merge_transcript_lines(tx, idx, &id, &spec, model)
+                    ops::merge_transcript_lines(tx, idx, &id, &spec, model, &fx.config.live)
                 })
                 .unwrap();
                 let _ = super::tests::run(&fx, &fx._tmp.path().join("cache"));
@@ -8580,7 +8601,7 @@ mod follow_up_tests {
             ops::name_speaker(tx, idx, &id, first, person.as_str(), vec![], model)?;
             let spec = ops::plan_line_merge(&tx.load_meeting(&id)?, &[0], ops::MergeKeep::Second)?;
             ops::record_review_edit(tx, idx, model, |tx, idx| {
-                ops::merge_transcript_lines(tx, idx, &id, &spec, model)
+                ops::merge_transcript_lines(tx, idx, &id, &spec, model, &fx.config.live)
             })
         })
         .unwrap();
@@ -8671,7 +8692,7 @@ mod follow_up_tests {
                     }
                     let m = tx.load_meeting(&out.meeting_id)?;
                     let spec = ops::plan_line_merge(&m, &[segment], ops::MergeKeep::Second)?;
-                    ops::merge_transcript_lines(tx, idx, &m.id, &spec, &model)
+                    ops::merge_transcript_lines(tx, idx, &m.id, &spec, &model, &fx.config.live)
                 })
                 .unwrap();
             }
@@ -8743,7 +8764,14 @@ mod follow_up_tests {
                 let spec =
                     ops::plan_line_merge(&meeting, &[segment], ops::MergeKeep::First).unwrap();
                 ops::with_index(&fx.lib, |tx, idx| {
-                    ops::merge_transcript_lines(tx, idx, &meeting.id, &spec, &model)
+                    ops::merge_transcript_lines(
+                        tx,
+                        idx,
+                        &meeting.id,
+                        &spec,
+                        &model,
+                        &fx.config.live,
+                    )
                 })
                 .unwrap();
             }
@@ -8872,6 +8900,152 @@ mod follow_up_tests {
     }
 
     #[test]
+    fn undo_merge_after_live_suggestion_becomes_a_promotion() {
+        check_reevaluated_live_merge(LiveMerge::Promote);
+        check_reevaluated_live_merge(LiveMerge::CombineSuggestions);
+    }
+
+    #[test]
+    fn undo_merge_after_manual_correction_conflicts_with_live_decisions() {
+        check_reevaluated_live_merge(LiveMerge::Conflict);
+    }
+
+    #[test]
+    fn undo_merge_after_a_manual_line_gains_a_live_suggestion() {
+        check_reevaluated_live_merge(LiveMerge::Suggest);
+    }
+
+    enum LiveMerge {
+        Promote,
+        CombineSuggestions,
+        Conflict,
+        Suggest,
+    }
+
+    fn check_reevaluated_live_merge(case: LiveMerge) {
+        use crate::import::{ImportOptions, import_file};
+        use broscribe_core::{live_identity::LiveOutcome, ops};
+        let fx = Fixture::new();
+        let model = &fx.config.profile.speaker_embedding;
+        let wav = fx.wav("live-reevaluate.wav", &[(Some(0), 9.0)]);
+        let id = import_file(
+            &fx.env(),
+            &mut crate::testutil::models(),
+            &wav,
+            &ImportOptions::default(),
+        )
+        .unwrap()
+        .meeting_id;
+        let first = SpeakerId::new(1).unwrap();
+        let second = SpeakerId::new(2).unwrap();
+        let a = schema::Person::new(fx.lib.new_person_id(), "Synthetic Iris");
+        let b = schema::Person::new(fx.lib.new_person_id(), "Synthetic Jade");
+        let (first_line, keep, target) = match case {
+            LiveMerge::Promote | LiveMerge::Conflict => {
+                (&[0, 1][..], ops::MergeKeep::Second, second)
+            }
+            LiveMerge::CombineSuggestions | LiveMerge::Suggest => {
+                (&[0][..], ops::MergeKeep::First, first)
+            }
+        };
+        let before = ops::with_index(&fx.lib, |tx, idx| {
+            for person in [&a, &b] {
+                tx.save_person(person)?;
+                idx.upsert_person(tx, person)?;
+            }
+            let mut meeting = tx.load_meeting(&id)?;
+            if target == second {
+                set_test_turns(&mut meeting, &[1, 1, 2]);
+                mark_live_lines(&mut meeting, 0..3, &a.id);
+                if matches!(case, LiveMerge::Conflict) {
+                    meeting.live_attributions.pop();
+                    meeting.utterance_people[2].person_id = b.id.clone();
+                    meeting.utterance_people[2].live_decision = None;
+                }
+            } else {
+                set_test_turns(&mut meeting, &[1, 2, 2]);
+                mark_live_lines(&mut meeting, 0..2, &a.id);
+                if matches!(case, LiveMerge::Suggest) {
+                    meeting.live_attributions.remove(0);
+                    meeting.utterance_people[0].live_decision = None;
+                }
+            }
+            crate::live_identity::recheck_meeting(tx.library(), &mut meeting)?;
+            ops::reconcile_live_speakers(tx.library(), &mut meeting, &fx.config.live)?;
+            assert_eq!(
+                meeting.speaker(first).unwrap().live_promotion.is_some(),
+                target == second
+            );
+            assert_eq!(
+                meeting.speaker(target).unwrap().live_suggestion_lines,
+                matches!(case, LiveMerge::Promote | LiveMerge::CombineSuggestions).then_some(1)
+            );
+            ops::sync_live_promotions(tx, None, &meeting, model)?;
+            tx.save_meeting(&meeting)?;
+            idx.upsert_meeting(tx, &meeting)?;
+            Ok(meeting)
+        })
+        .unwrap();
+        let cache = fx._tmp.path().join("cache");
+        let _ = super::tests::run(&fx, &cache);
+        let mut edit = ops::with_index(&fx.lib, |tx, idx| {
+            let spec = ops::plan_line_merge(&tx.load_meeting(&id)?, first_line, keep)?;
+            ops::record_review_edit(tx, idx, model, |tx, idx| {
+                ops::merge_transcript_lines(tx, idx, &id, &spec, model, &fx.config.live)
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap();
+        let edited = fx.lib.load_meeting(&id).unwrap();
+        let _ = super::tests::run(&fx, &cache);
+        crate::reresolve::re_resolve(&fx.lib, model, None).unwrap();
+        let checked = fx.lib.load_meeting(&id).unwrap();
+        let destination = checked.speaker(target).unwrap();
+        if matches!(case, LiveMerge::Conflict) {
+            assert_eq!(checked.live_attributions.len(), 2);
+            assert!(
+                checked
+                    .live_attributions
+                    .iter()
+                    .all(|r| r.user_override && r.outcome == LiveOutcome::Conflicting)
+            );
+        } else if matches!(case, LiveMerge::Suggest) {
+            assert_eq!(destination.live_suggestion_lines, Some(1));
+            assert_eq!(destination.suggestion.as_ref().unwrap().person_id, a.id);
+            assert!(destination.live_promotion.is_none());
+        } else {
+            assert_eq!(
+                destination.live_promotion.as_ref().unwrap().decision_ids,
+                if target == second {
+                    &[1, 2, 3][..]
+                } else {
+                    &[1, 2][..]
+                }
+            );
+        }
+        edit.replay(&fx.lib, false).unwrap();
+        let undone = fx.lib.load_meeting(&id).unwrap();
+        assert_eq!(undone.live_attributions, before.live_attributions);
+        assert_eq!(undone.utterance_people, before.utterance_people);
+        assert_eq!(
+            undone.speaker(first).unwrap().live_promotion,
+            before.speaker(first).unwrap().live_promotion
+        );
+        edit.replay(&fx.lib, true).unwrap();
+        let redone = fx.lib.load_meeting(&id).unwrap();
+        for meeting in [edited, redone] {
+            assert_eq!(meeting.live_attributions, checked.live_attributions);
+            let actual = meeting.speaker(target).unwrap();
+            assert_eq!(actual.live_promotion, destination.live_promotion);
+            assert_eq!(
+                actual.live_suggestion_lines,
+                destination.live_suggestion_lines
+            );
+        }
+    }
+
+    #[test]
     fn undo_merge_after_rechecking_a_surviving_live_promotion() {
         use crate::import::{ImportOptions, import_file};
         use broscribe_core::ops;
@@ -8929,7 +9103,7 @@ mod follow_up_tests {
         let mut edit = ops::with_index(&fx.lib, |tx, idx| {
             let spec = ops::plan_line_merge(&tx.load_meeting(&id)?, &[2], ops::MergeKeep::First)?;
             ops::record_review_edit(tx, idx, model, |tx, idx| {
-                ops::merge_transcript_lines(tx, idx, &id, &spec, model)
+                ops::merge_transcript_lines(tx, idx, &id, &spec, model, &fx.config.live)
             })
         })
         .unwrap()
@@ -9059,7 +9233,7 @@ mod follow_up_tests {
             idx.upsert_meeting(tx, &meeting)?;
             let spec = ops::plan_line_merge(&meeting, &[0], ops::MergeKeep::First)?;
             ops::record_review_edit(tx, idx, model, |tx, idx| {
-                ops::merge_transcript_lines(tx, idx, &id, &spec, model)
+                ops::merge_transcript_lines(tx, idx, &id, &spec, model, &fx.config.live)
             })
         })
         .unwrap()
@@ -9161,7 +9335,7 @@ mod follow_up_tests {
             tx.save_meeting(&meeting)?;
             idx.upsert_meeting(tx, &meeting)?;
             let merge = ops::plan_line_merge(&meeting, &[0], ops::MergeKeep::First)?;
-            ops::merge_transcript_lines(tx, idx, &id, &merge, model)?;
+            ops::merge_transcript_lines(tx, idx, &id, &merge, model, &fx.config.live)?;
             let merged = tx.load_meeting(&id)?;
             ops::record_review_edit(tx, idx, model, |tx, idx| {
                 if clear_line {
@@ -9306,7 +9480,14 @@ mod follow_up_tests {
             let before_merge = fx.lib.load_meeting(&out.meeting_id).unwrap();
             let spec = ops::plan_line_merge(&before_merge, &[0], ops::MergeKeep::First).unwrap();
             ops::with_index(&fx.lib, |tx, idx| {
-                ops::merge_transcript_lines(tx, idx, &out.meeting_id, &spec, &model)
+                ops::merge_transcript_lines(
+                    tx,
+                    idx,
+                    &out.meeting_id,
+                    &spec,
+                    &model,
+                    &fx.config.live,
+                )
             })
             .unwrap();
 
@@ -9471,7 +9652,14 @@ mod follow_up_tests {
             let spec = ops::plan_line_merge(&before_merge, &[0], keep).unwrap();
             let (_outcome, edit) = ops::with_index(&fx.lib, |tx, idx| {
                 ops::record_review_edit(tx, idx, &model, |tx, idx| {
-                    ops::merge_transcript_lines(tx, idx, &out.meeting_id, &spec, &model)
+                    ops::merge_transcript_lines(
+                        tx,
+                        idx,
+                        &out.meeting_id,
+                        &spec,
+                        &model,
+                        &fx.config.live,
+                    )
                 })
             })
             .unwrap();
@@ -9628,7 +9816,14 @@ mod follow_up_tests {
             };
             let (_outcome, edit) = ops::with_index(&fx.lib, |tx, idx| {
                 ops::record_review_edit(tx, idx, &model, |tx, idx| {
-                    ops::merge_transcript_lines(tx, idx, &out.meeting_id, &spec, &model)
+                    ops::merge_transcript_lines(
+                        tx,
+                        idx,
+                        &out.meeting_id,
+                        &spec,
+                        &model,
+                        &fx.config.live,
+                    )
                 })
             })
             .unwrap();

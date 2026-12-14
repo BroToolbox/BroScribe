@@ -2193,6 +2193,7 @@ pub fn merge_transcript_lines(
     meeting_id: &MeetingId,
     spec: &MergeLinesSpec,
     model: &str,
+    live: &crate::config::LiveConfig,
 ) -> Result<MergeLinesOutcome> {
     let stale = || Error::InvalidInput("the transcript changed; reload".into());
     if spec.first.is_empty() || spec.second.is_empty() {
@@ -2336,7 +2337,7 @@ pub fn merge_transcript_lines(
         )
         .collect();
     let forgotten = forgotten_speakers(&lib, &before_meeting, model, affected.iter().copied())?;
-    for sp in affected {
+    for &sp in &affected {
         if let Some(person) = meeting.speaker(sp).and_then(Speaker::named_person) {
             people_to_check.insert(person.clone());
         }
@@ -2410,7 +2411,6 @@ pub fn merge_transcript_lines(
     // Harmonize line corrections: the moved line takes the kept line's.
     let before_utterance_people = meeting.utterance_people.clone();
     let mut added_lines: Vec<UtterancePerson> = Vec::new();
-    let mut overrides_changed = false;
     if moved_person != kept_person {
         let mut overridden: BTreeSet<u64> = BTreeSet::new();
         meeting.utterance_people.retain(|up| {
@@ -2429,9 +2429,8 @@ pub fn merge_transcript_lines(
                 .map(|a| a.decision),
         );
         for a in &mut meeting.live_attributions {
-            if overridden.contains(&a.decision) && !a.user_override {
+            if overridden.contains(&a.decision) {
                 a.user_override = true;
-                overrides_changed = true;
             }
         }
         if let Some(person) = &kept_person {
@@ -2455,8 +2454,10 @@ pub fn merge_transcript_lines(
                 .then(a.track.cmp(&b.track))
                 .then(a.end.total_cmp(&b.end))
         });
-        if overrides_changed {
-            live_identity::refresh_review_notes(&mut meeting, &super::person_names(&lib)?);
+        if !meeting.live_attributions.is_empty() {
+            // The kept correction can turn a recording-time decision into
+            // a conflict even when the segments themselves did not change.
+            live_identity::recheck_meeting(&lib, &mut meeting)?;
         }
     }
 
@@ -2489,7 +2490,7 @@ pub fn merge_transcript_lines(
         capture.mark_explicit_line_consent(&lib, person)?;
     }
 
-    let live_change = live_speaker::line_evidence_changed(tx, &mut meeting)?;
+    let live_change = live_speaker::merged_line_evidence(tx, &mut meeting, &affected, live)?;
     let revision = TranscriptRevision::capture(&meeting)?;
     // Moving a turn invalidates earlier work for this speaker, including
     // confirmations queued while the centroid was still valid. Recheck
@@ -4434,7 +4435,14 @@ mod tests {
     ) -> (MergeLinesOutcome, ReviewEdit) {
         let (outcome, edit) = super::super::with_index(lib, |tx, idx| {
             super::super::record_review_edit(tx, idx, "nemo-titanet-large", |tx, idx| {
-                merge_transcript_lines(tx, idx, meeting, spec, "nemo-titanet-large")
+                merge_transcript_lines(
+                    tx,
+                    idx,
+                    meeting,
+                    spec,
+                    "nemo-titanet-large",
+                    &Default::default(),
+                )
             })
         })
         .unwrap();
@@ -4692,7 +4700,14 @@ mod tests {
         let before = lib.load_meeting(&m.id).unwrap();
         let try_merge = |spec: &MergeLinesSpec| {
             super::super::with_index(&lib, |tx, idx| {
-                merge_transcript_lines(tx, idx, &m.id, spec, "nemo-titanet-large")
+                merge_transcript_lines(
+                    tx,
+                    idx,
+                    &m.id,
+                    spec,
+                    "nemo-titanet-large",
+                    &Default::default(),
+                )
             })
             .unwrap_err()
         };
@@ -5005,7 +5020,7 @@ mod tests {
         assert_eq!(merge_spec.second.len(), 1);
         let (merged, edit) = super::super::with_index(&lib, |tx, idx| {
             super::super::record_review_edit(tx, idx, model, |tx, idx| {
-                merge_transcript_lines(tx, idx, &m.id, &merge_spec, model)
+                merge_transcript_lines(tx, idx, &m.id, &merge_spec, model, &Default::default())
             })
         })
         .unwrap();
@@ -5399,7 +5414,14 @@ mod tests {
         assert_eq!(partial_revs.speaker_revisions.len(), 1);
         let (_tmp2, lib2) = merge_library(&tied, &[]);
         let err = super::super::with_index(&lib2, |tx, idx| {
-            merge_transcript_lines(tx, idx, &tied.id, &partial_revs, "nemo-titanet-large")
+            merge_transcript_lines(
+                tx,
+                idx,
+                &tied.id,
+                &partial_revs,
+                "nemo-titanet-large",
+                &Default::default(),
+            )
         })
         .unwrap_err();
         assert!(err.to_string().contains("changed"), "{err}");

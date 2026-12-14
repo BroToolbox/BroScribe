@@ -758,7 +758,7 @@ pub(super) fn merge_transcript(
                     ops::plan_line_merge(&meeting, &[segment], keep)?
                 }
             };
-            ops::merge_transcript_lines(tx, index, &id, &spec, &model)
+            ops::merge_transcript_lines(tx, index, &id, &spec, &model, &config.live)
         },
     )?;
 

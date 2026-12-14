@@ -60,6 +60,15 @@ pub fn reconcile_live_speakers(
     meeting: &mut Meeting,
     settings: &LiveConfig,
 ) -> Result<()> {
+    reconcile_selected_speakers(lib, meeting, settings, |_| true)
+}
+
+fn reconcile_selected_speakers(
+    lib: &Library,
+    meeting: &mut Meeting,
+    settings: &LiveConfig,
+    selected: impl Fn(SpeakerId) -> bool,
+) -> Result<()> {
     if meeting.processing.status != ProcessingStatus::Done
         || meeting.live_attributions.is_empty()
             && meeting
@@ -78,7 +87,7 @@ pub fn reconcile_live_speakers(
     let proven = caption_proven(lib, meeting)?;
     let mut updates = Vec::new();
     let required_lines = settings.promotion_min_lines();
-    for original in super::effective_speakers(meeting) {
+    for original in super::effective_speakers(meeting).filter(|sp| selected(sp.id)) {
         let id = original.id;
         let mut speaker = original.clone();
         let old = speaker.live_promotion.take();
@@ -454,6 +463,30 @@ pub(super) struct LineEvidenceChange {
     pub(super) learning_requested: bool,
 }
 
+/// Moving live lines can cross the promotion threshold in either direction.
+/// Apply the same rules as background identification before binding the edit's
+/// confirmation jobs. Unrelated speakers keep their current assignments.
+pub(super) fn merged_line_evidence(
+    tx: &mut WriteTx<'_>,
+    meeting: &mut Meeting,
+    affected: &BTreeSet<SpeakerId>,
+    settings: &LiveConfig,
+) -> Result<LineEvidenceChange> {
+    let changes = super::guard_automatic_names(meeting);
+    let previous = live_identity::speaker_namings(meeting);
+    reconcile_selected_speakers(tx.library(), meeting, settings, |id| affected.contains(&id))?;
+    let retracted = previous
+        .into_iter()
+        .filter(|old| {
+            meeting
+                .speaker(old.speaker_id)
+                .and_then(|sp| sp.live_promotion.as_ref())
+                .is_none_or(|current| !same_promotion(&old.promotion, current))
+        })
+        .collect();
+    publish_line_evidence(tx, meeting, retracted, changes)
+}
+
 /// Recheck shown speakers after a transcript edit or a change to grouping.
 /// This can retract names and samples immediately.
 pub(super) fn line_evidence_changed(
@@ -476,7 +509,9 @@ pub(super) fn line_evidence_changed(
         if super::is_grouped_member(meeting, id) {
             continue;
         }
-        let conflict = evidence.conflict(meeting, id, Some(person));
+        let conflict = evidence
+            .conflict(meeting, id, None)
+            .or_else(|| evidence.conflict(meeting, id, Some(person)));
         let group: Vec<_> =
             group_of(meeting, id).map_or_else(|| vec![id], |group| group.speakers().collect());
         let (lines, most_on_one_speaker) = supporting_lines(&evidence, &records, &group);
@@ -507,6 +542,15 @@ pub(super) fn line_evidence_changed(
         }
     }
     let changes = super::guard_automatic_names(meeting);
+    publish_line_evidence(tx, meeting, retracted, changes)
+}
+
+fn publish_line_evidence(
+    tx: &mut WriteTx<'_>,
+    meeting: &Meeting,
+    retracted: Vec<LiveSpeakerNaming>,
+    changes: Vec<super::SpeakerChange>,
+) -> Result<LineEvidenceChange> {
     let mut out = LineEvidenceChange::default();
     for naming in retracted {
         let removed = remove_samples(tx, meeting, meeting, &naming)?;
