@@ -404,6 +404,10 @@ pub struct Job {
 }
 
 impl Job {
+    pub(crate) fn uses_transcript_only(&self) -> bool {
+        matches!(self.kind.as_str(), TEMPLATE_KIND | VECTORS_KIND)
+    }
+
     /// The journal named by a record job whose key and input agree.
     pub fn recording_journal(&self, session: &str) -> Option<&Path> {
         recording_journal(&self.kind, &self.key, &self.input, session)
@@ -973,9 +977,7 @@ impl Queue {
         mut input: serde_json::Value,
         revision: &crate::publication::TranscriptRevision,
     ) -> Result<JobId> {
-        input["publication_revision"] = serde_json::to_value(revision).map_err(|error| {
-            Error::Internal(format!("serialising confirmation revision: {error}"))
-        })?;
+        bind_confirmation_revision(&mut input, revision)?;
         if let Some(approval) = &tx.learning_search_confirmation {
             input["search_confirmation"] = approval.clone().into();
         }
@@ -3282,6 +3284,80 @@ fn reject_generic_vectors(kind: &str) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+fn bind_confirmation_revision(
+    input: &mut serde_json::Value,
+    revision: &crate::publication::TranscriptRevision,
+) -> Result<()> {
+    input["publication_revision"] = serde_json::to_value(revision)
+        .map_err(|error| Error::Internal(format!("serialising confirmation revision: {error}")))?;
+    Ok(())
+}
+
+/// A confirmation that can be dispatched again after a crash or queue outage.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ConfirmationRequest {
+    pub key: String,
+    pub input: serde_json::Value,
+    pub revision: crate::publication::TranscriptRevision,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    profile: Option<String>,
+}
+
+impl ConfirmationRequest {
+    pub fn new(
+        tx: &WriteTx<'_>,
+        key: String,
+        mut input: serde_json::Value,
+        revision: crate::publication::TranscriptRevision,
+    ) -> Self {
+        if let Some(approval) = &tx.learning_search_confirmation {
+            input["search_confirmation"] = approval.clone().into();
+        }
+        Self {
+            key,
+            input,
+            revision,
+            profile: tx.library().job_profile().map(str::to_owned),
+        }
+    }
+}
+
+/// The meeting is the durable source until every matching request has reached the queue.
+pub fn dispatch_confirmations(
+    tx: &mut WriteTx<'_>,
+    meeting: &mut crate::schema::Meeting,
+) -> Result<()> {
+    if meeting.pending_confirmations.is_empty() {
+        return Ok(());
+    }
+    let mut remaining = Vec::new();
+    let mut first_error = None;
+    let queue = Queue::open(tx.root())?;
+    for request in &meeting.pending_confirmations {
+        if !request.revision.matches(meeting)? {
+            continue;
+        }
+        if request.profile.as_deref() != tx.library().job_profile() {
+            remaining.push(request.clone());
+            continue;
+        }
+        let mut input = request.input.clone();
+        bind_confirmation_revision(&mut input, &request.revision)?;
+        if let Err(error) = queue.enqueue(tx, CONFIRM_KIND, &request.key, input) {
+            remaining.push(request.clone());
+            first_error.get_or_insert(error);
+        }
+    }
+    if remaining != meeting.pending_confirmations {
+        let pending = std::mem::replace(&mut meeting.pending_confirmations, remaining);
+        if let Err(error) = tx.save_meeting(meeting) {
+            meeting.pending_confirmations = pending;
+            return Err(error);
+        }
+    }
+    first_error.map_or(Ok(()), Err)
 }
 
 /// Keep the narrower Search authorization when requests share a meeting.

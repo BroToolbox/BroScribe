@@ -227,6 +227,12 @@ pub(crate) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<()> {
                 speaker.as_deref(),
                 spec_stdin,
             ),
+            Some(TranscriptCmd::Merge {
+                meeting,
+                segment,
+                keep,
+                spec_stdin,
+            }) => write::merge_transcript(ctx, &meeting, segment, keep, spec_stdin),
         },
         Command::People { action } => match action {
             None => read::people(ctx, None),

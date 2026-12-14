@@ -300,7 +300,7 @@ pub fn retract_live_samples(
             .iter()
             .any(|new| same_promotion(&new.promotion, &old.promotion))
         {
-            remove_samples(tx, before, meeting, &old)?;
+            let _ = remove_samples(tx, before, meeting, &old)?;
         }
     }
     Ok(())
@@ -311,9 +311,10 @@ fn remove_samples(
     meeting: &Meeting,
     published: &Meeting,
     naming: &LiveSpeakerNaming,
-) -> Result<()> {
+) -> Result<usize> {
     let person = &naming.promotion.person_id;
     let mut prints = tx.library().load_voiceprints(person)?;
+    let before_count = prints.embeddings.len();
     let mut models = BTreeSet::new();
     prints.embeddings.retain(|print| {
         let remove = print.source.kind == VoiceprintKind::LiveConfirmation
@@ -325,6 +326,7 @@ fn remove_samples(
         }
         !remove
     });
+    let removed = before_count.saturating_sub(prints.embeddings.len());
     if !models.is_empty() {
         for model in models {
             crate::learning::request_for_publication(
@@ -335,7 +337,7 @@ fn remove_samples(
         }
         tx.save_voiceprints(&prints)?;
     }
-    Ok(())
+    Ok(removed)
 }
 
 /// Undo from speaker history. The independently named lines remain.
@@ -358,7 +360,7 @@ pub fn undo_live_promotion(
     speaker.live_speaker_override = true;
     clear_name(speaker);
     mark_group_override(&mut meeting, naming.speaker_id);
-    remove_samples(tx, &meeting, &meeting, naming)?;
+    let _ = remove_samples(tx, &meeting, &meeting, naming)?;
     super::mark_generated_stale(&mut meeting);
     save_and_index(tx, index, &mut meeting)?;
     crate::queue::request_vectors(tx, id, None)?;
@@ -397,9 +399,18 @@ pub(super) fn forget_live_promotion(meeting: &mut Meeting, id: &PersonId) {
     }
 }
 
+#[derive(Default)]
+pub(super) struct LineEvidenceChange {
+    pub(super) voiceprints_withdrawn: usize,
+    pub(super) learning_requested: bool,
+}
+
 /// Recheck shown speakers after a transcript edit or a change to grouping.
 /// This can retract names and samples immediately.
-pub(super) fn line_evidence_changed(tx: &mut WriteTx<'_>, meeting: &mut Meeting) -> Result<()> {
+pub(super) fn line_evidence_changed(
+    tx: &mut WriteTx<'_>,
+    meeting: &mut Meeting,
+) -> Result<LineEvidenceChange> {
     let evidence = UserSpeakerEvidence::of(meeting);
     let mut retracted = Vec::new();
     for naming in live_identity::speaker_namings(meeting) {
@@ -432,8 +443,11 @@ pub(super) fn line_evidence_changed(tx: &mut WriteTx<'_>, meeting: &mut Meeting)
         }
     }
     let changes = super::guard_automatic_names(meeting);
+    let mut out = LineEvidenceChange::default();
     for naming in retracted {
-        remove_samples(tx, meeting, meeting, &naming)?;
+        let removed = remove_samples(tx, meeting, meeting, &naming)?;
+        out.voiceprints_withdrawn += removed;
+        out.learning_requested |= removed > 0;
     }
     for change in &changes {
         if let Some(model) = meeting
@@ -446,10 +460,11 @@ pub(super) fn line_evidence_changed(tx: &mut WriteTx<'_>, meeting: &mut Meeting)
                 model,
                 &crate::publication::TranscriptRevision::capture(meeting)?,
             )?;
+            out.learning_requested = true;
         }
     }
     if !changes.is_empty() {
         super::sync_weak_samples(tx, meeting, &changes)?;
     }
-    Ok(())
+    Ok(out)
 }

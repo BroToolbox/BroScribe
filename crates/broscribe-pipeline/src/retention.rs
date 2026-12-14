@@ -761,11 +761,29 @@ fn apply_with(
         let mut planned = false;
         let outcome = (|| -> Result<()> {
             let decision = match candidate {
-                Candidate::Meeting(dir, meeting) => {
+                Candidate::Meeting(dir, mut meeting) => {
                     if !source.accepts(&meeting)? {
                         return Ok(());
                     }
                     report.checked += 1;
+                    if !opts.dry_run && !meeting.pending_confirmations.is_empty() {
+                        meeting = writer.write(|tx| {
+                            let mut latest = tx.load_meeting(&meeting.id)?;
+                            if source.accepts(&latest)?
+                                && let Err(error) =
+                                    broscribe_core::queue::dispatch_confirmations(tx, &mut latest)
+                            {
+                                tracing::warn!(
+                                    code = error.code(),
+                                    "confirmation requests still pending"
+                                );
+                            }
+                            Ok(Box::new(latest))
+                        })?;
+                        if !source.accepts(&meeting)? {
+                            return Ok(());
+                        }
+                    }
                     Decision::Plan(Box::new(planner.plan_meeting(config, dir, *meeting, true)))
                 }
                 Candidate::Blocked(removal) => {
@@ -1777,7 +1795,8 @@ impl Planner<'_> {
                 .collect(),
             None => Vec::new(),
         };
-        let mut status = retention::explain(&meeting, config, now, !live_jobs.is_empty());
+        let held = !live_jobs.is_empty() || !meeting.pending_confirmations.is_empty();
+        let mut status = retention::explain(&meeting, config, now, held);
         let missing_retry = self.purpose == PlanPurpose::DeleteRetry
             && meeting.processing.status == schema::ProcessingStatus::Done
             && meeting.recording.as_ref().is_some_and(|rec| {
@@ -1790,7 +1809,7 @@ impl Planner<'_> {
             && (missing_retry
                 || lifecycle::failed_missing_recording(self.lib, self.queue, &dir, &meeting))
         {
-            status.verdict = if live_jobs.is_empty() {
+            status.verdict = if !held {
                 Verdict::Delete(DeleteReason::Override)
             } else {
                 Verdict::Keep(retention::KeepReason::LiveJobs)
@@ -1827,7 +1846,7 @@ impl Planner<'_> {
                 bytes,
                 removal,
             }
-        } else if !live_jobs.is_empty() {
+        } else if held {
             if due || self.purpose.is_delete_request() {
                 Action::KeptForLiveJobs {
                     bytes: recorded_bytes,
@@ -4028,12 +4047,12 @@ mod tests {
     /// state. A job that may still read the recording (queued, running,
     /// or finished under a lease a live process holds) keeps it in preview,
     /// explanation and deletion. Enrichment only counts while it has a
-    /// live holder, and template jobs never count.
+    /// live holder, and transcript-only jobs never count.
     #[test]
     fn every_job_kind_and_holder_state_decides_retention_one_way() {
         use broscribe_core::queue::{
             CONFIRM_KIND, ENRICH_KIND, IMPORT_KIND, MANIFEST_KIND, PLAYBACK_KIND, REPROCESS_KIND,
-            TEMPLATE_KIND,
+            TEMPLATE_KIND, VECTORS_KIND, request_vectors,
         };
 
         let mut fx = Fixture::new();
@@ -4057,9 +4076,8 @@ mod tests {
                 sha.clone(),
                 serde_json::json!({ "sha256": sha, "meeting_id": id }),
             ),
-            // VECTORS_KIND is only enqueued with an approved revision; it is
-            // treated like REPROCESS_KIND (keyed by the meeting).
             (REPROCESS_KIND, id.to_string(), meeting.clone()),
+            (VECTORS_KIND, id.to_string(), meeting.clone()),
             (
                 PLAYBACK_KIND,
                 broscribe_core::ops::playback_cache_key(&id, &sha),
@@ -4074,11 +4092,17 @@ mod tests {
             ),
         ];
         for (kind, key, input) in kinds {
-            let reads_audio = kind != ENRICH_KIND && kind != TEMPLATE_KIND;
+            let reads_audio = !matches!(kind, ENRICH_KIND | TEMPLATE_KIND | VECTORS_KIND);
             for holder in ["queued", "running", "done_held", "done", "failed"] {
                 let job = fx
                     .lib
-                    .write(|tx| queue.enqueue(tx, kind, &key, input.clone()))
+                    .write(|tx| {
+                        if kind == VECTORS_KIND {
+                            request_vectors(tx, &id, None)
+                        } else {
+                            queue.enqueue(tx, kind, &key, input.clone())
+                        }
+                    })
                     .unwrap();
                 // Imports are listed when their meeting is saved.
                 list_job(&fx, &id, &job);

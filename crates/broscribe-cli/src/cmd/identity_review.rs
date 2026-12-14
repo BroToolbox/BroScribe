@@ -168,6 +168,18 @@ enum SessionCommand {
         target: Option<ops::SplitSpeakerTarget>,
         fence: Option<ops::SpeakerFence>,
     },
+    MergeTranscriptLines {
+        meeting: broscribe_core::MeetingId,
+        into: Vec<ops::SegmentFingerprint>,
+        from: Vec<ops::SegmentFingerprint>,
+        #[serde(default)]
+        into_person: Option<broscribe_core::PersonId>,
+        #[serde(default)]
+        from_person: Option<broscribe_core::PersonId>,
+        #[serde(default)]
+        speaker_revisions: std::collections::BTreeMap<broscribe_core::SpeakerId, String>,
+        fence: Option<ops::SpeakerFence>,
+    },
     ActionStatus {
         meeting: broscribe_core::MeetingId,
         id: String,
@@ -475,6 +487,37 @@ fn session_command(
                     let outcome =
                         ops::split_transcript_line(tx, index, &meeting, &resolved, model)?;
                     vectors(tx, &meeting)?;
+                    json!(outcome)
+                }
+                SessionCommand::MergeTranscriptLines {
+                    meeting,
+                    into,
+                    from,
+                    into_person,
+                    from_person,
+                    speaker_revisions,
+                    fence,
+                } => {
+                    let loaded = tx.load_meeting(&meeting)?;
+                    let spec = ops::MergeLinesSpec::joining_in(
+                        &loaded,
+                        into,
+                        from,
+                        into_person,
+                        from_person,
+                        speaker_revisions,
+                        fence,
+                    );
+                    let mut outcome =
+                        ops::merge_transcript_lines(tx, index, &meeting, &spec, model)?;
+                    publication = Some(outcome.publication.clone());
+                    if let Err(error) = vectors(tx, &meeting) {
+                        tracing::warn!(
+                            code = error.code(),
+                            "transcript merge saved; search refresh could not be queued"
+                        );
+                        outcome.followup_warnings.push("search_refresh_failed");
+                    }
                     json!(outcome)
                 }
                 SessionCommand::ActionStatus {
