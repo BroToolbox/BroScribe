@@ -2533,6 +2533,9 @@ pub(crate) enum ModelsCmd {
         /// Search destination and grant token from the displayed choice.
         #[arg(long)]
         expect_search: Option<String>,
+        /// Apply a first-run recommendation only while this ASR is still active.
+        #[arg(long, hide = true)]
+        preselect_asr_from: Option<String>,
     },
     /// Remove the cached files of an unused model.
     ///

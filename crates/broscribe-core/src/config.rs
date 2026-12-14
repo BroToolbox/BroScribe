@@ -1247,8 +1247,22 @@ pub fn normalize_language_tag(tag: &str) -> Option<String> {
 
 fn normalize_preferred_language_tag(tag: &str) -> Option<String> {
     let normalized = normalize_language_tag(tag)?;
-    let primary = normalized.split('-').next().unwrap_or("");
-    (!primary.eq_ignore_ascii_case("und")).then_some(normalized)
+    let mut parts = normalized.split('-');
+    if parts.next()? == "und" {
+        return None;
+    }
+    // Extension singletons need a value. After x, even one-character
+    // subtags are private data, not the start of another extension.
+    while let Some(part) = parts.next() {
+        if part == "x" {
+            parts.next()?;
+            break;
+        }
+        if part.len() == 1 && parts.next()?.len() == 1 {
+            return None;
+        }
+    }
+    Some(normalized)
 }
 
 /// Whether `tag` is a valid concrete preferred-language tag (not empty, `"auto"`,
@@ -1615,6 +1629,9 @@ impl Thresholds {
 #[serde(default)]
 pub struct SetupProgress {
     pub completed_steps: Vec<String>,
+    /// An explicit model or profile choice, even if it matches the default.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub asr_chosen: bool,
     /// The user asked to start the app without showing the assistant.
     pub defer_assistant: bool,
     /// The user's own name (`setup --name`): names a new Me person.
@@ -1628,6 +1645,17 @@ pub struct SetupProgress {
     /// it can resume after a restart.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub voice_session: Option<String>,
+}
+
+impl SetupProgress {
+    /// Shared by the recommendation UI and the writer under the config lock.
+    pub fn allows_asr_preselection(&self) -> bool {
+        !self.asr_chosen
+            && !self
+                .completed_steps
+                .iter()
+                .any(|step| matches!(step.as_str(), "languages" | "models" | "assistant"))
+    }
 }
 
 /// Built-in retired model entry migrated in memory to `replacement` unless
@@ -3370,6 +3398,12 @@ mod notification_tests {
         assert!(!valid_preferred_language_tag("auto"));
         assert!(!valid_preferred_language_tag("und"));
         assert!(!valid_preferred_language_tag("UND-Latn"));
+        for tag in ["en-x", "EN-X", "de-u", "en-u-x-test", "de-u-co-a"] {
+            assert!(validate_preferred_languages([tag]).is_err(), "{tag}");
+        }
+        for tag in ["en-x-foo", "en-x-a", "de-u-co-phonebk-x-b"] {
+            assert!(valid_preferred_language_tag(tag), "{tag}");
+        }
         // Exercises MAX_LANGUAGE_BYTES (>64 bytes) on a valid BCP 47 shape, plus within-cap acceptance.
         let valid_62 = format!("en{}", "-abcd".repeat(12));
         assert_eq!(valid_62.len(), 62);

@@ -1337,6 +1337,7 @@ impl Server {
                     allow_unverified_license: false,
                     require_installed: false,
                     expect_search: None,
+                    preselect_asr_from: None,
                 },
             },
             None,

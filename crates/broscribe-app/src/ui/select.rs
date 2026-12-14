@@ -106,6 +106,7 @@ impl SearchableListItem for OptionItem {
 struct Options {
     all: Vec<OptionItem>,
     shown: Vec<OptionItem>,
+    query: Rc<RefCell<String>>,
     language_codes: bool,
     excluded: Vec<String>,
     /// The field's name, which names the open list.
@@ -122,6 +123,7 @@ impl Options {
     ) -> Self {
         Self {
             shown: all.clone(),
+            query: Rc::default(),
             all,
             language_codes,
             excluded: Vec::new(),
@@ -207,6 +209,7 @@ impl SearchableListDelegate for Options {
     }
 
     fn perform_search(&mut self, query: &str, _: &mut Window, _: &mut App) -> Task<()> {
+        query.clone_into(&mut self.query.borrow_mut());
         self.search(query);
         Task::ready(())
     }
@@ -378,6 +381,7 @@ type Choose = Rc<dyn Fn(&str, &mut Window, &mut App)>;
 
 struct PickerState {
     select: Entity<SelectState<Options>>,
+    query: Rc<RefCell<String>>,
     options: Vec<OptionItem>,
     excluded: Vec<String>,
     selected: String,
@@ -549,21 +553,16 @@ impl RenderOnce for Picker {
             .position(|item| item.value == self.selected)
             .map(|row| IndexPath::default().row(row));
         let state = window.use_keyed_state(self.id.clone(), cx, |window, cx| {
-            let select = cx.new(|cx| {
-                SelectState::new(
-                    Options::new(
-                        self.options.clone(),
-                        self.language_codes,
-                        self.label.clone(),
-                        locale,
-                    )
-                    .excluded(self.excluded.clone()),
-                    initial,
-                    window,
-                    cx,
-                )
-                .searchable(self.searchable)
-            });
+            let items = Options::new(
+                self.options.clone(),
+                self.language_codes,
+                self.label.clone(),
+                locale,
+            )
+            .excluded(self.excluded.clone());
+            let query = items.query.clone();
+            let select = cx
+                .new(|cx| SelectState::new(items, initial, window, cx).searchable(self.searchable));
             let choose = Rc::new(RefCell::new(self.choose.clone()));
             let on_confirm = choose.clone();
             let clearable = self.clearable;
@@ -576,6 +575,7 @@ impl RenderOnce for Picker {
             });
             PickerState {
                 select,
+                query,
                 options: self.options.clone(),
                 excluded: self.excluded.clone(),
                 selected: self.selected.clone(),
@@ -587,33 +587,36 @@ impl RenderOnce for Picker {
         });
         let current = state.read(cx);
         *current.choose.borrow_mut() = self.choose;
-        if current.options != self.options
+        let items_changed = current.options != self.options
             || current.excluded != self.excluded
             || current.label != self.label
-            || current.locale != locale
-            || current.selected != self.selected
-            || current.select.read(cx).selected_value() != initial.map(|_| &self.selected)
-        {
+            || current.locale != locale;
+        // set_selected_value clears the search. A filtered list can omit the
+        // committed value temporarily, so reconcile it after the search ends.
+        let sync_selection = current.selected != self.selected
+            || (current.query.borrow().is_empty()
+                && current.select.read(cx).selected_value() != initial.map(|_| &self.selected));
+        if items_changed || sync_selection {
             state.update(cx, |state, cx| {
                 state.select.update(cx, |select, cx| {
-                    if state.options != self.options
-                        || state.excluded != self.excluded
-                        || state.label != self.label
-                        || state.locale != locale
-                    {
-                        select.set_items(
-                            Options::new(
-                                self.options.clone(),
-                                self.language_codes,
-                                self.label.clone(),
-                                locale,
-                            )
-                            .excluded(self.excluded.clone()),
-                            window,
-                            cx,
-                        );
+                    if items_changed {
+                        let mut items = Options::new(
+                            self.options.clone(),
+                            self.language_codes,
+                            self.label.clone(),
+                            locale,
+                        )
+                        .excluded(self.excluded.clone());
+                        items.query = state.query.clone();
+                        let query = state.query.borrow();
+                        if !query.is_empty() {
+                            items.search(&query);
+                        }
+                        select.set_items(items, window, cx);
                     }
-                    select.set_selected_value(&self.selected, window, cx);
+                    if sync_selection {
+                        select.set_selected_value(&self.selected, window, cx);
+                    }
                 });
                 state.options = self.options;
                 state.excluded = self.excluded;
@@ -955,7 +958,13 @@ mod tests {
         assert_eq!(options.shown.len(), 1);
         assert_eq!(options.shown[0].value, "");
         let over_64_bytes = format!("en-{}", ["abcdefgh"; 8].join("-"));
-        for rejected in ["und", "und-Latn", "wrong code", over_64_bytes.as_str()] {
+        for rejected in [
+            "und",
+            "und-Latn",
+            "en-x",
+            "wrong code",
+            over_64_bytes.as_str(),
+        ] {
             options.search(rejected);
             assert!(
                 options.shown.is_empty(),
@@ -1196,6 +1205,12 @@ mod tests {
         visual.run_until_parked();
         visual.simulate_input("gsw");
         visual.run_until_parked();
+        // A preferences edit in another window must preserve this open search.
+        view.update(visual, |probe, cx| {
+            probe.preferred.push("pt-BR".into());
+            cx.notify();
+        });
+        visual.run_until_parked();
         visual.update(|window, cx| {
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
             assert!(
@@ -1203,9 +1218,21 @@ mod tests {
                     && n.name == "Utiliser le code de langue «\u{00a0}gsw\u{00a0}»"),
                 "expected localized French custom code option"
             );
+            assert_eq!(
+                tree.nodes.iter().filter(|n| n.role == "ListItem").count(),
+                1
+            );
         });
         visual.simulate_keystrokes("escape");
         visual.run_until_parked();
+        visual.update(|window, cx| {
+            crate::ui::a11y_tree::draw_and_read(window, cx);
+            let combo = gpui::base::test_support::snapshots(window)
+                .into_iter()
+                .find(|node| node.role() == Some(Role::ComboBox))
+                .unwrap();
+            assert_eq!(combo.value(), Some("yue-Hant"));
+        });
 
         // Reset selection to Automatic so rows 0..=2 sit at the top of the virtualized list.
         view.update(visual, |probe, cx| {

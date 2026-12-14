@@ -96,6 +96,7 @@ enum PendingRemovalFocus {
 #[derive(Clone, Debug)]
 struct PendingRemoval {
     removed_tag: String,
+    origin: FocusHandle,
     target: PendingRemovalFocus,
 }
 
@@ -112,6 +113,7 @@ pub(crate) struct PreferredLanguagesEditor<'a> {
     aria_label: Option<SharedString>,
     languages: &'a [String],
     saving: bool,
+    retry_add: Option<&'a str>,
 }
 
 impl<'a> PreferredLanguagesEditor<'a> {
@@ -121,7 +123,15 @@ impl<'a> PreferredLanguagesEditor<'a> {
             aria_label: None,
             languages,
             saving,
+            retry_add: None,
         }
+    }
+
+    pub(crate) fn retry_add(mut self, tag: Option<&'a str>) -> Self {
+        self.retry_add = tag.filter(|tag| {
+            !self.saving && !self.languages.iter().any(|s| s.eq_ignore_ascii_case(tag))
+        });
+        self
     }
 
     pub(crate) fn aria_label(mut self, aria_label: impl Into<SharedString>) -> Self {
@@ -158,6 +168,20 @@ impl<'a> PreferredLanguagesEditor<'a> {
             },
         )
         .disabled(self.saving || at_limit);
+        let retry = self.retry_add.map(|tag| {
+            let retry = on_action.clone();
+            let tag = tag.to_owned();
+            kit::button(
+                format!("{}-retry", self.id_prefix),
+                format!("{} · {tag}", i18n::t_in(locale, Key::CommonTryAgain)),
+                !at_limit,
+                cx,
+                move |view, window, cx| {
+                    retry(view, PreferredLanguageAction::Add(tag.clone()), window, cx)
+                },
+            )
+            .small()
+        });
         let weak = cx.weak_entity();
         let on_action: ActionCallback = Rc::new(move |action, window, cx| {
             let _ = weak.update(cx, |this, cx| on_action(this, action, window, cx));
@@ -168,6 +192,7 @@ impl<'a> PreferredLanguagesEditor<'a> {
             languages: self.languages.to_vec(),
             saving: self.saving,
             add_picker,
+            retry,
             on_action,
         }
     }
@@ -180,6 +205,7 @@ struct PreferredLanguagesEditorElement {
     languages: Vec<String>,
     saving: bool,
     add_picker: Picker,
+    retry: Option<Button>,
     on_action: ActionCallback,
 }
 
@@ -208,34 +234,31 @@ impl RenderOnce for PreferredLanguagesEditorElement {
                 let mut focus_target = None;
                 let mut focus_add_on_mount = false;
                 if !self.saving
-                    && let Some(removed_present) = state.pending_removal.as_ref().map(|pending| {
-                        self.languages
-                            .iter()
-                            .any(|tag| tag.eq_ignore_ascii_case(&pending.removed_tag))
-                    })
+                    && let Some(pending) = state.pending_removal.take()
+                    && pending.origin.is_focused(window)
+                    && !self
+                        .languages
+                        .iter()
+                        .any(|tag| tag.eq_ignore_ascii_case(&pending.removed_tag))
                 {
-                    if removed_present {
-                        state.pending_removal = None;
-                    } else if let Some(pending) = state.pending_removal.take() {
-                        let target = if self.languages.len() <= 1 {
-                            PendingRemovalFocus::AddPicker
-                        } else {
-                            pending.target
-                        };
-                        match target {
-                            PendingRemovalFocus::RemoveTag(tag) => {
-                                focus_target = state
-                                    .remove_handles
-                                    .iter()
-                                    .find(|(existing, _)| existing.eq_ignore_ascii_case(&tag))
-                                    .map(|(_, handle)| handle.clone())
-                                    .or_else(|| state.add_handle.borrow().clone());
-                                focus_add_on_mount = focus_target.is_none();
-                            }
-                            PendingRemovalFocus::AddPicker => {
-                                focus_target = state.add_handle.borrow().clone();
-                                focus_add_on_mount = focus_target.is_none();
-                            }
+                    let target = if self.languages.len() <= 1 {
+                        PendingRemovalFocus::AddPicker
+                    } else {
+                        pending.target
+                    };
+                    match target {
+                        PendingRemovalFocus::RemoveTag(tag) => {
+                            focus_target = state
+                                .remove_handles
+                                .iter()
+                                .find(|(existing, _)| existing.eq_ignore_ascii_case(&tag))
+                                .map(|(_, handle)| handle.clone())
+                                .or_else(|| state.add_handle.borrow().clone());
+                            focus_add_on_mount = focus_target.is_none();
+                        }
+                        PendingRemovalFocus::AddPicker => {
+                            focus_target = state.add_handle.borrow().clone();
+                            focus_add_on_mount = focus_target.is_none();
                         }
                     }
                 }
@@ -388,6 +411,7 @@ impl RenderOnce for PreferredLanguagesEditorElement {
                         focus_state_for_remove.update(cx, |state, _| {
                             state.pending_removal = Some(PendingRemoval {
                                 removed_tag: remove_tag.clone(),
+                                origin: remove_focus_for_click.clone(),
                                 target: next_target.clone(),
                             });
                         });
@@ -419,6 +443,7 @@ impl RenderOnce for PreferredLanguagesEditorElement {
                 .max_w_full()
                 .child(add_picker),
         )
+        .children(self.retry)
     }
 }
 
@@ -531,23 +556,34 @@ mod tests {
 
         struct ProbeView {
             config: Config,
+            saving: bool,
+            outside: FocusHandle,
         }
 
         impl gpui::Render for ProbeView {
             fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
                 let languages = self.config.effective_preferred_languages();
-                div().size(gpui::px(800.)).p(gpui::px(16.)).child(
-                    PreferredLanguagesEditor::new("probe", &languages, false).render(
-                        cx,
-                        |this, action, _, cx| {
-                            if apply_preferred_language_action(&mut this.config, &action)
-                                .unwrap_or(false)
-                            {
-                                cx.notify();
-                            }
-                        },
-                    ),
-                )
+                div()
+                    .size(gpui::px(800.))
+                    .p(gpui::px(16.))
+                    .child(
+                        PreferredLanguagesEditor::new("probe", &languages, self.saving).render(
+                            cx,
+                            |this, action, _, cx| {
+                                if apply_preferred_language_action(&mut this.config, &action)
+                                    .unwrap_or(false)
+                                {
+                                    cx.notify();
+                                }
+                            },
+                        ),
+                    )
+                    .child(
+                        Button::new("outside-editor")
+                            .label("Next")
+                            .track_focus(&self.outside)
+                            .on_click(|_, _, _| {}),
+                    )
             }
         }
 
@@ -559,7 +595,11 @@ mod tests {
         let view_slot: Rc<RefCell<Option<gpui::Entity<ProbeView>>>> = Rc::default();
         let slot = view_slot.clone();
         let (_, visual) = cx.add_window_view(move |window, cx| {
-            let view = cx.new(|_| ProbeView { config: initial });
+            let view = cx.new(|cx| ProbeView {
+                config: initial,
+                saving: false,
+                outside: cx.focus_handle(),
+            });
             *slot.borrow_mut() = Some(view.clone());
             gpui::component::Root::new(view, window, cx)
         });
@@ -658,6 +698,33 @@ mod tests {
                 Some(true),
                 "removing down to 1 language should focus the Add language picker"
             );
+        });
+
+        view.update(visual, |v, cx| {
+            v.config
+                .set_preferred_languages(["en", "fr", "ja"])
+                .unwrap();
+            cx.notify();
+        });
+        visual.run_until_parked();
+        tab_to_button(visual, "probe-remove-fr");
+        view.update(visual, |v, _| v.saving = true);
+        press_enter(visual);
+        visual.update(|window, cx| {
+            assert_eq!(
+                view.read(cx).config.effective_preferred_languages(),
+                ["en", "ja"]
+            );
+            view.read(cx).outside.clone().focus(window, cx);
+        });
+        view.update(visual, |v, cx| {
+            v.saving = false;
+            cx.notify();
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert!(view.read(cx).outside.is_focused(window));
         });
     }
 }

@@ -800,6 +800,7 @@ pub(super) fn models(ctx: &mut Ctx<'_>, action: ModelsCmd) -> Result<()> {
             allow_unverified_license,
             require_installed,
             expect_search,
+            preselect_asr_from,
         } => {
             let options = UseOptions {
                 allow_unverified_license,
@@ -807,6 +808,11 @@ pub(super) fn models(ctx: &mut Ctx<'_>, action: ModelsCmd) -> Result<()> {
                 expect_search: expect_search.as_deref(),
             };
             let role = parse_role(&role)?;
+            if preselect_asr_from.is_some() && role != Role::Asr {
+                return Err(Error::InvalidInput(
+                    "--preselect-asr-from requires asr".into(),
+                ));
+            }
             if role == Role::TextEmbedding {
                 return use_text_embedding(
                     ctx, &config, &registry, &store, &data_dir, &id, options,
@@ -818,7 +824,7 @@ pub(super) fn models(ctx: &mut Ctx<'_>, action: ModelsCmd) -> Result<()> {
                 ));
             }
             let entry = registry.require_as(&id, role)?;
-            entry.check_license(allow_unverified_license)?;
+            entry.check_license(allow_unverified_license && preselect_asr_from.is_none())?;
             let mut next = config.clone();
             let slot = role_slot(&mut next, role)?;
             let previous = std::mem::replace(slot, id.clone());
@@ -870,11 +876,25 @@ pub(super) fn models(ctx: &mut Ctx<'_>, action: ModelsCmd) -> Result<()> {
                     .completed_steps
                     .iter()
                     .any(|step| step == "models");
-            if changed || library.is_some() || require_installed || reconcile_models_step {
+            if role == Role::Asr
+                || changed
+                || library.is_some()
+                || require_installed
+                || reconcile_models_step
+            {
                 // Only this role, under the data directory's config lock:
                 // settings another process saved meanwhile survive. Config
                 // only: re-embedding below takes the library's own locks.
-                config = Config::update(&data_dir, |c| {
+                let (saved, applied) = Config::update(&data_dir, |c| {
+                    if let Some(expected) = &preselect_asr_from {
+                        if !c.setup.allows_asr_preselection()
+                            || c.effective_profile(&data_dir).asr != *expected
+                        {
+                            return Ok(false);
+                        }
+                    } else if role == Role::Asr {
+                        c.setup.asr_chosen = true;
+                    }
                     options.check_install(&store, entry)?;
                     role_slot(c, role).map(|slot| *slot = id.clone())?;
                     if speech_role && c.setup.completed_steps.iter().any(|step| step == "models") {
@@ -890,10 +910,19 @@ pub(super) fn models(ctx: &mut Ctx<'_>, action: ModelsCmd) -> Result<()> {
                             c.setup.completed_steps.push("models".into());
                         }
                     }
-                    Ok(())
-                })?
-                .0
-                .into_effective(&data_dir);
+                    Ok(true)
+                })?;
+                config = saved.into_effective(&data_dir);
+                if !applied {
+                    // A successful no-op lets the app refresh the newer choice.
+                    return ctx.emit(
+                        json!({
+                            "role": "asr", "id": config.profile.asr, "changed": false,
+                            "skipped": "selection_changed",
+                        }),
+                        |out| writeln!(out, "Kept the current speech model."),
+                    );
+                }
             }
             let reembed = embedder
                 .zip(library)
@@ -1254,6 +1283,10 @@ mod tests {
     /// `models use <role> <id>` as the CLI runs it, with `--library` on a
     /// path that does not exist; its JSON output.
     fn use_model(root: &Path, role: &str, id: &str) -> Value {
+        select_model(root, role, id, None)
+    }
+
+    fn select_model(root: &Path, role: &str, id: &str, from: Option<&str>) -> Value {
         let deps = deps(root);
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let paths = resolve_paths(deps.paths.as_ref()).unwrap();
@@ -1274,6 +1307,7 @@ mod tests {
                         allow_unverified_license: true,
                         require_installed: false,
                         expect_search: None,
+                        preselect_asr_from: from.map(str::to_owned),
                     },
                 )
             },
@@ -1373,6 +1407,7 @@ endpoint = "embeddings"
                     allow_unverified_license: false,
                     require_installed: true,
                     expect_search: Some(shown.token),
+                    preselect_asr_from: None,
                 },
             )
         })?;
@@ -1419,6 +1454,26 @@ endpoint = "embeddings"
             (saved.asr.as_str(), saved.speaker_embedding.as_str()),
             ("whisper-large-v3-turbo", "wespeaker-resnet34-lm")
         );
+    }
+
+    #[test]
+    fn queued_recommendation_respects_a_newer_model_and_an_explicit_default() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let data = resolve_paths(deps(root).paths.as_ref()).unwrap().data_dir;
+        let default = Profile::default().asr;
+        let whisper = "whisper-large-v3-turbo";
+        let recommend = || select_model(root, "asr", whisper, Some(&default));
+        assert_eq!(recommend()["changed"], true);
+        let automatic = Config::load(&data).unwrap();
+        assert_eq!(automatic.profile.asr, whisper);
+        assert!(!automatic.setup.asr_chosen);
+        assert_eq!(recommend()["skipped"], "selection_changed");
+        use_model(root, "asr", &default);
+        let explicit = Config::load(&data).unwrap();
+        assert!(explicit.setup.asr_chosen);
+        assert_eq!(recommend()["skipped"], "selection_changed");
+        assert_eq!(Config::load(&data).unwrap(), explicit);
     }
 
     #[test]

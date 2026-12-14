@@ -217,6 +217,7 @@ fn valid_config_strategy() -> impl Strategy<Value = Config> {
             cfg.identity_checks = IdentityCheckConfig { similarity_floor };
             cfg.setup = SetupProgress {
                 completed_steps: vec!["welcome".into(), "storage".into()],
+                asr_chosen: true,
                 defer_assistant: false,
                 name: Some("Alex Example".into()),
                 emails: vec!["alex@example.invalid".into()],

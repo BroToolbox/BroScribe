@@ -2499,6 +2499,7 @@ pub struct SetupAssistant {
 
     // 1 Languages
     preferred_languages_saving: bool,
+    failed_language_add: Option<String>,
     speech_model_manually_chosen: bool,
     last_observed_asr: String,
     pending_auto_preselect_asr: Option<String>,
@@ -2844,6 +2845,7 @@ impl SetupAssistant {
             deps,
             system_settings: Arc::new(NativePlatform::system_settings()),
             preferred_languages_saving: false,
+            failed_language_add: None,
             speech_model_manually_chosen: false,
             last_observed_asr: initial_asr,
             pending_auto_preselect_asr: None,
@@ -3275,30 +3277,17 @@ impl SetupAssistant {
         if self.preferred_languages_saving || self.advancing || self.busy {
             return;
         }
-        let mut preview = self.state.read(cx).config().clone();
-        if matches!(
-            crate::ui::preferred_languages::apply_preferred_language_action(&mut preview, &action),
-            Ok(false)
-        ) {
-            self.language_error = None;
-            cx.notify();
-            return;
-        }
         self.preferred_languages_saving = true;
         self.language_error = None;
         cx.notify();
-        let task = super::settings::try_update_config(
-            &self.state,
-            move |config| {
-                crate::ui::preferred_languages::apply_preferred_language_action(config, &action)?;
-                Ok(())
-            },
-            cx,
-        );
+        let task = super::settings::save_preferred_language(&self.state, action.clone(), cx);
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
                 this.preferred_languages_saving = false;
+                if let crate::ui::preferred_languages::PreferredLanguageAction::Add(tag) = action {
+                    this.failed_language_add = result.is_err().then_some(tag);
+                }
                 match result {
                     Ok(()) => {
                         this.language_error = None;
@@ -3306,7 +3295,11 @@ impl SetupAssistant {
                         this.maybe_preselect_best_speech_model(cx);
                     }
                     Err(err) => {
-                        this.language_error = Some(err);
+                        this.language_error = Some(failure_text(
+                            crate::i18n::t(crate::i18n::Key::SettingsSaveFailed, cx),
+                            &err,
+                            "",
+                        ));
                     }
                 }
                 cx.notify();
@@ -4371,7 +4364,7 @@ impl SetupAssistant {
     }
 
     fn choose_speech_model(&mut self, model_id: String, cx: &mut Context<Self>) {
-        if self.start_speech_model_use(model_id, cx) {
+        if self.start_speech_model_use(model_id, None, cx) {
             self.speech_model_manually_chosen = true;
             self.pending_auto_preselect_asr = None;
             self.auto_preselected_asr = None;
@@ -4398,7 +4391,12 @@ impl SetupAssistant {
         }
     }
 
-    fn start_speech_model_use(&mut self, model_id: String, cx: &mut Context<Self>) -> bool {
+    fn start_speech_model_use(
+        &mut self,
+        model_id: String,
+        preselect_asr_from: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if self.busy || self.preferred_languages_saving || self.advancing {
             return false;
         }
@@ -4413,6 +4411,7 @@ impl SetupAssistant {
                     allow_unverified: false,
                     require_installed: false,
                     expected_search: None,
+                    preselect_asr_from,
                     from_pull: false,
                 },
                 cx,
@@ -4440,10 +4439,7 @@ impl SetupAssistant {
         }
         let state = self.state.read(cx);
         let config = state.config();
-        let speech_step_done = config.setup.completed_steps.iter().any(|step| {
-            step == Step::Languages.id() || step == Step::Models.id() || step == ASSISTANT_DONE
-        });
-        if speech_step_done {
+        if !config.setup.allows_asr_preselection() {
             return;
         }
         let default_asr = broscribe_core::config::Profile::default().asr;
@@ -4488,7 +4484,8 @@ impl SetupAssistant {
         if self.last_auto_preselect_attempt.as_ref() == Some(&key) {
             return;
         }
-        if self.start_speech_model_use(recommended_id.clone(), cx) {
+        if self.start_speech_model_use(recommended_id.clone(), Some(config.profile.asr.clone()), cx)
+        {
             self.last_auto_preselect_attempt = Some(key);
             self.pending_auto_preselect_asr = Some(recommended_id);
         }
@@ -13140,6 +13137,11 @@ mod tests {
         );
         assert_eq!(cfg_after_ja.default_language, None);
         assert_eq!(cfg_after_ja.profile.asr, "whisper-large-v3");
+        assert!(
+            std::fs::read_to_string(&log).unwrap().contains(
+                "models use asr whisper-large-v3 --preselect-asr-from parakeet-tdt-0.6b-v3"
+            )
+        );
         visual.update(|window, cx| {
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
             let whisper = &tree.nodes[tree.find("speech-model-whisper-large-v3")];
@@ -13237,14 +13239,15 @@ mod tests {
             "profiles": []
         });
 
-        // Case A: pre-configured non-default speech model must never be overwritten.
-        {
+        // Case A: preserve non-default models and an explicit choice of the default.
+        for (asr, explicit) in [("whisper-small", false), ("parakeet-tdt-0.6b-v3", true)] {
             let dir = tempfile::tempdir().unwrap();
             let log = dir.path().join("args.log");
             let log_for_fake = log.clone();
             let catalog_payload = catalog_json.clone();
             let mut initial = Config::default();
-            initial.profile.asr = "whisper-small".into();
+            initial.profile.asr = asr.into();
+            initial.setup.asr_chosen = explicit;
             initial.set_preferred_languages(["en", "ja"]).unwrap();
             let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
             initial.save(&paths.data_dir).unwrap();
@@ -13271,7 +13274,7 @@ mod tests {
                 window
                     .read_with(cx, |v, cx| v.state.read(cx).config().profile.asr.clone())
                     .unwrap(),
-                "whisper-small"
+                asr
             );
         }
 

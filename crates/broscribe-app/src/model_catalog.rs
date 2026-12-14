@@ -882,6 +882,7 @@ pub(crate) struct UseModelRequest {
     pub allow_unverified: bool,
     pub require_installed: bool,
     pub expected_search: Option<String>,
+    pub preselect_asr_from: Option<String>,
     pub from_pull: bool,
 }
 
@@ -1458,6 +1459,7 @@ impl ModelCatalog {
                         allow_unverified,
                         require_installed: true,
                         expected_search: None,
+                        preselect_asr_from: None,
                         from_pull: true,
                     },
                     cx,
@@ -1517,6 +1519,7 @@ impl ModelCatalog {
             allow_unverified,
             require_installed,
             expected_search,
+            preselect_asr_from,
             from_pull: _,
         } = req;
         self.outcomes.retain(|(saved, _), _| saved != &role);
@@ -1531,6 +1534,9 @@ impl ModelCatalog {
         cx.notify();
 
         let mut a = cli_args(["models", "use", role.as_str(), id.as_str()]);
+        if let Some(expected) = &preselect_asr_from {
+            a.extend(cli_args(["--preselect-asr-from", expected]));
+        }
         if require_installed {
             a.push("--require-installed".into());
         }
@@ -1585,6 +1591,15 @@ impl ModelCatalog {
 
             let _ = this.update(cx, |this, cx| {
                 this.using = None;
+                if reload_error.is_none()
+                    && result
+                        .as_ref()
+                        .is_ok_and(|v| v["skipped"] == "selection_changed")
+                {
+                    this.refresh(cx);
+                    cx.notify();
+                    return;
+                }
                 let matches_target = |active: &str| {
                     if is_search_off {
                         broscribe_core::config::is_text_embedding_off(active)
@@ -2466,6 +2481,7 @@ mod tests {
                         require_installed: false,
                         allow_unverified: false,
                         expected_search: None,
+                        preselect_asr_from: None,
                         from_pull: false,
                     },
                     cx
@@ -2526,6 +2542,7 @@ mod tests {
                     allow_unverified: false,
                     require_installed: true,
                     expected_search: None,
+                    preselect_asr_from: None,
                     from_pull: false,
                 },
                 cx,

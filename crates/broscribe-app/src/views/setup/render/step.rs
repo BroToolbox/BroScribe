@@ -66,6 +66,7 @@ impl SetupAssistant {
                             &languages,
                             saving,
                         )
+                        .retry_add(self.failed_language_add.as_deref())
                         .aria_label(label)
                         .render(cx, |this, action, _, cx| {
                             this.apply_preferred_language_action(action, cx);

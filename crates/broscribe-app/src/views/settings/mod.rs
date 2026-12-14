@@ -110,6 +110,7 @@ pub(crate) fn edit_config(data_dir: &Path, edit: impl FnOnce(&mut Config)) -> Re
         edit(config);
         Ok(())
     })
+    .map(|(config, ())| config)
 }
 
 /// Applies fallible `edit` to a fresh `config.toml` and saves it as the next
@@ -117,18 +118,18 @@ pub(crate) fn edit_config(data_dir: &Path, edit: impl FnOnce(&mut Config)) -> Re
 /// blocking, call off the main thread). Returns the saved config. `edit`
 /// takes no other lock; read-only, lock-free `models.toml` reads via
 /// `effective_profile(&data_dir)` are permitted.
-pub(crate) fn try_edit_config(
+fn try_edit_config<T>(
     data_dir: &Path,
-    edit: impl FnOnce(&mut Config) -> Result<()>,
-) -> Result<Config> {
-    Config::update(data_dir, edit).map(|(config, ())| config.into_effective(data_dir))
+    edit: impl FnOnce(&mut Config) -> Result<T>,
+) -> Result<(Config, T)> {
+    Config::update(data_dir, edit).map(|(config, value)| (config.into_effective(data_dir), value))
 }
 
-pub(crate) fn try_update_config_cause(
+fn try_update_config_cause<T: Send + 'static>(
     state: &Entity<AppState>,
-    edit: impl FnOnce(&mut Config) -> Result<()> + Send + 'static,
+    edit: impl FnOnce(&mut Config) -> Result<T> + Send + 'static,
     cx: &mut App,
-) -> Task<std::result::Result<(), String>> {
+) -> Task<std::result::Result<T, String>> {
     let data_dir = state.read(cx).paths().data_dir.clone();
     let task = state
         .read(cx)
@@ -138,11 +139,47 @@ pub(crate) fn try_update_config_cause(
         });
     let state = state.clone();
     cx.spawn(async move |cx| {
-        let config = task.await.map_err(|e| {
+        let (config, value) = task.await.map_err(|e| {
             tracing::warn!(code = e.code(), "saving the settings");
             core_user_text(&e)
         })?;
         state.update(cx, |s, cx| s.apply_saved_config(config, cx));
+        Ok(value)
+    })
+}
+
+const PREFERRED_LANGUAGES_CONTROL: &str = "preferred-languages";
+
+/// Even a refused removal must publish the fresh list to both windows.
+pub(super) fn save_preferred_language(
+    state: &Entity<AppState>,
+    action: crate::ui::preferred_languages::PreferredLanguageAction,
+    cx: &mut App,
+) -> Task<std::result::Result<(), String>> {
+    use crate::ui::preferred_languages::{
+        PreferredLanguageAction, apply_preferred_language_action,
+    };
+    let task = try_update_config_cause(
+        state,
+        move |config| {
+            let changed = apply_preferred_language_action(config, &action)?;
+            let PreferredLanguageAction::Remove(tag) = action else {
+                return Ok(false);
+            };
+            Ok(!changed
+                && config
+                    .effective_preferred_languages()
+                    .iter()
+                    .any(|s| s.eq_ignore_ascii_case(&tag)))
+        },
+        cx,
+    );
+    cx.spawn(async move |cx| {
+        if task.await? {
+            return Err(cx.update(|cx| {
+                crate::i18n::t(crate::i18n::Key::PreferredLanguagesKeepOne, cx).to_owned()
+            }));
+        }
         Ok(())
     })
 }
@@ -1359,6 +1396,7 @@ pub struct SettingsView {
     retention: RetentionGuard,
     speaker_grouping: SpeakerGroupingEditor,
     speaker_naming: SpeakerNamingEditor,
+    failed_language_add: Option<String>,
     setting_notices: std::collections::BTreeMap<&'static str, Notice>,
     localized_notices: BTreeMap<&'static str, SettingNoticeKind>,
     saving: std::collections::BTreeSet<&'static str>,
@@ -1652,6 +1690,7 @@ impl SettingsView {
             retention,
             speaker_grouping,
             speaker_naming,
+            failed_language_add: None,
             setting_notices: std::collections::BTreeMap::new(),
             localized_notices: BTreeMap::new(),
             saving: std::collections::BTreeSet::new(),
@@ -3230,6 +3269,7 @@ impl SettingsView {
                     allow_unverified,
                     require_installed: true,
                     expected_search: expected_search.map(str::to_owned),
+                    preselect_asr_from: None,
                     from_pull: false,
                 },
                 cx,

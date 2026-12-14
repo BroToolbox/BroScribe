@@ -217,28 +217,27 @@ impl SettingsView {
         action: PreferredLanguageAction,
         cx: &mut Context<Self>,
     ) {
-        let mut preview = self.state.read(cx).config().clone();
-        if matches!(
-            crate::ui::preferred_languages::apply_preferred_language_action(&mut preview, &action),
-            Ok(false)
-        ) {
-            cx.notify();
+        let control = PREFERRED_LANGUAGES_CONTROL;
+        if !self.begin_save(control, cx) {
             return;
         }
-        self.try_apply_setting(
-            "preferred-languages",
-            move |config| {
-                crate::ui::preferred_languages::apply_preferred_language_action(config, &action)?;
-                Ok(())
-            },
-            cx,
-        );
+        let task = save_preferred_language(&self.state, action.clone(), cx);
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if let PreferredLanguageAction::Add(tag) = action {
+                    this.failed_language_add = result.is_err().then_some(tag);
+                }
+                this.finish_save_cause(control, result, cx);
+            });
+        })
+        .detach();
     }
 
     pub(super) fn render_your_languages(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let locale = i18n::locale(cx);
         let languages = self.state.read(cx).config().effective_preferred_languages();
-        let saving = self.saving.contains("preferred-languages");
+        let saving = self.saving.contains(PREFERRED_LANGUAGES_CONTROL);
         kit::stack()
             .items_stretch()
             .child(kit::field(
@@ -250,6 +249,7 @@ impl SettingsView {
                 )),
                 |label| {
                     PreferredLanguagesEditor::new("settings-your-languages", &languages, saving)
+                        .retry_add(self.failed_language_add.as_deref())
                         .aria_label(label)
                         .render(cx, |this, action, _, cx| {
                             this.apply_preferred_language_action(action, cx);
@@ -257,7 +257,7 @@ impl SettingsView {
                 },
                 cx,
             ))
-            .children(self.setting_notice("preferred-languages", cx))
+            .children(self.setting_notice(PREFERRED_LANGUAGES_CONTROL, cx))
     }
 
     fn render_text_size_shortcuts(&self, window: &Window, cx: &App) -> Div {
@@ -1245,6 +1245,72 @@ mod tests {
                 "keyboard focus must land on the Add language picker when one language remains"
             );
         });
+    }
+
+    #[gpui::test]
+    fn your_languages_reconciles_a_stale_removal_and_can_retry_a_failed_add(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut initial = Config::default();
+        initial.set_preferred_languages(["en", "fr"]).unwrap();
+        let (state, view, visual) = settings_root_window_with(
+            cx,
+            dir.path(),
+            initial,
+            agent_ready_cli(Arc::new(AtomicBool::new(true))),
+        );
+        let data = state.read_with(visual, |s, _| s.paths().data_dir.clone());
+        visual.simulate_resize(gpui::size(px(1280.), px(1400.)));
+        visual.update(|window, cx| {
+            view.update(cx, |v, cx| v.set_page(SettingsPage::General, window, cx))
+        });
+        visual.run_until_parked();
+        Config::update(&data, |c| c.set_preferred_languages(["fr"])).unwrap();
+        view.update(visual, |v, cx| {
+            v.apply_preferred_language_action(PreferredLanguageAction::Remove("fr".into()), cx)
+        });
+        visual.run_until_parked();
+        assert_eq!(
+            state.read_with(visual, |s, _| s.config().effective_preferred_languages()),
+            ["fr"]
+        );
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert!(
+                tree.nodes[tree.find("status-preferred-languages")]
+                    .name
+                    .contains("Keep at least one language.")
+            );
+        });
+
+        let path = Config::path(&data);
+        let saved = std::fs::read(&path).unwrap();
+        std::fs::write(&path, "[invalid").unwrap();
+        view.update(visual, |v, cx| {
+            v.apply_preferred_language_action(PreferredLanguageAction::Add("yue-Hant".into()), cx)
+        });
+        visual.run_until_parked();
+        std::fs::write(&path, saved).unwrap();
+        let retry = visual.update(|window, cx| {
+            crate::ui::a11y_tree::draw_and_read(window, cx);
+            gpui::base::test_support::snapshots(window)
+                .into_iter()
+                .find(|node| {
+                    node.path()
+                        .last()
+                        .is_some_and(|id| id.to_string() == "settings-your-languages-retry")
+                })
+                .expect("retry for failed language")
+                .bounds()
+                .center()
+        });
+        visual.simulate_click(retry, Default::default());
+        visual.run_until_parked();
+        assert_eq!(
+            Config::load(&data).unwrap().effective_preferred_languages(),
+            ["fr", "yue-Hant"]
+        );
     }
 
     #[gpui::test]
