@@ -347,6 +347,17 @@ pub(super) fn rename_sample_kept_checks(
     let Some(mut kept) = read_kept_or_warn(&lib, person) else {
         return Ok(false);
     };
+    if !rename_kept_keys(&mut kept, renames) {
+        return Ok(false);
+    }
+    if let Some(edit) = &mut tx.review_edit {
+        edit.person(&lib, person)?;
+    }
+    write_kept(tx, person, &kept)?;
+    Ok(true)
+}
+
+pub(super) fn rename_kept_keys(kept: &mut Kept, renames: &[(String, String)]) -> bool {
     let mut updated = Vec::new();
     for (old_id, new_id) in renames {
         if old_id == new_id {
@@ -367,16 +378,10 @@ pub(super) fn rename_sample_kept_checks(
         }
     }
     if updated.is_empty() {
-        return Ok(false);
+        return false;
     }
-    for (k, v) in updated {
-        kept.insert(k, v);
-    }
-    if let Some(edit) = &mut tx.review_edit {
-        edit.person(&lib, person)?;
-    }
-    write_kept(tx, person, &kept)?;
-    Ok(true)
+    kept.extend(updated);
+    true
 }
 
 fn parse_sample_key(key: &str) -> Option<(&str, &str)> {

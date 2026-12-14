@@ -7868,6 +7868,26 @@ mod follow_up_tests {
                 assert_eq!(sources.len(), 2, "{case}: merge creates sample for seg 1");
                 assert!(sources.contains(&Some(fp1.clone())));
                 assert!(sources.contains(&Some(fp2.clone())));
+                // This edit sees an already learned sample. Merge Undo withdraws
+                // it, and spelling Redo may run before or after it returns.
+                let mut spelling = correct_segment(&fx, &out.meeting_id, &model, 1);
+                for finish_first in [false, true] {
+                    spelling.replay(&fx.lib, false).unwrap();
+                    edit.replay(&fx.lib, false).unwrap();
+                    edit.replay(&fx.lib, true).unwrap();
+                    if finish_first {
+                        let _ = super::tests::run(&fx, &cache);
+                        assert!(line_sources().contains(&Some(fp1.clone())));
+                    }
+                    spelling.replay(&fx.lib, true).unwrap();
+                    let _ = super::tests::run(&fx, &cache);
+                    let updated = fx.lib.load_meeting(&out.meeting_id).unwrap();
+                    assert_eq!(updated.segments[1].text, "Updated spelling.");
+                    let corrected = ops::segment_fingerprint(&updated.segments[1]);
+                    assert!(line_sources().contains(&Some(corrected)));
+                    assert_eq!(line_sources().len(), 2);
+                }
+                spelling.replay(&fx.lib, false).unwrap();
             } else {
                 assert_eq!(
                     line_sources(),

@@ -737,28 +737,35 @@ pub(super) fn rekey_line_samples(
     for (person, pairs) in by_person {
         let mut prints = tx.library().load_voiceprints(&person)?;
         validate_voiceprints_owner(&person, &prints)?;
-        let mut touched = false;
-        let mut id_renames: Vec<(String, String)> = Vec::new();
-        for print in &mut prints.embeddings {
-            if print.source.meeting_id.as_ref() == Some(&meeting.id)
-                && let Some(line) = &mut print.source.line
-                && let Some((_, new_fp)) = pairs.iter().find(|(old_fp, _)| old_fp == line)
-            {
-                let old_id = print.id.clone();
-                *line = new_fp.clone();
-                let new_id = print.source.id_for(&person, &print.model, origin);
-                print.id.clone_from(&new_id);
-                if old_id != new_id {
-                    id_renames.push((old_id, new_id));
+        let rekey = |prints: &mut schema::Voiceprints| {
+            let mut id_renames: Vec<(String, String)> = Vec::new();
+            for print in &mut prints.embeddings {
+                if print.source.meeting_id.as_ref() == Some(&meeting.id)
+                    && let Some(line) = &mut print.source.line
+                    && let Some((_, new_fp)) = pairs.iter().find(|(old_fp, _)| old_fp == line)
+                {
+                    let old_id = print.id.clone();
+                    *line = new_fp.clone();
+                    let new_id = print.source.id_for(&person, &print.model, origin);
+                    print.id.clone_from(&new_id);
+                    if old_id != new_id {
+                        id_renames.push((old_id, new_id));
+                    }
                 }
-                touched = true;
             }
-        }
-        if touched {
-            let mut seen = BTreeSet::new();
-            prints.embeddings.retain(|vp| seen.insert(vp.id.clone()));
+            if !id_renames.is_empty() {
+                let mut seen = BTreeSet::new();
+                prints.embeddings.retain(|vp| seen.insert(vp.id.clone()));
+            }
+            id_renames
+        };
+        let id_renames = rekey(&mut prints);
+        if !id_renames.is_empty() {
             tx.save_voiceprints(&prints)?;
             identity_checks::rename_sample_kept_checks(tx, &person, &id_renames)?;
+            if let Some(capture) = &mut tx.review_edit {
+                capture.rekey_line_samples(&person, rekey);
+            }
         }
     }
     Ok(())

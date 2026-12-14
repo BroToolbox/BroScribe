@@ -912,6 +912,20 @@ impl ReviewCapture {
         Ok(())
     }
 
+    // A spelling change moves existing evidence to a new fingerprint. Replay
+    // does that on the current profile, so don't also record a removal and an
+    // insertion that would require the original sample to still exist.
+    pub(super) fn rekey_line_samples(
+        &mut self,
+        person: &PersonId,
+        rekey: impl FnOnce(&mut Voiceprints) -> Vec<(String, String)>,
+    ) {
+        if let Some(profile) = self.people.get_mut(person) {
+            let renames = rekey(&mut profile.prints);
+            identity_checks::rename_kept_keys(&mut profile.kept_checks, &renames);
+        }
+    }
+
     pub(super) fn exclusions(&mut self, lib: &Library) -> Result<()> {
         self.exclusions = Some(load_exclusions(lib)?);
         Ok(())
