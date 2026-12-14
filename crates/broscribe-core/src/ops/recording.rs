@@ -215,14 +215,16 @@ pub fn recording_job_in_use(
     }
 }
 
-/// Whether a job listed in the meeting's ledger may still read its
-/// recording (the holder state retention uses).
+/// Pending confirmations need the recording even before they reach the ledger.
 pub fn recording_in_use(
     lib: &Library,
     probe: &dyn ProcessProbe,
     meeting: &Meeting,
     now: DateTime<FixedOffset>,
 ) -> Result<bool> {
+    if !meeting.pending_confirmations.is_empty() {
+        return Ok(true);
+    }
     let Some(queue) = Queue::open_existing(lib.root())? else {
         return Ok(false);
     };

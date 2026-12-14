@@ -6967,6 +6967,102 @@ mod follow_up_tests {
         .expect("spelling edit produces Undo receipt")
     }
 
+    // One three-second transcript turn per tone, independent of fake ASR boundaries.
+    fn set_test_turns(m: &mut Meeting, labels: &[u32]) {
+        let base = m.segments[0].clone();
+        m.segments.clear();
+        m.speakers.clear();
+        for (i, label) in labels.iter().copied().enumerate() {
+            let id = SpeakerId::new(label).unwrap();
+            let start = i as f64 * 3.0;
+            let mut seg = base.clone();
+            seg.text = format!("Synthetic line {i}");
+            seg.id = i as u32;
+            seg.start = start;
+            seg.end = start + 3.0;
+            seg.speaker = Some(id);
+            seg.speech_overlap.clear();
+            seg.words.clear();
+            m.segments.push(seg);
+            if m.speaker(id).is_none() {
+                m.speakers.push(schema::Speaker::new(id, &base.track));
+            }
+            let sp = m.speaker_mut(id).unwrap();
+            sp.talk_s += 3.0;
+            sp.clean_speech.push([start, start + 3.0]);
+        }
+    }
+
+    #[test]
+    fn successive_merges_refresh_only_the_remaining_voice_unless_forgotten() {
+        use crate::import::{ImportOptions, import_file};
+        use broscribe_core::ops;
+        for forget in [false, true] {
+            let fx = Fixture::new();
+            let cache = fx._tmp.path().join("cache");
+            let model = fx.config.profile.speaker_embedding.clone();
+            let wav = fx.wav(
+                "successive.wav",
+                &[
+                    (Some(0), 3.0),
+                    (Some(1), 3.0),
+                    (Some(0), 3.0),
+                    (Some(2), 3.0),
+                    (Some(0), 3.0),
+                ],
+            );
+            let out = import_file(
+                &fx.env(),
+                &mut crate::testutil::models(),
+                &wav,
+                &ImportOptions::default(),
+            )
+            .unwrap();
+            let person = schema::Person::new(fx.lib.new_person_id(), "Synthetic Ana");
+            let first = SpeakerId::new(1).unwrap();
+            ops::with_index(&fx.lib, |tx, idx| {
+                tx.save_person(&person)?;
+                idx.upsert_person(tx, &person)?;
+                let mut m = tx.load_meeting(&out.meeting_id)?;
+                set_test_turns(&mut m, &[1, 2, 1, 3, 1]);
+                let sp = m.speaker_mut(first).unwrap();
+                sp.assignment = Assignment::Confirmed;
+                sp.person_id = Some(person.id.clone());
+                let mut centroid = schema::Centroid::new(&model, &[0.6, 0.8], 3);
+                centroid.ranges = vec![[0.0, 3.0], [6.0, 9.0], [12.0, 15.0]];
+                sp.centroid = Some(centroid);
+                tx.save_meeting(&m)?;
+                idx.upsert_meeting(tx, &m)
+            })
+            .unwrap();
+            for segment in [0, 2] {
+                ops::with_index(&fx.lib, |tx, idx| {
+                    if segment == 2 && forget {
+                        ops::forget_voice(tx, idx, person.id.as_str())?;
+                    }
+                    let m = tx.load_meeting(&out.meeting_id)?;
+                    let spec = ops::plan_line_merge(&m, &[segment], ops::MergeKeep::Second)?;
+                    ops::merge_transcript_lines(tx, idx, &m.id, &spec, &model)
+                })
+                .unwrap();
+            }
+            let _ = super::tests::run(&fx, &cache);
+            let m = fx.lib.load_meeting(&out.meeting_id).unwrap();
+            let restored = m.speaker(first).unwrap().centroid.as_ref();
+            let learned = fx.lib.load_voiceprints(&person.id).unwrap();
+            if forget {
+                assert!(restored.is_none() && learned.embeddings.is_empty());
+            } else {
+                assert_eq!(
+                    restored.expect("refresh the remaining turn").ranges,
+                    [[12.0, 15.0]]
+                );
+                assert!(!learned.embeddings.is_empty());
+                assert!(learned.embeddings.iter().all(|vp| vp.source.start >= 12.0));
+            }
+        }
+    }
+
     #[test]
     fn independent_merge_keeps_queued_speaker_and_centroid_work() {
         use crate::import::{ImportOptions, import_file};
@@ -6998,28 +7094,8 @@ mod follow_up_tests {
                 .write(|tx| {
                     tx.save_person(&person)?;
                     let mut meeting = tx.load_meeting(&out.meeting_id)?;
-                    // Give each synthetic tone one unambiguous transcript line.
-                    let base = meeting.segments[0].clone();
                     let centroid = meeting.speaker(first).unwrap().centroid.clone();
-                    meeting.segments.clear();
-                    meeting.speakers.clear();
-                    for i in 0..4 {
-                        let id = SpeakerId::new(i + 1).unwrap();
-                        let start = f64::from(i) * 3.0;
-                        let mut segment = base.clone();
-                        segment.id = i;
-                        segment.speaker = Some(id);
-                        segment.start = start;
-                        segment.end = start + 3.0;
-                        segment.text = format!("Synthetic line {i}");
-                        segment.words.clear();
-                        segment.speech_overlap.clear();
-                        meeting.segments.push(segment);
-                        let mut speaker = schema::Speaker::new(id, &base.track);
-                        speaker.talk_s = 3.0;
-                        speaker.clean_speech = vec![[start, start + 3.0]];
-                        meeting.speakers.push(speaker);
-                    }
+                    set_test_turns(&mut meeting, &[1, 2, 3, 4]);
                     let speaker = meeting.speaker_mut(first).unwrap();
                     speaker.assignment = Assignment::Confirmed;
                     speaker.person_id = Some(person.id.clone());

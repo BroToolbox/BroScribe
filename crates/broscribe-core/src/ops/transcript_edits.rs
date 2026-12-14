@@ -2404,12 +2404,43 @@ pub fn merge_transcript_lines(
 
     let live_change = live_speaker::line_evidence_changed(tx, &mut meeting)?;
     let revision = TranscriptRevision::capture(&meeting)?;
+    // A prior merge may already have cleared the centroid. Moving another
+    // turn invalidates that queued refresh. Renew it for the remaining audio
+    // only if the speaker still has consent, before withdrawing any samples.
+    let mut reconfirm_speakers = BTreeSet::new();
+    for &id in &candidate_speakers {
+        let Some(sp) = meeting.speaker(id) else {
+            continue;
+        };
+        let Some(previous) = before_meeting.speaker(id) else {
+            continue;
+        };
+        if sp.centroid.is_some()
+            || !meeting
+                .segments
+                .iter()
+                .any(|s| s.speaker == Some(id) && s.speech_overlap.is_empty())
+            || speaker_voice_is_forgotten(
+                &lib,
+                &before_meeting,
+                previous,
+                previous.centroid.is_some(),
+            )?
+        {
+            continue;
+        }
+        speakers_to_reembed.insert(id);
+        if sp.assignment == Assignment::Confirmed
+            && let Some(pid) = sp.named_person()
+        {
+            reconfirm_speakers.insert((id, pid.clone()));
+        }
+    }
     let mut voiceprints_withdrawn = live_change.voiceprints_withdrawn
         + withdraw_line_samples(tx, &before_utterance_people, &meeting, Some(&revision))?;
 
     // Withdraw speaker samples that lose their audio or conflict with its new line name.
     let conflicts = merge_line_conflicts(&before_meeting, &meeting);
-    let mut reconfirm_speakers: BTreeSet<(SpeakerId, PersonId)> = BTreeSet::new();
     for &sp_id in candidate_speakers
         .iter()
         .filter(|_| !reassigned.is_empty())
@@ -5762,8 +5793,29 @@ mod tests {
             let mut merged = tx.load_meeting(&meeting.id)?;
             assert_eq!(merged.segments[2].speaker, Some(sid(1)));
             assert_eq!(merged.pending_confirmations.len(), 1);
+            struct Idle;
+            impl crate::process::ProcessProbe for Idle {
+                fn is_alive(&self, _: u32) -> bool {
+                    false
+                }
+                fn current_pid(&self) -> u32 {
+                    1
+                }
+            }
+            assert!(super::super::recording_in_use(
+                &lib,
+                &Idle,
+                &merged,
+                schema::now()
+            )?);
             queue::dispatch_confirmations(tx, &mut merged)?;
             assert!(merged.pending_confirmations.is_empty());
+            assert!(super::super::recording_in_use(
+                &lib,
+                &Idle,
+                &merged,
+                schema::now()
+            )?);
             Ok(())
         })
         .unwrap();
