@@ -37,7 +37,7 @@
   "speech.later": "If you come back later, recording works while transcripts wait for the model. A download keeps going after you close this window.",
   "speech.language_title": "Which languages do you speak?",
   "speech.language": "Your languages",
-  "speech.language_note": "In order of use. They score speech models, appear first in language pickers, and pick the reading text in Your voice. Kept in Settings › General.",
+  "speech.language_note": "In order of use. They score speech models, appear first in language pickers, and pick the reading text in Your voice unless a meeting language is set. Kept in Settings › General.",
   "speech.ready": "All models in use are downloaded.",
   "speech.advance": "Download and continue",
   "speech.continue": "Continue",

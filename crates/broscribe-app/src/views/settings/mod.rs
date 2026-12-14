@@ -4148,7 +4148,8 @@ pub(crate) fn speech_model_choices<V: 'static>(
         kit::stack().w_full().min_w_0().items_start(),
         id,
         i18n::t(Key::SpeechModel, cx),
-    );
+    )
+    .always_radios();
     let candidates: Vec<&ModelRow> = list
         .rows
         .iter()
@@ -4236,22 +4237,11 @@ pub(crate) fn speech_model_choices<V: 'static>(
                 cx,
             ));
         }
-        let for_text = (!badge_langs.is_empty()).then(|| {
-            let key = if badge_langs.len() == 1 {
-                Key::SpeechModelsForYourLanguage
-            } else {
-                Key::SpeechModelsForYourLanguages
-            };
-            i18n::t(key, cx)
-        });
-        let fit_score_text = avg_fit.map(|score| {
-            let formatted = speech_models::format_score_in(locale, score);
-            (
-                score,
-                i18n::fmt(Key::SpeechModelsScoreOfFive, &[("score", &formatted)], cx),
-            )
-        });
-        if let (Some(for_label), Some((_, score_text))) = (for_text, &fit_score_text) {
+        let for_text = (!badge_langs.is_empty())
+            .then(|| speech_models::for_your_languages_label(badge_langs.len(), cx));
+        let fit_score_display =
+            avg_fit.map(|score| speech_models::fit_score_display(score, locale, cx));
+        if let (Some(for_label), Some((score_text, _))) = (for_text, &fit_score_display) {
             a11y_parts.push(format!("{for_label} {score_text}"));
         } else if let Some(for_label) = for_text
             && !lang_badges.is_empty()
@@ -4303,14 +4293,7 @@ pub(crate) fn speech_model_choices<V: 'static>(
                             .child(for_label),
                     );
                 }
-                if let Some((score, score_text)) = fit_score_text {
-                    let color = if score >= 4.0 {
-                        cx.theme().success
-                    } else if score >= 2.5 {
-                        cx.theme().foreground
-                    } else {
-                        cx.theme().warning
-                    };
+                if let Some((score_text, color)) = fit_score_display {
                     meter_row = meter_row.child(
                         div()
                             .text_role(TextRole::Caption)

@@ -143,6 +143,34 @@ pub(super) fn compact_five_bar_visual(label: &str, value: u8, cx: &App) -> Div {
         )
 }
 
+/// Localized "For your language" / "For your languages" heading label.
+pub(super) fn for_your_languages_label(count: usize, cx: &App) -> &'static str {
+    let key = if count == 1 {
+        Key::SpeechModelsForYourLanguage
+    } else {
+        Key::SpeechModelsForYourLanguages
+    };
+    i18n::t(key, cx)
+}
+
+/// Localized average fit-score text (`N.N of 5`) and semantic theme color.
+pub(super) fn fit_score_display(
+    score: f32,
+    locale: i18n::Locale,
+    cx: &App,
+) -> (String, gpui::Hsla) {
+    let formatted = format_score_in(locale, score);
+    let text = i18n::fmt(Key::SpeechModelsScoreOfFive, &[("score", &formatted)], cx);
+    let color = if score >= 4.0 {
+        cx.theme().success
+    } else if score >= 2.5 {
+        cx.theme().foreground
+    } else {
+        cx.theme().warning
+    };
+    (text, color)
+}
+
 /// Localized badge text and tone for one language on a speech model row.
 pub(super) fn language_score_badge_parts(
     row: &ModelRow,
@@ -1173,11 +1201,6 @@ impl SettingsView {
         // Per-language fit row (rendered whenever langs is non-empty, even if all unmeasured)
         let dedup_langs = crate::model_catalog::dedup_normalized_langs(langs);
         let lang_fit_row = (!dedup_langs.is_empty()).then(|| {
-            let for_key = if dedup_langs.len() == 1 {
-                Key::SpeechModelsForYourLanguage
-            } else {
-                Key::SpeechModelsForYourLanguages
-            };
             let mut fit_row = div()
                 .w_full()
                 .min_w_0()
@@ -1190,20 +1213,11 @@ impl SettingsView {
                 .gap_2()
                 .child(muted(
                     format!("speech-card-{key}-for-lang"),
-                    i18n::t(for_key, cx),
+                    for_your_languages_label(dedup_langs.len(), cx),
                     cx,
                 ));
             if let Some(score) = avg_fit {
-                let formatted = format_score_in(locale, score);
-                let score_text =
-                    i18n::fmt(Key::SpeechModelsScoreOfFive, &[("score", &formatted)], cx);
-                let color = if score >= 4.0 {
-                    cx.theme().success
-                } else if score >= 2.5 {
-                    cx.theme().foreground
-                } else {
-                    cx.theme().warning
-                };
+                let (score_text, color) = fit_score_display(score, locale, cx);
                 fit_row = fit_row.child(
                     text_line(format!("speech-card-{key}-score"), Role::Label, score_text)
                         .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -2662,6 +2676,37 @@ mod tests {
             view.read_with(vcx, |v, _| v.picked.clone()).as_deref(),
             Some("low-fit")
         );
+
+        // Adding enough custom ASR models to reach 6+ options must keep rich
+        // radio cards instead of degrading to ChoiceGroup's plain dropdown picker.
+        view.update(vcx, |v, cx| {
+            let template = v.list.rows[0].clone();
+            for extra in 1..=3 {
+                let mut row = template.clone();
+                row.id = format!("extra-asr-{extra}");
+                row.display_name = Some(format!("Extra ASR {extra}"));
+                row.languages = vec!["en".into()];
+                row.language_scores = BTreeMap::from([("en".into(), 3)]);
+                row.accuracy = None;
+                row.speed = None;
+                row.state = "not_installed".into();
+                v.list.rows.push(row);
+            }
+            cx.notify();
+        });
+        vcx.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            let parakeet = &tree.nodes[tree.find("speech-model-parakeet")];
+            assert_eq!(parakeet.role, "RadioButton");
+            assert!(parakeet.name.contains("Best for you"), "{}", parakeet.name);
+            let extra3 = &tree.nodes[tree.find("speech-model-extra-asr-3")];
+            assert_eq!(extra3.role, "RadioButton");
+            assert!(
+                extra3.name.contains("PT not supported"),
+                "6th ASR model must retain per-language score details: {}",
+                extra3.name
+            );
+        });
     }
 
     #[gpui::test]

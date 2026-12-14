@@ -37,7 +37,7 @@
   "speech.later": "Vous pouvez déjà enregistrer. La transcription attendra le modèle. Le téléchargement continue si vous fermez cette fenêtre.",
   "speech.language_title": "Quelles langues parlez-vous\u00a0?",
   "speech.language": "Vos langues",
-  "speech.language_note": "Par ordre d’usage. Elles notent les modèles vocaux, apparaissent en premier dans les sélecteurs de langue et choisissent le texte à lire dans Votre voix. Conservées dans Réglages › Général.",
+  "speech.language_note": "Par ordre d’usage. Elles notent les modèles vocaux, apparaissent en premier dans les sélecteurs de langue et choisissent le texte à lire dans Votre voix sauf si une langue des réunions est définie. Conservées dans Réglages › Général.",
   "speech.ready": "Tous les modèles utilisés sont téléchargés.",
   "speech.advance": "Télécharger et continuer",
   "speech.continue": "Continuer",

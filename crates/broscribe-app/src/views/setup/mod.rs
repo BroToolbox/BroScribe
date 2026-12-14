@@ -2500,7 +2500,9 @@ pub struct SetupAssistant {
     // 1 Languages
     preferred_languages_saving: bool,
     speech_model_manually_chosen: bool,
-    auto_preselected_asrs: BTreeSet<String>,
+    last_observed_asr: String,
+    pending_auto_preselect_asr: Option<String>,
+    auto_preselected_asr: Option<String>,
     last_auto_preselect_attempt: Option<(Vec<String>, String)>,
     last_effective_passage_lang: Option<String>,
     progress_error: Option<String>,
@@ -2621,6 +2623,7 @@ impl SetupAssistant {
         cx: &mut Context<Self>,
     ) -> Self {
         let config = state.read(cx).config().clone();
+        let initial_asr = config.profile.asr.clone();
         let initial_passage_lang = effective_default_passage_language(&config);
         let name = cx.new(|cx| {
             InputState::new(window, cx)
@@ -2649,8 +2652,14 @@ impl SetupAssistant {
         let downloads = state.read(cx).model_downloads().clone();
         let model_catalog = state.read(cx).model_catalog().clone();
         let mut subscriptions = vec![
-            cx.observe(&downloads, |_, _, cx| cx.notify()),
+            cx.observe(&downloads, |this, _, cx| {
+                this.sync_passage_language_from_config(cx);
+                this.maybe_preselect_best_speech_model(cx);
+                cx.notify();
+            }),
             cx.observe(&model_catalog, |this, _, cx| {
+                this.observe_asr_change(cx);
+                this.sync_passage_language_from_config(cx);
                 this.maybe_preselect_best_speech_model(cx);
                 cx.notify();
             }),
@@ -2662,6 +2671,7 @@ impl SetupAssistant {
                 }
             }),
             cx.observe(&state, |this, _, cx| {
+                this.observe_asr_change(cx);
                 this.sync_passage_language_from_config(cx);
                 this.maybe_preselect_best_speech_model(cx);
                 cx.notify();
@@ -2835,7 +2845,9 @@ impl SetupAssistant {
             system_settings: Arc::new(NativePlatform::system_settings()),
             preferred_languages_saving: false,
             speech_model_manually_chosen: false,
-            auto_preselected_asrs: BTreeSet::new(),
+            last_observed_asr: initial_asr,
+            pending_auto_preselect_asr: None,
+            auto_preselected_asr: None,
             last_auto_preselect_attempt: None,
             last_effective_passage_lang: initial_passage_lang,
             progress_error: None,
@@ -3011,6 +3023,7 @@ impl SetupAssistant {
                 self.load_devices(cx);
                 self.ensure_models_loaded(cx);
                 self.load_me_exists(cx);
+                self.sync_passage_language_from_config(cx);
                 if self.passage.is_none() {
                     self.load_passage(cx);
                 }
@@ -3348,12 +3361,12 @@ impl SetupAssistant {
             };
             let saved = cx.update(|cx| {
                 let data_dir = state.read(cx).paths().data_dir.clone();
-                update_config(
+                super::settings::try_update_config(
                     &state,
                     move |c| {
                         if c.preferred_languages().is_empty() {
                             let effective = c.effective_preferred_languages();
-                            let _ = c.set_preferred_languages(effective);
+                            c.set_preferred_languages(effective)?;
                         }
                         mark_setup_completed(c, Step::Languages.id());
                         if let Some(expected_fp) = ready_fingerprint.as_deref()
@@ -3362,6 +3375,7 @@ impl SetupAssistant {
                         {
                             mark_setup_completed(c, Step::Models.id());
                         }
+                        Ok(())
                     },
                     cx,
                 )
@@ -4214,7 +4228,9 @@ impl SetupAssistant {
     /// Stops the current capture and discards it.
     pub fn cancel_capture(&mut self, cx: &mut Context<Self>) {
         self.capture_generation += 1;
-        if self.discard_capture(cx) {
+        let discarded = self.discard_capture(cx);
+        self.sync_passage_language_from_config(cx);
+        if discarded {
             cx.notify();
         }
     }
@@ -4348,7 +4364,28 @@ impl SetupAssistant {
     fn choose_speech_model(&mut self, model_id: String, cx: &mut Context<Self>) {
         if self.start_speech_model_use(model_id, cx) {
             self.speech_model_manually_chosen = true;
-            self.auto_preselected_asrs.clear();
+            self.pending_auto_preselect_asr = None;
+            self.auto_preselected_asr = None;
+        }
+    }
+
+    fn observe_asr_change(&mut self, cx: &App) {
+        let state = self.state.read(cx);
+        let current = &state.config().profile.asr;
+        if current != &self.last_observed_asr {
+            if self.pending_auto_preselect_asr.as_deref() == Some(current.as_str()) {
+                self.pending_auto_preselect_asr = None;
+                self.auto_preselected_asr = Some(current.clone());
+            } else {
+                self.speech_model_manually_chosen = true;
+                self.pending_auto_preselect_asr = None;
+                self.auto_preselected_asr = None;
+            }
+            self.last_observed_asr = current.clone();
+        } else if self.pending_auto_preselect_asr.is_some()
+            && !state.model_catalog().read(cx).has_action_in_flight()
+        {
+            self.pending_auto_preselect_asr = None;
         }
     }
 
@@ -4382,8 +4419,10 @@ impl SetupAssistant {
     }
 
     fn maybe_preselect_best_speech_model(&mut self, cx: &mut Context<Self>) {
+        self.observe_asr_change(cx);
         if !matches!(self.step, Step::Languages | Step::Models)
             || self.speech_model_manually_chosen
+            || self.pending_auto_preselect_asr.is_some()
             || self.busy
             || self.advancing
             || self.preferred_languages_saving
@@ -4392,17 +4431,21 @@ impl SetupAssistant {
         }
         let state = self.state.read(cx);
         let config = state.config();
-        if Step::Models.completed(config) || Step::Languages.completed(config) {
+        let speech_step_done = config.setup.completed_steps.iter().any(|step| {
+            step == Step::Languages.id() || step == Step::Models.id() || step == ASSISTANT_DONE
+        });
+        if speech_step_done {
             return;
         }
         let default_asr = broscribe_core::config::Profile::default().asr;
         if config.profile.asr != default_asr
-            && !self.auto_preselected_asrs.contains(&config.profile.asr)
+            && self.auto_preselected_asr.as_deref() != Some(config.profile.asr.as_str())
         {
             return;
         }
         let catalog = state.model_catalog().read(cx);
         if catalog.is_busy(cx)
+            || catalog.asr_test_running()
             || catalog.error().is_some()
             || !catalog.loaded()
             || !catalog.list_matches_profile(&config.profile)
@@ -4438,7 +4481,7 @@ impl SetupAssistant {
         }
         if self.start_speech_model_use(recommended_id.clone(), cx) {
             self.last_auto_preselect_attempt = Some(key);
-            self.auto_preselected_asrs.insert(recommended_id);
+            self.pending_auto_preselect_asr = Some(recommended_id);
         }
     }
 
@@ -4638,7 +4681,16 @@ impl SetupAssistant {
             self.last_effective_passage_lang = next;
             return;
         }
-        if !self.can_change_passage_language(cx) {
+        let blocked = if self.step == Step::Voice {
+            !self.can_change_passage_language(cx)
+        } else {
+            self.capture.is_some()
+                || self.passage_clip.is_some()
+                || self.confirmation_clip.is_some()
+                || self.reading_check.is_some()
+                || self.voice_job.is_some()
+        };
+        if blocked {
             return;
         }
         self.last_effective_passage_lang = next;
@@ -8927,7 +8979,7 @@ mod tests {
                 assert_eq!(*role, Role::Label);
                 assert_eq!(
                     help,
-                    "In order of use. They score speech models, appear first in language pickers, and pick the reading text in Your voice. Kept in Settings › General."
+                    "In order of use. They score speech models, appear first in language pickers, and pick the reading text in Your voice unless a meeting language is set. Kept in Settings › General."
                 );
                 assert!(named.iter().all(|(id, ..)| id != "setup-message"));
             })
@@ -13199,14 +13251,14 @@ mod tests {
             );
         }
 
-        // Case B: completed `languages` step must never re-run auto-preselect.
-        {
+        // Case B: completed `languages`, `models` alone, or `assistant` done must never re-run auto-preselect.
+        for completed_step in ["languages", "models", ASSISTANT_DONE] {
             let dir = tempfile::tempdir().unwrap();
             let log = dir.path().join("args.log");
             let log_for_fake = log.clone();
             let catalog_payload = catalog_json.clone();
             let mut initial = Config::default();
-            initial.setup.completed_steps = vec!["languages".into()];
+            initial.setup.completed_steps = vec![completed_step.into()];
             initial.set_preferred_languages(["en", "ja"]).unwrap();
             let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
             initial.save(&paths.data_dir).unwrap();
@@ -13228,7 +13280,10 @@ mod tests {
             });
             cx.run_until_parked();
             let recorded = std::fs::read_to_string(&log).unwrap_or_default();
-            assert!(!recorded.contains("models use"), "{recorded}");
+            assert!(
+                !recorded.contains("models use"),
+                "completed_step={completed_step}: {recorded}"
+            );
             assert_eq!(
                 window
                     .read_with(cx, |v, cx| v.state.read(cx).config().profile.asr.clone())
@@ -13242,7 +13297,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let log = dir.path().join("args.log");
             let log_for_fake = log.clone();
-            let catalog_payload = catalog_json;
+            let catalog_payload = catalog_json.clone();
             let state = state_with_fake_cli(cx, dir.path(), move |req, _| {
                 append_line(&log_for_fake, &req.joined());
                 Ok(catalog_payload.clone())
@@ -13274,6 +13329,141 @@ mod tests {
                     );
                 })
                 .unwrap();
+            cx.run_until_parked();
+            let recorded = std::fs::read_to_string(&log).unwrap_or_default();
+            assert!(!recorded.contains("models use"), "{recorded}");
+            assert_eq!(
+                state.read_with(cx, |s, _| s.config().profile.asr.clone()),
+                "parakeet-tdt-0.6b-v3"
+            );
+        }
+
+        // Case D: external ASR switch (e.g. Settings/CLI switching back to default ASR)
+        // relinquishes auto-preselect and is never reverted.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let data = resolve_paths(&FakePaths::new(dir.path())).unwrap().data_dir;
+            let data_for_fake = data.clone();
+            let log = dir.path().join("args.log");
+            let log_for_fake = log.clone();
+            let state = state_with_fake_cli(cx, dir.path(), move |req, _| {
+                append_line(&log_for_fake, &req.joined());
+                if req.args.first().and_then(|s| s.to_str()) == Some("models")
+                    && req.args.get(1).and_then(|s| s.to_str()) == Some("use")
+                {
+                    let id = req
+                        .args
+                        .get(3)
+                        .and_then(|s| s.to_str())
+                        .unwrap_or_default()
+                        .to_owned();
+                    Config::update(&data_for_fake, |c| {
+                        c.profile.asr = id.clone();
+                        Ok(())
+                    })
+                    .unwrap();
+                    return Ok(serde_json::json!({"ok": true}));
+                }
+                Ok(catalog_json.clone())
+            });
+            cx.update(gpui::init);
+            let window = cx.add_window(|window, cx| {
+                let mut view = SetupAssistant::new(state.clone(), fake_deps(), window, cx);
+                view.go_to(Step::Models, cx);
+                view
+            });
+            cx.run_until_parked();
+            window
+                .update(cx, |this, _, cx| {
+                    this.apply_preferred_language_action(
+                        PreferredLanguageAction::Add("ja".into()),
+                        cx,
+                    );
+                })
+                .unwrap();
+            cx.run_until_parked();
+            assert_eq!(
+                state.read_with(cx, |s, _| s.config().profile.asr.clone()),
+                "whisper-large-v3"
+            );
+
+            // Simulate Settings/CLI switching back to the default ASR while Setup is open.
+            std::fs::write(&log, "").unwrap();
+            Config::update(&data, |c| {
+                c.profile.asr = "parakeet-tdt-0.6b-v3".into();
+                Ok(())
+            })
+            .unwrap();
+            let reloaded = Config::load(&data).unwrap();
+            state.update(cx, |s, cx| s.set_config(reloaded, cx));
+            cx.run_until_parked();
+            let recorded = std::fs::read_to_string(&log).unwrap_or_default();
+            assert!(
+                !recorded.contains("models use"),
+                "external switch back to default ASR must not be reverted: {recorded}"
+            );
+            assert_eq!(
+                state.read_with(cx, |s, _| s.config().profile.asr.clone()),
+                "parakeet-tdt-0.6b-v3"
+            );
+        }
+
+        // Case E: unverified-license top `Best for you` model is never auto-preselected.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let log = dir.path().join("args.log");
+            let log_for_fake = log.clone();
+            let unverified_catalog = serde_json::json!({
+                "models": [
+                    {
+                        "id": "parakeet-tdt-0.6b-v3",
+                        "display_name": "Parakeet TDT v3",
+                        "roles": ["asr"],
+                        "languages": ["en"],
+                        "language_scores": {"en": 5, "ja": 0},
+                        "accuracy": 4,
+                        "speed": 5,
+                        "bytes": 487_000_000,
+                        "license_verified": true,
+                        "platform_supported": true,
+                        "state": "not_installed"
+                    },
+                    {
+                        "id": "custom-unverified-ja",
+                        "display_name": "Custom Unverified",
+                        "roles": ["asr"],
+                        "languages": ["*"],
+                        "language_scores": {"en": 5, "ja": 5},
+                        "accuracy": 5,
+                        "speed": 4,
+                        "bytes": 500_000_000,
+                        "license_verified": false,
+                        "platform_supported": true,
+                        "state": "not_installed"
+                    }
+                ],
+                "profiles": [{"id": "default", "asr": "parakeet-tdt-0.6b-v3", "active": true}]
+            });
+            let mut initial = Config::default();
+            initial.set_preferred_languages(["en", "ja"]).unwrap();
+            let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+            initial.save(&paths.data_dir).unwrap();
+            let library = Library::open(dir.path().join("lib")).unwrap();
+            let state = cx.new(|cx| {
+                AppState::new(
+                    crate::test_support::app_init_fake(paths, initial, library, move |req, _| {
+                        append_line(&log_for_fake, &req.joined());
+                        Ok(unverified_catalog.clone())
+                    }),
+                    cx,
+                )
+            });
+            cx.update(gpui::init);
+            let _window = cx.add_window(|window, cx| {
+                let mut view = SetupAssistant::new(state.clone(), fake_deps(), window, cx);
+                view.go_to(Step::Models, cx);
+                view
+            });
             cx.run_until_parked();
             let recorded = std::fs::read_to_string(&log).unwrap_or_default();
             assert!(!recorded.contains("models use"), "{recorded}");
@@ -13370,7 +13560,8 @@ mod tests {
             })
             .unwrap();
 
-        // When clearing manual choice and starting capture, config changes must NOT interrupt capture.
+        // When clearing manual choice and starting capture, config changes must NOT interrupt capture;
+        // once capture is cancelled, deferred sync catches up to the new language.
         Config::update(&data, |c| {
             c.set_preferred_languages(["fr", "en"]).map(|_| ())
         })
@@ -13385,12 +13576,28 @@ mod tests {
                 assert!(!this.can_change_passage_language(cx));
                 let reloaded = Config::load(&data).unwrap();
                 this.state.update(cx, |s, cx| s.set_config(reloaded, cx));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |this, _, cx| {
+                assert!(this.capture.is_some());
                 assert_eq!(
                     this.passage.as_ref().unwrap().as_ref().unwrap().lang,
                     "pt-BR",
                     "active capture must fence automatic passage invalidation"
                 );
                 this.cancel_capture(cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |this, _, _| {
+                assert_eq!(
+                    this.passage.as_ref().unwrap().as_ref().unwrap().lang,
+                    "fr",
+                    "cancelling capture must reconcile the deferred passage language"
+                );
             })
             .unwrap();
     }
@@ -13503,6 +13710,7 @@ mod tests {
         for (locale, expected_title, expected_best) in [
             (Locale::EnUs, "Your languages", "Best for you"),
             (Locale::FrFr, "Vos langues", "Le meilleur pour vous"),
+            (Locale::PtBr, "Seus idiomas", "Melhor para você"),
         ] {
             for theme in [ThemeChoice::Light, ThemeChoice::Dark] {
                 for size in [ReadingSize::Standard, ReadingSize::Largest] {
@@ -13538,9 +13746,10 @@ mod tests {
                         let body = visual.debug_bounds("setup-step-body").unwrap();
                         let footer = visual.debug_bounds("setup-footer").unwrap();
                         let chips = visual.debug_bounds("setup-your-languages-chips").unwrap();
-                        let choices = visual.update(|window, _| {
-                            gpui::base::test_support::snapshots(window)
-                                .into_iter()
+                        let (choices, radio_bounds) = visual.update(|window, _| {
+                            let snaps = gpui::base::test_support::snapshots(window);
+                            let group = snaps
+                                .iter()
                                 .find(|node| {
                                     node.role() == Some(Role::RadioGroup)
                                         && node.path().last().is_some_and(|part| {
@@ -13548,8 +13757,25 @@ mod tests {
                                         })
                                 })
                                 .expect("setup-profile-choices RadioGroup")
-                                .bounds()
+                                .bounds();
+                            let radios: Vec<_> = snaps
+                                .iter()
+                                .filter(|node| {
+                                    node.path().last().is_some_and(|part| {
+                                        part.to_string().starts_with("speech-model-")
+                                    })
+                                })
+                                .map(|node| node.bounds())
+                                .collect();
+                            (group, radios)
                         });
+                        assert_eq!(radio_bounds.len(), 2);
+                        for radio in radio_bounds {
+                            assert!(
+                                radio.left() >= body.left() && radio.right() <= body.right(),
+                                "{locale:?}/{theme:?}/{size:?}/{width:?}: radio {radio:?} overflow {body:?}"
+                            );
+                        }
                         assert!(
                             chips.left() >= body.left() && chips.right() <= body.right(),
                             "{locale:?}/{theme:?}/{size:?}/{width:?}: chips {chips:?} overflow {body:?}"

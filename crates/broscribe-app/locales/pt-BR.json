@@ -37,7 +37,7 @@
   "speech.later": "Você já pode gravar. As transcrições aguardam o modelo. O download continua mesmo se você fechar esta janela.",
   "speech.language_title": "Quais idiomas você fala?",
   "speech.language": "Seus idiomas",
-  "speech.language_note": "Em ordem de uso. Eles avaliam os modelos de fala, aparecem primeiro nos seletores de idioma e escolhem o texto de leitura em Sua voz. Ficam em Configurações › Geral.",
+  "speech.language_note": "Em ordem de uso. Eles avaliam os modelos de fala, aparecem primeiro nos seletores de idioma e escolhem o texto de leitura em Sua voz quando nenhum idioma de reunião está definido. Ficam em Configurações › Geral.",
   "speech.ready": "Todos os modelos em uso foram baixados.",
   "speech.advance": "Baixar e continuar",
   "speech.continue": "Continuar",

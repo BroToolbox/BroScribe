@@ -284,6 +284,7 @@ pub(crate) struct ChoiceGroup {
     options: Vec<ChoiceOption>,
     fit_options: bool,
     segmented: bool,
+    always_radios: bool,
 }
 
 impl ChoiceGroup {
@@ -304,6 +305,7 @@ impl ChoiceGroup {
             options: Vec::new(),
             fit_options: false,
             segmented: false,
+            always_radios: false,
         }
     }
 
@@ -320,6 +322,13 @@ impl ChoiceGroup {
         self
     }
 
+    /// Always render options as radios even when there are more than five,
+    /// preserving rich details, trailing badges, accessibility labels, and dimming.
+    pub(crate) fn always_radios(mut self) -> Self {
+        self.always_radios = true;
+        self
+    }
+
     pub(crate) fn option(mut self, option: ChoiceOption) -> Self {
         self.options.push(option);
         self
@@ -328,7 +337,7 @@ impl ChoiceGroup {
 
 impl RenderOnce for ChoiceGroup {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        if self.options.len() > 5 {
+        if !self.always_radios && self.options.len() > 5 {
             return self.long_list().into_any_element();
         }
         let selected = self.options.iter().position(|option| option.checked);
