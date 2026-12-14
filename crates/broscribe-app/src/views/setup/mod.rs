@@ -727,6 +727,48 @@ impl ModelDownloads {
         true
     }
 
+    pub(crate) fn retry_linux_ocr(
+        &mut self,
+        state: Entity<AppState>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        use broscribe_platform::visual::{LINUX_OCR_MODEL_BYTES, LINUX_OCR_MODEL_ID};
+        if self.running()
+            || self.saving_completion
+            || state
+                .read(cx)
+                .model_catalog()
+                .read(cx)
+                .has_action_in_flight()
+        {
+            return false;
+        }
+        let model = {
+            let catalog = state.read(cx).model_catalog().read(cx);
+            catalog
+                .list()
+                .rows
+                .iter()
+                .find(|row| row.id == LINUX_OCR_MODEL_ID)
+                .map(|row| DownloadModel {
+                    id: row.id.clone(),
+                    name: catalog.list().model_name(&row.id),
+                    bytes: row.bytes,
+                    installed: row.installed(),
+                })
+                .unwrap_or_else(|| DownloadModel {
+                    id: LINUX_OCR_MODEL_ID.into(),
+                    name: "Ocrs Tile OCR (Linux)".into(),
+                    bytes: LINUX_OCR_MODEL_BYTES,
+                    installed: false,
+                })
+        };
+        if model.installed {
+            return false;
+        }
+        self.start(state, DownloadPurpose::LinuxOcr, vec![model], cx)
+    }
+
     fn start(
         &mut self,
         state: Entity<AppState>,
