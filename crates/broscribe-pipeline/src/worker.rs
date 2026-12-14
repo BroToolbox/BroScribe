@@ -58,7 +58,7 @@ use broscribe_core::process::ProcessProbe;
 use broscribe_core::publication::{RetentionTarget, TranscriptRevision};
 use broscribe_core::queue::{
     CONFIRM_KIND, ConfirmationRequest, IMPORT_KIND, Job, JobId, JobState, LeaseHandle,
-    MANIFEST_KIND, Next, PLAYBACK_KIND, Queue, REPROCESS_KIND, VECTORS_KIND,
+    MANIFEST_KIND, MergeVoiceFence, Next, PLAYBACK_KIND, Queue, REPROCESS_KIND, VECTORS_KIND,
 };
 use broscribe_core::retention::PLAYBACK_CACHE_DIR;
 use broscribe_core::schema::{
@@ -76,7 +76,7 @@ use crate::batch::{BatchSummary, MeetingFailure, job_batch_active, resume_batche
 #[cfg(test)]
 use crate::confirm::confirmation_samples;
 use crate::confirm::{
-    confirmation_samples_for, decode_confirmation_track, embed_confirmation_turns,
+    confirmation_samples_in, decode_confirmation_track, embed_confirmation_turns,
 };
 use crate::enrich::{ENRICH_KIND, QueuedRun};
 use crate::import::{
@@ -1680,6 +1680,7 @@ struct ConfirmationPublication {
     #[serde(default)]
     preserve_existing_samples: bool,
     forget_fence: Option<String>,
+    merge_voice_fence: Option<MergeVoiceFence>,
 }
 
 impl ConfirmationPublication {
@@ -1688,22 +1689,36 @@ impl ConfirmationPublication {
         lib: &Library,
         meeting: &Meeting,
         person: &PersonId,
+        speaker: SpeakerId,
     ) -> Result<bool> {
         if let Some(fence) = &self.forget_fence
             && broscribe_core::live_identity::forget_fence(lib, person.as_str())? != *fence
         {
             return Ok(false);
         }
-        self.matches_merge(meeting)
+        self.matches_merge(meeting, speaker)
     }
 
-    fn matches_merge(&self, meeting: &Meeting) -> Result<bool> {
+    fn matches_merge(&self, meeting: &Meeting, speaker: SpeakerId) -> Result<bool> {
+        if let Some(fence) = &self.merge_voice_fence {
+            return fence.matches(meeting, speaker);
+        }
         if self.preserve_existing_samples
             && let Some(revision) = &self.publication_revision
         {
             return revision.matches(meeting);
         }
         Ok(true)
+    }
+
+    fn matches_line_merge(&self, meeting: &Meeting, line: &UtterancePerson) -> Result<bool> {
+        let Some(fence) = &self.merge_voice_fence else {
+            return Ok(true);
+        };
+        let Some(speaker) = MergeVoiceFence::line_speaker(meeting, line) else {
+            return Ok(false);
+        };
+        fence.matches(meeting, speaker)
     }
 
     fn current_target(&self, meeting: &Meeting) -> Result<Option<RetentionTarget>> {
@@ -1766,12 +1781,11 @@ fn confirm_job(
     // a reanalysis that lands meanwhile shows as a different namespace.
     let meeting = env.lib.load_meeting(&inp.meeting_id)?;
     if !live.matches(&meeting, inp.speaker_id)
-        || !publication.still_authorized(env.lib, &meeting, &inp.person_id)?
+        || !publication.still_authorized(env.lib, &meeting, &inp.person_id, inp.speaker_id)?
     {
         lease.commit(env.lib, JobState::Done, |_, _| Ok(()))?;
         return Ok(("skipped: the recording-time name changed".into(), None));
     }
-    let namespace = meeting.speaker_namespace;
     emit(&WorkerEvent::job(
         WorkerEventKind::Progress,
         job,
@@ -1779,11 +1793,11 @@ fn confirm_job(
         Some("embedding the speaker's turns".into()),
     ));
     let embedder = provider.load_embedder(&inp.model)?;
-    let samples = confirmation_samples_for(
+    let samples = confirmation_samples_in(
         env.lib,
         env.decoders,
         embedder.as_ref(),
-        &inp.meeting_id,
+        &meeting,
         inp.speaker_id,
         Some(&inp.person_id),
     )?;
@@ -1800,7 +1814,15 @@ fn confirm_job(
             .0
             .profile
             .speaker_embedding;
-        commit_confirmation(tx, &inp, &active, &namespace, &samples, &live, &publication)
+        commit_confirmation(
+            tx,
+            &inp,
+            &active,
+            &meeting.speaker_namespace,
+            &samples,
+            &live,
+            &publication,
+        )
     })
 }
 
@@ -1869,14 +1891,13 @@ fn confirm_lines_job(
             None,
         ));
     };
-    let mut lines: Vec<_> = inp
-        .lines
-        .iter()
-        .filter_map(|line| {
-            let turns = inp.clean_ranges(meeting, line);
-            (!turns.is_empty()).then_some((line, turns))
-        })
-        .collect();
+    let mut lines = Vec::new();
+    for line in &inp.lines {
+        let turns = inp.clean_ranges(meeting, line);
+        if !turns.is_empty() && publication.matches_line_merge(meeting, line)? {
+            lines.push((line, turns));
+        }
+    }
     lines.sort_by(|(a, _), (b, _)| (b.end - b.start).total_cmp(&(a.end - a.start)));
     lines.truncate(crate::analyze::MAX_CLEAN_TURNS);
     if lines.is_empty() {
@@ -2004,7 +2025,10 @@ fn confirm_centroids_job(
         let Some(sp) = snapshot.speaker(id) else {
             continue;
         };
-        if sp.centroid.is_some() || centroid_speaker_forgotten(env.lib, &inp, &snapshot, id)? {
+        if sp.centroid.is_some()
+            || !publication.matches_merge(&snapshot, id)?
+            || centroid_speaker_forgotten(env.lib, &inp, &snapshot, id)?
+        {
             continue;
         }
         let turns = speaker_centroid_turns(&snapshot, id);
@@ -2102,39 +2126,46 @@ fn commit_speaker_centroids(
             None,
         ));
     };
-    if !publication.matches_merge(&meeting)? {
-        return Ok(("skipped: the transcript changed".into(), None));
-    }
     let same_recording = meeting.recording.as_ref().map(|r| &r.sha256)
         == snapshot.recording.as_ref().map(|r| &r.sha256);
     if !same_recording {
         return Ok(("skipped: the recording changed".into(), None));
     }
     let lib = tx.library().clone();
-    let mut updated_ids = Vec::new();
+    let mut updates = Vec::new();
     for (id, c) in centroids {
-        if centroid_speaker_forgotten(&lib, inp, &meeting, *id)? {
+        if !publication.matches_merge(&meeting, *id)?
+            || centroid_speaker_forgotten(&lib, inp, &meeting, *id)?
+        {
             continue;
         }
         let unchanged = meeting.speaker(*id).is_some_and(|s| s.centroid.is_none())
             && speaker_centroid_turns(&meeting, *id) == speaker_centroid_turns(snapshot, *id);
-        if unchanged && let Some(sp) = meeting.speaker_mut(*id) {
-            sp.centroid = Some(c.clone());
-            updated_ids.push(*id);
+        if unchanged {
+            updates.push((*id, c));
         }
     }
-    let updated = updated_ids.len();
+    let updated = updates.len();
     if updated == 0 {
         broscribe_core::queue::dispatch_confirmations(tx, &mut meeting)?;
         return Ok(("no speaker centroids updated".into(), None));
     }
-    let revision = TranscriptRevision::capture(&meeting)?;
+    let target = publication.current_target(&meeting)?;
+    let revision = match &publication.publication_revision {
+        Some(revision) if publication.preserve_existing_samples => revision.clone(),
+        _ => TranscriptRevision::capture(&meeting)?,
+    };
+    for &(id, centroid) in &updates {
+        if let Some(speaker) = meeting.speaker_mut(id) {
+            speaker.centroid = Some(centroid.clone());
+        }
+    }
     if let Some(approval) = &publication.search_confirmation {
         tx.bind_learning_search(approval);
     }
     // Publish the clean centroid and its deferred confirmation together.
     if !inp.reconfirm_speakers.is_empty() {
-        for &sp_id in &updated_ids {
+        for &(sp_id, _) in &updates {
             let Some((pid, fence)) = inp.reconfirm_speakers.get(&sp_id) else {
                 continue;
             };
@@ -2166,15 +2197,20 @@ fn commit_speaker_centroids(
                 continue;
             }
             let key = format!("{}/reconfirm/{parent}/{sp_id}", meeting.id);
-            meeting.pending_confirmations.push(ConfirmationRequest::new(
-                tx,
-                key,
-                payload,
-                revision.clone(),
-            ));
+            let request = ConfirmationRequest::new(tx, key, payload, revision.clone());
+            let request = if publication.preserve_existing_samples {
+                request.bind_merge(&meeting, [sp_id])?
+            } else {
+                request
+            };
+            meeting.pending_confirmations.push(request);
         }
     }
-    broscribe_core::learning::request_for_publication(tx, &inp.model, &revision)?;
+    if publication.preserve_existing_samples {
+        publication.request_recheck(tx, &inp.model, target.as_ref())?;
+    } else {
+        broscribe_core::learning::request_for_publication(tx, &inp.model, &revision)?;
+    }
     meeting.updated_at = schema::now();
     tx.save_meeting(&meeting)?;
     let mut index = Index::open(tx.root())?;
@@ -2200,28 +2236,32 @@ fn commit_line_confirmation(
     if line_confirmation_source(&meeting, inp).as_ref() != Some(source) {
         return Ok(("skipped: the recording track changed".into(), None));
     }
-    let prints: Vec<_> = samples
-        .iter()
-        .filter(|(line, _)| !inp.clean_ranges(&meeting, line).is_empty())
-        .map(|(line, sample)| {
-            let source = VoiceprintSource {
-                kind: VoiceprintKind::Confirmation,
-                meeting_id: Some(meeting.id.clone()),
-                sha256: meeting
-                    .recording
-                    .as_ref()
-                    .map(|recording| recording.sha256.clone()),
-                start: f64::from(sample.start),
-                end: f64::from(sample.end),
-                ranges: vec![[sample.start, sample.end]],
-                speaker_id: None,
-                speaker_namespace: String::new(),
-                line: Some(SegmentFingerprint::from(*line)),
-            };
-            confirmation_voiceprint(&inp.person_id, &inp.model, &meeting, source, sample)
-        })
-        .filter(|print| line_sample_supported(&meeting, print, &inp.person_id))
-        .collect();
+    let mut prints = Vec::new();
+    for (line, sample) in samples {
+        if inp.clean_ranges(&meeting, line).is_empty()
+            || !publication.matches_line_merge(&meeting, line)?
+        {
+            continue;
+        }
+        let source = VoiceprintSource {
+            kind: VoiceprintKind::Confirmation,
+            meeting_id: Some(meeting.id.clone()),
+            sha256: meeting
+                .recording
+                .as_ref()
+                .map(|recording| recording.sha256.clone()),
+            start: f64::from(sample.start),
+            end: f64::from(sample.end),
+            ranges: vec![[sample.start, sample.end]],
+            speaker_id: None,
+            speaker_namespace: String::new(),
+            line: Some(SegmentFingerprint::from(*line)),
+        };
+        let print = confirmation_voiceprint(&inp.person_id, &inp.model, &meeting, source, sample);
+        if line_sample_supported(&meeting, &print, &inp.person_id) {
+            prints.push(print);
+        }
+    }
     if prints.is_empty() {
         return Ok(("no eligible transcript line samples".into(), None));
     }
@@ -2290,7 +2330,7 @@ fn commit_confirmation(
         ));
     }
     if !live.matches(&meeting, inp.speaker_id)
-        || !publication.still_authorized(&lib, &meeting, &inp.person_id)?
+        || !publication.still_authorized(&lib, &meeting, &inp.person_id, inp.speaker_id)?
     {
         return Ok(("skipped: the recording-time name changed".into(), None));
     }
@@ -6754,6 +6794,156 @@ mod follow_up_tests {
                 .embeddings
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn merge_redo_reissues_immediate_confirmation_after_undo_withdraws_samples() {
+        use crate::import::{ImportOptions, import_file};
+        use broscribe_core::ops;
+
+        let fx = Fixture::new();
+        let cache = fx._tmp.path().join("cache");
+        let model = fx.config.profile.speaker_embedding.clone();
+        let wav = fx.wav("redo-merge.wav", &[(Some(0), 3.0), (Some(1), 3.0)]);
+        let out = import_file(
+            &fx.env(),
+            &mut crate::testutil::models(),
+            &wav,
+            &ImportOptions::default(),
+        )
+        .unwrap();
+        let s1 = SpeakerId::new(1).unwrap();
+        let person = schema::Person::new(fx.lib.new_person_id(), "Synthetic Ana");
+        fx.lib
+            .write(|tx| {
+                tx.save_person(&person)?;
+                let mut meeting = tx.load_meeting(&out.meeting_id)?;
+                let speaker = meeting.speaker_mut(s1).unwrap();
+                assert!(speaker.centroid.is_some());
+                speaker.assignment = Assignment::Confirmed;
+                speaker.person_id = Some(person.id.clone());
+                tx.save_meeting(&meeting)
+            })
+            .unwrap();
+        let meeting = fx.lib.load_meeting(&out.meeting_id).unwrap();
+        let spec = ops::plan_line_merge(&meeting, &[0], ops::MergeKeep::First).unwrap();
+        let (_, edit) = ops::with_index(&fx.lib, |tx, idx| {
+            ops::record_review_edit(tx, idx, &model, |tx, idx| {
+                ops::merge_transcript_lines(tx, idx, &meeting.id, &spec, &model)
+            })
+        })
+        .unwrap();
+        let mut edit = edit.unwrap();
+        let learned_moved_audio = || {
+            fx.lib
+                .load_voiceprints(&person.id)
+                .unwrap()
+                .embeddings
+                .iter()
+                .any(|sample| sample.source.end > 3.5)
+        };
+        let _ = super::tests::run(&fx, &cache);
+        assert!(
+            learned_moved_audio(),
+            "initial merge learns from the moved segment"
+        );
+        edit.replay(&fx.lib, false).unwrap();
+        assert!(!learned_moved_audio(), "Undo withdraws the sample");
+        edit.replay(&fx.lib, true).unwrap();
+        let _ = super::tests::run(&fx, &cache);
+        assert!(
+            learned_moved_audio(),
+            "Redo learns from the moved segment again"
+        );
+    }
+
+    #[test]
+    fn independent_merge_keeps_queued_speaker_and_centroid_work() {
+        use crate::import::{ImportOptions, import_file};
+        use broscribe_core::ops;
+
+        for deferred in [false, true] {
+            let fx = Fixture::new();
+            let cache = fx._tmp.path().join("cache");
+            let model = fx.config.profile.speaker_embedding.clone();
+            let wav = fx.wav(
+                "independent-merges.wav",
+                &[
+                    (Some(0), 3.0),
+                    (Some(1), 3.0),
+                    (Some(2), 3.0),
+                    (Some(3), 3.0),
+                ],
+            );
+            let out = import_file(
+                &fx.env(),
+                &mut crate::testutil::models(),
+                &wav,
+                &ImportOptions::default(),
+            )
+            .unwrap();
+            let person = schema::Person::new(fx.lib.new_person_id(), "Synthetic Ana");
+            let first = SpeakerId::new(1).unwrap();
+            fx.lib
+                .write(|tx| {
+                    tx.save_person(&person)?;
+                    let mut meeting = tx.load_meeting(&out.meeting_id)?;
+                    // Give each synthetic tone one unambiguous transcript line.
+                    let base = meeting.segments[0].clone();
+                    let centroid = meeting.speaker(first).unwrap().centroid.clone();
+                    meeting.segments.clear();
+                    meeting.speakers.clear();
+                    for i in 0..4 {
+                        let id = SpeakerId::new(i + 1).unwrap();
+                        let start = f64::from(i) * 3.0;
+                        let mut segment = base.clone();
+                        segment.id = i;
+                        segment.speaker = Some(id);
+                        segment.start = start;
+                        segment.end = start + 3.0;
+                        segment.text = format!("Synthetic line {i}");
+                        segment.words.clear();
+                        segment.speech_overlap.clear();
+                        meeting.segments.push(segment);
+                        let mut speaker = schema::Speaker::new(id, &base.track);
+                        speaker.talk_s = 3.0;
+                        speaker.clean_speech = vec![[start, start + 3.0]];
+                        meeting.speakers.push(speaker);
+                    }
+                    let speaker = meeting.speaker_mut(first).unwrap();
+                    speaker.assignment = Assignment::Confirmed;
+                    speaker.person_id = Some(person.id.clone());
+                    if !deferred {
+                        speaker.centroid = centroid;
+                    }
+                    tx.save_meeting(&meeting)
+                })
+                .unwrap();
+            for segment in [0, 2] {
+                let meeting = fx.lib.load_meeting(&out.meeting_id).unwrap();
+                let spec =
+                    ops::plan_line_merge(&meeting, &[segment], ops::MergeKeep::First).unwrap();
+                ops::with_index(&fx.lib, |tx, idx| {
+                    ops::merge_transcript_lines(tx, idx, &meeting.id, &spec, &model)
+                })
+                .unwrap();
+            }
+            let _ = super::tests::run(&fx, &cache);
+            let meeting = fx.lib.load_meeting(&out.meeting_id).unwrap();
+            assert!(
+                meeting.speaker(first).unwrap().centroid.is_some(),
+                "deferred={deferred}"
+            );
+            assert!(
+                fx.lib
+                    .load_voiceprints(&person.id)
+                    .unwrap()
+                    .embeddings
+                    .iter()
+                    .any(|sample| sample.source.end > 3.5),
+                "the first merge still learns from its own audio, deferred={deferred}"
+            );
+        }
     }
 
     #[test]

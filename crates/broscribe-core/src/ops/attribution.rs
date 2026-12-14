@@ -473,7 +473,7 @@ pub(super) fn queue_line_confirmations<'a>(
     model: &str,
     lines: impl Iterator<Item = &'a UtterancePerson>,
 ) -> Result<bool> {
-    let requests = line_confirmation_requests(tx, meeting, model, lines)?;
+    let requests = line_confirmation_requests(tx, meeting, model, lines, false)?;
     if requests.is_empty() {
         return Ok(false);
     }
@@ -489,6 +489,7 @@ pub(super) fn line_confirmation_requests<'a>(
     meeting: &Meeting,
     model: &str,
     lines: impl Iterator<Item = &'a UtterancePerson>,
+    line_merge: bool,
 ) -> Result<Vec<queue::ConfirmationRequest>> {
     if !meeting
         .recording
@@ -528,12 +529,19 @@ pub(super) fn line_confirmation_requests<'a>(
         let value = serde_json::to_value(&input)
             .map_err(|e| Error::Internal(format!("line confirmation input: {e}")))?;
         let key = format!("{}/line/{:032x}", meeting.id, rand::random::<u128>());
-        requests.push(queue::ConfirmationRequest::new(
-            tx,
-            key,
-            value,
-            revision.clone(),
-        ));
+        let request = queue::ConfirmationRequest::new(tx, key, value, revision.clone());
+        let request = if line_merge {
+            let speakers: BTreeSet<_> = input
+                .lines
+                .iter()
+                .filter_map(|line| clean_line_speaker(meeting, &SegmentFingerprint::from(line)))
+                .map(|speaker| speaker.id)
+                .collect();
+            request.bind_merge(meeting, speakers)?
+        } else {
+            request
+        };
+        requests.push(request);
     }
     Ok(requests)
 }

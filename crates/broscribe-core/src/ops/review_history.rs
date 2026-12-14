@@ -802,6 +802,8 @@ impl MergeFiles {
 #[derive(Default)]
 pub(crate) struct ReviewCapture {
     pub(super) line_merge: bool,
+    pub(super) merge_centroids: BTreeSet<SpeakerId>,
+    pub(super) merge_reconfirm: BTreeMap<SpeakerId, (PersonId, Option<DateTime<FixedOffset>>)>,
     pub(super) incomplete_baseline: bool,
     explicit_line_consent: BTreeMap<PersonId, String>,
     meetings: BTreeMap<MeetingId, MeetingState>,
@@ -979,6 +981,8 @@ impl ReviewCapture {
             sample_meetings,
             merge: self.merge,
             line_merge: self.line_merge,
+            merge_centroids: self.merge_centroids,
+            merge_reconfirm: self.merge_reconfirm,
             explicit_line_consent: self.explicit_line_consent,
             model: model.to_owned(),
             pending_sample_withdrawals: BTreeMap::new(),
@@ -1002,6 +1006,8 @@ pub struct ReviewEdit {
     sample_meetings: BTreeMap<MeetingId, String>,
     merge: Option<MergeFiles>,
     line_merge: bool,
+    merge_centroids: BTreeSet<SpeakerId>,
+    merge_reconfirm: BTreeMap<SpeakerId, (PersonId, Option<DateTime<FixedOffset>>)>,
     explicit_line_consent: BTreeMap<PersonId, String>,
     model: String,
     pending_sample_withdrawals: BTreeMap<PersonId, BTreeSet<String>>,
@@ -1097,11 +1103,6 @@ impl ReviewEdit {
             )?;
             originals.insert(id.clone(), meeting.clone());
             change.apply(&mut meeting, redo, self.retrying)?;
-            if self.line_merge {
-                meeting
-                    .pending_confirmations
-                    .retain(|request| request.input["preserve_existing_samples"] != true);
-            }
             check_overlay(&meeting, Some(&caption_proven(&lib, &meeting)?))
                 .map_err(|_| changed())?;
             meetings.insert(id.clone(), meeting);
@@ -1306,31 +1307,44 @@ impl ReviewEdit {
                             .push((from.start, from.end));
                     }
                 }
-                for (speaker, ranges) in lost_ranges {
+                let conflicts = super::transcript_edits::merge_line_conflicts(current, desired);
+                for &speaker in lost_ranges
+                    .keys()
+                    .chain(conflicts.keys())
+                    .collect::<BTreeSet<_>>()
+                {
                     let Some(person) = current.speaker(speaker).and_then(Speaker::named_person)
                     else {
                         continue;
                     };
-                    let Some(profile) = people.get_mut(person) else {
+                    let mut profile = people.get_mut(person);
+                    if profile.is_none() && !conflicts.contains_key(&speaker) {
                         continue;
-                    };
-                    for print in lib.load_voiceprints(person)?.embeddings {
-                        if print.strength != Strength::Confirmed
-                            || !matches!(
+                    }
+                    let auto_id = super::unique_weak_sample_id(current, speaker, person)?;
+                    let prints = lib.load_voiceprints(person)?;
+                    super::validate_voiceprints_owner(person, &prints)?;
+                    for print in prints.embeddings {
+                        let moved_audio = profile.is_some()
+                            && print.strength == Strength::Confirmed
+                            && matches!(
                                 print.source.kind,
                                 VoiceprintKind::Confirmation | VoiceprintKind::LiveConfirmation
                             )
-                            || !sample_of_speaker(&print, current, speaker, None)
-                            || ((print.source.end > print.source.start
-                                || !print.source.ranges.is_empty())
-                                && !super::transcript_edits::ranges_overlap_any(
-                                    print.source.audio_ranges(),
-                                    &ranges,
-                                ))
+                            && lost_ranges.get(&speaker).is_some_and(|spans| {
+                                super::transcript_edits::sample_overlaps_merge_lines(&print, spans)
+                            });
+                        let conflicting_line = conflicts.get(&speaker).is_some_and(|spans| {
+                            super::transcript_edits::sample_overlaps_merge_lines(&print, spans)
+                        });
+                        if !(moved_audio || conflicting_line)
+                            || !sample_of_speaker(&print, current, speaker, auto_id.as_ref())
                         {
                             continue;
                         }
-                        if let Some(sample) = profile.prints.get_mut(&print.id) {
+                        if let Some(sample) =
+                            profile.as_mut().and_then(|p| p.prints.get_mut(&print.id))
+                        {
                             if redo {
                                 sample.before = Some(print);
                             } else {
@@ -1503,13 +1517,9 @@ impl ReviewEdit {
                         &meeting,
                         &self.model,
                         lines_to_confirm.into_iter(),
+                        true,
                     )?;
-                    meeting
-                        .pending_confirmations
-                        .extend(requests.into_iter().map(|mut request| {
-                            request.input["preserve_existing_samples"] = true.into();
-                            request
-                        }));
+                    meeting.pending_confirmations.extend(requests);
                 } else {
                     super::attribution::queue_line_confirmations(
                         tx,
@@ -1522,17 +1532,41 @@ impl ReviewEdit {
                 let _ = super::withdraw_line_samples(tx, before, &meeting, Some(&revision))?;
             }
             let mut centroid_request = None;
+            let audio_available = meeting
+                .recording
+                .as_ref()
+                .is_some_and(|r| r.state == RecordingState::Available);
+            let mut redo_reconfirm = BTreeSet::new();
+            if redo && audio_available && !self.merge_reconfirm.is_empty() {
+                let revision = crate::publication::TranscriptRevision::capture(&meeting)?;
+                for (&id, (person, promotion_at)) in &self.merge_reconfirm {
+                    if let Some(sp) = meeting.speaker(id)
+                        && sp.assignment == Assignment::Confirmed
+                        && sp.named_person() == Some(person)
+                        && sp.live_promotion.as_ref().map(|promo| promo.at) == *promotion_at
+                        && super::effective_speaker(&meeting, id) == id
+                    {
+                        redo_reconfirm.insert(id);
+                        if sp.centroid.is_some()
+                            || (sp.live_promotion.is_some() && !self.merge_centroids.contains(&id))
+                        {
+                            let request = super::transcript_edits::merge_reconfirm_request(
+                                tx,
+                                &meeting,
+                                id,
+                                person,
+                                &self.model,
+                                &revision,
+                            )?;
+                            meeting.pending_confirmations.push(request);
+                        }
+                    }
+                }
+            }
             // Re-embed any newly added, restored or cleared-centroid speakers when audio is
             // available. A speaker an edit emptied and removed comes back on Undo through
             // `speakers_removed` and may have no centroid to restore.
-            if (!change.speakers_added.is_empty()
-                || !change.speakers_removed.is_empty()
-                || !change.speaker_centroids.is_empty())
-                && meeting
-                    .recording
-                    .as_ref()
-                    .is_some_and(|r| r.state == RecordingState::Available)
-            {
+            if audio_available {
                 let mut needs_centroid = Vec::new();
                 for id in change
                     .speakers_added
@@ -1540,6 +1574,7 @@ impl ReviewEdit {
                     .chain(&change.speakers_removed)
                     .map(|s| s.id)
                     .chain(change.speaker_centroids.keys().copied())
+                    .chain(self.merge_centroids.iter().copied().filter(|_| redo))
                     .collect::<BTreeSet<_>>()
                 {
                     let Some(sp) = meeting.speaker(id) else {
@@ -1566,6 +1601,7 @@ impl ReviewEdit {
                             let fence = live_identity::forget_fence(&lib, pid.as_str())?;
                             forget_fences.insert(sp_id, (pid.clone(), fence.clone()));
                             if sp.assignment == Assignment::Confirmed
+                                && (!self.line_merge || !redo || redo_reconfirm.contains(&sp_id))
                                 && (super::effective_speaker(&meeting, sp_id) == sp_id
                                     || super::group_of(&meeting, sp_id).is_none())
                             {
@@ -1586,15 +1622,14 @@ impl ReviewEdit {
                         reconfirm_speakers,
                         reconfirm_live_promotions,
                     };
-                    let mut value = serde_json::to_value(&input).map_err(|error| {
+                    let value = serde_json::to_value(&input).map_err(|error| {
                         Error::Internal(format!("speaker centroids input: {error}"))
                     })?;
                     let key = format!("{}/centroids/{:032x}", meeting.id, rand::random::<u128>());
                     if self.line_merge {
-                        value["preserve_existing_samples"] = true.into();
-                        meeting
-                            .pending_confirmations
-                            .push(queue::ConfirmationRequest::new(tx, key, value, revision));
+                        let request = queue::ConfirmationRequest::new(tx, key, value, revision)
+                            .bind_merge(&meeting, input.speakers)?;
+                        meeting.pending_confirmations.push(request);
                     } else {
                         centroid_request = Some((key, value, revision));
                     }

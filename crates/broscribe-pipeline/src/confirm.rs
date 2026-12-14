@@ -335,45 +335,47 @@ pub fn confirmation_samples(
     meeting: &MeetingId,
     speaker: SpeakerId,
 ) -> Result<Vec<ConfirmationSample>> {
-    confirmation_samples_for(lib, decoders, embedder, meeting, speaker, None)
+    let meeting = lib.load_meeting(meeting)?;
+    confirmation_samples_in(lib, decoders, embedder, &meeting, speaker, None)
 }
 
-pub(crate) fn confirmation_samples_for(
+pub(crate) fn confirmation_samples_in(
     lib: &Library,
     decoders: &DecoderChain,
     embedder: &dyn SpeakerEmbedder,
-    meeting: &MeetingId,
+    meeting: &Meeting,
     speaker: SpeakerId,
     person: Option<&PersonId>,
 ) -> Result<Vec<ConfirmationSample>> {
-    let m = lib.load_meeting(meeting)?;
-    if m.speaker(speaker).is_none() {
+    if meeting.speaker(speaker).is_none() {
         return Err(broscribe_core::Error::NotFound(format!(
-            "speaker {speaker} in meeting {meeting}"
+            "speaker {speaker} in meeting {}",
+            meeting.id
         )));
     }
-    let speaker = broscribe_core::ops::effective_speaker(&m, speaker);
-    let mut turns = stored_clean_turns(&m, speaker);
+    let speaker = broscribe_core::ops::effective_speaker(meeting, speaker);
+    let mut turns = stored_clean_turns(meeting, speaker);
     if let Some(person) = person {
-        let evidence = broscribe_core::ops::UserSpeakerEvidence::of(&m);
+        let evidence = broscribe_core::ops::UserSpeakerEvidence::of(meeting);
         turns.retain(|&(a, b)| evidence.allows_sample(speaker, person, a, b));
     }
     if turns.is_empty() {
         return Ok(Vec::new());
     }
-    let Some(source) = crate::audio::meeting_tracks(&m).into_iter().find(|s| {
-        m.speaker(speaker)
+    let Some(source) = crate::audio::meeting_tracks(meeting).into_iter().find(|s| {
+        meeting
+            .speaker(speaker)
             .is_some_and(|speaker| speaker.track == s.track)
     }) else {
         return Ok(Vec::new());
     };
-    let Some(audio) = decode_confirmation_track(lib, decoders, &m, &source)? else {
+    let Some(audio) = decode_confirmation_track(lib, decoders, meeting, &source)? else {
         return Ok(Vec::new());
     };
     let mut samples = embed_confirmation_turns(&audio, embedder, &turns, source.offset_s)?;
     for sample in &mut samples {
         // `ops::name_speaker` refuses them if the meeting is reanalysed.
-        sample.namespace = Some(m.speaker_namespace.clone());
+        sample.namespace = Some(meeting.speaker_namespace.clone());
     }
     Ok(samples)
 }

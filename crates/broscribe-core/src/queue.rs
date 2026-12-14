@@ -3322,6 +3322,146 @@ impl ConfirmationRequest {
             profile: tx.library().job_profile().map(str::to_owned),
         }
     }
+
+    /// Bind merge learning to the speakers whose audio it may use.
+    pub fn bind_merge(
+        mut self,
+        meeting: &crate::schema::Meeting,
+        speakers: impl IntoIterator<Item = crate::SpeakerId>,
+    ) -> Result<Self> {
+        let fence = MergeVoiceFence::capture(meeting, speakers)?;
+        self.input["preserve_existing_samples"] = true.into();
+        self.input["merge_voice_fence"] = serde_json::to_value(fence)
+            .map_err(|error| Error::Internal(format!("serialising merge voice fence: {error}")))?;
+        Ok(self)
+    }
+
+    fn is_current(&self, meeting: &crate::schema::Meeting) -> Result<bool> {
+        let Some(value) = self.input.get("merge_voice_fence") else {
+            return self.revision.matches(meeting);
+        };
+        let fence: MergeVoiceFence = serde_json::from_value(value.clone())
+            .map_err(|error| Error::Internal(format!("reading merge voice fence: {error}")))?;
+        for &speaker in fence.speakers.keys() {
+            if fence.matches(meeting, speaker)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+/// Audio and attribution fences for reversible transcript-merge learning.
+/// Search and retention still require the full publication revision.
+#[derive(Serialize, Deserialize)]
+pub struct MergeVoiceFence {
+    recording: String,
+    speakers: BTreeMap<crate::SpeakerId, String>,
+}
+
+impl MergeVoiceFence {
+    fn capture(
+        meeting: &crate::schema::Meeting,
+        speakers: impl IntoIterator<Item = crate::SpeakerId>,
+    ) -> Result<Self> {
+        let speakers = speakers
+            .into_iter()
+            .map(|id| Ok((id, Self::speaker_revision(meeting, id)?)))
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            recording: Self::recording_revision(meeting)?,
+            speakers,
+        })
+    }
+
+    pub fn matches(
+        &self,
+        meeting: &crate::schema::Meeting,
+        speaker: crate::SpeakerId,
+    ) -> Result<bool> {
+        let Some(expected) = self.speakers.get(&speaker) else {
+            return Ok(false);
+        };
+        Ok(meeting.speaker(speaker).is_some()
+            && self.recording == Self::recording_revision(meeting)?
+            && *expected == Self::speaker_revision(meeting, speaker)?)
+    }
+
+    pub fn line_speaker(
+        meeting: &crate::schema::Meeting,
+        line: &crate::schema::UtterancePerson,
+    ) -> Option<crate::SpeakerId> {
+        let fingerprint = crate::schema::SegmentFingerprint::from(line);
+        meeting
+            .segments
+            .iter()
+            .find(|segment| {
+                segment.track == line.track
+                    && segment.start.to_bits() == line.start.to_bits()
+                    && segment.end.to_bits() == line.end.to_bits()
+                    && crate::ops::segment_fingerprint(segment) == fingerprint
+            })
+            .and_then(|segment| segment.speaker)
+    }
+
+    fn recording_revision(meeting: &crate::schema::Meeting) -> Result<String> {
+        let recording = meeting
+            .recording
+            .as_ref()
+            .map(|r| (r.state, &r.path, &r.sha256, &r.sources));
+        crate::config::ProviderConsent::fingerprint(&(
+            &meeting.id,
+            &meeting.speaker_namespace,
+            meeting.processing.status,
+            &meeting.tracks,
+            recording,
+        ))
+    }
+
+    fn speaker_revision(meeting: &crate::schema::Meeting, id: crate::SpeakerId) -> Result<String> {
+        let shown = crate::ops::effective_speaker(meeting, id);
+        let mut segments: Vec<_> = meeting
+            .segments
+            .iter()
+            .zip(crate::ops::effective_attribution(meeting))
+            .collect();
+        segments.sort_by(|(a, _), (b, _)| {
+            a.track
+                .cmp(&b.track)
+                .then(a.start.total_cmp(&b.start))
+                .then(a.id.cmp(&b.id))
+        });
+        let mut previous: Option<&crate::schema::Segment> = None;
+        let mut relevant = Vec::new();
+        for (segment, attribution) in segments {
+            if segment
+                .speaker
+                .is_some_and(|raw| crate::ops::effective_speaker(meeting, raw) == shown)
+            {
+                let joins_previous = previous.is_some_and(|p| {
+                    p.track == segment.track
+                        && p.speaker == segment.speaker
+                        && p.speech_overlap.is_empty()
+                });
+                relevant.push((segment, attribution, joins_previous));
+            }
+            previous = Some(segment);
+        }
+        // A centroid refresh can finish before another learning request for
+        // the same audio. It does not change the evidence for that request.
+        let identity_and_turns = |id| {
+            meeting.speaker(id).cloned().map(|mut speaker| {
+                speaker.centroid = None;
+                speaker
+            })
+        };
+        crate::config::ProviderConsent::fingerprint(&(
+            meeting.grouping_revision(),
+            identity_and_turns(id),
+            (shown != id).then(|| identity_and_turns(shown)),
+            relevant,
+        ))
+    }
 }
 
 /// The meeting is the durable source until every matching request has reached the queue.
@@ -3336,7 +3476,7 @@ pub fn dispatch_confirmations(
     let mut first_error = None;
     let queue = Queue::open(tx.root())?;
     for request in &meeting.pending_confirmations {
-        if !request.revision.matches(meeting)? {
+        if !request.is_current(meeting)? {
             continue;
         }
         if request.profile.as_deref() != tx.library().job_profile() {

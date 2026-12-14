@@ -1954,6 +1954,20 @@ pub(super) fn reconfirm_payload(
     payload
 }
 
+pub(super) fn merge_reconfirm_request(
+    tx: &WriteTx<'_>,
+    meeting: &Meeting,
+    sp_id: SpeakerId,
+    pid: &PersonId,
+    model: &str,
+    revision: &TranscriptRevision,
+) -> Result<queue::ConfirmationRequest> {
+    let key = reconfirm_job_key(&meeting.id, sp_id, pid, model);
+    let mut input = reconfirm_payload(meeting, sp_id, pid, model);
+    input["forget_fence"] = live_identity::forget_fence(tx.library(), pid.as_str())?.into();
+    queue::ConfirmationRequest::new(tx, key, input, revision.clone()).bind_merge(meeting, [sp_id])
+}
+
 /// An emptied speaker may be removed only when nothing else refers to it and
 /// nobody decided anything about it.
 fn speaker_is_removable(meeting: &Meeting, id: SpeakerId) -> bool {
@@ -1974,6 +1988,60 @@ fn speaker_is_removable(meeting: &Meeting, id: SpeakerId) -> bool {
         return false;
     }
     !speaker_referenced_in_generated(meeting, id)
+}
+
+/// A changed line can invalidate speaker samples without moving any segments
+/// between speakers. Include both raw and shown speaker evidence.
+pub(super) fn merge_line_conflicts(
+    before: &Meeting,
+    after: &Meeting,
+) -> BTreeMap<SpeakerId, Vec<(f64, f64)>> {
+    let before_attribution = super::effective_attribution(before);
+    let after_attribution = super::effective_attribution(after);
+    let mut conflicts = BTreeMap::<_, Vec<_>>::new();
+    // Merge and its replay preserve the segment order and IDs.
+    for ((segment, after_segment), (old, new)) in before
+        .segments
+        .iter()
+        .zip(&after.segments)
+        .zip(before_attribution.iter().zip(&after_attribution))
+    {
+        let Some(person) = new.line_person().filter(|_| {
+            old.line_person() != new.line_person() || segment.speaker != after_segment.speaker
+        }) else {
+            continue;
+        };
+        let ids = [(before, segment), (after, after_segment)]
+            .into_iter()
+            .filter_map(|(meeting, segment)| {
+                let raw = segment.speaker?;
+                Some([raw, effective_speaker(meeting, raw)])
+            })
+            .flatten()
+            .collect::<BTreeSet<_>>();
+        for id in ids {
+            if before
+                .speaker(id)
+                .and_then(Speaker::named_person)
+                .is_some_and(|p| p != person)
+            {
+                conflicts
+                    .entry(id)
+                    .or_default()
+                    .push((segment.start, segment.end));
+            }
+        }
+    }
+    conflicts
+}
+
+pub(super) fn sample_overlaps_merge_lines(
+    print: &schema::Voiceprint,
+    spans: &[(f64, f64)],
+) -> bool {
+    !spans.is_empty()
+        && ((print.source.ranges.is_empty() && print.source.end <= print.source.start)
+            || ranges_overlap_any(print.source.audio_ranges(), spans))
 }
 
 /// A moved-from speaker whose centroid includes the moved speech loses it,
@@ -2142,9 +2210,15 @@ pub fn merge_transcript_lines(
     let mut people_to_check: BTreeSet<PersonId> = BTreeSet::new();
     let mut candidate_speakers: BTreeSet<SpeakerId> = removed_by_speaker.keys().copied().collect();
     candidate_speakers.insert(moved_shown);
-    for &sp in candidate_speakers
+    for sp in candidate_speakers
         .iter()
-        .chain(std::iter::once(&kept_shown))
+        .copied()
+        .chain(std::iter::once(kept_shown))
+        .chain(
+            moved_run
+                .iter()
+                .filter_map(|&idx| meeting.segments[idx].speaker),
+        )
     {
         if let Some(person) = meeting.speaker(sp).and_then(Speaker::named_person) {
             people_to_check.insert(person.clone());
@@ -2311,10 +2385,15 @@ pub fn merge_transcript_lines(
     let mut voiceprints_withdrawn = live_change.voiceprints_withdrawn
         + withdraw_line_samples(tx, &before_utterance_people, &meeting, Some(&revision))?;
 
-    // Withdraw voiceprints learned from the moved speech from the previous speakers' people.
+    // Withdraw speaker samples that lose their audio or conflict with its new line name.
+    let conflicts = merge_line_conflicts(&before_meeting, &meeting);
     let mut reconfirm_speakers: BTreeSet<(SpeakerId, PersonId)> = BTreeSet::new();
-    // Only a merge that moves audio between speakers can contaminate samples.
-    for &sp_id in candidate_speakers.iter().filter(|_| !reassigned.is_empty()) {
+    for &sp_id in candidate_speakers
+        .iter()
+        .filter(|_| !reassigned.is_empty())
+        .chain(conflicts.keys())
+        .collect::<BTreeSet<_>>()
+    {
         let Some(before_sp) = before_meeting.speaker(sp_id) else {
             continue;
         };
@@ -2327,10 +2406,16 @@ pub fn merge_transcript_lines(
         let mut removed_ids = BTreeSet::new();
         let mut affected_models = BTreeSet::new();
         prints.embeddings.retain(|vp| {
-            let contaminated = sample_of_speaker(vp, &before_meeting, sp_id, auto_id.as_ref())
+            let moved_audio = !reassigned.is_empty()
+                && candidate_speakers.contains(&sp_id)
                 && (speaker_gone
                     || vp.source.ranges.is_empty()
                     || ranges_overlap_any(vp.source.audio_ranges(), &all_removed));
+            let conflicting_line = conflicts
+                .get(&sp_id)
+                .is_some_and(|spans| sample_overlaps_merge_lines(vp, spans));
+            let contaminated = (moved_audio || conflicting_line)
+                && sample_of_speaker(vp, &before_meeting, sp_id, auto_id.as_ref());
             if contaminated {
                 removed_ids.insert(vp.id.clone());
                 affected_models.insert(vp.model.clone());
@@ -2369,16 +2454,25 @@ pub fn merge_transcript_lines(
         .as_ref()
         .is_some_and(|r| r.state == RecordingState::Available);
     if audio_available {
+        if let Some(capture) = &mut tx.review_edit {
+            capture.merge_centroids.clone_from(&speakers_to_reembed);
+        }
         let mut deferred_reconfirm = BTreeMap::new();
         let mut reconfirm_live_promotions = BTreeMap::new();
         let mut immediate_reconfirm = Vec::new();
         for (sp_id, pid) in reconfirm_speakers {
-            if meeting.speaker(sp_id).is_none() {
+            let Some(speaker) = meeting.speaker(sp_id) else {
                 continue;
-            }
+            };
             let shown = effective_speaker(&meeting, sp_id);
             if shown != sp_id && group_of(&meeting, sp_id).is_some() {
                 continue;
+            }
+            if let Some(capture) = &mut tx.review_edit {
+                let promotion_at = speaker.live_promotion.as_ref().map(|promo| promo.at);
+                capture
+                    .merge_reconfirm
+                    .insert(sp_id, (pid.clone(), promotion_at));
             }
             if speakers_to_reembed.contains(&sp_id) {
                 let fence = live_identity::forget_fence(&lib, pid.as_str())?;
@@ -2414,23 +2508,16 @@ pub fn merge_transcript_lines(
             let value = serde_json::to_value(&input)
                 .map_err(|e| Error::Internal(format!("speaker centroids input: {e}")))?;
             let key = format!("{}/centroids/{:032x}", meeting.id, rand::random::<u128>());
-            requests.push(queue::ConfirmationRequest::new(
-                tx,
-                key,
-                value,
-                revision.clone(),
-            ));
+            let targets = input.speakers.iter().copied();
+            requests.push(
+                queue::ConfirmationRequest::new(tx, key, value, revision.clone())
+                    .bind_merge(&meeting, targets)?,
+            );
         }
         for (sp_id, pid) in immediate_reconfirm {
-            let key = reconfirm_job_key(&meeting.id, sp_id, &pid, model);
-            let mut input = reconfirm_payload(&meeting, sp_id, &pid, model);
-            input["forget_fence"] = live_identity::forget_fence(&lib, pid.as_str())?.into();
-            requests.push(queue::ConfirmationRequest::new(
-                tx,
-                key,
-                input,
-                revision.clone(),
-            ));
+            requests.push(merge_reconfirm_request(
+                tx, &meeting, sp_id, &pid, model, &revision,
+            )?);
         }
         if kept_line_consented {
             requests.extend(super::attribution::line_confirmation_requests(
@@ -2438,14 +2525,12 @@ pub fn merge_transcript_lines(
                 &meeting,
                 model,
                 added_lines.iter(),
+                true,
             )?);
         }
     }
 
     let has_requests = !requests.is_empty();
-    for request in &mut requests {
-        request.input["preserve_existing_samples"] = true.into();
-    }
     meeting.pending_confirmations.extend(requests);
     meeting.updated_at = schema::now();
     tx.save_meeting(&meeting)?;
@@ -2722,10 +2807,7 @@ fn centroid_is_contaminated(
     c.ranges.is_empty() || ranges_overlap_any(c.ranges.iter().copied(), removed_spans)
 }
 
-pub(super) fn ranges_overlap_any(
-    ranges: impl Iterator<Item = [f32; 2]>,
-    cut: &[(f64, f64)],
-) -> bool {
+fn ranges_overlap_any(ranges: impl Iterator<Item = [f32; 2]>, cut: &[(f64, f64)]) -> bool {
     let eps = live_identity::ROUNDING_S;
     ranges.into_iter().any(|[a, b]| {
         let (a, b) = (f64::from(a), f64::from(b));
@@ -4249,6 +4331,67 @@ mod tests {
 
     use super::super::ReviewEdit;
 
+    #[test]
+    fn merge_same_speaker_withdraws_samples_that_conflict_with_line_attribution() {
+        let ana = schema::Person::new(pid("p-a1a1a1"), "Synthetic Ana");
+        let bob = schema::Person::new(pid("p-b2b2b2"), "Synthetic Bob");
+        let mut meeting = test_meeting();
+        meeting.speakers[0].assignment = Assignment::Confirmed;
+        meeting.speakers[0].person_id = Some(ana.id.clone());
+        meeting.utterance_people = [&meeting.segments[0], &meeting.segments[1]]
+            .into_iter()
+            .zip([&bob.id, &ana.id])
+            .map(|(segment, person)| {
+                let fp = segment_fingerprint(segment);
+                UtterancePerson {
+                    track: fp.track,
+                    start: fp.start,
+                    end: fp.end,
+                    text_sha256: fp.text_sha256,
+                    person_id: person.clone(),
+                    at: schema::now(),
+                    live_decision: None,
+                }
+            })
+            .collect();
+        let (_tmp, lib) = merge_library(&meeting, &[&ana, &bob]);
+        let mut prints = schema::Voiceprints::empty(ana.id.clone());
+        prints.embeddings.push(Voiceprint {
+            id: "vp-second-line".into(),
+            model: "nemo-titanet-large".into(),
+            dim: 2,
+            vector_b64: schema::encode_vector(&[1.0, 0.0]),
+            source: VoiceprintSource {
+                kind: VoiceprintKind::Confirmation,
+                meeting_id: Some(meeting.id.clone()),
+                sha256: None,
+                start: 12.0,
+                end: 14.0,
+                ranges: vec![[12.0, 14.0]],
+                speaker_id: Some(sid(1)),
+                speaker_namespace: meeting.speaker_namespace.clone(),
+                line: None,
+            },
+            device: None,
+            strength: Strength::Confirmed,
+            created_at: schema::now(),
+        });
+        lib.write(|tx| tx.save_voiceprints(&prints)).unwrap();
+
+        let spec = plan_line_merge(&meeting, &[0], MergeKeep::First).unwrap();
+        let (outcome, mut edit) = recorded_merge(&lib, &meeting.id, &spec);
+        assert_eq!(outcome.voiceprints_withdrawn, 1);
+        assert!(lib.load_voiceprints(&ana.id).unwrap().embeddings.is_empty());
+        edit.replay(&lib, false).unwrap();
+        assert_eq!(lib.load_voiceprints(&ana.id).unwrap(), prints);
+        let mut extra = prints.embeddings[0].clone();
+        extra.id = "vp-relearned-after-undo".into();
+        prints.embeddings.push(extra);
+        lib.write(|tx| tx.save_voiceprints(&prints)).unwrap();
+        edit.replay(&lib, true).unwrap();
+        assert!(lib.load_voiceprints(&ana.id).unwrap().embeddings.is_empty());
+    }
+
     /// Segments, line corrections and the speakers' evidence: what Undo restores.
     fn evidence(m: &Meeting) -> String {
         let speakers: Vec<_> = m
@@ -5381,6 +5524,57 @@ mod tests {
         assert_eq!(
             lib.load_voiceprints(&person.id).unwrap().embeddings,
             [prints.embeddings[1].clone()]
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn independent_merge_and_replay_keep_durable_confirmation() {
+        use std::{fs, os::unix::fs::PermissionsExt as _};
+        let mut meeting = test_meeting();
+        meeting.recording = Some(available_recording());
+        meeting.speakers[0].centroid = None;
+        for (i, start) in [(3, 21.0), (4, 25.0)] {
+            let speaker = sid(i);
+            meeting.speakers.push(Speaker::new(speaker, "t0"));
+            let mut segment = meeting.segments[2].clone();
+            segment.id = i;
+            segment.speaker = Some(speaker);
+            segment.start = start;
+            segment.end = start + 3.0;
+            meeting.segments.push(segment);
+        }
+        let (_tmp, lib) = merge_library(&meeting, &[]);
+        let queue = Queue::open(lib.root()).unwrap();
+        queue.check_meeting_idle(&meeting).unwrap();
+        let before = fs::metadata(queue.dir()).unwrap().permissions();
+        fs::set_permissions(queue.dir(), fs::Permissions::from_mode(0o500)).unwrap();
+        let first = plan_line_merge(&meeting, &[0], MergeKeep::First).unwrap();
+        recorded_merge(&lib, &meeting.id, &first);
+        let after_first = lib.load_meeting(&meeting.id).unwrap();
+        let first_key = after_first.pending_confirmations[0].key.clone();
+        let second = plan_line_merge(&after_first, &[3], MergeKeep::First).unwrap();
+        let (_, mut edit) = recorded_merge(&lib, &meeting.id, &second);
+        fs::set_permissions(queue.dir(), before).unwrap();
+        let after_second = lib.load_meeting(&meeting.id).unwrap();
+        assert!(
+            after_second
+                .pending_confirmations
+                .iter()
+                .any(|request| request.key == first_key)
+        );
+        edit.replay(&lib, false).unwrap();
+        lib.write(|tx| {
+            let mut meeting = tx.load_meeting(&meeting.id)?;
+            queue::dispatch_confirmations(tx, &mut meeting)
+        })
+        .unwrap();
+        let jobs = queue.list(queue::CONFIRM_KIND).unwrap();
+        assert!(jobs.iter().any(|job| job.key == first_key));
+        assert!(
+            !jobs
+                .iter()
+                .any(|job| job.input["speakers"] == serde_json::json!([sid(3)]))
         );
     }
 
