@@ -107,10 +107,12 @@ use gpui::{
 };
 use serde_json::Value;
 
+#[cfg(test)]
+use super::settings::parse_models_list;
 use super::settings::{
-    ChoiceGroup, ModelRow, ModelsList, PullCancel, PullState, RetentionGuard, RetentionTrigger,
-    args, choice, error_line, hotword_note, mark_setup_completed, mark_step, muted,
-    parse_models_list, reload_config, request_retention_change, row, spawn_pull, storage_section,
+    ChoiceGroup, ModelRow, PullCancel, PullState, RetentionGuard, RetentionTrigger, args, choice,
+    error_line, hotword_note, mark_setup_completed, mark_step, muted, reload_config,
+    request_retention_change, required_profile_models, row, spawn_pull, storage_section,
     update_config, valid_language_tag,
 };
 use crate::daemon::DaemonEvent;
@@ -120,6 +122,7 @@ use crate::jobs::{
     sentence, unsendable_path,
 };
 use crate::launch::{AgentRecovery, AgentStartStatus};
+use crate::model_catalog::AsrTestState;
 use crate::state::{AppEvent, AppState, Route, SettingsPage};
 use crate::ui::format::plural;
 use crate::ui::type_scale::{TextRole, TextRoleExt as _};
@@ -335,7 +338,14 @@ impl Step {
         done.iter().any(|id| id == self.id())
             && (self != Self::Models || done.iter().any(|id| id == Self::Languages.id()))
     }
+}
 
+/// Whether Setup's speech-models step is currently persisted as completed.
+pub(crate) fn models_step_completed(config: &Config) -> bool {
+    Step::Models.completed(config)
+}
+
+impl Step {
     /// The name stored in `completed_steps` (shared with the CLI).
     pub fn id(self) -> &'static str {
         match self {
@@ -441,22 +451,16 @@ struct DownloadModel {
     installed: bool,
 }
 
-fn required_models(list: &ModelsList) -> Result<Vec<&ModelRow>, String> {
-    let ids = list.profile_models.as_ref().map_err(|e| {
-        failure_text(
-            "Couldn't find the models needed for transcription.",
-            &sentence(e),
-            "",
-        )
-    })?;
-    ids.iter()
-        .map(|id| {
-            list.rows
-                .iter()
-                .find(|row| &row.id == id)
-                .ok_or_else(|| "A required model is missing from the registry.".into())
-        })
-        .collect()
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DownloadPurpose {
+    SpeechProfile { fingerprint: String },
+    LinuxOcr,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::views::setup) enum DownloadTarget {
+    SpeechProfile,
+    LinuxOcr,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -476,6 +480,10 @@ enum DownloadStatus {
 #[derive(Default)]
 pub(crate) struct ModelDownloads {
     status: DownloadStatus,
+    purpose: Option<DownloadPurpose>,
+    completion_save_error: Option<(String, String)>,
+    saving_completion: bool,
+    terminal_refresh_done: bool,
     stop: Option<Arc<AtomicBool>>,
     pull: Option<PullCancel>,
     started_at: Option<chrono::DateTime<chrono::FixedOffset>>,
@@ -490,18 +498,74 @@ impl ActivityProvider for ModelDownloads {
         let activity = match &self.status {
             DownloadStatus::Idle => return Vec::new(),
             DownloadStatus::Running { .. } if self.stopping() => DownloadActivity::Cancelling,
+            DownloadStatus::Running { .. } if !self.can_cancel() => DownloadActivity::Finalizing,
             DownloadStatus::Running { percent, .. } => DownloadActivity::Running(Some(*percent)),
             DownloadStatus::Done(_) => DownloadActivity::Done,
             DownloadStatus::Cancelled => DownloadActivity::Cancelled,
             DownloadStatus::Failed(words) => DownloadActivity::Failed(words.clone()),
         };
+        let (prefix, label) = match self.purpose {
+            Some(DownloadPurpose::LinuxOcr) => ("setup-linux-ocr-download", "Linux tile OCR model"),
+            Some(DownloadPurpose::SpeechProfile { .. }) | None => {
+                ("setup-model-download", "speech models")
+            }
+        };
         vec![download_item(
-            format!("setup-model-download:{}", started_at.to_rfc3339()),
-            "speech models",
+            format!("{prefix}:{}", started_at.to_rfc3339()),
+            label,
             started_at,
             self.finished_at,
             activity,
         )]
+    }
+}
+
+async fn confirm_and_save_models_completion(
+    state: Entity<AppState>,
+    fingerprint: String,
+    cx: &mut gpui::AsyncApp,
+) -> Option<(String, String)> {
+    let confirm_task = cx.update(|cx| {
+        let catalog = state.read(cx).model_catalog().clone();
+        catalog.update(cx, |c, cx| {
+            c.invalidate_doctor(cx);
+            c.refresh_checked(cx)
+        })
+    });
+    match confirm_task.await {
+        Ok(list) => {
+            let fp_matches = list
+                .speech_profile_fingerprint
+                .as_deref()
+                .is_some_and(|listed_fp| listed_fp == fingerprint.as_str())
+                && cx.update(|cx| {
+                    state.read(cx).config().profile.speech_profile_fingerprint() == fingerprint
+                });
+            if fp_matches && list.all_profile_models_installed() {
+                let fp_for_save = fingerprint.clone();
+                let save_task = cx.update(|cx| {
+                    let data_dir = state.read(cx).paths().data_dir.clone();
+                    update_config(
+                        &state,
+                        move |c| {
+                            if c.effective_profile(&data_dir).speech_profile_fingerprint()
+                                == fp_for_save
+                            {
+                                mark_setup_completed(c, Step::Models.id());
+                            }
+                        },
+                        cx,
+                    )
+                });
+                match save_task.await {
+                    Ok(()) => None,
+                    Err(err) => Some((fingerprint, err)),
+                }
+            } else {
+                None
+            }
+        }
+        Err(err) => Some((fingerprint, err)),
     }
 }
 
@@ -521,6 +585,90 @@ impl ModelDownloads {
         self.stop
             .as_ref()
             .is_some_and(|stop| stop.load(Ordering::SeqCst))
+    }
+
+    pub(crate) fn busy(&self) -> bool {
+        self.running() || self.saving_completion
+    }
+
+    pub(crate) fn can_cancel(&self) -> bool {
+        self.running() && self.stop.is_some() && !self.stopping() && !self.saving_completion
+    }
+
+    pub(crate) fn saving_completion(&self) -> bool {
+        self.saving_completion
+    }
+
+    pub(crate) fn is_speech_profile(&self, profile: &broscribe_core::config::Profile) -> bool {
+        matches!(
+            &self.purpose,
+            Some(DownloadPurpose::SpeechProfile { fingerprint })
+                if *fingerprint == profile.speech_profile_fingerprint()
+        )
+    }
+
+    pub(crate) fn running_for_speech_profile(
+        &self,
+        profile: &broscribe_core::config::Profile,
+    ) -> bool {
+        self.running() && self.is_speech_profile(profile)
+    }
+
+    pub(crate) fn percent_for_speech_profile(
+        &self,
+        profile: &broscribe_core::config::Profile,
+    ) -> Option<u8> {
+        self.is_speech_profile(profile)
+            .then(|| self.percent())
+            .flatten()
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn done_for_speech_profile(
+        &self,
+        profile: &broscribe_core::config::Profile,
+    ) -> bool {
+        matches!(self.status, DownloadStatus::Done(_)) && self.is_speech_profile(profile)
+    }
+
+    pub(crate) fn is_linux_ocr(&self) -> bool {
+        matches!(self.purpose, Some(DownloadPurpose::LinuxOcr))
+    }
+
+    pub(crate) fn completion_save_error_for(
+        &self,
+        profile: &broscribe_core::config::Profile,
+    ) -> Option<&str> {
+        let fp = profile.speech_profile_fingerprint();
+        self.completion_save_error
+            .as_ref()
+            .filter(|(saved_fp, _)| *saved_fp == fp)
+            .map(|(_, err)| err.as_str())
+    }
+
+    pub(crate) fn take_terminal_refresh_done(&mut self) -> bool {
+        std::mem::take(&mut self.terminal_refresh_done)
+    }
+
+    pub(crate) fn reset_terminal_for_profile_change(&mut self, cx: &mut Context<Self>) {
+        let mut changed = self.completion_save_error.take().is_some();
+        if !self.running()
+            && !self.saving_completion
+            && matches!(self.purpose, Some(DownloadPurpose::SpeechProfile { .. }))
+        {
+            self.status = DownloadStatus::Idle;
+            self.purpose = None;
+            changed = true;
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn clear_completion_save_error(&mut self, cx: &mut Context<Self>) {
+        if self.completion_save_error.take().is_some() {
+            cx.notify();
+        }
     }
 
     pub(crate) fn cancel(&mut self, cx: &mut Context<Self>) {
@@ -548,15 +696,102 @@ impl ModelDownloads {
         }
     }
 
+    pub(crate) fn retry_save_completion(
+        &mut self,
+        state: Entity<AppState>,
+        fingerprint: String,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.running()
+            || self.saving_completion
+            || state
+                .read(cx)
+                .model_catalog()
+                .read(cx)
+                .has_action_in_flight()
+            || state.read(cx).config().profile.speech_profile_fingerprint() != fingerprint
+        {
+            return false;
+        }
+        self.saving_completion = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let save_error = confirm_and_save_models_completion(state, fingerprint, cx).await;
+            let _ = this.update(cx, |this, cx| {
+                this.completion_save_error = save_error;
+                this.saving_completion = false;
+                cx.notify();
+            });
+        })
+        .detach();
+        true
+    }
+
+    pub(crate) fn retry_linux_ocr(
+        &mut self,
+        state: Entity<AppState>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        use broscribe_platform::visual::{LINUX_OCR_MODEL_BYTES, LINUX_OCR_MODEL_ID};
+        if self.running()
+            || self.saving_completion
+            || state
+                .read(cx)
+                .model_catalog()
+                .read(cx)
+                .has_action_in_flight()
+        {
+            return false;
+        }
+        let model = {
+            let catalog = state.read(cx).model_catalog().read(cx);
+            catalog
+                .list()
+                .rows
+                .iter()
+                .find(|row| row.id == LINUX_OCR_MODEL_ID)
+                .map(|row| DownloadModel {
+                    id: row.id.clone(),
+                    name: catalog.list().model_name(&row.id),
+                    bytes: row.bytes,
+                    installed: row.installed(),
+                })
+                .unwrap_or_else(|| DownloadModel {
+                    id: LINUX_OCR_MODEL_ID.into(),
+                    name: "Ocrs Tile OCR (Linux)".into(),
+                    bytes: LINUX_OCR_MODEL_BYTES,
+                    installed: false,
+                })
+        };
+        if model.installed {
+            return false;
+        }
+        self.start(state, DownloadPurpose::LinuxOcr, vec![model], cx)
+    }
+
     fn start(
         &mut self,
         state: Entity<AppState>,
+        purpose: DownloadPurpose,
         models: Vec<DownloadModel>,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.running() || models.iter().all(|row| row.installed) {
+        if self.running()
+            || self.saving_completion
+            || state
+                .read(cx)
+                .model_catalog()
+                .read(cx)
+                .has_action_in_flight()
+            || models.iter().all(|row| row.installed)
+        {
             return false;
         }
+        self.terminal_refresh_done = false;
+        if matches!(purpose, DownloadPurpose::SpeechProfile { .. }) {
+            self.completion_save_error = None;
+        }
+        self.purpose = Some(purpose.clone());
         let total = models.iter().map(|model| model.bytes).sum();
         let mut installed = models
             .iter()
@@ -573,7 +808,6 @@ impl ModelDownloads {
         let stop = Arc::new(AtomicBool::new(false));
         self.stop = Some(stop.clone());
         let cli = state.read(cx).cli().clone();
-        let profile = state.read(cx).config().profile.clone();
         cx.spawn(async move |this, cx| {
             let mut end = DownloadStatus::Done(total);
             for model in models.into_iter().filter(|row| !row.installed) {
@@ -615,32 +849,61 @@ impl ModelDownloads {
                     _ => unreachable!("a finished pull returns a terminal state"),
                 }
             }
-            if matches!(end, DownloadStatus::Done(_)) {
-                let saved = this.update(cx, |_, cx| {
-                    update_config(
-                        &state,
-                        move |config| {
-                            if config.profile == profile {
-                                mark_setup_completed(config, Step::Models.id());
-                            }
-                        },
-                        cx,
-                    )
+            if matches!(end, DownloadStatus::Done(_))
+                && let DownloadPurpose::SpeechProfile { fingerprint } = purpose
+            {
+                let _ = this.update(cx, |this, cx| {
+                    this.pull = None;
+                    this.stop = None;
+                    this.saving_completion = true;
+                    cx.notify();
                 });
-                if let Ok(saved) = saved
-                    && let Err(error) = saved.await
-                {
-                    end = DownloadStatus::Failed(error);
-                }
+                let save_error = confirm_and_save_models_completion(state, fingerprint, cx).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.completion_save_error = save_error;
+                    this.saving_completion = false;
+                    this.terminal_refresh_done = true;
+                    this.set_status(end, cx);
+                });
+            } else {
+                let _ = this.update(cx, |this, cx| {
+                    this.pull = None;
+                    this.stop = None;
+                    this.set_status(end, cx);
+                });
             }
-            let _ = this.update(cx, |this, cx| {
-                this.pull = None;
-                this.stop = None;
-                this.set_status(end, cx);
-            });
         })
         .detach();
         true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_running_speech_profile_for_test(
+        &mut self,
+        profile: &broscribe_core::config::Profile,
+        percent: u8,
+        total: u64,
+        cx: &mut Context<Self>,
+    ) {
+        self.purpose = Some(DownloadPurpose::SpeechProfile {
+            fingerprint: profile.speech_profile_fingerprint(),
+        });
+        self.stop = Some(Arc::new(AtomicBool::new(false)));
+        self.saving_completion = false;
+        self.set_status(DownloadStatus::Running { percent, total }, cx);
+    }
+
+    #[cfg(test)]
+    fn set_linux_ocr_status_for_test(
+        &mut self,
+        status: DownloadStatus,
+        cancellable: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.purpose = Some(DownloadPurpose::LinuxOcr);
+        self.stop = cancellable.then(|| Arc::new(AtomicBool::new(false)));
+        self.saving_completion = false;
+        self.set_status(status, cx);
     }
 }
 
@@ -2271,14 +2534,8 @@ pub struct SetupAssistant {
 
     // 3 Models
     machine: Option<MachineInfo>,
-    models: Option<std::result::Result<ModelsList, String>>,
     models_expanded: bool,
     profile_notice: Option<Outcome>,
-    models_generation: u64,
-    sample: TryState<String>,
-    sample_cancelled: Option<Arc<AtomicBool>>,
-    /// The example-audio test's run is over.
-    sample_ended: Option<RunEnd>,
 
     // 4 Your voice
     name: Entity<InputState>,
@@ -2382,13 +2639,10 @@ impl SetupAssistant {
                 .default_value(days.to_string())
         });
         let downloads = state.read(cx).model_downloads().clone();
+        let model_catalog = state.read(cx).model_catalog().clone();
         let mut subscriptions = vec![
-            cx.observe(&downloads, |this: &mut Self, downloads, cx| {
-                if !downloads.read(cx).running() && this.step != Step::Welcome {
-                    this.load_models(cx);
-                }
-                cx.notify();
-            }),
+            cx.observe(&downloads, |_, _, cx| cx.notify()),
+            cx.observe(&model_catalog, |_, _, cx| cx.notify()),
             cx.subscribe_in(&retention_days, window, |this, _, event, window, cx| {
                 if this.step == Step::Storage
                     && matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur)
@@ -2430,9 +2684,21 @@ impl SetupAssistant {
                 this.release(cx);
                 this.state.update(cx, |s, _| s.setup_assistant_closed());
             }),
-            // Back from System Settings: the Accessibility grant may have changed.
+            // Back from System Settings: the Accessibility grant, config, or
+            // model store may have changed.
             cx.observe_window_activation(window, |this, window, cx| {
                 if this.visible && window.is_window_active() {
+                    if this.step != Step::Welcome {
+                        this.state.update(cx, |s, cx| s.schedule_config_reload(cx));
+                        let catalog = this.state.read(cx).model_catalog().clone();
+                        let should_refresh = {
+                            let c = catalog.read(cx);
+                            !c.loading() && !c.doctor_running() && !c.is_busy(cx)
+                        };
+                        if should_refresh {
+                            catalog.update(cx, |c, cx| c.schedule_refresh(cx));
+                        }
+                    }
                     if this.step == Step::MeetingApps {
                         this.load_meeting_apps(cx);
                     } else {
@@ -2587,13 +2853,8 @@ impl SetupAssistant {
             accessibility_poll: None,
             helper_install: HelperInstall::Idle,
             machine: None,
-            models: None,
             models_expanded: false,
             profile_notice: None,
-            models_generation: 0,
-            sample: TryState::Idle,
-            sample_cancelled: None,
-            sample_ended: None,
             name,
             emails,
             saved_identity: (
@@ -2713,22 +2974,22 @@ impl SetupAssistant {
             Step::AudioCheck => self.load_devices(cx),
             Step::TryIt => {
                 self.load_devices(cx);
-                self.load_models(cx);
+                self.ensure_models_loaded(cx);
                 self.load_me_exists(cx);
             }
             Step::Ready | Step::Overview => {
-                self.load_models(cx);
+                self.ensure_models_loaded(cx);
                 self.load_devices(cx);
                 self.load_me_exists(cx);
                 self.load_meeting_apps(cx);
             }
             Step::Languages | Step::Models => {
                 self.load_machine(cx);
-                self.load_models(cx);
+                self.ensure_models_loaded(cx);
             }
             Step::Voice => {
                 self.load_devices(cx);
-                self.load_models(cx);
+                self.ensure_models_loaded(cx);
                 self.load_me_exists(cx);
                 if self.passage.is_none() {
                     self.load_passage(cx);
@@ -2737,13 +2998,11 @@ impl SetupAssistant {
             Step::Summaries => self
                 .providers
                 .update(cx, |providers, cx| providers.reload(cx)),
-            Step::Words => self.load_models(cx),
+            Step::Words => self.ensure_models_loaded(cx),
             Step::MeetingApps => {
                 self.load_meeting_apps(cx);
-                if self.system_settings.host_platform() == HostPlatform::Linux
-                    && self.models.is_none()
-                {
-                    self.load_models(cx);
+                if self.system_settings.host_platform() == HostPlatform::Linux {
+                    self.ensure_models_loaded(cx);
                 }
             }
             Step::Agents => self.agents.update(cx, |agents, cx| agents.reload(cx)),
@@ -2829,12 +3088,42 @@ impl SetupAssistant {
                             .update(cx, |_, cx| cx.emit(crate::state::AppEvent::SetupFinished));
                     }
                     Ok(()) => {
-                        if step == Step::Models
-                            && this.wants_download(cx)
-                            && !this.download_profile(cx)
-                        {
-                            cx.notify();
-                            return;
+                        if step == Step::Models {
+                            let profile = this.state.read(cx).config().profile.clone();
+                            let running_speech = this
+                                .download(cx)
+                                .read(cx)
+                                .running_for_speech_profile(&profile);
+                            if !running_speech {
+                                let required = {
+                                    let catalog = this.state.read(cx).model_catalog().read(cx);
+                                    if !catalog.list_matches_profile(&profile) {
+                                        None
+                                    } else {
+                                        Some(required_profile_models(catalog.list()).map(|rows| {
+                                            rows.into_iter().any(|row| !row.installed())
+                                        }))
+                                    }
+                                };
+                                match required {
+                                    None => {
+                                        cx.notify();
+                                        return;
+                                    }
+                                    Some(Err(err)) => {
+                                        this.progress_error = Some(err);
+                                        cx.notify();
+                                        return;
+                                    }
+                                    Some(Ok(true)) => {
+                                        if !this.download_profile(cx) {
+                                            cx.notify();
+                                            return;
+                                        }
+                                    }
+                                    Some(Ok(false)) => {}
+                                }
+                            }
                         }
                         this.skip(cx);
                     }
@@ -2957,24 +3246,60 @@ impl SetupAssistant {
         }
         self.language_error = None;
         let value = (!text.is_empty()).then_some(text);
-        let ready = self.step == Step::Models
-            && self
-                .models
-                .as_ref()
-                .and_then(|list| required_models(list.as_ref().ok()?).ok())
-                .is_some_and(|rows| rows.iter().all(|row| row.installed()));
-        let saved = update_config(
-            &self.state,
-            move |c| {
-                c.default_language = value;
-                mark_setup_completed(c, Step::Languages.id());
-                if ready {
-                    mark_setup_completed(c, Step::Models.id());
-                }
-            },
-            cx,
-        );
+        let config = self.state.read(cx).config().clone();
+        let needs_models_completion = self.step == Step::Models && !Step::Models.completed(&config);
+        let cached_ready_fp = if needs_models_completion {
+            let catalog = self.state.read(cx).model_catalog().read(cx);
+            (catalog.list_matches_profile(&config.profile)
+                && catalog.list().all_profile_models_installed())
+            .then(|| config.profile.speech_profile_fingerprint())
+        } else {
+            None
+        };
+        let state = self.state.clone();
         let task = cx.spawn(async move |this, cx| {
+            let ready_fingerprint = if let Some(fp) = cached_ready_fp {
+                let fresh = cx
+                    .update(|cx| {
+                        state
+                            .read(cx)
+                            .model_catalog()
+                            .clone()
+                            .update(cx, |c, cx| c.refresh_checked(cx))
+                    })
+                    .await;
+                match fresh {
+                    Ok(list)
+                        if list
+                            .speech_profile_fingerprint
+                            .as_deref()
+                            .is_some_and(|listed| listed == fp.as_str())
+                            && list.all_profile_models_installed() =>
+                    {
+                        Some(fp)
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let saved = cx.update(|cx| {
+                let data_dir = state.read(cx).paths().data_dir.clone();
+                update_config(
+                    &state,
+                    move |c| {
+                        c.default_language = value;
+                        mark_setup_completed(c, Step::Languages.id());
+                        if let Some(expected_fp) = ready_fingerprint.as_deref()
+                            && c.effective_profile(&data_dir).speech_profile_fingerprint()
+                                == expected_fp
+                        {
+                            mark_setup_completed(c, Step::Models.id());
+                        }
+                    },
+                    cx,
+                )
+            });
             let result = saved.await;
             if result.is_ok() {
                 this.update(cx, |this, cx| {
@@ -3227,7 +3552,7 @@ impl SetupAssistant {
 
     // ---- 5 Audio check ----
     fn start_audio_check(&mut self, cx: &mut Context<Self>) {
-        if self.audio_checking || self.busy {
+        if self.audio_checking || self.model_action_busy(cx) {
             return;
         }
         if self.helper != Some(Ok(HelperRoute::Running)) {
@@ -3915,80 +4240,77 @@ impl SetupAssistant {
         .detach();
     }
 
-    fn load_models(&mut self, cx: &mut Context<Self>) {
-        self.models_generation += 1;
-        let generation = self.models_generation;
-        let task = self
-            .state
-            .read(cx)
-            .run_cli(args(["models", "list"]), ChildKind::Command, cx);
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            this.update(cx, |this, cx| {
-                if this.models_generation != generation {
-                    return;
-                }
-                this.models = Some(
-                    result
-                        .map(|v| parse_models_list(&v))
-                        .map_err(|e| e.user_text()),
-                );
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
+    pub(in crate::views::setup) fn model_action_busy(&self, cx: &App) -> bool {
+        self.busy
+            || self
+                .state
+                .read(cx)
+                .model_catalog()
+                .read(cx)
+                .has_action_in_flight()
     }
 
-    fn choose_profile(&mut self, profile: String, cx: &mut Context<Self>) {
-        if self.busy || self.download(cx).read(cx).running() {
+    fn ensure_models_loaded(&mut self, cx: &mut Context<Self>) {
+        let watched = self.state.read(cx).data_dir_watched();
+        let catalog = self.state.read(cx).model_catalog().clone();
+        if !watched {
+            let should_refresh = {
+                let c = catalog.read(cx);
+                !c.is_busy(cx) && !c.doctor_running()
+            };
+            if should_refresh {
+                catalog.update(cx, |c, cx| c.refresh(cx));
+                return;
+            }
+        }
+        catalog.update(cx, |c, cx| c.ensure_loaded(cx));
+    }
+
+    fn load_models(&mut self, cx: &mut Context<Self>) {
+        let catalog = self.state.read(cx).model_catalog().clone();
+        catalog.update(cx, |c, cx| c.refresh(cx));
+    }
+
+    fn chain_pending_cancel(&mut self, extra: Shared<Task<()>>, cx: &mut App) {
+        let previous = self.pending_cancel.clone();
+        let task = cx
+            .spawn(async move |_| {
+                if let Some(previous) = previous {
+                    previous.await;
+                }
+                extra.await;
+            })
+            .shared();
+        self.pending_cancel = Some(task.clone());
+        cx.spawn(async move |_| task.await).detach();
+    }
+
+    fn choose_speech_model(&mut self, model_id: String, cx: &mut Context<Self>) {
+        if self.busy {
             return;
         }
-        let model_name = self
-            .models
-            .as_ref()
-            .and_then(|list| list.as_ref().ok())
-            .and_then(|list| {
-                list.profiles
-                    .iter()
-                    .find(|choice| choice.id == profile)
-                    .map(|choice| list.model_name(&choice.asr))
-            })
-            .unwrap_or_else(|| "the selected speech model".into());
         self.profile_notice = None;
-        self.cancel_sample(cx);
-        self.sample = TryState::Idle;
-        self.busy = true;
-        cx.notify();
-        let task = self.state.read(cx).run_cli(
-            args(["setup", "--profile", profile.as_str(), "--non-interactive"]),
-            ChildKind::Command,
-            cx,
-        );
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            let Ok(reload) = this.update(cx, |this, cx| {
-                this.profile_notice = Some(match result {
-                    Ok(_) => Outcome::Ok(format!("Now using {model_name}.")),
-                    Err(e) => Outcome::Err(failure_text(
-                        &format!("Couldn't switch to {model_name}."),
-                        &e.user_text(),
-                        "",
-                    )),
-                });
-                reload_config(&this.state, cx)
-            }) else {
-                return;
-            };
-            reload.await;
-            this.update(cx, |this, cx| {
-                this.busy = false;
-                this.load_models(cx);
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
+        let catalog = self.state.read(cx).model_catalog().clone();
+        let started = catalog.update(cx, |c, cx| {
+            c.use_model(
+                crate::model_catalog::UseModelRequest {
+                    role: "asr".into(),
+                    id: model_id,
+                    display_name: None,
+                    allow_unverified: false,
+                    require_installed: false,
+                    expected_search: None,
+                    from_pull: false,
+                },
+                cx,
+            )
+        });
+        if started {
+            if let Some(pending) = catalog.read(cx).asr_test_pending_cancel() {
+                self.chain_pending_cancel(pending, cx);
+            }
+            cx.notify();
+        }
     }
 
     fn download<'a>(&self, cx: &'a App) -> &'a Entity<ModelDownloads> {
@@ -3996,74 +4318,92 @@ impl SetupAssistant {
     }
 
     fn download_profile(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(Ok(list)) = &self.models else {
+        if self.model_action_busy(cx) {
             return false;
+        }
+        let profile = self.state.read(cx).config().profile.clone();
+        let catalog = self.state.read(cx).model_catalog().clone();
+        let prepared = {
+            let c = catalog.read(cx);
+            if !c.list_matches_profile(&profile) {
+                return false;
+            }
+            match required_profile_models(c.list()) {
+                Ok(rows) => {
+                    let needed: u64 = rows
+                        .iter()
+                        .filter(|row| !row.installed())
+                        .map(|row| row.bytes)
+                        .sum();
+                    if self.low_disk(needed)
+                        || rows
+                            .iter()
+                            .any(|row| !row.installed() && !row.license_verified)
+                    {
+                        return false;
+                    }
+                    Ok(rows
+                        .iter()
+                        .map(|row| DownloadModel {
+                            id: row.id.clone(),
+                            name: c.list().model_name(&row.id),
+                            bytes: row.bytes,
+                            installed: row.installed(),
+                        })
+                        .collect::<Vec<_>>())
+                }
+                Err(error) => Err(error),
+            }
         };
-        let rows = match required_models(list) {
-            Ok(rows) => rows,
+        let models = match prepared {
+            Ok(models) => models,
             Err(error) => {
                 self.profile_notice = Some(Outcome::Err(error));
                 cx.notify();
                 return false;
             }
         };
-        let needed = rows
-            .iter()
-            .filter(|row| !row.installed())
-            .map(|row| row.bytes)
-            .sum();
-        if self.low_disk(needed)
-            || rows
-                .iter()
-                .any(|row| !row.installed() && !row.license_verified)
-        {
-            return false;
-        }
-        let models = rows
-            .iter()
-            .map(|row| DownloadModel {
-                id: row.id.clone(),
-                name: list.model_name(&row.id),
-                bytes: row.bytes,
-                installed: row.installed(),
-            })
-            .collect();
         let state = self.state.clone();
-        self.download(cx)
-            .clone()
-            .update(cx, |downloads, cx| downloads.start(state, models, cx))
+        let purpose = DownloadPurpose::SpeechProfile {
+            fingerprint: profile.speech_profile_fingerprint(),
+        };
+        self.download(cx).clone().update(cx, |downloads, cx| {
+            downloads.start(state, purpose, models, cx)
+        })
     }
 
     pub(in crate::views::setup) fn download_linux_ocr(&mut self, cx: &mut Context<Self>) -> bool {
         use broscribe_platform::visual::{LINUX_OCR_MODEL_BYTES, LINUX_OCR_MODEL_ID};
-        let model = self
-            .models
-            .as_ref()
-            .and_then(|res| res.as_ref().ok())
-            .and_then(|list| {
-                list.rows
-                    .iter()
-                    .find(|row| row.id == LINUX_OCR_MODEL_ID)
-                    .map(|row| DownloadModel {
-                        id: row.id.clone(),
-                        name: list.model_name(&row.id),
-                        bytes: row.bytes,
-                        installed: row.installed(),
-                    })
-            })
-            .unwrap_or_else(|| DownloadModel {
-                id: LINUX_OCR_MODEL_ID.into(),
-                name: "Ocrs Tile OCR (Linux)".into(),
-                bytes: LINUX_OCR_MODEL_BYTES,
-                installed: false,
-            });
+        if self.model_action_busy(cx) {
+            return false;
+        }
+        let model = {
+            let catalog = self.state.read(cx).model_catalog().read(cx);
+            catalog
+                .list()
+                .rows
+                .iter()
+                .find(|row| row.id == LINUX_OCR_MODEL_ID)
+                .map(|row| DownloadModel {
+                    id: row.id.clone(),
+                    name: catalog.list().model_name(&row.id),
+                    bytes: row.bytes,
+                    installed: row.installed(),
+                })
+                .unwrap_or_else(|| DownloadModel {
+                    id: LINUX_OCR_MODEL_ID.into(),
+                    name: "Ocrs Tile OCR (Linux)".into(),
+                    bytes: LINUX_OCR_MODEL_BYTES,
+                    installed: false,
+                })
+        };
         if model.installed || self.low_disk(model.bytes) {
             return false;
         }
         let state = self.state.clone();
-        self.download(cx)
-            .clone()
-            .update(cx, |downloads, cx| downloads.start(state, vec![model], cx))
+        self.download(cx).clone().update(cx, |downloads, cx| {
+            downloads.start(state, DownloadPurpose::LinuxOcr, vec![model], cx)
+        })
     }
 
     fn low_disk(&self, needed: u64) -> bool {
@@ -4077,123 +4417,60 @@ impl SetupAssistant {
         if purpose == CapturePurpose::MicCheck {
             return true;
         }
-        let Some(Ok(list)) = &self.models else {
+        let state = self.state.read(cx);
+        let profile = &state.config().profile;
+        let catalog = state.model_catalog().read(cx);
+        if !catalog.list_matches_profile(profile) {
             return false;
-        };
-        let profile = &self.state.read(cx).config().profile;
+        }
         match purpose {
             CapturePurpose::Passage | CapturePurpose::Confirmation => {
                 [&profile.vad, &profile.speaker_embedding]
                     .into_iter()
-                    .all(|id| list.rows.iter().any(|row| &row.id == id && row.installed()))
+                    .all(|id| {
+                        catalog
+                            .list()
+                            .rows
+                            .iter()
+                            .any(|row| &row.id == id && row.installed())
+                    })
             }
-            CapturePurpose::TryIt => {
-                required_models(list).is_ok_and(|rows| rows.iter().all(|row| row.installed()))
-            }
+            CapturePurpose::TryIt => catalog.list().all_profile_models_installed(),
             CapturePurpose::MicCheck => true,
         }
     }
 
-    /// Transcribes the active ASR model's example audio (see
-    /// [`find_sample_wav`]) through the CLI child using a temporary copy.
-    /// Without `--save-as-meeting`, the child saves nothing.
-    /// The microphone is not used.
+    /// Transcribes a short bundled example recording with the active ASR model
+    /// (`setup try --model-example --asr-only`). Nothing is saved and the
+    /// microphone is not used.
     fn test_transcription(&mut self, cx: &mut Context<Self>) {
-        if self.busy || self.sample == TryState::Running {
+        if self.busy {
             return;
         }
-        let cancelled = Arc::new(AtomicBool::new(false));
-        self.sample_cancelled = Some(cancelled.clone());
-        let (over, ended) = run_end();
-        self.sample_ended = Some(ended);
-        let child_cancelled = cancelled.clone();
-        self.sample = TryState::Running;
-        cx.notify();
-        let (data_dir, cache_dir, asr, cli) = {
-            let s = self.state.read(cx);
-            (
-                s.paths().data_dir.clone(),
-                s.paths().cache_dir.clone(),
-                s.config().profile.asr.clone(),
-                s.cli().clone(),
-            )
-        };
-        let work = async move {
-            let sample =
-                broscribe_core::fsutil::find_sample_wav(&data_dir.join("models").join(&asr))
-                    .ok_or_else(|| format!("{asr} has no example audio; download it first."))?;
-            let session = unique_name("sample", 0);
-            let dir = private_dir(&cache_dir, &session).map_err(|e| io_user_text(&e))?;
-            let copy = dir.join("sample.wav");
-            let result = std::fs::read(&sample)
-                .and_then(|bytes| write_private_file(&copy, &bytes))
-                .map_err(|e| io_user_text(&e))
-                .and_then(|()| {
-                    cli.run_blocking_cancellable(
-                        &[
-                            OsString::from("setup"),
-                            "try".into(),
-                            "--from-file".into(),
-                            copy.clone().into(),
-                            "--session".into(),
-                            session.into(),
-                        ],
-                        ChildKind::Setup,
-                        child_cancelled,
-                    )
-                    .map_err(|e: CliError| e.user_text())
-                });
-            remove_dir(&dir);
-            // This run's child is reaped and its copy removed.
-            drop(over);
-            result.map(|v| v["transcript"].as_str().unwrap_or("").to_owned())
-        };
-        let previous = self.pending_cancel.clone();
-        let executor = cx.background_executor().clone();
-        let task = cx.spawn(async move |_, _| {
-            if let Some(previous) = previous {
-                previous.await;
-            }
-            executor.spawn(work).await
-        });
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            this.update(cx, |this, cx| {
-                if cancelled.load(Ordering::SeqCst) {
-                    return;
-                }
-                this.sample_cancelled = None;
-                this.sample_ended = None;
-                this.sample = TryState::Done(result);
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
+        let asr = self.state.read(cx).config().profile.asr.clone();
+        let wait_for = self.pending_cancel.clone();
+        let catalog = self.state.read(cx).model_catalog().clone();
+        if catalog.update(cx, |c, cx| c.start_asr_test(asr, wait_for, cx)) {
+            cx.notify();
+        }
     }
 
-    /// Stops the example-audio test: only its own child is killed and
-    /// reaped (its flag), and later work waits for that.
+    /// Stops the example-audio test and chains its reap future into
+    /// `self.pending_cancel` so close/quit and subsequent runs wait for it.
     fn cancel_sample(&mut self, cx: &mut App) {
-        let Some(cancelled) = self.sample_cancelled.take() else {
-            return;
-        };
-        cancelled.store(true, Ordering::SeqCst);
-        self.sample = TryState::Idle;
-        let ended = self.sample_ended.take();
-        let previous = self.pending_cancel.clone();
-        let task = cx
-            .spawn(async move |_| {
-                if let Some(previous) = previous {
-                    previous.await;
-                }
-                if let Some(ended) = ended {
-                    let _ = ended.await;
-                }
-            })
-            .shared();
-        self.pending_cancel = Some(task.clone());
-        cx.spawn(async move |_| task.await).detach();
+        self.cancel_sample_inner(false, cx);
+    }
+
+    fn cancel_sample_from_ui(&mut self, cx: &mut Context<Self>) {
+        self.cancel_sample_inner(true, cx);
+        cx.notify();
+    }
+
+    fn cancel_sample_inner(&mut self, mark_cancelled: bool, cx: &mut App) {
+        let catalog = self.state.read(cx).model_catalog().clone();
+        if let Some(pending) = catalog.update(cx, |c, cx| c.cancel_asr_test(mark_cancelled, cx)) {
+            self.chain_pending_cancel(pending, cx);
+        }
     }
 
     // ---- 4 Your voice ----
@@ -4203,17 +4480,18 @@ impl SetupAssistant {
         self.passage = None;
     }
 
-    fn can_change_passage_language(&self) -> bool {
+    fn can_change_passage_language(&self, cx: &App) -> bool {
         self.capture.is_none()
             && self.passage_clip.is_none()
             && self.confirmation_clip.is_none()
             && self.reading_check.is_none()
             && self.voice_job.is_none()
-            && !self.busy
+            && !self.model_action_busy(cx)
     }
 
     fn choose_passage_language(&mut self, lang: &str, cx: &mut Context<Self>) {
-        if !self.can_change_passage_language() || !VOICE_LANGUAGES.iter().any(|(id, _)| *id == lang)
+        if !self.can_change_passage_language(cx)
+            || !VOICE_LANGUAGES.iter().any(|(id, _)| *id == lang)
         {
             return;
         }
@@ -5482,32 +5760,41 @@ impl SetupAssistant {
     }
 
     fn wants_download(&self, cx: &App) -> bool {
+        let state = self.state.read(cx);
+        let profile = &state.config().profile;
+        let catalog = state.model_catalog().read(cx);
         self.step == Step::Models
-            && !self.download(cx).read(cx).running()
-            && self
-                .models
-                .as_ref()
-                .and_then(|list| required_models(list.as_ref().ok()?).ok())
-                .is_some_and(|rows| rows.iter().any(|row| !row.installed()))
+            && !self
+                .download(cx)
+                .read(cx)
+                .running_for_speech_profile(profile)
+            && catalog.list_matches_profile(profile)
+            && required_profile_models(catalog.list())
+                .is_ok_and(|rows| rows.iter().any(|row| !row.installed()))
     }
 
     fn primary_enabled(&self, cx: &App) -> bool {
+        let state = self.state.read(cx);
+        let profile = &state.config().profile;
+        let downloads = state.model_downloads().read(cx);
+        let catalog = state.model_catalog().read(cx);
         let model_can_continue = self.step != Step::Models
-            || !self.busy
-                && (self.download(cx).read(cx).running()
-                    || self
-                        .models
-                        .as_ref()
-                        .and_then(|list| required_models(list.as_ref().ok()?).ok())
-                        .is_some_and(|rows| {
-                            let missing = rows.iter().filter(|row| !row.installed());
-                            !self.low_disk(missing.clone().map(|row| row.bytes).sum())
-                                && missing.clone().all(|row| row.license_verified)
-                        }));
+            || (!self.model_action_busy(cx)
+                && (downloads.running_for_speech_profile(profile)
+                    || (catalog.list_matches_profile(profile)
+                        && required_profile_models(catalog.list()).is_ok_and(|rows| {
+                            let missing: Vec<&ModelRow> =
+                                rows.into_iter().filter(|row| !row.installed()).collect();
+                            missing.is_empty()
+                                || (!downloads.running()
+                                    && !self.low_disk(missing.iter().map(|row| row.bytes).sum())
+                                    && missing.iter().all(|row| row.license_verified))
+                        }))));
         model_can_continue
             && (self.step != Step::Permissions || self.recording_access_can_continue(cx))
             && !self.advancing
-            && !(self.step == Step::AudioCheck && (self.busy || self.audio_checking))
+            && !(self.step == Step::AudioCheck
+                && (self.model_action_busy(cx) || self.audio_checking))
     }
 
     fn activate_primary(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -6265,7 +6552,11 @@ mod tests {
         assert!(setup.read_with(visual, |view, _| view.passage_clip.is_some()));
 
         setup.update(visual, |view, cx| {
-            view.models = None;
+            view.state
+                .read(cx)
+                .model_catalog()
+                .clone()
+                .update(cx, |c, cx| c.clear_for_tests(cx));
             cx.notify();
         });
         click_setup_control(visual, "Go to the language step");
@@ -6689,8 +6980,8 @@ mod tests {
         let (setup, visual) = cx.add_window_view(|window, cx| {
             let mut view = SetupAssistant::new(state.clone(), fake_deps(), window, cx);
             view.step = Step::Models;
-            let profile = &state.read(cx).config().profile;
-            view.models = Some(Ok(parse_models_list(&serde_json::json!({
+            let profile = state.read(cx).config().profile.clone();
+            let list = parse_models_list(&serde_json::json!({
                 "models": [
                     {"id": profile.asr, "display_name": "Acorn Speech", "roles": ["asr"], "state": "missing", "license_verified": true, "bytes": 570000000},
                     {"id": profile.vad, "display_name": "Acorn Detection", "roles": ["vad"], "state": "installed", "bytes": 2000000},
@@ -6698,7 +6989,12 @@ mod tests {
                 ],
                 "profiles": [{"id": "acorn", "asr": profile.asr, "active": true, "languages": ["en"]}],
                 "profile_models": [profile.asr, profile.vad, profile.speaker_embedding],
-            }))));
+            }));
+            state
+                .read(cx)
+                .model_catalog()
+                .clone()
+                .update(cx, |c, cx| c.set_list_for_tests(list, cx));
             view.machine = Some(MachineInfo { memory: 7_000_000_000, free_disk: Some(420_000_000) });
             view
         });
@@ -6719,14 +7015,9 @@ mod tests {
         });
         setup.update(visual, |this, cx| {
             this.models_expanded = true;
+            let profile = this.state.read(cx).config().profile.clone();
             this.download(cx).clone().update(cx, |downloads, cx| {
-                downloads.set_status(
-                    DownloadStatus::Running {
-                        percent: 55,
-                        total: 669_000_000,
-                    },
-                    cx,
-                );
+                downloads.set_running_speech_profile_for_test(&profile, 55, 669_000_000, cx);
                 let activity = downloads.activity_items();
                 assert_eq!(activity[0].progress.fraction, Some(0.55));
                 assert_eq!(
@@ -6760,7 +7051,7 @@ mod tests {
         for (status, expected) in [
             (
                 DownloadStatus::Cancelled,
-                "Download cancelled. Models already downloaded stay installed.",
+                "Download canceled. Models already downloaded stay installed.",
             ),
             (
                 DownloadStatus::Failed(
@@ -6788,7 +7079,17 @@ mod tests {
     #[gpui::test]
     fn selected_profile_download_keeps_running_after_setup_closes(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
-        let state = state_with_fake_cli(cx, dir.path(), |_, _| Ok(serde_json::json!({})));
+        let state = state_with_fake_cli(cx, dir.path(), |req, _| {
+            if req.full_joined().contains("models list") {
+                return Ok(serde_json::json!({
+                    "active_speech_profile": { "speech_profile_fingerprint": Config::default().profile.speech_profile_fingerprint() },
+                    "models": [{"id": "test-speech", "display_name": "Acorn", "state": "installed",
+                        "license_verified": true, "bytes": 1_000_000}],
+                    "profile_models": ["test-speech"],
+                }));
+            }
+            Ok(serde_json::json!({}))
+        });
         let data_dir = state.read_with(cx, |state, _| state.paths().data_dir.clone());
         cx.update(gpui::init);
         let main = cx.add_window(|window, cx| {
@@ -6799,11 +7100,16 @@ mod tests {
         window
             .update(cx, |setup, window, cx| {
                 setup.step = Step::Models;
-                setup.models = Some(Ok(parse_models_list(&serde_json::json!({
+                let list = parse_models_list(&serde_json::json!({
                     "models": [{"id": "test-speech", "display_name": "Acorn", "state": "missing",
                         "license_verified": true, "bytes": 1_000_000}],
                     "profile_models": ["test-speech"],
-                }))));
+                }));
+                state
+                    .read(cx)
+                    .model_catalog()
+                    .clone()
+                    .update(cx, |c, cx| c.set_list_for_tests(list, cx));
                 assert!(setup.download_profile(cx));
                 assert!(setup.download(cx).read(cx).running());
                 assert!(!Step::Models.completed(state.read(cx).config()));
@@ -8069,10 +8375,13 @@ mod tests {
         view.update(cx, |this, cx| this.go_to(Step::Words, cx));
         cx.run_until_parked();
         view.read_with(cx, |this, cx| {
-            let Some(Ok(list)) = &this.models else {
-                panic!("models not listed");
-            };
-            let note = hotword_note(list, &this.state.read(cx).config().profile.asr).unwrap();
+            let catalog = this.state.read(cx).model_catalog().read(cx);
+            assert!(
+                catalog.loaded() && catalog.error().is_none(),
+                "models not listed"
+            );
+            let note =
+                hotword_note(catalog.list(), &this.state.read(cx).config().profile.asr).unwrap();
             assert_eq!(note.model, "Acorn Voice");
             assert_eq!(note.profiles, ["Clover Voice"]);
         });
@@ -8493,16 +8802,19 @@ mod tests {
         crate::test_support::append_log_line(path, line);
     }
 
-    fn installed_voice_models(this: &mut SetupAssistant, cx: &App) {
-        let profile = &this.state.read(cx).config().profile;
+    fn installed_voice_models(this: &mut SetupAssistant, cx: &mut Context<SetupAssistant>) {
+        let profile = this.state.read(cx).config().profile.clone();
         let models = [&profile.vad, &profile.speaker_embedding].map(|id| {
             serde_json::json!({
                 "id": id, "state": "installed",
             })
         });
-        this.models = Some(Ok(parse_models_list(
-            &serde_json::json!({"models": models}),
-        )));
+        let list = parse_models_list(&serde_json::json!({"models": models}));
+        this.state
+            .read(cx)
+            .model_catalog()
+            .clone()
+            .update(cx, |c, cx| c.set_list_for_tests(list, cx));
     }
 
     fn fake_deps() -> SetupDeps {
@@ -8786,105 +9098,137 @@ mod tests {
             let w0 = words.first().map(AsRef::as_ref).unwrap_or("");
             let w1 = words.get(1).map(AsRef::as_ref).unwrap_or("");
             let w2 = words.get(2).map(AsRef::as_ref).unwrap_or("");
-            append_line(&log_for_fake, &format!("{w0} {w1} {w2}"));
-            if !words
-                .get(3)
-                .map(AsRef::<str>::as_ref)
-                .is_some_and(|p| Path::new(p).is_file())
-            {
-                return cli_result_raw(9, b"");
-            }
-            Ok(serde_json::json!({"transcript": "synthetic example words"}))
+            let w3 = words.get(3).map(AsRef::as_ref).unwrap_or("");
+            append_line(&log_for_fake, &format!("{w0} {w1} {w2} {w3}"));
+            Ok(
+                serde_json::json!({"model": Config::default().profile.asr, "transcript": "synthetic example words"}),
+            )
         });
-        let data_dir = state.read_with(cx, |s, _| s.paths().data_dir.clone());
         let asr = state.read_with(cx, |s, _| s.config().profile.asr.clone());
-        let wavs = data_dir.join("models").join(asr).join("test_wavs");
-        std::fs::create_dir_all(&wavs).unwrap();
-        std::fs::write(wavs.join("en.wav"), wav_bytes(&[0.0; 160], 16_000)).unwrap();
         let mic = Arc::new(FakeMicCapture::new(16_000));
         let deps = SetupDeps {
             mic: mic.clone(),
             system: Arc::new(FakeSystemInfo::default()),
         };
         cx.update(gpui::init);
-        let window = cx.add_window(|window, cx| SetupAssistant::new(state, deps, window, cx));
+        let window =
+            cx.add_window(|window, cx| SetupAssistant::new(state.clone(), deps, window, cx));
         window
             .update(cx, |this, _, cx| {
                 this.step = Step::Models;
+                let list = parse_models_list(&serde_json::json!({
+                    "models": [{"id": asr, "roles": ["asr"], "state": "installed"}]
+                }));
+                state
+                    .read(cx)
+                    .model_catalog()
+                    .clone()
+                    .update(cx, |c, cx| c.set_list_for_tests(list, cx));
                 this.test_transcription(cx);
-                assert_eq!(this.sample, TryState::Running);
+                assert!(matches!(
+                    state.read(cx).model_catalog().read(cx).asr_test(),
+                    AsrTestState::Running { .. }
+                ));
             })
             .unwrap();
         cx.run_until_parked();
         window
-            .update(cx, |this, _, _| {
+            .update(cx, |this, _, cx| {
                 assert_eq!(
-                    this.sample,
-                    TryState::Done(Ok("synthetic example words".into()))
+                    state.read(cx).model_catalog().read(cx).asr_test(),
+                    &AsrTestState::Done(Ok(crate::model_catalog::AsrTestResult {
+                        model: asr.clone(),
+                        transcript: "synthetic example words".into(),
+                    }))
                 );
                 assert!(this.capture.is_none());
             })
             .unwrap();
         assert!(mic.started.lock().unwrap().is_empty());
-        // `setup try` on a copy, never saved as a meeting.
+        // `setup try --model-example --asr-only` runs without mic or saving a meeting.
         assert_eq!(
             std::fs::read_to_string(&log).unwrap(),
-            "setup try --from-file\n"
+            "setup try --model-example --asr-only\n"
         );
     }
 
     #[gpui::test]
-    fn choosing_a_profile_runs_setup_profile_then_relists(cx: &mut TestAppContext) {
+    fn choosing_a_speech_model_persists_only_asr_then_relists(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
+        let data = resolve_paths(&FakePaths::new(dir.path())).unwrap().data_dir;
         let log = dir.path().join("args.log");
         let log_for_fake = log.clone();
         let state = state_with_fake_cli(cx, dir.path(), move |req, _| {
+            if req.joined().starts_with("models use asr synthetic-asr") {
+                let mut config = Config::default();
+                config.profile.asr = "synthetic-asr".into();
+                config.save(&data).unwrap();
+            }
             let words = req.words();
             let w0 = words.first().map(AsRef::as_ref).unwrap_or("");
             let w1 = words.get(1).map(AsRef::as_ref).unwrap_or("");
             let w2 = words.get(2).map(AsRef::as_ref).unwrap_or("");
-            append_line(&log_for_fake, &format!("{w0} {w1} {w2}"));
+            let w3 = words.get(3).map(AsRef::as_ref).unwrap_or("");
+            append_line(&log_for_fake, &format!("{w0} {w1} {w2} {w3}"));
             Ok(serde_json::json!({
-                "models": [],
+                "models": [
+                    {"id": "synthetic-asr", "display_name": "Synthetic ASR", "roles": ["asr"], "state": "installed", "active_for": ["asr"]}
+                ],
                 "profiles": [{"id": "multilingual", "asr": "synthetic-asr", "active": true}]
             }))
         });
         cx.update(gpui::init);
         let window =
-            cx.add_window(|window, cx| SetupAssistant::new(state, fake_deps(), window, cx));
+            cx.add_window(|window, cx| SetupAssistant::new(state.clone(), fake_deps(), window, cx));
         window
             .update(cx, |this, _, cx| {
                 this.step = Step::Models;
-                this.sample = TryState::Done(Ok("previous model's example".into()));
-                this.choose_profile("multilingual".into(), cx);
-                assert!(this.busy);
-                assert_eq!(this.sample, TryState::Idle);
+                let catalog = state.read(cx).model_catalog().clone();
+                catalog.update(cx, |c, cx| {
+                    c.set_asr_test_for_tests(
+                        AsrTestState::Done(Ok(crate::model_catalog::AsrTestResult {
+                            model: "old-asr".into(),
+                            transcript: "previous model's example".into(),
+                        })),
+                        cx,
+                    );
+                });
+                this.choose_speech_model("synthetic-asr".into(), cx);
+                assert!(catalog.read(cx).has_action_in_flight());
+                assert_eq!(catalog.read(cx).asr_test(), &AsrTestState::Idle);
             })
             .unwrap();
         cx.run_until_parked();
         window
-            .update(cx, |this, _, _| {
-                assert!(!this.busy);
-                assert!(matches!(this.profile_notice, Some(Outcome::Ok(_))));
-                let Some(Ok(list)) = &this.models else {
-                    panic!("models not relisted");
-                };
-                assert!(list.profiles[0].active);
+            .update(cx, |_this, _, cx| {
+                let catalog = state.read(cx).model_catalog().read(cx);
+                assert!(!catalog.has_action_in_flight());
+                assert!(matches!(
+                    catalog.role_outcome("asr"),
+                    Some((kit::StatusKind::Done, _))
+                ));
+                assert!(
+                    catalog.loaded() && catalog.error().is_none(),
+                    "models not relisted"
+                );
+                assert!(catalog.list().profiles[0].active);
             })
             .unwrap();
         let cancelled = Arc::new(AtomicBool::new(false));
         window
             .update(cx, |this, _, cx| {
-                this.sample = TryState::Running;
-                this.sample_cancelled = Some(cancelled.clone());
-                this.choose_profile("default".into(), cx);
+                let catalog = state.read(cx).model_catalog().clone();
+                catalog.update(cx, |c, cx| {
+                    c.set_asr_test_running_for_tests("synthetic-asr".into(), cancelled.clone(), cx);
+                });
+                this.choose_speech_model("parakeet-tdt-0.6b-v3".into(), cx);
                 assert!(cancelled.load(Ordering::SeqCst));
-                assert_eq!(this.sample, TryState::Idle);
+                assert_eq!(catalog.read(cx).asr_test(), &AsrTestState::Idle);
             })
             .unwrap();
         let log = std::fs::read_to_string(&log).unwrap();
         let mut lines = log.lines();
-        assert_eq!(lines.next(), Some("setup --profile multilingual"));
+        assert_eq!(lines.next(), Some("models use asr synthetic-asr"));
         assert!(lines.any(|l| l.starts_with("models list")), "{log}");
     }
 
@@ -8914,21 +9258,37 @@ mod tests {
         std::fs::write(
             &listing,
             serde_json::json!({"models": rows, "profiles": [],
+                "active_speech_profile": {"speech_profile_fingerprint": Config::default().profile.speech_profile_fingerprint()},
                 "profile_models": ["synthetic-vad", "synthetic-asr", "synthetic-live",
                                    "synthetic-diar", "synthetic-emb"]})
             .to_string(),
         )
         .unwrap();
+        let pulled = Arc::new(Mutex::new(BTreeSet::<String>::new()));
+        let pulled_for_fake = Arc::clone(&pulled);
         let state = state_with_fake_cli(cx, dir.path(), move |req, _| {
             let words = req.words();
             let w0 = words.first().map(AsRef::as_ref).unwrap_or("");
             let w1 = words.get(1).map(AsRef::as_ref).unwrap_or("");
             let w2 = words.get(2).map(AsRef::as_ref).unwrap_or("");
             append_line(&log_for_fake, &format!("{w0} {w1} {w2}"));
-            if w1 == "list" {
+            if w1 == "pull" {
+                pulled_for_fake.lock().unwrap().insert(w2.to_owned());
+                Ok(serde_json::json!({}))
+            } else if w1 == "list" {
                 let bytes = std::fs::read(&listing_for_fake)
                     .map_err(|e| CliError::new("io", e.to_string()))?;
-                cli_result_raw(0, &bytes)
+                let mut val: serde_json::Value = serde_json::from_slice(&bytes)
+                    .map_err(|e| CliError::new("io", e.to_string()))?;
+                let done = pulled_for_fake.lock().unwrap();
+                if let Some(arr) = val["models"].as_array_mut() {
+                    for row in arr {
+                        if row["id"].as_str().is_some_and(|id| done.contains(id)) {
+                            row["state"] = serde_json::json!("installed");
+                        }
+                    }
+                }
+                Ok(val)
             } else {
                 Ok(serde_json::json!({}))
             }
@@ -11659,11 +12019,13 @@ mod tests {
                         view.run_try(synthetic_reading(), cx);
                         view.try_job.as_ref().unwrap().cancelled.clone()
                     } else {
-                        view.models = Some(Ok(parse_models_list(&serde_json::json!({"models": [
+                        let list = parse_models_list(&serde_json::json!({"models": [
                             {"id":asr, "state":"installed", "roles":["asr"]},
-                        ], "profile_models": [asr]}))));
+                        ], "profile_models": [asr]}));
+                        let catalog = view.state.read(cx).model_catalog().clone();
+                        catalog.update(cx, |c, cx| c.set_list_for_tests(list, cx));
                         view.test_transcription(cx);
-                        view.sample_cancelled.as_ref().unwrap().clone()
+                        catalog.read(cx).asr_test_cancelled_for_tests().unwrap()
                     }
                 });
                 visual.update(|window, cx| {
@@ -11701,5 +12063,709 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[gpui::test]
+    fn save_language_toctou_and_fresh_confirmation_prevent_stale_models_completion(
+        cx: &mut TestAppContext,
+    ) {
+        // Case (a): A is installed -> Continue -> external switch to B before Config::update
+        // acquires the lock -> delayed language save must NOT re-mark "models" complete.
+        let dir = tempfile::tempdir().unwrap();
+        let data_for_cli = broscribe_platform::resolve_paths(
+            &broscribe_platform::fakes::FakePaths::new(dir.path()),
+        )
+        .unwrap()
+        .data_dir;
+        std::fs::create_dir_all(&data_for_cli).unwrap();
+        let mut cfg_a = Config::default();
+        cfg_a.profile.asr = "parakeet-tdt-0.6b-v3".into();
+        cfg_a.save(&data_for_cli).unwrap();
+        let fp_a = cfg_a.profile.speech_profile_fingerprint();
+
+        let switch_on_list = Arc::new(AtomicBool::new(false));
+        let switch_c = Arc::clone(&switch_on_list);
+        let data_c = data_for_cli.clone();
+        let fp_a_c = fp_a.clone();
+        let state = state_with_fake_cli(cx, dir.path(), move |req, _| {
+            if req.full_joined().contains("models list") {
+                if switch_c.load(Ordering::SeqCst) {
+                    // External switch A -> B happened after fresh list saw A installed,
+                    // right before save_language writes config.toml.
+                    Config::update(&data_c, |c| {
+                        c.profile.asr = "whisper-small".into();
+                        c.setup.completed_steps.retain(|s| s != "models");
+                        Ok(())
+                    })
+                    .unwrap();
+                }
+                return Ok(serde_json::json!({
+                    "active_speech_profile": { "speech_profile_fingerprint": fp_a_c },
+                    "profile_models": ["parakeet-tdt-0.6b-v3"],
+                    "models": [{"id": "parakeet-tdt-0.6b-v3", "roles": ["asr"], "state": "installed", "license_verified": true}]
+                }));
+            }
+            Ok(serde_json::json!({}))
+        });
+        cx.update(gpui::init);
+        let window = cx.add_window(|window, cx| {
+            let mut view = SetupAssistant::new(state.clone(), fake_deps(), window, cx);
+            view.step = Step::Models;
+            view
+        });
+        // Prime cached catalog with A installed.
+        state.update(cx, |s, cx| {
+            s.model_catalog().update(cx, |c, cx| c.refresh(cx))
+        });
+        cx.run_until_parked();
+
+        // Trigger Continue while external switch fires during fresh confirmation.
+        switch_on_list.store(true, Ordering::SeqCst);
+        window
+            .update(cx, |this, _, cx| this.save_language(false, cx))
+            .unwrap();
+        cx.run_until_parked();
+        let disk = Config::load(&data_for_cli).unwrap();
+        assert_eq!(disk.profile.asr, "whisper-small");
+        assert!(
+            !disk.setup.completed_steps.iter().any(|s| s == "models"),
+            "delayed language save must NOT re-mark models complete after external switch A -> B"
+        );
+
+        // Case (b): Same-fingerprint live_model dependency added before Continue ->
+        // fresh refresh_checked sees newly missing model and does NOT mark "models" complete.
+        let dir2 = tempfile::tempdir().unwrap();
+        let data2 = broscribe_platform::resolve_paths(&broscribe_platform::fakes::FakePaths::new(
+            dir2.path(),
+        ))
+        .unwrap()
+        .data_dir;
+        std::fs::create_dir_all(&data2).unwrap();
+        let mut cfg2 = Config::default();
+        cfg2.save(&data2).unwrap();
+        let fp2 = cfg2.profile.speech_profile_fingerprint();
+        let fp2_c = fp2.clone();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_c = Arc::clone(&calls);
+        let state2 = state_with_fake_cli(cx, dir2.path(), move |req, _| {
+            if req.full_joined().contains("models list") {
+                let n = calls_c.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 1 {
+                    return Ok(serde_json::json!({
+                        "active_speech_profile": { "speech_profile_fingerprint": fp2_c },
+                        "profile_models": ["parakeet-tdt-0.6b-v3"],
+                        "models": [{"id": "parakeet-tdt-0.6b-v3", "roles": ["asr"], "state": "installed", "license_verified": true}]
+                    }));
+                }
+                return Ok(serde_json::json!({
+                    "active_speech_profile": { "speech_profile_fingerprint": fp2_c },
+                    "profile_models": ["parakeet-tdt-0.6b-v3", "newly-added-live"],
+                    "models": [
+                        {"id": "parakeet-tdt-0.6b-v3", "roles": ["asr"], "state": "installed", "license_verified": true},
+                        {"id": "newly-added-live", "roles": ["live"], "state": "missing", "license_verified": true}
+                    ]
+                }));
+            }
+            Ok(serde_json::json!({}))
+        });
+        let win2 = cx.add_window(|window, cx| {
+            let mut view = SetupAssistant::new(state2.clone(), fake_deps(), window, cx);
+            view.step = Step::Models;
+            view
+        });
+        state2.update(cx, |s, cx| {
+            s.model_catalog().update(cx, |c, cx| c.refresh(cx))
+        });
+        cx.run_until_parked();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        win2.update(cx, |this, _, cx| this.save_language(false, cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let disk2 = Config::load(&data2).unwrap();
+        assert!(
+            !disk2.setup.completed_steps.iter().any(|s| s == "models"),
+            "fresh refresh_checked must prevent completing models when live_model is missing"
+        );
+    }
+
+    #[gpui::test]
+    fn setup_models_stays_on_step_when_refreshed_profile_cannot_resolve(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let fp = Config::default().profile.speech_profile_fingerprint();
+        let fp_c = fp.clone();
+        let list_calls = Arc::new(AtomicUsize::new(0));
+        let calls_c = Arc::clone(&list_calls);
+        let state = state_with_fake_cli(cx, dir.path(), move |req, _| {
+            if req.full_joined().contains("models list") {
+                let n = calls_c.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 1 {
+                    return Ok(serde_json::json!({
+                        "active_speech_profile": { "speech_profile_fingerprint": fp_c },
+                        "profile_models": ["acorn"],
+                        "models": [{"id": "acorn", "display_name": "Acorn", "roles": ["asr"], "state": "installed", "bytes": 1000}]
+                    }));
+                }
+                return Ok(serde_json::json!({
+                    "active_speech_profile": { "speech_profile_fingerprint": fp_c },
+                    "profile_models_error": "Selected VAD model 'custom-vad' is missing from models.toml.",
+                    "models": [{"id": "acorn", "display_name": "Acorn", "roles": ["asr"], "state": "installed", "bytes": 1000}]
+                }));
+            }
+            Ok(serde_json::json!({}))
+        });
+
+        cx.update(gpui::init);
+        let win = cx.add_window(|window, cx| {
+            let mut view = SetupAssistant::new(state.clone(), fake_deps(), window, cx);
+            view.step = Step::Models;
+            view
+        });
+        state.update(cx, |s, cx| {
+            s.model_catalog().update(cx, |c, cx| c.refresh(cx))
+        });
+        cx.run_until_parked();
+        assert_eq!(list_calls.load(Ordering::SeqCst), 1);
+
+        win.update(cx, |this, _, cx| this.save_language(true, cx))
+            .unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(list_calls.load(Ordering::SeqCst), 2);
+        win.read_with(cx, |this, _| {
+            assert_eq!(
+                this.step,
+                Step::Models,
+                "resolution error on refreshed profile must keep Setup on Models"
+            );
+            assert!(
+                this.progress_error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("custom-vad")),
+                "resolution error must be surfaced: {:?}",
+                this.progress_error
+            );
+        })
+        .unwrap();
+        let data_dir = state.read_with(cx, |s, _| s.paths().data_dir.clone());
+        let disk = Config::load(&data_dir).unwrap();
+        assert!(
+            !disk.setup.completed_steps.iter().any(|s| s == "models"),
+            "models step must not be marked complete when profile resolution failed"
+        );
+    }
+
+    #[gpui::test]
+    fn setup_save_retry_requires_explicit_profile_identity_and_never_redownloads(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let lists = Arc::new(AtomicUsize::new(0));
+        let calls = lists.clone();
+        let fp = Config::default().profile.speech_profile_fingerprint();
+        let confirmed = fp.clone();
+        let state = state_with_fake_cli(cx, dir.path(), move |req, _| {
+            assert_eq!(req.joined(), "models list");
+            let mut list = serde_json::json!({
+                "profile_models": ["acorn"],
+                "models": [{"id":"acorn", "state":"installed", "roles":["asr"]}]
+            });
+            if calls.fetch_add(1, Ordering::SeqCst) != 0 {
+                list["active_speech_profile"] =
+                    serde_json::json!({"speech_profile_fingerprint": confirmed});
+            }
+            Ok(list)
+        });
+        let downloads = state.read_with(cx, |s, _| s.model_downloads().clone());
+        for expected in [false, true] {
+            downloads.update(cx, |d, cx| {
+                d.completion_save_error = Some((fp.clone(), "Couldn’t save.".into()));
+                assert!(d.retry_save_completion(state.clone(), fp.clone(), cx));
+                assert!(!d.retry_save_completion(state.clone(), fp.clone(), cx));
+            });
+            cx.run_until_parked();
+            state.read_with(cx, |s, _| {
+                let saved = Config::load(&s.paths().data_dir).unwrap();
+                assert_eq!(
+                    saved.setup.completed_steps,
+                    s.config().setup.completed_steps
+                );
+                assert_eq!(
+                    saved.setup.completed_steps.iter().any(|id| id == "models"),
+                    expected
+                );
+            });
+        }
+        assert_eq!(lists.load(Ordering::SeqCst), 2);
+    }
+
+    #[gpui::test]
+    fn setup_completion_confirmation_single_refresh_can_cancel_and_retry_save_guard(
+        cx: &mut TestAppContext,
+    ) {
+        // (a) Normal SpeechProfile::Done with BOTH Settings and Setup open AND an armed
+        // debounce timer invokes `models list` EXACTLY ONCE after transfer ends, marks
+        // "models" complete, and omits Cancel in Activity & Setup while saving_completion.
+        let dir = tempfile::tempdir().unwrap();
+        let data = broscribe_platform::resolve_paths(&broscribe_platform::fakes::FakePaths::new(
+            dir.path(),
+        ))
+        .unwrap()
+        .data_dir;
+        std::fs::create_dir_all(&data).unwrap();
+        let mut cfg = Config::default();
+        cfg.save(&data).unwrap();
+        let fp = cfg.profile.speech_profile_fingerprint();
+        let fp_c = fp.clone();
+
+        let post_pull_lists = Arc::new(AtomicUsize::new(0));
+        let post_pull_c = Arc::clone(&post_pull_lists);
+        let pull_done = Arc::new(AtomicBool::new(false));
+        let pull_done_c = Arc::clone(&pull_done);
+
+        let state = state_with_fake_cli(cx, dir.path(), move |req, _| {
+            let full = req.full_joined();
+            if full.contains("models pull") {
+                pull_done_c.store(true, Ordering::SeqCst);
+                return Ok(serde_json::json!({"installed": "test-asr"}));
+            }
+            if full.contains("models list") {
+                let done = pull_done_c.load(Ordering::SeqCst);
+                if done {
+                    post_pull_c.fetch_add(1, Ordering::SeqCst);
+                }
+                return Ok(serde_json::json!({
+                    "active_speech_profile": { "speech_profile_fingerprint": fp_c },
+                    "profile_models": ["test-asr"],
+                    "models": [{"id": "test-asr", "display_name": "Test ASR", "roles": ["asr"],
+                                "state": if done { "installed" } else { "missing" },
+                                "license_verified": true, "bytes": 1_000_000}]
+                }));
+            }
+            Ok(serde_json::json!({}))
+        });
+
+        cx.update(gpui::init);
+        let _settings = cx.add_window(|window, cx| {
+            crate::views::settings::SettingsView::new(state.clone(), fake_deps(), window, cx)
+        });
+        let (setup, setup_vcx) = cx.add_window_view(|window, cx| {
+            let mut view = SetupAssistant::new(state.clone(), fake_deps(), window, cx);
+            view.step = Step::Models;
+            view
+        });
+        setup_vcx.run_until_parked();
+        assert_eq!(post_pull_lists.load(Ordering::SeqCst), 0);
+
+        // Observe ModelDownloads live to verify `saving_completion` + `!can_cancel()` + Activity
+        // omitting Cancel during the live confirmation window.
+        let saw_finalizing = Arc::new(AtomicBool::new(false));
+        let saw_c = Arc::clone(&saw_finalizing);
+        let _obs = setup_vcx.update(|_, cx| {
+            let downloads = state.read(cx).model_downloads().clone();
+            cx.observe(&downloads, move |downloads, cx| {
+                let d = downloads.read(cx);
+                if d.saving_completion() {
+                    assert!(!d.can_cancel());
+                    let items = d.activity_items();
+                    assert_eq!(items.len(), 1);
+                    assert!(
+                        items[0].actions.is_empty(),
+                        "Activity must expose NO Cancel action during saving_completion"
+                    );
+                    saw_c.store(true, Ordering::SeqCst);
+                }
+            })
+        });
+
+        // Arm a pending debounce timer right before starting download.
+        setup_vcx.update(|_, cx| {
+            state
+                .read(cx)
+                .model_catalog()
+                .clone()
+                .update(cx, |c, cx| c.schedule_refresh(cx));
+            setup.update(cx, |this, cx| assert!(this.download_profile(cx)));
+        });
+        setup_vcx.executor().advance_clock(Duration::from_secs(1));
+        setup_vcx.run_until_parked();
+
+        assert!(
+            saw_finalizing.load(Ordering::SeqCst),
+            "live SpeechProfile::Done must enter saving_completion with Finalizing Activity"
+        );
+        assert_eq!(
+            post_pull_lists.load(Ordering::SeqCst),
+            1,
+            "normal SpeechProfile::Done with both windows open must run models list exactly once"
+        );
+        assert!(state.read_with(setup_vcx, |s, _| {
+            s.config()
+                .setup
+                .completed_steps
+                .iter()
+                .any(|id| id == Step::Models.id())
+        }));
+        assert!(state.read_with(setup_vcx, |s, cx| {
+            s.model_downloads()
+                .read(cx)
+                .done_for_speech_profile(&s.config().profile)
+        }));
+
+        // Also assert Setup's matching-profile transfer UI omits Cancel outright while saving_completion is true.
+        setup_vcx.update(|window, cx| {
+            state
+                .read(cx)
+                .model_downloads()
+                .clone()
+                .update(cx, |d, cx| {
+                    d.purpose = Some(DownloadPurpose::SpeechProfile {
+                        fingerprint: fp.clone(),
+                    });
+                    d.stop = None;
+                    d.saving_completion = true;
+                    d.set_status(
+                        DownloadStatus::Running {
+                            percent: 100,
+                            total: 1_000_000,
+                        },
+                        cx,
+                    );
+                });
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            tree.find("setup-download-state");
+            assert!(
+                tree.all("cancel-download-profile").is_empty(),
+                "Setup must omit Cancel button outright during saving_completion"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn delayed_confirmation_after_external_switch_omits_cancel_in_activity_and_setup(
+        cx: &mut TestAppContext,
+    ) {
+        // Profile B has a matching catalog with missing models,
+        // while profile A's download is in `saving_completion` (`can_cancel() == false`).
+        // Assert "Waiting for current download…" is visible AND Cancel is absent in both Activity & Setup.
+        let dir = tempfile::tempdir().unwrap();
+        let state = new_state(cx, dir.path());
+        cx.update(gpui::init);
+        let (setup, vcx) = cx.add_window_view(|window, cx| {
+            let mut view = SetupAssistant::new(state.clone(), fake_deps(), window, cx);
+            view.step = Step::Models;
+            view
+        });
+
+        let mut cfg_b = Config::default();
+        cfg_b.profile.asr = "whisper-small".into();
+        let fp_b = cfg_b.profile.speech_profile_fingerprint();
+        let fp_a = Config::default().profile.speech_profile_fingerprint();
+        assert_ne!(fp_a, fp_b);
+
+        vcx.update(|window, cx| {
+            state.update(cx, |s, cx| s.set_config(cfg_b.clone(), cx));
+            let list_b = parse_models_list(&serde_json::json!({
+                "active_speech_profile": { "speech_profile_fingerprint": fp_b },
+                "profile_models": ["whisper-small"],
+                "models": [{"id": "whisper-small", "display_name": "Whisper Small", "roles": ["asr"], "state": "missing", "license_verified": true, "bytes": 500_000_000}]
+            }));
+            state
+                .read(cx)
+                .model_catalog()
+                .clone()
+                .update(cx, |c, cx| c.set_list_for_tests(list_b, cx));
+            // Simulate profile A's download in saving_completion (stop = None, saving_completion = true).
+            state.read(cx).model_downloads().clone().update(cx, |d, cx| {
+                d.purpose = Some(DownloadPurpose::SpeechProfile { fingerprint: fp_a });
+                d.stop = None;
+                d.saving_completion = true;
+                d.set_status(
+                    DownloadStatus::Running {
+                        percent: 100,
+                        total: 500_000_000,
+                    },
+                    cx,
+                );
+                assert!(!d.can_cancel());
+                let items = d.activity_items();
+                assert_eq!(items.len(), 1);
+                assert!(items[0].actions.is_empty());
+            });
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("setup-download-state")).1,
+                "Waiting for current download…"
+            );
+            assert!(
+                tree.all("cancel-download-profile").is_empty(),
+                "non-matching transfer UI must omit Cancel when can_cancel() is false"
+            );
+        });
+        let _ = setup;
+    }
+
+    #[gpui::test]
+    fn ocr_isolation_precedence_and_ready_resolution_repair_link(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = new_state(cx, dir.path());
+        cx.update(gpui::init);
+        let (setup, vcx) = cx.add_window_view(|window, cx| {
+            let mut view = SetupAssistant::new(state.clone(), fake_deps(), window, cx);
+            view.step = Step::Ready;
+            view
+        });
+        let profile = state.read_with(vcx, |s, _| s.config().profile.clone());
+        let fp = profile.speech_profile_fingerprint();
+
+        // 1. Fresh assistant with installed speech models (purpose == None) + LinuxOcr running:
+        // Step::Ready still renders "Speech models downloaded · …", sidebar & tooltip stay isolated!
+        vcx.update(|window, cx| {
+            let installed_list = parse_models_list(&serde_json::json!({
+                "active_speech_profile": { "speech_profile_fingerprint": fp },
+                "profile_models": ["m1", "m2"],
+                "models": [
+                    {"id": "m1", "display_name": "M1", "roles": ["asr"], "state": "installed", "bytes": 100_000, "license_verified": true},
+                    {"id": "m2", "display_name": "M2", "roles": ["vad"], "state": "installed", "bytes": 200_000, "license_verified": true}
+                ]
+            }));
+            state
+                .read(cx)
+                .model_catalog()
+                .clone()
+                .update(cx, |c, cx| c.set_list_for_tests(installed_list, cx));
+            state.read(cx).model_downloads().clone().update(cx, |d, cx| {
+                d.set_linux_ocr_status_for_test(
+                    DownloadStatus::Running {
+                        percent: 40,
+                        total: 10_000_000,
+                    },
+                    true,
+                    cx,
+                );
+                let items = d.activity_items();
+                assert!(items[0].id.starts_with("setup-linux-ocr-download:"));
+                assert_eq!(items[0].label, "Downloading Linux tile OCR model");
+                assert!(d.percent_for_speech_profile(&profile).is_none());
+            });
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("setup-download-state")).1,
+                "Speech models downloaded · 300 KB"
+            );
+        });
+
+        // 2. LinuxOcr running + catalog error -> Step::Ready renders "Speech models · status unavailable".
+        vcx.update(|window, cx| {
+            state.read(cx).model_catalog().clone().update(cx, |c, cx| {
+                c.set_error_for_tests("catalog unavailable".into(), cx)
+            });
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("setup-ready-models")).1,
+                "Speech models · status unavailable"
+            );
+        });
+
+        // 3. `required_profile_models == Err(_)` on Step::Ready -> "Speech models · status unavailable"
+        // WITH repair link to Settings -> Transcription (never "not downloaded").
+        vcx.update(|window, cx| {
+            let broken_list = parse_models_list(&serde_json::json!({
+                "active_speech_profile": { "speech_profile_fingerprint": fp },
+                "profile_models_error": "invalid live_model reference",
+                "models": []
+            }));
+            state
+                .read(cx)
+                .model_catalog()
+                .clone()
+                .update(cx, |c, cx| c.set_list_for_tests(broken_list, cx));
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("setup-ready-models")).1,
+                "Speech models · status unavailable"
+            );
+            assert!(
+                tree.nodes
+                    .iter()
+                    .any(|n| n.name == "Open Transcription settings"),
+                "broken profile resolution on Step::Ready must link to Transcription settings"
+            );
+        });
+
+        // 4. Failed speech download followed by external installation -> shows "Speech models downloaded · …"
+        // summed from required rows without obsolete Retry button.
+        vcx.update(|window, cx| {
+            setup.update(cx, |this, cx| {
+                this.step = Step::Models;
+                cx.notify();
+            });
+            state.read(cx).model_downloads().clone().update(cx, |d, cx| {
+                d.purpose = Some(DownloadPurpose::SpeechProfile {
+                    fingerprint: fp.clone(),
+                });
+                d.set_status(DownloadStatus::Failed("old network error".into()), cx);
+            });
+            let installed_list = parse_models_list(&serde_json::json!({
+                "active_speech_profile": { "speech_profile_fingerprint": fp },
+                "profile_models": ["m1"],
+                "models": [{"id": "m1", "display_name": "M1", "roles": ["asr"], "state": "installed", "bytes": 500_000, "license_verified": true}]
+            }));
+            state
+                .read(cx)
+                .model_catalog()
+                .clone()
+                .update(cx, |c, cx| c.set_list_for_tests(installed_list, cx));
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("setup-download-state")).1,
+                "Speech models downloaded · 500 KB"
+            );
+            assert!(tree.all("setup-download-retry").is_empty());
+        });
+
+        // 5. Failed completion save persists across a LinuxOcr transfer and exposes guarded
+        // save-only "Retry saving setup progress" button.
+        vcx.update(|window, cx| {
+            state
+                .read(cx)
+                .model_downloads()
+                .clone()
+                .update(cx, |d, cx| {
+                    d.completion_save_error = Some((fp.clone(), "Couldn't write config.".into()));
+                    d.set_linux_ocr_status_for_test(
+                        DownloadStatus::Failed("ocr failed".into()),
+                        false,
+                        cx,
+                    );
+                });
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            tree.find("setup-models-save-error");
+            assert_eq!(
+                tree.read(tree.find("setup-retry-save-models")),
+                ("Button", "Retry saving setup progress")
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn cross_window_settings_and_setup_step1_share_catalog_ranking_and_busy_gating(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = new_state(cx, dir.path());
+        cx.update(gpui::init);
+        let settings = cx.add_window(|window, cx| {
+            crate::views::settings::SettingsView::new(state.clone(), fake_deps(), window, cx)
+        });
+        let (setup, setup_vcx) = cx.add_window_view(|window, cx| {
+            let mut view = SetupAssistant::new(state.clone(), fake_deps(), window, cx);
+            view.step = Step::Models;
+            view
+        });
+
+        let profile = state.read_with(setup_vcx, |s, _| s.config().profile.clone());
+        let fp = profile.speech_profile_fingerprint();
+
+        // Populate catalog with 3 ASR models (1 strong pt-BR, 1 English-only, 1 custom unverified).
+        setup_vcx.update(|window, cx| {
+            setup.update(cx, |this, cx| {
+                this.language
+                    .update(cx, |input, cx| input.set_value("pt-BR", window, cx));
+            });
+            let list = parse_models_list(&serde_json::json!({
+                "active_speech_profile": { "speech_profile_fingerprint": fp },
+                "profile_models": [profile.asr],
+                "models": [
+                    {
+                        "id": "moonshine-en",
+                        "display_name": "Moonshine English",
+                        "roles": ["asr"],
+                        "languages": ["en"],
+                        "language_scores": {"en": 4},
+                        "bytes": 250_000_000,
+                        "license_verified": true,
+                        "state": "missing"
+                    },
+                    {
+                        "id": profile.asr,
+                        "display_name": "Whisper Multilingual",
+                        "roles": ["asr"],
+                        "languages": ["*"],
+                        "language_scores": {"pt": 5, "en": 5},
+                        "bytes": 800_000_000,
+                        "license_verified": true,
+                        "state": "installed"
+                    },
+                    {
+                        "id": "custom-unverified",
+                        "display_name": "Custom ASR",
+                        "roles": ["asr"],
+                        "languages": ["*"],
+                        "bytes": 100_000_000,
+                        "license_verified": false,
+                        "state": "missing"
+                    }
+                ]
+            }));
+            state
+                .read(cx)
+                .model_catalog()
+                .clone()
+                .update(cx, |c, cx| c.set_list_for_tests(list, cx));
+
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            // Recommended badge + a11y label on top pt-BR choice.
+            let rec_node = &tree.nodes[tree.find(&format!("speech-model-{}", profile.asr))];
+            assert!(
+                rec_node.name.contains("Recommended"),
+                "top pt-BR choice must carry Recommended in accessibility label: {}",
+                rec_node.name
+            );
+            // Custom unverified ASR option is disabled with Settings › Transcription guidance.
+            let unverified = &tree.nodes[tree.find("speech-model-custom-unverified")];
+            assert!(
+                unverified
+                    .name
+                    .contains("Unverified license · confirm in Settings › Transcription"),
+                "unverified custom ASR must explain Settings › Transcription: {}",
+                unverified.name
+            );
+        });
+
+        // When Settings owns an active batch (or any catalog action), Setup gates audio_check,
+        // passage_language, Continue, and shows "Waiting for model actions in Settings…".
+        settings
+            .update(setup_vcx, |_, _, cx| {
+                let owner = cx.weak_entity();
+                state
+                    .read(cx)
+                    .model_catalog()
+                    .clone()
+                    .update(cx, |c, cx| c.set_batch_owner(Some(owner), cx));
+            })
+            .unwrap();
+        setup_vcx.update(|window, cx| {
+            let s = setup.read(cx);
+            assert!(s.model_action_busy(cx));
+            assert!(!s.can_change_passage_language(cx));
+            assert!(!s.primary_enabled(cx));
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("setup-settings-busy")).1,
+                "Waiting for model actions in Settings…"
+            );
+        });
+
+        // Closing Settings automatically releases batch_owner via WeakEntity::upgrade == None.
+        settings
+            .update(setup_vcx, |_, window, _| window.remove_window())
+            .unwrap();
+        setup_vcx.run_until_parked();
+        setup_vcx.update(|_, cx| {
+            assert!(!state.read(cx).model_catalog().read(cx).batch_active());
+            assert!(!setup.read(cx).model_action_busy(cx));
+        });
     }
 }

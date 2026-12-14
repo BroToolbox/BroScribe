@@ -10,6 +10,7 @@ pub mod jobs;
 pub mod launch;
 pub mod learning;
 pub mod menu;
+pub(crate) mod model_catalog;
 pub mod notify;
 pub mod readers;
 pub mod state;

@@ -1672,6 +1672,8 @@ fn visible(item: &ActivityItem, at: DateTime<FixedOffset>) -> bool {
 
 pub(crate) enum DownloadActivity {
     Running(Option<u8>),
+    /// Download finished and completion is being confirmed/saved (not cancellable).
+    Finalizing,
     Cancelling,
     Done,
     Cancelled,
@@ -1695,6 +1697,9 @@ pub(crate) fn download_item(
             ),
             Some(ActivityVerb::Cancel),
         ),
+        DownloadActivity::Finalizing => {
+            (ActivityState::Running, Some(1.0), "Finishing…".into(), None)
+        }
         DownloadActivity::Cancelling => (ActivityState::Running, None, "Stopping".into(), None),
         DownloadActivity::Done => (
             ActivityState::DoneRecently,

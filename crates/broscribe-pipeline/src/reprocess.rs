@@ -86,9 +86,12 @@ impl From<&Profile> for SpeechProfile {
 impl SpeechProfile {
     /// The confirmation fence passed from the app to the CLI.
     pub fn fingerprint(&self) -> String {
-        let fields =
-            serde_json::json!([self.vad, self.asr, self.diarization, self.speaker_embedding]);
-        broscribe_core::schema::sha256_hex(fields.to_string().as_bytes())
+        Profile::speech_profile_fingerprint_for(
+            &self.vad,
+            &self.asr,
+            &self.diarization,
+            &self.speaker_embedding,
+        )
     }
 
     fn apply(&self, active: &mut Profile) {

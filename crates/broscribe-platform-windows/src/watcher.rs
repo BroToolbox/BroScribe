@@ -33,12 +33,16 @@ impl LibraryWatcher for WinLibraryWatcher {
         let sender = debouncer.sender();
         let mut watcher =
             notify::recommended_watcher(move |event: notify::Result<notify::Event>| match event {
-                Ok(event) if !event.need_rescan() => {
+                Ok(event) if event.need_rescan() => {
+                    let _ = sender.send(RawChange::Rescan);
+                }
+                Ok(event) if matches!(event.kind, notify::EventKind::Access(_)) => {}
+                Ok(event) => {
                     for path in event.paths {
                         let _ = sender.send(RawChange::Path(path));
                     }
                 }
-                _ => {
+                Err(_) => {
                     let _ = sender.send(RawChange::Rescan);
                 }
             })

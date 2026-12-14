@@ -3263,7 +3263,7 @@ pub fn apply_text_size(state: &Entity<AppState>, change: TextSizeChange, cx: &mu
     cx.spawn(async move |cx| match saved.await {
         Ok(config) => {
             state
-                .update(cx, |state, cx| state.set_config(config, cx))
+                .update(cx, |state, cx| state.apply_saved_config(config, cx))
                 .ok();
         }
         Err(error) => tracing::warn!(%error, "changing the reading size"),

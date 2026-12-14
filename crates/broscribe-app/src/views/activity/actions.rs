@@ -379,7 +379,9 @@ fn activate_item(
         }
     } else if item.kind == ActivityKind::ModelDownload {
         let visit = view.state.read(cx).route_visit();
-        if item.id.starts_with("setup-model-download:") && action.verb == ActivityVerb::Cancel {
+        let is_setup_download = item.id.starts_with("setup-model-download:");
+        let is_linux_ocr_download = item.id.starts_with("setup-linux-ocr-download:");
+        if (is_setup_download || is_linux_ocr_download) && action.verb == ActivityVerb::Cancel {
             let downloads = view.state.read(cx).model_downloads().clone();
             downloads.update(cx, ModelDownloads::cancel);
             focus_after_action(view, visit, window, cx);
@@ -393,7 +395,22 @@ fn activate_item(
             if command.is_some_and(|run| run(cx)) {
                 focus_after_action(view, visit, window, cx);
             } else if action.verb == ActivityVerb::Retry {
-                open_models(view, cx);
+                if is_linux_ocr_download {
+                    let state = view.state.clone();
+                    let downloads = state.read(cx).model_downloads().clone();
+                    let started = downloads.update(cx, |downloads, cx| {
+                        downloads.retry_linux_ocr(state.clone(), cx)
+                    });
+                    if started {
+                        focus_after_action(view, visit, window, cx);
+                    } else {
+                        view.state.update(cx, |_, cx| {
+                            cx.emit(AppEvent::OpenSettings(Some(SettingsPage::Recording)));
+                        });
+                    }
+                } else {
+                    open_models(view, cx);
+                }
             }
         }
     }
@@ -1364,6 +1381,132 @@ mod tests {
             cleanup_feedback_in(&kept_legacy, Locale::FrFr)
                 .1
                 .starts_with("Cet enregistrement a été créé par une ancienne version de BroScribe")
+        );
+    }
+
+    #[gpui::test]
+    fn linux_ocr_activity_retry_restarts_directly_after_setup_closes_and_falls_back_when_installed(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::state::AppState;
+        use broscribe_core::activity::{ActivityProgress, ActivityState};
+        use broscribe_core::config::Config;
+        use broscribe_core::library::Library;
+        use broscribe_platform::fakes::FakePaths;
+        use broscribe_platform::resolve_paths;
+        use broscribe_platform::visual::{LINUX_OCR_MODEL_BYTES, LINUX_OCR_MODEL_ID};
+        use gpui::AppContext as _;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        let library = Library::open(dir.path().join("lib")).unwrap();
+
+        let ocr_installed = Arc::new(AtomicBool::new(false));
+        let ocr_installed_c = Arc::clone(&ocr_installed);
+        let pull_calls = Arc::new(AtomicUsize::new(0));
+        let pull_calls_c = Arc::clone(&pull_calls);
+
+        let mut init = crate::test_support::app_init(
+            paths,
+            Config::default(),
+            library,
+            dir.path().join("broscribe"),
+        );
+        init.cli = crate::test_support::fake_runner(dir.path().join("lib"), move |req, _| {
+            let joined = req.full_joined();
+            if joined.contains("models pull") && joined.contains(LINUX_OCR_MODEL_ID) {
+                pull_calls_c.fetch_add(1, Ordering::SeqCst);
+                ocr_installed_c.store(true, Ordering::SeqCst);
+                return Ok(serde_json::json!({ "ok": true }));
+            }
+            if joined.contains("models list") {
+                let state = if ocr_installed_c.load(Ordering::SeqCst) {
+                    "installed"
+                } else {
+                    "missing"
+                };
+                return Ok(serde_json::json!({
+                    "models": [{
+                        "id": LINUX_OCR_MODEL_ID,
+                        "display_name": "Ocrs Tile OCR (Linux)",
+                        "roles": ["ocr"],
+                        "state": state,
+                        "bytes": LINUX_OCR_MODEL_BYTES
+                    }]
+                }));
+            }
+            Ok(serde_json::json!({}))
+        });
+        let state = cx.new(|cx| AppState::new(init, cx));
+
+        let opened_pages: Arc<Mutex<Vec<Option<SettingsPage>>>> = Arc::new(Mutex::new(Vec::new()));
+        let opened_pages_c = Arc::clone(&opened_pages);
+        let _sub = cx.update(|cx| {
+            cx.subscribe(&state, move |_, event: &AppEvent, _| {
+                if let AppEvent::OpenSettings(page) = event {
+                    opened_pages_c.lock().unwrap().push(*page);
+                }
+            })
+        });
+
+        // Prime the shared catalog while Setup is closed.
+        state
+            .read_with(cx, |s, _| s.model_catalog().clone())
+            .update(cx, |catalog, cx| catalog.refresh(cx));
+        cx.run_until_parked();
+
+        let controller = cx.new(|cx| ActivityController::new(state.clone(), cx));
+        let visual = cx.add_empty_window();
+        let ocr_item = ActivityItem {
+            id: format!("setup-linux-ocr-download:{LINUX_OCR_MODEL_ID}"),
+            kind: ActivityKind::ModelDownload,
+            label: "Downloading Linux OCR".into(),
+            meeting: None,
+            target: None,
+            state: ActivityState::Failed,
+            confirmation: None,
+            progress: ActivityProgress {
+                fraction: None,
+                words: "Download failed.".into(),
+            },
+            started_at: broscribe_core::schema::now(),
+            failure_attempt: None,
+            needs_model: false,
+            holds_only_copy: false,
+            actions: vec![ActivityAction::app(ActivityVerb::Retry)],
+            expires_at: None,
+            related_meetings: Vec::new(),
+            import_path: None,
+            session_id: None,
+            missing_model_id: None,
+            copy_meta: None,
+        };
+        let retry = ActivityAction::app(ActivityVerb::Retry);
+
+        // First retry while OCR is still missing and downloads are idle restarts directly.
+        visual.update(|window, cx| {
+            controller.update(cx, |view, cx| {
+                activate_item(view, &ocr_item, &retry, window, cx);
+            });
+        });
+        visual.run_until_parked();
+        assert_eq!(pull_calls.load(Ordering::SeqCst), 1);
+        assert!(opened_pages.lock().unwrap().is_empty());
+
+        // Once installed, retry falls back to Settings › Recording without pulling again.
+        visual.update(|window, cx| {
+            controller.update(cx, |view, cx| {
+                activate_item(view, &ocr_item, &retry, window, cx);
+            });
+        });
+        visual.run_until_parked();
+        assert_eq!(pull_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *opened_pages.lock().unwrap(),
+            vec![Some(SettingsPage::Recording)]
         );
     }
 }

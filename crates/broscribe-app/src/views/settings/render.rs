@@ -130,9 +130,9 @@ impl SettingsView {
 
     fn render_default_language(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let config = self.state.read(cx).config();
-        let preferred = self
-            .models
-            .list
+        let catalog = self.state.read(cx).model_catalog().read(cx);
+        let preferred = catalog
+            .list()
             .profiles
             .iter()
             .find(|profile| profile.asr == config.profile.asr);
@@ -346,15 +346,16 @@ impl SettingsView {
     /// Optional local OCR model install status & action on Linux.
     fn render_linux_ocr_install(&self, cx: &mut Context<Self>) -> Div {
         use broscribe_platform::visual::{LINUX_OCR_MODEL_BYTES, LINUX_OCR_MODEL_ID};
-        let row = self
-            .models
-            .list
+        let catalog = self.state.read(cx).model_catalog().read(cx);
+        let row = catalog
+            .list()
             .rows
             .iter()
             .find(|r| r.id == LINUX_OCR_MODEL_ID);
         let installed = row.is_some_and(ModelRow::installed);
         let size = row.map_or(LINUX_OCR_MODEL_BYTES, |r| r.bytes);
-        let pull = self.models.pulls.get(LINUX_OCR_MODEL_ID);
+        let pull = catalog.pulls().get(LINUX_OCR_MODEL_ID);
+        let busy = self.model_actions_busy(cx);
         let mut box_el = div().flex().flex_col().gap_1().pt_1();
         match pull {
             Some(PullState::Running(pct)) => {
@@ -431,12 +432,13 @@ impl SettingsView {
                             Button::new("settings-linux-ocr-download")
                                 .label("Download OCR model")
                                 .outline()
+                                .disabled(busy)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.pull_model(
                                         LINUX_OCR_MODEL_ID.into(),
                                         false,
                                         None,
-                                        None,
+                                        false,
                                         cx,
                                     );
                                 })),
@@ -749,7 +751,10 @@ impl SettingsView {
             .w_full()
             .child(heading("settings-word-list", "Word list"))
             .when_some(
-                hotword_note(&self.models.list, &config.profile.asr),
+                hotword_note(
+                    self.state.read(cx).model_catalog().read(cx).list(),
+                    &config.profile.asr,
+                ),
                 |group, note| {
                     group.child(kit::status_line(
                         "settings-word-model",
@@ -840,35 +845,81 @@ impl SettingsView {
 
     fn render_speech_model_status(&self, cx: &mut Context<Self>) -> Div {
         let m = &self.models;
-        let missing = m.list.missing_profile_models();
-        let setup_downloads = self.state.read(cx).model_downloads().read(cx);
+        let state = self.state.read(cx);
+        let profile = &state.config().profile;
+        let catalog = state.model_catalog().read(cx);
+        let setup_downloads = state.model_downloads().read(cx);
         let running = self.model_actions_busy(cx);
-        let all_ready = m.loaded
-            && m.error.is_none()
-            && m.batch_status.is_none()
-            && !running
-            && m.list.profile_models.as_ref().is_ok_and(|required| {
-                !required.is_empty()
-                    && required.iter().all(|id| {
-                        m.list
-                            .rows
-                            .iter()
-                            .any(|row| row.id == *id && row.installed())
-                    })
-            });
-        kit::stack()
-            .w_full()
-            .when_some(setup_downloads.percent(), |group, percent| {
-                group.child(kit::status_line(
-                    "settings-setup-download",
-                    StatusKind::Pending,
-                    format!(
-                        "Downloading speech models · {}",
-                        crate::ui::format::percent(percent)
-                    ),
-                    cx,
+        let matches_profile = catalog.list_matches_profile(profile);
+        let missing: Vec<&ModelRow> = if matches_profile {
+            required_profile_models(catalog.list())
+                .map(|rows| rows.into_iter().filter(|row| !row.installed()).collect())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let confirmed_ready = matches_profile && catalog.list().all_profile_models_installed();
+        let current_fp = profile.speech_profile_fingerprint();
+        let shown_batch_status = m
+            .batch_status
+            .as_ref()
+            .filter(|(fp, kind, _)| {
+                *fp == current_fp && (*kind != StatusKind::Done || confirmed_ready)
+            })
+            .map(|(_, kind, text)| (*kind, text.clone()));
+        let all_ready = confirmed_ready && shown_batch_status.is_none() && !running;
+        let active_pulls: Vec<(String, String, PullState)> = catalog
+            .pulls()
+            .iter()
+            .filter_map(|(id, pull_state)| {
+                if !pull_state.in_progress() {
+                    return None;
+                }
+                if m.batch.is_none() {
+                    if let Some((using_role, using_id)) = catalog.using()
+                        && using_id == id
+                        && matches!(
+                            using_role.as_str(),
+                            "asr" | "speaker_embedding" | "text_embedding"
+                        )
+                    {
+                        return None;
+                    }
+                    if let Some(row) = catalog.list().rows.iter().find(|r| r.id == *id) {
+                        let is_speech_or_helper = row.roles.iter().any(|r| {
+                            matches!(
+                                r.as_str(),
+                                "vad" | "asr" | "live" | "diarization" | "speaker_embedding"
+                            )
+                        });
+                        if !is_speech_or_helper {
+                            return None;
+                        }
+                    }
+                }
+                Some((
+                    id.clone(),
+                    catalog.list().model_name(id),
+                    pull_state.clone(),
                 ))
             })
+            .collect();
+        kit::stack()
+            .w_full()
+            .when_some(
+                setup_downloads.percent_for_speech_profile(profile),
+                |group, percent| {
+                    group.child(kit::status_line(
+                        "settings-setup-download",
+                        StatusKind::Pending,
+                        format!(
+                            "Downloading speech models · {}",
+                            crate::ui::format::percent(percent)
+                        ),
+                        cx,
+                    ))
+                },
+            )
             .when_some(transcription_block(&missing), |group, words| {
                 group
                     .child(kit::status_line(
@@ -880,76 +931,57 @@ impl SettingsView {
                     .child(
                         Button::new("transcription-download-all")
                             .label("Download all")
-                            .map(|button| kit::primary(button, m.loading || running, cx))
+                            .map(|button| kit::primary(button, catalog.loading() || running, cx))
                             .self_start()
                             .track_focus(&self.download_all_focus)
-                            .disabled(m.loading || running)
+                            .disabled(catalog.loading() || running)
                             .on_click(cx.listener(|this, _, window, cx| {
-                                let ids = this
-                                    .models
-                                    .list
-                                    .missing_profile_models()
-                                    .into_iter()
-                                    .map(|row| row.id.clone())
-                                    .collect();
-                                this.models.batch_status = None;
-                                this.models.batch = Some(ids);
-                                this.next_model_download(window, cx);
-                                cx.notify();
+                                this.start_batch_download(window, cx);
                             })),
                     )
             })
-            .when(m.batch.is_some(), |group| {
-                group.children(m.pulls.iter().filter_map(|(id, state)| {
-                    let name = m.list.model_name(id);
+            .when(!active_pulls.is_empty(), |group| {
+                group.children(active_pulls.into_iter().map(|(id, name, state)| {
                     let progress = match state {
-                        PullState::Running(pct) => *pct,
+                        PullState::Running(pct) => pct,
                         PullState::Cancelling => None,
-                        _ => return None,
+                        _ => None,
                     };
-                    let id = id.clone();
-                    Some(
-                        kit::stack()
-                            .child(kit::status_line(
-                                "transcription-download-progress",
-                                StatusKind::Pending,
-                                progress.map_or_else(
-                                    || format!("Downloading {name}…"),
-                                    |pct| {
-                                        format!(
-                                            "Downloading {name}: {}",
-                                            crate::ui::format::percent(pct)
-                                        )
-                                    },
-                                ),
-                                cx,
-                            ))
-                            .children(progress.map(|pct| {
-                                kit::progress(
-                                    "transcription-progress-bar",
+                    kit::stack()
+                        .child(kit::status_line(
+                            "transcription-download-progress",
+                            StatusKind::Pending,
+                            progress.map_or_else(
+                                || format!("Downloading {name}…"),
+                                |pct| {
                                     format!(
                                         "Downloading {name}: {}",
                                         crate::ui::format::percent(pct)
-                                    ),
-                                    f32::from(pct) / 100.,
-                                )
-                            }))
-                            .child(
-                                Button::new("transcription-download-cancel")
-                                    .label("Cancel")
-                                    .small()
-                                    .self_start()
-                                    .disabled(*state == PullState::Cancelling)
-                                    .on_click(
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.cancel_pull(&id, cx)
-                                        }),
-                                    ),
+                                    )
+                                },
                             ),
-                    )
+                            cx,
+                        ))
+                        .children(progress.map(|pct| {
+                            kit::progress(
+                                "transcription-progress-bar",
+                                format!("Downloading {name}: {}", crate::ui::format::percent(pct)),
+                                f32::from(pct) / 100.,
+                            )
+                        }))
+                        .child(
+                            Button::new("transcription-download-cancel")
+                                .label("Cancel")
+                                .small()
+                                .self_start()
+                                .disabled(state == PullState::Cancelling)
+                                .on_click(
+                                    cx.listener(move |this, _, _, cx| this.cancel_pull(&id, cx)),
+                                ),
+                        )
                 }))
             })
-            .when_some(m.batch_status.clone(), |group, (kind, text)| {
+            .when_some(shown_batch_status, |group, (kind, text)| {
                 group.child(kit::status_line(
                     "transcription-download-result",
                     kind,
@@ -961,23 +993,23 @@ impl SettingsView {
                 group.child(kit::status_line(
                     "transcription-models-ready",
                     StatusKind::Done,
-                    "All models in use are downloaded.",
+                    crate::i18n::t(crate::i18n::Key::SpeechReady, cx),
                     cx,
                 ))
             })
-            .when_some(m.error.as_ref(), |group, cause| {
+            .when_some(catalog.error().map(str::to_owned), |group, cause| {
                 group.child(kit::retry_line(
                     "speech-model-list-error",
-                    failure_text("Couldn’t list the models.", cause, ""),
+                    failure_text("Couldn’t list the models.", &cause, ""),
                     cx,
                     |this, _, cx| this.load_models(cx),
                 ))
             })
-            .when(m.loading && !m.loaded, |group| {
+            .when(catalog.loading() && !catalog.loaded(), |group| {
                 group.child(kit::status_line(
                     "speech-model-list-loading",
                     StatusKind::Pending,
-                    "Checking models…",
+                    crate::i18n::t(crate::i18n::Key::SpeechChecking, cx),
                     cx,
                 ))
             })
@@ -987,7 +1019,7 @@ impl SettingsView {
     fn render_speech_models(&self, cx: &mut Context<Self>) -> Div {
         self.render_local_model_picker(
             "settings-speech-models",
-            "Speech model",
+            crate::i18n::t(crate::i18n::Key::SpeechModel, cx),
             "asr",
             &self.state.read(cx).config().profile.asr.clone(),
             cx,
@@ -995,7 +1027,7 @@ impl SettingsView {
     }
 
     fn local_model_option(
-        &self,
+        list: &ModelsList,
         model: &ModelRow,
         role: &str,
         language: Option<&str>,
@@ -1027,15 +1059,17 @@ impl SettingsView {
         }
         details.push(bytes(model.bytes));
         details.push(model.state_label().into());
-        let mut option =
-            crate::ui::select::OptionItem::new(&model.id, self.models.list.model_name(&model.id))
-                .detail(Some(details.join(" · ")));
+        let mut option = crate::ui::select::OptionItem::new(&model.id, list.model_name(&model.id))
+            .detail(Some(details.join(" · ")));
         option.disabled = !model.platform_supported;
         option
     }
 
-    fn model_picker_fallback(&self, active: &str) -> crate::ui::select::OptionItem {
-        let label = if self.models.loading && !self.models.loaded {
+    fn model_picker_fallback(
+        catalog: &crate::model_catalog::ModelCatalog,
+        active: &str,
+    ) -> crate::ui::select::OptionItem {
+        let label = if catalog.loading() && !catalog.loaded() {
             "Loading…"
         } else if active.is_empty() {
             "No model selected"
@@ -1055,24 +1089,25 @@ impl SettingsView {
         active: &str,
         cx: &mut Context<Self>,
     ) -> Div {
-        let config = self.state.read(cx).config();
+        let state = self.state.read(cx);
+        let config = state.config();
+        let catalog = state.model_catalog().read(cx);
         let language = (role == "asr")
             .then_some(config.default_language.as_deref())
             .flatten();
-        let mut options: Vec<_> = self
-            .models
-            .list
+        let mut options: Vec<_> = catalog
+            .list()
             .rows
             .iter()
             .filter(|model| model.roles.iter().any(|name| name == role))
-            .map(|model| self.local_model_option(model, role, language))
+            .map(|model| Self::local_model_option(catalog.list(), model, role, language))
             .collect();
         if !options.iter().any(|option| option.value == active) {
-            options.push(self.model_picker_fallback(active));
+            options.push(Self::model_picker_fallback(catalog, active));
         }
         let focus = Rc::new(RefCell::new(None));
         let capture = focus.clone();
-        let disabled = self.models.loading || self.model_actions_busy(cx);
+        let disabled = catalog.loading() || self.model_actions_busy(cx);
         let picker = crate::ui::select::Picker::new(
             format!("{id}-picker"),
             title,
@@ -1125,24 +1160,15 @@ impl SettingsView {
     }
 
     fn render_model_switch(&self, role: &str, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let pending = self
-            .models
-            .using
-            .as_ref()
-            .filter(|(target, _)| target == role);
-        if pending.is_none()
-            && !self
-                .models
-                .outcomes
-                .keys()
-                .any(|(target, _)| target == role)
-        {
+        let catalog = self.state.read(cx).model_catalog().read(cx);
+        let pending = catalog.using().filter(|(target, _)| target == role);
+        if pending.is_none() && !catalog.outcomes().keys().any(|(target, _)| target == role) {
             return None;
         }
         let mut group = kit::stack().w_full().gap_1();
         if let Some((_, id)) = pending {
-            let name = self.models.list.model_name(id);
-            let pull = self.models.pulls.get(id);
+            let name = catalog.list().model_name(id);
+            let pull = catalog.pulls().get(id);
             let words = match pull {
                 Some(PullState::Running(Some(pct))) => {
                     format!("Downloading {name} · {}", crate::ui::format::percent(*pct))
@@ -1167,11 +1193,11 @@ impl SettingsView {
                 );
             }
         }
-        for ((target, id), (kind, words)) in &self.models.outcomes {
+        for ((target, id), (kind, words)) in catalog.outcomes() {
             if target != role {
                 continue;
             }
-            if let Some(PullState::Failed(error)) = self.models.pulls.get(id) {
+            if let Some(PullState::Failed(error)) = catalog.pulls().get(id) {
                 group = group.child(kit::status_line(
                     format!("{role}-model-failure-{id}"),
                     StatusKind::Failed,
@@ -1208,9 +1234,19 @@ impl SettingsView {
     }
 
     fn render_models(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let m = &self.models;
+        let (error, loading, loaded, doctor_running, doctor, list) = {
+            let catalog = self.state.read(cx).model_catalog().read(cx);
+            (
+                catalog.error().map(str::to_owned),
+                catalog.loading(),
+                catalog.loaded(),
+                catalog.doctor_running(),
+                catalog.doctor().cloned(),
+                catalog.list().clone(),
+            )
+        };
         let mut roles: Vec<String> = MODEL_ROLES.iter().map(|r| (*r).to_owned()).collect();
-        for r in m.list.rows.iter().flat_map(|r| r.roles.iter()) {
+        for r in list.rows.iter().flat_map(|r| r.roles.iter()) {
             if !roles.contains(r) {
                 roles.push(r.clone());
             }
@@ -1225,14 +1261,14 @@ impl SettingsView {
                 "Models run locally. Downloads are verified.",
                 cx,
             ));
-        if let Some(e) = &m.error {
+        if let Some(e) = &error {
             el = el.child(kit::retry_line(
                 "settings-models-error",
                 failure_text("Couldn't list the models.", e, ""),
                 cx,
                 |this, _, cx| this.load_models(cx),
             ));
-        } else if m.loading || !m.loaded {
+        } else if loading || !loaded {
             el = el.child(kit::status_line(
                 "settings-models-loading",
                 StatusKind::Pending,
@@ -1241,8 +1277,7 @@ impl SettingsView {
             ));
         }
         for role in roles {
-            let rows: Vec<&ModelRow> = m
-                .list
+            let rows: Vec<&ModelRow> = list
                 .rows
                 .iter()
                 .filter(|r| r.roles.contains(&role))
@@ -1272,7 +1307,7 @@ impl SettingsView {
         el = el.child(
             row().mt_2().child(
                 Button::new("models-doctor")
-                    .label(if m.doctor_running {
+                    .label(if doctor_running {
                         "Verifying…"
                     } else {
                         "Check downloaded models"
@@ -1280,8 +1315,8 @@ impl SettingsView {
                     .map(|button| {
                         crate::ui::kit::disable_with_reason(
                             button,
-                            m.doctor_running || self.model_actions_busy(cx),
-                            if m.doctor_running {
+                            doctor_running || self.model_actions_busy(cx),
+                            if doctor_running {
                                 "BroScribe is checking the installed models."
                             } else {
                                 "Wait for the current model action to finish."
@@ -1292,7 +1327,7 @@ impl SettingsView {
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.run_doctor(cx))),
             ),
         );
-        match &m.doctor {
+        match &doctor {
             Some(Ok(v)) => {
                 let ok = v["ok"].as_bool().unwrap_or(false);
                 el = el.child(if ok {
@@ -1316,9 +1351,7 @@ impl SettingsView {
                             ("settings-models-verified-row", i),
                             format!(
                                 "{}: {}",
-                                self.models
-                                    .list
-                                    .model_name(r["id"].as_str().unwrap_or_default()),
+                                list.model_name(r["id"].as_str().unwrap_or_default()),
                                 model_state_label(r["state"].as_str().unwrap_or_default())
                             ),
                             cx,
@@ -1349,12 +1382,13 @@ impl SettingsView {
     }
 
     fn model_row(&self, r: &ModelRow, role: &str, cx: &mut Context<Self>) -> impl IntoElement {
+        let catalog = self.state.read(cx).model_catalog().read(cx);
         let active = r.active_for.iter().any(|a| a == role);
-        let name = self.models.list.model_name(&r.id);
-        let pull = self.models.pulls.get(&r.id);
+        let name = catalog.list().model_name(&r.id);
+        let pull = catalog.pulls().get(&r.id);
         let running = pull.is_some_and(PullState::in_progress);
         let key = format!("model-{role}-{}", r.id);
-        let busy = self.models.loading || self.model_actions_busy(cx);
+        let busy = catalog.loading() || self.model_actions_busy(cx);
         let details = self.models.details.as_ref() == Some(&key);
         let mut state = row().min_w_0().max_w_full().gap_1();
         let mut actions = row().min_w_0().max_w_full().gap_1();
@@ -1394,7 +1428,7 @@ impl SettingsView {
                 "Cancelling the download…",
                 cx,
             ));
-        } else if self.models.removing.as_ref() == Some(&r.id) {
+        } else if catalog.removing() == Some(r.id.as_str()) {
             state = state.child(kit::status_line(
                 format!("{key}-state"),
                 StatusKind::Pending,
@@ -1613,8 +1647,8 @@ impl SettingsView {
             )
             .when(!running, |el| {
                 el.children(
-                    self.models
-                        .outcomes
+                    catalog
+                        .outcomes()
                         .get(&(role.to_owned(), r.id.clone()))
                         .map(|(kind, words)| {
                             kit::status_line(format!("{key}-use-result"), *kind, words.clone(), cx)
@@ -1623,7 +1657,7 @@ impl SettingsView {
                 )
             })
             .when_some(
-                self.models.removal.as_ref().filter(|(id, _)| id == &r.id),
+                catalog.removal().filter(|(id, _)| id == &r.id),
                 |el, (_, (kind, words))| {
                     el.child(
                         kit::status_line(format!("{key}-remove-result"), *kind, words.clone(), cx)
@@ -1882,19 +1916,20 @@ impl SettingsView {
     fn render_search_model(&self, cx: &mut Context<Self>) -> impl IntoElement {
         use crate::ui::select::{OptionItem, Picker};
         use broscribe_core::config::{TEXT_EMBEDDING_OFF, is_text_embedding_off};
-        let config = self.state.read(cx).config();
+        let state = self.state.read(cx);
+        let config = state.config();
+        let catalog = state.model_catalog().read(cx);
         let active = config.profile.text_embedding.as_str();
         let providers = self.search_providers.read(cx);
-        let local: Vec<_> = self
-            .models
-            .list
+        let local: Vec<_> = catalog
+            .list()
             .rows
             .iter()
             .filter(|row| row.roles.iter().any(|role| role == "text_embedding"))
             .collect();
         let mut options: Vec<_> = local
             .iter()
-            .map(|row| self.local_model_option(row, "text_embedding", None))
+            .map(|row| Self::local_model_option(catalog.list(), row, "text_embedding", None))
             .collect();
         let mut active_value = if is_text_embedding_off(active) {
             TEXT_EMBEDDING_OFF.to_owned()
@@ -1935,7 +1970,7 @@ impl SettingsView {
         );
         let local_active = local.into_iter().find(|row| row.id == active);
         if !options.iter().any(|option| option.value == active_value) {
-            options.push(self.model_picker_fallback(active));
+            options.push(Self::model_picker_fallback(catalog, active));
         }
         let focus = Rc::new(RefCell::new(None));
         let capture = focus.clone();
@@ -1991,11 +2026,17 @@ impl SettingsView {
                             let id = value;
                             let selected =
                                 id == this.state.read(cx).config().profile.text_embedding;
-                            let local = this.models.list.rows.iter().find(|row| row.id == id);
-                            if let Some(row) = local
-                                && (!selected || !row.installed())
-                                && let Some(opener) = focus.borrow().clone()
-                            {
+                            let should_request = this
+                                .state
+                                .read(cx)
+                                .model_catalog()
+                                .read(cx)
+                                .list()
+                                .rows
+                                .iter()
+                                .find(|row| row.id == id)
+                                .is_some_and(|row| !selected || !row.installed());
+                            if should_request && let Some(opener) = focus.borrow().clone() {
                                 this.request_model(
                                     id.into(),
                                     Some("text_embedding".into()),
@@ -2008,7 +2049,7 @@ impl SettingsView {
                         },
                     )
                     .track_control_focus(capture)
-                    .disabled(self.models.loading || self.model_actions_busy(cx))
+                    .disabled(catalog.loading() || self.model_actions_busy(cx))
                 },
                 cx,
             ))
@@ -2023,20 +2064,14 @@ impl SettingsView {
                 local_active.filter(|row| {
                     row.platform_supported
                         && !row.installed()
-                        && !self
-                            .models
-                            .using
-                            .as_ref()
+                        && !catalog
+                            .using()
                             .is_some_and(|(role, id)| role == "text_embedding" && id == &row.id)
                 }),
                 |group, row| {
                     let id = row.id.clone();
-                    let name = self.models.list.model_name(&id);
-                    let downloading = self
-                        .models
-                        .pulls
-                        .get(&id)
-                        .is_some_and(PullState::in_progress);
+                    let name = catalog.list().model_name(&id);
+                    let downloading = catalog.pulls().get(&id).is_some_and(PullState::in_progress);
                     let cancel = id.clone();
                     group
                         .child(kit::status_line(

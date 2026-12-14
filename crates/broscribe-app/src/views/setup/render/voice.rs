@@ -175,7 +175,7 @@ impl SetupAssistant {
                         this.choose_passage_language(lang, cx);
                     }),
                 )
-                .disabled(!self.can_change_passage_language()),
+                .disabled(!self.can_change_passage_language(cx)),
             );
         }
         languages

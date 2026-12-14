@@ -410,7 +410,35 @@ impl AppStateInit {
 
 const MODEL_DISPLAY_FAILED_MAX: usize = 64;
 
-/// Off-UI cache of model ID -> `display_name` from `broscribe models list --json`.
+/// Sanitized error returned by [`AppState::reload_config_checked`].
+/// Preserves the typed core error code without exposing raw paths or TOML excerpts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ConfigReloadError {
+    pub code: &'static str,
+    pub user_text: String,
+}
+
+impl ConfigReloadError {
+    pub(crate) fn from_core(error: &broscribe_core::Error) -> Self {
+        Self {
+            code: error.code(),
+            user_text: crate::jobs::core_user_text(error),
+        }
+    }
+
+    pub(crate) fn cancelled() -> Self {
+        Self {
+            code: "cancelled",
+            user_text: "Settings reload was cancelled.".into(),
+        }
+    }
+
+    pub(crate) fn into_cli_error(self) -> crate::jobs::CliError {
+        crate::jobs::CliError::new(self.code, self.user_text)
+    }
+}
+
+/// Off-UI cache of model ID -> `display_name` backed by [`crate::model_catalog::ModelCatalog`].
 /// Triggered lazily when a visible Activity row has `missing_model_id.is_some()`,
 /// with a bounded failure cache so render never retries on failure (K43).
 #[derive(Default)]
@@ -418,9 +446,9 @@ struct ModelDisplayNames {
     names: HashMap<String, String>,
     failed: HashSet<String>,
     failed_order: std::collections::VecDeque<String>,
-    last_download_states: Vec<(String, broscribe_core::activity::ActivityState)>,
-    loading: bool,
-    generation: u64,
+    pending_ids: HashSet<String>,
+    stale: bool,
+    last_catalog_revision: u64,
     revision: u64,
 }
 
@@ -439,14 +467,12 @@ impl ModelDisplayNames {
     }
 
     fn invalidate(&mut self) {
-        self.generation = self.generation.wrapping_add(1);
-        if !self.names.is_empty() {
-            self.revision = self.revision.wrapping_add(1);
-        }
-        self.names.clear();
+        // Keep existing `names` so visible labels don't flash back to raw IDs
+        // while the refreshed catalog loads; clear negative cache so retries work.
+        self.stale = true;
         self.failed.clear();
         self.failed_order.clear();
-        self.loading = false;
+        self.pending_ids.clear();
     }
 }
 
@@ -498,8 +524,16 @@ pub struct AppState {
     generation_providers: Option<(String, ProviderLookup)>,
     pub(crate) last_generation: Option<GenerationSelection>,
     model_downloads: Entity<crate::views::setup::ModelDownloads>,
+    model_catalog: Entity<crate::model_catalog::ModelCatalog>,
     activity: Entity<ActivityFeed>,
     watch: Option<LibraryWatch>,
+    config_reload_gen: u64,
+    config_reload_in_flight: bool,
+    config_reload_again: bool,
+    config_reload_waiters: Vec<(
+        u64,
+        futures::channel::oneshot::Sender<std::result::Result<Config, ConfigReloadError>>,
+    )>,
     /// Voice samples for the pickers' closest voices.
     samples: Option<SamplesCache>,
     /// Live setup assistants; while any is alive its quit hook kills the
@@ -528,18 +562,81 @@ impl AppState {
         let failure_seq = Arc::new(AtomicU64::new(0));
         let activity = cx.new(|_| ActivityFeed::new(failure_seq.clone()));
         let weak_state = cx.weak_entity();
-        activity.update(cx, |feed, _| feed.attach_state(weak_state));
+        activity.update(cx, |feed, _| feed.attach_state(weak_state.clone()));
         let model_downloads = cx.new(|_| crate::views::setup::ModelDownloads::default());
-        cx.observe(&model_downloads, |state, downloads, cx| {
-            let items = downloads.read(cx).activity_items();
-            let download_states: Vec<(String, broscribe_core::activity::ActivityState)> = items
-                .iter()
-                .map(|item| (item.id.clone(), item.state))
-                .collect();
-            if download_states != state.model_display_names.last_download_states {
-                state.model_display_names.last_download_states = download_states;
-                state.invalidate_model_display_names();
+        let model_catalog = cx.new(|_| {
+            crate::model_catalog::ModelCatalog::new(
+                init.cli.clone(),
+                model_downloads.clone(),
+                activity.clone(),
+                weak_state,
+            )
+        });
+        cx.observe(&model_catalog, |state, catalog, cx| {
+            let catalog = catalog.read(cx);
+            if !catalog.loaded() || catalog.loading() {
+                return;
             }
+            if catalog.error().is_some() {
+                // Preserve existing names on transient errors; fail pending IDs
+                // into the bounded negative cache (K43).
+                state.model_display_names.stale = false;
+                let pending: Vec<String> = state.model_display_names.pending_ids.drain().collect();
+                for id in pending {
+                    state.model_display_names.record_failed(id);
+                }
+                return;
+            }
+            let catalog_rev = catalog.revision();
+            if catalog_rev != state.model_display_names.last_catalog_revision
+                || state.model_display_names.stale
+                || !state.model_display_names.pending_ids.is_empty()
+            {
+                state.model_display_names.last_catalog_revision = catalog_rev;
+                state.model_display_names.stale = false;
+                let mut next_names = HashMap::new();
+                for row in &catalog.list().rows {
+                    if let Some(name) = row
+                        .display_name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|n| !n.is_empty())
+                    {
+                        next_names.insert(row.id.clone(), name.to_owned());
+                    }
+                }
+                let updated = next_names != state.model_display_names.names;
+                state.model_display_names.names = next_names;
+                let pending: Vec<String> = state.model_display_names.pending_ids.drain().collect();
+                for id in pending {
+                    if !state.model_display_names.names.contains_key(&id) {
+                        state.model_display_names.record_failed(id);
+                    }
+                }
+                if updated {
+                    state.model_display_names.revision =
+                        state.model_display_names.revision.wrapping_add(1);
+                    cx.notify();
+                }
+            }
+        })
+        .detach();
+        let mut was_running = false;
+        cx.observe(&model_downloads, move |state, downloads, cx| {
+            let (items, running) = {
+                let d = downloads.read(cx);
+                (d.activity_items(), d.running())
+            };
+            if was_running && !running {
+                let already_refreshed = downloads.update(cx, |d, _| d.take_terminal_refresh_done());
+                state.model_catalog.update(cx, |catalog, cx| {
+                    catalog.invalidate_doctor(cx);
+                    if !already_refreshed {
+                        catalog.refresh(cx);
+                    }
+                });
+            }
+            was_running = running;
             state
                 .activity
                 .update(cx, |feed, cx| feed.set_local_items("setup", items, cx));
@@ -589,8 +686,13 @@ impl AppState {
             generation_providers: None,
             last_generation: None,
             model_downloads,
+            model_catalog,
             activity,
             watch: None,
+            config_reload_gen: 0,
+            config_reload_in_flight: false,
+            config_reload_again: false,
+            config_reload_waiters: Vec::new(),
             samples: None,
             setup_assistants: 0,
             generation: GenerationWatcher::default(),
@@ -610,6 +712,16 @@ impl AppState {
         &self.model_downloads
     }
 
+    pub(crate) fn model_catalog(&self) -> &Entity<crate::model_catalog::ModelCatalog> {
+        &self.model_catalog
+    }
+
+    pub(crate) fn data_dir_watched(&self) -> bool {
+        self.watch
+            .as_ref()
+            .is_some_and(LibraryWatch::data_dir_watched)
+    }
+
     pub fn activity(&self) -> &Entity<ActivityFeed> {
         &self.activity
     }
@@ -627,11 +739,137 @@ impl AppState {
         &self.config
     }
 
+    /// Applies a persisted config from an authoritative serialized reload
+    /// (allowing equal-revision updates when `models.toml` overrides change,
+    /// while avoiding clobbering in-memory non-profile fields with a synthesized
+    /// default when `config.toml` does not exist on disk yet).
+    fn apply_reloaded_config(
+        &mut self,
+        config: Config,
+        config_file_exists: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if config.revision() > self.config.revision()
+            || (config.revision() == self.config.revision()
+                && (config_file_exists || config.profile != self.config.profile))
+        {
+            self.set_config(config, cx);
+        }
+    }
+
+    /// Applies a persisted config returned by an async save completion.
+    /// Rejects equal-revision snapshots that could otherwise roll back a newer
+    /// `models.toml` override loaded by the serialized reloader, triggering a
+    /// serialized reload instead when the snapshots differ.
+    pub(crate) fn apply_saved_config(&mut self, config: Config, cx: &mut Context<Self>) {
+        if config.revision() > self.config.revision() {
+            self.set_config(config, cx);
+        } else if config.revision() == self.config.revision() && config != self.config {
+            self.schedule_config_reload(cx);
+        }
+    }
+
+    /// Schedules a serialized `Config::load_effective` without notifying
+    /// observers until `set_config` actually applies a changed config.
+    pub(crate) fn schedule_config_reload(&mut self, cx: &mut Context<Self>) {
+        self.config_reload_gen = self.config_reload_gen.wrapping_add(1);
+        if self.config_reload_in_flight {
+            self.config_reload_again = true;
+            return;
+        }
+        self.spawn_config_reload(cx);
+    }
+
+    /// Return the accepted config even if a newer save overtook the disk read.
+    pub(crate) fn reload_config_checked(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Task<std::result::Result<Config, ConfigReloadError>> {
+        let load = self.reload_disk_config(cx);
+        cx.spawn(async move |this, cx| {
+            load.await?;
+            this.read_with(cx, |state, _| state.config.clone())
+                .map_err(|_| ConfigReloadError::cancelled())
+        })
+    }
+
+    /// The updater must honor a file replacement that resets the revision,
+    /// even when the app cannot adopt that older config wholesale.
+    pub(crate) fn reload_disk_config(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Task<std::result::Result<Config, ConfigReloadError>> {
+        self.config_reload_gen = self.config_reload_gen.wrapping_add(1);
+        let target_gen = self.config_reload_gen;
+        let (tx, rx) = futures::channel::oneshot::channel();
+        self.config_reload_waiters.push((target_gen, tx));
+        if self.config_reload_in_flight {
+            self.config_reload_again = true;
+        } else {
+            self.spawn_config_reload(cx);
+        }
+        cx.spawn(async move |_, _| {
+            rx.await
+                .unwrap_or_else(|_| Err(ConfigReloadError::cancelled()))
+        })
+    }
+
+    fn spawn_config_reload(&mut self, cx: &mut Context<Self>) {
+        self.config_reload_in_flight = true;
+        self.config_reload_again = false;
+        let started_gen = self.config_reload_gen;
+        let started_revision = self.config.revision();
+        let data_dir = self.paths.data_dir.clone();
+        let load = self.cli.spawn(cx.background_executor(), async move {
+            let exists = data_dir.join(broscribe_core::config::CONFIG_FILE).exists();
+            Config::load_effective(&data_dir).map(|(config, _)| (config, exists))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = load.await;
+            let _ = this.update(cx, |state, cx| {
+                state.config_reload_in_flight = false;
+                let mut ready = Vec::new();
+                let mut remaining = Vec::new();
+                for (waiter_gen, tx) in state.config_reload_waiters.drain(..) {
+                    if waiter_gen <= started_gen {
+                        ready.push(tx);
+                    } else {
+                        remaining.push((waiter_gen, tx));
+                    }
+                }
+                state.config_reload_waiters = remaining;
+                match result {
+                    Ok((config, exists)) => {
+                        let overtaken = state.config.revision() > started_revision
+                            && state.config.revision() > config.revision();
+                        state.apply_reloaded_config(config.clone(), exists, cx);
+                        let config = if overtaken { &state.config } else { &config };
+                        for tx in ready {
+                            let _ = tx.send(Ok(config.clone()));
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(code = error.code(), "reloading config");
+                        let reload_err = ConfigReloadError::from_core(&error);
+                        for tx in ready {
+                            let _ = tx.send(Err(reload_err.clone()));
+                        }
+                    }
+                }
+                if state.config_reload_again || !state.config_reload_waiters.is_empty() {
+                    state.spawn_config_reload(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Applies a persisted config without letting a late save/reload undo a newer one.
     pub fn set_config(&mut self, config: Config, cx: &mut Context<Self>) {
         if config.revision() < self.config.revision() || config == self.config {
             return;
         }
+        let old_profile = self.config.profile.clone();
         let review_changed = self.config.review_min_speech_s() != config.review_min_speech_s()
             || self.config.identity_checks != config.identity_checks
             || self.config.profile.speaker_embedding != config.profile.speaker_embedding
@@ -641,6 +879,22 @@ impl AppState {
                 != config.thresholds(&config.profile.speaker_embedding);
         let retention_changed = self.config.retention != config.retention;
         self.config = config;
+        let new_profile = self.config.profile.clone();
+        if old_profile != new_profile {
+            self.model_catalog.update(cx, |catalog, cx| {
+                catalog.reconcile_profile_change(&old_profile, &new_profile, cx);
+            });
+        }
+        if old_profile.speech_profile_fingerprint() != new_profile.speech_profile_fingerprint() {
+            self.model_downloads.update(cx, |downloads, cx| {
+                downloads.reset_terminal_for_profile_change(cx);
+            });
+        }
+        if crate::views::setup::models_step_completed(&self.config) {
+            self.model_downloads.update(cx, |downloads, cx| {
+                downloads.clear_completion_save_error(cx);
+            });
+        }
         if retention_changed {
             self.refresh_activity(cx);
         }
@@ -1180,63 +1434,66 @@ impl AppState {
     }
 
     pub(crate) fn ensure_model_display_name(&mut self, model_id: &str, cx: &mut Context<Self>) {
-        if self.model_display_names.names.contains_key(model_id)
-            || self.model_display_names.failed.contains(model_id)
-            || self.model_display_names.loading
+        if !self.model_display_names.stale
+            && (self.model_display_names.names.contains_key(model_id)
+                || self.model_display_names.failed.contains(model_id))
         {
             return;
         }
-        self.model_display_names.loading = true;
-        let gen_id = self.model_display_names.generation;
-        let requested = model_id.to_owned();
-        let task = self.run_cli(
-            crate::views::settings::args(["models", "list"]),
-            ChildKind::Command,
-            cx,
-        );
-        cx.spawn(async move |this, cx| {
-            let reply = task.await;
-            let _ = this.update(cx, |state, cx| {
-                if state.model_display_names.generation != gen_id {
-                    return;
+        let (loaded, loading, found_name, has_error) = {
+            let catalog = self.model_catalog.read(cx);
+            let found = catalog
+                .list()
+                .rows
+                .iter()
+                .find(|row| row.id == model_id)
+                .and_then(|row| row.display_name.as_deref())
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned);
+            (
+                catalog.loaded(),
+                catalog.loading(),
+                found,
+                catalog.error().is_some(),
+            )
+        };
+        if !self.model_display_names.stale && loaded && !loading {
+            if let Some(name) = found_name {
+                let prev = self
+                    .model_display_names
+                    .names
+                    .insert(model_id.to_owned(), name.clone());
+                if prev.as_deref() != Some(name.as_str()) {
+                    self.model_display_names.revision =
+                        self.model_display_names.revision.wrapping_add(1);
+                    cx.notify();
                 }
-                state.model_display_names.loading = false;
-                match reply {
-                    Ok(value) => {
-                        let list = crate::views::settings::parse_models_list(&value);
-                        let mut updated = false;
-                        for row in list.rows {
-                            if let Some(name) = row
-                                .display_name
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|n| !n.is_empty())
-                            {
-                                let prev = state
-                                    .model_display_names
-                                    .names
-                                    .insert(row.id, name.to_owned());
-                                if prev.as_deref() != Some(name) {
-                                    updated = true;
-                                }
-                            }
-                        }
-                        if !state.model_display_names.names.contains_key(&requested) {
-                            state.model_display_names.record_failed(requested);
-                        }
-                        if updated {
-                            state.model_display_names.revision =
-                                state.model_display_names.revision.wrapping_add(1);
-                            cx.notify();
-                        }
-                    }
-                    Err(_) => {
-                        state.model_display_names.record_failed(requested);
-                    }
+            } else if !has_error || !self.model_display_names.names.contains_key(model_id) {
+                self.model_display_names.record_failed(model_id.to_owned());
+            }
+            return;
+        }
+        let first_pending = self.model_display_names.pending_ids.is_empty();
+        self.model_display_names
+            .pending_ids
+            .insert(model_id.to_owned());
+        // All pending names share the same list, including during progress updates.
+        if !first_pending {
+            return;
+        }
+        if self.model_display_names.stale {
+            self.model_catalog.update(cx, |catalog, cx| {
+                if !catalog.loading() {
+                    catalog.refresh(cx);
+                } else {
+                    catalog.schedule_refresh(cx);
                 }
             });
-        })
-        .detach();
+        } else {
+            self.model_catalog
+                .update(cx, |catalog, cx| catalog.ensure_loaded(cx));
+        }
     }
 
     pub(crate) fn invalidate_model_display_names(&mut self) {
@@ -2333,17 +2590,23 @@ impl AppState {
         if changes.is_empty() {
             return;
         }
+        if changes.config {
+            self.schedule_config_reload(cx);
+        }
+        if changes.models {
+            self.invalidate_model_display_names();
+            self.model_catalog.update(cx, |catalog, cx| {
+                catalog.schedule_refresh_for_model_mutation(cx);
+            });
+        }
         if changes.queue || changes.queue_records || changes.pending || changes.affects_meetings() {
             self.refresh_activity(cx);
         }
         // Job record changes include lease heartbeats. Activity observes them
         // without disturbing the rest of the app. A pending removal can also
-        // change the open meeting's recording status.
-        if (changes.queue_records || changes.pending)
-            && !changes.queue
-            && !changes.affects_meetings()
-            && !changes.people
-        {
+        // change the open meeting's recording status. Config/model-only data_dir
+        // updates do not need to reload library meetings or people.
+        if !changes.queue && !changes.affects_meetings() && !changes.people {
             if changes.pending {
                 cx.emit(AppEvent::LibraryChanged(changes.clone()));
             }
@@ -2391,7 +2654,14 @@ impl AppState {
         // Republish synchronously first so calendar-day "Done today" expiries
         // clear immediately on wake/activation even before the watcher check.
         self.activity.update(cx, |feed, cx| feed.publish(cx));
-        self.invalidate_model_display_names();
+        if !self.data_dir_watched() {
+            self.invalidate_model_display_names();
+            self.model_catalog.update(cx, |catalog, cx| {
+                if catalog.loaded() && !catalog.is_busy(cx) && !catalog.doctor_running() {
+                    catalog.schedule_refresh(cx);
+                }
+            });
+        }
         if self.watch.is_none() {
             self.refresh_all(cx);
         } else {
@@ -3416,5 +3686,189 @@ mod tests {
         assert!(!agent_runs_elsewhere(&plain, &plain));
         assert!(agent_runs_elsewhere(Path::new("lib-plain"), &plain));
         assert!(agent_runs_elsewhere(&open, &plain));
+    }
+
+    #[gpui::test]
+    fn serialized_config_reloads_preserve_equal_revision_models_toml_and_sanitize_errors(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = new_state(cx, dir.path());
+        let data_dir = state.read_with(cx, |s, _| s.paths().data_dir.clone());
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        // Save baseline config with retired model id that migrates unless user models.toml overrides it.
+        let mut base = Config::default();
+        base.profile.asr = "whisper-base".into();
+        base.save(&data_dir).unwrap();
+        let base_rev = base.revision();
+
+        // Reload with no models.toml -> retired `whisper-base` migrates in memory to `whisper-small`.
+        let t1 = state.update(cx, |s, cx| s.reload_config_checked(cx));
+        cx.run_until_parked();
+        let loaded1 = futures::executor::block_on(t1).unwrap();
+        assert_eq!(loaded1.revision(), base_rev);
+        assert_eq!(loaded1.profile.asr, "whisper-small");
+        assert_eq!(
+            state.read_with(cx, |s, _| s.config().profile.asr.clone()),
+            "whisper-small"
+        );
+
+        // Now add a user `models.toml` overriding `whisper-base` WITHOUT bumping config.revision().
+        std::fs::write(
+            data_dir.join("models.toml"),
+            r#"[[model]]
+id = "whisper-base"
+roles = ["asr"]
+runtime = "whisper"
+languages = ["*"]
+license = "MIT"
+"#,
+        )
+        .unwrap();
+        // Serialized reload picks up the equal-revision `models.toml` override.
+        let t2 = state.update(cx, |s, cx| s.reload_config_checked(cx));
+        cx.run_until_parked();
+        let loaded2 = futures::executor::block_on(t2).unwrap();
+        assert_eq!(loaded2.revision(), base_rev);
+        assert_eq!(loaded2.profile.asr, "whisper-base");
+        assert_eq!(
+            state.read_with(cx, |s, _| s.config().profile.asr.clone()),
+            "whisper-base"
+        );
+
+        // Delayed save completion with the stale equal-revision snapshot MUST NOT roll back
+        // the newer `models.toml` override; it schedules a serialized reload instead.
+        state.update(cx, |s, cx| s.apply_saved_config(loaded1.clone(), cx));
+        cx.run_until_parked();
+        assert_eq!(
+            state.read_with(cx, |s, _| s.config().profile.asr.clone()),
+            "whisper-base",
+            "delayed equal-revision save must never roll back newer models.toml state"
+        );
+
+        // Malformed config returns sanitized `ConfigReloadError` without raw path or TOML leaks.
+        std::fs::write(data_dir.join("config.toml"), "[broken = \nsecret_token_xyz").unwrap();
+        let t_err = state.update(cx, |s, cx| s.reload_config_checked(cx));
+        cx.run_until_parked();
+        let err = futures::executor::block_on(t_err).unwrap_err();
+        assert!(!err.code.is_empty());
+        assert!(
+            !err.user_text
+                .contains(&data_dir.to_string_lossy().to_string()),
+            "error must not leak data_dir path: {}",
+            err.user_text
+        );
+        assert!(
+            !err.user_text.contains("secret_token_xyz"),
+            "error must not leak raw TOML content: {}",
+            err.user_text
+        );
+    }
+
+    #[gpui::test]
+    fn config_waiters_use_the_accepted_save_but_updater_honors_a_revision_reset(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = new_state(cx, dir.path());
+        let data = state.read_with(cx, |s, _| s.paths().data_dir.clone());
+        let mut saved = Config::default();
+        saved.save(&data).unwrap();
+        let first = state.update(cx, |s, cx| s.reload_config_checked(cx));
+        while cx.dispatcher.tick(true) {}
+        saved.profile.asr = "whisper-small".into();
+        saved.save(&data).unwrap();
+        state.update(cx, |s, cx| s.apply_saved_config(saved.clone(), cx));
+        cx.run_until_parked();
+        assert_eq!(futures::executor::block_on(first).unwrap(), saved);
+
+        std::fs::write(Config::path(&data), "[updates]\nenabled = false\n").unwrap();
+        let current = state.update(cx, |s, cx| s.reload_config_checked(cx));
+        let disk = state.update(cx, |s, cx| s.reload_disk_config(cx));
+        cx.run_until_parked();
+        assert_eq!(futures::executor::block_on(current).unwrap(), saved);
+        assert!(!futures::executor::block_on(disk).unwrap().updates.enabled);
+    }
+
+    #[gpui::test]
+    fn queued_config_waiter_is_not_failed_by_earlier_in_flight_failure(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = new_state(cx, dir.path());
+        let data_dir = state.read_with(cx, |s, _| s.paths().data_dir.clone());
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        // Start a first reload while config.toml is malformed.
+        std::fs::write(data_dir.join("config.toml"), "[broken").unwrap();
+        let first = state.update(cx, |s, cx| s.reload_config_checked(cx));
+        // Finish the disk read but keep its foreground callback queued.
+        while cx.dispatcher.tick(true) {}
+        let second = state.update(cx, |s, cx| s.reload_config_checked(cx));
+        std::fs::write(
+            data_dir.join("config.toml"),
+            "default_language = \"fr-FR\"\n",
+        )
+        .unwrap();
+        cx.run_until_parked();
+        assert!(futures::executor::block_on(first).is_err());
+        let second_cfg = futures::executor::block_on(second)
+            .expect("second waiter (waiter_gen > started_gen) must resolve from the second read");
+        assert_eq!(second_cfg.default_language.as_deref(), Some("fr-FR"));
+    }
+
+    #[gpui::test]
+    fn window_activated_skips_redundant_catalog_refresh_when_data_dir_is_watched(
+        cx: &mut TestAppContext,
+    ) {
+        use broscribe_platform::fakes::FakeLibraryWatcher;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let list_calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_cli = Arc::clone(&list_calls);
+        let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        let library = Library::open(dir.path().join("lib")).unwrap();
+        let mut init = crate::test_support::app_init(
+            paths,
+            Config::default(),
+            library,
+            dir.path().join("broscribe"),
+        );
+        init.cli = crate::test_support::fake_runner(dir.path().join("lib"), move |req, _| {
+            if req.full_joined().contains("models list") {
+                calls_for_cli.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(serde_json::json!({
+                "models": [{"id": "parakeet-tdt-0.6b-v3", "display_name": "Parakeet", "roles": ["asr"], "state": "installed"}],
+                "profile_models": ["parakeet-tdt-0.6b-v3"]
+            }))
+        });
+        let state = cx.new(|cx| AppState::new(init, cx));
+        let watcher = FakeLibraryWatcher::default();
+        state.update(cx, |s, cx| s.attach_watcher(&watcher, cx).unwrap());
+        assert!(state.read_with(cx, |s, _| s.data_dir_watched()));
+
+        // Progress ticks and multiple missing names share one stale-cache refresh.
+        state.update(cx, |s, cx| {
+            s.invalidate_model_display_names();
+            for id in ["acorn", "clover", "acorn", "clover"] {
+                s.ensure_model_display_name(id, cx);
+            }
+        });
+        cx.run_until_parked();
+        assert_eq!(list_calls.load(Ordering::SeqCst), 1);
+        state.read_with(cx, |s, _| {
+            assert!(!s.model_display_names.stale);
+            assert!(s.model_display_names.pending_ids.is_empty());
+            assert_eq!(s.model_display_names.failed.len(), 2);
+        });
+
+        // Activating the main window while data_dir is watched must NOT trigger
+        // another `models list` refresh.
+        state.update(cx, |s, cx| s.window_activated(cx));
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(list_calls.load(Ordering::SeqCst), 1);
     }
 }

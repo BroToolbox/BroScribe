@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use broscribe_core::activity::CleanupReceipt;
 use broscribe_core::cleanup::PENDING_FILE;
+use broscribe_core::config::CONFIG_FILE;
 use broscribe_core::paths::{INDEX_DB, INDEX_DIR, PEOPLE_DIR, QUEUE_DIR};
 use broscribe_core::queue::JOB_JSON;
 
@@ -83,6 +84,18 @@ impl LibraryChangeFilter {
             })
             .collect::<Option<_>>()?;
         match parts.as_slice() {
+            [file] if *file == CONFIG_FILE => Some(self.root.join(CONFIG_FILE)),
+            ["models.toml"] => Some(self.root.join("models.toml")),
+            ["models"] => Some(self.root.join("models")),
+            ["models", entry] => {
+                if entry.ends_with(".lock") && self.root.join("models").join(entry).is_file() {
+                    None
+                } else {
+                    Some(self.root.join("models"))
+                }
+            }
+            ["models", _id, file, ..] if *file != ".partial" => Some(self.root.join("models")),
+            [".model-replacements"] | [".model-replacements", ..] => Some(self.root.join("models")),
             [first, ..] if *first == PEOPLE_DIR => Some(self.root.join(PEOPLE_DIR)),
             // Pending removals (Activity's "needs attention" rows), written
             // and removed by any process.
@@ -330,5 +343,63 @@ mod tests {
         drop(s);
         deb.shutdown();
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn classifies_profile_data_dir_config_and_model_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("models/speech.lock")).unwrap();
+        std::fs::write(root.join("models/parakeet.lock"), b"").unwrap();
+        let f = LibraryChangeFilter::new(root);
+
+        assert_eq!(
+            f.classify(&root.join(CONFIG_FILE)),
+            Some(root.join(CONFIG_FILE))
+        );
+        assert_eq!(
+            f.classify(&root.join("models.toml")),
+            Some(root.join("models.toml"))
+        );
+        assert_eq!(f.classify(&root.join("models")), Some(root.join("models")));
+        assert_eq!(
+            f.classify(&root.join("models/parakeet/.verified")),
+            Some(root.join("models"))
+        );
+        assert_eq!(
+            f.classify(&root.join("models/.custom/.verified")),
+            Some(root.join("models"))
+        );
+        assert_eq!(
+            f.classify(&root.join("models/speech.lock/.verified")),
+            Some(root.join("models"))
+        );
+        // Existing directory whose custom ID ends with `.lock` is NOT a standalone lock file.
+        assert_eq!(
+            f.classify(&root.join("models/speech.lock")),
+            Some(root.join("models"))
+        );
+        // Deleted directory whose custom ID ends with `.lock` still reports model change.
+        std::fs::remove_dir(root.join("models/speech.lock")).unwrap();
+        assert_eq!(
+            f.classify(&root.join("models/speech.lock")),
+            Some(root.join("models"))
+        );
+        assert_eq!(
+            f.classify(&root.join(".model-replacements/parakeet")),
+            Some(root.join("models"))
+        );
+        assert_eq!(
+            f.classify(&root.join(".model-replacements")),
+            Some(root.join("models"))
+        );
+
+        // Existing standalone regular `.lock` file, `.partial` staging, and `config.lock` are ignored.
+        assert_eq!(f.classify(&root.join("models/parakeet.lock")), None);
+        assert_eq!(
+            f.classify(&root.join("models/parakeet/.partial/tmp.bin")),
+            None
+        );
+        assert_eq!(f.classify(&root.join("config.lock")), None);
     }
 }

@@ -444,7 +444,7 @@ impl ExportForm {
                 this.running = false;
                 if let Some(config) = config {
                     this.state
-                        .update(cx, |state, cx| state.set_config(config, cx));
+                        .update(cx, |state, cx| state.apply_saved_config(config, cx));
                 }
                 match result {
                     Ok(_) => cx.emit(ExportEvent::Saved(path)),

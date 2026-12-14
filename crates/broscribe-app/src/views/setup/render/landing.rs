@@ -1,4 +1,5 @@
 use super::*;
+use crate::i18n::{self, Key};
 
 impl SetupAssistant {
     pub(super) fn step_heading(&self, cx: &App) -> &'static str {
@@ -15,6 +16,8 @@ impl SetupAssistant {
                     }))
         {
             "Almost ready"
+        } else if matches!(self.step, Step::Languages | Step::Models) {
+            i18n::t(Key::SpeechTitle, cx)
         } else {
             self.step.title()
         }
@@ -104,20 +107,37 @@ impl SetupAssistant {
         let config = self.state.read(cx).config().clone();
         let running = self.agent_status(cx).is_none();
         let voice = Step::Voice.completed(&config);
-        let download = self.render_download(cx);
+        let download = self.render_download(DownloadTarget::SpeechProfile, cx);
+        let catalog = self.state.read(cx).model_catalog().read(cx);
+        let fallback_models = if download.is_none() {
+            let (text, repair_link) = if catalog.error().is_some() {
+                (i18n::t(Key::SpeechUnavailable, cx), false)
+            } else if !catalog.list_matches_profile(&config.profile) {
+                (i18n::t(Key::SpeechCheckingSpeech, cx), false)
+            } else if required_profile_models(catalog.list()).is_err() {
+                (i18n::t(Key::SpeechUnavailable, cx), true)
+            } else {
+                (i18n::t(Key::SpeechMissing, cx), false)
+            };
+            let mut block = kit::stack().child(kit::status_without_wait_clock(
+                "setup-ready-models",
+                Pending,
+                text,
+                cx,
+            ));
+            if repair_link {
+                block = block.child(self.settings_link(
+                    crate::state::SettingsPage::Transcription,
+                    i18n::t(Key::SpeechOpenSettings, cx),
+                    cx,
+                ));
+            }
+            Some(block)
+        } else {
+            None
+        };
         let mut status = kit::stack()
-                .children(download.or_else(|| {
-                    Some(kit::stack().child(kit::status_without_wait_clock(
-                        "setup-ready-models",
-                        Pending,
-                        match &self.models {
-                            None => "Checking speech models…",
-                            Some(Err(_)) => "Speech models · status unavailable",
-                            Some(Ok(_)) => "Speech models · not downloaded",
-                        },
-                        cx,
-                    )))
-                }))
+                .children(download.or(fallback_models))
                 .child(kit::status_line(
                     "setup-ready-agent",
                     if running { Done } else { Attention },
@@ -163,7 +183,12 @@ impl SetupAssistant {
                 cx,
             )));
         }
-        if !self.models_ready(CapturePurpose::TryIt, cx) && !self.download(cx).read(cx).running() {
+        if !self.models_ready(CapturePurpose::TryIt, cx)
+            && !self
+                .download(cx)
+                .read(cx)
+                .running_for_speech_profile(&config.profile)
+        {
             status = status.child(kit::focus_target(self.step_link(
                 Step::Models,
                 "Set up",
