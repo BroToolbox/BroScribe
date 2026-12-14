@@ -5430,7 +5430,12 @@ mod tests {
                 live_decision: Some(decision),
             });
         }
-        m.segments = vec![seg0, seg1, seg2];
+        // An interjection keeps the two live-named turns in separate displayed lines.
+        let mut interjection = seg2.clone();
+        interjection.id = 3;
+        interjection.start = 4.1;
+        interjection.end = 4.9;
+        m.segments = vec![seg0, interjection, seg1, seg2];
         let mut prints = schema::Voiceprints::empty(ana.id.clone());
         for (id, start, end) in [
             ("vp-live-1", 1.0_f64, 4.0_f64),
@@ -5462,11 +5467,22 @@ mod tests {
         let (_tmp, lib) = merge_library(&m, &[&ana]);
         lib.write(|tx| tx.save_voiceprints(&prints)).unwrap();
 
-        let spec = plan_line_merge(&m, &[0], MergeKeep::Second).unwrap();
-        let (outcome, _) = recorded_merge(&lib, &m.id, &spec);
+        let spec = plan_line_merge(&m, &[1], MergeKeep::Second).unwrap();
+        let (outcome, mut edit) = recorded_merge(&lib, &m.id, &spec);
         assert!(!outcome.reembed_queued);
         assert_eq!(outcome.voiceprints_withdrawn, 2);
         assert!(outcome.learning_requested);
+        assert!(lib.load_voiceprints(&ana.id).unwrap().embeddings.is_empty());
+
+        // A delayed confirmation can learn from the first turn after Undo.
+        // Redo breaks the promotion even though only the second turn moves.
+        edit.replay(&lib, false).unwrap();
+        let mut restored = lib.load_voiceprints(&ana.id).unwrap();
+        let mut learned = prints.embeddings[0].clone();
+        learned.id = "vp-live-after-undo".into();
+        restored.embeddings.push(learned);
+        lib.write(|tx| tx.save_voiceprints(&restored)).unwrap();
+        edit.replay(&lib, true).unwrap();
         assert!(lib.load_voiceprints(&ana.id).unwrap().embeddings.is_empty());
     }
 
@@ -5551,8 +5567,11 @@ mod tests {
         fs::set_permissions(queue.dir(), fs::Permissions::from_mode(0o500)).unwrap();
         let first = plan_line_merge(&meeting, &[0], MergeKeep::First).unwrap();
         recorded_merge(&lib, &meeting.id, &first);
-        let after_first = lib.load_meeting(&meeting.id).unwrap();
+        let mut after_first = lib.load_meeting(&meeting.id).unwrap();
         let first_key = after_first.pending_confirmations[0].key.clone();
+        // Regrouping other speakers leaves the first request's audio untouched.
+        after_first.not_same.push([sid(3), sid(4)]);
+        lib.write(|tx| tx.save_meeting(&after_first)).unwrap();
         let second = plan_line_merge(&after_first, &[3], MergeKeep::First).unwrap();
         let (_, mut edit) = recorded_merge(&lib, &meeting.id, &second);
         fs::set_permissions(queue.dir(), before).unwrap();

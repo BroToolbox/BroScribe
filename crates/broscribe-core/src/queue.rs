@@ -3455,8 +3455,19 @@ impl MergeVoiceFence {
                 speaker
             })
         };
+        // A regrouping elsewhere in the meeting cannot change this voice.
+        let group = crate::ops::group_of(meeting, id);
+        let related_pairs: Vec<_> = meeting
+            .not_same
+            .iter()
+            .filter(|pair| {
+                pair.iter()
+                    .any(|&speaker| speaker == id || group.is_some_and(|g| g.contains(speaker)))
+            })
+            .collect();
         crate::config::ProviderConsent::fingerprint(&(
-            meeting.grouping_revision(),
+            group,
+            related_pairs,
             identity_and_turns(id),
             (shown != id).then(|| identity_and_turns(shown)),
             relevant,

@@ -1484,6 +1484,11 @@ impl ReviewEdit {
             if change.affects_identity() || !change.segments.is_empty() {
                 meeting.set_generated_stale();
             }
+            if self.line_merge {
+                // A promotion covers every turn, including samples learned
+                // after Undo from audio that stays with the same speaker.
+                super::retract_live_samples(tx, &originals[&meeting.id], &meeting)?;
+            }
             if change.lines.is_some() && self.merge.is_none() {
                 let before = &originals[&meeting.id].utterance_people;
                 let mut lines_to_confirm = Vec::new();
