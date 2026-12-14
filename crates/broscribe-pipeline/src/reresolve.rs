@@ -1174,6 +1174,98 @@ mod tests {
     }
 
     #[test]
+    fn undo_sample_removal_after_moving_captioned_speech() {
+        check_captioned_sample_removal(VoiceprintKind::Captions, true);
+        check_captioned_sample_removal(VoiceprintKind::Captions, false);
+        check_captioned_sample_removal(VoiceprintKind::Auto, true);
+    }
+
+    fn check_captioned_sample_removal(kind: VoiceprintKind, confirm: bool) {
+        use broscribe_core::schema::Strength;
+
+        let fx = Fixture::new();
+        let id = caption_named_meeting(&fx);
+        let person = niko(&fx).id;
+        let second = second_voice(&fx, &id).id;
+        let model = caption_models().embedder.model_id().to_owned();
+        if confirm {
+            ops::with_index(&fx.lib, |tx, idx| {
+                ops::name_speaker(tx, idx, &id, second, person.as_str(), vec![], &model)
+            })
+            .unwrap();
+        }
+        let samples = || fx.lib.load_voiceprints(&person).unwrap();
+        let sample = samples()
+            .embeddings
+            .into_iter()
+            .find(|s| s.source.kind == kind)
+            .unwrap();
+        assert_eq!(sample.strength == Strength::Confirmed, confirm);
+        let mut removal = ops::with_index(&fx.lib, |tx, idx| {
+            ops::record_review_edit(tx, idx, &model, |tx, _| {
+                ops::remove_voice_sample(tx, &person, &sample.id)
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap();
+        removal.replay(&fx.lib, false).unwrap();
+        assert!(samples().embeddings.contains(&sample));
+        removal.replay(&fx.lib, true).unwrap();
+        // A separate command moves the audio without touching this history.
+        ops::with_index(&fx.lib, |tx, idx| {
+            let m = tx.load_meeting(&id)?;
+            let spec = ops::plan_line_merge(&m, &[m.segments[0].id], ops::MergeKeep::First)?;
+            ops::merge_transcript_lines(tx, idx, &id, &spec, &model, &fx.config.live)
+        })
+        .unwrap();
+        let after = samples();
+        if kind == VoiceprintKind::Captions {
+            assert!(after.explicitly_removed(&sample));
+        }
+        let undo = removal.replay(&fx.lib, false);
+        assert!(
+            !samples().embeddings.contains(&sample),
+            "restored a {kind:?} sample after a transfer"
+        );
+        assert_eq!(undo.unwrap_err().code(), "identity_edit_changed");
+        assert_eq!(samples(), after);
+    }
+
+    #[test]
+    fn undo_merge_after_an_unlinked_caption_moves_to_a_corrected_speaker() {
+        let fx = Fixture::new();
+        let id = crate::caption_replay::tests::import_captioned(&fx, "Synthetic Kit");
+        let model = caption_models().embedder.model_id().to_owned();
+        let load = || fx.lib.load_meeting(&id).unwrap();
+        let first = first_voice(&fx, &id);
+        let lines = load()
+            .segments
+            .iter()
+            .map(ops::segment_fingerprint)
+            .collect::<Vec<_>>();
+        ops::with_index(&fx.lib, |tx, idx| {
+            ops::set_utterance_people(tx, idx, &id, &lines, Some("Synthetic Bo"), &model)
+        })
+        .unwrap();
+        re_resolve(&fx.lib, &model, Some(&strict())).unwrap();
+        let before = load();
+        let mut merge = merge_captioned(&fx, &id, &model);
+        re_resolve(&fx.lib, &model, Some(&strict())).unwrap();
+        let refreshed = load();
+        let conflict = refreshed
+            .speaker(first)
+            .unwrap()
+            .identity_conflict
+            .as_ref()
+            .unwrap();
+        assert_eq!(conflict.unlinked_caption.as_deref(), Some("Synthetic Kit"));
+        merge.replay(&fx.lib, false).unwrap();
+        assert_eq!(load().speakers, before.speakers);
+        assert_eq!(load().utterance_people, before.utterance_people);
+    }
+
+    #[test]
     fn undo_merge_after_competing_captions_clear_the_kept_name() {
         use crate::caption_replay::tests::{
             caption_embeddings, import_captioned, saved_caption, write_saved_captions,

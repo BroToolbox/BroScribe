@@ -111,24 +111,32 @@ fn derived_match_conflict(meeting: &Meeting, expected: &Speaker) -> bool {
     let Some(conflict) = &speaker.identity_conflict else {
         return false;
     };
-    (speaker.assignment == Assignment::None
-        || (speaker.assignment == Assignment::Suggested && speaker.live_suggestion_lines.is_some()))
-        // Saved captions can encounter an existing rejection on a new
-        // speaker. A later rejection still changes the speaker comparison.
-        && conflict.candidate.as_ref().is_some_and(|person| {
-            if conflict.rejected {
-                expected.rejected_person_ids.contains(person)
-            } else {
-                speaker.centroid.is_some()
-            }
-        })
-        && expected.identity_conflict.as_ref().is_none_or(|saved| {
-            !saved.rejected && saved.unlinked_caption.is_none() && saved.lines == conflict.lines
-        })
-        && UserSpeakerEvidence::of(meeting)
-            .conflict(meeting, id, conflict.candidate.as_ref())
-            .as_ref()
-            == Some(conflict)
+    if speaker.assignment != Assignment::None
+        && !(speaker.assignment == Assignment::Suggested && speaker.live_suggestion_lines.is_some())
+    {
+        return false;
+    }
+    if expected.identity_conflict.as_ref().is_some_and(|saved| {
+        saved.rejected || saved.unlinked_caption.is_some() || saved.lines != conflict.lines
+    }) {
+        return false;
+    }
+    let evidence = UserSpeakerEvidence::of(meeting);
+    // A caption that disagrees with a manual line does not create a
+    // profile. The conflict records the line decisions without a person ID.
+    if conflict.unlinked_caption.is_some() {
+        return conflict.candidate.is_none()
+            && !conflict.rejected
+            && !conflict.lines.is_empty()
+            && evidence.lines(id) == conflict.lines;
+    }
+    let Some(person) = &conflict.candidate else {
+        return false;
+    };
+    // A rejection must predate the edit. The speaker comparison still
+    // checks the full rejection list and the other manual decisions.
+    (!conflict.rejected || expected.rejected_person_ids.contains(person))
+        && evidence.conflict(meeting, id, Some(person)).as_ref() == Some(conflict)
 }
 
 fn clear_match_for_comparison(speaker: &mut Speaker) {
@@ -191,10 +199,28 @@ fn speaker_matches_allowing_reidentify(
     cur_id == exp_id
 }
 
+fn requires_current_attribution(print: &Voiceprint) -> bool {
+    // Confirming a name promotes existing samples without changing their
+    // source. A removable weak Auto sample is already detached from its name.
+    match print.source.kind {
+        VoiceprintKind::Confirmation
+        | VoiceprintKind::LiveConfirmation
+        | VoiceprintKind::Captions
+        | VoiceprintKind::UiActivity => true,
+        VoiceprintKind::Auto => print.strength == Strength::Confirmed,
+        VoiceprintKind::Enrollment | VoiceprintKind::Hint => false,
+    }
+}
+
 fn speaker_sample_supported(meeting: &Meeting, print: &Voiceprint, person: &PersonId) -> bool {
     meeting.speakers.iter().any(|sp| {
-        if sp.assignment != Assignment::Confirmed
-            || sp.named_person() != Some(person)
+        let weak_reader = print.strength == Strength::Weak
+            && matches!(
+                print.source.kind,
+                VoiceprintKind::Captions | VoiceprintKind::UiActivity
+            );
+        if sp.named_person() != Some(person)
+            || (!weak_reader && sp.assignment != Assignment::Confirmed)
             || (print.source.kind == VoiceprintKind::LiveConfirmation
                 && sp
                     .live_promotion
@@ -1714,10 +1740,7 @@ impl ReviewEdit {
                     for delta in profile.prints.values() {
                         if let Some(print) = delta.sides(redo).1
                             && print.source.meeting_id.as_ref() == Some(id)
-                            && matches!(
-                                print.source.kind,
-                                VoiceprintKind::Confirmation | VoiceprintKind::LiveConfirmation
-                            )
+                            && requires_current_attribution(print)
                             && (!evidence.allows_voiceprint(&source, print, person)
                                 || (print.source.line.is_none()
                                     && !speaker_sample_supported(&source, print, person)))
