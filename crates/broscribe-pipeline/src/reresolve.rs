@@ -1161,6 +1161,69 @@ mod tests {
     }
 
     #[test]
+    fn undo_merge_after_saved_captions_name_the_kept_speaker() {
+        use broscribe_core::schema::AutoNameSource;
+
+        let fx = Fixture::new();
+        let id = caption_named_meeting(&fx);
+        let person = niko(&fx).id;
+        let first = first_voice(&fx, &id);
+        let load = || fx.lib.load_meeting(&id).unwrap();
+        let samples = || fx.lib.load_voiceprints(&person).unwrap().embeddings;
+        let before = load();
+        let original = samples();
+        assert_eq!(before.speaker(first).unwrap().assignment, Assignment::None);
+        assert!(
+            original
+                .iter()
+                .any(|s| s.source.kind == VoiceprintKind::Captions)
+        );
+        let model = caption_models().embedder.model_id().to_owned();
+        let spec =
+            ops::plan_line_merge(&before, &[before.segments[0].id], ops::MergeKeep::First).unwrap();
+        let mut merge = ops::with_index(&fx.lib, |tx, idx| {
+            ops::record_review_edit(tx, idx, &model, |tx, idx| {
+                ops::merge_transcript_lines(tx, idx, &id, &spec, &model, &fx.config.live)
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap();
+        let merged = load();
+        assert!(samples().is_empty());
+        let refresh = || {
+            re_resolve(&fx.lib, &model, Some(&strict())).unwrap();
+            let m = load();
+            let kept = m.speaker(first).unwrap();
+            assert_eq!(kept.auto_source, Some(AutoNameSource::Captions));
+            assert_eq!(kept.named_person(), Some(&person));
+            assert!(samples().iter().any(|s| {
+                s.source.kind == VoiceprintKind::Auto && s.source.speaker_id == Some(first)
+            }));
+        };
+        refresh();
+        merge.replay(&fx.lib, false).unwrap();
+        assert_eq!(load().speakers, before.speakers);
+        assert_eq!(samples(), original);
+        re_resolve(&fx.lib, &model, Some(&strict())).unwrap();
+        merge.replay(&fx.lib, true).unwrap();
+        assert_eq!(load().speakers, merged.speakers);
+        assert!(samples().is_empty());
+
+        refresh();
+        ops::with_index(&fx.lib, |tx, idx| {
+            ops::reject_suggestion(tx, idx, &id, first, Some(person.as_str()), &model, None)
+        })
+        .unwrap();
+        let rejected = load();
+        assert_eq!(
+            merge.replay(&fx.lib, false).unwrap_err().code(),
+            "identity_edit_changed"
+        );
+        assert_eq!(load(), rejected);
+    }
+
+    #[test]
     fn reresolve_keeps_caption_names_and_caption_samples_after_recalibration() {
         let fx = Fixture::new();
         let id = caption_named_meeting(&fx);

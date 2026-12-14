@@ -133,24 +133,29 @@ fn clear_match_for_comparison(speaker: &mut Speaker) {
     speaker.live_suggestion_lines = None;
 }
 
-/// Ignore background scores and voice matches on an unnamed speaker. When
+// Reidentification can replay saved captions and speaker activity after
+// matching voices. The microphone assignment is fixed during recording.
+fn reidentified_source(source: schema::AutoNameSource) -> bool {
+    use schema::AutoNameSource::{Captions, UiActivity, Voice};
+    matches!(source, Voice | Captions | UiActivity)
+}
+
+/// Ignore background scores and matches on an unnamed speaker. When
 /// restoring a live name, the surviving lines can also suggest that person.
 /// Manual decisions and the underlying line evidence must still match.
 fn speaker_matches_allowing_reidentify(
     current: &Speaker,
     expected: &Speaker,
     restoring_live: Option<&PersonId>,
-    allow_lost_match: bool,
+    checked_speech: bool,
 ) -> bool {
     let mut cur_id = speaker_identity(current);
     let mut exp_id = speaker_identity(expected);
     // The reference may have disappeared, or the preceding split may still
     // be waiting for identification. Compare only the user's decisions.
-    if allow_lost_match
-        && exp_id.auto_source == Some(schema::AutoNameSource::Voice)
-        && cur_id
-            .auto_source
-            .is_none_or(|source| source == schema::AutoNameSource::Voice)
+    if checked_speech
+        && exp_id.auto_source.is_some_and(reidentified_source)
+        && cur_id.auto_source.is_none_or(reidentified_source)
         && matches!(exp_id.assignment, Assignment::Auto | Assignment::Suggested)
         && exp_id.live_suggestion_lines.is_none()
     {
@@ -165,7 +170,8 @@ fn speaker_matches_allowing_reidentify(
         return cur_id == exp_id;
     }
     let is_bg_reidentify = (cur_id.assignment == Assignment::Auto
-        && cur_id.auto_source == Some(schema::AutoNameSource::Voice))
+        && (cur_id.auto_source == Some(schema::AutoNameSource::Voice)
+            || (checked_speech && cur_id.auto_source.is_some_and(reidentified_source))))
         || (cur_id.assignment == Assignment::Suggested
             && (cur_id.live_suggestion_lines.is_none()
                 || cur_id
@@ -907,7 +913,7 @@ impl ProfileChange {
             };
             let matched = |meeting: &Meeting| {
                 meeting.speaker(id).is_some_and(|s| {
-                    s.auto_source == Some(schema::AutoNameSource::Voice)
+                    s.auto_source.is_some_and(reidentified_source)
                         && auto_person(s) == Some(&prints.person_id)
                 })
             };
@@ -1934,7 +1940,8 @@ impl ReviewEdit {
                         }
                     }
                 }
-                // Removing a line correction alone can allow a voice match.
+                // Voice, caption and activity matches all add an Auto weak
+                // sample from the centroid, even on a correction-only edit.
                 let can_reidentify = self.line_merge || is_split;
                 if can_reidentify
                     || change
@@ -1944,7 +1951,7 @@ impl ReviewEdit {
                 {
                     for orig_sp in &meeting.speakers {
                         if orig_sp.assignment != Assignment::Auto
-                            || orig_sp.auto_source != Some(schema::AutoNameSource::Voice)
+                            || !orig_sp.auto_source.is_some_and(reidentified_source)
                         {
                             continue;
                         }
@@ -1956,7 +1963,7 @@ impl ReviewEdit {
                             restored.and_then(super::live_speaker::live_name).is_some();
                         let still_same_auto = restored.is_some_and(|s| {
                             s.assignment == Assignment::Auto
-                                && s.auto_source == Some(schema::AutoNameSource::Voice)
+                                && s.auto_source.is_some_and(reidentified_source)
                                 && s.named_person() == Some(person)
                                 && s.centroid == orig_sp.centroid
                         });
