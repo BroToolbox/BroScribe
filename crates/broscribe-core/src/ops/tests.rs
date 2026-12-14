@@ -565,18 +565,18 @@ fn unconfirm_speaker_clears_confirmation_drops_samples_reresolves_and_replays() 
             })
             .collect();
         let m_ref = lib.load_meeting(&mid(MA))?;
-        for s in [sid(1), sid(2)] {
+        for turn in &m_ref.segments {
             let mut vp = new_voiceprint(
                 &ana,
                 MODEL,
                 &m_ref,
                 &basis(1),
-                f64::from(s.number()),
-                f64::from(s.number()) + 2.0,
+                turn.start,
+                turn.end,
                 VoiceprintKind::Confirmation,
                 Strength::Confirmed,
             );
-            vp.source.set_speaker(&m_ref, s);
+            vp.source.set_speaker(&m_ref, turn.speaker.unwrap());
             ana_prints.push(vp);
         }
         tx.upsert_voiceprints(&ana, ana_prints)?;

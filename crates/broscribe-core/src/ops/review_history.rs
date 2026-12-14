@@ -926,11 +926,6 @@ struct ProfileChange {
     kept_checks: BTreeMap<String, Change<Option<identity_checks::KeptValue>>>,
 }
 
-// Capture and replay must consider the same sources of conflicting names.
-fn has_attribution_constraints(meeting: &Meeting) -> bool {
-    !meeting.utterance_people.is_empty() || !meeting.speaker_groups.is_empty()
-}
-
 impl ProfileChange {
     fn between(before: ProfileState, after: ProfileState, merge: bool) -> Self {
         let old_keys = &before.prints.removed_confirmations;
@@ -1020,40 +1015,25 @@ impl ProfileChange {
         }
     }
 
-    // Apply the same rule to the pre-edit snapshot and to the meeting
-    // replay would save. A frozen member's name and the displayed group
-    // must both be compatible with a reader sample.
-    fn allows_speaker_sample(
+    // A correction can withdraw a speaker's sample without changing that
+    // speaker in the receipt. Check the owner and audio in the meeting
+    // being evaluated, even when it has no groups or line corrections.
+    fn allows_sample(
         &self,
         meeting: &Meeting,
         evidence: &UserSpeakerEvidence,
         print: &Voiceprint,
         person: &PersonId,
     ) -> bool {
-        if !evidence.allows_voiceprint(meeting, print, person) {
-            return false;
-        }
-        if !matches!(
-            print.source.kind,
-            VoiceprintKind::Captions | VoiceprintKind::UiActivity
-        ) {
-            return true;
-        }
-        meeting
-            .speaker_groups
-            .iter()
-            .flat_map(|g| &g.members)
-            .all(|&id| {
-                !sample_of_speaker(print, meeting, id, None)
-                    || meeting.speaker(id).is_some_and(|sp| {
-                        ReaderOwner::supports(
-                            meeting,
-                            sp,
-                            person,
-                            self.removed_readers.get(&print.id),
-                        )
-                    })
-            })
+        evidence.allows_voiceprint(meeting, print, person)
+            && (print.source.line.is_some()
+                || !requires_current_attribution(print)
+                || speaker_sample_supported(
+                    meeting,
+                    print,
+                    person,
+                    self.removed_readers.get(&print.id),
+                ))
     }
 
     // A withdrawn sample that was already incompatible must stay out of
@@ -1070,7 +1050,7 @@ impl ProfileChange {
                 && let Some(print) = &delta.before
                 && print.source.meeting_id.as_ref() == Some(&meeting.id)
                 && print.source.line.is_none()
-                && !self.allows_speaker_sample(meeting, evidence, print, person)
+                && !self.allows_sample(meeting, evidence, print, person)
             {
                 retired.insert(key.clone());
             }
@@ -1629,11 +1609,7 @@ impl ReviewCapture {
         }
         // Check the original meeting with the same owner snapshots Undo uses.
         if self.merge.is_none() && people.values().any(|change| !change.prints.is_empty()) {
-            for meeting in self
-                .meetings
-                .values()
-                .filter(|m| has_attribution_constraints(m))
-            {
+            for meeting in self.meetings.values() {
                 let evidence = UserSpeakerEvidence::of(meeting);
                 for (person, change) in &mut people {
                     change.retire_conflicting_samples(meeting, &evidence, person);
@@ -1935,14 +1911,7 @@ impl ReviewEdit {
                         if let Some(print) = delta.sides(redo).1
                             && print.source.meeting_id.as_ref() == Some(id)
                             && requires_current_attribution(print)
-                            && (!evidence.allows_voiceprint(&source, print, person)
-                                || (print.source.line.is_none()
-                                    && !speaker_sample_supported(
-                                        &source,
-                                        print,
-                                        person,
-                                        profile.removed_readers.get(&print.id),
-                                    )))
+                            && !profile.allows_sample(&source, &evidence, print, person)
                         {
                             return Err(changed());
                         }
@@ -2356,10 +2325,11 @@ impl ReviewEdit {
                     }
                 }
             }
-            // A later line correction or group rename can contradict a
-            // sample even if this edit left the displayed name untouched.
+            // Validate against the replayed meeting before writing either
+            // the transcript or the profile. A later rename may be absent
+            // from the original edit's speaker changes.
             if self.merge.is_none() && !change.prints.is_empty() {
-                for meeting in meetings.values().filter(|m| has_attribution_constraints(m)) {
+                for meeting in meetings.values() {
                     let evidence = UserSpeakerEvidence::of(meeting);
                     if profile.prints.embeddings.iter().any(|print| {
                         print.source.meeting_id.as_ref() == Some(&meeting.id)
@@ -2368,7 +2338,7 @@ impl ReviewEdit {
                             && !extra_sample_withdrawals
                                 .get(id)
                                 .is_some_and(|ids| ids.contains(&print.id))
-                            && !change.allows_speaker_sample(meeting, &evidence, print, id)
+                            && !change.allows_sample(meeting, &evidence, print, id)
                     }) {
                         return Err(changed());
                     }

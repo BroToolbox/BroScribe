@@ -7875,6 +7875,67 @@ mod follow_up_tests {
     }
 
     #[test]
+    fn undo_correction_only_merge_rechecks_the_confirmed_owner() {
+        use broscribe_core::ops;
+        for rename in [true, false] {
+            let (fx, id, ana) = three_turns_with_confirmed_first();
+            let model = &fx.config.profile.speaker_embedding;
+            let first = SpeakerId::new(1).unwrap();
+            let original = fx.lib.load_voiceprints(&ana).unwrap();
+            assert_eq!(original.embeddings.len(), 1);
+            // Both turns belong to the same speaker. Only the second
+            // line has a correction, so the first still teaches Ana.
+            let corrected = ops::with_index(&fx.lib, |tx, idx| {
+                let join =
+                    ops::plan_line_merge(&tx.load_meeting(&id)?, &[0], ops::MergeKeep::First)?;
+                ops::merge_transcript_lines(tx, idx, &id, &join, model, &fx.config.live)?;
+                let line = ops::segment_fingerprint(&tx.load_meeting(&id)?.segments[1]);
+                ops::set_utterance_people(tx, idx, &id, &[line], Some("Synthetic Bo"), model)
+            })
+            .unwrap();
+            let bo = &corrected.utterance_people[0].person_id;
+            assert_eq!(fx.lib.load_voiceprints(&ana).unwrap(), original);
+            let mut edit = ops::with_index(&fx.lib, |tx, idx| {
+                let join = ops::plan_line_merge(&corrected, &[0], ops::MergeKeep::Second)?;
+                ops::record_review_edit(tx, idx, model, |tx, idx| {
+                    ops::merge_transcript_lines(tx, idx, &id, &join, model, &fx.config.live)
+                })
+            })
+            .unwrap()
+            .1
+            .unwrap();
+            assert!(fx.lib.load_voiceprints(&ana).unwrap().embeddings.is_empty());
+            if !rename {
+                edit.replay(&fx.lib, false).unwrap();
+                assert_eq!(fx.lib.load_voiceprints(&ana).unwrap(), original);
+                edit.replay(&fx.lib, true).unwrap();
+            }
+            ops::with_index(&fx.lib, |tx, idx| {
+                if rename {
+                    ops::name_speaker(tx, idx, &id, first, bo.as_str(), vec![], model)?;
+                } else {
+                    ops::unconfirm_speaker(tx, idx, &id, first, Some(ana.as_str()), model, None)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+            let after = fx.lib.load_meeting(&id).unwrap();
+            let samples = |person| fx.lib.load_voiceprints(person).unwrap();
+            let before = (samples(&ana), samples(bo));
+            assert!(before.0.embeddings.is_empty());
+            assert_ne!(after.speaker(first).unwrap().named_person(), Some(&ana));
+            let undo = edit.replay(&fx.lib, false);
+            assert!(
+                !samples(&ana).embeddings.contains(&original.embeddings[0]),
+                "Undo restored the former owner's original confirmation"
+            );
+            assert_eq!(undo.unwrap_err().code(), "identity_edit_changed");
+            assert_eq!(fx.lib.load_meeting(&id).unwrap(), after);
+            assert_eq!((samples(&ana), samples(bo)), before);
+        }
+    }
+
+    #[test]
     fn undo_unconfirm_respects_a_later_line_correction() {
         use broscribe_core::ops;
         let (fx, id, person) = three_turns_with_confirmed_first();
