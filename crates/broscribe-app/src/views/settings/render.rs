@@ -993,7 +993,7 @@ impl SettingsView {
                 group.child(kit::status_line(
                     "transcription-models-ready",
                     StatusKind::Done,
-                    "All models in use are downloaded.",
+                    crate::i18n::t(crate::i18n::Key::SpeechReady, cx),
                     cx,
                 ))
             })
@@ -1009,7 +1009,7 @@ impl SettingsView {
                 group.child(kit::status_line(
                     "speech-model-list-loading",
                     StatusKind::Pending,
-                    "Checking models…",
+                    crate::i18n::t(crate::i18n::Key::SpeechChecking, cx),
                     cx,
                 ))
             })
@@ -1019,7 +1019,7 @@ impl SettingsView {
     fn render_speech_models(&self, cx: &mut Context<Self>) -> Div {
         self.render_local_model_picker(
             "settings-speech-models",
-            "Speech model",
+            crate::i18n::t(crate::i18n::Key::SpeechModel, cx),
             "asr",
             &self.state.read(cx).config().profile.asr.clone(),
             cx,

@@ -118,21 +118,22 @@ fn is_digits(s: &str, n: usize) -> bool {
     s.len() == n && s.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// The library root as given and as the OS reports it (symlinks resolved,
-/// e.g. `/private/var`), resolved once per watch.
+/// Resolve symlinks once per watch, including profiles outside the library.
 #[derive(Clone, Debug)]
-pub struct LibraryPaths {
-    root: PathBuf,
-    canonical: Option<PathBuf>,
-}
+pub struct LibraryPaths(broscribe_platform::watch::LibraryChangeFilter);
 
 impl LibraryPaths {
-    /// Resolves `root` (a file-system call: once per watch, not per batch).
     pub fn new(root: &Path) -> Self {
-        Self {
-            root: root.to_path_buf(),
-            canonical: root.canonicalize().ok(),
+        Self(broscribe_platform::watch::LibraryChangeFilter::new(root))
+    }
+
+    fn relative<'a>(&self, path: &'a Path) -> Option<&'a Path> {
+        if path.is_relative() {
+            return Some(path);
         }
+        path.strip_prefix(self.0.root())
+            .or_else(|_| path.strip_prefix(self.0.canonical_root()))
+            .ok()
     }
 
     /// Classifies absolute (or library-relative) paths. Paths outside the
@@ -143,150 +144,74 @@ impl LibraryPaths {
         changes
     }
 
-    /// Adds the changes `paths` name to `changes`.
     pub fn add_to(&self, changes: &mut Changes, paths: &[PathBuf]) {
-        for path in paths {
-            let rel = if path.is_relative() {
-                Some(path.as_path())
-            } else {
-                path.strip_prefix(&self.root).ok().or_else(|| {
-                    self.canonical
-                        .as_deref()
-                        .and_then(|c| path.strip_prefix(c).ok())
-                })
-            };
-            if let Some(rel) = rel {
-                changes.add(rel);
-            }
+        for rel in paths.iter().filter_map(|path| self.relative(path)) {
+            changes.add(rel);
         }
     }
 }
 
-/// Paths under the active profile's `data_dir` (`config.toml`, `models.toml`,
-/// `models/`, `.model-replacements/`, and cleanup receipts).
+/// A separate cleanup directory contributes receipts only, never active
+/// settings or models. A rescan of either directory leaves meetings alone.
 #[derive(Clone, Debug)]
 pub struct DataDirPaths {
-    root: PathBuf,
-    canonical: Option<PathBuf>,
+    paths: LibraryPaths,
+    cleanup_only: bool,
 }
 
 impl DataDirPaths {
     pub fn new(root: &Path) -> Self {
         Self {
-            root: root.to_path_buf(),
-            canonical: root.canonicalize().ok(),
+            paths: LibraryPaths::new(root),
+            cleanup_only: false,
         }
     }
 
-    pub fn classify(&self, paths: &[PathBuf]) -> Changes {
-        let mut changes = Changes::default();
-        self.add_to(&mut changes, paths);
-        changes
-    }
-
-    pub fn add_to(&self, changes: &mut Changes, paths: &[PathBuf]) {
-        for path in paths {
-            let rel = if path.is_relative() {
-                Some(path.as_path())
-            } else {
-                path.strip_prefix(&self.root).ok().or_else(|| {
-                    self.canonical
-                        .as_deref()
-                        .and_then(|c| path.strip_prefix(c).ok())
-                })
-            };
-            let Some(rel) = rel else {
-                continue;
-            };
-            let parts: Vec<&str> = rel
-                .components()
-                .filter_map(|c| match c {
-                    Component::Normal(s) => s.to_str(),
-                    _ => None,
-                })
-                .collect();
-            match parts.as_slice() {
-                [] => {
-                    changes.pending = true;
-                    changes.config = true;
-                    changes.models = true;
-                }
-                [file] if *file == CONFIG_FILE => changes.config = true,
-                ["models.toml"] => {
-                    changes.models = true;
-                    changes.config = true;
-                }
-                ["models"] => changes.models = true,
-                ["models", entry] => {
-                    if !(entry.ends_with(".lock") && self.root.join("models").join(entry).is_file())
-                    {
-                        changes.models = true;
-                    }
-                }
-                ["models", _id, file, ..] if *file != ".partial" => changes.models = true,
-                [".model-replacements"] | [".model-replacements", ..] => changes.models = true,
-                [INDEX_DIR | CleanupReceipt::DIR, file]
-                    if CleanupReceipt::file_profile(file).is_some() =>
-                {
-                    changes.pending = true;
-                }
-                _ => {}
-            }
-        }
-    }
-}
-
-/// Cleanup-receipt-only classifier used when `library.cleanup_data_dir()`
-/// points to a different profile directory than `paths.data_dir`.
-#[derive(Clone, Debug)]
-pub struct CleanupOnlyPaths {
-    root: PathBuf,
-    canonical: Option<PathBuf>,
-}
-
-impl CleanupOnlyPaths {
-    pub fn new(root: &Path) -> Self {
+    fn cleanup_only(root: &Path) -> Self {
         Self {
-            root: root.to_path_buf(),
-            canonical: root.canonicalize().ok(),
+            paths: LibraryPaths::new(root),
+            cleanup_only: true,
         }
     }
 
-    pub fn classify(&self, paths: &[PathBuf]) -> Changes {
+    #[cfg(test)]
+    fn classify(&self, paths: &[PathBuf]) -> Changes {
         let mut changes = Changes::default();
         self.add_to(&mut changes, paths);
         changes
     }
 
-    pub fn add_to(&self, changes: &mut Changes, paths: &[PathBuf]) {
-        for path in paths {
-            let rel = if path.is_relative() {
-                Some(path.as_path())
-            } else {
-                path.strip_prefix(&self.root).ok().or_else(|| {
-                    self.canonical
-                        .as_deref()
-                        .and_then(|c| path.strip_prefix(c).ok())
-                })
-            };
-            let Some(rel) = rel else {
+    fn add_to(&self, changes: &mut Changes, paths: &[PathBuf]) {
+        let filter = &self.paths.0;
+        for rel in paths.iter().filter_map(|path| self.paths.relative(path)) {
+            if rel.as_os_str().is_empty() {
+                changes.pending = true;
+                changes.config |= !self.cleanup_only;
+                changes.models |= !self.cleanup_only;
+                continue;
+            }
+            // Native watchers coalesce model changes to "models". Apply the
+            // same platform rules to raw paths from other watcher implementations.
+            let Some(reported) = filter.classify(&filter.root().join(rel)) else {
                 continue;
             };
-            let parts: Vec<&str> = rel
-                .components()
-                .filter_map(|c| match c {
-                    Component::Normal(s) => s.to_str(),
-                    _ => None,
-                })
-                .collect();
-            match parts.as_slice() {
-                [] => changes.pending = true,
-                [INDEX_DIR | CleanupReceipt::DIR, file]
-                    if CleanupReceipt::file_profile(file).is_some() =>
-                {
-                    changes.pending = true;
-                }
-                _ => {}
+            let Ok(path) = reported.strip_prefix(filter.root()) else {
+                continue;
+            };
+            if matches!(
+                path.parent().and_then(Path::to_str),
+                Some(INDEX_DIR | CleanupReceipt::DIR)
+            ) && path
+                .file_name()
+                .and_then(|f| f.to_str())
+                .and_then(CleanupReceipt::file_profile)
+                .is_some()
+            {
+                changes.pending = true;
+            } else if !self.cleanup_only {
+                changes.config |=
+                    path == Path::new(CONFIG_FILE) || path == Path::new("models.toml");
+                changes.models |= path == Path::new("models") || path == Path::new("models.toml");
             }
         }
     }
@@ -387,7 +312,7 @@ impl AppState {
         }
 
         if let Some(dir) = cleanup_dir.filter(|dir| dir.is_dir() && !same_dir(dir, &data_dir)) {
-            let cleanup_paths = CleanupOnlyPaths::new(&dir);
+            let cleanup_paths = DataDirPaths::cleanup_only(&dir);
             let sink = pending.clone();
             let wake = wake.clone();
             if let Ok(handle) = watcher.watch(
@@ -689,8 +614,8 @@ mod tests {
         let rescan = data_paths.classify(std::slice::from_ref(&data));
         assert!(rescan.pending && rescan.config && rescan.models && !rescan.all);
 
-        // CleanupOnlyPaths ignores config.toml and models/ and only tracks receipts / rescan.
-        let cleanup = CleanupOnlyPaths::new(&data);
+        // A cleanup-only watch ignores config.toml and models/ and only tracks receipts / rescan.
+        let cleanup = DataDirPaths::cleanup_only(&data);
         assert!(cleanup.classify(&[data.join("config.toml")]).is_empty());
         assert!(
             cleanup

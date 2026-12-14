@@ -1,4 +1,5 @@
 use super::*;
+use crate::i18n::{self, Key};
 
 impl SetupAssistant {
     pub(in crate::views::setup) fn render_step(
@@ -11,29 +12,50 @@ impl SetupAssistant {
             Step::Languages | Step::Models => kit::stack()
                 .items_stretch()
                 .gap(kit::SPACE_4)
-                .child(text_line(
-                    "setup-model-introduction",
-                    Role::Label,
-                    "BroScribe transcribes on this computer with a speech model you download once. First, choose the language most of your meetings are in.",
-                ).text_role(TextRole::Body))
-                .child(kit::card("setup-model-terms", cx).children([
-                    ("setup-model-privacy", gpui::assets::IconName::Lock,
-                        "Stays on this computer. BroScribe uses the model here and never sends audio away to transcribe it."),
-                    ("setup-model-later", gpui::assets::IconName::Clock,
-                        "If you come back later, recording works while transcripts wait for the model. A download keeps going after you close this window."),
-                ].map(|(id, icon, words)| {
-                    div().flex().gap(kit::SPACE_2)
-                        .child(crate::ui::icons::icon(icon).text_color(cx.theme().muted_foreground))
-                        .child(muted(id, words, cx).min_w_0())
-                })))
-                .child(crate::ui::heading("setup-intro", "What language are most of your meetings in?"))
+                .child(
+                    text_line(
+                        "setup-model-introduction",
+                        Role::Label,
+                        i18n::t(Key::SpeechIntro, cx),
+                    )
+                    .text_role(TextRole::Body),
+                )
+                .child(
+                    kit::card("setup-model-terms", cx).children(
+                        [
+                            (
+                                "setup-model-privacy",
+                                gpui::assets::IconName::Lock,
+                                i18n::t(Key::SpeechPrivacy, cx),
+                            ),
+                            (
+                                "setup-model-later",
+                                gpui::assets::IconName::Clock,
+                                i18n::t(Key::SpeechLater, cx),
+                            ),
+                        ]
+                        .map(|(id, icon, words)| {
+                            div()
+                                .flex()
+                                .gap(kit::SPACE_2)
+                                .child(
+                                    crate::ui::icons::icon(icon)
+                                        .text_color(cx.theme().muted_foreground),
+                                )
+                                .child(muted(id, words, cx).min_w_0())
+                        }),
+                    ),
+                )
+                .child(crate::ui::heading(
+                    "setup-intro",
+                    i18n::t(Key::SpeechLanguageTitle, cx),
+                ))
                 .child(kit::field(
                     "setup-language-label",
-                    "Meeting language",
+                    i18n::t(Key::SpeechLanguage, cx),
                     Some((
                         "setup-language-note".into(),
-                        "BroScribe uses it when a recording doesn't say, and for the text you read in Your voice. Choose Detect automatically to detect each recording's language."
-                            .into(),
+                        i18n::t(Key::SpeechLanguageNote, cx).into(),
                     )),
                     |label| {
                         crate::ui::select::Picker::languages(
@@ -53,7 +75,11 @@ impl SetupAssistant {
                     },
                     cx,
                 ))
-                .children(self.language_error.as_ref().map(|e| error_line("setup-language-error", e.clone(), cx)))
+                .children(
+                    self.language_error
+                        .as_ref()
+                        .map(|e| error_line("setup-language-error", e.clone(), cx)),
+                )
                 .child(self.render_models(cx))
                 .into_any_element(),
             Step::Permissions => self.render_recording_access(cx).into_any_element(),
@@ -106,14 +132,15 @@ impl SetupAssistant {
                 ))
                 .child(
                     row()
-                        .child(
-                            kit::focus_target(Button::new("choose-recordings")
+                        .child(kit::focus_target(
+                            Button::new("choose-recordings")
                                 .label("Choose recordings or a folder…")
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                     this.choose_recordings(cx)
-                                }))),)
-                        .child(
-                            kit::focus_target(Button::new("choose-manifest")
+                                })),
+                        ))
+                        .child(kit::focus_target(
+                            Button::new("choose-manifest")
                                 .label("Import a manifest…")
                                 .map(|button| {
                                     crate::ui::kit::disable_with_reason(
@@ -125,7 +152,8 @@ impl SetupAssistant {
                                 })
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                     this.import_manifest(cx)
-                                }))),),
+                                })),
+                        )),
                 )
                 .into_any_element(),
             Step::TryIt => self.render_try(cx),

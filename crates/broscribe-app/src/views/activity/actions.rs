@@ -396,18 +396,11 @@ fn activate_item(
                 focus_after_action(view, visit, window, cx);
             } else if action.verb == ActivityVerb::Retry {
                 if is_linux_ocr_download {
-                    let state = view.state.clone();
-                    let downloads = state.read(cx).model_downloads().clone();
-                    let started = downloads.update(cx, |downloads, cx| {
-                        downloads.retry_linux_ocr(state.clone(), cx)
+                    // Keep the OCR retry on its own settings page, where platform
+                    // availability and the current installation are visible.
+                    view.state.update(cx, |_, cx| {
+                        cx.emit(AppEvent::OpenSettings(Some(SettingsPage::Recording)));
                     });
-                    if started {
-                        focus_after_action(view, visit, window, cx);
-                    } else {
-                        view.state.update(cx, |_, cx| {
-                            cx.emit(AppEvent::OpenSettings(Some(SettingsPage::Recording)));
-                        });
-                    }
                 } else {
                     open_models(view, cx);
                 }

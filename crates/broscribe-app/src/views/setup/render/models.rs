@@ -1,4 +1,5 @@
 use super::*;
+use crate::i18n::{self, Key};
 
 impl SetupAssistant {
     pub(in crate::views::setup) fn model_wait(
@@ -68,7 +69,7 @@ impl SetupAssistant {
                 .child(kit::status_line(
                     "setup-models-state",
                     Pending,
-                    "Checking models…",
+                    i18n::t(Key::SpeechChecking, cx),
                     cx,
                 ))
                 .into_any_element();
@@ -90,12 +91,22 @@ impl SetupAssistant {
         {
             let name = list.model_name(id);
             let words = match catalog.pulls().get(id) {
-                Some(PullState::Running(Some(pct))) => {
-                    format!("Downloading {name} · {}", crate::ui::format::percent(*pct))
+                Some(PullState::Running(Some(pct))) => i18n::fmt(
+                    Key::SpeechDownloadProgress,
+                    &[
+                        ("model", &name),
+                        (
+                            "percent",
+                            &crate::ui::format::percent_in(i18n::locale(cx), *pct),
+                        ),
+                    ],
+                    cx,
+                ),
+                Some(PullState::Running(None)) => {
+                    i18n::fmt(Key::SpeechDownloading, &[("model", &name)], cx)
                 }
-                Some(PullState::Running(None)) => format!("Downloading {name}…"),
-                Some(PullState::Cancelling) => "Cancelling the download…".into(),
-                _ => format!("Switching to {name}…"),
+                Some(PullState::Cancelling) => i18n::t(Key::SpeechCancellingDownload, cx).into(),
+                _ => i18n::fmt(Key::SpeechSwitching, &[("model", &name)], cx),
             };
             Some(kit::status_line("setup-profile-status", Pending, words, cx))
         } else {
@@ -106,7 +117,7 @@ impl SetupAssistant {
         body = body
             .child(kit::field(
                 "setup-profiles-caption",
-                "Speech model",
+                i18n::t(Key::SpeechModel, cx),
                 None,
                 |_| {
                     crate::views::settings::speech_model_choices(
@@ -123,18 +134,23 @@ impl SetupAssistant {
             ))
             .child(muted(
                 "setup-profiles-note",
-                "These options use the same speaker recognition model, so switching keeps your saved voices.",
+                i18n::t(Key::SpeechKeepsVoices, cx),
                 cx,
             ))
             .children(profile_status)
-            .when(!self.busy && catalog.has_action_in_flight(), |el| {
-                el.child(kit::status_line(
-                    "setup-settings-busy",
-                    Pending,
-                    "Waiting for model actions in Settings…",
-                    cx,
-                ))
-            });
+            .when(
+                !self.busy
+                    && catalog.has_action_in_flight()
+                    && !matches!(catalog.using(), Some((role, _)) if role == "asr"),
+                |el| {
+                    el.child(kit::status_line(
+                        "setup-settings-busy",
+                        Pending,
+                        i18n::t(Key::SpeechWaitingSettings, cx),
+                        cx,
+                    ))
+                },
+            );
         let rows = match required_profile_models(list) {
             Ok(rows) => rows,
             Err(error) => {
@@ -149,7 +165,7 @@ impl SetupAssistant {
             .map(|row| row.bytes)
             .sum::<u64>();
         let free = self.machine.as_ref().and_then(|info| info.free_disk);
-        let bytes = crate::ui::format::bytes;
+        let bytes = |n| crate::ui::format::bytes_in(i18n::locale(cx), n);
         if self
             .machine
             .as_ref()
@@ -206,14 +222,18 @@ impl SetupAssistant {
                     ))
                     .child(self.settings_link(
                         crate::state::SettingsPage::Transcription,
-                        "Open Transcription settings",
+                        i18n::t(Key::SpeechOpenSettings, cx),
                         cx,
                     )),
             );
         }
         body = body.child(kit::disclosure(
             "setup-model-disclosure",
-            format!("Models ({})", rows.len()),
+            i18n::fmt(
+                Key::SpeechModelsCount,
+                &[("count", &rows.len().to_string())],
+                cx,
+            ),
             self.models_expanded,
             cx,
             |this, _, cx| {
@@ -255,16 +275,16 @@ impl SetupAssistant {
                             Button::new("test-transcription")
                                 .outline()
                                 .tab_stop(true)
-                                .label("Test the speech model")
+                                .label(i18n::t(Key::SpeechTest, cx))
                                 .disabled(self.busy || catalog.is_busy(cx) || !ready)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.test_transcription(cx)
-                                })),
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.test_transcription(cx)),
+                                ),
                         ))
                         .when(!ready, |el| {
                             el.child(muted(
                                 "setup-sample-unavailable",
-                                "Available once the speech model is downloaded.",
+                                i18n::t(Key::SpeechTestUnavailable, cx),
                                 cx,
                             ))
                         }),
@@ -272,7 +292,7 @@ impl SetupAssistant {
             })
             .child(muted(
                 "setup-sample-note",
-                "Transcribes a short bundled example recording. Your microphone isn't used and nothing is saved.",
+                i18n::t(Key::SpeechTestNote, cx),
                 cx,
             ));
         match asr_test {
@@ -281,12 +301,12 @@ impl SetupAssistant {
                     .child(kit::status_line(
                         "sample-result",
                         kit::StatusKind::Done,
-                        "The speech model transcribed the example.",
+                        i18n::t(Key::SpeechTestDone, cx),
                         cx,
                     ))
                     .child(transcript_box(
                         "sample-transcript",
-                        "Example transcription",
+                        i18n::t(Key::SpeechExample, cx),
                         &res.transcript,
                         cx,
                     ))
@@ -297,13 +317,13 @@ impl SetupAssistant {
                         .child(kit::status_line(
                             "sample-result",
                             Pending,
-                            "Transcribing the example…",
+                            i18n::t(Key::SpeechTesting, cx),
                             cx,
                         ))
                         .child(kit::focus_target(
                             Button::new("sample-transcribe-cancel")
                                 .outline()
-                                .label("Cancel")
+                                .label(i18n::t(Key::CommonCancel, cx))
                                 .tab_stop(true)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.cancel_sample_from_ui(cx);
@@ -347,7 +367,7 @@ impl SetupAssistant {
         let profile = &config.profile;
         let catalog = state.model_catalog().read(cx);
         let downloads = state.model_downloads().read(cx);
-        let bytes = crate::ui::format::bytes;
+        let bytes = |n| crate::ui::format::bytes_in(i18n::locale(cx), n);
         let mut body = kit::stack().items_start();
 
         match target {
@@ -362,11 +382,17 @@ impl SetupAssistant {
                     let mut status_row = row().flex_wrap().child(kit::status_line(
                         "setup-download-state",
                         Pending,
-                        format!(
-                            "Downloading speech models · {} of {} · {}",
-                            bytes(current),
-                            bytes(total),
-                            crate::ui::format::percent(percent)
+                        i18n::fmt(
+                            Key::SpeechProgress,
+                            &[
+                                ("current", &bytes(current)),
+                                ("total", &bytes(total)),
+                                (
+                                    "percent",
+                                    &crate::ui::format::percent_in(i18n::locale(cx), percent),
+                                ),
+                            ],
+                            cx,
                         ),
                         cx,
                     ));
@@ -376,9 +402,9 @@ impl SetupAssistant {
                                 .outline()
                                 .tab_stop(true)
                                 .label(if stopping {
-                                    "Cancelling…"
+                                    i18n::t(Key::SpeechCancelling, cx)
                                 } else {
-                                    "Cancel download"
+                                    i18n::t(Key::SpeechCancelDownload, cx)
                                 })
                                 .disabled(stopping)
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -389,7 +415,7 @@ impl SetupAssistant {
                     body = body.child(status_row).child(
                         kit::progress(
                             "setup-download",
-                            "Speech model download",
+                            i18n::t(Key::SpeechDownload, cx),
                             f32::from(percent) / 100.,
                         )
                         .max_w(gpui::rems(30.)),
@@ -411,7 +437,7 @@ impl SetupAssistant {
                     body = body.child(kit::status_line(
                         "setup-download-state",
                         Done,
-                        format!("Speech models downloaded · {}", bytes(total)),
+                        i18n::fmt(Key::SpeechInstalled, &[("size", &bytes(total))], cx),
                         cx,
                     ));
                     if !Step::Models.completed(config)
@@ -432,7 +458,7 @@ impl SetupAssistant {
                             .child(kit::focus_target(
                                 Button::new("setup-retry-save-models")
                                     .outline()
-                                    .label("Retry saving setup progress")
+                                    .label(i18n::t(Key::SpeechRetrySave, cx))
                                     .tab_stop(true)
                                     .disabled(retry_disabled)
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -454,7 +480,7 @@ impl SetupAssistant {
                     let mut status_row = row().flex_wrap().child(kit::status_line(
                         "setup-download-state",
                         Pending,
-                        "Waiting for current download…",
+                        i18n::t(Key::SpeechWaitingDownload, cx),
                         cx,
                     ));
                     if can_cancel || stopping {
@@ -463,9 +489,9 @@ impl SetupAssistant {
                                 .outline()
                                 .tab_stop(true)
                                 .label(if stopping {
-                                    "Cancelling…"
+                                    i18n::t(Key::SpeechCancelling, cx)
                                 } else {
-                                    "Cancel download"
+                                    i18n::t(Key::SpeechCancelDownload, cx)
                                 })
                                 .disabled(stopping)
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -486,7 +512,7 @@ impl SetupAssistant {
                         body = body.child(kit::status_line(
                             "setup-download-state",
                             Attention,
-                            "Download cancelled. Models already downloaded stay installed.",
+                            i18n::t(Key::SpeechCancelled, cx),
                             cx,
                         ));
                         Some(body)
@@ -504,7 +530,7 @@ impl SetupAssistant {
                             body = body.child(kit::focus_target(
                                 Button::new("setup-download-retry")
                                     .outline()
-                                    .label("Try again")
+                                    .label(i18n::t(Key::SpeechRetry, cx))
                                     .tab_stop(true)
                                     .disabled(retry_disabled)
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -543,9 +569,9 @@ impl SetupAssistant {
                                     .outline()
                                     .tab_stop(true)
                                     .label(if stopping {
-                                        "Cancelling…"
+                                        i18n::t(Key::SpeechCancelling, cx)
                                     } else {
-                                        "Cancel download"
+                                        i18n::t(Key::SpeechCancelDownload, cx)
                                     })
                                     .disabled(stopping)
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -576,7 +602,7 @@ impl SetupAssistant {
                             .child(kit::focus_target(
                                 Button::new("setup-linux-ocr-retry")
                                     .outline()
-                                    .label("Try again")
+                                    .label(i18n::t(Key::SpeechRetry, cx))
                                     .tab_stop(true)
                                     .disabled(retry_disabled)
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -598,7 +624,7 @@ impl SetupAssistant {
                             .child(kit::focus_target(
                                 Button::new("setup-linux-ocr-retry")
                                     .outline()
-                                    .label("Try again")
+                                    .label(i18n::t(Key::SpeechRetry, cx))
                                     .tab_stop(true)
                                     .disabled(retry_disabled)
                                     .on_click(cx.listener(|this, _, _, cx| {

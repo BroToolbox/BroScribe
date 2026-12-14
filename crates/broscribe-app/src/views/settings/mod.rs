@@ -1751,7 +1751,7 @@ impl SettingsView {
                             this.models.batch_status = Some((
                                 fp,
                                 StatusKind::Done,
-                                "All models in use are downloaded.".into(),
+                                crate::i18n::t(crate::i18n::Key::SpeechReady, cx).into(),
                             ));
                         } else {
                             let next = {
@@ -3339,11 +3339,11 @@ impl SettingsView {
                 && {
                     let c = catalog.read(cx);
                     c.list_matches_profile(&profile)
-                        && c.list()
-                            .rows
-                            .iter()
-                            .find(|r| r.id == id)
-                            .is_some_and(|r| r.platform_supported)
+                        && required_profile_models(c.list()).is_ok_and(|rows| {
+                            rows.iter().any(|row| {
+                                row.id == id && row.platform_supported && !row.installed()
+                            })
+                        })
                 };
             if !valid {
                 self.clear_batch(cx);
@@ -4079,7 +4079,12 @@ pub(crate) fn speech_model_choices<V: 'static>(
     cx: &Context<V>,
     select: fn(&mut V, String, &mut Context<V>),
 ) -> ChoiceGroup {
-    let mut choices = ChoiceGroup::new(kit::stack().items_start(), id, "Speech model");
+    use crate::i18n::{self, Key};
+    let mut choices = ChoiceGroup::new(
+        kit::stack().items_start(),
+        id,
+        i18n::t(Key::SpeechModel, cx),
+    );
     let candidates: Vec<&ModelRow> = list
         .rows
         .iter()
@@ -4109,26 +4114,31 @@ pub(crate) fn speech_model_choices<V: 'static>(
         let multilingual = row.languages.iter().any(|lang| lang == "*");
         let mut facts = Vec::new();
         if multilingual {
-            facts.push("Many languages".to_owned());
+            facts.push(i18n::t(Key::SpeechManyLanguages, cx).to_owned());
         } else if row.languages.len() == 1 {
             facts.push(crate::ui::format::language_name(&row.languages[0]).to_owned());
         } else if !row.languages.is_empty() {
-            facts.push(format!("{} languages", row.languages.len()));
+            facts.push(i18n::fmt(
+                Key::SpeechLanguages,
+                &[("count", &row.languages.len().to_string())],
+                cx,
+            ));
         }
         if row.bytes > 0 {
-            facts.push(bytes(row.bytes));
+            facts.push(crate::ui::format::bytes_in(i18n::locale(cx), row.bytes));
         }
         if let Some(lang) = langs.first()
             && crate::model_catalog::language_score(row, lang)
                 == crate::model_catalog::LanguageSupport::Unsupported
         {
-            facts.push(format!(
-                "doesn't list {}",
-                crate::ui::format::language_name(lang)
+            facts.push(i18n::fmt(
+                Key::SpeechUnsupported,
+                &[("language", crate::ui::format::language_name(lang))],
+                cx,
             ));
         }
         if unverified_custom {
-            facts.push("Unverified licence · confirm in Settings › Transcription".to_owned());
+            facts.push(i18n::t(Key::SpeechUnverified, cx).to_owned());
         }
         let key = row.id.clone();
         let mut option = kit::radio_option(
@@ -4140,11 +4150,15 @@ pub(crate) fn speech_model_choices<V: 'static>(
             move |this, _, cx| select(this, key.clone(), cx),
         );
         if is_top_recommended {
-            option = option.trailing(kit::badge(kit::BadgeTone::Neutral, "Recommended", cx));
+            option = option.trailing(kit::badge(
+                kit::BadgeTone::Neutral,
+                i18n::t(Key::SpeechRecommended, cx),
+                cx,
+            ));
         }
         let mut a11y_parts = vec![name];
         if is_top_recommended {
-            a11y_parts.push("Recommended".to_owned());
+            a11y_parts.push(i18n::t(Key::SpeechRecommended, cx).to_owned());
         }
         if !facts.is_empty() {
             let facts_text = facts.join(" · ");
@@ -10717,6 +10731,44 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
         let raw = Config::load(&data).unwrap();
         assert_eq!(raw.appearance.reading_size, ReadingSize::Large);
         assert_eq!(raw.profile.speaker_embedding, "nemo-titanet-small");
+    }
+
+    #[gpui::test]
+    fn accepting_a_delayed_batch_licence_rechecks_required_missing_rows(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, view, vcx) =
+            settings_root_window_with(cx, dir.path(), Config::default(), synthetic_cli(dir.path()));
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let catalog = state.read(cx).model_catalog().clone();
+            let fingerprint = state.read(cx).config().profile.speech_profile_fingerprint();
+            view.update(cx, |v, cx| {
+                for (required, status) in [("new-live", "missing"), ("old-live", "installed")] {
+                    let list = parse_models_list(&serde_json::json!({
+                        "active_speech_profile": {"speech_profile_fingerprint": fingerprint},
+                        "profile_models": [required],
+                        "models": [
+                            {"id":"old-live", "state":status, "license_verified":false},
+                            {"id":"new-live", "state":"missing"}
+                        ]
+                    }));
+                    let owner = cx.weak_entity();
+                    catalog.update(cx, |c, cx| {
+                        c.set_list_for_tests(list, cx);
+                        c.set_batch_owner(Some(owner), cx);
+                    });
+                    v.models.batch = Some(BatchDownload {
+                        fingerprint: fingerprint.clone(),
+                        attempted: ["old-live".to_owned()].into(),
+                        awaiting_confirm_refresh: None,
+                        window: window.window_handle(),
+                    });
+                    v.start_model_action("old-live".into(), None, false, true, true, cx);
+                    assert!(v.models.batch.is_none());
+                    assert!(!catalog.read(cx).has_action_in_flight());
+                }
+            });
+        });
     }
 
     #[gpui::test]

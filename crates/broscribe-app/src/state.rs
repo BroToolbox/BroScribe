@@ -449,7 +449,6 @@ struct ModelDisplayNames {
     pending_ids: HashSet<String>,
     stale: bool,
     last_catalog_revision: u64,
-    last_download_states: Vec<(String, broscribe_core::activity::ActivityState)>,
     revision: u64,
 }
 
@@ -628,14 +627,6 @@ impl AppState {
                 let d = downloads.read(cx);
                 (d.activity_items(), d.running())
             };
-            let download_states: Vec<(String, broscribe_core::activity::ActivityState)> = items
-                .iter()
-                .map(|item| (item.id.clone(), item.state))
-                .collect();
-            if download_states != state.model_display_names.last_download_states {
-                state.model_display_names.last_download_states = download_states;
-                state.invalidate_model_display_names();
-            }
             if was_running && !running {
                 let already_refreshed = downloads.update(cx, |d, _| d.take_terminal_refresh_done());
                 state.model_catalog.update(cx, |catalog, cx| {
@@ -789,9 +780,22 @@ impl AppState {
         self.spawn_config_reload(cx);
     }
 
-    /// Runs (or queues behind the active serialized load) a `Config::load_effective`
-    /// and resolves with the effective `Config` or a sanitized [`ConfigReloadError`].
+    /// Return the accepted config even if a newer save overtook the disk read.
     pub(crate) fn reload_config_checked(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Task<std::result::Result<Config, ConfigReloadError>> {
+        let load = self.reload_disk_config(cx);
+        cx.spawn(async move |this, cx| {
+            load.await?;
+            this.read_with(cx, |state, _| state.config.clone())
+                .map_err(|_| ConfigReloadError::cancelled())
+        })
+    }
+
+    /// The updater must honor a file replacement that resets the revision,
+    /// even when the app cannot adopt that older config wholesale.
+    pub(crate) fn reload_disk_config(
         &mut self,
         cx: &mut Context<Self>,
     ) -> Task<std::result::Result<Config, ConfigReloadError>> {
@@ -814,6 +818,7 @@ impl AppState {
         self.config_reload_in_flight = true;
         self.config_reload_again = false;
         let started_gen = self.config_reload_gen;
+        let started_revision = self.config.revision();
         let data_dir = self.paths.data_dir.clone();
         let load = self.cli.spawn(cx.background_executor(), async move {
             let exists = data_dir.join(broscribe_core::config::CONFIG_FILE).exists();
@@ -835,7 +840,10 @@ impl AppState {
                 state.config_reload_waiters = remaining;
                 match result {
                     Ok((config, exists)) => {
+                        let overtaken = state.config.revision() > started_revision
+                            && state.config.revision() > config.revision();
                         state.apply_reloaded_config(config.clone(), exists, cx);
+                        let config = if overtaken { &state.config } else { &config };
                         for tx in ready {
                             let _ = tx.send(Ok(config.clone()));
                         }
@@ -1466,9 +1474,14 @@ impl AppState {
             }
             return;
         }
+        let first_pending = self.model_display_names.pending_ids.is_empty();
         self.model_display_names
             .pending_ids
             .insert(model_id.to_owned());
+        // All pending names share the same list, including during progress updates.
+        if !first_pending {
+            return;
+        }
         if self.model_display_names.stale {
             self.model_catalog.update(cx, |catalog, cx| {
                 if !catalog.loading() {
@@ -3754,6 +3767,31 @@ license = "MIT"
     }
 
     #[gpui::test]
+    fn config_waiters_use_the_accepted_save_but_updater_honors_a_revision_reset(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = new_state(cx, dir.path());
+        let data = state.read_with(cx, |s, _| s.paths().data_dir.clone());
+        let mut saved = Config::default();
+        saved.save(&data).unwrap();
+        let first = state.update(cx, |s, cx| s.reload_config_checked(cx));
+        while cx.dispatcher.tick(true) {}
+        saved.profile.asr = "whisper-small".into();
+        saved.save(&data).unwrap();
+        state.update(cx, |s, cx| s.apply_saved_config(saved.clone(), cx));
+        cx.run_until_parked();
+        assert_eq!(futures::executor::block_on(first).unwrap(), saved);
+
+        std::fs::write(Config::path(&data), "[updates]\nenabled = false\n").unwrap();
+        let current = state.update(cx, |s, cx| s.reload_config_checked(cx));
+        let disk = state.update(cx, |s, cx| s.reload_disk_config(cx));
+        cx.run_until_parked();
+        assert_eq!(futures::executor::block_on(current).unwrap(), saved);
+        assert!(!futures::executor::block_on(disk).unwrap().updates.enabled);
+    }
+
+    #[gpui::test]
     fn queued_config_waiter_is_not_failed_by_earlier_in_flight_failure(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let state = new_state(cx, dir.path());
@@ -3763,20 +3801,19 @@ license = "MIT"
         // Start a first reload while config.toml is malformed.
         std::fs::write(data_dir.join("config.toml"), "[broken").unwrap();
         let first = state.update(cx, |s, cx| s.reload_config_checked(cx));
-        // Queue a second waiter BEFORE the first finishes, then repair config.toml.
+        // Finish the disk read but keep its foreground callback queued.
+        while cx.dispatcher.tick(true) {}
+        let second = state.update(cx, |s, cx| s.reload_config_checked(cx));
         std::fs::write(
             data_dir.join("config.toml"),
             "default_language = \"fr-FR\"\n",
         )
         .unwrap();
-        let second = state.update(cx, |s, cx| s.reload_config_checked(cx));
-
         cx.run_until_parked();
+        assert!(futures::executor::block_on(first).is_err());
         let second_cfg = futures::executor::block_on(second)
             .expect("second waiter (waiter_gen > started_gen) must resolve from the second read");
         assert_eq!(second_cfg.default_language.as_deref(), Some("fr-FR"));
-        // Wait for first as well so no tasks leak.
-        let _ = futures::executor::block_on(first);
     }
 
     #[gpui::test]
@@ -3812,12 +3849,20 @@ license = "MIT"
         state.update(cx, |s, cx| s.attach_watcher(&watcher, cx).unwrap());
         assert!(state.read_with(cx, |s, _| s.data_dir_watched()));
 
-        // Initial load once.
+        // Progress ticks and multiple missing names share one stale-cache refresh.
         state.update(cx, |s, cx| {
-            s.model_catalog().update(cx, |c, cx| c.refresh(cx));
+            s.invalidate_model_display_names();
+            for id in ["acorn", "clover", "acorn", "clover"] {
+                s.ensure_model_display_name(id, cx);
+            }
         });
         cx.run_until_parked();
         assert_eq!(list_calls.load(Ordering::SeqCst), 1);
+        state.read_with(cx, |s, _| {
+            assert!(!s.model_display_names.stale);
+            assert!(s.model_display_names.pending_ids.is_empty());
+            assert_eq!(s.model_display_names.failed.len(), 2);
+        });
 
         // Activating the main window while data_dir is watched must NOT trigger
         // another `models list` refresh.

@@ -1067,19 +1067,19 @@ pub fn start_automatic_checks(state: &Entity<AppState>, cx: &mut App) -> Task<()
         let mut first_poll = true;
         loop {
             cx.background_executor().timer(delay).await;
+            let retrying = delay.is_zero();
             delay = CHECK_TICK;
             let Ok(sequence_before_load) =
                 notices.read_with(cx, |notices, _| notices.check_sequence)
             else {
                 return;
             };
-            let Ok((cli, updates_before)) = state.read_with(cx, |state, _| {
-                (state.cli().clone(), state.config().updates.clone())
-            }) else {
+            let Ok(view_generation) = view.read_with(cx, |view, _| view.generation) else {
                 return;
             };
-            let Ok(reload_task) = state.update(cx, |state, cx| state.reload_config_checked(cx))
-            else {
+            let Ok((cli, reload_task)) = state.update(cx, |state, cx| {
+                (state.cli().clone(), state.reload_disk_config(cx))
+            }) else {
                 return;
             };
             let config = reload_task.await;
@@ -1094,21 +1094,17 @@ pub fn start_automatic_checks(state: &Entity<AppState>, cx: &mut App) -> Task<()
             }) else {
                 return;
             };
-            // A read superseded by a Settings change cannot drive the check
-            // or refresh the pane. A sequence bump caused solely by this reload
-            // applying changed update preferences to AppState is not superseding.
-            let seq_changed = !notices
-                .read_with(cx, |notices, _| {
-                    notices.check_sequence == sequence_before_load
-                })
-                .unwrap_or(false);
-            let applied_our_reload = config.as_ref().is_ok_and(|cfg| {
-                cfg.updates != updates_before
-                    && state
-                        .read_with(cx, |s, _| s.config().updates == cfg.updates)
-                        .unwrap_or(false)
-            });
-            if operation_running || (seq_changed && !applied_our_reload) {
+            if operation_running
+                || view.read_with(cx, |v, _| v.generation).ok() != Some(view_generation)
+            {
+                continue;
+            }
+            // A config observer may have changed the feed. Start a fresh poll
+            // on the new sequence. Never use a superseded read to check a feed.
+            if notices.read_with(cx, |n, _| n.check_sequence).ok() != Some(sequence_before_load) {
+                if !retrying {
+                    delay = Duration::ZERO;
+                }
                 continue;
             }
             let Ok(attempt) = state.update(cx, |state, cx| {
@@ -1654,6 +1650,9 @@ impl UpdateView {
     }
 
     fn read_notice_status(&self, check: Option<CompletedCheck>, cx: &mut Context<Self>) {
+        let notices = self.notices.read(cx);
+        let sequence = notices.check_sequence;
+        let source = notices.feed_scope.clone();
         let cli = self.cli.clone();
         let data_dir = cli.admission().data_dir().to_path_buf();
         let state = self.state.clone();
@@ -1667,7 +1666,7 @@ impl UpdateView {
             let status = status_task.await;
             let config = if let Some(Ok(task)) = state
                 .as_ref()
-                .map(|state| state.update(cx, |state, cx| state.reload_config_checked(cx)))
+                .map(|state| state.update(cx, |state, cx| state.reload_disk_config(cx)))
             {
                 task.await
             } else {
@@ -1683,10 +1682,13 @@ impl UpdateView {
                 if this.operation_running() {
                     return;
                 }
-                let stale_check = check
-                    .as_ref()
-                    .is_some_and(|check| check.sequence != this.notices.read(cx).check_sequence);
-                let check = if stale_check { None } else { check };
+                if this.notices.read(cx).check_sequence != sequence {
+                    // A change of source invalidates the status as well as the offer.
+                    if this.generation == generation && this.notices.read(cx).feed_scope != source {
+                        this.revalidate_notice(cx);
+                    }
+                    return;
+                }
                 if this.generation != generation || started < this.status_valid_since {
                     if check.is_some() {
                         this.read_notice_status(check, cx);
@@ -1750,7 +1752,7 @@ impl UpdateView {
             let status = status_task.await;
             let config = if let Some(Ok(task)) = state
                 .as_ref()
-                .map(|state| state.update(cx, |state, cx| state.reload_config_checked(cx)))
+                .map(|state| state.update(cx, |state, cx| state.reload_disk_config(cx)))
             {
                 task.await
             } else {
@@ -2049,7 +2051,7 @@ impl UpdateView {
         self._task = Some(cx.spawn(async move |this, cx| {
             let config = if let Some(Ok(task)) = state
                 .as_ref()
-                .map(|state| state.update(cx, |state, cx| state.reload_config_checked(cx)))
+                .map(|state| state.update(cx, |state, cx| state.reload_disk_config(cx)))
             {
                 task.await
             } else {
@@ -5067,6 +5069,32 @@ mod tests {
             assert!(view.banner_state(cx).is_none());
         });
         assert_eq!(ran(dir.path(), "settings show"), 0);
+    }
+
+    #[gpui::test]
+    fn superseded_automatic_status_cannot_overwrite_a_new_check(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let cli = synthetic_cli(dir.path());
+        let view = cx.new(|cx| UpdateView::new(cli, cx));
+        cx.run_until_parked();
+        set_pending(dir.path(), json!({"state": "off"}), "");
+        let original = view.update(cx, |view, cx| {
+            let at = Utc::now();
+            let sequence = view
+                .notices
+                .update(cx, |notices, cx| notices.begin_check(at, cx));
+            view.finish_automatic_check(sequence, at, available_outcome(11), cx);
+            view.notices.update(cx, |notices, cx| {
+                let next = notices.begin_check(at, cx);
+                notices.finish_check(next, at, Some(available_outcome(12)), false, cx);
+            });
+            view.snapshot.clone()
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.snapshot, original);
+            assert_eq!(view.notices.read(cx).offer().unwrap().release.build, 12);
+        });
     }
 
     #[gpui::test]

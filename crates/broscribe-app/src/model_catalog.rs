@@ -755,10 +755,8 @@ pub(crate) fn run_pull(
         |stdin| cancel.attach(stdin),
         move |bytes| {
             let line = String::from_utf8_lossy(bytes);
-            match parse_pull_line(&line, &model) {
-                Some(pct) => reader.report(pct),
-                None if !line.trim().is_empty() => tracing::info!("models pull: {line}"),
-                None => {}
+            if let Some(pct) = parse_pull_line(&line, &model) {
+                reader.report(pct);
             }
         },
     );
@@ -1009,14 +1007,14 @@ impl ModelCatalog {
     }
 
     pub(crate) fn is_busy(&self, cx: &App) -> bool {
-        self.has_action_in_flight() || self.model_downloads.read(cx).running()
+        self.has_action_in_flight() || self.model_downloads.read(cx).busy()
     }
 
     pub(crate) fn is_busy_for_pull(&self, for_batch: bool, cx: &App) -> bool {
         self.using.is_some()
             || self.removing.is_some()
             || self.any_pull_in_progress()
-            || self.model_downloads.read(cx).running()
+            || self.model_downloads.read(cx).busy()
             || (!for_batch && self.batch_active())
     }
 
@@ -1431,7 +1429,7 @@ impl ModelCatalog {
 
     pub(crate) fn use_model(&mut self, req: UseModelRequest, cx: &mut Context<Self>) -> bool {
         if self.removing.is_some()
-            || self.model_downloads.read(cx).running()
+            || self.model_downloads.read(cx).busy()
             || self.any_pull_in_progress()
             || (!req.from_pull && (self.using.is_some() || self.batch_active()))
         {
@@ -1477,12 +1475,6 @@ impl ModelCatalog {
             role == "text_embedding" && broscribe_core::config::is_text_embedding_off(&id);
         let cli = self.cli.clone();
         let state_weak = self.state.clone();
-        let active_before = state_weak
-            .read_with(cx, |state, _| {
-                profile_role_value(&state.config().profile, &role).map(str::to_owned)
-            })
-            .ok()
-            .flatten();
         let executor = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
             if let Some(wait_reap) = wait_reap {
@@ -1525,9 +1517,6 @@ impl ModelCatalog {
                         active == id.as_str()
                     }
                 };
-                let superseded = active_after.as_deref().is_some_and(|active| {
-                    !matches_target(active) && active_before.as_deref() != Some(active)
-                });
                 let message = match (&result, &reload_error) {
                     (Ok(_), Some(err_text)) => Err(failure_text(
                         &if is_search_off {
@@ -1579,7 +1568,7 @@ impl ModelCatalog {
                         "",
                     )),
                 };
-                if !superseded {
+                if message.is_err() || active_after.as_deref().is_some_and(matches_target) {
                     this.outcomes.insert((role, id), outcome(message));
                 }
                 this.refresh(cx);
@@ -1773,16 +1762,8 @@ impl ModelCatalog {
                     return;
                 }
                 match result {
-                    Ok(res) if res.model == model || res.model.is_empty() => {
-                        let normalized = AsrTestResult {
-                            model: if res.model.is_empty() {
-                                model
-                            } else {
-                                res.model
-                            },
-                            transcript: res.transcript,
-                        };
-                        this.asr_test = AsrTestState::Done(Ok(normalized));
+                    Ok(res) if !res.model.is_empty() && res.model == model => {
+                        this.asr_test = AsrTestState::Done(Ok(res));
                     }
                     Ok(_) => {
                         this.asr_test = AsrTestState::Idle;
@@ -2198,7 +2179,7 @@ mod tests {
                     let _ = rx.recv();
                 }
                 active_c.fetch_sub(1, Ordering::SeqCst);
-                let state_str = if n == 1 { "missing" } else { "installed" };
+                let state_str = if n % 2 == 1 { "missing" } else { "installed" };
                 return Ok(serde_json::json!({
                     "models": [{"id": "acorn", "roles": ["asr"], "state": state_str}],
                     "profile_models": ["acorn"]
@@ -2242,6 +2223,20 @@ mod tests {
         cx.executor().advance_clock(CATALOG_REFRESH_DEBOUNCE);
         cx.run_until_parked();
         assert_eq!(list_calls.load(Ordering::SeqCst), 3);
+
+        // A direct refresh also supersedes a pending confirmation.
+        let latest = catalog.update(cx, |c, cx| {
+            let check = c.refresh_checked(cx);
+            c.refresh(cx);
+            check
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            futures::executor::block_on(latest).unwrap().rows[0].state,
+            "missing"
+        );
+        assert_eq!(list_calls.load(Ordering::SeqCst), 5);
+        assert_eq!(max_concurrent.load(Ordering::SeqCst), 1);
     }
 
     #[gpui::test]
@@ -2372,9 +2367,79 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_reverted_model_switch_cannot_claim_success(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let data = resolve_paths(&FakePaths::new(dir.path())).unwrap().data_dir;
+        let state = state_with_cli(cx, dir.path(), move |req, _| {
+            if req.joined().starts_with("models use asr acorn") {
+                let mut config = Config::default();
+                let original = std::mem::replace(&mut config.profile.asr, "acorn".into());
+                config.save(&data).unwrap();
+                config.profile.asr = original;
+                config.save(&data).unwrap();
+            }
+            Ok(serde_json::json!({}))
+        });
+        state.update(cx, |s, cx| {
+            s.model_catalog().update(cx, |catalog, cx| {
+                assert!(catalog.use_model(
+                    UseModelRequest {
+                        role: "asr".into(),
+                        id: "acorn".into(),
+                        display_name: None,
+                        require_installed: false,
+                        allow_unverified: false,
+                        expected_search: None,
+                        from_pull: false,
+                    },
+                    cx
+                ));
+            })
+        });
+        cx.run_until_parked();
+        state.read_with(cx, |s, cx| {
+            assert_eq!(s.config().revision(), 2);
+            assert_eq!(s.config().profile, Config::default().profile);
+            assert!(s.model_catalog().read(cx).role_outcome("asr").is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn asr_example_requires_a_returned_model_id(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_with_cli(cx, dir.path(), |_, _| {
+            Ok(serde_json::json!({"transcript": "example"}))
+        });
+        let model = Config::default().profile.asr;
+        let catalog = state.read_with(cx, |s, _| s.model_catalog().clone());
+        catalog.update(cx, |c, cx| {
+            c.set_list_for_tests(
+                parse_models_list(&serde_json::json!({
+                    "models": [{"id": model, "state": "installed", "roles": ["asr"]}]
+                })),
+                cx,
+            );
+            assert!(c.start_asr_test(model, None, cx));
+        });
+        cx.run_until_parked();
+        catalog.read_with(cx, |c, _| assert_eq!(c.asr_test(), &AsrTestState::Idle));
+    }
+
+    #[gpui::test]
     fn remote_search_provider_display_name_is_preserved_in_outcome(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
-        let state = state_with_cli(cx, dir.path(), |_, _| Ok(serde_json::json!({})));
+        let data = resolve_paths(&FakePaths::new(dir.path())).unwrap().data_dir;
+        let state = state_with_cli(cx, dir.path(), move |req, _| {
+            if req
+                .joined()
+                .starts_with("models use text_embedding remote-embed")
+            {
+                let mut config = Config::default();
+                config.profile.text_embedding = "remote-embed".into();
+                config.save(&data).unwrap();
+            }
+            Ok(serde_json::json!({}))
+        });
         let catalog = state.read_with(cx, |s, _| s.model_catalog().clone());
         assert!(catalog.update(cx, |c, cx| {
             c.use_model(
@@ -2402,9 +2467,16 @@ mod tests {
     }
 
     #[gpui::test]
-    fn cancel_asr_test_returns_pending_reap_future_even_when_already_idle(cx: &mut TestAppContext) {
+    fn removal_after_asr_cancel_waits_for_the_child_even_when_idle(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
-        let state = state_with_cli(cx, dir.path(), |_, _| Ok(serde_json::json!({})));
+        let removed = Arc::new(AtomicBool::new(false));
+        let flag = removed.clone();
+        let state = state_with_cli(cx, dir.path(), move |req, _| {
+            if req.joined() == "models remove --yes -- acorn" {
+                flag.store(true, Ordering::SeqCst);
+            }
+            Ok(serde_json::json!({}))
+        });
         let catalog = state.read_with(cx, |s, _| s.model_catalog().clone());
         let (tx, rx) = oneshot::channel::<()>();
         let future = catalog.update(cx, |c, cx| {
@@ -2420,8 +2492,12 @@ mod tests {
         });
         assert!(future.is_some());
         assert!(future.as_ref().unwrap().peek().is_none());
+        assert!(catalog.update(cx, |c, cx| c.remove_model("acorn".into(), cx)));
+        cx.run_until_parked();
+        assert!(!removed.load(Ordering::SeqCst));
         tx.send(()).unwrap();
         cx.run_until_parked();
         assert!(future.unwrap().peek().is_some());
+        assert!(removed.load(Ordering::SeqCst));
     }
 }

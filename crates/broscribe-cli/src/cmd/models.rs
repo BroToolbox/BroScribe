@@ -1485,8 +1485,9 @@ endpoint = "embeddings"
             Ok(())
         })
         .unwrap();
-        let _ = use_model(tmp.path(), "asr", "test-asr-b");
+        use_model(tmp.path(), "asr", "test-asr-b");
         let saved = Config::load(&data).unwrap();
+        assert_eq!(saved.profile.asr, "test-asr-b");
         assert!(!saved.setup.completed_steps.iter().any(|s| s == "models"));
 
         // With `"models"` marked complete, switching to another fully installed speech
@@ -1496,13 +1497,15 @@ endpoint = "embeddings"
             Ok(())
         })
         .unwrap();
-        let _ = use_model(tmp.path(), "asr", "test-asr-a");
+        use_model(tmp.path(), "asr", "test-asr-a");
         let saved = Config::load(&data).unwrap();
+        assert_eq!(saved.profile.asr, "test-asr-a");
         assert!(saved.setup.completed_steps.iter().any(|s| s == "models"));
 
         // Switching to an uninstalled ASR atomically removes `"models"`.
-        let _ = use_model(tmp.path(), "asr", "test-asr-missing");
+        use_model(tmp.path(), "asr", "test-asr-missing");
         let saved = Config::load(&data).unwrap();
+        assert_eq!(saved.profile.asr, "test-asr-missing");
         assert!(!saved.setup.completed_steps.iter().any(|s| s == "models"));
 
         // Even when another speech role is invalid (not in registry), repairing ASR
@@ -1513,7 +1516,7 @@ endpoint = "embeddings"
             Ok(())
         })
         .unwrap();
-        let _ = use_model(tmp.path(), "asr", "test-asr-b");
+        use_model(tmp.path(), "asr", "test-asr-b");
         let saved = Config::load(&data).unwrap();
         assert_eq!(saved.profile.asr, "test-asr-b");
         assert!(!saved.setup.completed_steps.iter().any(|s| s == "models"));

@@ -1,4 +1,5 @@
 use super::*;
+use crate::i18n::{self, Key};
 
 impl SetupAssistant {
     pub(super) fn step_heading(&self, cx: &App) -> &'static str {
@@ -15,6 +16,8 @@ impl SetupAssistant {
                     }))
         {
             "Almost ready"
+        } else if matches!(self.step, Step::Languages | Step::Models) {
+            i18n::t(Key::SpeechTitle, cx)
         } else {
             self.step.title()
         }
@@ -108,13 +111,13 @@ impl SetupAssistant {
         let catalog = self.state.read(cx).model_catalog().read(cx);
         let fallback_models = if download.is_none() {
             let (text, repair_link) = if catalog.error().is_some() {
-                ("Speech models · status unavailable", false)
+                (i18n::t(Key::SpeechUnavailable, cx), false)
             } else if !catalog.list_matches_profile(&config.profile) {
-                ("Checking speech models…", false)
+                (i18n::t(Key::SpeechCheckingSpeech, cx), false)
             } else if required_profile_models(catalog.list()).is_err() {
-                ("Speech models · status unavailable", true)
+                (i18n::t(Key::SpeechUnavailable, cx), true)
             } else {
-                ("Speech models · not downloaded", false)
+                (i18n::t(Key::SpeechMissing, cx), false)
             };
             let mut block = kit::stack().child(kit::status_without_wait_clock(
                 "setup-ready-models",
@@ -125,7 +128,7 @@ impl SetupAssistant {
             if repair_link {
                 block = block.child(self.settings_link(
                     crate::state::SettingsPage::Transcription,
-                    "Open Transcription settings",
+                    i18n::t(Key::SpeechOpenSettings, cx),
                     cx,
                 ));
             }

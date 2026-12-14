@@ -537,7 +537,7 @@ async fn confirm_and_save_models_completion(
             let fp_matches = list
                 .speech_profile_fingerprint
                 .as_deref()
-                .is_none_or(|listed_fp| listed_fp == fingerprint.as_str())
+                .is_some_and(|listed_fp| listed_fp == fingerprint.as_str())
                 && cx.update(|cx| {
                     state.read(cx).config().profile.speech_profile_fingerprint() == fingerprint
                 });
@@ -585,6 +585,10 @@ impl ModelDownloads {
         self.stop
             .as_ref()
             .is_some_and(|stop| stop.load(Ordering::SeqCst))
+    }
+
+    pub(crate) fn busy(&self) -> bool {
+        self.running() || self.saving_completion
     }
 
     pub(crate) fn can_cancel(&self) -> bool {
@@ -721,48 +725,6 @@ impl ModelDownloads {
         })
         .detach();
         true
-    }
-
-    pub(crate) fn retry_linux_ocr(
-        &mut self,
-        state: Entity<AppState>,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        use broscribe_platform::visual::{LINUX_OCR_MODEL_BYTES, LINUX_OCR_MODEL_ID};
-        if self.running()
-            || self.saving_completion
-            || state
-                .read(cx)
-                .model_catalog()
-                .read(cx)
-                .has_action_in_flight()
-        {
-            return false;
-        }
-        let model = {
-            let catalog = state.read(cx).model_catalog().read(cx);
-            catalog
-                .list()
-                .rows
-                .iter()
-                .find(|row| row.id == LINUX_OCR_MODEL_ID)
-                .map(|row| DownloadModel {
-                    id: row.id.clone(),
-                    name: catalog.list().model_name(&row.id),
-                    bytes: row.bytes,
-                    installed: row.installed(),
-                })
-                .unwrap_or_else(|| DownloadModel {
-                    id: LINUX_OCR_MODEL_ID.into(),
-                    name: "Ocrs Tile OCR (Linux)".into(),
-                    bytes: LINUX_OCR_MODEL_BYTES,
-                    installed: false,
-                })
-        };
-        if model.installed {
-            return false;
-        }
-        self.start(state, DownloadPurpose::LinuxOcr, vec![model], cx)
     }
 
     fn start(
@@ -3255,7 +3217,7 @@ impl SetupAssistant {
                         if list
                             .speech_profile_fingerprint
                             .as_deref()
-                            .is_none_or(|listed| listed == fp.as_str())
+                            .is_some_and(|listed| listed == fp.as_str())
                             && list.all_profile_models_installed() =>
                     {
                         Some(fp)
@@ -7033,7 +6995,7 @@ mod tests {
         for (status, expected) in [
             (
                 DownloadStatus::Cancelled,
-                "Download cancelled. Models already downloaded stay installed.",
+                "Download canceled. Models already downloaded stay installed.",
             ),
             (
                 DownloadStatus::Failed(
@@ -7064,6 +7026,7 @@ mod tests {
         let state = state_with_fake_cli(cx, dir.path(), |req, _| {
             if req.full_joined().contains("models list") {
                 return Ok(serde_json::json!({
+                    "active_speech_profile": { "speech_profile_fingerprint": Config::default().profile.speech_profile_fingerprint() },
                     "models": [{"id": "test-speech", "display_name": "Acorn", "state": "installed",
                         "license_verified": true, "bytes": 1_000_000}],
                     "profile_models": ["test-speech"],
@@ -9081,7 +9044,9 @@ mod tests {
             let w2 = words.get(2).map(AsRef::as_ref).unwrap_or("");
             let w3 = words.get(3).map(AsRef::as_ref).unwrap_or("");
             append_line(&log_for_fake, &format!("{w0} {w1} {w2} {w3}"));
-            Ok(serde_json::json!({"model": "", "transcript": "synthetic example words"}))
+            Ok(
+                serde_json::json!({"model": Config::default().profile.asr, "transcript": "synthetic example words"}),
+            )
         });
         let asr = state.read_with(cx, |s, _| s.config().profile.asr.clone());
         let mic = Arc::new(FakeMicCapture::new(16_000));
@@ -9132,11 +9097,17 @@ mod tests {
     }
 
     #[gpui::test]
-    fn choosing_a_profile_runs_setup_profile_then_relists(cx: &mut TestAppContext) {
+    fn choosing_a_speech_model_persists_only_asr_then_relists(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
+        let data = resolve_paths(&FakePaths::new(dir.path())).unwrap().data_dir;
         let log = dir.path().join("args.log");
         let log_for_fake = log.clone();
         let state = state_with_fake_cli(cx, dir.path(), move |req, _| {
+            if req.joined().starts_with("models use asr synthetic-asr") {
+                let mut config = Config::default();
+                config.profile.asr = "synthetic-asr".into();
+                config.save(&data).unwrap();
+            }
             let words = req.words();
             let w0 = words.first().map(AsRef::as_ref).unwrap_or("");
             let w1 = words.get(1).map(AsRef::as_ref).unwrap_or("");
@@ -9231,6 +9202,7 @@ mod tests {
         std::fs::write(
             &listing,
             serde_json::json!({"models": rows, "profiles": [],
+                "active_speech_profile": {"speech_profile_fingerprint": Config::default().profile.speech_profile_fingerprint()},
                 "profile_models": ["synthetic-vad", "synthetic-asr", "synthetic-live",
                                    "synthetic-diar", "synthetic-emb"]})
             .to_string(),
@@ -12163,6 +12135,50 @@ mod tests {
     }
 
     #[gpui::test]
+    fn setup_save_retry_requires_explicit_profile_identity_and_never_redownloads(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let lists = Arc::new(AtomicUsize::new(0));
+        let calls = lists.clone();
+        let fp = Config::default().profile.speech_profile_fingerprint();
+        let confirmed = fp.clone();
+        let state = state_with_fake_cli(cx, dir.path(), move |req, _| {
+            assert_eq!(req.joined(), "models list");
+            let mut list = serde_json::json!({
+                "profile_models": ["acorn"],
+                "models": [{"id":"acorn", "state":"installed", "roles":["asr"]}]
+            });
+            if calls.fetch_add(1, Ordering::SeqCst) != 0 {
+                list["active_speech_profile"] =
+                    serde_json::json!({"speech_profile_fingerprint": confirmed});
+            }
+            Ok(list)
+        });
+        let downloads = state.read_with(cx, |s, _| s.model_downloads().clone());
+        for expected in [false, true] {
+            downloads.update(cx, |d, cx| {
+                d.completion_save_error = Some((fp.clone(), "Couldn’t save.".into()));
+                assert!(d.retry_save_completion(state.clone(), fp.clone(), cx));
+                assert!(!d.retry_save_completion(state.clone(), fp.clone(), cx));
+            });
+            cx.run_until_parked();
+            state.read_with(cx, |s, _| {
+                let saved = Config::load(&s.paths().data_dir).unwrap();
+                assert_eq!(
+                    saved.setup.completed_steps,
+                    s.config().setup.completed_steps
+                );
+                assert_eq!(
+                    saved.setup.completed_steps.iter().any(|id| id == "models"),
+                    expected
+                );
+            });
+        }
+        assert_eq!(lists.load(Ordering::SeqCst), 2);
+    }
+
+    #[gpui::test]
     fn setup_completion_confirmation_single_refresh_can_cancel_and_retry_save_guard(
         cx: &mut TestAppContext,
     ) {
@@ -12308,7 +12324,7 @@ mod tests {
     fn delayed_confirmation_after_external_switch_omits_cancel_in_activity_and_setup(
         cx: &mut TestAppContext,
     ) {
-        // Test (d) (Astra R13-N1): profile B has a matching catalog with missing models,
+        // Profile B has a matching catalog with missing models,
         // while profile A's download is in `saving_completion` (`can_cancel() == false`).
         // Assert "Waiting for current download…" is visible AND Cancel is absent in both Activity & Setup.
         let dir = tempfile::tempdir().unwrap();
@@ -12590,7 +12606,7 @@ mod tests {
             assert!(
                 unverified
                     .name
-                    .contains("Unverified licence · confirm in Settings › Transcription"),
+                    .contains("Unverified license · confirm in Settings › Transcription"),
                 "unverified custom ASR must explain Settings › Transcription: {}",
                 unverified.name
             );

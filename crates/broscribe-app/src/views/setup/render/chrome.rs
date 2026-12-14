@@ -437,7 +437,10 @@ impl SetupAssistant {
                 Some(RecordingPermission::MeetingNames) => "Allow meeting app names…",
                 None => "Continue",
             },
-            Step::Models if self.wants_download(cx) => "Download and continue",
+            Step::Models if self.wants_download(cx) => {
+                crate::i18n::t(crate::i18n::Key::SpeechAdvance, cx)
+            }
+            Step::Models => crate::i18n::t(crate::i18n::Key::SpeechContinue, cx),
             _ if skipping => "Skip this step",
             _ => "Continue",
         }
