@@ -1382,21 +1382,8 @@ pub fn split_transcript_line(
             let lost = lost_talk_by_speaker.get(&sp_id).copied().unwrap_or(0.0);
             sp.talk_s = (sp.talk_s - lost).max(0.0);
             if centroid_is_contaminated(sp.centroid.as_ref(), removed_spans) {
-                sp.centroid = None;
+                drop_contaminated_identity(sp);
                 speakers_to_reembed.insert(sp_id);
-                if sp.assignment == Assignment::Auto
-                    && sp.auto_source == Some(AutoNameSource::Voice)
-                {
-                    sp.assignment = Assignment::None;
-                    sp.person_id = None;
-                    sp.auto_source = None;
-                    sp.score = None;
-                } else if sp.assignment == Assignment::Suggested
-                    && sp.live_suggestion_lines.is_none()
-                {
-                    sp.assignment = Assignment::None;
-                    sp.suggestion = None;
-                }
             }
         }
     }
@@ -1410,17 +1397,8 @@ pub fn split_transcript_line(
         if let Some(sp) = meeting.speaker_mut(shown)
             && centroid_is_contaminated(sp.centroid.as_ref(), &all_removed)
         {
-            sp.centroid = None;
+            drop_contaminated_identity(sp);
             speakers_to_reembed.insert(shown);
-            if sp.assignment == Assignment::Auto && sp.auto_source == Some(AutoNameSource::Voice) {
-                sp.assignment = Assignment::None;
-                sp.person_id = None;
-                sp.auto_source = None;
-                sp.score = None;
-            } else if sp.assignment == Assignment::Suggested && sp.live_suggestion_lines.is_none() {
-                sp.assignment = Assignment::None;
-                sp.suggestion = None;
-            }
         }
     }
 
@@ -2196,14 +2174,10 @@ pub(super) fn sample_overlaps_merge_lines(
 /// and any voice-derived name or suggestion built on it.
 fn drop_contaminated_identity(sp: &mut Speaker) {
     sp.centroid = None;
-    if sp.assignment == Assignment::Auto && sp.auto_source == Some(AutoNameSource::Voice) {
-        sp.assignment = Assignment::None;
-        sp.person_id = None;
-        sp.auto_source = None;
-        sp.score = None;
-    } else if sp.assignment == Assignment::Suggested && sp.live_suggestion_lines.is_none() {
-        sp.assignment = Assignment::None;
-        sp.suggestion = None;
+    if (sp.assignment == Assignment::Auto && sp.auto_source == Some(AutoNameSource::Voice))
+        || (sp.assignment == Assignment::Suggested && sp.live_suggestion_lines.is_none())
+    {
+        live_speaker::clear_name(sp);
     }
 }
 

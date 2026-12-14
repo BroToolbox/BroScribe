@@ -9062,6 +9062,92 @@ mod follow_up_tests {
     }
 
     #[test]
+    fn undo_merge_after_refreshing_a_voice_suggestion() {
+        check_refreshed_voice_suggestion(false);
+    }
+
+    #[test]
+    fn undo_split_after_refreshing_a_voice_suggestion() {
+        check_refreshed_voice_suggestion(true);
+    }
+
+    fn check_refreshed_voice_suggestion(split: bool) {
+        use crate::import::{ImportOptions, import_file};
+        use broscribe_core::ops;
+
+        let (fx, _, person) = three_turns_with_confirmed_first();
+        let model = &fx.config.profile.speaker_embedding;
+        let wav = fx.wav("suggested-voice.wav", &[(Some(0), 9.0)]);
+        let id = import_file(
+            &fx.env(),
+            &mut crate::testutil::models(),
+            &wav,
+            &ImportOptions::default(),
+        )
+        .unwrap()
+        .meeting_id;
+        let first = SpeakerId::new(1).unwrap();
+        ops::with_index(&fx.lib, |tx, idx| {
+            let mut meeting = tx.load_meeting(&id)?;
+            let mut centroid = meeting.speaker(first).unwrap().centroid.clone().unwrap();
+            set_test_turns(&mut meeting, &[1, 2, 1]);
+            centroid.ranges = vec![[0.0, 3.0], [6.0, 9.0]];
+            meeting.speaker_mut(first).unwrap().centroid = Some(centroid);
+            tx.save_meeting(&meeting)?;
+            idx.upsert_meeting(tx, &meeting)
+        })
+        .unwrap();
+        let recheck = || {
+            crate::reresolve::re_resolve(&fx.lib, model, None).unwrap();
+            let meeting = fx.lib.load_meeting(&id).unwrap();
+            let speaker = meeting.speaker(first).unwrap();
+            assert_eq!(speaker.assignment, Assignment::Suggested);
+            assert_eq!(speaker.auto_source, Some(schema::AutoNameSource::Voice));
+            assert_eq!(speaker.suggestion.as_ref().unwrap().person_id, person);
+            meeting
+        };
+        let before = recheck();
+        let mut edit = ops::with_index(&fx.lib, |tx, idx| {
+            ops::record_review_edit(tx, idx, model, |tx, idx| {
+                if split {
+                    let mut spec = ops::plan_line_split(
+                        &before,
+                        &[0],
+                        1,
+                        ops::SplitSpeakerTarget::NewSpeaker,
+                    )?;
+                    spec.split_segment.as_mut().unwrap().split_at_s = Some(1.5);
+                    ops::split_transcript_line(tx, idx, &id, &spec, model)?;
+                } else {
+                    let spec = ops::plan_line_merge(&before, &[0], ops::MergeKeep::Second)?;
+                    ops::merge_transcript_lines(tx, idx, &id, &spec, model, &fx.config.live)?;
+                }
+                Ok(())
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap();
+        let _ = super::tests::run(&fx, &fx._tmp.path().join("cache"));
+        let refreshed = recheck();
+        assert_ne!(
+            refreshed.speaker(first).unwrap().centroid,
+            before.speaker(first).unwrap().centroid
+        );
+        edit.replay(&fx.lib, false).unwrap();
+        assert_eq!(
+            fx.lib.load_meeting(&id).unwrap().speaker(first),
+            before.speaker(first)
+        );
+        edit.replay(&fx.lib, true).unwrap();
+        let redone = fx.lib.load_meeting(&id).unwrap();
+        let speaker = redone.speaker(first).unwrap();
+        assert_eq!(speaker.assignment, Assignment::None);
+        assert_eq!(speaker.auto_source, None);
+        assert_eq!(speaker.score, None);
+    }
+
+    #[test]
     fn undo_merge_after_the_kept_voice_loses_its_only_reference() {
         use crate::import::{ImportOptions, import_file};
         use broscribe_core::ops;

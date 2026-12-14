@@ -245,7 +245,7 @@ fn supporting_decisions(
     decisions
 }
 
-fn clear_name(speaker: &mut Speaker) {
+pub(super) fn clear_name(speaker: &mut Speaker) {
     speaker.assignment = Assignment::None;
     speaker.auto_source = None;
     speaker.person_id = None;
