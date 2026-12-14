@@ -1492,6 +1492,15 @@ impl Voiceprints {
                 .is_some_and(|key| self.removed_confirmations.contains(&key))
     }
 
+    /// A fresh confirmation renews only the audio it actually supplied.
+    pub fn renew_confirmation(&mut self, sample: &Voiceprint) {
+        if !self.removed_confirmations.is_empty()
+            && let Some(key) = sample.confirmation_key(&self.person_id)
+        {
+            self.removed_confirmations.remove(&key);
+        }
+    }
+
     /// Inserts each voiceprint, replacing one with the same ID.
     pub fn upsert(&mut self, prints: Vec<Voiceprint>) {
         for vp in prints {

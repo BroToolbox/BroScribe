@@ -2436,8 +2436,12 @@ fn save_confirmed_samples(
         if slots == 0 {
             break;
         }
-        if publication.preserve_existing_samples && vps.explicitly_removed(&p) {
-            continue;
+        if publication.preserve_existing_samples {
+            if vps.explicitly_removed(&p) {
+                continue;
+            }
+        } else {
+            vps.renew_confirmation(&p);
         }
         if !vps.embeddings.iter().any(|e| e.id == p.id) {
             vps.embeddings.push(p);
@@ -7021,9 +7025,22 @@ mod follow_up_tests {
                 .any(|vp| vp.id == abc)
         };
         assert!(!has_abc());
-        removal.replay(&fx.lib, false).unwrap();
-        assert!(has_abc());
-        removal.replay(&fx.lib, true).unwrap();
+        // The user undoes both decisions in order, then redoes them.
+        // Background learning may complete on either side of removal Redo.
+        for finish_first in [false, true] {
+            removal.replay(&fx.lib, false).unwrap();
+            assert!(has_abc());
+            second.replay(&fx.lib, false).unwrap();
+            assert!(!has_abc());
+            second.replay(&fx.lib, true).unwrap();
+            if finish_first {
+                let _ = super::tests::run(&fx, &cache);
+                assert!(has_abc());
+            }
+            removal.replay(&fx.lib, true).unwrap();
+            let _ = super::tests::run(&fx, &cache);
+            assert!(!has_abc());
+        }
         second.replay(&fx.lib, false).unwrap();
         let _ = super::tests::run(&fx, &cache);
         second.replay(&fx.lib, true).unwrap();
@@ -7122,6 +7139,28 @@ mod follow_up_tests {
         edit.replay(&fx.lib, true).unwrap();
         let _ = super::tests::run(&fx, &cache);
         assert!(!prints().iter().any(|vp| vp.id == moved));
+        let mut renewal = ops::with_index(&fx.lib, |tx, idx| {
+            let samples =
+                confirmation_samples(tx.library(), &fx.chain, models.embedder.as_ref(), id, first)?;
+            ops::record_review_edit(tx, idx, &model, |tx, idx| {
+                ops::name_speaker(tx, idx, id, first, person.id.as_str(), samples, &model)
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap();
+        let renewed = || {
+            let profile = fx.lib.load_voiceprints(&person.id).unwrap();
+            profile
+                .embeddings
+                .iter()
+                .any(|p| p.id == moved && !profile.explicitly_removed(p))
+        };
+        assert!(renewed());
+        renewal.replay(&fx.lib, false).unwrap();
+        assert!(!renewed());
+        renewal.replay(&fx.lib, true).unwrap();
+        assert!(renewed());
     }
 
     fn correct_segment(

@@ -685,6 +685,23 @@ impl ProfileChange {
                 .iter()
                 .position(|print| &print.id == id);
             let mut value = at.map(|at| state.prints.embeddings[at].clone());
+            // After Undo removal → Undo merge → Redo merge, the same sample
+            // may still be queued or have a fresh creation time. The removal
+            // key above also covers the queued case. Check all other fields.
+            if redo
+                && change.after.is_none()
+                && let Some(original) = &change.before
+                && let Some(key) = original.confirmation_key(&state.prints.person_id)
+                && self
+                    .removed_confirmations
+                    .get(&key)
+                    .is_some_and(|c| c.after)
+            {
+                let Some(current) = &mut value else {
+                    continue;
+                };
+                current.created_at = original.created_at;
+            }
             // A moved range may keep its sample ID under a different speaker.
             // Leave an independent removal in place in both directions.
             if line_merge

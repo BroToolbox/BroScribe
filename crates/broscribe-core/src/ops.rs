@@ -1599,6 +1599,7 @@ pub fn name_speaker(
         .map(|v| v.model.clone())
         .collect();
     for print in &mut prints {
+        vps.renew_confirmation(print);
         if let Some(existing) = before.embeddings.iter().find(|e| e.id == print.id) {
             print.created_at = existing.created_at;
         }
