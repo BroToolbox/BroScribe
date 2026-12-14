@@ -1121,9 +1121,17 @@ impl ReviewEdit {
             for (id, change) in &self.meetings {
                 let meeting = &originals[id];
                 let after_replay = &meetings[id];
-                let is_split = !change.segments.is_empty();
                 let mut segment_speakers = BTreeSet::new();
                 for seg_change in change.segments.values() {
+                    // Text-only edits leave independently confirmed audio in place.
+                    if let (Some(before), Some(after)) = (&seg_change.before, &seg_change.after)
+                        && before.speaker == after.speaker
+                        && before.track == after.track
+                        && before.start == after.start
+                        && before.end == after.end
+                    {
+                        continue;
+                    }
                     for seg in [&seg_change.before, &seg_change.after]
                         .into_iter()
                         .flatten()
@@ -1135,6 +1143,7 @@ impl ReviewEdit {
                         }
                     }
                 }
+                let is_split = !segment_speakers.is_empty();
                 let mut reconciled_speakers = BTreeSet::new();
                 let mut reconcile_confirmed_samples =
                     |sp_id: SpeakerId, person: &PersonId, check_evicted: bool| -> Result<()> {

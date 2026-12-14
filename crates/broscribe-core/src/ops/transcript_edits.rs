@@ -4684,6 +4684,89 @@ mod tests {
         assert_eq!(merged.not_same, m.not_same);
     }
 
+    fn confirmed_sample(
+        meeting: &Meeting,
+        speaker: SpeakerId,
+        id: &str,
+        start: f64,
+        end: f64,
+    ) -> Voiceprint {
+        Voiceprint {
+            id: id.into(),
+            model: "nemo-titanet-large".into(),
+            dim: 2,
+            vector_b64: schema::encode_vector(&[1.0, 0.0]),
+            source: VoiceprintSource {
+                kind: VoiceprintKind::Confirmation,
+                meeting_id: Some(meeting.id.clone()),
+                sha256: None,
+                start,
+                end,
+                ranges: vec![[start as f32, end as f32]],
+                speaker_id: Some(speaker),
+                speaker_namespace: meeting.speaker_namespace.clone(),
+                line: None,
+            },
+            device: None,
+            strength: Strength::Confirmed,
+            created_at: schema::now(),
+        }
+    }
+
+    #[test]
+    fn undo_text_edit_keeps_an_independent_speaker_confirmation() {
+        let meeting = test_meeting();
+        let person = schema::Person::new(pid("p-a1a1a1"), "Robin Synthetic");
+        let (_tmp, lib) = merge_library(&meeting, &[&person]);
+        let model = "nemo-titanet-large";
+        let fp = segment_fingerprint(&meeting.segments[0]);
+        super::super::with_index(&lib, |tx, idx| {
+            super::super::set_utterance_people(
+                tx,
+                idx,
+                &meeting.id,
+                std::slice::from_ref(&fp),
+                Some(person.id.as_str()),
+                model,
+            )
+        })
+        .unwrap();
+        let edits = [SegmentTextEdit {
+            fingerprint: fp,
+            text: "One corrected word.".into(),
+        }];
+        let (_, edit) = super::super::with_index(&lib, |tx, idx| {
+            super::super::record_review_edit(tx, idx, model, |tx, idx| {
+                edit_transcript_text(tx, idx, &meeting.id, &edits, None, Some(model))
+            })
+        })
+        .unwrap();
+
+        // A separate confirmation then learns from the speaker's audio.
+        let mut prints = schema::Voiceprints::empty(person.id.clone());
+        prints.embeddings.push(confirmed_sample(
+            &meeting,
+            sid(1),
+            "vp-independent",
+            1.0,
+            9.0,
+        ));
+        lib.write(|tx| {
+            let mut edited = tx.load_meeting(&meeting.id)?;
+            edited.speakers[0].assignment = Assignment::Confirmed;
+            edited.speakers[0].person_id = Some(person.id.clone());
+            tx.save_meeting(&edited)?;
+            tx.save_voiceprints(&prints)
+        })
+        .unwrap();
+
+        edit.unwrap().replay(&lib, false).unwrap();
+        assert_eq!(
+            lib.load_voiceprints(&person.id).unwrap().embeddings,
+            prints.embeddings
+        );
+    }
+
     #[test]
     fn edit_split_merge_chain_undoes_and_redoes_step_by_step() {
         let mut m = test_meeting();
@@ -5514,26 +5597,9 @@ mod tests {
         edit.replay(&lib, false).unwrap();
         let mut prints = schema::Voiceprints::empty(person.id.clone());
         for (id, start, end) in [("moved", 15.0, 18.0), ("other", 19.0, 20.0)] {
-            prints.embeddings.push(Voiceprint {
-                id: id.into(),
-                model: "nemo-titanet-large".into(),
-                dim: 2,
-                vector_b64: schema::encode_vector(&[1.0, 0.0]),
-                source: VoiceprintSource {
-                    kind: VoiceprintKind::Confirmation,
-                    meeting_id: Some(meeting.id.clone()),
-                    sha256: None,
-                    start,
-                    end,
-                    ranges: vec![[start as f32, end as f32]],
-                    speaker_id: Some(sid(2)),
-                    speaker_namespace: meeting.speaker_namespace.clone(),
-                    line: None,
-                },
-                device: None,
-                strength: Strength::Confirmed,
-                created_at: schema::now(),
-            });
+            prints
+                .embeddings
+                .push(confirmed_sample(&meeting, sid(2), id, start, end));
         }
         lib.write(|tx| tx.save_voiceprints(&prints)).unwrap();
         edit.replay(&lib, true).unwrap();
