@@ -1320,11 +1320,8 @@ pub fn split_transcript_line(
             .copied()
             .chain([target_speaker_id]),
     )?;
-    for &sp in &candidate_speakers {
-        if let Some(person) = meeting.speaker(sp).and_then(Speaker::named_person) {
-            people_to_check.insert(person.clone());
-        }
-    }
+    let owners = speech_sample_owners(&lib, &before_meeting, &candidate_speakers, None)?;
+    people_to_check.extend(owners.iter().map(|o| o.person.clone()));
     // Also capture an existing target speaker's person so Undo can withdraw
     // confirmation samples learned from the newly moved speech.
     if !speaker_created
@@ -1486,13 +1483,9 @@ pub fn split_transcript_line(
     let mut voiceprints_withdrawn = 0usize;
     let mut reconfirm_speakers: BTreeSet<(SpeakerId, PersonId)> = BTreeSet::new();
 
-    for &sp_id in &candidate_speakers {
-        let Some(before_sp) = before_meeting.speaker(sp_id) else {
-            continue;
-        };
-        let Some(person_id) = before_sp.named_person() else {
-            continue;
-        };
+    for owner in &owners {
+        let sp_id = owner.speaker;
+        let person_id = &owner.person;
         let auto_id = unique_weak_sample_id(&before_meeting, sp_id, person_id)?;
         let mut prints = lib.load_voiceprints(person_id)?;
         let mut removed_ids = BTreeSet::new();
@@ -2116,15 +2109,83 @@ fn speaker_is_removable(meeting: &Meeting, id: SpeakerId) -> bool {
     !speaker_referenced_in_generated(meeting, id)
 }
 
+pub(super) struct SpeechSampleOwner {
+    pub speaker: SpeakerId,
+    pub person: PersonId,
+    pub conflicting_lines: Vec<(f64, f64)>,
+}
+
+/// Reader agreement can confirm samples across meetings. They survive a
+/// later loss of the automatic name, so the speaker label alone cannot
+/// tell us which profiles to capture and update when speech changes hands.
+pub(super) fn speech_sample_owners(
+    lib: &Library,
+    before: &Meeting,
+    moved: &BTreeSet<SpeakerId>,
+    merged: Option<&Meeting>,
+) -> Result<Vec<SpeechSampleOwner>> {
+    let mut ids = moved.clone();
+    let mut lines = BTreeMap::<_, Vec<_>>::new();
+    if let Some(after) = merged {
+        changed_line_names(before, after, |id, person, span| {
+            ids.insert(id);
+            lines.entry(id).or_default().push((person.clone(), span));
+        });
+    }
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut owners = BTreeSet::new();
+    for &id in &ids {
+        if let Some(person) = before.speaker(id).and_then(Speaker::named_person) {
+            owners.insert((id, person.clone()));
+        }
+    }
+    for person in lib.list_people()? {
+        let prints = lib.load_voiceprints(&person.id)?;
+        for sample in prints.embeddings.iter().filter(|p| {
+            p.source.meeting_id.as_ref() == Some(&before.id)
+                && matches!(
+                    p.source.kind,
+                    schema::VoiceprintKind::Captions | schema::VoiceprintKind::UiActivity
+                )
+        }) {
+            for &id in &ids {
+                if sample_of_speaker(sample, before, id, None) {
+                    owners.insert((id, person.id.clone()));
+                }
+            }
+        }
+    }
+    Ok(owners
+        .into_iter()
+        .filter_map(|(speaker, person)| {
+            let conflicting_lines: Vec<_> = lines
+                .get(&speaker)
+                .into_iter()
+                .flatten()
+                .filter_map(|(name, span)| (name != &person).then_some(*span))
+                .collect();
+            (moved.contains(&speaker) || !conflicting_lines.is_empty()).then_some(
+                SpeechSampleOwner {
+                    speaker,
+                    person,
+                    conflicting_lines,
+                },
+            )
+        })
+        .collect())
+}
+
 /// A changed line can invalidate speaker samples without moving any segments
 /// between speakers. Include both raw and shown speaker evidence.
-pub(super) fn merge_line_conflicts(
+fn changed_line_names(
     before: &Meeting,
     after: &Meeting,
-) -> BTreeMap<SpeakerId, Vec<(f64, f64)>> {
+    mut add: impl FnMut(SpeakerId, &PersonId, (f64, f64)),
+) {
     let before_attribution = super::effective_attribution(before);
     let after_attribution = super::effective_attribution(after);
-    let mut conflicts = BTreeMap::<_, Vec<_>>::new();
     // Merge and its replay preserve the segment order and IDs.
     for ((segment, after_segment), (old, new)) in before
         .segments
@@ -2146,19 +2207,9 @@ pub(super) fn merge_line_conflicts(
             .flatten()
             .collect::<BTreeSet<_>>();
         for id in ids {
-            if before
-                .speaker(id)
-                .and_then(Speaker::named_person)
-                .is_some_and(|p| p != person)
-            {
-                conflicts
-                    .entry(id)
-                    .or_default()
-                    .push((segment.start, segment.end));
-            }
+            add(id, person, (segment.start, segment.end));
         }
     }
-    conflicts
 }
 
 pub(super) fn sample_overlaps_merge_lines(
@@ -2466,7 +2517,13 @@ pub fn merge_transcript_lines(
     // Check both the old and new names before writing profiles or samples.
     let forgotten = forgotten_speakers(&lib, &before_meeting, model, affected.iter().copied())?;
     let plan = live_speaker::merged_line_evidence(&lib, &mut meeting, &affected, live)?;
-    let mut people_to_check: BTreeSet<PersonId> = BTreeSet::new();
+    let moved_speakers = candidate_speakers
+        .iter()
+        .copied()
+        .filter(|_| !reassigned.is_empty())
+        .collect();
+    let owners = speech_sample_owners(&lib, &before_meeting, &moved_speakers, Some(&meeting))?;
+    let mut people_to_check: BTreeSet<_> = owners.iter().map(|o| o.person.clone()).collect();
     for &sp in &affected {
         if let Some(person) = before_meeting.speaker(sp).and_then(Speaker::named_person) {
             people_to_check.insert(person.clone());
@@ -2534,33 +2591,20 @@ pub fn merge_transcript_lines(
         + withdraw_line_samples(tx, &before_utterance_people, &meeting, Some(&revision))?;
 
     // Withdraw speaker samples that lose their audio or conflict with its new line name.
-    let conflicts = merge_line_conflicts(&before_meeting, &meeting);
-    for &sp_id in candidate_speakers
-        .iter()
-        .filter(|_| !reassigned.is_empty())
-        .chain(conflicts.keys())
-        .collect::<BTreeSet<_>>()
-    {
-        let Some(before_sp) = before_meeting.speaker(sp_id) else {
-            continue;
-        };
-        let Some(person_id) = before_sp.named_person() else {
-            continue;
-        };
+    for owner in &owners {
+        let sp_id = owner.speaker;
+        let person_id = &owner.person;
         let auto_id = unique_weak_sample_id(&before_meeting, sp_id, person_id)?;
         let mut prints = lib.load_voiceprints(person_id)?;
         let speaker_gone = meeting.speaker(sp_id).is_none();
         let mut removed_ids = BTreeSet::new();
         let mut affected_models = BTreeSet::new();
         prints.embeddings.retain(|vp| {
-            let moved_audio = !reassigned.is_empty()
-                && candidate_speakers.contains(&sp_id)
+            let moved_audio = moved_speakers.contains(&sp_id)
                 && (speaker_gone
                     || vp.source.ranges.is_empty()
                     || ranges_overlap_any(vp.source.audio_ranges(), &all_removed));
-            let conflicting_line = conflicts
-                .get(&sp_id)
-                .is_some_and(|spans| sample_overlaps_merge_lines(vp, spans));
+            let conflicting_line = sample_overlaps_merge_lines(vp, &owner.conflicting_lines);
             let contaminated = (moved_audio || conflicting_line)
                 && sample_of_speaker(vp, &before_meeting, sp_id, auto_id.as_ref());
             if contaminated {

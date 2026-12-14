@@ -1485,6 +1485,20 @@ pub fn name_speaker(
         )));
     }
 
+    // A split or merge can move audio during extraction without changing
+    // the speaker namespace or group. Validate under the naming write lock.
+    if samples.iter().any(|s| s.namespace.is_some()) {
+        let runs = speaker_runs(&meeting, speaker_id, true);
+        if samples
+            .iter()
+            .any(|s| s.namespace.is_some() && !sample_in_runs(&runs, s.start, s.end))
+        {
+            return Err(Error::InvalidInput(format!(
+                "speaker {speaker_id}'s turns changed during sampling in meeting {meeting_id}. Retry naming the speaker."
+            )));
+        }
+    }
+
     let (mut person, created) = resolve_or_new_person(&lib, person_ref)?;
     if let Some(edit) = &mut tx.review_edit {
         edit.person(&lib, &person.id)?;
@@ -5353,7 +5367,7 @@ fn legacy_ranges_of_speaker(
     meeting: &Meeting,
     speaker: SpeakerId,
 ) -> bool {
-    let runs = speaker_runs(meeting, speaker);
+    let runs = speaker_runs(meeting, speaker, false);
     let overlap = |a: f64, b: f64, start: f64, end: f64| b.min(end) - a.max(start);
     let mut ranges = source
         .audio_ranges()
@@ -5370,10 +5384,30 @@ fn legacy_ranges_of_speaker(
         })
 }
 
+/// Caption and activity samples aligned on a folded group can include
+/// members' turns. Only its kept speaker can claim those ranges.
+fn sample_speakers(
+    meeting: &Meeting,
+    speaker: SpeakerId,
+    kind: VoiceprintKind,
+) -> impl Iterator<Item = SpeakerId> {
+    let group = group_of(meeting, speaker).filter(|g| {
+        g.kept == speaker && matches!(kind, VoiceprintKind::Captions | VoiceprintKind::UiActivity)
+    });
+    std::iter::once(speaker).chain(group.into_iter().flat_map(|g| g.members.iter().copied()))
+}
+
+fn sample_in_runs(runs: &[(f64, f64)], start: f32, end: f32) -> bool {
+    let rounding = crate::live_identity::ROUNDING_S;
+    runs.iter().any(|&(from, to)| {
+        f64::from(start.next_up()) >= from - rounding && f64::from(end.next_down()) <= to + rounding
+    })
+}
+
 /// `speaker`'s runs of consecutive segments on each track (time-ordered;
 /// another speaker's or an unassigned segment ends a run), as confirmation
 /// samples are cut.
-fn speaker_runs(meeting: &Meeting, speaker: SpeakerId) -> Vec<(f64, f64)> {
+fn speaker_runs(meeting: &Meeting, speaker: SpeakerId, clean_only: bool) -> Vec<(f64, f64)> {
     let mut segs: Vec<&Segment> = meeting.segments.iter().collect();
     segs.sort_by(|a, b| {
         a.track
@@ -5385,7 +5419,7 @@ fn speaker_runs(meeting: &Meeting, speaker: SpeakerId) -> Vec<(f64, f64)> {
     let mut open = false;
     let mut track: Option<&str> = None;
     for s in segs {
-        let mine = s.speaker == Some(speaker);
+        let mine = s.speaker == Some(speaker) && (!clean_only || s.speech_overlap.is_empty());
         let same_track = track == Some(s.track.as_str());
         match runs.last_mut() {
             Some(last) if mine && open && same_track => last.1 = last.1.max(s.end),

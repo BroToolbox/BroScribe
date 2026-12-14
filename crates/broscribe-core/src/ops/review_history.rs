@@ -101,8 +101,9 @@ fn speaker_identity(speaker: &Speaker) -> Speaker {
     identity
 }
 
-/// A blocked match leaves the speaker unnamed or with a live suggestion.
-/// Check the reported conflict against the evidence before replay moves it.
+/// A recheck can create, replace or clear a conflict as caption votes move.
+/// Both versions must follow from the same lines and prior rejections. The
+/// caller compares the speaker's own decisions separately.
 fn derived_match_conflict(
     meeting: &Meeting,
     expected: &Speaker,
@@ -112,35 +113,20 @@ fn derived_match_conflict(
     let Some(speaker) = meeting.speaker(id) else {
         return false;
     };
-    let Some(conflict) = &speaker.identity_conflict else {
-        return false;
-    };
-    if speaker.assignment != Assignment::None
-        && !(speaker.assignment == Assignment::Suggested && speaker.live_suggestion_lines.is_some())
-    {
-        return false;
-    }
-    if expected.identity_conflict.as_ref().is_some_and(|saved| {
-        saved.rejected || saved.unlinked_caption.is_some() || saved.lines != conflict.lines
-    }) {
-        return false;
-    }
     let evidence = UserSpeakerEvidence::of(meeting);
-    // A caption that disagrees with a manual line does not create a
-    // profile. The conflict records the line decisions without a person ID.
-    if conflict.unlinked_caption.is_some() {
-        return conflict.candidate.is_none()
-            && !conflict.rejected
-            && !conflict.lines.is_empty()
-            && evidence.lines(id) == conflict.lines;
-    }
-    let Some(person) = &conflict.candidate else {
-        return false;
+    let derived = |conflict: &IdentityConflict| {
+        if conflict.unlinked_caption.is_some() {
+            return conflict.candidate.is_none()
+                && !conflict.rejected
+                && !conflict.lines.is_empty()
+                && evidence.lines(id) == conflict.lines;
+        }
+        let candidate = conflict.candidate.as_ref();
+        (!conflict.rejected || candidate.is_some_and(|p| prior_rejections.contains(p)))
+            && evidence.conflict(meeting, id, candidate).as_ref() == Some(conflict)
     };
-    // A rejection must predate the edit, including one inherited from
-    // another member of this group. Keep later decisions intact.
-    (!conflict.rejected || prior_rejections.contains(person))
-        && evidence.conflict(meeting, id, Some(person)).as_ref() == Some(conflict)
+    expected.identity_conflict.as_ref().is_none_or(derived)
+        && speaker.identity_conflict.as_ref().is_none_or(derived)
 }
 
 fn clear_match_for_comparison(speaker: &mut Speaker) {
@@ -245,15 +231,18 @@ fn speaker_sample_supported(meeting: &Meeting, print: &Voiceprint, person: &Pers
         }
         // A confirmed centroid can include clean diarization intervals that
         // extend beyond the words in the transcript.
-        let mut runs = speaker_runs(meeting, sp.id);
-        runs.extend(sp.clean_speech.iter().map(|&[a, b]| (a, b)));
-        let rounding = live_identity::ROUNDING_S;
-        print.source.audio_ranges().all(|[start, end]| {
-            runs.iter().any(|&(from, to)| {
-                f64::from(start.next_up()) >= from - rounding
-                    && f64::from(end.next_down()) <= to + rounding
-            })
-        })
+        let mut runs = Vec::new();
+        for id in sample_speakers(meeting, sp.id, print.source.kind) {
+            let Some(member) = meeting.speaker(id) else {
+                continue;
+            };
+            runs.extend(speaker_runs(meeting, id, false));
+            runs.extend(member.clean_speech.iter().map(|&[a, b]| (a, b)));
+        }
+        print
+            .source
+            .audio_ranges()
+            .all(|[start, end]| sample_in_runs(&runs, start, end))
     })
 }
 
@@ -984,7 +973,7 @@ impl ProfileChange {
                 // Reader samples cover only the intervals that agreed with
                 // the meeting app, not necessarily the whole centroid.
                 VoiceprintKind::Captions | VoiceprintKind::UiActivity => {
-                    legacy_ranges_of_speaker(&sample.source, restored, id)
+                    speaker_sample_supported(restored, sample, &prints.person_id)
                 }
                 _ => false,
             };
@@ -2076,46 +2065,45 @@ impl ReviewEdit {
                         }
                     }
                 }
-                // Split Undo already captured the transferred samples above.
-                // A merge or split Redo can also find fresh samples learned
-                // since the previous replay, including after Undo.
-                if !self.line_merge && !redo {
+                if !can_reidentify {
                     continue;
                 }
-                let conflicts = if self.line_merge {
-                    super::transcript_edits::merge_line_conflicts(meeting, after_replay)
-                } else {
-                    BTreeMap::new()
-                };
-                for &speaker in lost_ranges
-                    .keys()
-                    .chain(conflicts.keys())
-                    .collect::<BTreeSet<_>>()
-                {
-                    let Some(person) = meeting.speaker(speaker).and_then(Speaker::named_person)
-                    else {
-                        continue;
-                    };
+                // Split Undo already captured explicit confirmations above.
+                // Reader evidence can also arrive under an old name between
+                // edits, even when the speaker is no longer named.
+                let owners = super::transcript_edits::speech_sample_owners(
+                    &lib,
+                    meeting,
+                    &lost_ranges.keys().copied().collect(),
+                    self.line_merge.then_some(after_replay),
+                )?;
+                for owner in &owners {
+                    let speaker = owner.speaker;
+                    let person = &owner.person;
                     let mut profile = people.get_mut(person);
-                    if profile.is_none() && !conflicts.contains_key(&speaker) {
-                        continue;
-                    }
                     let auto_id = super::unique_weak_sample_id(meeting, speaker, person)?;
                     let prints = lib.load_voiceprints(person)?;
                     super::validate_voiceprints_owner(person, &prints)?;
                     for print in prints.embeddings {
-                        let moved_audio = profile.is_some()
+                        let confirmation = (self.line_merge || redo)
+                            && profile.is_some()
                             && print.strength == Strength::Confirmed
                             && matches!(
                                 print.source.kind,
                                 VoiceprintKind::Confirmation | VoiceprintKind::LiveConfirmation
-                            )
+                            );
+                        let reader = matches!(
+                            print.source.kind,
+                            VoiceprintKind::Captions | VoiceprintKind::UiActivity
+                        );
+                        let moved_audio = (confirmation || reader)
                             && lost_ranges.get(&speaker).is_some_and(|spans| {
                                 super::transcript_edits::sample_overlaps_merge_lines(&print, spans)
                             });
-                        let conflicting_line = conflicts.get(&speaker).is_some_and(|spans| {
-                            super::transcript_edits::sample_overlaps_merge_lines(&print, spans)
-                        });
+                        let conflicting_line = super::transcript_edits::sample_overlaps_merge_lines(
+                            &print,
+                            &owner.conflicting_lines,
+                        );
                         if !(moved_audio || conflicting_line)
                             || !sample_of_speaker(&print, meeting, speaker, auto_id.as_ref())
                         {

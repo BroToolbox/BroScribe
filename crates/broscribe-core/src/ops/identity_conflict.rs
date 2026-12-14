@@ -318,11 +318,14 @@ impl UserSpeakerEvidence {
             {
                 return false;
             }
-            if !print
-                .source
-                .audio_ranges()
-                .all(|[a, b]| self.allows_sample(speaker.id, person, f64::from(a), f64::from(b)))
-            {
+            // A reader sample on the kept speaker may include a member's
+            // turns, even after the user confirms the group name.
+            if !super::sample_speakers(meeting, speaker.id, kind).all(|id| {
+                print
+                    .source
+                    .audio_ranges()
+                    .all(|[a, b]| self.allows_sample(id, person, f64::from(a), f64::from(b)))
+            }) {
                 return false;
             }
         }

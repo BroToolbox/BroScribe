@@ -465,6 +465,56 @@ mod tests {
     }
 
     #[test]
+    fn naming_refuses_audio_moved_while_sampling() {
+        use broscribe_core::ops;
+        let fx = Fixture::new();
+        let file = fx.wav(
+            "turns.wav",
+            &[
+                (Some(0), 4.0),
+                (None, 1.0),
+                (Some(1), 4.0),
+                (None, 1.0),
+                (Some(0), 4.0),
+            ],
+        );
+        let mut models = models();
+        let id = import_file(&fx.env(), &mut models, &file, &ImportOptions::default())
+            .unwrap()
+            .meeting_id;
+        let model = models.embedder.model_id();
+        let before = fx.lib.load_meeting(&id).unwrap();
+        let speaker = before.segments[0].speaker.unwrap();
+        let fence = ops::SpeakerFence::of(&before);
+        let samples =
+            confirmation_samples(&fx.lib, &fx.chain, models.embedder.as_ref(), &id, speaker)
+                .unwrap();
+        assert!(
+            samples
+                .iter()
+                .any(|s| f64::from(s.start) < before.segments[0].end)
+        );
+
+        // A second client transfers the first turn before the naming write.
+        let spec = ops::plan_line_merge(&before, &[before.segments[0].id], ops::MergeKeep::Second)
+            .unwrap();
+        ops::with_index(&fx.lib, |tx, idx| {
+            ops::merge_transcript_lines(tx, idx, &id, &spec, model, &fx.config.live)
+        })
+        .unwrap();
+        let merged = fx.lib.load_meeting(&id).unwrap();
+        assert_eq!(merged.segments.last().unwrap().speaker, Some(speaker));
+        ops::check_speaker_fence(&merged, &fence).unwrap();
+        let err = ops::with_index(&fx.lib, |tx, idx| {
+            ops::name_speaker(tx, idx, &id, speaker, "Synthetic Bo", samples, model)
+        })
+        .unwrap_err();
+        assert_eq!(err.code(), "invalid_input");
+        assert_eq!(fx.lib.load_meeting(&id).unwrap(), merged);
+        assert!(fx.lib.list_people().unwrap().is_empty());
+    }
+
+    #[test]
     fn samples_come_from_stored_turns_with_their_ranges() {
         let fx = Fixture::new();
         let file = fx.wav("c.wav", &[(Some(0), 4.0), (Some(1), 4.0), (Some(0), 2.0)]);

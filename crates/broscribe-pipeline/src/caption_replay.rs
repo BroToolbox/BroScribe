@@ -1886,6 +1886,34 @@ pub(crate) mod tests {
             ranges.iter().any(|r| r[1] <= 9.5) && ranges.iter().any(|r| r[0] >= 9.5),
             "both captioned turns: {ranges:?}"
         );
+        let mut removal = ops::with_index(&fx.lib, |tx, idx| {
+            ops::record_review_edit(tx, idx, &samples[0].model, |tx, _| {
+                ops::remove_voice_sample(tx, &person.id, &samples[0].id)
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap();
+        removal.replay(&fx.lib, false).unwrap();
+        assert!(
+            fx.lib
+                .load_voiceprints(&person.id)
+                .unwrap()
+                .embeddings
+                .contains(&samples[0])
+        );
+        removal.replay(&fx.lib, true).unwrap();
+        let group = ops::group_of(&meeting, speaker.id).unwrap();
+        ops::with_index(&fx.lib, |tx, idx| {
+            ops::ungroup_speakers(tx, idx, &id, &group.id, &ops::SpeakerFence::of(&meeting))
+        })
+        .unwrap();
+        let after = fx.lib.load_voiceprints(&person.id).unwrap();
+        assert_eq!(
+            removal.replay(&fx.lib, false).unwrap_err().code(),
+            "identity_edit_changed"
+        );
+        assert_eq!(fx.lib.load_voiceprints(&person.id).unwrap(), after);
     }
 }
 
