@@ -3781,6 +3781,11 @@ pub(crate) fn pending_reconfirmation(
             if naming.is_some() {
                 return Ok(true);
             }
+            // Older splits copied the current forget stamp without checking
+            // for renewed consent. Their child cannot authorize itself or a merge.
+            if forget != crate::live_identity::NEVER_FORGOTTEN {
+                return Ok(false);
+            }
             // Older requests have no independent recording and turn proof.
             let Ok(revision) = serde_json::from_value::<crate::publication::TranscriptRevision>(
                 input["publication_revision"].clone(),

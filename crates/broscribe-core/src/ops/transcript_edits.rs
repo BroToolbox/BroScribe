@@ -1903,7 +1903,9 @@ fn forgotten_speakers(
     Ok(forgotten)
 }
 
-pub(crate) fn speaker_voice_is_forgotten(
+/// A matching forget stamp rules out a later Forget. It cannot by itself
+/// authorize learning again, including for splits queued by older versions.
+pub fn speaker_voice_is_forgotten(
     lib: &Library,
     meeting: &Meeting,
     sp: &Speaker,

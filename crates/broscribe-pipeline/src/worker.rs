@@ -1713,9 +1713,10 @@ impl ConfirmationPublication {
         &self,
         lib: &Library,
         meeting: &Meeting,
-        person: &PersonId,
-        speaker: SpeakerId,
+        inp: &ConfirmInput,
     ) -> Result<Option<VoiceprintKind>> {
+        let person = &inp.person_id;
+        let speaker = inp.speaker_id;
         // A legacy job without a fence cannot establish consent after a forget.
         let fence = self
             .forget_fence
@@ -1731,7 +1732,9 @@ impl ConfirmationPublication {
         {
             return Ok(None);
         }
-        if !self.matches_speech(meeting, speaker)? {
+        if !self.matches_speech(meeting, speaker)?
+            || self.legacy_needs_renewal(lib, meeting, current, &inp.model, fence)?
+        {
             return Ok(None);
         }
         match (&current.live_promotion, self.live_promotion_at) {
@@ -1747,6 +1750,22 @@ impl ConfirmationPublication {
             (Some(_), None) => Err(missing_promotion()),
             _ => Ok(None),
         }
+    }
+
+    // A pre-upgrade split copied the most recent forget stamp even when
+    // consent had not been renewed. Check both the parent and its child.
+    fn legacy_needs_renewal(
+        &self,
+        lib: &Library,
+        meeting: &Meeting,
+        speaker: &schema::Speaker,
+        model: &str,
+        forget: &str,
+    ) -> Result<bool> {
+        Ok(self.merge_voice_fence.is_none()
+            && self.naming_revision.is_none()
+            && forget != broscribe_core::live_identity::NEVER_FORGOTTEN
+            && broscribe_core::ops::speaker_voice_is_forgotten(lib, meeting, speaker, model)?)
     }
 
     // Older requests have no per-turn binding. They cannot acquire a
@@ -1851,7 +1870,7 @@ fn confirm_job(
     // a reanalysis that lands meanwhile shows as a different namespace.
     let meeting = env.lib.load_meeting(&inp.meeting_id)?;
     if publication
-        .speaker_sample_kind(env.lib, &meeting, &inp.person_id, inp.speaker_id)?
+        .speaker_sample_kind(env.lib, &meeting, &inp)?
         .is_none()
     {
         lease.commit(env.lib, JobState::Done, |_, _| Ok(()))?;
@@ -2041,6 +2060,7 @@ fn speaker_centroid_turns(meeting: &Meeting, speaker_id: SpeakerId) -> Vec<(f64,
 }
 
 fn centroid_speaker_forgotten(
+    publication: &ConfirmationPublication,
     lib: &Library,
     inp: &SpeakerCentroidsInput,
     meeting: &Meeting,
@@ -2067,6 +2087,7 @@ fn centroid_speaker_forgotten(
         if broscribe_core::live_identity::forget_fence(lib, pid.as_str())? != expected {
             return Ok(true);
         }
+        return publication.legacy_needs_renewal(lib, meeting, sp, &inp.model, expected);
     }
     Ok(false)
 }
@@ -2103,7 +2124,7 @@ fn confirm_centroids_job(
         };
         if sp.centroid.is_some()
             || !publication.matches_speech(&snapshot, id)?
-            || centroid_speaker_forgotten(env.lib, &inp, &snapshot, id)?
+            || centroid_speaker_forgotten(publication, env.lib, &inp, &snapshot, id)?
         {
             continue;
         }
@@ -2221,7 +2242,7 @@ fn commit_speaker_centroids(
     let mut updates = Vec::new();
     for (id, c) in centroids {
         if !publication.matches_speech(&meeting, *id)?
-            || centroid_speaker_forgotten(&lib, inp, &meeting, *id)?
+            || centroid_speaker_forgotten(publication, &lib, inp, &meeting, *id)?
         {
             continue;
         }
@@ -2245,7 +2266,7 @@ fn commit_speaker_centroids(
             for &id in &inp.speakers {
                 if meeting.speaker(id).is_some_and(|s| s.centroid.is_none())
                     && !publication.matches_speech(&meeting, id)?
-                    && !centroid_speaker_forgotten(&lib, inp, &meeting, id)?
+                    && !centroid_speaker_forgotten(publication, &lib, inp, &meeting, id)?
                     && !speaker_centroid_turns(&meeting, id).is_empty()
                 {
                     return Err(Error::Service {
@@ -2424,9 +2445,7 @@ fn commit_confirmation(
             None,
         ));
     }
-    let Some(kind) =
-        publication.speaker_sample_kind(&lib, &meeting, &inp.person_id, inp.speaker_id)?
-    else {
+    let Some(kind) = publication.speaker_sample_kind(&lib, &meeting, inp)? else {
         return Ok(("skipped: the speaker or recording changed".into(), None));
     };
     if samples.is_empty() {
@@ -7155,6 +7174,80 @@ mod follow_up_tests {
             assert!(prints.embeddings.is_empty());
             assert!(!kept.exists());
         }
+    }
+
+    #[test]
+    fn legacy_split_after_forget_cannot_renew_its_own_permission() {
+        use broscribe_core::{live_identity, ops};
+        let (fx, id, person) = three_turns_with_confirmed_first();
+        let first = SpeakerId::new(1).unwrap();
+        let model = &fx.config.profile.speaker_embedding;
+        let queue = Queue::open(fx.lib.root()).unwrap();
+        let job = ops::with_index(&fx.lib, |tx, idx| {
+            ops::forget_voice(tx, idx, person.as_str())?;
+            let mut meeting = tx.load_meeting(&id)?;
+            // Before the upgrade, Forget kept the name but wrote only the
+            // person tombstone. A subsequent split copied that very stamp.
+            meeting.speaker_forget_revisions.clear();
+            tx.save_meeting(&meeting)?;
+            let target = ops::SplitSpeakerTarget::Speaker { speaker_id: first };
+            let spec = ops::plan_line_split(&meeting, &[2], 2, target)?;
+            ops::split_transcript_line(tx, idx, &id, &spec, model)?;
+            let split = tx.load_meeting(&id)?;
+            let fence = live_identity::forget_fence(tx.library(), person.as_str())?;
+            assert_ne!(fence, live_identity::NEVER_FORGOTTEN);
+            assert!(split.speaker(first).unwrap().centroid.is_none());
+            let input = serde_json::json!({
+                "meeting_id": id, "model": model, "speaker_namespace": split.speaker_namespace,
+                "speakers": [first], "forget_fences": {"S1": [person, fence]},
+                "person_forget_fences": live_identity::forget_fences(tx.library())?,
+                "reconfirm_speakers": {"S1": [person, fence]},
+                "publication_revision": TranscriptRevision::capture(&split)?,
+            });
+            queue.enqueue(tx, CONFIRM_KIND, &format!("{id}/centroids/legacy"), input)
+        })
+        .unwrap();
+        let (_, events) = run_job(&fx, &job);
+        assert!(!events.iter().any(|e| e.event == WorkerEventKind::Progress));
+        let meeting = fx.lib.load_meeting(&id).unwrap();
+        assert!(meeting.speaker(first).unwrap().centroid.is_none());
+        assert!(meeting.pending_confirmations.is_empty());
+        assert!(
+            fx.lib
+                .load_voiceprints(&person)
+                .unwrap()
+                .embeddings
+                .is_empty()
+        );
+
+        // An already queued child with the same stamp cannot pass consent
+        // to the next merge either.
+        ops::with_index(&fx.lib, |tx, idx| {
+            let input = serde_json::json!({
+                "meeting_id": id, "model": model, "speaker_id": first, "person_id": person,
+                "forget_fence": live_identity::forget_fence(tx.library(), person.as_str())?,
+                "publication_revision": TranscriptRevision::capture(&meeting)?,
+            });
+            queue.enqueue(
+                tx,
+                CONFIRM_KIND,
+                &format!("{id}/reconfirm/legacy/S1"),
+                input,
+            )?;
+            let spec = ops::plan_line_merge(&meeting, &[0], ops::MergeKeep::First)?;
+            ops::merge_transcript_lines(tx, idx, &id, &spec, model, &fx.config.live)
+        })
+        .unwrap();
+        let _ = super::tests::run(&fx, &fx._tmp.path().join("cache"));
+        let merged = fx.lib.load_meeting(&id).unwrap();
+        assert!(merged.speaker(first).unwrap().centroid.is_none());
+        assert!(
+            fx.lib
+                .load_voiceprints(&person)
+                .unwrap()
+                .embeddings
+                .is_empty()
+        );
     }
 
     #[test]

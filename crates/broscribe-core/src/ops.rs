@@ -138,7 +138,8 @@ pub use transcript_edits::{
     SplitSegmentSpec, SplitSpeakerTarget, apply_transcript_text_edits, edit_transcript_text,
     line_restore_fingerprints, line_word_slots, merge_transcript_lines, plan_line_merge,
     plan_line_split, plan_line_text_edits, realign_words, reconfirm_job_key,
-    restore_transcript_text, split_transcript_line, validate_transcript_text,
+    restore_transcript_text, speaker_voice_is_forgotten, split_transcript_line,
+    validate_transcript_text,
 };
 
 /// File a manifest-import job keeps hint embeddings in, inside its queue folder.
