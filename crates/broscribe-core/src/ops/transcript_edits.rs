@@ -1429,9 +1429,10 @@ pub fn split_transcript_line(
                 up.end = left_fp.end;
                 up.text_sha256.clone_from(&left_fp.text_sha256);
                 if up.live_decision.is_none()
-                    && !line_voice_is_forgotten(
+                    && line_learning_authorized(
                         &lib,
-                        meeting_id,
+                        &before_meeting,
+                        model,
                         std::slice::from_ref(&orig_fp),
                         &up.person_id,
                     )?
@@ -1953,6 +1954,25 @@ fn line_voice_is_forgotten(
     }))
 }
 
+/// A pending explicit renewal can precede its first stored sample. Resolve
+/// it against the original attribution and audio, before moving any turns.
+fn line_learning_authorized(
+    lib: &Library,
+    meeting: &Meeting,
+    model: &str,
+    source_fps: &[SegmentFingerprint],
+    person: &PersonId,
+) -> Result<bool> {
+    if !line_voice_is_forgotten(lib, &meeting.id, source_fps, person)? {
+        return Ok(true);
+    }
+    Ok(queue::pending_line_confirmations(lib, meeting, model)?
+        .iter()
+        .any(|line| {
+            &line.person_id == person && source_fps.contains(&SegmentFingerprint::from(line))
+        }))
+}
+
 /// Capture authorization while the edit still owns the original evidence.
 /// A later edit can follow either the centroid request or its confirmation.
 fn speaker_refresh_requests(
@@ -2455,7 +2475,7 @@ pub fn merge_transcript_lines(
     let kept_line_consented = if !added_lines.is_empty()
         && let Some(person) = &kept_person
     {
-        !line_voice_is_forgotten(&lib, meeting_id, &kept_fps, person)?
+        line_learning_authorized(&lib, &before_meeting, model, &kept_fps, person)?
     } else {
         false
     };

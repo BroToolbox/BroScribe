@@ -9127,6 +9127,10 @@ mod follow_up_tests {
             "unrelated-renewed-drop-preforget",
             "unrelated-renewed-keep-preforget",
             "renewed-line-merges-and-replays",
+            "pending-renewed-drop",
+            "pending-renewed-keep",
+            "pending-unrelated",
+            "pending-forgotten-again",
         ] {
             let fx = Fixture::new();
             let cache = fx._tmp.path().join("cache");
@@ -9189,18 +9193,23 @@ mod follow_up_tests {
                 Ok(())
             })
             .unwrap();
-            let _ = super::tests::run(&fx, &cache);
-            let renewed_prints = fx.lib.load_voiceprints(&ana.id).unwrap().embeddings;
-            assert_eq!(renewed_prints.len(), 1, "{case}: expected vp_C only");
-            assert_eq!(renewed_prints[0].source.line.as_ref(), Some(&fp2));
+            if !case.starts_with("pending-") {
+                let _ = super::tests::run(&fx, &cache);
+                let renewed_prints = fx.lib.load_voiceprints(&ana.id).unwrap().embeddings;
+                assert_eq!(renewed_prints.len(), 1, "{case}: expected vp_C only");
+                assert_eq!(renewed_prints[0].source.line.as_ref(), Some(&fp2));
+            }
 
             let before_merge = fx.lib.load_meeting(&out.meeting_id).unwrap();
             let spec = match case {
                 "unrelated-renewed-drop-preforget" => {
                     ops::plan_line_merge(&before_merge, &[0], ops::MergeKeep::Second).unwrap()
                 }
-                "unrelated-renewed-keep-preforget" => {
+                "unrelated-renewed-keep-preforget" | "pending-unrelated" => {
                     ops::plan_line_merge(&before_merge, &[0], ops::MergeKeep::First).unwrap()
+                }
+                "pending-renewed-drop" => {
+                    ops::plan_line_merge(&before_merge, &[1], ops::MergeKeep::First).unwrap()
                 }
                 _ => ops::plan_line_merge(&before_merge, &[1], ops::MergeKeep::Second).unwrap(),
             };
@@ -9222,7 +9231,37 @@ mod follow_up_tests {
                     .collect::<Vec<_>>()
             };
 
+            if case == "pending-forgotten-again" {
+                ops::with_index(&fx.lib, |tx, idx| {
+                    ops::forget_voice(tx, idx, ana.id.as_str())
+                })
+                .unwrap();
+                let _ = super::tests::run(&fx, &cache);
+                assert!(line_sources().is_empty());
+                assert!(edit.replay(&fx.lib, false).is_err());
+                continue;
+            }
             let _ = super::tests::run(&fx, &cache);
+            if case.starts_with("pending-") {
+                let expected = match case {
+                    "pending-renewed-drop" => vec![],
+                    "pending-renewed-keep" => vec![Some(fp1), Some(fp2.clone())],
+                    _ => vec![Some(fp2.clone())],
+                };
+                let check_merged = || {
+                    let sources = line_sources();
+                    assert_eq!(sources.len(), expected.len(), "{case}: merged");
+                    assert!(expected.iter().all(|fp| sources.contains(fp)));
+                };
+                check_merged();
+                edit.replay(&fx.lib, false).unwrap();
+                let _ = super::tests::run(&fx, &cache);
+                assert_eq!(line_sources(), vec![Some(fp2.clone())], "{case}: Undo");
+                edit.replay(&fx.lib, true).unwrap();
+                let _ = super::tests::run(&fx, &cache);
+                check_merged();
+                continue;
+            }
             if case == "renewed-line-merges-and-replays" {
                 let sources = line_sources();
                 assert_eq!(sources.len(), 2, "{case}: merge creates sample for seg 1");

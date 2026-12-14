@@ -3370,7 +3370,10 @@ impl ConfirmationRequest {
         speakers: impl IntoIterator<Item = crate::SpeakerId>,
     ) -> Result<Self> {
         let centroids = self.input.get("speakers").is_some();
-        self.bind_voice(MergeVoiceFence::capture(meeting, speakers, centroids)?)
+        self.bind_voice(
+            MergeVoiceFence::capture(meeting, speakers, centroids)?,
+            true,
+        )
     }
 
     /// A manual attribution belongs to the audio segment. Two corrected
@@ -3379,17 +3382,18 @@ impl ConfirmationRequest {
         self,
         meeting: &crate::schema::Meeting,
         lines: &[crate::schema::UtterancePerson],
+        preserve_samples: bool,
     ) -> Result<Self> {
         let mut fence = MergeVoiceFence::capture(meeting, [], false)?;
         fence.lines = lines
             .iter()
             .filter_map(|line| MergeVoiceFence::line_target(meeting, line))
             .collect();
-        self.bind_voice(fence)
+        self.bind_voice(fence, preserve_samples)
     }
 
-    fn bind_voice(mut self, fence: MergeVoiceFence) -> Result<Self> {
-        self.input["preserve_existing_samples"] = true.into();
+    fn bind_voice(mut self, fence: MergeVoiceFence, preserve_samples: bool) -> Result<Self> {
+        self.input["preserve_existing_samples"] = preserve_samples.into();
         self.input["merge_voice_fence"] = serde_json::to_value(fence)
             .map_err(|error| Error::Internal(format!("serialising merge voice fence: {error}")))?;
         Ok(self)
@@ -3510,7 +3514,7 @@ impl MergeVoiceFence {
             .map(|segment| segment.id)
     }
 
-    fn recording_revision(meeting: &crate::schema::Meeting) -> Result<String> {
+    pub(crate) fn recording_revision(meeting: &crate::schema::Meeting) -> Result<String> {
         let recording = meeting
             .recording
             .as_ref()
@@ -3679,6 +3683,15 @@ pub(crate) fn pending_reconfirmation(
         };
         fence.matches(meeting, speaker)
     };
+    visit_pending_confirmations(lib, meeting, matches)
+}
+
+/// Visit durable and queued work for this profile until the callback returns true.
+fn visit_pending_confirmations(
+    lib: &Library,
+    meeting: &crate::schema::Meeting,
+    mut matches: impl FnMut(&serde_json::Value) -> Result<bool>,
+) -> Result<bool> {
     for request in &meeting.pending_confirmations {
         if request.profile.as_deref() == lib.job_profile() && matches(&request.input)? {
             return Ok(true);
@@ -3686,12 +3699,58 @@ pub(crate) fn pending_reconfirmation(
     }
     if let Some(queue) = Queue::open_existing(lib.root())? {
         for job in queue.list(CONFIRM_KIND)? {
-            if job.claimable_state() && lib.can_run_job(&job) && matches(&job.input)? {
+            if job.input["meeting_id"] == meeting.id.as_str()
+                && job.claimable_state()
+                && lib.can_run_job(&job)
+                && matches(&job.input)?
+            {
                 return Ok(true);
             }
         }
     }
     Ok(false)
+}
+
+/// Only carry pending permission for the exact lines the worker could still
+/// learn. A renewal on one line cannot authorize another old attribution.
+pub(crate) fn pending_line_confirmations(
+    lib: &Library,
+    meeting: &crate::schema::Meeting,
+    model: &str,
+) -> Result<Vec<crate::schema::UtterancePerson>> {
+    let mut pending = Vec::new();
+    visit_pending_confirmations(lib, meeting, |input| {
+        if input.get("lines").is_none() {
+            return Ok(false);
+        }
+        let Ok(fence) =
+            serde_json::from_value::<MergeVoiceFence>(input["merge_voice_fence"].clone())
+        else {
+            return Ok(false);
+        };
+        let Ok(request) =
+            serde_json::from_value::<crate::ops::LineConfirmationInput>(input.clone())
+        else {
+            return Ok(false);
+        };
+        if request.meeting_id != meeting.id
+            || request.model != model
+            || request.speaker_namespace != meeting.speaker_namespace
+            || request.forget_fence
+                != crate::live_identity::forget_fence(lib, request.person_id.as_str())?
+        {
+            return Ok(false);
+        }
+        for line in &request.lines {
+            if let Some(current) = fence.current_line(meeting, line)?
+                && !request.clean_ranges(meeting, current).is_empty()
+            {
+                pending.push(current.clone());
+            }
+        }
+        Ok(false)
+    })?;
+    Ok(pending)
 }
 
 /// The meeting is the durable source until every matching request has reached the queue.

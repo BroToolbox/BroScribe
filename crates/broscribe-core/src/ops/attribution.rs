@@ -552,12 +552,7 @@ pub(super) fn line_confirmation_requests<'a>(
             .map_err(|e| Error::Internal(format!("line confirmation input: {e}")))?;
         let key = format!("{}/line/{:032x}", meeting.id, rand::random::<u128>());
         let request = queue::ConfirmationRequest::new(tx, key, value, revision.clone());
-        let request = if preserve_samples {
-            request.bind_lines(meeting, &input.lines)?
-        } else {
-            request
-        };
-        requests.push(request);
+        requests.push(request.bind_lines(meeting, &input.lines, preserve_samples)?);
     }
     Ok(requests)
 }

@@ -238,6 +238,8 @@ struct MeetingChange {
     participants: Option<Change<Vec<Participant>>>,
     segments: BTreeMap<u32, Change<Option<Segment>>>,
     lines: Option<Change<Vec<UtterancePerson>>>,
+    line_recording: Option<String>,
+    pending_before: Vec<UtterancePerson>,
     live: Option<Change<Vec<LiveAttribution>>>,
     generated: Option<Change<LineMaps>>,
 }
@@ -357,6 +359,8 @@ impl MeetingChange {
             participants: Change::between(before.participants, after.participants),
             segments,
             lines: Change::between(before.lines, after.lines),
+            line_recording: None,
+            pending_before: Vec::new(),
             live: Change::between(before.live, after.live),
             generated: Change::between(before.generated, after.generated),
         };
@@ -1189,7 +1193,7 @@ impl ReviewCapture {
                 Err(e) => return Err(e),
             }
         }
-        let tombstones = affected
+        let tombstones: BTreeMap<_, _> = affected
             .into_iter()
             .map(|id| {
                 Ok((
@@ -1198,6 +1202,25 @@ impl ReviewCapture {
                 ))
             })
             .collect::<Result<_>>()?;
+        // A removed attribution can lose its queued confirmation while the edit
+        // is active. Only a past Forget requires proof of a later renewal.
+        if self.merge.is_none() {
+            for (id, change) in &mut meetings {
+                let Some(lines) = &change.lines else { continue };
+                let before = &self.meetings[id];
+                if lines.before.iter().any(|line| {
+                    tombstones[&line.person_id].is_some() && !lines.after.contains(line)
+                }) {
+                    let mut pending = queue::pending_line_confirmations(lib, before, model)?;
+                    pending.retain(|line| !lines.after.contains(line));
+                    change.pending_before = pending;
+                }
+                if !change.pending_before.is_empty() || !self.explicit_line_consent.is_empty() {
+                    change.line_recording =
+                        Some(queue::MergeVoiceFence::recording_revision(before)?);
+                }
+            }
+        }
         Ok(Some(ReviewEdit {
             meetings,
             people,
@@ -1883,6 +1906,10 @@ impl ReviewEdit {
             }
             if change.lines.is_some() && self.merge.is_none() {
                 let before = &originals[&meeting.id].utterance_people;
+                let same_recording = match &change.line_recording {
+                    Some(audio) => *audio == queue::MergeVoiceFence::recording_revision(&meeting)?,
+                    None => false,
+                };
                 let mut rekeyed = Vec::new();
                 let mut lines_to_confirm = Vec::new();
                 for line in meeting
@@ -1914,8 +1941,13 @@ impl ReviewEdit {
                                 })
                             })
                         });
+                    let renewed = if redo {
+                        self.explicit_line_consent.get(person) == Some(&fence)
+                    } else {
+                        change.pending_before.contains(line)
+                    };
                     let allow = fence == live_identity::NEVER_FORGOTTEN
-                        || (redo && self.explicit_line_consent.get(person) == Some(&fence))
+                        || (same_recording && renewed)
                         || had_withdrawn_line_sample;
                     if allow {
                         lines_to_confirm.push(line);
