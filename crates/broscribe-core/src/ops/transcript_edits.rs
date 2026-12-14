@@ -1518,10 +1518,7 @@ pub fn split_transcript_line(
         .chain([target_speaker_id])
     {
         if let Some(sp) = meeting.speaker(id)
-            && meeting
-                .segments
-                .iter()
-                .any(|s| s.speaker == Some(id) && s.speech_overlap.is_empty())
+            && has_eligible_turn(&meeting, id)
         {
             if sp.centroid.is_none() {
                 speakers_to_reembed.insert(id);
@@ -2109,6 +2106,13 @@ fn speaker_is_removable(meeting: &Meeting, id: SpeakerId) -> bool {
     !speaker_referenced_in_generated(meeting, id)
 }
 
+pub(super) fn has_eligible_turn(meeting: &Meeting, id: SpeakerId) -> bool {
+    meeting
+        .segments
+        .iter()
+        .any(|s| s.speaker == Some(id) && s.speech_overlap.is_empty())
+}
+
 pub(super) struct SpeechSampleOwner {
     pub speaker: SpeakerId,
     pub person: PersonId,
@@ -2282,9 +2286,9 @@ pub fn merge_transcript_lines(
     model: &str,
     live: &crate::config::LiveConfig,
 ) -> Result<MergeLinesOutcome> {
-    tx.with_transcript_merge(meeting_id, |tx| {
-        merge_lines_locked(tx, index, meeting_id, spec, model, live)
-    })
+    tx.begin_transcript_merge(meeting_id)?;
+    let result = merge_lines_locked(tx, index, meeting_id, spec, model, live);
+    tx.finish_transcript_merge(result)
 }
 
 fn merge_lines_locked(
@@ -2594,11 +2598,7 @@ fn merge_lines_locked(
         if forgotten.contains(&id) {
             continue;
         }
-        if !meeting
-            .segments
-            .iter()
-            .any(|s| s.speaker == Some(id) && s.speech_overlap.is_empty())
-        {
+        if !has_eligible_turn(&meeting, id) {
             // Moving the last turn invalidates any queued confirmation, even
             // when no sample has been learned yet. Undo restores those turns.
             if previous.assignment == Assignment::Confirmed
@@ -2671,13 +2671,7 @@ fn merge_lines_locked(
         reconfirm_speakers.insert((kept_shown, pid.clone()));
     }
 
-    let eligible = |id: &SpeakerId| {
-        !forgotten.contains(id)
-            && meeting
-                .segments
-                .iter()
-                .any(|s| s.speaker == Some(*id) && s.speech_overlap.is_empty())
-    };
+    let eligible = |id: &SpeakerId| !forgotten.contains(id) && has_eligible_turn(&meeting, *id);
     speakers_to_reembed.retain(eligible);
     reconfirm_speakers.retain(|(id, _)| eligible(id));
     meeting.set_generated_stale();
@@ -4787,6 +4781,8 @@ mod tests {
         assert_eq!(evidence(&lib.load_meeting(&m.id).unwrap()), evidence(&m));
         edit.replay(&lib, true).unwrap();
         assert!(lib.load_voiceprints(&ana.id).unwrap().embeddings.is_empty());
+
+        assert_eq!(queued_centroid_speakers(&lib), BTreeSet::from([sid(2)]));
 
         // A separate correction must not be contradicted by a restored sample.
         let line = segment_fingerprint(&merged.segments[0]);

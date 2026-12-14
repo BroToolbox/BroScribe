@@ -823,6 +823,84 @@ mod tests {
     }
 
     #[test]
+    fn deleted_merge_target_does_not_block_another_meetings_history() {
+        for redo in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let lib = Library::open(dir.path()).unwrap();
+            let config = Config::default();
+            let now = broscribe_core::schema::now();
+            let mut a = Meeting::new(MeetingId::parse("m-0000a1").unwrap(), Source::Import, now);
+            a.processing.status = ProcessingStatus::Done;
+            let mut b = a.clone();
+            b.id = MeetingId::parse("m-0000b1").unwrap();
+            b.duration_s = 5.0;
+            for n in [1, 2] {
+                let speaker = SpeakerId::new(n).unwrap();
+                b.speakers.push(Speaker::new(speaker, "t0"));
+                b.segments.push(
+                    serde_json::from_value(json!({
+                        "id": n, "track": "t0", "speaker": speaker,
+                        "start": n, "end": n + 1, "text": "Synthetic line."
+                    }))
+                    .unwrap(),
+                );
+            }
+            lib.write(|tx| {
+                for meeting in [&a, &b] {
+                    tx.create_meeting_dir(meeting)?;
+                    tx.save_meeting(meeting)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+            let (mut undo, mut redos) = (Vec::new(), Vec::new());
+            let mut apply = |request| {
+                session_command(
+                    &lib,
+                    &config,
+                    serde_json::from_value(request).unwrap(),
+                    &mut undo,
+                    &mut redos,
+                    CLI_UNDO_LIMIT,
+                    || Ok(()),
+                )
+            };
+            let rename = json!({"action":"rename", "meeting":a.id, "title":"Updated"});
+            let merge = json!({"action":"merge_transcript_lines", "meeting":b.id,
+                "into":[ops::segment_fingerprint(&b.segments[0])],
+                "from":[ops::segment_fingerprint(&b.segments[1])]});
+            if redo {
+                apply(merge).unwrap();
+                apply(rename).unwrap();
+                apply(json!({"action":"undo"})).unwrap();
+                apply(json!({"action":"undo"})).unwrap();
+            } else {
+                apply(rename).unwrap();
+                apply(merge).unwrap();
+            }
+
+            let step = json!({"action": if redo { "redo" } else { "undo" }});
+            let path = lib.meeting_dir(&b.id).unwrap();
+            // An unreadable record is retryable. A deleted one is obsolete.
+            std::fs::write(path.join("meeting.json"), b"{").unwrap();
+            assert_ne!(
+                apply(step.clone()).unwrap_err().code(),
+                "identity_edit_changed"
+            );
+            std::fs::remove_dir_all(path).unwrap();
+            assert_eq!(
+                apply(step.clone()).unwrap_err().code(),
+                "identity_edit_changed"
+            );
+            apply(step).unwrap();
+            assert_eq!(
+                lib.load_meeting(&a.id).unwrap().title.as_deref(),
+                redo.then_some("Updated")
+            );
+        }
+    }
+
+    #[test]
     fn identity_edit_session_accepts_undo_and_redo_as_separate_requests() {
         let dir = tempfile::tempdir().unwrap();
         let lib = Library::open(dir.path()).unwrap();

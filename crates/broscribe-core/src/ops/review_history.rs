@@ -1816,9 +1816,13 @@ impl ReviewEdit {
             if self.line_merge
                 && let Some(meeting) = self.meetings.keys().next().cloned()
             {
+                // Only a missing target invalidates this receipt. Other
+                // failures opening the recovery record remain retryable.
+                tx.begin_transcript_merge(&meeting)
+                    .map_err(missing_as_changed)?;
                 let mut next = self.clone();
-                let warning =
-                    tx.with_transcript_merge(&meeting, |tx| next.replay_locked(tx, index, redo))?;
+                let result = next.replay_locked(tx, index, redo);
+                let warning = tx.finish_transcript_merge(result)?;
                 *self = next;
                 Ok(warning)
             } else {
@@ -2677,6 +2681,7 @@ impl ReviewEdit {
                     // together. Use the same evidence as the forward edit, after
                     // checking that no subsequent forget changed the receipt.
                     if sp.centroid.is_some()
+                        || !super::transcript_edits::has_eligible_turn(&meeting, id)
                         || (!authorized_reconfirm.contains(&id)
                             && super::transcript_edits::speaker_voice_is_forgotten(
                                 &lib,

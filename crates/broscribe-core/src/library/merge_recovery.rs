@@ -37,7 +37,7 @@ fn read_profile(path: &Path) -> Result<Option<String>> {
 }
 
 impl WriteTx<'_> {
-    pub(super) fn begin_transcript_merge(&self, meeting: &MeetingId) -> Result<()> {
+    pub(crate) fn begin_transcript_merge(&self, meeting: &MeetingId) -> Result<()> {
         let original = meeting_hash(self, meeting)?;
         self.state().merge = Some(Pending {
             meeting: meeting.clone(),
@@ -47,20 +47,14 @@ impl WriteTx<'_> {
         Ok(())
     }
 
-    pub(crate) fn with_transcript_merge<T>(
-        &mut self,
-        meeting: &MeetingId,
-        edit: impl FnOnce(&mut Self) -> Result<T>,
-    ) -> Result<T> {
-        self.begin_transcript_merge(meeting)?;
-        let result = edit(self);
+    pub(crate) fn finish_transcript_merge<T>(&mut self, result: Result<T>) -> Result<T> {
         let pending = self.state().merge.take();
         if let Some(pending) = pending
             && !pending.writes.is_empty()
         {
             if result.is_err() {
                 recover(self)?;
-            } else if let Err(error) = clear(self, meeting) {
+            } else if let Err(error) = clear(self, &pending.meeting) {
                 tracing::warn!(
                     code = error.code(),
                     "will finish merge cleanup on the next write"
