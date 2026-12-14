@@ -1432,18 +1432,40 @@ mod tests {
             auto_name: None,
             ..strict()
         };
-        super::re_resolve_with_live(
-            &fx.lib,
-            &model,
-            Some(&thresholds),
-            &fx.config.live,
-            UiSpeakerNaming::Off,
-        )
-        .unwrap();
+        let recheck = || {
+            super::re_resolve_with_live(
+                &fx.lib,
+                &model,
+                Some(&thresholds),
+                &fx.config.live,
+                UiSpeakerNaming::Off,
+            )
+            .unwrap()
+        };
+        recheck();
         let second = second_voice(&fx, &id);
         assert_eq!(second.assignment, Assignment::Suggested);
         let before = samples();
         assert_eq!(before.len(), 2);
+        let sample = before
+            .iter()
+            .find(|p| p.source.meeting_id.as_ref() == Some(&id))
+            .unwrap();
+        let mut removal = ops::with_index(&fx.lib, |tx, idx| {
+            ops::record_review_edit(tx, idx, &model, |tx, _| {
+                ops::remove_voice_sample(tx, &person, &sample.id)
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap();
+        removal.replay(&fx.lib, false).unwrap();
+        assert_eq!(samples(), before);
+        removal.replay(&fx.lib, true).unwrap();
+        recheck();
+        assert_eq!(samples().len(), 1);
+        removal.replay(&fx.lib, false).unwrap();
+        assert_eq!(samples(), before);
         let mut merge = merge_captioned(&fx, &id, &model);
         assert!(
             fx.lib
@@ -1458,6 +1480,26 @@ mod tests {
         assert_eq!(samples(), before);
         merge.replay(&fx.lib, true).unwrap();
         assert_eq!(samples().len(), 1);
+        merge.replay(&fx.lib, false).unwrap();
+        removal.replay(&fx.lib, true).unwrap();
+        ops::with_index(&fx.lib, |tx, idx| {
+            ops::reject_suggestion(
+                tx,
+                idx,
+                &id,
+                second.id,
+                Some(person.as_str()),
+                &model,
+                Some(&thresholds),
+            )
+        })
+        .unwrap();
+        let rejected = fx.lib.load_voiceprints(&person).unwrap();
+        assert_eq!(
+            removal.replay(&fx.lib, false).unwrap_err().code(),
+            "identity_edit_changed"
+        );
+        assert_eq!(fx.lib.load_voiceprints(&person).unwrap(), rejected);
     }
 
     #[test]

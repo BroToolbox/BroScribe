@@ -202,22 +202,69 @@ fn requires_current_attribution(print: &Voiceprint) -> bool {
     }
 }
 
-fn speaker_sample_supported(meeting: &Meeting, print: &Voiceprint, person: &PersonId) -> bool {
+/// Reader agreement can outlive an automatic name. Remember the decisions
+/// behind a removed sample separately from a changing voice score or suggestion.
+#[derive(Clone, PartialEq)]
+struct ReaderOwner {
+    speaker: SpeakerId,
+    group: Option<SpeakerGroup>,
+    rejections: Vec<PersonId>,
+    dismissed: Option<DateTime<FixedOffset>>,
+    live_override: bool,
+    forget_revision: Option<String>,
+}
+
+impl ReaderOwner {
+    fn at_removal(meeting: &Meeting, person: &PersonId, print: &Voiceprint) -> Option<Self> {
+        let speaker = meeting.speakers.iter().find(|sp| {
+            sp.assignment != Assignment::Confirmed
+                && sp.named_person().is_none_or(|p| p == person)
+                && sample_of_speaker(print, meeting, sp.id, None)
+        })?;
+        Some(Self::of(meeting, speaker))
+    }
+
+    fn of(meeting: &Meeting, speaker: &Speaker) -> Self {
+        Self {
+            speaker: speaker.id,
+            group: group_of(meeting, speaker.id).cloned(),
+            rejections: effective_rejections(meeting, effective_speaker(meeting, speaker.id)),
+            dismissed: speaker.review_dismissed_at,
+            live_override: speaker.live_speaker_override,
+            forget_revision: meeting.speaker_forget_revisions.get(&speaker.id).cloned(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct SampleMeeting {
+    namespace: String,
+    removed_readers: BTreeMap<String, ReaderOwner>,
+}
+
+fn speaker_sample_supported(
+    meeting: &Meeting,
+    print: &Voiceprint,
+    person: &PersonId,
+    removed_reader: Option<&ReaderOwner>,
+) -> bool {
     meeting.speakers.iter().any(|sp| {
-        // Agreement across meetings promotes reader samples while leaving
-        // the speaker's name automatic. Both still have to own the same audio.
+        if !sample_of_speaker(print, meeting, sp.id, None) {
+            return false;
+        }
         let reader = matches!(
             print.source.kind,
             VoiceprintKind::Captions | VoiceprintKind::UiActivity
         );
-        if sp.named_person() != Some(person)
+        let unchanged_reader = sp.named_person().is_none()
+            && removed_reader.is_some_and(|owner| *owner == ReaderOwner::of(meeting, sp));
+        if (sp.named_person() != Some(person) && !unchanged_reader)
             || (!reader && sp.assignment != Assignment::Confirmed)
             || (print.source.kind == VoiceprintKind::LiveConfirmation
                 && sp
                     .live_promotion
                     .as_ref()
                     .is_none_or(|p| &p.person_id != person))
-            || !sample_of_speaker(print, meeting, sp.id, None)
         {
             return false;
         }
@@ -973,7 +1020,7 @@ impl ProfileChange {
                 // Reader samples cover only the intervals that agreed with
                 // the meeting app, not necessarily the whole centroid.
                 VoiceprintKind::Captions | VoiceprintKind::UiActivity => {
-                    speaker_sample_supported(restored, sample, &prints.person_id)
+                    speaker_sample_supported(restored, sample, &prints.person_id, None)
                 }
                 _ => false,
             };
@@ -1453,18 +1500,55 @@ impl ReviewCapture {
         {
             return Ok(None);
         }
-        let dependencies = people
-            .values()
-            .flat_map(|person| person.prints.values())
-            .flat_map(|change| change.before.iter().chain(&change.after))
-            .filter_map(|print| print.source.meeting_id.clone())
-            .filter(|id| !meetings.contains_key(id))
-            .collect::<BTreeSet<_>>();
+        // Profile-only edits need the source namespace even when they
+        // don't touch the meeting. Group removed reader samples by source
+        // so each meeting is loaded just once.
+        let mut dependencies = BTreeMap::<_, Vec<_>>::new();
+        for (person, profile) in &people {
+            for delta in profile.prints.values() {
+                for print in delta.before.iter().chain(&delta.after) {
+                    let Some(id) = print
+                        .source
+                        .meeting_id
+                        .as_ref()
+                        .filter(|id| !meetings.contains_key(id))
+                    else {
+                        continue;
+                    };
+                    let readers = dependencies.entry(id.clone()).or_default();
+                    if delta.after.is_none()
+                        && print.strength == Strength::Confirmed
+                        && matches!(
+                            print.source.kind,
+                            VoiceprintKind::Captions | VoiceprintKind::UiActivity
+                        )
+                        && print
+                            .removal_key(person)
+                            .is_some_and(|key| profile.removed_confirmations.contains_key(&key))
+                    {
+                        readers.push((person, print));
+                    }
+                }
+            }
+        }
         let mut sample_meetings = BTreeMap::new();
-        for id in dependencies {
+        for (id, readers) in dependencies {
             match lookup.load(&id) {
                 Ok(meeting) => {
-                    sample_meetings.insert(id, meeting.speaker_namespace);
+                    let removed_readers = readers
+                        .into_iter()
+                        .filter_map(|(person, print)| {
+                            let owner = ReaderOwner::at_removal(&meeting, person, print)?;
+                            Some((print.id.clone(), owner))
+                        })
+                        .collect();
+                    sample_meetings.insert(
+                        id,
+                        SampleMeeting {
+                            namespace: meeting.speaker_namespace,
+                            removed_readers,
+                        },
+                    );
                 }
                 Err(Error::NotFound(_)) => {}
                 Err(e) => return Err(e),
@@ -1587,7 +1671,7 @@ pub struct ReviewEdit {
     sidecars: BTreeMap<String, Change<LiveSidecar>>,
     exclusions: Option<Change<BTreeSet<PersonPair>>>,
     tombstones: BTreeMap<PersonId, Option<Vec<u8>>>,
-    sample_meetings: BTreeMap<MeetingId, String>,
+    sample_meetings: BTreeMap<MeetingId, SampleMeeting>,
     merge: Option<MergeFiles>,
     line_merge: bool,
     refresh_centroids: BTreeSet<SpeakerId>,
@@ -1738,9 +1822,9 @@ impl ReviewEdit {
             }
         }
         let lookup = lib.meeting_lookup()?;
-        for (id, namespace) in &self.sample_meetings {
+        for (id, saved) in &self.sample_meetings {
             let source = lookup.load(id).map_err(missing_as_changed)?;
-            if source.speaker_namespace != *namespace {
+            if source.speaker_namespace != saved.namespace {
                 return Err(changed());
             }
             // A profile-only edit has no meeting delta to validate. Moving a
@@ -1754,7 +1838,12 @@ impl ReviewEdit {
                             && requires_current_attribution(print)
                             && (!evidence.allows_voiceprint(&source, print, person)
                                 || (print.source.line.is_none()
-                                    && !speaker_sample_supported(&source, print, person)))
+                                    && !speaker_sample_supported(
+                                        &source,
+                                        print,
+                                        person,
+                                        saved.removed_readers.get(&print.id),
+                                    )))
                         {
                             return Err(changed());
                         }
