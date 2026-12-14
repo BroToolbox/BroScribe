@@ -381,8 +381,8 @@ impl SetupAssistant {
                         .outline()
                         .label("Cancel")
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.cancel_capture(cx);
                             this.discard_recordings(cx);
+                            this.cancel_capture(cx);
                             cx.notify();
                         })),
                 ));
@@ -414,12 +414,16 @@ impl SetupAssistant {
                             .label("Cancel")
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.discard_recordings(cx);
+                                this.sync_passage_language_from_config(cx);
                                 cx.notify();
                             })),
                     ))
                     .child(kit::focus_target(
                         Button::new("voice-check-restart")
-                            .disabled(!self.models_ready(CapturePurpose::Passage, cx))
+                            .disabled(
+                                !self.models_ready(CapturePurpose::Passage, cx)
+                                    || !matches!(self.passage, Some(Ok(_))),
+                            )
                             .label("Record again")
                             .on_click(
                                 cx.listener(|this, _: &ClickEvent, _, cx| this.start_reading(cx)),

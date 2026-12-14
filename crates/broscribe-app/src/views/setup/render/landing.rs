@@ -35,7 +35,7 @@ impl SetupAssistant {
         use gpui::assets::IconName;
 
         let plan = [
-            "The language you speak and the model that transcribes it.",
+            "The languages you speak and the model that transcribes them.",
             "The permissions BroScribe needs to record.",
             "Read a short passage so BroScribe knows which voice is you.",
             "A short test recording.",

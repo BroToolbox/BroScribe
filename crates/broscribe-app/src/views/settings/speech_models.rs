@@ -143,6 +143,34 @@ pub(super) fn compact_five_bar_visual(label: &str, value: u8, cx: &App) -> Div {
         )
 }
 
+/// Localized "For your language" / "For your languages" heading label.
+pub(super) fn for_your_languages_label(count: usize, cx: &App) -> &'static str {
+    let key = if count == 1 {
+        Key::SpeechModelsForYourLanguage
+    } else {
+        Key::SpeechModelsForYourLanguages
+    };
+    i18n::t(key, cx)
+}
+
+/// Localized average fit-score text (`N.N of 5`) and semantic theme color.
+pub(super) fn fit_score_display(
+    score: f32,
+    locale: i18n::Locale,
+    cx: &App,
+) -> (String, gpui::Hsla) {
+    let formatted = format_score_in(locale, score);
+    let text = i18n::fmt(Key::SpeechModelsScoreOfFive, &[("score", &formatted)], cx);
+    let color = if score >= 4.0 {
+        cx.theme().success
+    } else if score >= 2.5 {
+        cx.theme().foreground
+    } else {
+        cx.theme().warning
+    };
+    (text, color)
+}
+
 /// Localized badge text and tone for one language on a speech model row.
 pub(super) fn language_score_badge_parts(
     row: &ModelRow,
@@ -1173,11 +1201,6 @@ impl SettingsView {
         // Per-language fit row (rendered whenever langs is non-empty, even if all unmeasured)
         let dedup_langs = crate::model_catalog::dedup_normalized_langs(langs);
         let lang_fit_row = (!dedup_langs.is_empty()).then(|| {
-            let for_key = if dedup_langs.len() == 1 {
-                Key::SpeechModelsForYourLanguage
-            } else {
-                Key::SpeechModelsForYourLanguages
-            };
             let mut fit_row = div()
                 .w_full()
                 .min_w_0()
@@ -1190,20 +1213,11 @@ impl SettingsView {
                 .gap_2()
                 .child(muted(
                     format!("speech-card-{key}-for-lang"),
-                    i18n::t(for_key, cx),
+                    for_your_languages_label(dedup_langs.len(), cx),
                     cx,
                 ));
             if let Some(score) = avg_fit {
-                let formatted = format_score_in(locale, score);
-                let score_text =
-                    i18n::fmt(Key::SpeechModelsScoreOfFive, &[("score", &formatted)], cx);
-                let color = if score >= 4.0 {
-                    cx.theme().success
-                } else if score >= 2.5 {
-                    cx.theme().foreground
-                } else {
-                    cx.theme().warning
-                };
+                let (score_text, color) = fit_score_display(score, locale, cx);
                 fit_row = fit_row.child(
                     text_line(format!("speech-card-{key}-score"), Role::Label, score_text)
                         .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -2545,7 +2559,7 @@ mod tests {
         with_metrics.accuracy = Some(4);
         with_metrics.speed = Some(5);
         with_metrics.runtime_label = Some("ONNX · int8".into());
-        with_metrics.language_scores = [("pt".into(), 5)].into_iter().collect();
+        with_metrics.language_scores = [("pt".into(), 5), ("ja".into(), 4)].into_iter().collect();
 
         let mut custom_no_metrics = sample_asr_row("custom-asr", "Custom ASR");
         custom_no_metrics.accuracy = None;
@@ -2554,13 +2568,20 @@ mod tests {
         custom_no_metrics.runtime = String::new();
         custom_no_metrics.language_scores.clear();
 
+        let mut low_fit = sample_asr_row("low-fit", "Low Fit ASR");
+        low_fit.accuracy = Some(3);
+        low_fit.speed = Some(4);
+        low_fit.language_scores = [("pt".into(), 1), ("ja".into(), 0)].into_iter().collect();
+
         let list = ModelsList {
-            rows: vec![with_metrics, custom_no_metrics],
+            rows: vec![with_metrics, low_fit, custom_no_metrics],
             ..ModelsList::default()
         };
 
         struct ProbeView {
             list: ModelsList,
+            languages: Vec<String>,
+            picked: Option<String>,
         }
         impl Render for ProbeView {
             fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2568,29 +2589,123 @@ mod tests {
                     "setup-probe-choices",
                     &self.list,
                     "parakeet",
-                    Some("pt-BR"),
+                    &self.languages,
                     false,
                     cx,
-                    |_, _, _| {},
+                    |this, id, cx| {
+                        this.picked = Some(id);
+                        cx.notify();
+                    },
                 )
             }
         }
 
         cx.update(gpui::init);
-        let (_, vcx) = cx.add_window_view(|_, _| ProbeView { list });
+        let (view, vcx) = cx.add_window_view(|_, _| ProbeView {
+            list,
+            languages: vec!["pt-BR".into(), "pt-PT".into(), "ja".into()],
+            picked: None,
+        });
         vcx.update(|window, cx| {
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
             let parakeet = &tree.nodes[tree.find("speech-model-parakeet")];
-            assert!(parakeet.name.contains("Recommended"), "{}", parakeet.name);
+            assert!(parakeet.name.contains("Best for you"), "{}", parakeet.name);
             assert!(parakeet.name.contains("ONNX · int8"), "{}", parakeet.name);
             assert!(parakeet.name.contains("Accuracy 4/5"), "{}", parakeet.name);
             assert!(parakeet.name.contains("Speed 5/5"), "{}", parakeet.name);
+            assert!(
+                parakeet.name.contains("For your languages 4.5 of 5"),
+                "{}",
+                parakeet.name
+            );
             assert!(parakeet.name.contains("PT 5/5"), "{}", parakeet.name);
+            assert!(parakeet.name.contains("JA 4/5"), "{}", parakeet.name);
+            assert_eq!(
+                parakeet.name.matches("PT 5/5").count(),
+                1,
+                "regional variants must collapse to one PT badge: {}",
+                parakeet.name
+            );
 
             let custom = &tree.nodes[tree.find("speech-model-custom-asr")];
             assert!(!custom.name.contains("Accuracy"), "{}", custom.name);
             assert!(!custom.name.contains("Speed"), "{}", custom.name);
+            assert!(
+                custom.name.contains("For your languages"),
+                "{}",
+                custom.name
+            );
             assert!(custom.name.contains("PT unmeasured"), "{}", custom.name);
+            assert!(custom.name.contains("JA unmeasured"), "{}", custom.name);
+
+            let low = &tree.nodes[tree.find("speech-model-low-fit")];
+            assert!(
+                low.name.contains("For your languages 0.5 of 5"),
+                "{}",
+                low.name
+            );
+            assert!(low.name.contains("JA not supported"), "{}", low.name);
+            let low_snap = gpui::base::test_support::snapshots(window)
+                .into_iter()
+                .find(|n| {
+                    n.path()
+                        .last()
+                        .is_some_and(|p| p.to_string() == "speech-model-low-fit")
+                })
+                .expect("speech-model-low-fit radio snapshot");
+            assert_ne!(
+                low_snap.disabled(),
+                Some(true),
+                "dimmed < 2.0 option must stay selectable"
+            );
+        });
+        let low_bounds = vcx.update(|window, _| {
+            gpui::base::test_support::snapshots(window)
+                .into_iter()
+                .find(|n| {
+                    n.path()
+                        .last()
+                        .is_some_and(|p| p.to_string() == "speech-model-low-fit")
+                })
+                .unwrap()
+                .bounds()
+        });
+        vcx.simulate_click(low_bounds.center(), Default::default());
+        vcx.run_until_parked();
+        assert_eq!(
+            view.read_with(vcx, |v, _| v.picked.clone()).as_deref(),
+            Some("low-fit")
+        );
+
+        // Adding enough custom ASR models to reach 6+ options must keep rich
+        // radio cards instead of degrading to ChoiceGroup's plain dropdown picker.
+        view.update(vcx, |v, cx| {
+            let template = v.list.rows[0].clone();
+            for extra in 1..=3 {
+                let mut row = template.clone();
+                row.id = format!("extra-asr-{extra}");
+                row.display_name = Some(format!("Extra ASR {extra}"));
+                row.languages = vec!["en".into()];
+                row.language_scores = BTreeMap::from([("en".into(), 3)]);
+                row.accuracy = None;
+                row.speed = None;
+                row.state = "not_installed".into();
+                v.list.rows.push(row);
+            }
+            cx.notify();
+        });
+        vcx.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            let parakeet = &tree.nodes[tree.find("speech-model-parakeet")];
+            assert_eq!(parakeet.role, "RadioButton");
+            assert!(parakeet.name.contains("Best for you"), "{}", parakeet.name);
+            let extra3 = &tree.nodes[tree.find("speech-model-extra-asr-3")];
+            assert_eq!(extra3.role, "RadioButton");
+            assert!(
+                extra3.name.contains("PT not supported"),
+                "6th ASR model must retain per-language score details: {}",
+                extra3.name
+            );
         });
     }
 

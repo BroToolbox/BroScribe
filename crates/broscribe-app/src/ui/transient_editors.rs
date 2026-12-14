@@ -142,7 +142,7 @@ const SURFACES: &[Surface] = &[
     ("views/settings/speaker_naming.rs", "new", Field, 3, In("Custom speaker naming")),
     ("views/settings/uninstall.rs", "open_uninstall", AlertDialog, 1, Component),
     ("views/setup/render/chrome.rs", "all_steps", Menu, 1, Component),
-    ("views/setup/mod.rs", "new", Field, 5, In("Setup Assistant")),
+    ("views/setup/mod.rs", "new", Field, 4, In("Setup Assistant")),
     ("views/settings/templates.rs", "confirm_template_change", Confirm, 1, SharedConfirmation),
     ("views/settings/templates.rs", "mount_editor", Dialog, 1, Component),
     ("views/settings/templates.rs", "open_editor", Field, 4, In("template editor dialog")),
