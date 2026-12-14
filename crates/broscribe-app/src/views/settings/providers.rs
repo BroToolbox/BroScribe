@@ -331,6 +331,16 @@ impl ProvidersView {
         self.rows.iter().filter(move |r| scope.includes(r))
     }
 
+    /// Whether the provider list has finished loading at least once.
+    pub fn is_loaded(&self) -> bool {
+        self.loaded
+    }
+
+    /// Whether the last provider listing failed.
+    pub fn has_error(&self) -> bool {
+        self.error.is_some()
+    }
+
     /// The provider whose consent text is open, if any.
     pub fn pending_consent(&self) -> Option<&str> {
         self.consent_for.as_deref()

@@ -1058,5 +1058,9 @@
   "speech_models.orphan_delete_caveat": "Deletes leftover files from a removed or retired model. This cannot be redownloaded from BroScribe.",
   "speech_models.orphan_delete_accept": "Delete folder",
   "speech_models.disk_usage": "Models use {size} on this computer.",
-  "speech_models.disk_usage_at_least": "Models use at least {size} on this computer (some folder sizes unavailable)."
+  "speech_models.disk_usage_at_least": "Models use at least {size} on this computer (some folder sizes unavailable).",
+  "speech_models.pull_failed_hidden": "Couldn’t download {model}: {error}",
+  "speech_models.cancel_download_model": "Cancel download of {model}",
+  "speech_models.search_off_action_aria": "Turn off search by meaning",
+  "speech_models.search_checking_note": "Checking search provider…"
 }

@@ -1416,6 +1416,7 @@ impl SettingsView {
             speech_models::SpeechCardFocusKind::Delete => "delete",
             speech_models::SpeechCardFocusKind::OrphanDelete => "orphan-remove",
             speech_models::SpeechCardFocusKind::Test5s => "test-5s",
+            speech_models::SpeechCardFocusKind::FilterAll => "filter-all",
             speech_models::SpeechCardFocusKind::FilterRecommended => "filter-recommended",
             speech_models::SpeechCardFocusKind::SearchOff => "search-off",
         };
@@ -1620,11 +1621,13 @@ impl SettingsView {
             .gap_y_1()
             .py_1()
             .child(identity)
-            .child(state.child(muted(
-                format!("model-{role}-{}-size", r.id),
-                bytes(r.bytes),
-                cx,
-            )))
+            .child(state.when(!r.is_built_in, |state| {
+                state.child(muted(
+                    format!("model-{role}-{}-size", r.id),
+                    bytes(r.bytes),
+                    cx,
+                ))
+            }))
             .child(actions);
         kit::stack()
             .w_full()

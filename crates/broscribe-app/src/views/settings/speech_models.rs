@@ -25,6 +25,7 @@ pub(super) enum SpeechCardFocusKind {
     Delete,
     OrphanDelete,
     Test5s,
+    FilterAll,
     FilterRecommended,
     SearchOff,
 }
@@ -620,9 +621,11 @@ impl SettingsView {
             cx,
         );
 
+        let all_focus = self.speech_card_focus(ROLE_ASR, SpeechCardFocusKind::FilterAll, cx);
         let all_btn = Button::new("settings-speech-filter-all")
             .small()
             .label(i18n::t(Key::SpeechModelsFilterAll, cx))
+            .track_focus(&all_focus)
             .map(|b| {
                 if active_filter == SpeechModelFilter::All {
                     b.outline()
@@ -705,55 +708,64 @@ impl SettingsView {
         pulls: &BTreeMap<String, PullState>,
         removal: Option<&(String, (StatusKind, String))>,
         cx: &App,
-    ) -> Option<AnyElement> {
-        for (id, state) in pulls {
-            let is_asr = list
-                .rows
-                .iter()
-                .any(|r| r.id == *id && r.has_role(ROLE_ASR));
-            if !is_asr || visible_ids.contains(&id.as_str()) {
-                continue;
-            }
-            match state {
-                PullState::Failed(msg) => {
-                    return Some(
-                        kit::status_line(
-                            "settings-speech-hidden-feedback",
-                            StatusKind::Failed,
-                            msg.clone(),
-                            cx,
-                        )
-                        .into_any_element(),
-                    );
-                }
-                PullState::Cancelled => {
-                    let name = list.model_name(id);
-                    return Some(
-                        kit::status_line(
-                            "settings-speech-hidden-feedback",
-                            StatusKind::Info,
-                            i18n::fmt(Key::SpeechModelsPullCancelled, &[("model", &name)], cx),
-                            cx,
-                        )
-                        .into_any_element(),
-                    );
-                }
-                _ => {}
-            }
-        }
+    ) -> Vec<AnyElement> {
+        let mut items = Vec::new();
         if let Some((removed_id, (kind, msg))) = removal {
             let is_asr = list
                 .rows
                 .iter()
                 .any(|r| r.id == *removed_id && r.has_role(ROLE_ASR));
             if is_asr && !visible_ids.contains(&removed_id.as_str()) {
-                return Some(
-                    kit::status_line("settings-speech-hidden-feedback", *kind, msg.clone(), cx)
+                items.push(
+                    kit::status_line("settings-speech-hidden-removal", *kind, msg.clone(), cx)
                         .into_any_element(),
                 );
             }
         }
-        None
+        // Standalone pull failures/cancellations hidden by the active filter
+        // (batch failures are already reported by the batch status banner).
+        if self.models.batch.is_none() {
+            for (id, state) in pulls {
+                let is_asr = list
+                    .rows
+                    .iter()
+                    .any(|r| r.id == *id && r.has_role(ROLE_ASR));
+                if !is_asr || visible_ids.contains(&id.as_str()) {
+                    continue;
+                }
+                let name = list.model_name(id);
+                match state {
+                    PullState::Failed(msg) => {
+                        items.push(
+                            kit::status_line(
+                                format!("settings-speech-hidden-feedback-{id}"),
+                                StatusKind::Failed,
+                                i18n::fmt(
+                                    Key::SpeechModelsPullFailedHidden,
+                                    &[("model", &name), ("error", msg)],
+                                    cx,
+                                ),
+                                cx,
+                            )
+                            .into_any_element(),
+                        );
+                    }
+                    PullState::Cancelled => {
+                        items.push(
+                            kit::status_line(
+                                format!("settings-speech-hidden-feedback-{id}"),
+                                StatusKind::Info,
+                                i18n::fmt(Key::SpeechModelsPullCancelled, &[("model", &name)], cx),
+                                cx,
+                            )
+                            .into_any_element(),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+        items
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -880,6 +892,11 @@ impl SettingsView {
                             .small()
                             .ghost()
                             .label(i18n::t(Key::CommonCancel, cx))
+                            .accessibility_label(i18n::fmt(
+                                Key::SpeechModelsCancelDownloadModel,
+                                &[("model", &name)],
+                                cx,
+                            ))
                             .on_click(
                                 cx.listener(move |this, _, _, cx| this.cancel_pull(&id_cancel, cx)),
                             ),
@@ -964,7 +981,7 @@ impl SettingsView {
             if !row.is_built_in && row.has_model_files && row.active_for.is_empty() {
                 let id_del = row.id.clone();
                 let opener = self.speech_card_focus(&row.id, SpeechCardFocusKind::Delete, cx);
-                let fallback = self.models_reveal_focus.clone();
+                let fallback = self.speech_card_focus(ROLE_ASR, SpeechCardFocusKind::FilterAll, cx);
                 actions = actions.child(
                     Button::new(format!("speech-card-{key}-delete"))
                         .small()
@@ -1275,9 +1292,17 @@ impl SettingsView {
         let active = self.state.read(cx).config().profile.text_embedding.clone();
         let is_off = is_text_embedding_off(&active);
         let is_local = local_rows.iter().any(|r| r.id == active);
-        let is_valid_remote =
-            !is_off && !is_local && self.has_valid_remote_search_provider(local_rows, &active, cx);
-        let is_unresolved = !is_off && !is_local && !is_valid_remote;
+        let (providers_loaded, providers_failed) = {
+            let providers = self.search_providers.read(cx);
+            (providers.is_loaded(), providers.has_error())
+        };
+        let is_checking_remote = !is_off && !is_local && !providers_loaded;
+        let is_valid_remote = !is_off
+            && !is_local
+            && providers_loaded
+            && self.has_valid_remote_search_provider(local_rows, &active, cx);
+        let is_unresolved =
+            !is_off && !is_local && providers_loaded && !is_valid_remote && !providers_failed;
         let busy_reason = i18n::t(Key::SpeechModelsBusyWait, cx);
 
         let off_row = div()
@@ -1339,9 +1364,8 @@ impl SettingsView {
                             Button::new("model-text_embedding-off-action")
                                 .small()
                                 .label(i18n::t(Key::SpeechModelsUse, cx))
-                                .accessibility_label(i18n::fmt(
-                                    Key::SpeechModelsUseModel,
-                                    &[("model", i18n::t(Key::SpeechModelsSearchOff, cx))],
+                                .accessibility_label(i18n::t(
+                                    Key::SpeechModelsSearchOffActionAria,
                                     cx,
                                 ))
                                 .track_focus(&off_focus)
@@ -1367,6 +1391,14 @@ impl SettingsView {
             .min_w_0()
             .gap_1()
             .child(kit::focus_target(off_row))
+            .when(is_checking_remote, |col| {
+                col.child(kit::status_line(
+                    "settings-helper-search-checking",
+                    StatusKind::Pending,
+                    i18n::t(Key::SpeechModelsSearchCheckingNote, cx),
+                    cx,
+                ))
+            })
             .when(is_valid_remote, |col| {
                 col.child(muted(
                     "settings-helper-search-remote",
@@ -1536,11 +1568,8 @@ impl SettingsView {
         } else {
             i18n::fmt(Key::SpeechModelsDiskUsage, &[("size", &size_str)], cx)
         };
-        let reveal_path = list
-            .models_dir
-            .clone()
-            .filter(|p| p.exists())
-            .unwrap_or_else(|| self.state.read(cx).paths().data_dir.clone());
+        let models_dir = list.models_dir.clone();
+        let data_dir = self.state.read(cx).paths().data_dir.clone();
         let reveal_label = i18n::reveal_label(NativePlatform::host_platform(), cx);
 
         div()
@@ -1560,7 +1589,12 @@ impl SettingsView {
                     .label(reveal_label)
                     .track_focus(&self.models_reveal_focus)
                     .on_click(move |_, _, cx| {
-                        cx.reveal_path(&reveal_path);
+                        let path = models_dir
+                            .as_ref()
+                            .filter(|p| p.exists())
+                            .cloned()
+                            .unwrap_or_else(|| data_dir.clone());
+                        cx.reveal_path(&path);
                     }),
             )
     }
@@ -1733,6 +1767,9 @@ mod tests {
                     "transcript": "synthetic five second sample",
                     "transcribe_ms": 620
                 }));
+            }
+            if full.contains("providers list") {
+                return Ok(serde_json::json!({"providers": []}));
             }
             if full.contains("models list") {
                 return Ok(list_for_cli.clone());
@@ -1943,8 +1980,9 @@ mod tests {
             });
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
             assert!(tree.all("speech-card-balanced-name").is_empty());
-            let (role, msg) = tree.read(tree.find("settings-speech-hidden-feedback"));
+            let (role, msg) = tree.read(tree.find("settings-speech-hidden-feedback-balanced"));
             assert_eq!(role, "Alert");
+            assert!(msg.contains("Balanced"), "{msg}");
             assert!(msg.contains("Network unreachable."), "{msg}");
         });
     }
@@ -2024,6 +2062,9 @@ mod tests {
                 std::fs::write(&log_for_cli, &full).unwrap();
                 return Ok(serde_json::json!({"removed": true}));
             }
+            if full.contains("providers list") {
+                return Ok(serde_json::json!({"providers": []}));
+            }
             if full.contains("models list") {
                 return Ok(if log_for_cli.exists() {
                     after_c.clone()
@@ -2054,11 +2095,12 @@ mod tests {
 
         vcx.update(|window, cx| {
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
-            // Built-in WebRTC VAD: shows "Built in" + Use action, never Delete.
+            // Built-in WebRTC VAD: shows "Built in" + Use action, never Delete or "0 B".
             assert_eq!(
                 tree.read(tree.find("model-vad-webrtc-vad-state")).1,
                 "Built in"
             );
+            assert!(tree.all("model-vad-webrtc-vad-size").is_empty());
             assert!(!tree.all("model-vad-webrtc-vad-action").is_empty());
             assert!(tree.all("model-vad-webrtc-vad-remove").is_empty());
             // Live role is read-only (installed -> no Use action button).
@@ -2111,6 +2153,337 @@ mod tests {
             let (_, feedback) = tree.read(tree.find("settings-orphaned-removal-result"));
             assert!(feedback.contains("retired-whisper-base"), "{feedback}");
             assert!(!feedback.contains("Unnamed model"), "{feedback}");
+            // Post-deletion focus returns to the surviving reveal button.
+            assert!(
+                gpui::base::test_support::snapshots(window)
+                    .into_iter()
+                    .any(|node| {
+                        node.path()
+                            .last()
+                            .is_some_and(|part| part.to_string() == "settings-models-reveal")
+                            && node.focused() == Some(true)
+                    }),
+                "orphan deletion must restore focus to settings-models-reveal"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn p5_4_remote_search_provider_loads_on_transcription_and_shows_active_note(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let listing = serde_json::json!({
+            "models": [{
+                "id": "multilingual-e5-small",
+                "display_name": "Multilingual E5",
+                "roles": ["text_embedding"],
+                "runtime": "rten",
+                "bytes": 118_000_000,
+                "state": "missing",
+                "license": "MIT",
+                "license_verified": true
+            }]
+        });
+        let list_c = listing.clone();
+        let cli = TestCli::fake(move |req, _| {
+            let full = req.full_joined();
+            if full.contains("providers list") {
+                return Ok(serde_json::json!({
+                    "providers": [{
+                        "id": "openai",
+                        "name": "OpenAI",
+                        "purpose": "text_embedding",
+                        "runtime": "openai-compatible-http",
+                        "enabled": true,
+                        "consented": true,
+                        "has_key": true
+                    }]
+                }));
+            }
+            if full.contains("models list") {
+                return Ok(list_c.clone());
+            }
+            Ok(serde_json::json!({}))
+        });
+
+        let mut cfg = Config::default();
+        cfg.profile.text_embedding = "openai".into();
+        let prov = broscribe_core::config::ProviderConfig {
+            enabled: true,
+            consented_at: Some(broscribe_core::schema::now()),
+            base_url: Some("https://api.example.test/v1".into()),
+            model: Some("text-embedding-3-small".into()),
+        };
+        cfg.providers.insert("openai".into(), prov);
+
+        let (_, view, vcx) = settings_root_window_with(cx, dir.path(), cfg, cli);
+        vcx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.set_page(SettingsPage::Transcription, window, cx);
+                this.models.advanced = true;
+                let list = parse_models_list(&listing);
+                this.state
+                    .read(cx)
+                    .model_catalog()
+                    .clone()
+                    .update(cx, |c, cx| c.set_list_for_tests(list, cx));
+            });
+        });
+        vcx.run_until_parked();
+        draw_twice(vcx);
+
+        vcx.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert!(
+                !tree.all("settings-helper-search-remote").is_empty(),
+                "valid configured remote search provider must show remote-active note on Transcription"
+            );
+            assert!(
+                tree.all("settings-helper-search-unavailable").is_empty(),
+                "valid remote search provider must NOT be classified as unavailable"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn p5_4_card_cancel_unverified_use_delete_gating_and_focus_restoration(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let remove_log = dir.path().join("remove.log");
+        let remove_log_c = remove_log.clone();
+        let listing = serde_json::json!({
+            "models": [
+                {
+                    "id": "active-asr",
+                    "display_name": "Active ASR",
+                    "roles": ["asr"],
+                    "runtime": "onnx",
+                    "bytes": 400_000_000,
+                    "disk_bytes": 400_000_000,
+                    "state": "installed",
+                    "active_for": ["asr"],
+                    "has_model_files": true,
+                    "license": "MIT",
+                    "license_verified": true
+                },
+                {
+                    "id": "inactive-removable",
+                    "display_name": "Inactive Removable",
+                    "roles": ["asr"],
+                    "runtime": "whisper",
+                    "bytes": 300_000_000,
+                    "disk_bytes": 300_000_000,
+                    "state": "installed",
+                    "has_model_files": true,
+                    "license": "Custom-Unverified",
+                    "license_verified": false
+                },
+                {
+                    "id": "pulling-asr",
+                    "display_name": "Pulling ASR",
+                    "roles": ["asr"],
+                    "runtime": "whisper",
+                    "bytes": 500_000_000,
+                    "state": "missing",
+                    "has_model_files": false,
+                    "license": "MIT",
+                    "license_verified": true
+                }
+            ]
+        });
+        let after_removed = {
+            let mut v = listing.clone();
+            v["models"][1]["state"] = serde_json::json!("missing");
+            v["models"][1]["has_model_files"] = serde_json::json!(false);
+            v
+        };
+        let list_c = listing.clone();
+        let after_c = after_removed.clone();
+        let cli = TestCli::fake(move |req, _| {
+            let full = req.full_joined();
+            if full.contains("models remove") {
+                std::fs::write(&remove_log_c, &full).unwrap();
+                return Ok(serde_json::json!({"removed": true}));
+            }
+            if full.contains("models list") {
+                return Ok(if remove_log_c.exists() {
+                    after_c.clone()
+                } else {
+                    list_c.clone()
+                });
+            }
+            Ok(serde_json::json!({}))
+        });
+
+        let mut cfg = Config::default();
+        cfg.profile.asr = "active-asr".into();
+        let (_, view, vcx) = settings_root_window_with(cx, dir.path(), cfg, cli);
+        vcx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.set_page(SettingsPage::Transcription, window, cx);
+                let list = parse_models_list(&listing);
+                this.state
+                    .read(cx)
+                    .model_catalog()
+                    .clone()
+                    .update(cx, |c, cx| c.set_list_for_tests(list, cx));
+            });
+        });
+        vcx.run_until_parked();
+        draw_twice(vcx);
+
+        // Delete button shown ONLY for inactive model with files on disk (not active-asr, not missing pulling-asr).
+        vcx.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert!(tree.all("speech-card-active-asr-delete").is_empty());
+            assert!(tree.all("speech-card-pulling-asr-delete").is_empty());
+            assert!(!tree.all("speech-card-inactive-removable-delete").is_empty());
+        });
+
+        // Running pull on visible card keeps Cancel enabled, suppresses duplicate top progress, and Cancelling renders pending status.
+        vcx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.state
+                    .read(cx)
+                    .model_catalog()
+                    .clone()
+                    .update(cx, |c, cx| {
+                        c.pulls_mut_for_tests()
+                            .insert("pulling-asr".into(), PullState::Running(Some(42)));
+                        cx.notify();
+                    });
+            });
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            let cancel_idx = tree.find("speech-card-pulling-asr-cancel");
+            assert!(tree.nodes[cancel_idx].name.contains("Pulling ASR"));
+            assert!(
+                tree.all("transcription-download-progress").is_empty(),
+                "visible speech card must not duplicate progress bar in top status block"
+            );
+        });
+        vcx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.state
+                    .read(cx)
+                    .model_catalog()
+                    .clone()
+                    .update(cx, |c, cx| {
+                        c.pulls_mut_for_tests()
+                            .insert("pulling-asr".into(), PullState::Cancelling);
+                        cx.notify();
+                    });
+            });
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert!(!tree.all("speech-card-pulling-asr-cancelling").is_empty());
+            assert!(tree.all("speech-card-pulling-asr-cancel").is_empty());
+        });
+
+        // Clear pull so card actions are enabled; Use on unverified-license model opens confirmation dialog.
+        vcx.update(|_, cx| {
+            view.update(cx, |this, cx| {
+                this.state
+                    .read(cx)
+                    .model_catalog()
+                    .clone()
+                    .update(cx, |c, cx| {
+                        c.pulls_mut_for_tests().clear();
+                        cx.notify();
+                    });
+            });
+        });
+        draw_twice(vcx);
+        click_button(vcx, "speech-card-inactive-removable-use");
+        vcx.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert!(
+                tree.nodes
+                    .iter()
+                    .any(|n| { n.role == "AlertDialog" && n.name.contains("unverified licence") }),
+                "unverified-license Use must open confirmation dialog"
+            );
+        });
+        vcx.simulate_keystrokes("escape");
+        draw_twice(vcx);
+
+        // Confirming card Delete removes the model and restores focus to settings-speech-filter-all (with All models collapsed!).
+        click_button(vcx, "speech-card-inactive-removable-delete");
+        click_button(vcx, "remove-model-accept");
+        vcx.run_until_parked();
+        draw_twice(vcx);
+        assert!(
+            std::fs::read_to_string(&remove_log)
+                .unwrap()
+                .contains("models remove --yes -- inactive-removable")
+        );
+        vcx.update(|window, _| {
+            assert!(
+                gpui::base::test_support::snapshots(window)
+                    .into_iter()
+                    .any(|node| {
+                        node.path()
+                            .last()
+                            .is_some_and(|part| part.to_string() == "settings-speech-filter-all")
+                            && node.focused() == Some(true)
+                    }),
+                "speech card deletion must restore focus to surviving settings-speech-filter-all"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn p5_4_setup_speech_model_choices_expose_visual_and_spoken_metrics(cx: &mut TestAppContext) {
+        let mut with_metrics = sample_asr_row("parakeet", "Parakeet TDT");
+        with_metrics.accuracy = Some(4);
+        with_metrics.speed = Some(5);
+        with_metrics.runtime_label = Some("ONNX · int8".into());
+        with_metrics.language_scores = [("pt".into(), 5)].into_iter().collect();
+
+        let mut custom_no_metrics = sample_asr_row("custom-asr", "Custom ASR");
+        custom_no_metrics.accuracy = None;
+        custom_no_metrics.speed = None;
+        custom_no_metrics.runtime_label = None;
+        custom_no_metrics.runtime = String::new();
+        custom_no_metrics.language_scores.clear();
+
+        let list = ModelsList {
+            rows: vec![with_metrics, custom_no_metrics],
+            ..ModelsList::default()
+        };
+
+        struct ProbeView {
+            list: ModelsList,
+        }
+        impl Render for ProbeView {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                crate::views::settings::speech_model_choices(
+                    "setup-probe-choices",
+                    &self.list,
+                    "parakeet",
+                    Some("pt-BR"),
+                    false,
+                    cx,
+                    |_, _, _| {},
+                )
+            }
+        }
+
+        cx.update(gpui::init);
+        let (_, vcx) = cx.add_window_view(|_, _| ProbeView { list });
+        vcx.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            let parakeet = &tree.nodes[tree.find("speech-model-parakeet")];
+            assert!(parakeet.name.contains("Recommended"), "{}", parakeet.name);
+            assert!(parakeet.name.contains("ONNX · int8"), "{}", parakeet.name);
+            assert!(parakeet.name.contains("Accuracy 4/5"), "{}", parakeet.name);
+            assert!(parakeet.name.contains("Speed 5/5"), "{}", parakeet.name);
+            assert!(parakeet.name.contains("PT 5/5"), "{}", parakeet.name);
+
+            let custom = &tree.nodes[tree.find("speech-model-custom-asr")];
+            assert!(!custom.name.contains("Accuracy"), "{}", custom.name);
+            assert!(!custom.name.contains("Speed"), "{}", custom.name);
+            assert!(custom.name.contains("PT unmeasured"), "{}", custom.name);
         });
     }
 }

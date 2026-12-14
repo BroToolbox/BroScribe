@@ -902,5 +902,9 @@
   "speech_models.orphan_delete_caveat": "Apaga os arquivos restantes de um modelo removido ou aposentado. Não será possível baixá-lo novamente pelo BroScribe.",
   "speech_models.orphan_delete_accept": "Apagar pasta",
   "speech_models.disk_usage": "Os modelos ocupam {size} neste computador.",
-  "speech_models.disk_usage_at_least": "Os modelos ocupam pelo menos {size} neste computador (alguns tamanhos estão indisponíveis)."
+  "speech_models.disk_usage_at_least": "Os modelos ocupam pelo menos {size} neste computador (alguns tamanhos estão indisponíveis).",
+  "speech_models.pull_failed_hidden": "Não foi possível baixar {model}: {error}",
+  "speech_models.cancel_download_model": "Cancelar download de {model}",
+  "speech_models.search_off_action_aria": "Desligar busca por significado",
+  "speech_models.search_checking_note": "Verificando provedor de busca…"
 }
