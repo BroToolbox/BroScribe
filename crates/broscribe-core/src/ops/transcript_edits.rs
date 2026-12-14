@@ -860,6 +860,9 @@ pub struct SpeakerCentroidsInput {
     pub model: String,
     pub speaker_namespace: String,
     pub speakers: Vec<SpeakerId>,
+    /// Covers speakers that were unnamed both at enqueue and after a forget.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub speaker_forget_revisions: BTreeMap<SpeakerId, String>,
     /// Per-speaker `(person_id, forget_fence)` captured for speakers that were
     /// already named when the job was queued, so `forget-voice` / `forget-person`
     /// running meanwhile blocks rebuilding a forgotten centroid.
@@ -1555,6 +1558,7 @@ pub fn split_transcript_line(
                 model: model.to_owned(),
                 speaker_namespace: meeting.speaker_namespace.clone(),
                 speakers: speakers_to_reembed.into_iter().collect(),
+                speaker_forget_revisions: meeting.speaker_forget_revisions.clone(),
                 forget_fences,
                 person_forget_fences: live_identity::forget_fences(&lib)?,
                 reconfirm_speakers: deferred_reconfirm,
@@ -2574,6 +2578,7 @@ pub fn merge_transcript_lines(
                 model: model.to_owned(),
                 speaker_namespace: meeting.speaker_namespace.clone(),
                 speakers: speakers_to_reembed.into_iter().collect(),
+                speaker_forget_revisions: meeting.speaker_forget_revisions.clone(),
                 forget_fences,
                 person_forget_fences: live_identity::forget_fences(&lib)?,
                 reconfirm_speakers: deferred_reconfirm,

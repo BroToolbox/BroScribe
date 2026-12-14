@@ -151,6 +151,7 @@ struct MeetingState {
     tags: Tags,
     actions: Option<(DateTime<FixedOffset>, Vec<schema::Action>)>,
     namespace: String,
+    speaker_forget_revisions: BTreeMap<SpeakerId, String>,
     speakers: Vec<Speaker>,
     groups: Vec<SpeakerGroup>,
     separated: Vec<[SpeakerId; 2]>,
@@ -171,6 +172,7 @@ impl MeetingState {
                 .as_ref()
                 .map(|e| (e.created_at, e.actions.clone())),
             namespace: meeting.speaker_namespace.clone(),
+            speaker_forget_revisions: meeting.speaker_forget_revisions.clone(),
             speakers: meeting.speakers.clone(),
             groups: meeting.speaker_groups.clone(),
             separated: meeting.not_same.clone(),
@@ -190,6 +192,7 @@ struct MeetingChange {
     actions: Vec<Change<schema::Action>>,
     actions_revision: Option<DateTime<FixedOffset>>,
     namespace: String,
+    speaker_forget_revisions: BTreeMap<SpeakerId, String>,
     speakers: Vec<Change<Speaker>>,
     speakers_added: Vec<Speaker>,
     speakers_removed: Vec<Speaker>,
@@ -308,6 +311,7 @@ impl MeetingChange {
             actions,
             actions_revision,
             namespace: before.namespace,
+            speaker_forget_revisions: before.speaker_forget_revisions,
             speakers,
             speakers_added,
             speakers_removed,
@@ -1245,6 +1249,28 @@ impl ReviewEdit {
         let mut meetings = BTreeMap::new();
         for (id, change) in &self.meetings {
             let mut meeting = lookup.load(id).map_err(missing_as_changed)?;
+            // An unnamed speaker can be named and then forgotten between the
+            // edit and replay. No person tombstone was known at capture time.
+            if change
+                .speaker_centroids
+                .keys()
+                .chain(change.speaker_clean_speech.keys())
+                .chain(
+                    change
+                        .speakers_added
+                        .iter()
+                        .chain(&change.speakers_removed)
+                        .map(|s| &s.id),
+                )
+                .chain(change.speakers.iter().map(|s| &s.before.id))
+                .chain(&self.merge_centroids)
+                .any(|id| {
+                    change.speaker_forget_revisions.get(id)
+                        != meeting.speaker_forget_revisions.get(id)
+                })
+            {
+                return Err(changed());
+            }
             queue.check_meeting_idle_except(
                 &meeting,
                 &[
@@ -1823,6 +1849,7 @@ impl ReviewEdit {
                         model: self.model.clone(),
                         speaker_namespace: meeting.speaker_namespace.clone(),
                         speakers: needs_centroid,
+                        speaker_forget_revisions: meeting.speaker_forget_revisions.clone(),
                         forget_fences,
                         person_forget_fences: live_identity::forget_fences(&lib)?,
                         reconfirm_speakers,

@@ -148,6 +148,10 @@ pub struct Meeting {
     /// first renumbering, and in meetings older than this field.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub speaker_namespace: String,
+    /// Opaque per-speaker revisions. Forget can remove the assignment itself,
+    /// so old work cannot rely on looking up the speaker's current person.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub speaker_forget_revisions: BTreeMap<SpeakerId, String>,
     /// Over-split speakers shown as one (design §6.4): a display overlay
     /// that never rewrites speakers, segments or samples. A speaker is in at
     /// most one group; read through `ops::effective_speaker`. Omitted when
@@ -236,6 +240,7 @@ impl Meeting {
             tracks: Vec::new(),
             speakers: Vec::new(),
             speaker_namespace: String::new(),
+            speaker_forget_revisions: BTreeMap::new(),
             speaker_groups: Vec::new(),
             not_same: Vec::new(),
             segments: Vec::new(),

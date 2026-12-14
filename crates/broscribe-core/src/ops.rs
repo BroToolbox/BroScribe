@@ -4309,6 +4309,20 @@ fn forget_records(
     let mut kept_templates = Vec::new();
     for mut meeting in meetings {
         let before = meeting.clone();
+        // A refresh or Undo can predate the name itself. Invalidate those
+        // snapshots before stripping either a live or an ordinary assignment.
+        for speaker in &meeting.speakers {
+            if speaker.person_id.as_ref() == Some(id)
+                || speaker
+                    .live_promotion
+                    .as_ref()
+                    .is_some_and(|p| p.person_id == *id)
+            {
+                meeting
+                    .speaker_forget_revisions
+                    .insert(speaker.id, format!("{:032x}", rand::random::<u128>()));
+            }
+        }
         live_speaker::forget_live_promotion(&mut meeting, id);
         for s in &mut meeting.speakers {
             if s.person_id.as_ref() == Some(id) {

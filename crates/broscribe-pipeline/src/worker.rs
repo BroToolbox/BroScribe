@@ -1982,6 +1982,9 @@ fn centroid_speaker_forgotten(
     let Some(sp) = meeting.speaker(id) else {
         return Ok(true);
     };
+    if inp.speaker_forget_revisions.get(&id) != meeting.speaker_forget_revisions.get(&id) {
+        return Ok(true);
+    }
     if let Some((pid, fence)) = inp.forget_fences.get(&id)
         && (sp.named_person() != Some(pid)
             || broscribe_core::live_identity::forget_fence(lib, pid.as_str())? != *fence)
@@ -7420,6 +7423,46 @@ mod follow_up_tests {
             sp.talk_s += 3.0;
             sp.clean_speech.push([start, start + 3.0]);
         }
+    }
+
+    #[test]
+    fn forget_person_invalidates_unnamed_refresh_and_centroid_undo() {
+        use broscribe_core::ops;
+        let (fx, id, _) = three_turns_with_confirmed_first();
+        let model = &fx.config.profile.speaker_embedding;
+        let moved = SpeakerId::new(2).unwrap();
+        let kept = SpeakerId::new(3).unwrap();
+        let mut edit = ops::with_index(&fx.lib, |tx, idx| {
+            let mut meeting = tx.load_meeting(&id)?;
+            set_test_turns(&mut meeting, &[2, 3, 2]);
+            let mut centroid = schema::Centroid::new(model, &[0.6, 0.8], 1);
+            centroid.ranges = vec![[0.0, 3.0]];
+            meeting.speaker_mut(moved).unwrap().centroid = Some(centroid);
+            tx.save_meeting(&meeting)?;
+            idx.upsert_meeting(tx, &meeting)?;
+            let spec = ops::plan_line_merge(&meeting, &[0], ops::MergeKeep::Second)?;
+            ops::record_review_edit(tx, idx, model, |tx, idx| {
+                ops::merge_transcript_lines(tx, idx, &id, &spec, model)
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap();
+        ops::with_index(&fx.lib, |tx, idx| {
+            let name = ops::name_speaker(tx, idx, &id, moved, "Synthetic Bo", vec![], model)?;
+            ops::forget_person(tx, idx, name.person_id.as_str())
+        })
+        .unwrap();
+        let _ = super::tests::run(&fx, &fx._tmp.path().join("cache"));
+        let meeting = fx.lib.load_meeting(&id).unwrap();
+        assert!(meeting.speaker(kept).unwrap().centroid.is_some());
+        assert!(meeting.speaker(moved).unwrap().centroid.is_none());
+        assert_eq!(
+            edit.replay(&fx.lib, false).unwrap_err().code(),
+            "identity_edit_changed"
+        );
+        let after = fx.lib.load_meeting(&id).unwrap();
+        assert!(after.speaker(moved).unwrap().centroid.is_none());
     }
 
     #[test]
