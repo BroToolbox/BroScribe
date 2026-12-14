@@ -1488,8 +1488,18 @@ mod tests {
         );
     }
 
+    #[test]
+    fn undo_merge_with_an_earlier_member_name_conflict_leaves_the_sample_out() {
+        check_grouped_reader_removal(
+            VoiceprintKind::UiActivity,
+            ReaderWithdrawal::MergeLastTurn,
+            GroupChange::MemberMatchedBeforeMerge,
+        );
+    }
+
     enum GroupChange {
         NamedBeforeMerge,
+        MemberMatchedBeforeMerge,
         Rename,
         Unconfirm,
         Forget,
@@ -1510,7 +1520,7 @@ mod tests {
             schema::{GroupOrigin, Strength},
         };
 
-        let (fx, id, _) =
+        let (fx, id, other) =
             promoted_reader_meetings(kind, matches!(withdrawal, ReaderWithdrawal::MergeLastTurn));
         let model = caption_models().embedder.model_id().to_owned();
         let load = || fx.lib.load_meeting(&id).unwrap();
@@ -1521,22 +1531,6 @@ mod tests {
             .named_person()
             .unwrap()
             .clone();
-        let expected = if kind == VoiceprintKind::UiActivity {
-            super::re_resolve_with_live(
-                &fx.lib,
-                &model,
-                Some(&Thresholds {
-                    auto_name: None,
-                    ..strict()
-                }),
-                &fx.config.live,
-                UiSpeakerNaming::Off,
-            )
-            .unwrap();
-            Assignment::Suggested
-        } else {
-            Assignment::Auto
-        };
         // The middle turn separates the group's two lines. Merging the
         // last turn into it leaves the first speaker's own speech intact.
         let (member, person) = match withdrawal {
@@ -1553,6 +1547,49 @@ mod tests {
                 (last, person)
             }
         };
+        let mut expected = Assignment::Auto;
+        if kind == VoiceprintKind::UiActivity {
+            let mut thresholds = strict();
+            if matches!(change, GroupChange::MemberMatchedBeforeMerge) {
+                // Correct the other meeting. Its second voice now matches
+                // Kit, while Niko still holds the first meeting's sample.
+                let niko_speaker = first_voice(&fx, &other);
+                let kit_speaker = second_voice(&fx, &other).id;
+                ops::with_index(&fx.lib, |tx, idx| {
+                    ops::name_speaker(
+                        tx,
+                        idx,
+                        &other,
+                        kit_speaker,
+                        "Synthetic Kit",
+                        vec![],
+                        &model,
+                    )?;
+                    ops::name_speaker(
+                        tx,
+                        idx,
+                        &other,
+                        niko_speaker,
+                        person.as_str(),
+                        vec![],
+                        &model,
+                    )
+                })
+                .unwrap();
+                thresholds.margin = Some(0.1);
+            } else {
+                thresholds.auto_name = None;
+                expected = Assignment::Suggested;
+            }
+            super::re_resolve_with_live(
+                &fx.lib,
+                &model,
+                Some(&thresholds),
+                &fx.config.live,
+                UiSpeakerNaming::Off,
+            )
+            .unwrap();
+        }
         let name = |who: &str| {
             ops::with_index(&fx.lib, |tx, idx| {
                 ops::name_speaker(tx, idx, &id, first, who, vec![], &model)
@@ -1590,6 +1627,15 @@ mod tests {
         );
         assert_eq!(ops::effective_speaker(&grouped, member), first);
         assert_eq!(grouped.speaker(member).unwrap().assignment, expected);
+        if matches!(change, GroupChange::MemberMatchedBeforeMerge) {
+            let frozen = grouped.speaker(member).unwrap();
+            assert_eq!(
+                frozen.auto_source,
+                Some(broscribe_core::schema::AutoNameSource::Voice)
+            );
+            assert_ne!(frozen.named_person().unwrap(), &person);
+            assert_eq!(group_name, &person);
+        }
         let samples = || fx.lib.load_voiceprints(&person).unwrap();
         let sample = samples()
             .embeddings
@@ -1597,7 +1643,7 @@ mod tests {
             .find(|p| p.source.kind == kind && p.source.meeting_id.as_ref() == Some(&id))
             .unwrap();
         assert_eq!(sample.source.speaker_id, Some(member));
-        if matches!(withdrawal, ReaderWithdrawal::Remove) || expected == Assignment::Suggested {
+        if matches!(withdrawal, ReaderWithdrawal::Remove) || kind == VoiceprintKind::UiActivity {
             assert_eq!(sample.strength, Strength::Confirmed);
         }
         let mut removal = ops::with_index(&fx.lib, |tx, idx| {
@@ -1625,7 +1671,10 @@ mod tests {
         assert!(sample_absent());
         let withdrawn = load();
         removal.replay(&fx.lib, false).unwrap();
-        if matches!(change, GroupChange::NamedBeforeMerge) {
+        if matches!(
+            change,
+            GroupChange::NamedBeforeMerge | GroupChange::MemberMatchedBeforeMerge
+        ) {
             assert_ne!(person, bo);
             assert!(grouped.utterance_people.is_empty());
             assert_eq!(load().segments, grouped.segments);
@@ -1642,7 +1691,9 @@ mod tests {
         name(bo.as_str());
         assert_eq!(load().speaker(first).unwrap().named_person(), Some(&bo));
         match change {
-            GroupChange::NamedBeforeMerge | GroupChange::Rename => {}
+            GroupChange::NamedBeforeMerge
+            | GroupChange::MemberMatchedBeforeMerge
+            | GroupChange::Rename => {}
             GroupChange::Unconfirm => {
                 ops::with_index(&fx.lib, |tx, idx| {
                     ops::unconfirm_speaker(tx, idx, &id, first, Some(bo.as_str()), &model, None)

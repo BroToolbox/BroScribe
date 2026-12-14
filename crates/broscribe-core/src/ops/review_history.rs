@@ -1020,14 +1020,19 @@ impl ProfileChange {
         }
     }
 
-    // A group can change its name and become unnamed again while a
-    // member's speech is elsewhere. The frozen name alone cannot restore it.
-    fn group_allows_reader(
+    // Apply the same rule to the pre-edit snapshot and to the meeting
+    // replay would save. A frozen member's name and the displayed group
+    // must both be compatible with a reader sample.
+    fn allows_speaker_sample(
         &self,
         meeting: &Meeting,
+        evidence: &UserSpeakerEvidence,
         print: &Voiceprint,
         person: &PersonId,
     ) -> bool {
+        if !evidence.allows_voiceprint(meeting, print, person) {
+            return false;
+        }
         if !matches!(
             print.source.kind,
             VoiceprintKind::Captions | VoiceprintKind::UiActivity
@@ -1049,6 +1054,36 @@ impl ProfileChange {
                         )
                     })
             })
+    }
+
+    // A withdrawn sample that was already incompatible must stay out of
+    // the profile, along with its Keep decision, even on immediate Undo.
+    fn retire_conflicting_samples(
+        &mut self,
+        meeting: &Meeting,
+        evidence: &UserSpeakerEvidence,
+        person: &PersonId,
+    ) {
+        let mut retired = BTreeSet::new();
+        for (key, delta) in &self.prints {
+            if delta.after.is_none()
+                && let Some(print) = &delta.before
+                && print.source.meeting_id.as_ref() == Some(&meeting.id)
+                && print.source.line.is_none()
+                && !self.allows_speaker_sample(meeting, evidence, print, person)
+            {
+                retired.insert(key.clone());
+            }
+        }
+        if retired.is_empty() {
+            return;
+        }
+        for key in &retired {
+            self.prints.remove(key);
+            self.removed_readers.remove(key);
+        }
+        self.kept_checks
+            .retain(|key, _| !identity_checks::sample_key_matches(key, &retired));
     }
 
     // Reidentification or Undo of a previous split can drop a weak sample
@@ -1513,39 +1548,11 @@ impl ReviewCapture {
             }
         }
         for (id, before) in self.people {
-            let mut change = ProfileChange::between(
+            let change = ProfileChange::between(
                 before,
                 ProfileState::load_capture(lib, &id)?,
                 self.merge.is_some(),
             );
-            // A withdrawn sample may already have conflicted with a line
-            // correction or group name. Retire it with its Keep decision
-            // so the transcript edit can still be undone.
-            if self.merge.is_none() && !change.prints.is_empty() {
-                let mut retired = BTreeSet::new();
-                for m in self
-                    .meetings
-                    .values()
-                    .filter(|m| has_attribution_constraints(m))
-                {
-                    let evidence = UserSpeakerEvidence::of(m);
-                    change.prints.retain(|key, delta| {
-                        if delta.after.is_none()
-                            && let Some(print) = &delta.before
-                            && print.source.meeting_id.as_ref() == Some(&m.id)
-                            && print.source.line.is_none()
-                            && !evidence.allows_voiceprint(m, print, &id)
-                        {
-                            retired.insert(key.clone());
-                            return false;
-                        }
-                        true
-                    });
-                }
-                change
-                    .kept_checks
-                    .retain(|key, _| !identity_checks::sample_key_matches(key, &retired));
-            }
             affected.insert(id.clone());
             people.insert(id, change);
         }
@@ -1567,18 +1574,6 @@ impl ReviewCapture {
                     .symmetric_difference(&exclusions.after)
                     .flat_map(|pair| [pair.0.clone(), pair.1.clone()]),
             );
-        }
-        if meetings.is_empty()
-            && people.values().all(|p| {
-                p.details.is_none()
-                    && p.prints.is_empty()
-                    && p.removed_confirmations.is_empty()
-                    && p.kept_checks.is_empty()
-            })
-            && exclusions.is_none()
-            && sidecars.is_empty()
-        {
-            return Ok(None);
         }
         // A speech edit can withdraw exactly the same sample as People.
         // Capture its owner before the edit in either case. Load each
@@ -1631,6 +1626,31 @@ impl ReviewCapture {
                     profile.removed_readers.insert(key, owner);
                 }
             }
+        }
+        // Check the original meeting with the same owner snapshots Undo uses.
+        if self.merge.is_none() && people.values().any(|change| !change.prints.is_empty()) {
+            for meeting in self
+                .meetings
+                .values()
+                .filter(|m| has_attribution_constraints(m))
+            {
+                let evidence = UserSpeakerEvidence::of(meeting);
+                for (person, change) in &mut people {
+                    change.retire_conflicting_samples(meeting, &evidence, person);
+                }
+            }
+        }
+        if meetings.is_empty()
+            && people.values().all(|p| {
+                p.details.is_none()
+                    && p.prints.is_empty()
+                    && p.removed_confirmations.is_empty()
+                    && p.kept_checks.is_empty()
+            })
+            && exclusions.is_none()
+            && sidecars.is_empty()
+        {
+            return Ok(None);
         }
         let tombstones: BTreeMap<_, _> = affected
             .into_iter()
@@ -2348,8 +2368,7 @@ impl ReviewEdit {
                             && !extra_sample_withdrawals
                                 .get(id)
                                 .is_some_and(|ids| ids.contains(&print.id))
-                            && (!evidence.allows_voiceprint(meeting, print, id)
-                                || !change.group_allows_reader(meeting, print, id))
+                            && !change.allows_speaker_sample(meeting, &evidence, print, id)
                     }) {
                         return Err(changed());
                     }
