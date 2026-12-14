@@ -7106,6 +7106,120 @@ mod follow_up_tests {
     }
 
     #[test]
+    fn removing_line_and_speaker_samples_of_the_same_audio_blocks_an_older_job() {
+        use broscribe_core::ops;
+        let (fx, id, person) = three_turns_with_confirmed_first();
+        let model = &fx.config.profile.speaker_embedding;
+        let cache = fx._tmp.path().join("cache");
+        let confirm = || {
+            ops::with_index(&fx.lib, |tx, idx| {
+                let fp = ops::segment_fingerprint(&tx.load_meeting(&id)?.segments[0]);
+                ops::set_utterance_people(tx, idx, &id, &[fp], Some(person.as_str()), model)
+            })
+            .unwrap();
+        };
+        let prints = || fx.lib.load_voiceprints(&person).unwrap();
+        let remove = |key: &str| {
+            fx.lib
+                .write(|tx| ops::remove_voice_sample(tx, &person, key))
+                .unwrap();
+        };
+        let speaker = prints().embeddings.remove(0);
+        confirm();
+        let _ = super::tests::run(&fx, &cache);
+        let line = prints()
+            .embeddings
+            .into_iter()
+            .find(|p| p.source.line.is_some())
+            .unwrap();
+        assert_eq!(
+            (speaker.source.start, speaker.source.end),
+            (line.source.start, line.source.end)
+        );
+        remove(&speaker.id);
+        confirm();
+        remove(&line.id);
+        let _ = super::tests::run(&fx, &cache);
+        assert!(prints().embeddings.is_empty());
+        confirm();
+        let _ = super::tests::run(&fx, &cache);
+        let renewed = prints();
+        assert_eq!(renewed.embeddings[0].id, line.id);
+        assert!(renewed.explicitly_removed(&speaker));
+    }
+
+    #[test]
+    fn redo_sample_removal_rejects_a_line_rekeyed_by_an_independent_edit() {
+        use broscribe_core::ops;
+        let (fx, id, _) = three_turns_with_confirmed_first();
+        let model = &fx.config.profile.speaker_embedding;
+        let person = ops::with_index(&fx.lib, |tx, idx| {
+            let fp = ops::segment_fingerprint(&tx.load_meeting(&id)?.segments[1]);
+            ops::set_utterance_people(tx, idx, &id, &[fp], Some("Synthetic Bo"), model)
+        })
+        .unwrap()
+        .utterance_people[0]
+            .person_id
+            .clone();
+        let _ = super::tests::run(&fx, &fx._tmp.path().join("cache"));
+        let prints = || fx.lib.load_voiceprints(&person).unwrap();
+        let sample = prints().embeddings.remove(0);
+        let mut edit = ops::with_index(&fx.lib, |tx, idx| {
+            ops::record_review_edit(tx, idx, model, |tx, _| {
+                ops::remove_voice_sample(tx, &person, &sample.id)
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap();
+        edit.replay(&fx.lib, false).unwrap();
+        correct_segment(&fx, &id, model, 1);
+        let corrected = prints();
+        assert_ne!(corrected.embeddings[0].id, sample.id);
+        assert_eq!(
+            edit.replay(&fx.lib, true).unwrap_err().code(),
+            "identity_edit_changed"
+        );
+        assert_eq!(prints(), corrected);
+    }
+
+    #[test]
+    fn undo_sample_removal_respects_a_slot_filled_by_merge_learning() {
+        use broscribe_core::ops;
+        let (fx, id, person) = three_turns_with_confirmed_first();
+        let model = &fx.config.profile.speaker_embedding;
+        let prints = || fx.lib.load_voiceprints(&person).unwrap();
+        let mut full = prints();
+        let original = full.embeddings[0].clone();
+        for n in 1..identity::MAX_CONFIRMED {
+            let mut unrelated = original.clone();
+            unrelated.source.meeting_id = Some(fx.lib.new_meeting_id().unwrap());
+            unrelated.id = format!("unrelated-{n}");
+            full.embeddings.push(unrelated);
+        }
+        fx.lib.write(|tx| tx.save_voiceprints(&full)).unwrap();
+        let mut removal = ops::with_index(&fx.lib, |tx, idx| {
+            let spec = ops::plan_line_merge(&tx.load_meeting(&id)?, &[0], ops::MergeKeep::First)?;
+            ops::merge_transcript_lines(tx, idx, &id, &spec, model)?;
+            ops::record_review_edit(tx, idx, model, |tx, _| {
+                ops::remove_voice_sample(tx, &person, &original.id)
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap();
+        assert_eq!(prints().embeddings.len(), identity::MAX_CONFIRMED - 1);
+        let _ = super::tests::run(&fx, &fx._tmp.path().join("cache"));
+        let refilled = prints();
+        assert_eq!(refilled.embeddings.len(), identity::MAX_CONFIRMED);
+        assert_eq!(
+            removal.replay(&fx.lib, false).unwrap_err().code(),
+            "identity_edit_changed"
+        );
+        assert_eq!(prints(), refilled);
+    }
+
+    #[test]
     fn redo_split_keeps_renewed_line_learning_until_another_forget() {
         use broscribe_core::ops;
         let (fx, id, person) = three_turns_with_confirmed_first();
@@ -7929,9 +8043,14 @@ mod follow_up_tests {
                 .iter()
                 .any(|vp| vp.id == moved && vp.source.speaker_id == Some(first))
         );
-        fx.lib
-            .write(|tx| ops::remove_voice_sample(tx, &person.id, &moved))
-            .unwrap();
+        let mut removal = ops::with_index(&fx.lib, |tx, idx| {
+            ops::record_review_edit(tx, idx, &model, |tx, _| {
+                ops::remove_voice_sample(tx, &person.id, &moved)
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap();
         edit.replay(&fx.lib, false).unwrap();
         assert!(
             !prints().iter().any(|vp| vp.id == moved),
@@ -7960,8 +8079,21 @@ mod follow_up_tests {
         assert!(renewed());
         renewal.replay(&fx.lib, false).unwrap();
         assert!(!renewed());
+        removal.replay(&fx.lib, false).unwrap();
+        assert!(renewed());
+        removal.replay(&fx.lib, true).unwrap();
+        assert!(!renewed());
         renewal.replay(&fx.lib, true).unwrap();
         assert!(renewed());
+        // A separate deletion of the same sample wins over the old receipt.
+        fx.lib
+            .write(|tx| ops::remove_voice_sample(tx, &person.id, &moved))
+            .unwrap();
+        assert_eq!(
+            removal.replay(&fx.lib, false).unwrap_err().code(),
+            "identity_edit_changed"
+        );
+        assert!(!renewed());
     }
 
     fn correct_segment(

@@ -993,6 +993,7 @@ impl Queue {
                     prints
                         .removed_confirmations
                         .into_values()
+                        .map(|removal| removal.stamp)
                         .collect::<Vec<_>>()
                 );
             }

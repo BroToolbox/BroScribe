@@ -1467,6 +1467,14 @@ pub fn least_used_hue<'a>(people: impl IntoIterator<Item = &'a Person>) -> u8 {
     index as u8 + 1
 }
 
+/// Replay recognizes the same removal decision across Undo/Redo. Background
+/// jobs must also match the particular time that decision took effect.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ConfirmationRemoval {
+    pub(crate) decision: String,
+    pub(crate) stamp: String,
+}
+
 /// `people/<id>/voiceprints.json`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Voiceprints {
@@ -1475,9 +1483,9 @@ pub struct Voiceprints {
     pub person_id: PersonId,
     #[serde(default)]
     pub embeddings: Vec<Voiceprint>,
-    /// Opaque sample key to a fresh stamp for each explicit removal in People.
+    /// Opaque sample keys for explicit removals in People.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub removed_confirmations: BTreeMap<String, String>,
+    pub removed_confirmations: BTreeMap<String, ConfirmationRemoval>,
 }
 
 impl Voiceprints {
@@ -1491,9 +1499,17 @@ impl Voiceprints {
     }
 
     pub(crate) fn mark_removed(&mut self, key: String) {
-        self.removed_confirmations
-            .entry(key)
-            .or_insert_with(|| format!("{:032x}", rand::random::<u128>()));
+        self.restore_removal(key, format!("{:032x}", rand::random::<u128>()));
+    }
+
+    pub(crate) fn restore_removal(&mut self, key: String, decision: String) {
+        self.removed_confirmations.insert(
+            key,
+            ConfirmationRemoval {
+                decision,
+                stamp: format!("{:032x}", rand::random::<u128>()),
+            },
+        );
     }
 
     pub fn removal_stamp(&self, sample: &Voiceprint) -> Option<&str> {
@@ -1501,7 +1517,9 @@ impl Voiceprints {
             return None;
         }
         let key = sample.confirmation_key(&self.person_id)?;
-        self.removed_confirmations.get(&key).map(String::as_str)
+        self.removed_confirmations
+            .get(&key)
+            .map(|r| r.stamp.as_str())
     }
 
     pub fn explicitly_removed(&self, sample: &Voiceprint) -> bool {
@@ -1553,14 +1571,13 @@ impl Voiceprint {
         ) {
             return None;
         }
-        Some(voiceprint_id(
-            person,
-            &self.model,
-            VoiceprintOrigin::of_source(source)?,
-            source.start,
-            source.end,
-            source.kind,
-        ))
+        // A speaker sample and a line sample can cover identical audio.
+        // Retiring or renewing one must leave the other's decision intact.
+        let mut stable = source.clone();
+        if let Some(line) = &mut stable.line {
+            line.text_sha256.clear();
+        }
+        Some(stable.id_for(person, &self.model, VoiceprintOrigin::of_source(source)?))
     }
 
     pub fn vector(&self) -> Result<Vec<f32>> {

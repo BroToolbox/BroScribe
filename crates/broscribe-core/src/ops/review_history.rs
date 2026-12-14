@@ -619,7 +619,7 @@ struct ProfileChange {
     prints: BTreeMap<String, Change<Option<Voiceprint>>>,
     print_order: Change<Vec<String>>,
     known_prints: BTreeMap<String, Voiceprint>,
-    removed_confirmations: BTreeMap<String, Change<bool>>,
+    removed_confirmations: BTreeMap<String, Change<Option<String>>>,
     kept_checks: BTreeMap<String, Change<Option<identity_checks::KeptValue>>>,
 }
 
@@ -631,8 +631,11 @@ impl ProfileChange {
             .keys()
             .chain(new_keys.keys())
             .filter_map(|key| {
-                Change::between(old_keys.contains_key(key), new_keys.contains_key(key))
-                    .map(|change| (key.clone(), change))
+                Change::between(
+                    old_keys.get(key).map(|r| r.decision.clone()),
+                    new_keys.get(key).map(|r| r.decision.clone()),
+                )
+                .map(|change| (key.clone(), change))
             })
             .collect();
         let print_order = Change {
@@ -717,10 +720,17 @@ impl ProfileChange {
         }
         let (_, order) = self.print_order.sides(redo);
         for (key, change) in &self.removed_confirmations {
-            let mut removed = state.prints.removed_confirmations.contains_key(key);
-            change.replace(&mut removed, redo, retry)?;
-            if removed {
-                state.prints.mark_removed(key.clone());
+            let mut decision = state
+                .prints
+                .removed_confirmations
+                .get(key)
+                .map(|r| r.decision.clone());
+            if retry && &decision == change.sides(redo).1 {
+                continue;
+            }
+            change.replace(&mut decision, redo, retry)?;
+            if let Some(decision) = decision {
+                state.prints.restore_removal(key.clone(), decision);
             } else {
                 state.prints.removed_confirmations.remove(key);
             }
@@ -763,9 +773,18 @@ impl ProfileChange {
                     || self
                         .removed_confirmations
                         .get(&key)
-                        .is_some_and(|c| c.after))
+                        .is_some_and(|c| c.after.is_some()))
             {
                 let Some(current) = &mut value else {
+                    // An independent spelling change can move this sample to
+                    // a different ID. It is still present, not pending work.
+                    if self.removed_confirmations.contains_key(&key)
+                        && state.prints.embeddings.iter().any(|sample| {
+                            sample.confirmation_key(&state.prints.person_id).as_ref() == Some(&key)
+                        })
+                    {
+                        return Err(changed());
+                    }
                     continue;
                 };
                 current.created_at = original.created_at;
@@ -1697,9 +1716,7 @@ impl ReviewEdit {
                     }
                 }
             }
-            if (self.line_merge || self.meetings.values().any(|m| !m.segments.is_empty()))
-                && !change.prints.is_empty()
-            {
+            if self.merge.is_none() && !change.prints.is_empty() {
                 self.restore_confirmation_capacity(
                     redo,
                     change,
