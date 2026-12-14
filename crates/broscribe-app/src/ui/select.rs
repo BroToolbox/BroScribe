@@ -25,6 +25,7 @@ pub(crate) struct OptionItem {
     detail: Option<SharedString>,
     starred: bool,
     a11y_description: Option<SharedString>,
+    searchable: bool,
 }
 
 impl OptionItem {
@@ -37,6 +38,7 @@ impl OptionItem {
             detail: None,
             starred: false,
             a11y_description: None,
+            searchable: true,
         }
     }
 
@@ -59,6 +61,16 @@ impl OptionItem {
         self.a11y_description = description;
         self
     }
+
+    pub(crate) fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    pub(crate) fn searchable(mut self, searchable: bool) -> Self {
+        self.searchable = searchable;
+        self
+    }
 }
 
 impl SearchableListItem for OptionItem {
@@ -77,6 +89,9 @@ impl SearchableListItem for OptionItem {
     }
 
     fn matches(&self, query: &str) -> bool {
+        if !self.searchable {
+            return query.is_empty();
+        }
         (self.value.is_empty() && query == "auto")
             || query.split_whitespace().all(|term| {
                 folded_name(&self.label).contains(term)
@@ -123,14 +138,12 @@ impl Options {
             .cloned()
             .collect();
         if self.language_codes
-            && valid_code(code)
+            && let Some(canonical) = canonical_language_code(code)
             && !self
                 .shown
                 .iter()
-                .any(|item| item.value.eq_ignore_ascii_case(code))
+                .any(|item| item.value.eq_ignore_ascii_case(&canonical))
         {
-            let canonical = broscribe_core::config::normalize_language_tag(code)
-                .unwrap_or_else(|| code.to_owned());
             self.shown.push(OptionItem::new(
                 canonical.clone(),
                 crate::i18n::fmt_in(
@@ -143,10 +156,11 @@ impl Options {
     }
 }
 
-fn valid_code(value: &str) -> bool {
+fn canonical_language_code(value: &str) -> Option<String> {
     let trimmed = value.trim();
-    !trimmed.eq_ignore_ascii_case("auto")
-        && broscribe_core::config::valid_preferred_language_tag(trimmed)
+    broscribe_core::config::valid_preferred_language_tag(trimmed)
+        .then(|| broscribe_core::config::normalize_language_tag(trimmed))
+        .flatten()
 }
 
 impl SearchableListDelegate for Options {
@@ -234,7 +248,12 @@ pub(crate) fn option_row(row: OptionRow, cx: &App) -> gpui::AnyElement {
         a11y_description,
     } = row;
     let name = label.clone();
-    let description = a11y_description.or_else(|| detail.clone());
+    let description = match (detail.as_ref(), a11y_description.as_ref()) {
+        (Some(d), Some(a)) => Some(SharedString::from(format!("{d}, {a}"))),
+        (Some(d), None) => Some(d.clone()),
+        (None, Some(a)) => Some(a.clone()),
+        (None, None) => None,
+    };
     div()
         .debug_selector(move || format!("option-row-box-{index}"))
         .flex()
@@ -589,6 +608,9 @@ impl RenderOnce for Picker {
     }
 }
 
+const AUTO_LANGUAGE_TAG: &str = "auto";
+const AUTOMATIC_SEARCH_TERMS: [&str; 3] = ["auto", "automatic", "detect automatically"];
+
 fn language_options(
     preferred: &[String],
     selected: &str,
@@ -601,11 +623,7 @@ fn language_options(
             "",
             crate::i18n::t_in(locale, crate::i18n::Key::SelectLanguageAutomatic),
         )
-        .search_terms([
-            "auto".into(),
-            "automatic".into(),
-            "detect automatically".into(),
-        ]),
+        .search_terms(AUTOMATIC_SEARCH_TERMS.iter().map(|&term| term.into())),
     ];
     let push_unique = |options: &mut Vec<OptionItem>, item: OptionItem| {
         if !options
@@ -616,11 +634,7 @@ fn language_options(
         }
     };
     for raw in preferred {
-        let trimmed = raw.trim();
-        let Some(canonical) = valid_code(trimmed)
-            .then(|| broscribe_core::config::normalize_language_tag(trimmed))
-            .flatten()
-        else {
+        let Some(canonical) = canonical_language_code(raw) else {
             continue;
         };
         push_unique(
@@ -634,13 +648,22 @@ fn language_options(
         push_unique(&mut options, OptionItem::new(*code, *name));
     }
     let selected = selected.trim();
-    if !selected.is_empty() && !selected.eq_ignore_ascii_case("auto") {
-        let canonical = broscribe_core::config::normalize_language_tag(selected)
-            .unwrap_or_else(|| selected.to_owned());
-        push_unique(
-            &mut options,
-            OptionItem::new(canonical.clone(), language_display_name(&canonical)),
-        );
+    if !selected.is_empty() && !selected.eq_ignore_ascii_case(AUTO_LANGUAGE_TAG) {
+        if let Some(canonical) = canonical_language_code(selected) {
+            push_unique(
+                &mut options,
+                OptionItem::new(canonical.clone(), language_display_name(&canonical)),
+            );
+        } else {
+            // Keep legacy invalid tags (such as `"und"`) displayable in closed triggers
+            // without letting them appear in search results or be re-selected.
+            push_unique(
+                &mut options,
+                OptionItem::new(selected.to_owned(), language_display_name(selected))
+                    .disabled(true)
+                    .searchable(false),
+            );
+        }
     }
     options
 }
@@ -868,7 +891,8 @@ mod tests {
         options.search("auto");
         assert_eq!(options.shown.len(), 1);
         assert_eq!(options.shown[0].value, "");
-        for rejected in ["und", "und-Latn", "wrong code", &"x-".repeat(33)] {
+        let over_64_bytes = format!("en-{}", ["abcdefgh"; 8].join("-"));
+        for rejected in ["und", "und-Latn", "wrong code", over_64_bytes.as_str()] {
             options.search(rejected);
             assert!(
                 options.shown.is_empty(),
@@ -876,6 +900,25 @@ mod tests {
                 options.shown.iter().map(|i| &i.value).collect::<Vec<_>>()
             );
         }
+        let legacy = language_options(&["pt".into()], "und", crate::i18n::Locale::EnUs);
+        assert!(
+            legacy
+                .iter()
+                .any(|item| item.value == "und" && item.disabled),
+            "legacy invalid selection should remain displayable but disabled"
+        );
+        let mut legacy_options =
+            Options::new(legacy, true, "Language".into(), crate::i18n::Locale::EnUs);
+        legacy_options.search("und");
+        assert!(
+            legacy_options.shown.is_empty(),
+            "legacy invalid selection should not match search: {:?}",
+            legacy_options
+                .shown
+                .iter()
+                .map(|i| &i.value)
+                .collect::<Vec<_>>()
+        );
         assert_eq!(language_name("und"), "Other language");
     }
 

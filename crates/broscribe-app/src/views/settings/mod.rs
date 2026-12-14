@@ -11189,12 +11189,12 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
                 "expected SET-F25 warning to survive P6-2: {warning:?}"
             );
             let picker_ix = tree.find("settings-language-picker");
+            assert_eq!(tree.nodes[picker_ix].name, "Meeting language");
             gpui::base::test_support::snapshots(window)
                 .into_iter()
                 .find(|node| {
                     node.role() == Some(gpui::Role::ComboBox)
-                        && node.value().is_some()
-                        && tree.nodes[picker_ix].name == "Meeting language"
+                        && node.value() == Some("Français · French")
                 })
                 .expect("settings-language-picker ComboBox")
                 .bounds()
@@ -11209,7 +11209,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
             let list_ix = tree
                 .nodes
                 .iter()
-                .position(|node| node.role == "List")
+                .position(|node| node.role == "List" && node.name == "Meeting language")
                 .expect("open settings language list");
             let items: Vec<_> = tree
                 .subtree(list_ix)
@@ -11232,6 +11232,21 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
                 ("日本語 · Japanese".into(), "In Your languages".into())
             );
             assert_eq!(items[3].1, "");
+        });
+        visual.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.language
+                    .update(cx, |input, cx| input.set_value("yue-Hant", window, cx));
+            });
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            let (_, warning) = tree.read(tree.find("settings-language-support"));
+            assert!(
+                warning.contains("doesn't list yue-Hant."),
+                "expected custom tag in SET-F25 warning instead of Other language: {warning:?}"
+            );
         });
     }
 }

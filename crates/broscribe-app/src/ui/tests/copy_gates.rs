@@ -812,6 +812,7 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
             "Picker::render",
             "option_row",
             "Options::search",
+            "language_options",
         ],
     ),
     LocalizedScope::Items(

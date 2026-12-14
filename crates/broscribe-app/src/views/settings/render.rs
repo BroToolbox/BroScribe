@@ -167,7 +167,7 @@ impl SettingsView {
         ).children(warning.map(|profile| kit::status_line(
             "settings-language-support", StatusKind::Attention,
             format!("{} doesn't list {}. Choose a multilingual speech model under Transcription.",
-                profile.description, crate::ui::format::language_name(&language)),
+                profile.description, crate::ui::format::language_display_name(&language)),
             cx,
         ))).children(self.setting_notice("language", cx))
     }
