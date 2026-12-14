@@ -3329,7 +3329,8 @@ impl ConfirmationRequest {
         meeting: &crate::schema::Meeting,
         speakers: impl IntoIterator<Item = crate::SpeakerId>,
     ) -> Result<Self> {
-        self.bind_voice(MergeVoiceFence::capture(meeting, speakers)?)
+        let centroids = self.input.get("speakers").is_some();
+        self.bind_voice(MergeVoiceFence::capture(meeting, speakers, centroids)?)
     }
 
     /// A manual attribution belongs to the audio segment. Two corrected
@@ -3339,7 +3340,7 @@ impl ConfirmationRequest {
         meeting: &crate::schema::Meeting,
         lines: &[crate::schema::UtterancePerson],
     ) -> Result<Self> {
-        let mut fence = MergeVoiceFence::capture(meeting, [])?;
+        let mut fence = MergeVoiceFence::capture(meeting, [], false)?;
         fence.lines = lines
             .iter()
             .filter_map(|line| MergeVoiceFence::line_target(meeting, line))
@@ -3390,6 +3391,8 @@ pub struct MergeVoiceFence {
     recording: String,
     speakers: BTreeMap<crate::SpeakerId, String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    unnamed_centroids: BTreeSet<crate::SpeakerId>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     lines: BTreeSet<u32>,
 }
 
@@ -3397,16 +3400,27 @@ impl MergeVoiceFence {
     fn capture(
         meeting: &crate::schema::Meeting,
         speakers: impl IntoIterator<Item = crate::SpeakerId>,
+        centroids: bool,
     ) -> Result<Self> {
-        let speakers = speakers
-            .into_iter()
-            .map(|id| Ok((id, Self::speaker_revision(meeting, id)?)))
-            .collect::<Result<_>>()?;
-        Ok(Self {
+        let mut fence = Self {
             recording: Self::recording_revision(meeting)?,
-            speakers,
+            speakers: BTreeMap::new(),
+            unnamed_centroids: BTreeSet::new(),
             lines: BTreeSet::new(),
-        })
+        };
+        for id in speakers {
+            if centroids
+                && meeting
+                    .speaker(id)
+                    .is_some_and(|s| s.named_person().is_none())
+            {
+                fence.unnamed_centroids.insert(id);
+            }
+            fence
+                .speakers
+                .insert(id, fence.speaker_revision(meeting, id)?);
+        }
+        Ok(fence)
     }
 
     pub fn matches(
@@ -3419,7 +3433,7 @@ impl MergeVoiceFence {
         };
         Ok(meeting.speaker(speaker).is_some()
             && self.recording == Self::recording_revision(meeting)?
-            && *expected == Self::speaker_revision(meeting, speaker)?)
+            && *expected == self.speaker_revision(meeting, speaker)?)
     }
 
     pub fn current_line<'a>(
@@ -3470,8 +3484,23 @@ impl MergeVoiceFence {
         ))
     }
 
-    fn speaker_revision(meeting: &crate::schema::Meeting, id: crate::SpeakerId) -> Result<String> {
-        let shown = crate::ops::effective_speaker(meeting, id);
+    fn speaker_revision(
+        &self,
+        meeting: &crate::schema::Meeting,
+        id: crate::SpeakerId,
+    ) -> Result<String> {
+        // A newly split voice may be named before the worker runs. An unnamed
+        // centroid has no person to reconfirm. Bind its raw turns, and let the
+        // worker recheck usable audio and forget fences at sampling and commit.
+        let audio_only = self.unnamed_centroids.contains(&id);
+        let belongs = |speaker| {
+            if audio_only {
+                speaker
+            } else {
+                crate::ops::effective_speaker(meeting, speaker)
+            }
+        };
+        let shown = belongs(id);
         let mut segments: Vec<_> = meeting
             .segments
             .iter()
@@ -3486,10 +3515,7 @@ impl MergeVoiceFence {
         let mut previous: Option<&crate::schema::Segment> = None;
         let mut relevant = Vec::new();
         for (segment, attribution) in segments {
-            if segment
-                .speaker
-                .is_some_and(|raw| crate::ops::effective_speaker(meeting, raw) == shown)
-            {
+            if segment.speaker.is_some_and(|raw| belongs(raw) == shown) {
                 let joins_previous = previous.is_some_and(|p| {
                     p.track == segment.track
                         && p.speaker == segment.speaker
@@ -3502,11 +3528,14 @@ impl MergeVoiceFence {
                     segment.start.to_bits(),
                     segment.end.to_bits(),
                     &segment.speech_overlap,
-                    attribution,
+                    (!audio_only).then_some(attribution),
                     joins_previous,
                 ));
             }
             previous = Some(segment);
+        }
+        if audio_only {
+            return crate::config::ProviderConsent::fingerprint(&relevant);
         }
         // A centroid refresh can finish before another learning request for
         // the same audio. It does not change the evidence for that request.

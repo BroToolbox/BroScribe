@@ -7003,6 +7003,9 @@ mod follow_up_tests {
         let (fx, id, person) = three_turns_with_confirmed_first();
         let model = &fx.config.profile.speaker_embedding;
         let original = fx.lib.load_voiceprints(&person).unwrap().embeddings[0].clone();
+        let kept = fx.lib.person_dir(&person).join("identity-checks.json");
+        let entry = format!("sample/{}/{model}", original.id);
+        fsutil::write_json_atomic(&kept, &serde_json::json!({entry: "kept"})).unwrap();
         let mut edit = ops::with_index(&fx.lib, |tx, idx| {
             ops::record_review_edit(tx, idx, model, |tx, idx| {
                 ops::unconfirm_speaker(
@@ -7020,16 +7023,74 @@ mod follow_up_tests {
         .1
         .unwrap();
         edit.replay(&fx.lib, false).unwrap();
+        assert!(kept.exists());
         fx.lib
             .write(|tx| ops::remove_voice_sample(tx, &person, &original.id))
             .unwrap();
+        assert!(!kept.exists());
         for redo in [true, false] {
             edit.replay(&fx.lib, redo).unwrap();
             let _ = super::tests::run(&fx, &fx._tmp.path().join("cache"));
             let prints = fx.lib.load_voiceprints(&person).unwrap();
             assert!(prints.explicitly_removed(&original));
             assert!(prints.embeddings.is_empty());
+            assert!(!kept.exists());
         }
+    }
+
+    #[test]
+    fn replay_split_allows_naming_before_the_centroid_refresh() {
+        use broscribe_core::ops;
+        let (fx, id, _) = three_turns_with_confirmed_first();
+        let model = &fx.config.profile.speaker_embedding;
+        let cache = fx._tmp.path().join("cache");
+        ops::with_index(&fx.lib, |tx, idx| {
+            let spec = ops::plan_line_merge(&tx.load_meeting(&id)?, &[1], ops::MergeKeep::First)?;
+            ops::merge_transcript_lines(tx, idx, &id, &spec, model)
+        })
+        .unwrap();
+        let _ = super::tests::run(&fx, &cache);
+        let (outcome, edit) = ops::with_index(&fx.lib, |tx, idx| {
+            let spec = ops::plan_line_split(
+                &tx.load_meeting(&id)?,
+                &[1, 2],
+                3,
+                ops::SplitSpeakerTarget::NewSpeaker,
+            )?;
+            ops::record_review_edit(tx, idx, model, |tx, idx| {
+                ops::split_transcript_line(tx, idx, &id, &spec, model)
+            })
+        })
+        .unwrap();
+        let mut edit = edit.unwrap();
+        let (_, events) = super::tests::run(&fx, &cache);
+        let refreshed = || {
+            fx.lib
+                .load_meeting(&id)
+                .unwrap()
+                .speaker(outcome.new_speaker)
+                .unwrap()
+                .centroid
+                .is_some()
+        };
+        assert!(refreshed(), "{events:?}");
+        edit.replay(&fx.lib, false).unwrap();
+        edit.replay(&fx.lib, true).unwrap();
+        assert!(!refreshed());
+        ops::with_index(&fx.lib, |tx, idx| {
+            ops::name_speaker(
+                tx,
+                idx,
+                &id,
+                outcome.new_speaker,
+                "Synthetic Bo",
+                vec![],
+                model,
+            )
+        })
+        .unwrap();
+        let _ = super::tests::run(&fx, &cache);
+        assert!(refreshed(), "naming must not discard the pending refresh");
     }
 
     #[test]

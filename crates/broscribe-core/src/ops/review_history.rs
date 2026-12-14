@@ -681,6 +681,7 @@ impl ProfileChange {
                     .as_ref()
                     .is_some_and(|id| edit.meetings.contains_key(id))
         };
+        let mut removed_samples = BTreeSet::new();
         for (id, change) in &self.prints {
             let at = state
                 .prints
@@ -695,6 +696,7 @@ impl ProfileChange {
                     from_edited_meeting(sample) && state.prints.explicitly_removed(sample)
                 })
             {
+                removed_samples.insert(id.clone());
                 continue;
             }
             // After redoing an earlier merge, its confirmation may still be
@@ -740,6 +742,10 @@ impl ProfileChange {
             }
         }
         for (key, change) in &self.kept_checks {
+            // Removing a sample also retires its Keep decision.
+            if identity_checks::sample_key_matches(key, &removed_samples) {
+                continue;
+            }
             let mut value = state.kept_checks.get(key).cloned();
             change.replace(&mut value, redo, retry)?;
             match value {
