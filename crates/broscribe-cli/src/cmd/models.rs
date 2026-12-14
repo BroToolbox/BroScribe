@@ -900,6 +900,8 @@ pub(super) fn models(ctx: &mut Ctx<'_>, action: ModelsCmd) -> Result<()> {
                         if !c.setup.allows_asr_preselection()
                             || c.effective_profile(&data_dir).asr != *expected
                             || c.effective_preferred_languages() != preselect_languages
+                            // An overlay can redefine a checked model without changing its ID.
+                            || Registry::load(&data_dir)? != registry
                         {
                             return Ok(false);
                         }

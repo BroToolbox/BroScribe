@@ -73,10 +73,10 @@ pub struct Config {
     /// Ordered preferred languages for model scoring and pickers (design §4).
     #[serde(
         default,
-        skip_serializing_if = "Vec::is_empty",
+        skip_serializing_if = "PreferredLanguages::is_empty",
         deserialize_with = "deserialize_preferred_languages"
     )]
-    preferred_languages: Vec<String>,
+    preferred_languages: PreferredLanguages,
     /// Show a consent reminder in the recording panel; no effect on recording policy.
     pub consent_reminder: bool,
     pub import_handling: Handling,
@@ -1246,24 +1246,28 @@ pub fn normalize_language_tag(tag: &str) -> Option<String> {
     Some(out)
 }
 
-fn normalize_preferred_language_tag(tag: &str) -> Option<String> {
+fn normalize_concrete_language_tag(tag: &str) -> Option<String> {
     let normalized = normalize_language_tag(tag)?;
-    let mut parts = normalized.split('-');
-    if parts.next()? == "und" {
-        return None;
-    }
+    (normalized.split('-').next()? != "und").then_some(normalized)
+}
+
+fn complete_extensions(normalized: &str) -> bool {
+    let mut parts = normalized.split('-').skip(1);
     // Extension singletons need a value. After x, even one-character
     // subtags are private data, not the start of another extension.
     while let Some(part) = parts.next() {
         if part == "x" {
-            parts.next()?;
-            break;
+            return parts.next().is_some();
         }
-        if part.len() == 1 && parts.next()?.len() == 1 {
-            return None;
+        if part.len() == 1 && parts.next().is_none_or(|value| value.len() == 1) {
+            return false;
         }
     }
-    Some(normalized)
+    true
+}
+
+fn normalize_preferred_language_tag(tag: &str) -> Option<String> {
+    normalize_concrete_language_tag(tag).filter(|tag| complete_extensions(tag))
 }
 
 /// Whether `tag` is a valid concrete preferred-language tag (not empty, `"auto"`,
@@ -1302,20 +1306,46 @@ where
     Ok(out)
 }
 
-fn sanitize_preferred_languages(languages: Vec<String>) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[serde(transparent)]
+struct PreferredLanguages {
+    stored: Vec<String>,
+    // Older writers accepted incomplete extensions. Keep them on disk until
+    // the list is explicitly edited, but never offer them to a picker or model.
+    #[serde(skip)]
+    filtered: Option<Vec<String>>,
+}
+
+impl PreferredLanguages {
+    fn is_empty(&self) -> bool {
+        self.stored.is_empty()
+    }
+}
+
+fn sanitize_preferred_languages(languages: Vec<String>) -> PreferredLanguages {
+    let mut stored = Vec::new();
     for raw in languages {
-        let Some(norm) = normalize_preferred_language_tag(&raw) else {
+        let Some(norm) = normalize_concrete_language_tag(&raw) else {
             continue;
         };
-        if !out.contains(&norm) {
-            out.push(norm);
-            if out.len() >= MAX_PREFERRED_LANGUAGES {
+        if !stored.contains(&norm) {
+            stored.push(norm);
+            if stored.len() >= MAX_PREFERRED_LANGUAGES {
                 break;
             }
         }
     }
-    out
+    let filtered = stored.iter().any(|tag| !complete_extensions(tag)).then(|| {
+        tracing::warn!(
+            "ignoring incomplete extensions in preferred_languages until the list is edited"
+        );
+        stored
+            .iter()
+            .filter(|tag| complete_extensions(tag))
+            .cloned()
+            .collect()
+    });
+    PreferredLanguages { stored, filtered }
 }
 
 #[derive(Deserialize)]
@@ -1334,7 +1364,7 @@ enum PreferredLanguagesField {
 
 fn deserialize_preferred_languages<'de, D>(
     deserializer: D,
-) -> std::result::Result<Vec<String>, D::Error>
+) -> std::result::Result<PreferredLanguages, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
@@ -1763,14 +1793,17 @@ impl Config {
 
     /// Explicitly configured preferred languages (empty when not set yet).
     pub fn preferred_languages(&self) -> &[String] {
-        &self.preferred_languages
+        self.preferred_languages
+            .filtered
+            .as_deref()
+            .unwrap_or(&self.preferred_languages.stored)
     }
 
     /// Deterministic effective preferred-language list shared across CLI, MCP, and UI:
     /// configured list -> valid `default_language` -> `["en"]`.
     pub fn effective_preferred_languages(&self) -> Vec<String> {
-        if !self.preferred_languages.is_empty() {
-            return self.preferred_languages.clone();
+        if !self.preferred_languages().is_empty() {
+            return self.preferred_languages().to_vec();
         }
         if let Some(tag) = self
             .default_language
@@ -1788,7 +1821,10 @@ impl Config {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        self.preferred_languages = validate_preferred_languages(languages)?;
+        self.preferred_languages = PreferredLanguages {
+            stored: validate_preferred_languages(languages)?,
+            filtered: None,
+        };
         Ok(())
     }
 
@@ -3518,6 +3554,19 @@ mod notification_tests {
         let legacy = Config::load(dir.path()).unwrap();
         assert!(legacy.preferred_languages().is_empty());
         assert_eq!(legacy.effective_preferred_languages(), vec!["fr"]);
+
+        // An unrelated save must not erase a tag accepted by an older CLI.
+        let path = Config::path(dir.path());
+        std::fs::write(&path, "preferred_languages = ['en-x', 'pt-BR']").unwrap();
+        let (saved, ()) = Config::update(dir.path(), |c| {
+            c.consent_reminder = true;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(saved.effective_preferred_languages(), ["pt-BR"]);
+        assert!(std::fs::read_to_string(&path).unwrap().contains("en-x"));
+        Config::update(dir.path(), |c| c.set_preferred_languages(["fr"])).unwrap();
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("en-x"));
 
         // Resilient load: invalid/duplicate entries are dropped without discarding library/default_language.
         let overflow_plus_bad: Vec<String> = std::iter::once("und".to_owned())
