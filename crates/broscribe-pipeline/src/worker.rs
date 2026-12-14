@@ -2419,7 +2419,6 @@ fn save_confirmed_samples(
     prints: Vec<Voiceprint>,
     publication: &ConfirmationPublication,
 ) -> Result<(String, Option<RetentionTarget>)> {
-    let n = prints.len();
     // Reversible transcript edits may add evidence, but must not evict an
     // unrelated sample that a later Undo cannot distinguish from a removal.
     let mut slots = if publication.preserve_existing_samples {
@@ -2432,6 +2431,7 @@ fn save_confirmed_samples(
     } else {
         usize::MAX
     };
+    let mut n = 0;
     for p in prints {
         if slots == 0 {
             break;
@@ -2446,6 +2446,7 @@ fn save_confirmed_samples(
         if !vps.embeddings.iter().any(|e| e.id == p.id) {
             vps.embeddings.push(p);
             slots -= 1;
+            n += 1;
         }
     }
     if !publication.preserve_existing_samples {
@@ -7422,6 +7423,49 @@ mod follow_up_tests {
     }
 
     #[test]
+    fn replay_renewed_voice_refreshes_the_surviving_turn() {
+        use broscribe_core::ops;
+        let (fx, id, person) = three_turns_with_confirmed_first();
+        let model = &fx.config.profile.speaker_embedding;
+        let first = SpeakerId::new(1).unwrap();
+        let cache = fx._tmp.path().join("cache");
+        let (_, edit) = ops::with_index(&fx.lib, |tx, idx| {
+            ops::forget_voice(tx, idx, person.as_str())?;
+            let mut meeting = tx.load_meeting(&id)?;
+            set_test_turns(&mut meeting, &[1, 2, 1]);
+            let mut centroid = schema::Centroid::new(model, &[0.6, 0.8], 1);
+            centroid.ranges = vec![[0.0, 3.0]];
+            meeting.speaker_mut(first).unwrap().centroid = Some(centroid);
+            tx.save_meeting(&meeting)?;
+            idx.upsert_meeting(tx, &meeting)?;
+            ops::name_speaker(tx, idx, &id, first, person.as_str(), vec![], model)?;
+            let spec = ops::plan_line_merge(&tx.load_meeting(&id)?, &[0], ops::MergeKeep::Second)?;
+            ops::record_review_edit(tx, idx, model, |tx, idx| {
+                ops::merge_transcript_lines(tx, idx, &id, &spec, model)
+            })
+        })
+        .unwrap();
+        let mut edit = edit.unwrap();
+        // Let the first refresh expire on Undo before processing Redo.
+        let queue = Queue::open(fx.lib.root()).unwrap();
+        let refresh = queue
+            .list(CONFIRM_KIND)
+            .unwrap()
+            .into_iter()
+            .find(|job| job.key.contains("/centroids/"))
+            .unwrap();
+        edit.replay(&fx.lib, false).unwrap();
+        run_job(&fx, &refresh.id);
+        edit.replay(&fx.lib, true).unwrap();
+        let _ = super::tests::run(&fx, &cache);
+        let meeting = fx.lib.load_meeting(&id).unwrap();
+        let centroid = meeting.speaker(first).unwrap().centroid.as_ref().unwrap();
+        assert_eq!(centroid.ranges, [[6.0, 9.0]]);
+        let prints = fx.lib.load_voiceprints(&person).unwrap();
+        assert!(prints.embeddings.iter().any(|vp| vp.source.start >= 6.0));
+    }
+
+    #[test]
     fn successive_merges_refresh_only_the_remaining_voice_unless_forgotten() {
         use crate::import::{ImportOptions, import_file};
         use broscribe_core::ops;
@@ -7613,7 +7657,7 @@ mod follow_up_tests {
             .write(|tx| {
                 tx.save_person(&person)?;
                 tx.save_voiceprints(&existing)?;
-                save_confirmed_samples(
+                let (message, _) = save_confirmed_samples(
                     tx,
                     &meeting,
                     &model,
@@ -7625,6 +7669,7 @@ mod follow_up_tests {
                         ..Default::default()
                     },
                 )?;
+                assert_eq!(message, "0 voice samples confirmed");
                 Ok(())
             })
             .unwrap();

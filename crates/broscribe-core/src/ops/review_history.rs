@@ -1777,9 +1777,16 @@ impl ReviewEdit {
                     let Some(sp) = meeting.speaker(id) else {
                         continue;
                     };
+                    // Replay can withdraw the only sample and clear the centroid
+                    // together. Use the same evidence as the forward edit, after
+                    // checking that no subsequent forget changed the receipt.
+                    let renewed = authorized_reconfirm.contains(&id)
+                        || originals[&meeting.id].speaker(id).is_some_and(|prior| {
+                            prior.centroid.is_some() && prior.named_person() == sp.named_person()
+                        });
                     if sp.centroid.is_some()
                         || super::transcript_edits::speaker_voice_is_forgotten(
-                            &lib, &meeting, sp, false,
+                            &lib, &meeting, sp, renewed,
                         )?
                     {
                         continue;

@@ -1141,7 +1141,7 @@ impl Server {
 #[tool_router(router = library_reads)]
 impl Server {
     #[tool(
-        description = "Find meetings by title, tags, participants or dates. Supports cursor paging via page_size.",
+        description = "Find meetings by title, tags, participants or dates. Page via page_size.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn search_meetings(
@@ -1182,7 +1182,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Search utterances via keyword, semantic or hybrid ranking (falls back to keyword in default auto mode when vectors are unavailable). Supports cursor paging via page_size.",
+        description = "Search utterances by keyword, semantic or hybrid ranking. Auto uses keywords if vectors are unavailable. Page via page_size.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn search_utterances(
@@ -1281,7 +1281,7 @@ impl Server {
     }
 
     #[tool(
-        description = "List action items filtered by owner, status, meeting, date or query. Supports cursor paging via page_size.",
+        description = "List action items filtered by owner, status, meeting, date or query. Page via page_size.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn list_action_items(
@@ -1612,7 +1612,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Counts-only technical diagnostics (versions, library/queue/journal counts, agent health, platform capabilities); never includes private text, names or paths.",
+        description = "Versions, library/queue/journal counts, agent health and platform capabilities. Excludes private text, names and paths.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn get_diagnostics(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
@@ -3476,9 +3476,8 @@ fn transcript(lib: &Library, p: &TranscriptParams) -> Result<Value> {
     Ok(out)
 }
 
-/// Strips schemars metadata that bloats `tools/list` without affecting
-/// validation or MCP client compatibility: root `$schema`, null and empty-list
-/// defaults, redundant type and format hints, pure-string `oneOf` enum wrappers, and
+/// Keep `tools/list` compact without changing validation. Drop redundant
+/// schema metadata and empty property maps, fold string enums and inline
 /// single-use `$defs` (preserving `SessionEdit`).
 fn compact_router<S>(mut router: ToolRouter<S>) -> ToolRouter<S> {
     for route in router.map.values_mut() {
@@ -3489,6 +3488,13 @@ fn compact_router<S>(mut router: ToolRouter<S>) -> ToolRouter<S> {
 
 fn compact_input_schema(root: &mut rmcp::model::JsonObject) {
     root.remove("$schema");
+    if root
+        .get("properties")
+        .and_then(Value::as_object)
+        .is_some_and(|p| p.is_empty())
+    {
+        root.remove("properties");
+    }
     compact_schema_node(root);
     inline_single_use_defs(root);
 }
