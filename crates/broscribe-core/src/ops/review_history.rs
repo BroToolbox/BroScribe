@@ -1572,6 +1572,7 @@ impl ReviewEdit {
                 // after Undo from audio that stays with the same speaker.
                 super::retract_live_samples(tx, &originals[&meeting.id], &meeting)?;
             }
+            let pending_before = meeting.pending_confirmations.len();
             if change.lines.is_some() && self.merge.is_none() {
                 let before = &originals[&meeting.id].utterance_people;
                 let mut rekeyed = Vec::new();
@@ -1743,6 +1744,22 @@ impl ReviewEdit {
                     } else {
                         centroid_request = Some((key, value, revision));
                     }
+                }
+            }
+            // Use the receipt, not today's profile. A sample present at merge
+            // time may since have been deliberately removed in People.
+            if self.line_merge && meeting.pending_confirmations.len() > pending_before {
+                let excluded = self
+                    .people
+                    .values()
+                    .flat_map(|profile| profile.known_prints.values())
+                    .filter(|p| {
+                        p.model == self.model && p.source.meeting_id.as_ref() == Some(&meeting.id)
+                    })
+                    .map(|p| p.id.clone())
+                    .collect();
+                for request in &mut meeting.pending_confirmations[pending_before..] {
+                    request.exclude_samples(&excluded);
                 }
             }
             save_and_index(tx, index, &mut meeting)?;

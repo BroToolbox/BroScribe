@@ -43,7 +43,7 @@
 //! a later job). `done` jobs of the confirm, playback and vectors kinds are
 //! removed right away, so enqueueing the same key later runs it again.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -1679,6 +1679,8 @@ struct ConfirmationPublication {
     search_confirmation: Option<String>,
     #[serde(default)]
     preserve_existing_samples: bool,
+    #[serde(default)]
+    excluded_sample_ids: BTreeSet<String>,
     forget_fence: Option<String>,
     merge_voice_fence: Option<MergeVoiceFence>,
 }
@@ -2203,7 +2205,8 @@ fn commit_speaker_centroids(
                 continue;
             }
             let key = format!("{}/reconfirm/{parent}/{sp_id}", meeting.id);
-            let request = ConfirmationRequest::new(tx, key, payload, revision.clone());
+            let mut request = ConfirmationRequest::new(tx, key, payload, revision.clone());
+            request.exclude_samples(&publication.excluded_sample_ids);
             let request = if publication.preserve_existing_samples {
                 request.bind_merge(&meeting, [sp_id])?
             } else {
@@ -2436,7 +2439,9 @@ fn save_confirmed_samples(
         if slots == 0 {
             break;
         }
-        if !vps.embeddings.iter().any(|e| e.id == p.id) {
+        if !publication.excluded_sample_ids.contains(&p.id)
+            && !vps.embeddings.iter().any(|e| e.id == p.id)
+        {
             vps.embeddings.push(p);
             slots -= 1;
         }
@@ -6900,28 +6905,41 @@ mod follow_up_tests {
             "redo-merge.wav",
             &[(Some(0), 3.0), (Some(1), 3.0), (Some(2), 3.0)],
         );
-        let out = import_file(
-            &fx.env(),
-            &mut crate::testutil::models(),
-            &wav,
-            &ImportOptions::default(),
-        )
-        .unwrap();
+        let mut models = crate::testutil::models();
+        let out = import_file(&fx.env(), &mut models, &wav, &ImportOptions::default()).unwrap();
         let s1 = SpeakerId::new(1).unwrap();
-        let person = schema::Person::new(fx.lib.new_person_id(), "Synthetic Ana");
         fx.lib
             .write(|tx| {
-                tx.save_person(&person)?;
                 let mut meeting = tx.load_meeting(&out.meeting_id)?;
                 let centroid = meeting.speaker(s1).unwrap().centroid.clone().unwrap();
                 set_test_turns(&mut meeting, &[1, 2, 3]);
-                let speaker = meeting.speaker_mut(s1).unwrap();
-                speaker.centroid = Some(centroid);
-                speaker.assignment = Assignment::Confirmed;
-                speaker.person_id = Some(person.id.clone());
+                meeting.speaker_mut(s1).unwrap().centroid = Some(centroid);
                 tx.save_meeting(&meeting)
             })
             .unwrap();
+        let person = ops::with_index(&fx.lib, |tx, idx| {
+            let samples = confirmation_samples(
+                tx.library(),
+                &fx.chain,
+                models.embedder.as_ref(),
+                &out.meeting_id,
+                s1,
+            )?;
+            ops::name_speaker(
+                tx,
+                idx,
+                &out.meeting_id,
+                s1,
+                "Synthetic Ana",
+                samples,
+                &model,
+            )
+        })
+        .unwrap()
+        .person_id;
+        let original = fx.lib.load_voiceprints(&person).unwrap().embeddings[0]
+            .id
+            .clone();
         let merge_next = || {
             ops::with_index(&fx.lib, |tx, idx| {
                 let meeting = tx.load_meeting(&out.meeting_id)?;
@@ -6938,7 +6956,7 @@ mod follow_up_tests {
         let mut second = merge_next();
         let learned_after = |time| {
             fx.lib
-                .load_voiceprints(&person.id)
+                .load_voiceprints(&person)
                 .unwrap()
                 .embeddings
                 .iter()
@@ -6946,6 +6964,9 @@ mod follow_up_tests {
         };
         let _ = super::tests::run(&fx, &cache);
         assert!(learned_after(6.5));
+        fx.lib
+            .write(|tx| ops::remove_voice_sample(tx, &person, &original))
+            .unwrap();
         second.replay(&fx.lib, false).unwrap();
         assert!(!learned_after(6.5), "Undo withdraws ABC");
         let _ = super::tests::run(&fx, &cache);
@@ -6955,6 +6976,16 @@ mod follow_up_tests {
         );
         first.replay(&fx.lib, false).unwrap();
         assert!(!learned_after(3.5));
+        let _ = super::tests::run(&fx, &cache);
+        assert!(
+            !fx.lib
+                .load_voiceprints(&person)
+                .unwrap()
+                .embeddings
+                .iter()
+                .any(|vp| vp.id == original),
+            "Undo must not relearn a sample removed in People"
+        );
         first.replay(&fx.lib, true).unwrap();
         let _ = super::tests::run(&fx, &cache);
         assert!(
