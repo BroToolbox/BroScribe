@@ -206,9 +206,15 @@ fn requires_current_attribution(print: &Voiceprint) -> bool {
 /// behind a removed sample separately from a changing voice score or suggestion.
 #[derive(Clone, PartialEq)]
 struct ReaderOwner {
-    speaker: SpeakerId,
+    speaker: ReaderDecision,
+    shown: Option<ReaderDecision>,
     group: Option<SpeakerGroup>,
     rejections: Vec<PersonId>,
+}
+
+#[derive(Clone, PartialEq)]
+struct ReaderDecision {
+    id: SpeakerId,
     dismissed: Option<DateTime<FixedOffset>>,
     live_override: bool,
     forget_revision: Option<String>,
@@ -216,23 +222,57 @@ struct ReaderOwner {
 
 impl ReaderOwner {
     fn at_removal(meeting: &Meeting, person: &PersonId, print: &Voiceprint) -> Option<Self> {
-        let speaker = meeting.speakers.iter().find(|sp| {
-            sp.assignment != Assignment::Confirmed
-                && sp.named_person().is_none_or(|p| p == person)
-                && sample_of_speaker(print, meeting, sp.id, None)
-        })?;
-        Some(Self::of(meeting, speaker))
+        meeting.speakers.iter().find_map(|sp| {
+            if !sample_of_speaker(print, meeting, sp.id, None) {
+                return None;
+            }
+            let shown = meeting.speaker(effective_speaker(meeting, sp.id))?;
+            [sp, shown]
+                .into_iter()
+                .all(|s| {
+                    s.assignment != Assignment::Confirmed
+                        && s.named_person().is_none_or(|p| p == person)
+                })
+                .then(|| Self::of(meeting, sp, shown))
+        })
     }
 
-    fn of(meeting: &Meeting, speaker: &Speaker) -> Self {
+    fn of(meeting: &Meeting, speaker: &Speaker, shown: &Speaker) -> Self {
+        let decision = |s: &Speaker| ReaderDecision {
+            id: s.id,
+            dismissed: s.review_dismissed_at,
+            live_override: s.live_speaker_override,
+            forget_revision: meeting.speaker_forget_revisions.get(&s.id).cloned(),
+        };
         Self {
-            speaker: speaker.id,
+            speaker: decision(speaker),
+            shown: (shown.id != speaker.id).then(|| decision(shown)),
             group: group_of(meeting, speaker.id).cloned(),
-            rejections: effective_rejections(meeting, effective_speaker(meeting, speaker.id)),
-            dismissed: speaker.review_dismissed_at,
-            live_override: speaker.live_speaker_override,
-            forget_revision: meeting.speaker_forget_revisions.get(&speaker.id).cloned(),
+            rejections: effective_rejections(meeting, shown.id),
         }
+    }
+
+    fn supports(
+        meeting: &Meeting,
+        speaker: &Speaker,
+        person: &PersonId,
+        saved: Option<&Self>,
+    ) -> bool {
+        // A grouped member keeps its old automatic name even when the
+        // user confirms the displayed group as someone else.
+        let Some(shown) = meeting.speaker(effective_speaker(meeting, speaker.id)) else {
+            return false;
+        };
+        if [speaker, shown]
+            .into_iter()
+            .any(|s| s.named_person().is_some_and(|p| p != person))
+            || (shown.id != speaker.id && effective_rejections(meeting, shown.id).contains(person))
+        {
+            return false;
+        }
+        speaker.named_person() == Some(person)
+            || shown.named_person() == Some(person)
+            || saved.is_some_and(|owner| *owner == Self::of(meeting, speaker, shown))
     }
 }
 
@@ -256,10 +296,12 @@ fn speaker_sample_supported(
             print.source.kind,
             VoiceprintKind::Captions | VoiceprintKind::UiActivity
         );
-        let unchanged_reader = sp.named_person().is_none()
-            && removed_reader.is_some_and(|owner| *owner == ReaderOwner::of(meeting, sp));
-        if (sp.named_person() != Some(person) && !unchanged_reader)
-            || (!reader && sp.assignment != Assignment::Confirmed)
+        if reader {
+            if !ReaderOwner::supports(meeting, sp, person, removed_reader) {
+                return false;
+            }
+        } else if sp.named_person() != Some(person)
+            || sp.assignment != Assignment::Confirmed
             || (print.source.kind == VoiceprintKind::LiveConfirmation
                 && sp
                     .live_promotion

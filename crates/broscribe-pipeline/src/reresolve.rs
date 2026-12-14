@@ -1342,11 +1342,11 @@ mod tests {
         check_promoted_reader_transfer(VoiceprintKind::Captions);
     }
 
-    fn check_promoted_reader_transfer(kind: VoiceprintKind) {
+    fn promoted_reader_meetings(kind: VoiceprintKind) -> (Fixture, MeetingId, MeetingId) {
         use crate::caption_replay::tests::{
             caption_embeddings, import_captioned_turns, saved_caption, write_saved_captions,
         };
-        use broscribe_core::{config::UiSpeakerNaming, schema::Strength};
+        use broscribe_core::config::UiSpeakerNaming;
         use broscribe_readers::{ActivitySignal, ReaderEvent, SpeakerActivityEvent};
         let fx = Fixture::new();
         let model = caption_models().embedder.model_id().to_owned();
@@ -1408,6 +1408,118 @@ mod tests {
             activity_meeting(11.0)
         };
         realign(&other);
+        (fx, id, other)
+    }
+
+    #[test]
+    fn grouped_reader_removal_checks_the_group_name_for_an_automatic_member() {
+        check_grouped_reader_removal(VoiceprintKind::Captions);
+    }
+
+    #[test]
+    fn grouped_reader_removal_checks_the_group_name_for_a_suggested_member() {
+        check_grouped_reader_removal(VoiceprintKind::UiActivity);
+    }
+
+    fn check_grouped_reader_removal(kind: VoiceprintKind) {
+        use broscribe_core::{
+            config::UiSpeakerNaming,
+            schema::{GroupOrigin, Strength},
+        };
+
+        let (fx, id, _) = promoted_reader_meetings(kind);
+        let model = caption_models().embedder.model_id().to_owned();
+        let person = niko(&fx).id;
+        let load = || fx.lib.load_meeting(&id).unwrap();
+        let first = first_voice(&fx, &id);
+        let bo = load()
+            .speaker(first)
+            .unwrap()
+            .named_person()
+            .unwrap()
+            .clone();
+        let expected = if kind == VoiceprintKind::UiActivity {
+            super::re_resolve_with_live(
+                &fx.lib,
+                &model,
+                Some(&Thresholds {
+                    auto_name: None,
+                    ..strict()
+                }),
+                &fx.config.live,
+                UiSpeakerNaming::Off,
+            )
+            .unwrap();
+            Assignment::Suggested
+        } else {
+            Assignment::Auto
+        };
+        let second = second_voice(&fx, &id).id;
+        let name = |who: &str| {
+            ops::with_index(&fx.lib, |tx, idx| {
+                ops::name_speaker(tx, idx, &id, first, who, vec![], &model)
+            })
+            .unwrap()
+        };
+        name(person.as_str());
+        let fence = ops::SpeakerFence::of(&load());
+        ops::with_index(&fx.lib, |tx, idx| {
+            ops::group_speakers(
+                tx,
+                idx,
+                &id,
+                first,
+                &[second],
+                GroupOrigin::User,
+                &fence,
+                &model,
+                None,
+            )
+        })
+        .unwrap();
+        // Confirm the group before removal so a later rename leaves the
+        // member's recording-time override unchanged.
+        name(person.as_str());
+        let grouped = load();
+        assert_eq!(ops::effective_speaker(&grouped, second), first);
+        assert_eq!(grouped.speaker(second).unwrap().assignment, expected);
+        let samples = || fx.lib.load_voiceprints(&person).unwrap();
+        let sample = samples()
+            .embeddings
+            .into_iter()
+            .find(|p| p.source.kind == kind && p.source.meeting_id.as_ref() == Some(&id))
+            .unwrap();
+        assert_eq!(sample.source.speaker_id, Some(second));
+        assert_eq!(sample.strength, Strength::Confirmed);
+        let mut removal = ops::with_index(&fx.lib, |tx, idx| {
+            ops::record_review_edit(tx, idx, &model, |tx, _| {
+                ops::remove_voice_sample(tx, &person, &sample.id)
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap();
+        removal.replay(&fx.lib, false).unwrap();
+        assert!(samples().embeddings.contains(&sample));
+        removal.replay(&fx.lib, true).unwrap();
+        name(bo.as_str());
+        let after = load();
+        assert_eq!(ops::effective_speaker(&after, second), first);
+        assert_eq!(after.speaker(first).unwrap().named_person(), Some(&bo));
+        assert_eq!(after.speaker(second), grouped.speaker(second));
+        let removed = samples();
+        let undo = removal.replay(&fx.lib, false);
+        ops::check_overlay(&after, Some(&ops::caption_proven(&fx.lib, &after).unwrap())).unwrap();
+        assert_eq!(undo.unwrap_err().code(), "identity_edit_changed");
+        assert_eq!(samples(), removed);
+        assert_eq!(load(), after);
+    }
+
+    fn check_promoted_reader_transfer(kind: VoiceprintKind) {
+        use broscribe_core::{config::UiSpeakerNaming, schema::Strength};
+
+        let (fx, id, other) = promoted_reader_meetings(kind);
+        let model = caption_models().embedder.model_id().to_owned();
         let person = niko(&fx).id;
         let samples = || {
             fx.lib
@@ -1419,7 +1531,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(samples().len(), 2);
-        if captions {
+        if kind == VoiceprintKind::Captions {
             // Neither caption wins the combined turn after re-identification.
             ops::with_index(&fx.lib, |tx, idx| {
                 let m = tx.load_meeting(&id)?;
