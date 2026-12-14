@@ -761,6 +761,7 @@ enum LocalizedScope {
 /// Populated as views migrate in P0-3+.
 const LOCALIZED_SOURCES: &[LocalizedScope] = &[
     LocalizedScope::WholeFile("ui/keymap.rs"),
+    LocalizedScope::WholeFile("ui/preferred_languages.rs"),
     LocalizedScope::WholeFile("ui/sidebar.rs"),
     LocalizedScope::WholeFile("views/interim.rs"),
     LocalizedScope::WholeFile("views/settings/general.rs"),
@@ -805,7 +806,17 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
             "NotificationHost::post_update_if_ready",
         ],
     ),
-    LocalizedScope::Items("ui/select.rs", &["no_matches", "Picker::render"]),
+    LocalizedScope::Items(
+        "ui/select.rs",
+        &[
+            "no_matches",
+            "Picker::render",
+            "option_row",
+            "Options::search",
+            "add_language_options",
+            "language_options",
+        ],
+    ),
     LocalizedScope::Items(
         "launch.rs",
         &[
@@ -2079,6 +2090,7 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                 | "scroll_text_body"
                 | "settings_link"
                 | "apply_setting"
+                | "try_apply_setting"
                 | "setting_notice"
                 | "use_keyed_state"
                 | "arg"
@@ -2158,7 +2170,10 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
             return;
         }
 
-        if matches!(last.as_deref(), Some("field_row" | "field_heading")) {
+        if matches!(
+            last.as_deref(),
+            Some("field" | "field_row" | "field_heading")
+        ) {
             for (idx, arg) in call.args.iter().enumerate() {
                 if idx == 0 {
                     self.visit_allowlisted_string_expr(arg);
@@ -2255,6 +2270,8 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                     Some(
                         "Switch::new"
                             | "Picker::new"
+                            | "Picker::add_language"
+                            | "PreferredLanguagesEditor::new"
                             | "Button::new"
                             | "OptionItem::new"
                             | "MenuItemSpec::new"

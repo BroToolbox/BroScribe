@@ -72,6 +72,8 @@ impl SearchableListDelegate for Options {
                 checked,
                 place: (ix.row, self.items_count(0)),
                 list: self.label.clone(),
+                starred: false,
+                a11y_description: None,
             },
             cx,
         ))

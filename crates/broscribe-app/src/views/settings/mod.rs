@@ -104,43 +104,87 @@ fn ssd_caveat_for(host: broscribe_platform::HostPlatform) -> String {
 // Shared helpers (also used by the setup assistant)
 // ---------------------------------------------------------------------------
 
-/// Applies `edit` to a fresh `config.toml` and saves it as the next
+#[cfg(test)]
+pub(crate) fn edit_config(data_dir: &Path, edit: impl FnOnce(&mut Config)) -> Result<Config> {
+    try_edit_config(data_dir, |config| {
+        edit(config);
+        Ok(())
+    })
+    .map(|(config, ())| config)
+}
+
+/// Applies fallible `edit` to a fresh `config.toml` and saves it as the next
 /// revision under the data directory's config lock (`Config::update`;
 /// blocking, call off the main thread). Returns the saved config. `edit`
 /// takes no other lock; read-only, lock-free `models.toml` reads via
 /// `effective_profile(&data_dir)` are permitted.
-pub(crate) fn edit_config(data_dir: &Path, edit: impl FnOnce(&mut Config)) -> Result<Config> {
-    Config::update(data_dir, |config| {
-        edit(config);
-        Ok(())
-    })
-    .map(|(config, ())| config.into_effective(data_dir))
+fn try_edit_config<T>(
+    data_dir: &Path,
+    edit: impl FnOnce(&mut Config) -> Result<T>,
+) -> Result<(Config, T)> {
+    Config::update(data_dir, edit).map(|(config, value)| (config.into_effective(data_dir), value))
 }
 
-pub(crate) fn update_config_cause(
+fn try_update_config_cause<T: Send + 'static>(
     state: &Entity<AppState>,
-    edit: impl FnOnce(&mut Config) + Send + 'static,
+    edit: impl FnOnce(&mut Config) -> Result<T> + Send + 'static,
     cx: &mut App,
-) -> Task<std::result::Result<(), String>> {
+) -> Task<std::result::Result<T, String>> {
     let data_dir = state.read(cx).paths().data_dir.clone();
     let task = state
         .read(cx)
         .cli()
         .spawn(cx.background_executor(), async move {
-            edit_config(&data_dir, edit)
+            try_edit_config(&data_dir, edit)
         });
     let state = state.clone();
     cx.spawn(async move |cx| {
-        let config = task.await.map_err(|e| {
+        let (config, value) = task.await.map_err(|e| {
             tracing::warn!(code = e.code(), "saving the settings");
             core_user_text(&e)
         })?;
         state.update(cx, |s, cx| s.apply_saved_config(config, cx));
+        Ok(value)
+    })
+}
+
+const PREFERRED_LANGUAGES_CONTROL: &str = "preferred-languages";
+
+/// Even a refused removal must publish the fresh list to both windows.
+pub(super) fn save_preferred_language(
+    state: &Entity<AppState>,
+    action: crate::ui::preferred_languages::PreferredLanguageAction,
+    cx: &mut App,
+) -> Task<std::result::Result<(), String>> {
+    use crate::ui::preferred_languages::{
+        PreferredLanguageAction, apply_preferred_language_action,
+    };
+    let task = try_update_config_cause(
+        state,
+        move |config| {
+            let changed = apply_preferred_language_action(config, &action)?;
+            let PreferredLanguageAction::Remove(tag) = action else {
+                return Ok(false);
+            };
+            Ok(!changed
+                && config
+                    .effective_preferred_languages()
+                    .iter()
+                    .any(|s| s.eq_ignore_ascii_case(&tag)))
+        },
+        cx,
+    );
+    cx.spawn(async move |cx| {
+        if task.await? {
+            return Err(cx.update(|cx| {
+                crate::i18n::t(crate::i18n::Key::PreferredLanguagesKeepOne, cx).to_owned()
+            }));
+        }
         Ok(())
     })
 }
 
-/// [`edit_config`] on the background executor, then hands the saved config
+/// [`try_edit_config`] on the background executor, then hands the saved config
 /// to [`AppState`] (which drops it if a newer revision is already applied).
 /// Resolves to the failure line on failure ("Couldn't save the settings.
 /// {Cause}."), the error itself going to the log.
@@ -149,7 +193,23 @@ pub(crate) fn update_config(
     edit: impl FnOnce(&mut Config) + Send + 'static,
     cx: &mut App,
 ) -> Task<std::result::Result<(), String>> {
-    let task = update_config_cause(state, edit, cx);
+    try_update_config(
+        state,
+        move |config| {
+            edit(config);
+            Ok(())
+        },
+        cx,
+    )
+}
+
+/// Fallible counterpart of [`update_config`] for callers that validate before saving.
+pub(crate) fn try_update_config(
+    state: &Entity<AppState>,
+    edit: impl FnOnce(&mut Config) -> Result<()> + Send + 'static,
+    cx: &mut App,
+) -> Task<std::result::Result<(), String>> {
+    let task = try_update_config_cause(state, edit, cx);
     cx.spawn(async move |_| {
         task.await
             .map_err(|cause| failure_text("Couldn't save the settings.", &cause, ""))
@@ -1099,11 +1159,13 @@ pub(crate) fn row() -> Div {
 // ---- models (shared in crate::model_catalog) ----
 
 pub(crate) use crate::model_catalog::{
-    ModelRow, ModelsList, ProfileChoice, PullCancel, PullState, hotword_note, model_state_label,
+    ModelRow, ModelsList, PullCancel, PullState, hotword_note, model_state_label,
     parse_models_list, required_profile_models, spawn_pull, transcription_block, verify_failure,
 };
 #[cfg(test)]
-pub(crate) use crate::model_catalog::{PullProgress, download_failure, parse_pull_line, run_pull};
+pub(crate) use crate::model_catalog::{
+    ProfileChoice, PullProgress, download_failure, parse_pull_line, run_pull,
+};
 
 /// “Couldn't open that folder as a library. {Cause}.” (SET-64, WRT-08).
 pub(crate) fn library_open_failure(cause: &str) -> String {
@@ -1334,6 +1396,7 @@ pub struct SettingsView {
     retention: RetentionGuard,
     speaker_grouping: SpeakerGroupingEditor,
     speaker_naming: SpeakerNamingEditor,
+    failed_language_add: Option<String>,
     setting_notices: std::collections::BTreeMap<&'static str, Notice>,
     localized_notices: BTreeMap<&'static str, SettingNoticeKind>,
     saving: std::collections::BTreeSet<&'static str>,
@@ -1627,6 +1690,7 @@ impl SettingsView {
             retention,
             speaker_grouping,
             speaker_naming,
+            failed_language_add: None,
             setting_notices: std::collections::BTreeMap::new(),
             localized_notices: BTreeMap::new(),
             saving: std::collections::BTreeSet::new(),
@@ -1977,10 +2041,26 @@ impl SettingsView {
         edit: impl FnOnce(&mut Config) + Send + 'static,
         cx: &mut Context<Self>,
     ) {
+        self.try_apply_setting(
+            control,
+            move |config| {
+                edit(config);
+                Ok(())
+            },
+            cx,
+        );
+    }
+
+    fn try_apply_setting(
+        &mut self,
+        control: &'static str,
+        edit: impl FnOnce(&mut Config) -> Result<()> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
         if !self.begin_save(control, cx) {
             return;
         }
-        let task = update_config_cause(&self.state, edit, cx);
+        let task = try_update_config_cause(&self.state, edit, cx);
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| this.finish_save_cause(control, result, cx));
@@ -3189,6 +3269,7 @@ impl SettingsView {
                     allow_unverified,
                     require_installed: true,
                     expected_search: expected_search.map(str::to_owned),
+                    preselect_asr_from: None,
                     from_pull: false,
                 },
                 cx,
@@ -4096,17 +4177,19 @@ pub(crate) fn speech_model_choices<V: 'static>(
     id: &'static str,
     list: &ModelsList,
     active_asr: &str,
-    language: Option<&str>,
+    languages: &[String],
     disabled: bool,
     cx: &Context<V>,
     select: fn(&mut V, String, &mut Context<V>),
 ) -> ChoiceGroup {
     use crate::i18n::{self, Key};
+    let locale = i18n::locale(cx);
     let mut choices = ChoiceGroup::new(
-        kit::stack().items_start(),
+        kit::stack().w_full().min_w_0().items_start(),
         id,
         i18n::t(Key::SpeechModel, cx),
-    );
+    )
+    .always_radios();
     let candidates: Vec<&ModelRow> = list
         .rows
         .iter()
@@ -4114,18 +4197,18 @@ pub(crate) fn speech_model_choices<V: 'static>(
             row.roles.iter().any(|r| r == "asr") && (row.platform_supported || row.id == active_asr)
         })
         .collect();
-    let langs: Vec<String> = language
-        .map(str::trim)
-        .filter(|lang| !lang.is_empty())
-        .map(|lang| vec![lang.to_owned()])
-        .unwrap_or_default();
-    let ranked = crate::model_catalog::rank_speech_models(&candidates, &langs);
-    let recommended_id = crate::model_catalog::recommended_speech_model(&ranked, &langs);
+    let ranked = crate::model_catalog::rank_speech_models(&candidates, languages);
+    let recommended_id = crate::model_catalog::recommended_speech_model(&ranked, languages);
+    let badge_langs = crate::model_catalog::dedup_normalized_langs(languages);
     for row in ranked {
         let name = list.model_name(&row.id);
         let selected = row.id == active_asr;
         let is_top_recommended = recommended_id == Some(row.id.as_str());
         let unverified_custom = !row.license_verified && !selected;
+        let avg_fit = (!languages.is_empty())
+            .then(|| crate::model_catalog::fit_score(row, languages))
+            .flatten();
+        let dimmed = !row.platform_supported || avg_fit.is_some_and(|score| score < 2.0);
         let multilingual = row.languages.iter().any(|lang| lang == "*");
         let mut facts = Vec::new();
         if multilingual {
@@ -4140,7 +4223,7 @@ pub(crate) fn speech_model_choices<V: 'static>(
             ));
         }
         if row.bytes > 0 {
-            facts.push(crate::ui::format::bytes_in(i18n::locale(cx), row.bytes));
+            facts.push(crate::ui::format::bytes_in(locale, row.bytes));
         }
         let runtime_label = row
             .runtime_label
@@ -4150,19 +4233,10 @@ pub(crate) fn speech_model_choices<V: 'static>(
         if let Some(runtime) = runtime_label {
             facts.push(runtime.to_owned());
         }
-        let lang_badge = langs
-            .first()
-            .map(|lang| speech_models::language_score_badge_parts(row, lang, cx));
-        if let Some(lang) = langs.first()
-            && crate::model_catalog::language_score(row, lang)
-                == crate::model_catalog::LanguageSupport::Unsupported
-        {
-            facts.push(i18n::fmt(
-                Key::SpeechUnsupported,
-                &[("language", crate::ui::format::language_name(lang))],
-                cx,
-            ));
-        }
+        let lang_badges: Vec<_> = badge_langs
+            .iter()
+            .map(|lang| speech_models::language_score_badge_parts(row, lang, cx))
+            .collect();
         if unverified_custom {
             facts.push(i18n::t(Key::SpeechUnverified, cx).to_owned());
         }
@@ -4174,17 +4248,15 @@ pub(crate) fn speech_model_choices<V: 'static>(
             !disabled && !unverified_custom,
             cx,
             move |this, _, cx| select(this, key.clone(), cx),
-        );
+        )
+        .dimmed(dimmed);
+        let best_label = i18n::t(Key::SpeechModelsBestForYou, cx);
         if is_top_recommended {
-            option = option.trailing(kit::badge(
-                kit::BadgeTone::Neutral,
-                i18n::t(Key::SpeechRecommended, cx),
-                cx,
-            ));
+            option = option.trailing(kit::badge(kit::BadgeTone::Strong, best_label, cx));
         }
         let mut a11y_parts = vec![name];
         if is_top_recommended {
-            a11y_parts.push(i18n::t(Key::SpeechRecommended, cx).to_owned());
+            a11y_parts.push(best_label.to_owned());
         }
         if !facts.is_empty() {
             a11y_parts.push(facts.join(" · "));
@@ -4205,10 +4277,21 @@ pub(crate) fn speech_model_choices<V: 'static>(
                 cx,
             ));
         }
-        if let Some((_, ref badge_label)) = lang_badge {
+        let for_text = (!badge_langs.is_empty())
+            .then(|| speech_models::for_your_languages_label(badge_langs.len(), cx));
+        let fit_score_display =
+            avg_fit.map(|score| speech_models::fit_score_display(score, locale, cx));
+        if let (Some(for_label), Some((score_text, _))) = (for_text, &fit_score_display) {
+            a11y_parts.push(format!("{for_label} {score_text}"));
+        } else if let Some(for_label) = for_text
+            && !lang_badges.is_empty()
+        {
+            a11y_parts.push(for_label.to_owned());
+        }
+        for (_, badge_label) in &lang_badges {
             a11y_parts.push(badge_label.clone());
         }
-        let has_metrics = row.accuracy.is_some() || row.speed.is_some() || lang_badge.is_some();
+        let has_metrics = row.accuracy.is_some() || row.speed.is_some() || !lang_badges.is_empty();
         if !facts.is_empty() || has_metrics {
             let facts_text = facts.join(" · ");
             let mut details = kit::stack().w_full().min_w_0().gap_1();
@@ -4242,7 +4325,24 @@ pub(crate) fn speech_model_choices<V: 'static>(
                         cx,
                     ));
                 }
-                if let Some((tone, badge_label)) = lang_badge {
+                if let Some(for_label) = for_text {
+                    meter_row = meter_row.child(
+                        div()
+                            .text_role(TextRole::Caption)
+                            .text_color(cx.theme().muted_foreground)
+                            .child(for_label),
+                    );
+                }
+                if let Some((score_text, color)) = fit_score_display {
+                    meter_row = meter_row.child(
+                        div()
+                            .text_role(TextRole::Caption)
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(color)
+                            .child(score_text),
+                    );
+                }
+                for (tone, badge_label) in lang_badges {
                     meter_row = meter_row.child(kit::badge(tone, badge_label, cx));
                 }
                 details = details.child(meter_row);
@@ -11116,5 +11216,135 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
         assert!(!state.read_with(cx, |s, cx| {
             s.model_catalog().read(cx).any_pull_in_progress()
         }));
+    }
+
+    #[gpui::test]
+    fn transcription_language_picker_reorders_live_and_keeps_model_warning(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.profile.asr = "parakeet-en".into();
+        cfg.default_language = Some("fr".into());
+        let listing = serde_json::json!({
+            "models": [
+                {
+                    "id": "parakeet-en",
+                    "display_name": "Parakeet English",
+                    "roles": ["asr"],
+                    "languages": ["en"],
+                    "state": "installed",
+                    "active_for": ["asr"],
+                    "license": "CC-BY-4.0",
+                    "license_verified": true,
+                    "platform_supported": true
+                }
+            ],
+            "profiles": [
+                {
+                    "id": "parakeet-en",
+                    "description": "Parakeet English",
+                    "asr": "parakeet-en",
+                    "languages": ["en"],
+                    "active": true
+                }
+            ]
+        });
+        let list_for_cli = listing.clone();
+        let cli = TestCli::fake(move |req, _| {
+            if req.full_joined().contains("models list") {
+                return Ok(list_for_cli.clone());
+            }
+            Ok(serde_json::json!({}))
+        });
+        let (state, view, visual) = settings_root_window_with(cx, dir.path(), cfg, cli);
+        visual.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.set_page(SettingsPage::Transcription, window, cx);
+                let list = parse_models_list(&listing);
+                this.state
+                    .read(cx)
+                    .model_catalog()
+                    .clone()
+                    .update(cx, |c, cx| c.set_list_for_tests(list, cx));
+            });
+        });
+        visual.run_until_parked();
+
+        // Update preferred_languages live and verify the warning stays and the picker reorders.
+        state.update(visual, |s, cx| {
+            let mut next = s.config().clone();
+            next.set_preferred_languages(["fr", "ja"]).unwrap();
+            s.set_config(next, cx);
+        });
+        visual.run_until_parked();
+
+        let trigger = visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            let (_, warning) = tree.read(tree.find("settings-language-support"));
+            assert!(
+                warning.contains("doesn't list Français · French"),
+                "expected SET-F25 warning to survive P6-2: {warning:?}"
+            );
+            let picker_ix = tree.find("settings-language-picker");
+            assert_eq!(tree.nodes[picker_ix].name, "Meeting language");
+            gpui::base::test_support::snapshots(window)
+                .into_iter()
+                .find(|node| {
+                    node.role() == Some(gpui::Role::ComboBox)
+                        && node.value() == Some("Français · French")
+                })
+                .expect("settings-language-picker ComboBox")
+                .bounds()
+        });
+        visual.simulate_click(
+            gpui::point(trigger.center().x, trigger.top() + gpui::px(12.)),
+            Default::default(),
+        );
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            let list_ix = tree
+                .nodes
+                .iter()
+                .position(|node| node.role == "List" && node.name == "Meeting language")
+                .expect("open settings language list");
+            let items: Vec<_> = tree
+                .subtree(list_ix)
+                .into_iter()
+                .filter(|&ix| tree.nodes[ix].role == "ListItem")
+                .map(|ix| {
+                    (
+                        tree.nodes[ix].name.clone(),
+                        tree.nodes[ix].description.clone(),
+                    )
+                })
+                .collect();
+            assert_eq!(items[0], ("Automatic".into(), String::new()));
+            assert_eq!(
+                items[1],
+                ("Français · French".into(), "In Your languages".into())
+            );
+            assert_eq!(
+                items[2],
+                ("日本語 · Japanese".into(), "In Your languages".into())
+            );
+            assert_eq!(items[3].1, "");
+        });
+        visual.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.language
+                    .update(cx, |input, cx| input.set_value("yue-Hant", window, cx));
+            });
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            let (_, warning) = tree.read(tree.find("settings-language-support"));
+            assert!(
+                warning.contains("doesn't list yue-Hant."),
+                "expected custom tag in SET-F25 warning instead of Other language: {warning:?}"
+            );
+        });
     }
 }

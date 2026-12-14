@@ -58,20 +58,19 @@ impl SetupAssistant {
                         i18n::t(Key::SpeechLanguageNote, cx).into(),
                     )),
                     |label| {
-                        crate::ui::select::Picker::languages(
-                            "setup-language-picker",
-                            label,
-                            &[],
-                            &self.language.read(cx).value(),
-                            cx,
-                            |this, value, window, cx| {
-                                this.language.update(cx, |input, cx| {
-                                    input.set_value(value.to_owned(), window, cx)
-                                });
-                                this.language_error = None;
-                                cx.notify();
-                            },
+                        let languages =
+                            self.state.read(cx).config().effective_preferred_languages();
+                        let saving = self.preferred_languages_saving || self.advancing || self.busy;
+                        crate::ui::preferred_languages::PreferredLanguagesEditor::new(
+                            "setup-your-languages",
+                            &languages,
+                            saving,
                         )
+                        .retry_add(self.failed_language_add.as_deref())
+                        .aria_label(label)
+                        .render(cx, |this, action, _, cx| {
+                            this.apply_preferred_language_action(action, cx);
+                        })
                     },
                     cx,
                 ))

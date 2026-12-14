@@ -2533,6 +2533,17 @@ pub(crate) enum ModelsCmd {
         /// Search destination and grant token from the displayed choice.
         #[arg(long)]
         expect_search: Option<String>,
+        /// Apply a first-run recommendation only for the model and ordered
+        /// languages that Setup ranked.
+        #[arg(long, hide = true, requires = "preselect_languages")]
+        preselect_asr_from: Option<String>,
+        #[arg(
+            long,
+            hide = true,
+            requires = "preselect_asr_from",
+            value_delimiter = ','
+        )]
+        preselect_languages: Vec<String>,
     },
     /// Remove the cached files of an unused model.
     ///

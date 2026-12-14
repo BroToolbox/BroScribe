@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use broscribe_core::names::folded_name;
@@ -8,11 +8,12 @@ use gpui::component::searchable_list::{SearchableListDelegate, SearchableListIte
 use gpui::component::select::{Select, SelectEvent, SelectState};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, AppContext as _, Context, ElementId, Entity, Focusable as _, IntoElement,
-    ParentElement as _, RenderOnce, SharedString, Styled as _, Subscription, Task, Window, div,
+    App, AppContext as _, Context, ElementId, Entity, Focusable as _, InteractiveElement as _,
+    IntoElement, ParentElement as _, RenderOnce, SharedString, Styled as _, Subscription, Task,
+    Window, div,
 };
 
-use super::format::{LANGUAGE_NAMES, language_name};
+use super::format::{LANGUAGE_NAMES, language_display_name};
 use super::type_scale::{TextRole, TextRoleExt as _};
 
 #[derive(Clone, PartialEq)]
@@ -22,6 +23,9 @@ pub(crate) struct OptionItem {
     pub disabled: bool,
     search_terms: Vec<String>,
     detail: Option<SharedString>,
+    starred: bool,
+    a11y_description: Option<SharedString>,
+    searchable: bool,
 }
 
 impl OptionItem {
@@ -32,6 +36,9 @@ impl OptionItem {
             disabled: false,
             search_terms: Vec::new(),
             detail: None,
+            starred: false,
+            a11y_description: None,
+            searchable: true,
         }
     }
 
@@ -42,6 +49,26 @@ impl OptionItem {
 
     pub(crate) fn detail(mut self, detail: Option<String>) -> Self {
         self.detail = detail.map(Into::into);
+        self
+    }
+
+    pub(crate) fn starred(mut self, starred: bool) -> Self {
+        self.starred = starred;
+        self
+    }
+
+    pub(crate) fn a11y_description(mut self, description: Option<SharedString>) -> Self {
+        self.a11y_description = description;
+        self
+    }
+
+    pub(crate) fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    pub(crate) fn searchable(mut self, searchable: bool) -> Self {
+        self.searchable = searchable;
         self
     }
 }
@@ -62,6 +89,9 @@ impl SearchableListItem for OptionItem {
     }
 
     fn matches(&self, query: &str) -> bool {
+        if !self.searchable {
+            return query.is_empty();
+        }
         (self.value.is_empty() && query == "auto")
             || query.split_whitespace().all(|term| {
                 folded_name(&self.label).contains(term)
@@ -73,25 +103,50 @@ impl SearchableListItem for OptionItem {
     // Rows are drawn by `option_row` (each list's `render_item`).
 }
 
+#[derive(Default)]
+struct PickerSearch {
+    query: RefCell<String>,
+    /// Only during set_items, let the select look up a filtered-out
+    /// selection at the index it will restore when the search closes.
+    hidden_selection: Cell<Option<IndexPath>>,
+}
+
 struct Options {
     all: Vec<OptionItem>,
     shown: Vec<OptionItem>,
+    search: Rc<PickerSearch>,
     language_codes: bool,
+    excluded: Vec<String>,
     /// The field's name, which names the open list.
     label: SharedString,
+    locale: crate::i18n::Locale,
 }
 
 impl Options {
-    fn new(all: Vec<OptionItem>, language_codes: bool, label: SharedString) -> Self {
+    fn new(
+        all: Vec<OptionItem>,
+        language_codes: bool,
+        label: SharedString,
+        locale: crate::i18n::Locale,
+    ) -> Self {
         Self {
             shown: all.clone(),
+            search: Rc::default(),
             all,
             language_codes,
+            excluded: Vec::new(),
             label,
+            locale,
         }
     }
 
+    fn excluded(mut self, excluded: Vec<String>) -> Self {
+        self.excluded = excluded;
+        self
+    }
+
     fn search(&mut self, query: &str) {
+        query.clone_into(&mut self.search.query.borrow_mut());
         let code = query.trim();
         let folded = folded_name(code);
         self.shown = self
@@ -101,22 +156,43 @@ impl Options {
             .cloned()
             .collect();
         if self.language_codes
-            && !code.eq_ignore_ascii_case("auto")
-            && valid_code(code)
+            && let Some(canonical) = canonical_language_code(code)
             && !self
+                .excluded
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&canonical))
+        {
+            if let Some(exact_ix) = self
                 .shown
                 .iter()
-                .any(|item| item.value.eq_ignore_ascii_case(code))
-        {
-            self.shown
-                .push(OptionItem::new(code, "Use this language code"));
+                .position(|item| item.value.eq_ignore_ascii_case(&canonical))
+            {
+                if exact_ix > 0 {
+                    let exact = self.shown.remove(exact_ix);
+                    self.shown.insert(0, exact);
+                }
+            } else {
+                self.shown.insert(
+                    0,
+                    OptionItem::new(
+                        canonical.clone(),
+                        crate::i18n::fmt_in(
+                            self.locale,
+                            crate::i18n::Key::SelectLanguageUseCode,
+                            &[("code", &canonical)],
+                        ),
+                    ),
+                );
+            }
         }
     }
 }
 
-fn valid_code(value: &str) -> bool {
-    value.len() <= broscribe_ipc::live::MAX_LANGUAGE_BYTES
-        && crate::views::settings::valid_language_tag(value)
+fn canonical_language_code(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    broscribe_core::config::valid_preferred_language_tag(trimmed)
+        .then(|| broscribe_core::config::normalize_language_tag(trimmed))
+        .flatten()
 }
 
 impl SearchableListDelegate for Options {
@@ -127,6 +203,9 @@ impl SearchableListDelegate for Options {
     }
 
     fn item(&self, index: IndexPath) -> Option<&OptionItem> {
+        if self.search.hidden_selection.get() == Some(index) {
+            return self.all.get(index.row);
+        }
         self.shown.get(index.row)
     }
 
@@ -135,6 +214,11 @@ impl SearchableListDelegate for Options {
         OptionItem: SearchableListItem<Value = V>,
         V: PartialEq,
     {
+        if let Some(ix) = self.search.hidden_selection.get()
+            && SearchableListItem::value(&self.all[ix.row]) == value
+        {
+            return Some(ix);
+        }
         self.shown
             .iter()
             .position(|item| SearchableListItem::value(item) == value)
@@ -161,6 +245,8 @@ impl SearchableListDelegate for Options {
                 checked,
                 place: (ix.row, self.shown.len()),
                 list: self.label.clone(),
+                starred: item.starred,
+                a11y_description: item.a11y_description.clone(),
             },
             cx,
         ))
@@ -176,6 +262,8 @@ pub(crate) struct OptionRow {
     pub place: (usize, usize),
     /// The list's name: the field it chooses for.
     pub list: SharedString,
+    pub starred: bool,
+    pub a11y_description: Option<SharedString>,
 }
 
 /// One row of a toolkit dropdown list (Select, Combobox), drawn by the
@@ -196,10 +284,18 @@ pub(crate) fn option_row(row: OptionRow, cx: &App) -> gpui::AnyElement {
         checked,
         place: (index, count),
         list,
+        starred,
+        a11y_description,
     } = row;
     let name = label.clone();
-    let description = detail.clone();
+    let description = match (detail.as_ref(), a11y_description.as_ref()) {
+        (Some(d), Some(a)) => Some(SharedString::from(format!("{d}, {a}"))),
+        (Some(d), None) => Some(d.clone()),
+        (None, Some(a)) => Some(a.clone()),
+        (None, None) => None,
+    };
     div()
+        .debug_selector(move || format!("option-row-box-{index}"))
         .flex()
         .items_center()
         .justify_between()
@@ -212,7 +308,17 @@ pub(crate) fn option_row(row: OptionRow, cx: &App) -> gpui::AnyElement {
                 .flex_col()
                 .flex_1()
                 .min_w_0()
-                .child(div().min_w_0().truncate().child(label))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .min_w_0()
+                        .when(starred, |el| {
+                            el.child(div().flex_none().text_color(cx.theme().primary).child("★"))
+                        })
+                        .child(div().flex_1().min_w_0().truncate().child(label)),
+                )
                 .children(detail.map(|detail| {
                     div()
                         .min_w_0()
@@ -291,11 +397,14 @@ type Choose = Rc<dyn Fn(&str, &mut Window, &mut App)>;
 
 struct PickerState {
     select: Entity<SelectState<Options>>,
+    search: Rc<PickerSearch>,
     options: Vec<OptionItem>,
+    excluded: Vec<String>,
     selected: String,
     label: SharedString,
+    locale: crate::i18n::Locale,
     choose: Rc<RefCell<Choose>>,
-    _subscription: Subscription,
+    _subscriptions: [Subscription; 2],
 }
 
 /// A controlled Select. Its owner retains the accepted value when a write
@@ -309,6 +418,7 @@ pub(crate) struct Picker {
     disabled: bool,
     searchable: bool,
     language_codes: bool,
+    excluded: Vec<String>,
     clearable: bool,
     compact: bool,
     placeholder: Option<SharedString>,
@@ -353,6 +463,7 @@ impl Picker {
             disabled: false,
             searchable: true,
             language_codes: false,
+            excluded: Vec::new(),
             clearable: false,
             compact: false,
             placeholder: None,
@@ -410,12 +521,13 @@ impl Picker {
         cx: &Context<V>,
         choose: impl Fn(&mut V, &str, &mut Window, &mut Context<V>) + 'static,
     ) -> Self {
-        let selected = if selected.eq_ignore_ascii_case("auto") {
+        let trimmed = selected.trim();
+        let selected = if trimmed.eq_ignore_ascii_case("auto") {
             ""
         } else {
-            selected
+            trimmed
         };
-        let options = language_options(preferred, selected);
+        let options = language_options(preferred, selected, crate::i18n::locale(cx));
         let selected = options
             .iter()
             .find(|option| option.value.eq_ignore_ascii_case(selected))
@@ -425,72 +537,124 @@ impl Picker {
         picker.language_codes = true;
         picker
     }
+
+    pub(crate) fn add_language<V: 'static>(
+        id: impl Into<ElementId>,
+        label: impl Into<SharedString>,
+        excluded: &[String],
+        cx: &Context<V>,
+        choose: impl Fn(&mut V, &str, &mut Window, &mut Context<V>) + 'static,
+    ) -> Self {
+        let label = label.into();
+        let excluded: Vec<String> = excluded
+            .iter()
+            .filter_map(|tag| canonical_language_code(tag))
+            .collect();
+        let options = add_language_options(&excluded);
+        let mut picker = Self::new(id, label.clone(), options, String::new(), cx, choose)
+            .placeholder(label)
+            .compact();
+        picker.language_codes = true;
+        picker.excluded = excluded;
+        picker
+    }
 }
 
 impl RenderOnce for Picker {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let locale = crate::i18n::locale(cx);
         let initial = self
             .options
             .iter()
             .position(|item| item.value == self.selected)
             .map(|row| IndexPath::default().row(row));
         let state = window.use_keyed_state(self.id.clone(), cx, |window, cx| {
-            let select = cx.new(|cx| {
-                SelectState::new(
-                    Options::new(
-                        self.options.clone(),
-                        self.language_codes,
-                        self.label.clone(),
-                    ),
-                    initial,
-                    window,
-                    cx,
-                )
-                .searchable(self.searchable)
-            });
+            let items = Options::new(
+                self.options.clone(),
+                self.language_codes,
+                self.label.clone(),
+                locale,
+            )
+            .excluded(self.excluded.clone());
+            let search = items.search.clone();
+            let select = cx
+                .new(|cx| SelectState::new(items, initial, window, cx).searchable(self.searchable));
             let choose = Rc::new(RefCell::new(self.choose.clone()));
             let on_confirm = choose.clone();
             let clearable = self.clearable;
-            let subscription = cx.subscribe_in(&select, window, move |_, _, event, window, cx| {
+            let confirm = cx.subscribe_in(&select, window, move |_, _, event, window, cx| {
                 let SelectEvent::Confirm(value) = event;
                 if value.is_some() || clearable {
                     let callback = on_confirm.borrow().clone();
                     callback(value.as_deref().unwrap_or_default(), window, cx);
                 }
             });
+            // A refresh while filtering can commit an index in the search
+            // results. Restore it by value only after the menu closes, so
+            // the cursor can still follow the visible results while open.
+            let dismiss = cx.subscribe_in(
+                &select,
+                window,
+                |state: &mut PickerState, select, _: &gpui::DismissEvent, window, cx| {
+                    if select.read(cx).selected_value() == Some(&state.selected) {
+                        select.update(cx, |control, cx| {
+                            control.set_selected_value(&state.selected, window, cx);
+                        });
+                    }
+                },
+            );
             PickerState {
                 select,
+                search,
                 options: self.options.clone(),
+                excluded: self.excluded.clone(),
                 selected: self.selected.clone(),
                 label: self.label.clone(),
+                locale,
                 choose,
-                _subscription: subscription,
+                _subscriptions: [confirm, dismiss],
             }
         });
         let current = state.read(cx);
         *current.choose.borrow_mut() = self.choose;
-        if current.options != self.options
+        let items_changed = current.options != self.options
+            || current.excluded != self.excluded
             || current.label != self.label
-            || current.selected != self.selected
-            || current.select.read(cx).selected_value() != initial.map(|_| &self.selected)
-        {
+            || current.locale != locale;
+        // set_selected_value clears the search. Only reset a pending choice
+        // when the owner changes the value or the search ends.
+        let sync_selection = current.selected != self.selected
+            || (current.search.query.borrow().is_empty()
+                && current.select.read(cx).selected_value() != initial.map(|_| &self.selected));
+        if items_changed || sync_selection {
             state.update(cx, |state, cx| {
                 state.select.update(cx, |select, cx| {
-                    if state.options != self.options || state.label != self.label {
-                        select.set_items(
-                            Options::new(
-                                self.options.clone(),
-                                self.language_codes,
-                                self.label.clone(),
-                            ),
-                            window,
-                            cx,
-                        );
+                    if items_changed {
+                        let mut items = Options::new(
+                            self.options.clone(),
+                            self.language_codes,
+                            self.label.clone(),
+                            locale,
+                        )
+                        .excluded(self.excluded.clone());
+                        if !state.search.query.borrow().is_empty() && !sync_selection {
+                            items.search(&state.search.query.borrow());
+                            if items.position(&self.selected).is_none() {
+                                items.search.hidden_selection.set(initial);
+                            }
+                        }
+                        state.search = items.search.clone();
+                        select.set_items(items, window, cx);
+                        state.search.hidden_selection.set(None);
                     }
-                    select.set_selected_value(&self.selected, window, cx);
+                    if sync_selection {
+                        select.set_selected_value(&self.selected, window, cx);
+                    }
                 });
                 state.options = self.options;
+                state.excluded = self.excluded;
                 state.label = self.label.clone();
+                state.locale = locale;
                 state.selected = self.selected;
             });
         }
@@ -531,20 +695,73 @@ impl RenderOnce for Picker {
     }
 }
 
-fn language_options(preferred: &[String], selected: &str) -> Vec<OptionItem> {
-    let mut options = vec![OptionItem::new("", "Detect automatically")];
-    for code in preferred
+const AUTO_LANGUAGE_TAG: &str = "auto";
+const AUTOMATIC_SEARCH_TERMS: [&str; 3] = ["auto", "automatic", "detect automatically"];
+
+fn add_language_options(excluded: &[String]) -> Vec<OptionItem> {
+    LANGUAGE_NAMES
         .iter()
-        .map(String::as_str)
-        .filter(|code| valid_code(code))
-        .chain(LANGUAGE_NAMES.iter().map(|(code, _)| *code))
-        .chain(std::iter::once(selected))
-    {
+        .filter(|(code, _)| {
+            !excluded
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(code))
+        })
+        .map(|(code, name)| OptionItem::new(*code, *name))
+        .collect()
+}
+
+fn language_options(
+    preferred: &[String],
+    selected: &str,
+    locale: crate::i18n::Locale,
+) -> Vec<OptionItem> {
+    let in_your_languages: SharedString =
+        crate::i18n::t_in(locale, crate::i18n::Key::SelectLanguageInYourLanguages).into();
+    let mut options = vec![
+        OptionItem::new(
+            "",
+            crate::i18n::t_in(locale, crate::i18n::Key::SelectLanguageAutomatic),
+        )
+        .search_terms(AUTOMATIC_SEARCH_TERMS.iter().map(|&term| term.into())),
+    ];
+    let push_unique = |options: &mut Vec<OptionItem>, item: OptionItem| {
         if !options
             .iter()
-            .any(|item| item.value.eq_ignore_ascii_case(code))
+            .any(|existing| existing.value.eq_ignore_ascii_case(&item.value))
         {
-            options.push(OptionItem::new(code, language_name(code)));
+            options.push(item);
+        }
+    };
+    for raw in preferred {
+        let Some(canonical) = canonical_language_code(raw) else {
+            continue;
+        };
+        push_unique(
+            &mut options,
+            OptionItem::new(canonical.clone(), language_display_name(&canonical))
+                .starred(true)
+                .a11y_description(Some(in_your_languages.clone())),
+        );
+    }
+    for (code, name) in LANGUAGE_NAMES {
+        push_unique(&mut options, OptionItem::new(*code, *name));
+    }
+    let selected = selected.trim();
+    if !selected.is_empty() && !selected.eq_ignore_ascii_case(AUTO_LANGUAGE_TAG) {
+        if let Some(canonical) = canonical_language_code(selected) {
+            push_unique(
+                &mut options,
+                OptionItem::new(canonical.clone(), language_display_name(&canonical)),
+            );
+        } else {
+            // Keep legacy invalid tags (such as `"und"`) displayable in closed triggers
+            // without letting them appear in search results or be re-selected.
+            push_unique(
+                &mut options,
+                OptionItem::new(selected.to_owned(), language_display_name(selected))
+                    .disabled(true)
+                    .searchable(false),
+            );
         }
     }
     options
@@ -552,6 +769,7 @@ fn language_options(preferred: &[String], selected: &str) -> Vec<OptionItem> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::format::language_name;
     use super::*;
 
     #[gpui::test]
@@ -591,14 +809,14 @@ mod tests {
             })
         };
         let (point, value) = inspect(visual);
-        assert_eq!(value.as_deref(), Some("Detect automatically"));
+        assert_eq!(value.as_deref(), Some("Automatic"));
         // The combo box fills its width. Click the first line, where its
         // trigger lives, then type a code that wasn't in the original list.
         visual.simulate_click(gpui::point(point.x, gpui::px(12.)), Default::default());
         visual.simulate_input("yue-Hant");
         visual.simulate_keystrokes("enter");
         assert_eq!(view.read_with(visual, |view, _| view.0.clone()), "yue-Hant");
-        assert_eq!(inspect(visual).1.as_deref(), Some("Other language"));
+        assert_eq!(inspect(visual).1.as_deref(), Some("yue-Hant"));
     }
 
     /// Round 15 (K6): the toolkit's dropdown list gave its rows no names
@@ -700,27 +918,431 @@ mod tests {
     #[test]
     fn language_search_prefers_model_languages_and_accepts_typed_codes() {
         let mut options = Options::new(
-            language_options(&["ja".into(), "pt-BR".into()], ""),
+            language_options(
+                &[
+                    "ja".into(),
+                    "pt-br".into(),
+                    "fr-CA".into(),
+                    "und".into(),
+                    "und-Latn".into(),
+                    "auto".into(),
+                    "EN".into(),
+                    "en".into(),
+                ],
+                "yue-hant",
+                crate::i18n::Locale::EnUs,
+            ),
             true,
             "Language".into(),
+            crate::i18n::Locale::EnUs,
         );
-        assert_eq!(options.shown[0].title(), "Detect automatically");
+        assert_eq!(options.shown[0].title(), "Automatic");
+        assert!(!options.shown[0].starred);
         assert_eq!(options.shown[1].title(), "日本語 · Japanese");
+        assert!(options.shown[1].starred);
+        assert_eq!(
+            options.shown[1].a11y_description.as_deref(),
+            Some("In Your languages")
+        );
         assert_eq!(
             options.shown[2].title(),
             "Português (Brasil) · Portuguese (Brazil)"
         );
+        assert!(options.shown[2].starred);
+        assert_eq!(options.shown[3].title(), "Français · French (fr-CA)");
+        assert_eq!(options.shown[3].value, "fr-CA");
+        assert!(options.shown[3].starred);
+        assert_eq!(options.shown[4].title(), "English");
+        assert!(options.shown[4].starred);
+        assert!(!options.shown[5].starred);
+        assert!(
+            !options
+                .all
+                .iter()
+                .any(|item| item.value.eq_ignore_ascii_case("und")
+                    || item.value.eq_ignore_ascii_case("und-Latn")
+                    || item.value.eq_ignore_ascii_case("auto"))
+        );
+        assert_eq!(
+            options
+                .all
+                .iter()
+                .filter(|item| item.value.eq_ignore_ascii_case("en"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            options
+                .all
+                .last()
+                .map(|item| (item.value.as_str(), item.label.as_ref(), item.starred)),
+            Some(("yue-Hant", "yue-Hant", false))
+        );
+
         options.search("pt-BR");
         assert_eq!(options.shown.len(), 1);
         assert_eq!(options.shown[0].value, "pt-BR");
         options.search("Portuguese");
         assert_eq!(options.shown.len(), 3);
-        options.search("zh-Hant-TW");
+        options.search("zh-hant-tw");
         assert_eq!(options.shown[0].value, "zh-Hant-TW");
-        assert_eq!(options.shown[0].title(), "Use this language code");
-        options.search("wrong code");
-        assert!(options.shown.is_empty());
+        assert_eq!(options.shown[0].title(), "Use language code “zh-Hant-TW”");
+        options.search("auto");
+        assert_eq!(options.shown.len(), 1);
+        assert_eq!(options.shown[0].value, "");
+        let over_64_bytes = format!("en-{}", ["abcdefgh"; 8].join("-"));
+        for rejected in [
+            "und",
+            "und-Latn",
+            "en-x",
+            "wrong code",
+            over_64_bytes.as_str(),
+        ] {
+            options.search(rejected);
+            assert!(
+                options.shown.is_empty(),
+                "rejected tag/query {rejected:?} should not offer custom code: {:?}",
+                options.shown.iter().map(|i| &i.value).collect::<Vec<_>>()
+            );
+        }
+        let legacy = language_options(&["pt".into()], "und", crate::i18n::Locale::EnUs);
+        assert!(
+            legacy
+                .iter()
+                .any(|item| item.value == "und" && item.disabled),
+            "legacy invalid selection should remain displayable but disabled"
+        );
+        let mut legacy_options =
+            Options::new(legacy, true, "Language".into(), crate::i18n::Locale::EnUs);
+        legacy_options.search("und");
+        assert!(
+            legacy_options.shown.is_empty(),
+            "legacy invalid selection should not match search: {:?}",
+            legacy_options
+                .shown
+                .iter()
+                .map(|i| &i.value)
+                .collect::<Vec<_>>()
+        );
         assert_eq!(language_name("und"), "Other language");
+    }
+
+    #[gpui::test]
+    fn language_picker_renders_stars_visually_without_polluting_a11y_or_row_height(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::i18n::{Locale, apply_locale};
+        use broscribe_core::config::{ReadingSize, ThemeChoice};
+        use gpui::{Render, Role};
+
+        struct Probe(String);
+        impl Render for Probe {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                div().w(gpui::px(320.)).child(Picker::languages(
+                    "test-lang-visual",
+                    "Language",
+                    &["pt-BR".into(), "fr".into(), "en".into()],
+                    &self.0,
+                    cx,
+                    |this, value, _, cx| {
+                        this.0 = value.to_owned();
+                        cx.notify();
+                    },
+                ))
+            }
+        }
+
+        let (_, visual) =
+            crate::ui::kit::root_window(cx, 880., 700., |_, cx| cx.new(|_| Probe("pt-BR".into())));
+        for (locale, expected_auto, expected_desc, choice, size, width) in [
+            (
+                Locale::EnUs,
+                "Automatic",
+                "In Your languages",
+                ThemeChoice::Light,
+                ReadingSize::Standard,
+                880.,
+            ),
+            (
+                Locale::FrFr,
+                "Automatique",
+                "Dans vos langues",
+                ThemeChoice::Dark,
+                ReadingSize::Largest,
+                880.,
+            ),
+            (
+                Locale::FrFr,
+                "Automatique",
+                "Dans vos langues",
+                ThemeChoice::Light,
+                ReadingSize::Standard,
+                1280.,
+            ),
+        ] {
+            visual.simulate_resize(gpui::size(gpui::px(width), gpui::px(700.)));
+            crate::ui::kit::use_text_size(visual, size);
+            visual.update(|_, cx| {
+                assert!(apply_locale(locale, cx) || crate::i18n::locale(cx) == locale);
+                crate::ui::theme::apply_theme_choice(choice, cx);
+            });
+            visual.run_until_parked();
+            let trigger = visual.update(|window, cx| {
+                let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                let combo = gpui::base::test_support::snapshots(window)
+                    .into_iter()
+                    .find(|node| node.role() == Some(Role::ComboBox))
+                    .unwrap();
+                let value = combo.value().unwrap_or_default().to_owned();
+                assert!(
+                    !value.contains('★'),
+                    "closed combo value leaked star: {value:?}"
+                );
+                assert!(
+                    combo.bounds().right() <= gpui::px(width),
+                    "combo overflows {width}px: {:?}",
+                    combo.bounds()
+                );
+                let _ = tree.find("test-lang-visual");
+                combo.bounds()
+            });
+            visual.simulate_click(
+                gpui::point(trigger.center().x, trigger.top() + gpui::px(12.)),
+                Default::default(),
+            );
+            visual.run_until_parked();
+            visual.update(|window, cx| {
+                let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                let list_ix = tree
+                    .nodes
+                    .iter()
+                    .position(|node| node.role == "List")
+                    .expect("open language dropdown list");
+                let list_items: Vec<_> = tree
+                    .subtree(list_ix)
+                    .into_iter()
+                    .filter(|&ix| tree.nodes[ix].role == "ListItem")
+                    .map(|ix| &tree.nodes[ix])
+                    .collect();
+                assert!(
+                    list_items.len() >= 4,
+                    "expected at least Automatic + 3 preferred items"
+                );
+                assert_eq!(list_items[0].name, expected_auto);
+                assert_eq!(list_items[0].position_in_set, Some(0));
+                assert_eq!(list_items[0].description, "");
+                for (pos, expected_name) in [
+                    (1usize, "Português (Brasil) · Portuguese (Brazil)"),
+                    (2usize, "Français · French"),
+                    (3usize, "English"),
+                ] {
+                    assert_eq!(list_items[pos].name, expected_name);
+                    assert_eq!(list_items[pos].position_in_set, Some(pos as u64));
+                    assert!(
+                        !list_items[pos].name.contains('★'),
+                        "spoken label leaked star: {:?}",
+                        list_items[pos].name
+                    );
+                    assert_eq!(list_items[pos].description, expected_desc);
+                }
+            });
+            let row_bounds: Vec<_> = [
+                "option-row-box-0",
+                "option-row-box-1",
+                "option-row-box-2",
+                "option-row-box-3",
+            ]
+            .into_iter()
+            .map(|sel| {
+                visual
+                    .debug_bounds(sel)
+                    .unwrap_or_else(|| panic!("missing bounds for {sel}"))
+            })
+            .collect();
+            let row0_height = f32::from(row_bounds[0].size.height);
+            assert!(row0_height > 0.0);
+            for bounds in &row_bounds {
+                assert!(
+                    (f32::from(bounds.size.height) - row0_height).abs() <= 0.5,
+                    "language row height mismatch vs row 0 ({row0_height}): {bounds:?}"
+                );
+                assert!(
+                    bounds.right() <= gpui::px(width),
+                    "dropdown row overflows {width}px viewport: {bounds:?}"
+                );
+            }
+            visual.simulate_keystrokes("escape");
+            visual.run_until_parked();
+        }
+    }
+
+    #[gpui::test]
+    fn language_picker_updates_live_on_preferred_and_locale_changes(cx: &mut gpui::TestAppContext) {
+        use crate::i18n::{Locale, apply_locale, locale};
+        use gpui::{Render, Role};
+
+        struct Probe {
+            preferred: Vec<String>,
+            selected: String,
+        }
+        impl Render for Probe {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let label = match locale(cx) {
+                    Locale::FrFr => "Langue",
+                    Locale::PtBr => "Idioma",
+                    Locale::EnUs => "Language",
+                };
+                div().w(gpui::px(320.)).child(Picker::languages(
+                    "test-lang-live",
+                    label,
+                    &self.preferred,
+                    &self.selected,
+                    cx,
+                    |this, value, _, cx| {
+                        this.selected = value.to_owned();
+                        cx.notify();
+                    },
+                ))
+            }
+        }
+
+        let (view, visual) = crate::ui::kit::root_window(cx, 800., 600., |_, cx| {
+            cx.new(|_| Probe {
+                preferred: vec!["pt-BR".into(), "en".into()],
+                selected: "yue-Hant".into(),
+            })
+        });
+        visual.run_until_parked();
+        visual.update(|_, cx| {
+            assert!(apply_locale(Locale::FrFr, cx) || locale(cx) == Locale::FrFr);
+        });
+        view.update(visual, |probe, cx| {
+            probe.preferred = vec!["ja".into(), "fr".into()];
+            cx.notify();
+        });
+        visual.run_until_parked();
+
+        let combo = |window: &Window| {
+            gpui::base::test_support::snapshots(window)
+                .into_iter()
+                .find(|node| node.role() == Some(Role::ComboBox))
+                .unwrap()
+        };
+        let trigger = visual.update(|window, cx| {
+            crate::ui::a11y_tree::draw_and_read(window, cx);
+            let trigger = combo(window);
+            assert_eq!(trigger.value(), Some("yue-Hant"));
+            trigger.bounds()
+        });
+        let open = |visual: &mut gpui::VisualTestContext| {
+            visual.run_until_parked();
+            visual.simulate_click(
+                gpui::point(trigger.center().x, trigger.top() + gpui::px(12.)),
+                Default::default(),
+            );
+            visual.run_until_parked();
+        };
+        open(visual);
+        visual.simulate_input("gsw");
+        visual.run_until_parked();
+        // A preferences edit in another window must preserve this open search.
+        view.update(visual, |probe, cx| {
+            probe.preferred.push("pt-BR".into());
+            cx.notify();
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(combo(window).value(), Some("yue-Hant"), "while filtering");
+            assert!(
+                tree.nodes.iter().any(|n| n.role == "ListItem"
+                    && n.name == "Utiliser le code de langue «\u{00a0}gsw\u{00a0}»"),
+                "expected localized French custom code option"
+            );
+            assert_eq!(
+                tree.nodes.iter().filter(|n| n.role == "ListItem").count(),
+                1
+            );
+        });
+        visual.simulate_keystrokes("escape");
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(combo(window).value(), Some("yue-Hant"));
+        });
+
+        // Reset selection to Automatic so rows 0..=2 sit at the top of the virtualized list.
+        view.update(visual, |probe, cx| {
+            probe.selected.clear();
+            cx.notify();
+        });
+        open(visual);
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            let list_ix = tree
+                .nodes
+                .iter()
+                .position(|node| node.role == "List" && node.name == "Langue")
+                .expect("open dropdown list");
+            let items: Vec<_> = tree
+                .subtree(list_ix)
+                .into_iter()
+                .filter(|&ix| tree.nodes[ix].role == "ListItem")
+                .map(|ix| {
+                    (
+                        tree.nodes[ix].name.clone(),
+                        tree.nodes[ix].description.clone(),
+                    )
+                })
+                .collect();
+            assert_eq!(items[0], ("Automatique".into(), String::new()));
+            assert_eq!(
+                items[1],
+                ("日本語 · Japanese".into(), "Dans vos langues".into())
+            );
+            assert_eq!(
+                items[2],
+                ("Français · French".into(), "Dans vos langues".into())
+            );
+        });
+
+        // Automatic and the search result both occupy row zero. Enter must
+        // confirm the visible result, even after a refresh.
+        visual.simulate_input("gsw");
+        visual.run_until_parked();
+        view.update(visual, |probe, cx| {
+            probe.preferred.reverse();
+            cx.notify();
+        });
+        visual.run_until_parked();
+        visual.simulate_keystrokes("enter");
+        assert_eq!(
+            view.read_with(visual, |probe, _| probe.selected.clone()),
+            "gsw"
+        );
+
+        // A matching selection is row zero only while filtering. After
+        // Escape, reopening and confirming must keep English, not Automatic.
+        view.update(visual, |probe, cx| {
+            probe.preferred = vec!["en".into()];
+            probe.selected = "en".into();
+            cx.notify();
+        });
+        open(visual);
+        visual.simulate_input("en");
+        visual.run_until_parked();
+        view.update(visual, |probe, cx| {
+            probe.preferred.push("fr".into());
+            cx.notify();
+        });
+        visual.run_until_parked();
+        visual.simulate_keystrokes("escape");
+        open(visual);
+        visual.simulate_keystrokes("enter");
+        assert_eq!(
+            view.read_with(visual, |probe, _| probe.selected.clone()),
+            "en"
+        );
     }
 
     #[gpui::test]
@@ -778,5 +1400,176 @@ mod tests {
         });
         visual.run_until_parked();
         assert_eq!(read_list_name(visual), "Langue de l’application");
+    }
+
+    #[gpui::test]
+    fn add_language_picker_excludes_existing_and_resets_after_selection(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::Render;
+        struct Probe(Vec<String>);
+        impl Render for Probe {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                div().w(gpui::px(240.)).child(Picker::add_language(
+                    "test-add-lang",
+                    "Add a language…",
+                    &self.0,
+                    cx,
+                    |this, value, _, cx| {
+                        this.0.push(value.to_owned());
+                        cx.notify();
+                    },
+                ))
+            }
+        }
+
+        let excluded = vec!["pt".to_owned(), "en".to_owned()];
+        let initial_options = add_language_options(&excluded);
+        assert!(!initial_options.iter().any(|item| item.value.is_empty()));
+        assert!(!initial_options.iter().any(|item| item.value == "pt"));
+        assert!(!initial_options.iter().any(|item| item.value == "en"));
+        let mut search_options = Options::new(
+            initial_options,
+            true,
+            "Add a language…".into(),
+            crate::i18n::Locale::EnUs,
+        )
+        .excluded(excluded.clone());
+        search_options.search("pt");
+        assert_eq!(
+            search_options
+                .shown
+                .iter()
+                .map(|i| i.value.as_str())
+                .collect::<Vec<_>>(),
+            vec!["pt-BR", "pt-PT"],
+            "excluded exact code \"pt\" must not offer \"pt\" or custom code fallback"
+        );
+        search_options.search("EN");
+        assert!(
+            !search_options
+                .shown
+                .iter()
+                .any(|item| item.value.eq_ignore_ascii_case("en")),
+            "excluded exact code \"EN\" must not offer \"en\" or custom code fallback: {:?}",
+            search_options
+                .shown
+                .iter()
+                .map(|i| &i.value)
+                .collect::<Vec<_>>()
+        );
+        for blocked in ["auto", "und"] {
+            search_options.search(blocked);
+            assert!(
+                search_options.shown.is_empty(),
+                "excluded/invalid query {blocked:?} must stay empty: {:?}",
+                search_options
+                    .shown
+                    .iter()
+                    .map(|i| &i.value)
+                    .collect::<Vec<_>>()
+            );
+        }
+        let mut custom_excluded = Options::new(
+            add_language_options(&["yue-Hant".to_owned()]),
+            true,
+            "Add a language…".into(),
+            crate::i18n::Locale::EnUs,
+        )
+        .excluded(vec!["yue-Hant".to_owned()]);
+        custom_excluded.search("yue-hant");
+        assert!(custom_excluded.shown.is_empty());
+        search_options.search("pt-br");
+        assert_eq!(
+            search_options
+                .shown
+                .iter()
+                .map(|i| i.value.as_str())
+                .collect::<Vec<_>>(),
+            vec!["pt-BR"]
+        );
+        // Exact code queries prioritize the exact code ahead of incidental display-name matches.
+        search_options.search("es");
+        assert_eq!(search_options.shown[0].value, "es");
+        search_options.search("ga");
+        assert_eq!(search_options.shown[0].value, "ga");
+        assert_eq!(search_options.shown[0].title(), "Use language code “ga”");
+        search_options.search("yue-hant");
+        assert_eq!(search_options.shown[0].value, "yue-Hant");
+        assert_eq!(
+            search_options.shown[0].title(),
+            "Use language code “yue-Hant”"
+        );
+
+        let (probe, visual) =
+            crate::ui::kit::root_window(cx, 800., 600., |_, cx| cx.new(|_| Probe(excluded)));
+        let click_add = |visual: &mut gpui::VisualTestContext| {
+            let bounds = visual.update(|window, cx| {
+                crate::ui::a11y_tree::draw_and_read(window, cx);
+                gpui::base::test_support::snapshots(window)
+                    .into_iter()
+                    .find(|node| node.role() == Some(gpui::Role::ComboBox))
+                    .expect("add-language ComboBox")
+                    .bounds()
+            });
+            visual.simulate_click(
+                gpui::point(bounds.center().x, bounds.top() + gpui::px(12.)),
+                Default::default(),
+            );
+            visual.run_until_parked();
+        };
+
+        // Exact code "es" ranks Spanish first; Enter commits it.
+        click_add(visual);
+        visual.simulate_input("es");
+        visual.run_until_parked();
+        visual.simulate_keystrokes("enter");
+        visual.run_until_parked();
+        assert_eq!(
+            probe.read_with(visual, |p, _| p.0.clone()),
+            vec!["pt", "en", "es"]
+        );
+
+        // Typing custom code "ga" prioritizes "Use language code “ga”" over "Português (Portugal)".
+        click_add(visual);
+        visual.simulate_input("ga");
+        visual.run_until_parked();
+        visual.simulate_keystrokes("enter");
+        visual.run_until_parked();
+        assert_eq!(
+            probe.read_with(visual, |p, _| p.0.clone()),
+            vec!["pt", "en", "es", "ga"]
+        );
+
+        // Once "ga" is added, live excluded updates ensure searching "ga" no longer offers "ga".
+        click_add(visual);
+        visual.simulate_input("ga");
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            let list_ix = tree
+                .nodes
+                .iter()
+                .position(|node| node.role == "List" && node.name == "Add a language…")
+                .expect("Add a language… open list");
+            let items: Vec<&str> = tree
+                .subtree(list_ix)
+                .into_iter()
+                .filter(|&ix| tree.nodes[ix].role == "ListItem")
+                .map(|ix| tree.nodes[ix].name.as_str())
+                .collect();
+            assert!(!items.contains(&"Use language code “ga”"), "{items:?}");
+        });
+        visual.simulate_keystrokes("escape");
+        visual.run_until_parked();
+
+        visual.update(|window, cx| {
+            crate::ui::a11y_tree::draw_and_read(window, cx);
+            let value = gpui::base::test_support::snapshots(window)
+                .into_iter()
+                .find(|node| node.role() == Some(gpui::Role::ComboBox))
+                .and_then(|node| node.value().map(str::to_owned));
+            assert_eq!(value.as_deref(), Some("Add a language…"));
+        });
     }
 }

@@ -2046,7 +2046,7 @@ pub struct RecordingPanel {
     /// The app's one "Start recording agent" request (shared with the menu).
     agent: Entity<AgentStarter>,
     state: Entity<AppState>,
-    language_profiles: Vec<crate::views::settings::ProfileChoice>,
+    preferred_languages: Vec<String>,
     /// One title editor per recording it renames: the active one and each
     /// stopped one not saved yet, so every recording is renamed as itself.
     titles: BTreeMap<String, TitleEditor>,
@@ -13104,5 +13104,93 @@ mod tests {
             tree.read(tree.find("visor-state")),
             ("Status", "Starts next")
         );
+    }
+
+    #[gpui::test]
+    fn panel_language_picker_reorders_live_on_preferred_languages_change(cx: &mut TestAppContext) {
+        use crate::ui::kit::dialog_gate::{click, draw};
+        let h = Harness::new(cx);
+        h.event(cx, recording_with("s1", |r| r.language = Some("fr".into())));
+        let panel_entity = h.window.entity(cx).unwrap();
+        let redraws = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let redraws_c = std::rc::Rc::clone(&redraws);
+        let _sub = cx.update(|cx| {
+            cx.observe(&panel_entity, move |_, _| {
+                redraws_c.set(redraws_c.get() + 1)
+            })
+        });
+
+        let vcx = &mut gpui::VisualTestContext::from_window(h.window.into(), cx);
+        vcx.simulate_resize(size(px(480.), px(760.)));
+        draw(vcx);
+        click(vcx, "recording-more-button", Role::Button);
+        click(vcx, "panel-details", Role::MenuItem);
+        draw(vcx);
+
+        // Unrelated config changes must not trigger a spurious RecordingPanel redraw (K40).
+        let before_unrelated = redraws.get();
+        h.state.update(vcx, |state, cx| {
+            let mut cfg = state.config().clone();
+            cfg.hotwords = vec!["BroScribe".into()];
+            state.set_config(cfg, cx);
+        });
+        vcx.run_until_parked();
+        assert_eq!(redraws.get(), before_unrelated);
+
+        // Updating preferred_languages notifies once and reorders the open Details picker.
+        h.state.update(vcx, |state, cx| {
+            let mut cfg = state.config().clone();
+            cfg.set_preferred_languages(["ja", "pt-BR"]).unwrap();
+            state.set_config(cfg, cx);
+        });
+        vcx.run_until_parked();
+        assert_eq!(redraws.get(), before_unrelated + 1);
+
+        let trigger = vcx.update(|window, cx| {
+            let _ = crate::ui::a11y_tree::draw_and_read(window, cx);
+            let combo = gpui::base::test_support::snapshots(window)
+                .into_iter()
+                .find(|node| node.role() == Some(Role::ComboBox))
+                .expect("panel language ComboBox");
+            assert_eq!(combo.value(), Some("Français · French"));
+            combo.bounds()
+        });
+        vcx.simulate_click(
+            gpui::point(trigger.center().x, trigger.top() + px(12.)),
+            Default::default(),
+        );
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            let list_ix = tree
+                .nodes
+                .iter()
+                .position(|node| node.role == "List" && node.name == "Language")
+                .expect("open panel language dropdown");
+            let items: Vec<_> = tree
+                .subtree(list_ix)
+                .into_iter()
+                .filter(|&ix| tree.nodes[ix].role == "ListItem")
+                .map(|ix| {
+                    (
+                        tree.nodes[ix].name.clone(),
+                        tree.nodes[ix].description.clone(),
+                    )
+                })
+                .collect();
+            assert_eq!(items[0], ("Automatic".into(), String::new()));
+            assert_eq!(
+                items[1],
+                ("日本語 · Japanese".into(), "In Your languages".into())
+            );
+            assert_eq!(
+                items[2],
+                (
+                    "Português (Brasil) · Portuguese (Brazil)".into(),
+                    "In Your languages".into()
+                )
+            );
+            assert_eq!(items[3].1, "");
+        });
     }
 }

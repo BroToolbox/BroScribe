@@ -873,6 +873,7 @@ pub(super) fn setup(ctx: &mut Ctx<'_>, mut a: SetupArgs) -> Result<()> {
             // 3. Models: profile.
             if let Some(p) = &profile {
                 c.profile = p.apply(&c.profile);
+                c.setup.asr_chosen = true;
                 c.setup.completed_steps.retain(|step| step != "models");
                 if let Some(registry) = &registry {
                     let store = ModelStore::new(&data_dir);

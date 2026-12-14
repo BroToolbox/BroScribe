@@ -1,6 +1,7 @@
 """Inspect or invoke the native AT-SPI tree of one named process."""
 import argparse
 import json
+import re
 import sys
 import time
 
@@ -95,9 +96,13 @@ while True:
                 sys.exit(0)
     except GLib.Error as error:
         # A redraw can retire a node between walking the tree and reading it.
-        if not any(message in str(error) for message in (
-            "Unknown object", "The application no longer exists",
-        )):
+        # Some AT-SPI lookups report just the retired object's path. Retry
+        # those reads within the same deadline, never replay a click.
+        message = str(error)
+        stale_path = args.action != "click" and re.fullmatch(
+            r"atspi_error: /org/a11y/atspi/accessible/\d+/\d+ \(1\)", message
+        )
+        if not stale_path and "Unknown object" not in message and "The application no longer exists" not in message:
             raise
     if time.monotonic() >= deadline:
         sys.exit(f"{args.action}: no matching node for PID {args.pid} ({args.name!r})")

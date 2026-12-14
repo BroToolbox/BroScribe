@@ -1397,6 +1397,8 @@ impl SearchableListDelegate for ParticipantList {
                 checked,
                 place: (ix.row, self.shown.len()),
                 list: "Participants".into(),
+                starred: false,
+                a11y_description: None,
             },
             cx,
         ))
@@ -1452,9 +1454,11 @@ pub struct ImportSheet {
     language_focus: Rc<RefCell<Option<FocusHandle>>>,
     body_scroll: gpui::ScrollHandle,
     handling: Handling,
+    preferred_languages: Vec<String>,
     participants: Entity<ComboboxState<ParticipantList>>,
     errors: Vec<FieldError>,
     _participants_subscription: gpui::Subscription,
+    _state_subscription: gpui::Subscription,
     focus: FocusHandle,
 }
 
@@ -1471,13 +1475,21 @@ impl ImportSheet {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (default_language, default_handling) = {
+        let (default_language, default_handling, preferred_languages) = {
             let config = state.read(cx).config();
             (
                 config.default_language.clone().unwrap_or_default(),
                 config.import_handling,
+                config.effective_preferred_languages(),
             )
         };
+        let state_subscription = cx.observe(&state, |this, state, cx| {
+            let next = state.read(cx).config().effective_preferred_languages();
+            if this.preferred_languages != next {
+                this.preferred_languages = next;
+                cx.notify();
+            }
+        });
         let title = cx.new(|cx| InputState::new(window, cx).placeholder("Title"));
         let date = cx.new(|cx| {
             // Empty, the import takes the recording's own date (or the
@@ -1538,9 +1550,11 @@ impl ImportSheet {
             language_focus: Rc::default(),
             body_scroll: gpui::ScrollHandle::new(),
             handling: default_handling,
+            preferred_languages,
             participants,
             errors: Vec::new(),
             _participants_subscription: participants_subscription,
+            _state_subscription: state_subscription,
             focus: cx.focus_handle(),
         };
         sheet.read_paths(window, cx);
@@ -1999,7 +2013,7 @@ impl Render for ImportSheet {
                 ui::select::Picker::languages(
                     "import-language-picker",
                     label,
-                    &[],
+                    &self.preferred_languages,
                     &self.language.read(cx).value(),
                     cx,
                     |this, value, window, cx| {
@@ -3705,5 +3719,121 @@ mod tests {
                 );
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn import_sheet_language_picker_reorders_live_while_preserving_draft(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use broscribe_core::Library;
+        use broscribe_core::config::Config;
+        use broscribe_platform::fakes::FakePaths;
+        use broscribe_platform::resolve_paths;
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("synthetic call.wav");
+        std::fs::write(&file, b"RIFF").unwrap();
+        let library = Library::open(dir.path().join("lib")).unwrap();
+        let state = cx.new(|cx| {
+            AppState::new(
+                crate::test_support::app_init(
+                    resolve_paths(&FakePaths::new(dir.path())).unwrap(),
+                    Config::default(),
+                    library,
+                    dir.path().join("no-such-cli"),
+                ),
+                cx,
+            )
+        });
+        cx.update(gpui::init);
+        let (sheet, visual) = cx
+            .add_window_view(|window, cx| ImportSheet::new(state.clone(), vec![file], window, cx));
+        visual.run_until_parked();
+        let redraws = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let redraws_c = std::rc::Rc::clone(&redraws);
+        let _sub = visual
+            .update(|_, cx| cx.observe(&sheet, move |_, _| redraws_c.set(redraws_c.get() + 1)));
+
+        sheet.update_in(visual, |sheet, window, cx| {
+            sheet.title.update(cx, |input, cx| {
+                input.set_value("Quarterly review", window, cx)
+            });
+            sheet
+                .language
+                .update(cx, |input, cx| input.set_value("fr", window, cx));
+        });
+        visual.run_until_parked();
+
+        // Unrelated config mutations must not redraw ImportSheet (K40).
+        let before_unrelated = redraws.get();
+        state.update(visual, |s, cx| {
+            let mut next = s.config().clone();
+            next.hotwords = vec!["BroScribe".into()];
+            s.set_config(next, cx);
+        });
+        visual.run_until_parked();
+        assert_eq!(redraws.get(), before_unrelated);
+
+        // Preferred languages update notifies once and preserves draft inputs.
+        state.update(visual, |s, cx| {
+            let mut next = s.config().clone();
+            next.set_preferred_languages(["ja", "pt-BR"]).unwrap();
+            s.set_config(next, cx);
+        });
+        visual.run_until_parked();
+        assert_eq!(redraws.get(), before_unrelated + 1);
+        sheet.read_with(visual, |sheet, cx| {
+            assert_eq!(sheet.title.read(cx).value(), "Quarterly review");
+            assert_eq!(sheet.language.read(cx).value(), "fr");
+        });
+
+        let trigger = visual.update(|window, cx| {
+            let _ = crate::ui::a11y_tree::draw_and_read(window, cx);
+            gpui::base::test_support::snapshots(window)
+                .into_iter()
+                .find(|node| {
+                    node.role() == Some(gpui::Role::ComboBox)
+                        && node.value() == Some("Français · French")
+                })
+                .expect("import language ComboBox")
+                .bounds()
+        });
+        visual.simulate_click(
+            gpui::point(trigger.center().x, trigger.top() + gpui::px(12.)),
+            Default::default(),
+        );
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            let list_ix = tree
+                .nodes
+                .iter()
+                .position(|node| node.role == "List" && node.name == "Language")
+                .expect("open import language dropdown");
+            let items: Vec<_> = tree
+                .subtree(list_ix)
+                .into_iter()
+                .filter(|&ix| tree.nodes[ix].role == "ListItem")
+                .map(|ix| {
+                    (
+                        tree.nodes[ix].name.clone(),
+                        tree.nodes[ix].description.clone(),
+                    )
+                })
+                .collect();
+            assert_eq!(items[0], ("Automatic".into(), String::new()));
+            assert_eq!(
+                items[1],
+                ("日本語 · Japanese".into(), "In Your languages".into())
+            );
+            assert_eq!(
+                items[2],
+                (
+                    "Português (Brasil) · Portuguese (Brazil)".into(),
+                    "In Your languages".into()
+                )
+            );
+            assert_eq!(items[3].1, "");
+        });
     }
 }

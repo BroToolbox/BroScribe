@@ -130,14 +130,15 @@ impl SettingsView {
 
     fn render_default_language(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let config = self.state.read(cx).config();
+        let preferred_languages = config.effective_preferred_languages();
         let catalog = self.state.read(cx).model_catalog().read(cx);
-        let preferred = catalog
+        let active_profile = catalog
             .list()
             .profiles
             .iter()
             .find(|profile| profile.asr == config.profile.asr);
         let language = self.language.read(cx).value();
-        let warning = preferred.filter(|profile| {
+        let warning = active_profile.filter(|profile| {
             !language.is_empty()
                 && !profile.languages.iter().any(|code| {
                     code == "*"
@@ -155,7 +156,7 @@ impl SettingsView {
                 .child(div().min_w_0().w(gpui::rems(18.)).child(
                     crate::ui::select::Picker::languages(
                         "settings-language-picker", label,
-                        preferred.map_or(&[], |profile| profile.languages.as_slice()), &language, cx,
+                        &preferred_languages, &language, cx,
                         |this, value, window, cx| {
                             this.language.update(cx, |input, cx| input.set_value(value.to_owned(), window, cx));
                             this.save_language(window, cx);
@@ -166,7 +167,7 @@ impl SettingsView {
         ).children(warning.map(|profile| kit::status_line(
             "settings-language-support", StatusKind::Attention,
             format!("{} doesn't list {}. Choose a multilingual speech model under Transcription.",
-                profile.description, crate::ui::format::language_name(&language)),
+                profile.description, crate::ui::format::language_display_name(&language)),
             cx,
         ))).children(self.setting_notice("language", cx))
     }
