@@ -3023,8 +3023,7 @@ impl SetupAssistant {
                 self.load_devices(cx);
                 self.ensure_models_loaded(cx);
                 self.load_me_exists(cx);
-                self.sync_passage_language_from_config(cx);
-                if self.passage.is_none() {
+                if !self.sync_passage_language_from_config(cx) && self.passage.is_none() {
                     self.load_passage(cx);
                 }
             }
@@ -3989,8 +3988,10 @@ impl SetupAssistant {
             cx.notify();
             return;
         }
-        // Supersede any previous capture and pause app playback.
-        self.cancel_capture(cx);
+        // Supersede any previous capture without reloading the passage right
+        // before opening the microphone, and pause app playback.
+        self.capture_generation += 1;
+        self.discard_capture(cx);
         self.state.update(cx, |s, _| {
             if let Some(player) = s.player_mut() {
                 player.pause();
@@ -4672,14 +4673,15 @@ impl SetupAssistant {
         cx.notify();
     }
 
-    fn sync_passage_language_from_config(&mut self, cx: &mut Context<Self>) {
+    /// Returns true if this call started loading a replacement passage.
+    fn sync_passage_language_from_config(&mut self, cx: &mut Context<Self>) -> bool {
         let next = effective_default_passage_language(self.state.read(cx).config());
         if next == self.last_effective_passage_lang {
-            return;
+            return false;
         }
         if self.passage_language.is_some() {
             self.last_effective_passage_lang = next;
-            return;
+            return false;
         }
         let blocked = if self.step == Step::Voice {
             !self.can_change_passage_language(cx)
@@ -4691,13 +4693,15 @@ impl SetupAssistant {
                 || self.voice_job.is_some()
         };
         if blocked {
-            return;
+            return false;
+        }
+        if self.step == Step::Voice {
+            self.load_passage(cx);
+            return true;
         }
         self.last_effective_passage_lang = next;
         self.invalidate_passage();
-        if self.step == Step::Voice {
-            self.load_passage(cx);
-        }
+        false
     }
 
     fn load_passage(&mut self, cx: &mut Context<Self>) {
@@ -4877,6 +4881,9 @@ impl SetupAssistant {
             cx.notify();
             return;
         }
+        if !matches!(self.passage, Some(Ok(_))) {
+            return;
+        }
         self.identity_error = None;
         self.discard_recordings(cx);
         self.voice_outcome = None;
@@ -4889,6 +4896,9 @@ impl SetupAssistant {
         // starting a replacement recording.
         self.discard_recordings(cx);
         self.start_reading(cx);
+        if self.capture.is_none() {
+            self.sync_passage_language_from_config(cx);
+        }
     }
 
     /// Whether recording 1 passed its check and is held for the enrollment.
@@ -4949,6 +4959,7 @@ impl SetupAssistant {
             self.reading_feedback = Some(ReadingFeedback::NotReady {
                 warnings: Vec::new(),
             });
+            self.sync_passage_language_from_config(cx);
             cx.notify();
             return;
         }
@@ -5020,6 +5031,7 @@ impl SetupAssistant {
             }
             Err(e) => ReadingFeedback::Failed(e),
         });
+        self.sync_passage_language_from_config(cx);
         cx.notify();
     }
 
@@ -5209,6 +5221,7 @@ impl SetupAssistant {
                 if current {
                     self.voice_job = None;
                     self.voice_outcome = Some(VoiceOutcome::Failed(e));
+                    self.sync_passage_language_from_config(cx);
                     cx.notify();
                 }
                 return;
@@ -5302,6 +5315,7 @@ impl SetupAssistant {
             self.load_me_exists(cx);
         }
         self.voice_outcome = Some(outcome);
+        self.sync_passage_language_from_config(cx);
         // Clear the token (the child may have left it) and the temp dir,
         // after any earlier cancellation and before the next job prepares.
         // The child is already reaped, so nothing is killed or discarded.
@@ -5404,6 +5418,7 @@ impl SetupAssistant {
         let Some(job) = self.voice_job.take() else {
             return;
         };
+        self.sync_passage_language_from_config(cx);
         let inputs = self.identity_inputs(cx);
         let generation = self.capture_generation;
         let task = self
@@ -9787,6 +9802,7 @@ mod tests {
             .update(cx, |this, window, cx| {
                 this.helper = Some(Ok(HelperRoute::Native));
                 this.step = Step::Voice;
+                this.passage = Some(Ok(synthetic_passage()));
                 set(&this.name.clone(), "  ", window, cx);
                 this.load_me_exists(cx);
             })
@@ -13592,14 +13608,74 @@ mod tests {
             .unwrap();
         cx.run_until_parked();
         window
-            .update(cx, |this, _, _| {
+            .update(cx, |this, window, cx| {
                 assert_eq!(
                     this.passage.as_ref().unwrap().as_ref().unwrap().lang,
                     "fr",
                     "cancelling capture must reconcile the deferred passage language"
                 );
+                // Changing preferred language during a reading check must reconcile as
+                // soon as the check finishes NotReady, and starting capture must never
+                // kick off a passage reload right before opening the microphone.
+                this.name
+                    .update(cx, |input, cx| input.set_value("Synthetic Me", window, cx));
+                this.reading_check = Some(ReadingCheckJob {
+                    generation: 99,
+                    device: None,
+                    cancelled: Arc::default(),
+                    ended: run_end().1,
+                    dir: PathBuf::new(),
+                });
+                Config::update(&data, |c| c.set_preferred_languages(["en"]).map(|_| ())).unwrap();
+                let reloaded = Config::load(&data).unwrap();
+                this.state.update(cx, |s, cx| s.set_config(reloaded, cx));
             })
             .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |this, _, cx| {
+                assert_eq!(
+                    this.passage.as_ref().unwrap().as_ref().unwrap().lang,
+                    "fr",
+                    "active reading check must hold the current passage"
+                );
+                this.reading_checked(
+                    99,
+                    Clip {
+                        samples: vec![0.1; 1600],
+                        sample_rate: 16_000,
+                        clipped: 0,
+                    },
+                    Ok(serde_json::json!({"ready": false, "checks": {"warnings": []}})),
+                    cx,
+                );
+                // While the replacement passage is loading, start_reading refuses to open the mic.
+                assert!(this.passage.is_none());
+                this.start_reading(cx);
+                assert!(this.identity_error.is_none());
+                assert!(this.capture.is_none());
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |this, _, cx| {
+                assert_eq!(
+                    this.passage.as_ref().unwrap().as_ref().unwrap().lang,
+                    "en",
+                    "NotReady reading check must reconcile the deferred passage language"
+                );
+                // Starting capture directly when a deferred language change is pending
+                // must never trigger an async passage reload before opening the mic.
+                this.last_effective_passage_lang = Some("fr".into());
+                let gen_before = this.passage_generation;
+                this.start_capture(CapturePurpose::Passage, cx);
+                assert!(this.capture.is_some());
+                assert_eq!(this.passage_generation, gen_before);
+                assert_eq!(this.passage.as_ref().unwrap().as_ref().unwrap().lang, "en");
+                this.cancel_capture(cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
     }
 
     #[gpui::test]
