@@ -90,11 +90,14 @@ fn speaker_identity(speaker: &Speaker) -> Speaker {
     identity
 }
 
-/// Checks whether `current` matches `expected`, permitting background voice-only
-/// `reidentify` output (a score, `Auto(Voice)` or non-live `Suggested`) when
-/// a split or merge left the expected speaker unnamed. Manual confirmations,
-/// rejections, dismissals and non-voice assignments stay strictly fenced.
-fn speaker_matches_allowing_reidentify(current: &Speaker, expected: &Speaker) -> bool {
+/// Ignore background scores and voice matches on an unnamed speaker. When
+/// restoring a live name, the surviving lines can also suggest that person.
+/// Manual decisions and the underlying line evidence must still match.
+fn speaker_matches_allowing_reidentify(
+    current: &Speaker,
+    expected: &Speaker,
+    restoring_live: Option<&PersonId>,
+) -> bool {
     let mut cur_id = speaker_identity(current);
     let exp_id = speaker_identity(expected);
     if exp_id.assignment != Assignment::None {
@@ -107,7 +110,12 @@ fn speaker_matches_allowing_reidentify(current: &Speaker, expected: &Speaker) ->
     }
     let is_bg_reidentify = (cur_id.assignment == Assignment::Auto
         && cur_id.auto_source == Some(schema::AutoNameSource::Voice))
-        || (cur_id.assignment == Assignment::Suggested && cur_id.live_suggestion_lines.is_none());
+        || (cur_id.assignment == Assignment::Suggested
+            && (cur_id.live_suggestion_lines.is_none()
+                || cur_id
+                    .suggestion
+                    .as_ref()
+                    .is_some_and(|s| Some(&s.person_id) == restoring_live && s.score == 0.0)));
     if !is_bg_reidentify {
         return false;
     }
@@ -116,6 +124,7 @@ fn speaker_matches_allowing_reidentify(current: &Speaker, expected: &Speaker) ->
     stripped.person_id = None;
     stripped.auto_source = None;
     stripped.suggestion = None;
+    stripped.live_suggestion_lines = None;
     stripped == exp_id
 }
 
@@ -523,7 +532,7 @@ impl MeetingChange {
                     expected_removed.live_speaker_override = true;
                 }
                 let identity_ok = if allow_reidentify {
-                    speaker_matches_allowing_reidentify(current, &expected_removed)
+                    speaker_matches_allowing_reidentify(current, &expected_removed, None)
                 } else {
                     speaker_identity(current) == speaker_identity(&expected_removed)
                 };
@@ -567,9 +576,13 @@ impl MeetingChange {
             };
             let expected = preserve_explicit_edit(expected.clone());
             let desired = preserve_explicit_edit(desired.clone());
+            // A correction-only merge can retract a promotion without
+            // moving any segments. Its line changes are checked below.
+            let restoring_live = desired.live_promotion.as_ref().map(|p| &p.person_id);
             let identity_ok = identity == expected
                 || (retry && identity == desired)
-                || (allow_reidentify && speaker_matches_allowing_reidentify(&identity, &expected));
+                || ((allow_reidentify || restoring_live.is_some())
+                    && speaker_matches_allowing_reidentify(&identity, &expected, restoring_live));
             if !identity_ok {
                 return Err(changed());
             }
@@ -1675,7 +1688,12 @@ impl ReviewEdit {
                         }
                     }
                 }
-                if is_split {
+                if is_split
+                    || change
+                        .speakers
+                        .iter()
+                        .any(|s| s.sides(redo).1.live_promotion.is_some())
+                {
                     for orig_sp in &meeting.speakers {
                         if orig_sp.assignment != Assignment::Auto
                             || orig_sp.auto_source != Some(schema::AutoNameSource::Voice)
@@ -1685,12 +1703,14 @@ impl ReviewEdit {
                         let Some(person) = orig_sp.named_person() else {
                             continue;
                         };
-                        let still_same_auto = after_replay.speaker(orig_sp.id).is_some_and(|s| {
+                        let restored = after_replay.speaker(orig_sp.id);
+                        let restores_live = restored.is_some_and(|s| s.live_promotion.is_some());
+                        let still_same_auto = restored.is_some_and(|s| {
                             s.assignment == Assignment::Auto
                                 && s.auto_source == Some(schema::AutoNameSource::Voice)
                                 && s.named_person() == Some(person)
                         });
-                        if still_same_auto {
+                        if still_same_auto || (!is_split && !restores_live) {
                             continue;
                         }
                         let auto_id = super::unique_weak_sample_id(meeting, orig_sp.id, person)?;
@@ -1700,7 +1720,12 @@ impl ReviewEdit {
                             if print.source.kind == VoiceprintKind::Auto
                                 && sample_of_speaker(&print, meeting, orig_sp.id, auto_id.as_ref())
                             {
-                                if !redo && let Some(profile) = people.get_mut(person) {
+                                // An intervening match is not part of the edit.
+                                // Redo must not restore its weak sample.
+                                if !redo
+                                    && !restores_live
+                                    && let Some(profile) = people.get_mut(person)
+                                {
                                     if let Some(sample) = profile.prints.get_mut(&print.id) {
                                         sample.after = Some(print);
                                     } else if !profile.known_prints.contains_key(&print.id) {

@@ -5795,6 +5795,36 @@ mod tests {
         assert!(outcome.learning_requested);
         assert!(lib.load_voiceprints(&ana.id).unwrap().embeddings.is_empty());
 
+        // Background identification can suggest the person from the one
+        // surviving named turn without changing any recording-time decision.
+        let suggested = lib
+            .write(|tx| {
+                let mut current = tx.load_meeting(&m.id)?;
+                super::super::reconcile_live_speakers(
+                    tx.library(),
+                    &mut current,
+                    &Default::default(),
+                )?;
+                assert_eq!(
+                    current.speaker(sid(1)).unwrap().live_suggestion_lines,
+                    Some(1)
+                );
+                let mut rejected = current.clone();
+                rejected
+                    .speaker_mut(sid(1))
+                    .unwrap()
+                    .rejected_person_ids
+                    .push(ana.id.clone());
+                tx.save_meeting(&rejected)?;
+                Ok(current)
+            })
+            .unwrap();
+        assert_eq!(
+            edit.clone().replay(&lib, false).unwrap_err().code(),
+            "identity_edit_changed"
+        );
+        lib.write(|tx| tx.save_meeting(&suggested)).unwrap();
+
         // A delayed confirmation can learn from the first turn after Undo.
         // Redo breaks the promotion even though only the second turn moves.
         edit.replay(&lib, false).unwrap();

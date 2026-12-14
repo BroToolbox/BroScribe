@@ -8872,6 +8872,75 @@ mod follow_up_tests {
     }
 
     #[test]
+    fn pending_recording_time_name_survives_asr_realignment() {
+        use crate::import::{ImportOptions, import_file};
+        use crate::reprocess::{ReprocessOptions, reprocess};
+        use broscribe_core::ops;
+        let fx = Fixture::new();
+        let model = &fx.config.profile.speaker_embedding;
+        let wav = fx.wav(
+            "live-asr.wav",
+            &[
+                (Some(0), 3.0),
+                (None, 1.0),
+                (Some(0), 3.0),
+                (None, 1.0),
+                (Some(0), 3.0),
+            ],
+        );
+        let mut models = crate::testutil::models();
+        let id = import_file(&fx.env(), &mut models, &wav, &ImportOptions::default())
+            .unwrap()
+            .meeting_id;
+        let first = SpeakerId::new(1).unwrap();
+        let person = schema::Person::new(fx.lib.new_person_id(), "Synthetic Iris");
+        let (promotion, end) = ops::with_index(&fx.lib, |tx, idx| {
+            tx.save_person(&person)?;
+            idx.upsert_person(tx, &person)?;
+            let mut meeting = tx.load_meeting(&id)?;
+            assert!(meeting.segments.len() >= 3, "{}", meeting.segments.len());
+            // The first two segments support the live name. Only the third
+            // segment ends at a different time in the first transcript.
+            meeting.segments[2].end -= 0.25;
+            meeting.segments[2].words.clear();
+            mark_live_lines(&mut meeting, 0..2, &person.id);
+            ops::reconcile_live_speakers(tx.library(), &mut meeting, &fx.config.live)?;
+            let promotion = meeting
+                .speaker(first)
+                .unwrap()
+                .live_promotion
+                .clone()
+                .unwrap();
+            ops::sync_live_promotions(tx, None, &meeting, model)?;
+            tx.save_meeting(&meeting)?;
+            idx.upsert_meeting(tx, &meeting)?;
+            Ok((promotion, meeting.segments[2].end))
+        })
+        .unwrap();
+        reprocess(
+            &fx.env(),
+            &mut models,
+            &id,
+            ReprocessOptions { asr_only: true },
+        )
+        .unwrap();
+        let updated = fx.lib.load_meeting(&id).unwrap();
+        assert_ne!(updated.segments[2].end, end);
+        assert_eq!(
+            updated.speaker(first).unwrap().live_promotion.as_ref(),
+            Some(&promotion)
+        );
+        let _ = super::tests::run(&fx, &fx._tmp.path().join("cache"));
+        let prints = fx.lib.load_voiceprints(&person.id).unwrap();
+        assert!(
+            prints
+                .embeddings
+                .iter()
+                .any(|vp| vp.source.kind == VoiceprintKind::LiveConfirmation)
+        );
+    }
+
+    #[test]
     fn undo_merge_reissues_a_live_confirmation_that_expired_before_undo() {
         use crate::import::{ImportOptions, import_file};
         use broscribe_core::ops;
@@ -8916,7 +8985,26 @@ mod follow_up_tests {
         };
         drain();
         assert!(samples().is_empty());
+        // Even a correction-only merge can trigger a background voice match.
+        fx.lib
+            .write(|tx| {
+                let mut meeting = tx.load_meeting(&id)?;
+                let speaker = meeting.speaker_mut(first).unwrap();
+                speaker.assignment = schema::Assignment::Auto;
+                speaker.auto_source = Some(schema::AutoNameSource::Voice);
+                speaker.person_id = Some(person.id.clone());
+                speaker.score = Some(0.9);
+                ops::sync_weak_samples(tx, &meeting, &[])?;
+                tx.save_meeting(&meeting)
+            })
+            .unwrap();
+        assert!(
+            samples()
+                .iter()
+                .any(|vp| vp.source.kind == VoiceprintKind::Auto)
+        );
         edit.replay(&fx.lib, false).unwrap();
+        assert!(samples().is_empty());
         drain();
         let learned = samples();
         let live = learned

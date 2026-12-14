@@ -6,7 +6,7 @@ use super::{UserSpeakerEvidence, caption_proven, group_of, review, save_and_inde
 use crate::config::LiveConfig;
 use crate::index::Index;
 use crate::live_identity::{self, LiveOutcome, LivePromotion, LiveSpeakerNaming, NEVER_FORGOTTEN};
-use crate::queue::{CONFIRM_KIND, Queue, VECTORS_KIND};
+use crate::queue::{self, CONFIRM_KIND, Queue, VECTORS_KIND};
 use crate::schema::{
     self, Assignment, Meeting, ProcessingStatus, Speaker, Suggestion, VoiceprintKind,
 };
@@ -256,21 +256,51 @@ pub fn sync_live_promotions(
     }
     let mut publication = None;
     for new in live_identity::speaker_namings(meeting) {
-        let previous = before
-            .filter(|before| before.speaker_namespace == meeting.speaker_namespace)
-            .and_then(|before| before.speaker(new.speaker_id))
-            .and_then(|speaker| speaker.live_promotion.as_ref());
-        if previous.is_some_and(|old| same_promotion(old, &new.promotion)) {
+        let person = &new.promotion.person_id;
+        let speaker = new.speaker_id;
+        if let Some(old) = before
+            && old.speaker_namespace == meeting.speaker_namespace
+            && old
+                .speaker(speaker)
+                .and_then(|sp| sp.live_promotion.as_ref())
+                .is_some_and(|p| same_promotion(p, &new.promotion))
+        {
+            // Realignment can change the turns without changing the live name.
+            // Replace only work still authorized on the previous turns.
+            if old.speaker_forget_revisions.get(&speaker)
+                == meeting.speaker_forget_revisions.get(&speaker)
+                && queue::MergeVoiceFence::recording_revision(old)?
+                    == queue::MergeVoiceFence::recording_revision(meeting)?
+                && queue::naming_revision(old, speaker)?
+                    != queue::naming_revision(meeting, speaker)?
+                && queue::pending_reconfirmation(
+                    tx.library(),
+                    old,
+                    speaker,
+                    person,
+                    &live_identity::forget_fence(tx.library(), person.as_str())?,
+                    model,
+                )?
+            {
+                let revision = crate::publication::TranscriptRevision::capture(meeting)?;
+                let request = super::transcript_edits::reconfirm_request(
+                    tx, meeting, speaker, person, model, &revision,
+                )?;
+                Queue::open(tx.root())?.enqueue_confirmation(
+                    tx,
+                    &request.key,
+                    request.input,
+                    &revision,
+                )?;
+            }
             continue;
         }
-        let person = &new.promotion.person_id;
         let mut profile = tx.library().load_person(person)?;
         if profile.needs_review {
             profile.needs_review = false;
             tx.save_person(&profile)?;
             Index::open(tx.root())?.upsert_person(tx, &profile)?;
         }
-        let speaker = new.speaker_id;
         let stamp = new.promotion.at.to_rfc3339();
         let queue = Queue::open(tx.root())?;
         if publication.is_none() {
