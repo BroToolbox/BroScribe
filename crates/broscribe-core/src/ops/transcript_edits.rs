@@ -2321,12 +2321,9 @@ pub fn merge_transcript_lines(
         }
     }
 
-    // Preflight every person whose voiceprints could change, and capture them
-    // for Undo before anything is written.
-    let mut people_to_check: BTreeSet<PersonId> = BTreeSet::new();
     let mut candidate_speakers: BTreeSet<SpeakerId> = removed_by_speaker.keys().copied().collect();
     candidate_speakers.insert(moved_shown);
-    let affected: BTreeSet<_> = candidate_speakers
+    let mut affected: BTreeSet<_> = candidate_speakers
         .iter()
         .copied()
         .chain(std::iter::once(kept_shown))
@@ -2337,25 +2334,6 @@ pub fn merge_transcript_lines(
         )
         .collect();
     let forgotten = forgotten_speakers(&lib, &before_meeting, model, affected.iter().copied())?;
-    for &sp in &affected {
-        if let Some(person) = meeting.speaker(sp).and_then(Speaker::named_person) {
-            people_to_check.insert(person.clone());
-        }
-    }
-    people_to_check.extend(kept_person.iter().chain(&moved_person).cloned());
-    for up in &meeting.utterance_people {
-        if up.live_decision.is_none() {
-            people_to_check.insert(up.person_id.clone());
-        }
-    }
-    for person in &people_to_check {
-        let prints = lib.load_voiceprints(person)?;
-        validate_voiceprints_owner(person, &prints)?;
-        let _ = live_identity::forget_fence(&lib, person.as_str())?;
-        if let Some(capture) = &mut tx.review_edit {
-            capture.person(&lib, person)?;
-        }
-    }
 
     // Reassign the segments (or report the moved line's segments when only
     // its line correction changed under the same shown speaker).
@@ -2458,6 +2436,30 @@ pub fn merge_transcript_lines(
             // The kept correction can turn a recording-time decision into
             // a conflict even when the segments themselves did not change.
             live_identity::recheck_meeting(&lib, &mut meeting)?;
+            live_speaker::include_changed_live_speakers(&before_meeting, &meeting, &mut affected);
+        }
+    }
+
+    // Include people affected by a shared live decision in the preflight
+    // and Undo capture, before writing any changes to their voiceprints.
+    let mut people_to_check: BTreeSet<PersonId> = BTreeSet::new();
+    for &sp in &affected {
+        if let Some(person) = before_meeting.speaker(sp).and_then(Speaker::named_person) {
+            people_to_check.insert(person.clone());
+        }
+    }
+    people_to_check.extend(kept_person.iter().chain(&moved_person).cloned());
+    for up in &before_meeting.utterance_people {
+        if up.live_decision.is_none() {
+            people_to_check.insert(up.person_id.clone());
+        }
+    }
+    for person in &people_to_check {
+        let prints = lib.load_voiceprints(person)?;
+        validate_voiceprints_owner(person, &prints)?;
+        let _ = live_identity::forget_fence(&lib, person.as_str())?;
+        if let Some(capture) = &mut tx.review_edit {
+            capture.person(&lib, person)?;
         }
     }
 

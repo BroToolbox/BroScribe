@@ -9046,6 +9046,117 @@ mod follow_up_tests {
     }
 
     #[test]
+    fn undo_merge_after_overriding_a_live_decision_shared_with_another_speaker() {
+        use crate::import::{ImportOptions, import_file};
+        use broscribe_core::{live_identity::LiveOutcome, ops};
+
+        for conflict in [true, false] {
+            let fx = Fixture::new();
+            let model = &fx.config.profile.speaker_embedding;
+            let wav = fx.wav("shared-decision.wav", &[(Some(0), 12.0)]);
+            let id = import_file(
+                &fx.env(),
+                &mut crate::testutil::models(),
+                &wav,
+                &ImportOptions::default(),
+            )
+            .unwrap()
+            .meeting_id;
+            let first = SpeakerId::new(1).unwrap();
+            let a = schema::Person::new(fx.lib.new_person_id(), "Synthetic Iris");
+            let b = schema::Person::new(fx.lib.new_person_id(), "Synthetic Jade");
+            let before = ops::with_index(&fx.lib, |tx, idx| {
+                for person in [&a, &b] {
+                    tx.save_person(person)?;
+                    idx.upsert_person(tx, person)?;
+                }
+                let mut meeting = tx.load_meeting(&id)?;
+                set_test_turns(&mut meeting, &[1, 1, 2, 3]);
+                // One recording-time decision covers the first two speakers.
+                mark_live_lines(&mut meeting, 0..1, &a.id);
+                let record = &mut meeting.live_attributions[0];
+                record.to_s = Some(9.0);
+                record.range.to_sample = 9 * 16_000;
+                if conflict {
+                    mark_live_lines(&mut meeting, 3..4, &b.id);
+                    meeting.live_attributions.pop();
+                    meeting.utterance_people.last_mut().unwrap().live_decision = None;
+                }
+                crate::live_identity::recheck_meeting(tx.library(), &mut meeting)?;
+                ops::reconcile_live_speakers(tx.library(), &mut meeting, &fx.config.live)?;
+                ops::sync_live_promotions(tx, None, &meeting, model)?;
+                tx.save_meeting(&meeting)?;
+                idx.upsert_meeting(tx, &meeting)?;
+                Ok(meeting)
+            })
+            .unwrap();
+            let promotion = before
+                .speaker(first)
+                .unwrap()
+                .live_promotion
+                .as_ref()
+                .unwrap();
+            assert_eq!(promotion.decision_ids, [1]);
+            assert_eq!(promotion.line_count, 2);
+            let cache = fx._tmp.path().join("cache");
+            let _ = super::tests::run(&fx, &cache);
+            let samples = || {
+                fx.lib
+                    .load_voiceprints(&a.id)
+                    .unwrap()
+                    .embeddings
+                    .into_iter()
+                    .filter(|vp| {
+                        vp.source.kind == VoiceprintKind::LiveConfirmation
+                            && vp.source.speaker_id == Some(first)
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let saved = samples();
+            assert!(!saved.is_empty());
+            let mut edit = ops::with_index(&fx.lib, |tx, idx| {
+                let spec =
+                    ops::plan_line_merge(&tx.load_meeting(&id)?, &[2], ops::MergeKeep::Second)?;
+                ops::record_review_edit(tx, idx, model, |tx, idx| {
+                    ops::merge_transcript_lines(tx, idx, &id, &spec, model, &fx.config.live)
+                })
+            })
+            .unwrap()
+            .1
+            .unwrap();
+            let check_withdrawn = || {
+                let meeting = fx.lib.load_meeting(&id).unwrap();
+                let record = &meeting.live_attributions[0];
+                assert!(record.user_override);
+                assert_eq!(
+                    record.outcome,
+                    if conflict {
+                        LiveOutcome::Conflicting
+                    } else {
+                        LiveOutcome::Applied
+                    }
+                );
+                assert!(meeting.speaker(first).unwrap().live_promotion.is_none());
+                assert!(samples().is_empty());
+            };
+            check_withdrawn();
+            let _ = super::tests::run(&fx, &cache);
+            crate::reresolve::re_resolve(&fx.lib, model, None).unwrap();
+            check_withdrawn();
+            edit.replay(&fx.lib, false).unwrap();
+            let undone = fx.lib.load_meeting(&id).unwrap();
+            assert_eq!(
+                undone.speaker(first).unwrap().live_promotion.as_ref(),
+                Some(promotion)
+            );
+            assert_eq!(undone.utterance_people, before.utterance_people);
+            assert_eq!(samples(), saved);
+            edit.replay(&fx.lib, true).unwrap();
+            check_withdrawn();
+        }
+    }
+
+    #[test]
     fn undo_merge_after_rechecking_a_surviving_live_promotion() {
         use crate::import::{ImportOptions, import_file};
         use broscribe_core::ops;

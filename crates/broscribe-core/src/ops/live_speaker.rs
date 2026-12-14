@@ -463,6 +463,43 @@ pub(super) struct LineEvidenceChange {
     pub(super) learning_requested: bool,
 }
 
+/// A recording-time decision can cover lines on several shown speakers.
+/// Rechecking it may remove a line, or leave the label in place while the
+/// override stops it counting towards a speaker name.
+pub(super) fn include_changed_live_speakers(
+    before: &Meeting,
+    after: &Meeting,
+    affected: &mut BTreeSet<SpeakerId>,
+) {
+    // Rechecking updates the same records in place, in decision order.
+    let changed: BTreeSet<_> = before
+        .live_attributions
+        .iter()
+        .zip(&after.live_attributions)
+        .filter_map(|(old, new)| (old != new).then_some(old.decision))
+        .collect();
+    if changed.is_empty() {
+        return;
+    }
+    let prior = UserSpeakerEvidence::of(before);
+    let current = UserSpeakerEvidence::of(after);
+    for speaker in super::effective_speakers(before) {
+        let lines = prior.lines(speaker.id);
+        let line_changed = lines
+            .iter()
+            .filter_map(|line| line.live_decision)
+            .any(|id| changed.contains(&id));
+        // Multiple decisions can jointly support one line.
+        let promotion_changed = speaker
+            .live_promotion
+            .as_ref()
+            .is_some_and(|p| p.decision_ids.iter().any(|id| changed.contains(id)));
+        if lines != current.lines(speaker.id) || line_changed || promotion_changed {
+            affected.insert(speaker.id);
+        }
+    }
+}
+
 /// Moving live lines can cross the promotion threshold in either direction.
 /// Apply the same rules as background identification before binding the edit's
 /// confirmation jobs. Unrelated speakers keep their current assignments.
