@@ -592,6 +592,16 @@ impl MeetingChange {
             let mut identity = speaker_identity(speaker);
             let keep_override = identity.live_speaker_override;
             let (expected, desired) = change.sides(redo);
+            // Confirming the same person manually replaces a recording-time
+            // promotion. Normalizing the override would hide that decision.
+            if merge_before.is_some()
+                && expected.live_promotion.is_some()
+                && keep_override
+                && identity.assignment == Assignment::Confirmed
+                && identity.live_promotion.is_none()
+            {
+                return Err(changed());
+            }
             let preserve_explicit_edit = |mut state: Speaker| {
                 if keep_override {
                     state.live_speaker_override = true;
@@ -654,6 +664,12 @@ impl MeetingChange {
         }
         replace(&self.lines, &mut meeting.utterance_people, redo, retry)?;
         replace(&self.live, &mut meeting.live_attributions, redo, retry)?;
+        if let Some(before) = merge_before {
+            // A first automatic match can arrive after a correction-only merge
+            // that recorded no speaker change. Resolve it before the replay
+            // compares old and new names to withdraw weak samples.
+            super::guard_automatic_names_after(meeting, Some(&UserSpeakerEvidence::of(before)));
+        }
         if let Some(change) = &self.generated {
             let mut maps = line_maps(meeting);
             change.replace(&mut maps, redo, retry)?;
@@ -1155,6 +1171,12 @@ impl ReviewCapture {
                                 .iter()
                                 .chain(speaker.suggestion.iter().map(|s| &s.person_id))
                                 .chain(&speaker.rejected_person_ids)
+                                .chain(
+                                    speaker
+                                        .identity_conflict
+                                        .iter()
+                                        .flat_map(IdentityConflict::people),
+                                )
                                 .cloned()
                         }),
                 );

@@ -862,9 +862,18 @@ fn apply_guarded_resolution(
 /// Clear an automatic assignment the user's lines contradict, including a
 /// mic assignment made by segment-level verification without a centroid.
 pub fn guard_automatic_names(meeting: &mut Meeting) -> Vec<SpeakerChange> {
+    guard_automatic_names_after(meeting, None)
+}
+
+/// During replay, limit the check to speakers whose line evidence changed.
+fn guard_automatic_names_after(
+    meeting: &mut Meeting,
+    previous: Option<&UserSpeakerEvidence>,
+) -> Vec<SpeakerChange> {
     let evidence = UserSpeakerEvidence::of(meeting);
     let decisions: Vec<_> = effective_speakers(meeting)
         .filter(|speaker| speaker.assignment != Assignment::Confirmed)
+        .filter(|sp| previous.is_none_or(|old| old.lines(sp.id) != evidence.lines(sp.id)))
         .map(|speaker| {
             let candidate = auto_person(speaker).or_else(|| {
                 speaker

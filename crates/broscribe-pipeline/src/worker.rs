@@ -9068,6 +9068,26 @@ mod follow_up_tests {
 
     #[test]
     fn undo_merge_after_a_voice_match_on_an_unchanged_speaker() {
+        check_correction_only_merge(VoiceMatch::BeforeMerge);
+    }
+
+    #[test]
+    fn undo_merge_after_the_first_voice_match_removes_the_conflicting_name() {
+        check_correction_only_merge(VoiceMatch::AfterMerge);
+    }
+
+    #[test]
+    fn undo_merge_after_forgetting_a_conflict_candidate_is_refused() {
+        check_correction_only_merge(VoiceMatch::Forgotten);
+    }
+
+    enum VoiceMatch {
+        BeforeMerge,
+        AfterMerge,
+        Forgotten,
+    }
+
+    fn check_correction_only_merge(case: VoiceMatch) {
         use crate::import::{ImportOptions, import_file};
         use broscribe_core::ops;
         let (fx, reference, person) = three_turns_with_confirmed_first();
@@ -9114,8 +9134,10 @@ mod follow_up_tests {
                         && vp.source.meeting_id.as_ref() == Some(&id)
                 })
         };
-        recheck_matching_voice(&fx);
-        assert_eq!(ops::auto_person(&speaker()), Some(&person));
+        if !matches!(case, VoiceMatch::AfterMerge) {
+            recheck_matching_voice(&fx);
+            assert_eq!(ops::auto_person(&speaker()), Some(&person));
+        }
         let other = ops::with_index(&fx.lib, |tx, idx| {
             let fp = ops::segment_fingerprint(&tx.load_meeting(&id)?.segments[1]);
             ops::set_utterance_people(tx, idx, &id, &[fp], Some("Synthetic Bo"), model)
@@ -9124,10 +9146,13 @@ mod follow_up_tests {
         .utterance_people[0]
             .person_id
             .clone();
-        let _ = super::tests::run(&fx, &fx._tmp.path().join("cache"));
-        let conflict = speaker().identity_conflict.unwrap();
+        if !matches!(case, VoiceMatch::AfterMerge) {
+            let _ = super::tests::run(&fx, &fx._tmp.path().join("cache"));
+        }
+        let conflict = speaker().identity_conflict;
+        assert_eq!(conflict.is_none(), matches!(case, VoiceMatch::AfterMerge));
         let original = fx.lib.load_voiceprints(&other).unwrap().embeddings;
-        assert!(!original.is_empty());
+        assert_eq!(original.is_empty(), matches!(case, VoiceMatch::AfterMerge));
         let mut edit = ops::with_index(&fx.lib, |tx, idx| {
             let spec = ops::plan_line_merge(&tx.load_meeting(&id)?, &[0], ops::MergeKeep::First)?;
             ops::record_review_edit(tx, idx, model, |tx, idx| {
@@ -9138,11 +9163,31 @@ mod follow_up_tests {
         .1
         .unwrap();
         assert!(speaker().identity_conflict.is_none());
+        if matches!(case, VoiceMatch::Forgotten) {
+            ops::with_index(&fx.lib, |tx, idx| {
+                ops::forget_person(tx, idx, person.as_str())
+            })
+            .unwrap();
+            let forgotten = fx.lib.load_meeting(&id).unwrap();
+            assert_eq!(
+                edit.replay(&fx.lib, false).unwrap_err().code(),
+                "identity_edit_changed"
+            );
+            assert_eq!(fx.lib.load_meeting(&id).unwrap(), forgotten);
+            return;
+        }
         recheck_matching_voice(&fx);
         assert_eq!(ops::auto_person(&speaker()), Some(&person));
         assert!(weak());
         edit.replay(&fx.lib, false).unwrap();
-        assert_eq!(speaker().identity_conflict, Some(conflict));
+        assert_eq!(ops::auto_person(&speaker()), None);
+        assert_eq!(
+            speaker().identity_conflict.unwrap().candidate,
+            Some(person.clone())
+        );
+        if conflict.is_some() {
+            assert_eq!(speaker().identity_conflict, conflict);
+        }
         assert_eq!(
             fx.lib.load_voiceprints(&other).unwrap().embeddings,
             original
@@ -9151,6 +9196,9 @@ mod follow_up_tests {
         edit.replay(&fx.lib, true).unwrap();
         assert!(speaker().identity_conflict.is_none());
         assert!(!weak());
+        if matches!(case, VoiceMatch::AfterMerge) {
+            return;
+        }
 
         // Confirming that very same match is a separate user decision.
         ops::with_index(&fx.lib, |tx, idx| {
@@ -9250,6 +9298,20 @@ mod follow_up_tests {
         assert!(!learned());
         edit.replay(&fx.lib, true).unwrap();
         check_promoted();
+
+        // The user explicitly confirms the same person the merge promoted.
+        ops::with_index(&fx.lib, |tx, idx| {
+            ops::name_speaker(tx, idx, &id, first, b.id.as_str(), Vec::new(), model)
+        })
+        .unwrap();
+        let confirmed = fx.lib.load_meeting(&id).unwrap();
+        assert!(confirmed.speaker(first).unwrap().live_promotion.is_none());
+        assert_eq!(
+            edit.replay(&fx.lib, false).unwrap_err().code(),
+            "identity_edit_changed"
+        );
+        assert_eq!(fx.lib.load_meeting(&id).unwrap(), confirmed);
+        assert!(!fx.lib.load_person(&b.id).unwrap().needs_review);
     }
 
     #[test]
