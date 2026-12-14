@@ -1233,10 +1233,10 @@ impl ReviewEdit {
         with_index(lib, |tx, index| self.replay_locked(tx, index, redo))
     }
 
-    /// A delayed reconfirmation can fill a slot freed by this merge. Give
+    /// A delayed reconfirmation can fill a slot freed by this split or merge. Give
     /// that slot back to the original sample on Undo. Never evict unrelated
     /// evidence when an independent decision used the slot instead.
-    fn restore_merge_capacity(
+    fn restore_confirmation_capacity(
         &self,
         change: &ProfileChange,
         prints: &mut Voiceprints,
@@ -1401,6 +1401,7 @@ impl ReviewEdit {
             for (id, change) in &self.meetings {
                 let meeting = &originals[id];
                 let after_replay = &meetings[id];
+                let mut lost_ranges: BTreeMap<SpeakerId, Vec<_>> = BTreeMap::new();
                 let mut segment_speakers = BTreeSet::new();
                 for seg_change in change.segments.values() {
                     // Text-only edits leave independently confirmed audio in place.
@@ -1420,6 +1421,31 @@ impl ReviewEdit {
                             segment_speakers.insert(sp_id);
                             segment_speakers.insert(super::effective_speaker(meeting, sp_id));
                             segment_speakers.insert(super::effective_speaker(after_replay, sp_id));
+                        }
+                    }
+                    let (from, to) = seg_change.sides(redo);
+                    let Some(from) = from else { continue };
+                    let Some(raw) = from.speaker else { continue };
+                    let shown = super::effective_speaker(meeting, raw);
+                    // A split shortens the original segment and creates a
+                    // right half. Undo removes that half under its own ID.
+                    let start = match to {
+                        Some(to)
+                            if to.speaker.is_some_and(|s| {
+                                super::effective_speaker(after_replay, s) == shown
+                            }) =>
+                        {
+                            to.end
+                        }
+                        _ => from.start,
+                    };
+                    if start < from.end {
+                        lost_ranges
+                            .entry(shown)
+                            .or_default()
+                            .push((start, from.end));
+                        if raw != shown {
+                            lost_ranges.entry(raw).or_default().push((start, from.end));
                         }
                     }
                 }
@@ -1442,6 +1468,18 @@ impl ReviewEdit {
                                 )
                                 && sample_of_speaker(&print, meeting, sp_id, None)
                             {
+                                // Only the transferred audio belongs to the split.
+                                // Learning from an unchanged turn must survive
+                                // Undo without becoming an insertion on Redo.
+                                if check_evicted
+                                    && !lost_ranges.get(&sp_id).is_some_and(|spans| {
+                                        super::transcript_edits::sample_overlaps_merge_lines(
+                                            &print, spans,
+                                        )
+                                    })
+                                {
+                                    continue;
+                                }
                                 if let Some(sample) = profile.prints.get_mut(&print.id) {
                                     sample.after = Some(print);
                                 } else if !profile.known_prints.contains_key(&print.id) {
@@ -1566,44 +1604,14 @@ impl ReviewEdit {
                         }
                     }
                 }
-            }
-        }
-        // A worker can learn the joined audio after a split is undone.
-        // Redo must withdraw that evidence just as a line merge does.
-        if self.merge.is_none() && !self.retrying && (self.line_merge || redo) {
-            for (id, change) in &self.meetings {
-                let current = &originals[id];
-                let desired = &meetings[id];
-                let mut lost_ranges: BTreeMap<SpeakerId, Vec<_>> = BTreeMap::new();
-                for delta in change.segments.values() {
-                    let (Some(from), Some(to)) = delta.sides(redo) else {
-                        continue;
-                    };
-                    let Some(raw) = from.speaker else { continue };
-                    let shown = super::effective_speaker(current, raw);
-                    let start = if to
-                        .speaker
-                        .is_some_and(|speaker| super::effective_speaker(desired, speaker) == shown)
-                    {
-                        // An in-segment split keeps the left half's ID.
-                        // Only the tail moved to the new right segment.
-                        to.end
-                    } else {
-                        from.start
-                    };
-                    if start >= from.end {
-                        continue;
-                    }
-                    lost_ranges
-                        .entry(shown)
-                        .or_default()
-                        .push((start, from.end));
-                    if raw != shown {
-                        lost_ranges.entry(raw).or_default().push((start, from.end));
-                    }
+                // Split Undo already captured the transferred samples above.
+                // A merge or split Redo can also find fresh samples learned
+                // since the previous replay, including after Undo.
+                if !self.line_merge && !redo {
+                    continue;
                 }
                 let conflicts = if self.line_merge {
-                    super::transcript_edits::merge_line_conflicts(current, desired)
+                    super::transcript_edits::merge_line_conflicts(meeting, after_replay)
                 } else {
                     BTreeMap::new()
                 };
@@ -1612,7 +1620,7 @@ impl ReviewEdit {
                     .chain(conflicts.keys())
                     .collect::<BTreeSet<_>>()
                 {
-                    let Some(person) = current.speaker(speaker).and_then(Speaker::named_person)
+                    let Some(person) = meeting.speaker(speaker).and_then(Speaker::named_person)
                     else {
                         continue;
                     };
@@ -1620,7 +1628,7 @@ impl ReviewEdit {
                     if profile.is_none() && !conflicts.contains_key(&speaker) {
                         continue;
                     }
-                    let auto_id = super::unique_weak_sample_id(current, speaker, person)?;
+                    let auto_id = super::unique_weak_sample_id(meeting, speaker, person)?;
                     let prints = lib.load_voiceprints(person)?;
                     super::validate_voiceprints_owner(person, &prints)?;
                     for print in prints.embeddings {
@@ -1637,7 +1645,7 @@ impl ReviewEdit {
                             super::transcript_edits::sample_overlaps_merge_lines(&print, spans)
                         });
                         if !(moved_audio || conflicting_line)
-                            || !sample_of_speaker(&print, current, speaker, auto_id.as_ref())
+                            || !sample_of_speaker(&print, meeting, speaker, auto_id.as_ref())
                         {
                             continue;
                         }
@@ -1694,8 +1702,11 @@ impl ReviewEdit {
                     }
                 }
             }
-            if self.line_merge && !redo && !change.prints.is_empty() {
-                self.restore_merge_capacity(
+            if (self.line_merge || !self.refresh_confirmations.is_empty())
+                && !redo
+                && !change.prints.is_empty()
+            {
+                self.restore_confirmation_capacity(
                     change,
                     &mut profile.prints,
                     &meetings,
@@ -1807,7 +1818,7 @@ impl ReviewEdit {
             if change.affects_identity() || !change.segments.is_empty() {
                 meeting.set_generated_stale();
             }
-            if self.line_merge {
+            if self.line_merge || !change.segments.is_empty() {
                 // A promotion covers every turn, including samples learned
                 // after Undo from audio that stays with the same speaker.
                 super::retract_live_samples(tx, &originals[&meeting.id], &meeting)?;

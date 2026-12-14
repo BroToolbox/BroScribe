@@ -7121,6 +7121,43 @@ mod follow_up_tests {
     }
 
     #[test]
+    fn redo_split_keeps_the_unchanged_turn_learned_after_a_merge() {
+        use broscribe_core::ops;
+        let (fx, id, person) = three_turns_with_confirmed_first();
+        let cache = fx._tmp.path().join("cache");
+        let model = &fx.config.profile.speaker_embedding;
+        let first = SpeakerId::new(1).unwrap();
+        let mut split = ops::with_index(&fx.lib, |tx, idx| {
+            let merge = ops::plan_line_merge(&tx.load_meeting(&id)?, &[0], ops::MergeKeep::First)?;
+            ops::merge_transcript_lines(tx, idx, &id, &merge, model)?;
+            let mut spec = ops::plan_line_split(
+                &tx.load_meeting(&id)?,
+                &[2],
+                1,
+                ops::SplitSpeakerTarget::Speaker { speaker_id: first },
+            )?;
+            spec.split_segment.as_mut().unwrap().split_at_s = Some(7.5);
+            ops::record_review_edit(tx, idx, model, |tx, idx| {
+                ops::split_transcript_line(tx, idx, &id, &spec, model)
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap();
+        let _ = super::tests::run(&fx, &cache);
+        let samples = || fx.lib.load_voiceprints(&person).unwrap().embeddings;
+        let joined = samples()
+            .into_iter()
+            .find(|p| p.source.start == 0.0 && p.source.end == 6.0)
+            .unwrap();
+        split.replay(&fx.lib, false).unwrap();
+        let _ = super::tests::run(&fx, &cache);
+        assert!(samples().iter().all(|p| p.source.end <= 6.0));
+        split.replay(&fx.lib, true).unwrap();
+        assert!(samples().contains(&joined));
+    }
+
+    #[test]
     fn split_refresh_survives_redo_and_a_second_edit_after_renewal() {
         use broscribe_core::ops;
         enum Next {
@@ -8354,13 +8391,119 @@ mod follow_up_tests {
         assert_eq!(fx.lib.load_voiceprints(&person.id).unwrap(), existing);
     }
 
+    fn mark_live_lines(meeting: &mut Meeting, range: std::ops::Range<usize>, person: &PersonId) {
+        use broscribe_core::live_identity::{LiveAction, LiveAttribution, LiveOutcome, LiveRange};
+        use broscribe_core::ops;
+        for segment in &meeting.segments[range] {
+            let fp = ops::segment_fingerprint(segment);
+            let decision = u64::from(segment.id) + 1;
+            meeting.live_attributions.push(LiveAttribution {
+                turn_id: format!("synthetic-{decision}"),
+                decision,
+                action: LiveAction::Name,
+                person_id: Some(person.clone()),
+                range: LiveRange {
+                    track: fp.track.clone(),
+                    from_sample: (fp.start * 16_000.0) as u64,
+                    to_sample: (fp.end * 16_000.0) as u64,
+                    from: None,
+                    to: None,
+                },
+                from_s: Some(fp.start),
+                to_s: Some(fp.end),
+                supported: vec![[fp.start, fp.end]],
+                outcome: LiveOutcome::Applied,
+                at: schema::now(),
+                user_override: false,
+                forget_fence: None,
+            });
+            meeting.utterance_people.push(schema::UtterancePerson {
+                track: fp.track,
+                start: fp.start,
+                end: fp.end,
+                text_sha256: fp.text_sha256,
+                person_id: person.clone(),
+                at: schema::now(),
+                live_decision: Some(decision),
+            });
+        }
+    }
+
+    #[test]
+    fn redo_split_retracts_live_samples_outside_the_moved_turn() {
+        use crate::import::{ImportOptions, import_file};
+        use broscribe_core::ops;
+        let fx = Fixture::new();
+        let model = &fx.config.profile.speaker_embedding;
+        let s1 = SpeakerId::new(1).unwrap();
+        let cache = fx._tmp.path().join("cache");
+        let wav = fx.wav("live-split.wav", &[(Some(0), 15.0)]);
+        let id = import_file(
+            &fx.env(),
+            &mut crate::testutil::models(),
+            &wav,
+            &ImportOptions::default(),
+        )
+        .unwrap()
+        .meeting_id;
+        let person = schema::Person::new(fx.lib.new_person_id(), "Synthetic Iris");
+        let mut split = ops::with_index(&fx.lib, |tx, idx| {
+            tx.save_person(&person)?;
+            idx.upsert_person(tx, &person)?;
+            let mut meeting = tx.load_meeting(&id)?;
+            set_test_turns(&mut meeting, &[1, 2, 3, 1, 1]);
+            mark_live_lines(&mut meeting, 3..5, &person.id);
+            ops::reconcile_live_speakers(tx.library(), &mut meeting, &fx.config.live)?;
+            assert!(meeting.speaker(s1).unwrap().live_promotion.is_some());
+            tx.save_meeting(&meeting)?;
+            idx.upsert_meeting(tx, &meeting)?;
+            let merge = ops::plan_line_merge(&meeting, &[0], ops::MergeKeep::First)?;
+            ops::merge_transcript_lines(tx, idx, &id, &merge, model)?;
+            let spec = ops::plan_line_split(
+                &tx.load_meeting(&id)?,
+                &[3, 4],
+                3,
+                ops::SplitSpeakerTarget::NewSpeaker,
+            )?;
+            ops::record_review_edit(tx, idx, model, |tx, idx| {
+                ops::split_transcript_line(tx, idx, &id, &spec, model)
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap();
+        let live_samples = || {
+            fx.lib
+                .load_voiceprints(&person.id)
+                .unwrap()
+                .embeddings
+                .into_iter()
+                .filter(|p| p.source.kind == VoiceprintKind::LiveConfirmation)
+                .collect::<Vec<_>>()
+        };
+        split.replay(&fx.lib, false).unwrap();
+        let _ = super::tests::run(&fx, &cache);
+        assert!(live_samples().iter().any(|p| p.source.end <= 6.0));
+        split.replay(&fx.lib, true).unwrap();
+        assert!(
+            fx.lib
+                .load_meeting(&id)
+                .unwrap()
+                .speaker(s1)
+                .unwrap()
+                .live_promotion
+                .is_none()
+        );
+        assert!(live_samples().is_empty());
+        let _ = super::tests::run(&fx, &cache);
+        assert!(live_samples().is_empty());
+    }
+
     #[test]
     fn merge_into_live_promoted_speaker_preserves_live_confirmation_provenance_until_retraction() {
         use crate::import::{ImportOptions, import_file};
         use crate::testutil;
-        use broscribe_core::live_identity::{
-            self, LiveAction, LiveAttribution, LiveOutcome, LiveRange,
-        };
+        use broscribe_core::live_identity;
         use broscribe_core::ops;
 
         for clear_centroid_for_deferred_path in [false, true] {
@@ -8416,39 +8559,7 @@ mod follow_up_tests {
                     .unwrap_or_else(|| meeting.segments[1].clone());
                 seg2.id = 2;
                 meeting.segments = vec![seg0, seg1, seg2];
-                for segment in &meeting.segments[..2] {
-                    let fp = ops::segment_fingerprint(segment);
-                    let decision = u64::from(segment.id) + 1;
-                    meeting.live_attributions.push(LiveAttribution {
-                        turn_id: format!("synthetic-{decision}"),
-                        decision,
-                        action: LiveAction::Name,
-                        person_id: Some(profile.id.clone()),
-                        range: LiveRange {
-                            track: fp.track.clone(),
-                            from_sample: (fp.start * 16_000.0) as u64,
-                            to_sample: (fp.end * 16_000.0) as u64,
-                            from: None,
-                            to: None,
-                        },
-                        from_s: Some(fp.start),
-                        to_s: Some(fp.end),
-                        supported: vec![[fp.start, fp.end]],
-                        outcome: LiveOutcome::Applied,
-                        at: schema::now(),
-                        user_override: false,
-                        forget_fence: None,
-                    });
-                    meeting.utterance_people.push(schema::UtterancePerson {
-                        track: fp.track,
-                        start: fp.start,
-                        end: fp.end,
-                        text_sha256: fp.text_sha256,
-                        person_id: profile.id.clone(),
-                        at: schema::now(),
-                        live_decision: Some(decision),
-                    });
-                }
+                mark_live_lines(&mut meeting, 0..2, &profile.id);
                 ops::reconcile_live_speakers(tx.library(), &mut meeting, &fx.config.live)?;
                 assert_eq!(
                     live_identity::speaker_namings(&meeting).len(),
