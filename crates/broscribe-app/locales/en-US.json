@@ -1062,5 +1062,6 @@
   "speech_models.pull_failed_hidden": "Couldn’t download {model}: {error}",
   "speech_models.cancel_download_model": "Cancel download of {model}",
   "speech_models.search_off_action_aria": "Turn off search by meaning",
-  "speech_models.search_checking_note": "Checking search provider…"
+  "speech_models.search_checking_note": "Checking search provider…",
+  "speech_models.search_lookup_failed": "Couldn’t check the configured search provider. Reopen this page or Search settings to try again."
 }

@@ -906,5 +906,6 @@
   "speech_models.pull_failed_hidden": "Não foi possível baixar {model}: {error}",
   "speech_models.cancel_download_model": "Cancelar download de {model}",
   "speech_models.search_off_action_aria": "Desligar busca por significado",
-  "speech_models.search_checking_note": "Verificando provedor de busca…"
+  "speech_models.search_checking_note": "Verificando provedor de busca…",
+  "speech_models.search_lookup_failed": "Não foi possível verificar o provedor de busca configurado. Reabra esta página ou os ajustes de Busca para tentar novamente."
 }

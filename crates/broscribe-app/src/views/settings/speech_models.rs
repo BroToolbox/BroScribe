@@ -1297,12 +1297,14 @@ impl SettingsView {
             (providers.is_loaded(), providers.has_error())
         };
         let is_checking_remote = !is_off && !is_local && !providers_loaded;
+        let is_lookup_failed = !is_off && !is_local && providers_loaded && providers_failed;
         let is_valid_remote = !is_off
             && !is_local
             && providers_loaded
+            && !providers_failed
             && self.has_valid_remote_search_provider(local_rows, &active, cx);
         let is_unresolved =
-            !is_off && !is_local && providers_loaded && !is_valid_remote && !providers_failed;
+            !is_off && !is_local && providers_loaded && !providers_failed && !is_valid_remote;
         let busy_reason = i18n::t(Key::SpeechModelsBusyWait, cx);
 
         let off_row = div()
@@ -1396,6 +1398,14 @@ impl SettingsView {
                     "settings-helper-search-checking",
                     StatusKind::Pending,
                     i18n::t(Key::SpeechModelsSearchCheckingNote, cx),
+                    cx,
+                ))
+            })
+            .when(is_lookup_failed, |col| {
+                col.child(kit::status_line(
+                    "settings-helper-search-lookup-failed",
+                    StatusKind::Failed,
+                    i18n::t(Key::SpeechModelsSearchLookupFailed, cx),
                     cx,
                 ))
             })
@@ -2186,9 +2196,17 @@ mod tests {
             }]
         });
         let list_c = listing.clone();
+        let fail_providers = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let fail_providers_c = fail_providers.clone();
         let cli = TestCli::fake(move |req, _| {
             let full = req.full_joined();
             if full.contains("providers list") {
+                if fail_providers_c.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(crate::jobs::CliError::new(
+                        "failed",
+                        "temporary provider lookup failure",
+                    ));
+                }
                 return Ok(serde_json::json!({
                     "providers": [{
                         "id": "openai",
@@ -2233,15 +2251,41 @@ mod tests {
         vcx.run_until_parked();
         draw_twice(vcx);
 
+        // First lookup failed: surface localized failure feedback instead of staying silent.
+        vcx.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert!(
+                !tree.all("settings-helper-search-lookup-failed").is_empty(),
+                "failed provider lookup must surface localized lookup-failure feedback"
+            );
+            assert!(
+                tree.all("settings-helper-search-remote").is_empty()
+                    && tree.all("settings-helper-search-unavailable").is_empty(),
+                "failed lookup must not misclassify as remote-active or unavailable"
+            );
+        });
+
+        // Leaving and re-entering Transcription retries the failed provider lookup and recovers.
+        fail_providers.store(false, std::sync::atomic::Ordering::SeqCst);
+        vcx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.set_page(SettingsPage::General, window, cx);
+                this.set_page(SettingsPage::Transcription, window, cx);
+            });
+        });
+        vcx.run_until_parked();
+        draw_twice(vcx);
+
         vcx.update(|window, cx| {
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
             assert!(
                 !tree.all("settings-helper-search-remote").is_empty(),
-                "valid configured remote search provider must show remote-active note on Transcription"
+                "valid configured remote search provider must recover to remote-active note on Transcription"
             );
             assert!(
-                tree.all("settings-helper-search-unavailable").is_empty(),
-                "valid remote search provider must NOT be classified as unavailable"
+                tree.all("settings-helper-search-lookup-failed").is_empty()
+                    && tree.all("settings-helper-search-unavailable").is_empty(),
+                "recovered remote search provider must clear lookup-failure and unavailable notes"
             );
         });
     }

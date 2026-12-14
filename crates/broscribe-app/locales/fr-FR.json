@@ -906,5 +906,6 @@
   "speech_models.pull_failed_hidden": "Impossible de télécharger {model}\u00a0: {error}",
   "speech_models.cancel_download_model": "Annuler le téléchargement de {model}",
   "speech_models.search_off_action_aria": "Désactiver la recherche par le sens",
-  "speech_models.search_checking_note": "Vérification du fournisseur de recherche…"
+  "speech_models.search_checking_note": "Vérification du fournisseur de recherche…",
+  "speech_models.search_lookup_failed": "Impossible de vérifier le fournisseur de recherche configuré. Rouvrez cette page ou les réglages de recherche pour réessayer."
 }

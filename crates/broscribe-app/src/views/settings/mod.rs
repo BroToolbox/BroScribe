@@ -2062,9 +2062,11 @@ impl SettingsView {
             }
             SettingsPage::Transcription => {
                 let active_search = self.state.read(cx).config().profile.text_embedding.clone();
-                if !broscribe_core::config::is_text_embedding_off(&active_search)
-                    && !self.search_providers.read(cx).is_loaded()
-                {
+                let needs_reload = {
+                    let providers = self.search_providers.read(cx);
+                    !providers.is_loaded() || providers.has_error()
+                };
+                if !broscribe_core::config::is_text_embedding_off(&active_search) && needs_reload {
                     self.search_providers.update(cx, |view, cx| view.reload(cx));
                 }
             }
