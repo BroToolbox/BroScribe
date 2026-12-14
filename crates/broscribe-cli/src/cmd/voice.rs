@@ -657,7 +657,16 @@ pub(super) fn setup_voice(ctx: &mut Ctx<'_>, a: VoiceArgs) -> Result<()> {
         drop(private);
         return emit_reading_check(ctx, &analysis);
     }
-    let lang = a.lang.clone().or_else(|| config.default_language.clone());
+    let lang = a
+        .lang
+        .clone()
+        .or_else(|| {
+            config
+                .default_language
+                .clone()
+                .filter(|t| broscribe_core::config::valid_preferred_language_tag(t))
+        })
+        .or_else(|| config.preferred_languages().first().cloned());
 
     if a.show_passage {
         let p = passage_for(lang.as_deref());

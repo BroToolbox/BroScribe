@@ -371,6 +371,7 @@ pub(crate) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<()> {
                 setup::complete_step(ctx, "meeting_apps")
             }
             Some(SetupCmd::Finish) => setup::complete_step(ctx, "assistant"),
+            Some(SetupCmd::Languages) => setup::complete_step(ctx, "languages"),
             Some(SetupCmd::Voice(mut a)) => {
                 if a.spec_stdin {
                     let spec: IdentitySpec = ctx.input_json("setup voice")?;
