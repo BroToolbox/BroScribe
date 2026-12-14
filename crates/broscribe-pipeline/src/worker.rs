@@ -8938,7 +8938,8 @@ mod follow_up_tests {
         .meeting_id;
         let first = SpeakerId::new(1).unwrap();
         let second = SpeakerId::new(2).unwrap();
-        let a = schema::Person::new(fx.lib.new_person_id(), "Synthetic Iris");
+        let mut a = schema::Person::new(fx.lib.new_person_id(), "Synthetic Iris");
+        a.needs_review = true;
         let b = schema::Person::new(fx.lib.new_person_id(), "Synthetic Jade");
         let (first_line, keep, target) = match case {
             LiveMerge::Promote | LiveMerge::Conflict => {
@@ -8988,6 +8989,9 @@ mod follow_up_tests {
         .unwrap();
         let cache = fx._tmp.path().join("cache");
         let _ = super::tests::run(&fx, &cache);
+        let needs_review = || fx.lib.load_person(&a.id).unwrap().needs_review;
+        let before_review = needs_review();
+        assert_eq!(before_review, target == first);
         let mut edit = ops::with_index(&fx.lib, |tx, idx| {
             let spec = ops::plan_line_merge(&tx.load_meeting(&id)?, first_line, keep)?;
             ops::record_review_edit(tx, idx, model, |tx, idx| {
@@ -8998,6 +9002,8 @@ mod follow_up_tests {
         .1
         .unwrap();
         let edited = fx.lib.load_meeting(&id).unwrap();
+        let still_suggested = matches!(case, LiveMerge::Suggest);
+        assert_eq!(needs_review(), still_suggested);
         let _ = super::tests::run(&fx, &cache);
         crate::reresolve::re_resolve(&fx.lib, model, None).unwrap();
         let checked = fx.lib.load_meeting(&id).unwrap();
@@ -9026,6 +9032,7 @@ mod follow_up_tests {
         }
         edit.replay(&fx.lib, false).unwrap();
         let undone = fx.lib.load_meeting(&id).unwrap();
+        assert_eq!(needs_review(), before_review);
         assert_eq!(undone.live_attributions, before.live_attributions);
         assert_eq!(undone.utterance_people, before.utterance_people);
         assert_eq!(
@@ -9033,6 +9040,7 @@ mod follow_up_tests {
             before.speaker(first).unwrap().live_promotion
         );
         edit.replay(&fx.lib, true).unwrap();
+        assert_eq!(needs_review(), still_suggested);
         let redone = fx.lib.load_meeting(&id).unwrap();
         for meeting in [edited, redone] {
             assert_eq!(meeting.live_attributions, checked.live_attributions);
@@ -9045,13 +9053,212 @@ mod follow_up_tests {
         }
     }
 
+    fn recheck_matching_voice(fx: &Fixture) {
+        let thresholds = broscribe_core::config::Thresholds {
+            auto_name: Some(0.95),
+            ..Default::default()
+        };
+        crate::reresolve::re_resolve(
+            &fx.lib,
+            &fx.config.profile.speaker_embedding,
+            Some(&thresholds),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn undo_merge_after_a_voice_match_on_an_unchanged_speaker() {
+        use crate::import::{ImportOptions, import_file};
+        use broscribe_core::ops;
+        let (fx, reference, person) = three_turns_with_confirmed_first();
+        let first = SpeakerId::new(1).unwrap();
+        let model = &fx.config.profile.speaker_embedding;
+        let wav = fx.wav("correction-only.wav", &[(Some(0), 3.0), (Some(1), 3.0)]);
+        let id = import_file(
+            &fx.env(),
+            &mut crate::testutil::models(),
+            &wav,
+            &ImportOptions::default(),
+        )
+        .unwrap()
+        .meeting_id;
+        ops::with_index(&fx.lib, |tx, idx| {
+            let mut meeting = tx.load_meeting(&id)?;
+            set_test_turns(&mut meeting, &[1, 1]);
+            meeting.speaker_mut(first).unwrap().centroid = tx
+                .load_meeting(&reference)?
+                .speaker(first)
+                .unwrap()
+                .centroid
+                .clone();
+            tx.save_meeting(&meeting)?;
+            idx.upsert_meeting(tx, &meeting)
+        })
+        .unwrap();
+        let speaker = || {
+            fx.lib
+                .load_meeting(&id)
+                .unwrap()
+                .speaker(first)
+                .unwrap()
+                .clone()
+        };
+        let weak = || {
+            fx.lib
+                .load_voiceprints(&person)
+                .unwrap()
+                .embeddings
+                .iter()
+                .any(|vp| {
+                    vp.source.kind == VoiceprintKind::Auto
+                        && vp.source.meeting_id.as_ref() == Some(&id)
+                })
+        };
+        recheck_matching_voice(&fx);
+        assert_eq!(ops::auto_person(&speaker()), Some(&person));
+        let other = ops::with_index(&fx.lib, |tx, idx| {
+            let fp = ops::segment_fingerprint(&tx.load_meeting(&id)?.segments[1]);
+            ops::set_utterance_people(tx, idx, &id, &[fp], Some("Synthetic Bo"), model)
+        })
+        .unwrap()
+        .utterance_people[0]
+            .person_id
+            .clone();
+        let _ = super::tests::run(&fx, &fx._tmp.path().join("cache"));
+        let conflict = speaker().identity_conflict.unwrap();
+        let original = fx.lib.load_voiceprints(&other).unwrap().embeddings;
+        assert!(!original.is_empty());
+        let mut edit = ops::with_index(&fx.lib, |tx, idx| {
+            let spec = ops::plan_line_merge(&tx.load_meeting(&id)?, &[0], ops::MergeKeep::First)?;
+            ops::record_review_edit(tx, idx, model, |tx, idx| {
+                ops::merge_transcript_lines(tx, idx, &id, &spec, model, &fx.config.live)
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap();
+        assert!(speaker().identity_conflict.is_none());
+        recheck_matching_voice(&fx);
+        assert_eq!(ops::auto_person(&speaker()), Some(&person));
+        assert!(weak());
+        edit.replay(&fx.lib, false).unwrap();
+        assert_eq!(speaker().identity_conflict, Some(conflict));
+        assert_eq!(
+            fx.lib.load_voiceprints(&other).unwrap().embeddings,
+            original
+        );
+        assert!(!weak());
+        edit.replay(&fx.lib, true).unwrap();
+        assert!(speaker().identity_conflict.is_none());
+        assert!(!weak());
+
+        // Confirming that very same match is a separate user decision.
+        ops::with_index(&fx.lib, |tx, idx| {
+            ops::name_speaker(tx, idx, &id, first, person.as_str(), Vec::new(), model)
+        })
+        .unwrap();
+        let confirmed = fx.lib.load_meeting(&id).unwrap();
+        assert_eq!(
+            edit.replay(&fx.lib, false).unwrap_err().code(),
+            "identity_edit_changed"
+        );
+        assert_eq!(fx.lib.load_meeting(&id).unwrap(), confirmed);
+    }
+
+    #[test]
+    fn undo_merge_after_a_shared_conflict_unlocks_another_live_name() {
+        use crate::import::{ImportOptions, import_file};
+        use broscribe_core::ops;
+        let fx = Fixture::new();
+        let model = &fx.config.profile.speaker_embedding;
+        let wav = fx.wav("shared-conflict.wav", &[(Some(0), 15.0)]);
+        let id = import_file(
+            &fx.env(),
+            &mut crate::testutil::models(),
+            &wav,
+            &ImportOptions::default(),
+        )
+        .unwrap()
+        .meeting_id;
+        let first = SpeakerId::new(1).unwrap();
+        let a = schema::Person::new(fx.lib.new_person_id(), "Synthetic Iris");
+        let mut b = schema::Person::new(fx.lib.new_person_id(), "Synthetic Jade");
+        b.needs_review = true;
+        let c = schema::Person::new(fx.lib.new_person_id(), "Synthetic Kit");
+        let mut edit = ops::with_index(&fx.lib, |tx, idx| {
+            for person in [&a, &b, &c] {
+                tx.save_person(person)?;
+                idx.upsert_person(tx, person)?;
+            }
+            let mut meeting = tx.load_meeting(&id)?;
+            set_test_turns(&mut meeting, &[1, 2, 3, 1, 1]);
+            // The first decision names both S1 and S2. A manual correction on
+            // S3 will override it, leaving only the last two names on S1.
+            mark_live_lines(&mut meeting, 0..1, &a.id);
+            meeting.live_attributions[0].to_s = Some(6.0);
+            meeting.live_attributions[0].range.to_sample = 6 * 16_000;
+            mark_live_lines(&mut meeting, 2..3, &c.id);
+            meeting.live_attributions.pop();
+            meeting.utterance_people.last_mut().unwrap().live_decision = None;
+            mark_live_lines(&mut meeting, 3..5, &b.id);
+            crate::live_identity::recheck_meeting(tx.library(), &mut meeting)?;
+            ops::reconcile_live_speakers(tx.library(), &mut meeting, &fx.config.live)?;
+            assert!(meeting.speaker(first).unwrap().identity_conflict.is_some());
+            tx.save_meeting(&meeting)?;
+            idx.upsert_meeting(tx, &meeting)?;
+            let spec = ops::plan_line_merge(&meeting, &[1], ops::MergeKeep::Second)?;
+            ops::record_review_edit(tx, idx, model, |tx, idx| {
+                ops::merge_transcript_lines(tx, idx, &id, &spec, model, &fx.config.live)
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap();
+        let learned = || {
+            fx.lib
+                .load_voiceprints(&b.id)
+                .unwrap()
+                .embeddings
+                .iter()
+                .any(|vp| {
+                    vp.source.kind == VoiceprintKind::LiveConfirmation
+                        && vp.source.speaker_id == Some(first)
+                })
+        };
+        let check_promoted = || {
+            let meeting = fx.lib.load_meeting(&id).unwrap();
+            let promo = meeting
+                .speaker(first)
+                .unwrap()
+                .live_promotion
+                .as_ref()
+                .unwrap();
+            assert_eq!(promo.person_id, b.id);
+            assert_eq!(promo.decision_ids, [4, 5]);
+            assert!(!fx.lib.load_person(&b.id).unwrap().needs_review);
+            let cache = fx._tmp.path().join("cache");
+            let _ = super::tests::run(&fx, &cache);
+            crate::reresolve::re_resolve(&fx.lib, model, None).unwrap();
+            let _ = super::tests::run(&fx, &cache);
+            assert!(learned());
+        };
+        check_promoted();
+        edit.replay(&fx.lib, false).unwrap();
+        let undone = fx.lib.load_meeting(&id).unwrap();
+        assert!(undone.speaker(first).unwrap().identity_conflict.is_some());
+        assert!(fx.lib.load_person(&b.id).unwrap().needs_review);
+        assert!(!learned());
+        edit.replay(&fx.lib, true).unwrap();
+        check_promoted();
+    }
+
     #[test]
     fn undo_merge_after_overriding_a_live_decision_shared_with_another_speaker() {
         use crate::import::{ImportOptions, import_file};
         use broscribe_core::{live_identity::LiveOutcome, ops};
 
         for conflict in [true, false] {
-            let fx = Fixture::new();
+            let (fx, reference, competing) = three_turns_with_confirmed_first();
             let model = &fx.config.profile.speaker_embedding;
             let wav = fx.wav("shared-decision.wav", &[(Some(0), 12.0)]);
             let id = import_file(
@@ -9072,6 +9279,14 @@ mod follow_up_tests {
                 }
                 let mut meeting = tx.load_meeting(&id)?;
                 set_test_turns(&mut meeting, &[1, 1, 2, 3]);
+                if !conflict {
+                    meeting.speaker_mut(first).unwrap().centroid = tx
+                        .load_meeting(&reference)?
+                        .speaker(first)
+                        .unwrap()
+                        .centroid
+                        .clone();
+                }
                 // One recording-time decision covers the first two speakers.
                 mark_live_lines(&mut meeting, 0..1, &a.id);
                 let record = &mut meeting.live_attributions[0];
@@ -9141,7 +9356,17 @@ mod follow_up_tests {
             };
             check_withdrawn();
             let _ = super::tests::run(&fx, &cache);
-            crate::reresolve::re_resolve(&fx.lib, model, None).unwrap();
+            recheck_matching_voice(&fx);
+            if !conflict {
+                let checked = fx.lib.load_meeting(&id).unwrap();
+                let derived = checked
+                    .speaker(first)
+                    .unwrap()
+                    .identity_conflict
+                    .as_ref()
+                    .unwrap();
+                assert_eq!(derived.candidate, Some(competing));
+            }
             check_withdrawn();
             edit.replay(&fx.lib, false).unwrap();
             let undone = fx.lib.load_meeting(&id).unwrap();

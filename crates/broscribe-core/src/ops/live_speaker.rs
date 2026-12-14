@@ -269,6 +269,17 @@ pub(super) fn live_name(speaker: &Speaker) -> Option<&PersonId> {
     None
 }
 
+/// A confirmed recording-time name accepts a profile created from captions.
+fn accept_live_profile(tx: &mut WriteTx<'_>, person: &PersonId) -> Result<()> {
+    let mut profile = tx.library().load_person(person)?;
+    if profile.needs_review {
+        profile.needs_review = false;
+        tx.save_person(&profile)?;
+        Index::open(tx.root())?.upsert_person(tx, &profile)?;
+    }
+    Ok(())
+}
+
 /// Queue the ordinary clean-sample job, fenced to this particular promotion.
 /// Remove only samples taught by a retracted live naming. Both operations
 /// are safe to retry before the caller writes the meeting.
@@ -322,12 +333,7 @@ pub fn sync_live_promotions(
             }
             continue;
         }
-        let mut profile = tx.library().load_person(person)?;
-        if profile.needs_review {
-            profile.needs_review = false;
-            tx.save_person(&profile)?;
-            Index::open(tx.root())?.upsert_person(tx, &profile)?;
-        }
+        accept_live_profile(tx, person)?;
         let stamp = new.promotion.at.to_rfc3339();
         let queue = Queue::open(tx.root())?;
         if publication.is_none() {
@@ -500,18 +506,46 @@ pub(super) fn include_changed_live_speakers(
     }
 }
 
+/// Plan the profile writes before the merge checks ownership and captures Undo.
+pub(super) struct MergedLineEvidence {
+    pub(super) promoted: BTreeSet<(SpeakerId, PersonId)>,
+    retracted: Vec<LiveSpeakerNaming>,
+    changes: Vec<super::SpeakerChange>,
+}
+
+impl MergedLineEvidence {
+    pub(super) fn publish(
+        self,
+        tx: &mut WriteTx<'_>,
+        meeting: &Meeting,
+    ) -> Result<LineEvidenceChange> {
+        for (_, person) in &self.promoted {
+            accept_live_profile(tx, person)?;
+        }
+        publish_line_evidence(tx, meeting, self.retracted, self.changes)
+    }
+}
+
 /// Moving live lines can cross the promotion threshold in either direction.
 /// Apply the same rules as background identification before binding the edit's
 /// confirmation jobs. Unrelated speakers keep their current assignments.
 pub(super) fn merged_line_evidence(
-    tx: &mut WriteTx<'_>,
+    lib: &Library,
     meeting: &mut Meeting,
     affected: &BTreeSet<SpeakerId>,
     settings: &LiveConfig,
-) -> Result<LineEvidenceChange> {
+) -> Result<MergedLineEvidence> {
     let changes = super::guard_automatic_names(meeting);
     let previous = live_identity::speaker_namings(meeting);
-    reconcile_selected_speakers(tx.library(), meeting, settings, |id| affected.contains(&id))?;
+    reconcile_selected_speakers(lib, meeting, settings, |id| affected.contains(&id))?;
+    let mut promoted = BTreeSet::new();
+    for new in live_identity::speaker_namings(meeting) {
+        if !previous.iter().any(|old| {
+            old.speaker_id == new.speaker_id && same_promotion(&old.promotion, &new.promotion)
+        }) {
+            promoted.insert((new.speaker_id, new.promotion.person_id));
+        }
+    }
     let retracted = previous
         .into_iter()
         .filter(|old| {
@@ -521,7 +555,11 @@ pub(super) fn merged_line_evidence(
                 .is_none_or(|current| !same_promotion(&old.promotion, current))
         })
         .collect();
-    publish_line_evidence(tx, meeting, retracted, changes)
+    Ok(MergedLineEvidence {
+        promoted,
+        retracted,
+        changes,
+    })
 }
 
 /// Recheck shown speakers after a transcript edit or a change to grouping.

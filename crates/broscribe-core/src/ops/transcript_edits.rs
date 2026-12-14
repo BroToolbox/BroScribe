@@ -2333,8 +2333,6 @@ pub fn merge_transcript_lines(
                 .filter_map(|&idx| meeting.segments[idx].speaker),
         )
         .collect();
-    let forgotten = forgotten_speakers(&lib, &before_meeting, model, affected.iter().copied())?;
-
     // Reassign the segments (or report the moved line's segments when only
     // its line correction changed under the same shown speaker).
     let moved_segment_ids: Vec<u32> = if reassigned.is_empty() {
@@ -2440,29 +2438,6 @@ pub fn merge_transcript_lines(
         }
     }
 
-    // Include people affected by a shared live decision in the preflight
-    // and Undo capture, before writing any changes to their voiceprints.
-    let mut people_to_check: BTreeSet<PersonId> = BTreeSet::new();
-    for &sp in &affected {
-        if let Some(person) = before_meeting.speaker(sp).and_then(Speaker::named_person) {
-            people_to_check.insert(person.clone());
-        }
-    }
-    people_to_check.extend(kept_person.iter().chain(&moved_person).cloned());
-    for up in &before_meeting.utterance_people {
-        if up.live_decision.is_none() {
-            people_to_check.insert(up.person_id.clone());
-        }
-    }
-    for person in &people_to_check {
-        let prints = lib.load_voiceprints(person)?;
-        validate_voiceprints_owner(person, &prints)?;
-        let _ = live_identity::forget_fence(&lib, person.as_str())?;
-        if let Some(capture) = &mut tx.review_edit {
-            capture.person(&lib, person)?;
-        }
-    }
-
     // Remove previous speakers left with nothing at all.
     let mut speaker_removed = false;
     for &sp_id in removed_by_speaker.keys() {
@@ -2492,12 +2467,37 @@ pub fn merge_transcript_lines(
         capture.mark_explicit_line_consent(&lib, person)?;
     }
 
-    let live_change = live_speaker::merged_line_evidence(tx, &mut meeting, &affected, live)?;
+    // Resolving a shared decision can confirm someone outside the merged lines.
+    // Check both the old and new names before writing profiles or samples.
+    let forgotten = forgotten_speakers(&lib, &before_meeting, model, affected.iter().copied())?;
+    let plan = live_speaker::merged_line_evidence(&lib, &mut meeting, &affected, live)?;
+    let mut people_to_check: BTreeSet<PersonId> = BTreeSet::new();
+    for &sp in &affected {
+        if let Some(person) = before_meeting.speaker(sp).and_then(Speaker::named_person) {
+            people_to_check.insert(person.clone());
+        }
+    }
+    people_to_check.extend(plan.promoted.iter().map(|(_, person)| person.clone()));
+    people_to_check.extend(kept_person.iter().chain(&moved_person).cloned());
+    for up in &before_meeting.utterance_people {
+        if up.live_decision.is_none() {
+            people_to_check.insert(up.person_id.clone());
+        }
+    }
+    for person in &people_to_check {
+        let prints = lib.load_voiceprints(person)?;
+        validate_voiceprints_owner(person, &prints)?;
+        let _ = live_identity::forget_fence(&lib, person.as_str())?;
+        if let Some(capture) = &mut tx.review_edit {
+            capture.person(&lib, person)?;
+        }
+    }
+    let mut reconfirm_speakers = plan.promoted.clone();
+    let live_change = plan.publish(tx, &meeting)?;
     let revision = TranscriptRevision::capture(&meeting)?;
     // Moving a turn invalidates earlier work for this speaker, including
     // confirmations queued while the centroid was still valid. Recheck
     // consent before withdrawing samples and refresh only the remaining audio.
-    let mut reconfirm_speakers = BTreeSet::new();
     for &id in &candidate_speakers {
         let Some(sp) = meeting.speaker(id) else {
             continue;

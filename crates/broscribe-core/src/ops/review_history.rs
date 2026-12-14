@@ -90,6 +90,25 @@ fn speaker_identity(speaker: &Speaker) -> Speaker {
     identity
 }
 
+/// A voice match blocked by the saved lines leaves the speaker unnamed.
+/// Check the reported conflict against the evidence before replay moves it.
+fn derived_voice_conflict(meeting: &Meeting, id: SpeakerId) -> bool {
+    let Some(speaker) = meeting.speaker(id) else {
+        return false;
+    };
+    let Some(conflict) = &speaker.identity_conflict else {
+        return false;
+    };
+    speaker.assignment == Assignment::None
+        && speaker.centroid.is_some()
+        && !conflict.rejected
+        && conflict.candidate.is_some()
+        && UserSpeakerEvidence::of(meeting)
+            .conflict(meeting, id, conflict.candidate.as_ref())
+            .as_ref()
+            == Some(conflict)
+}
+
 /// Ignore background scores and voice matches on an unnamed speaker. When
 /// restoring a live name, the surviving lines can also suggest that person.
 /// Manual decisions and the underlying line evidence must still match.
@@ -444,7 +463,13 @@ impl MeetingChange {
             || self.live.is_some()
     }
 
-    fn apply(&self, meeting: &mut Meeting, redo: bool, retry: bool) -> Result<()> {
+    fn apply(
+        &self,
+        meeting: &mut Meeting,
+        redo: bool,
+        retry: bool,
+        merge_before: Option<&Meeting>,
+    ) -> Result<()> {
         if self.namespace != meeting.speaker_namespace {
             return Err(changed());
         }
@@ -513,7 +538,7 @@ impl MeetingChange {
                 (None, None) => {}
             }
         }
-        let allow_reidentify = !self.segments.is_empty();
+        let allow_reidentify = merge_before.is_some() || !self.segments.is_empty();
         let (to_add, to_remove) = if redo {
             (&self.speakers_added, &self.speakers_removed)
         } else {
@@ -576,9 +601,16 @@ impl MeetingChange {
             };
             let expected = preserve_explicit_edit(expected.clone());
             let desired = preserve_explicit_edit(desired.clone());
-            // A correction-only merge can retract a promotion without
-            // moving any segments. Its line changes are checked below.
             let restoring_live = super::live_speaker::live_name(&desired);
+            // The original line decisions are checked in full below.
+            if restoring_live.is_some()
+                && self.lines.is_some()
+                && expected.assignment == Assignment::None
+                && expected.identity_conflict.is_none()
+                && merge_before.is_some_and(|m| derived_voice_conflict(m, identity.id))
+            {
+                identity.identity_conflict = None;
+            }
             let identity_ok = identity == expected
                 || (retry && identity == desired)
                 || ((allow_reidentify || restoring_live.is_some())
@@ -1513,7 +1545,12 @@ impl ReviewEdit {
                 ],
             )?;
             originals.insert(id.clone(), meeting.clone());
-            change.apply(&mut meeting, redo, self.retrying)?;
+            change.apply(
+                &mut meeting,
+                redo,
+                self.retrying,
+                self.line_merge.then(|| &originals[id]),
+            )?;
             check_overlay(&meeting, Some(&caption_proven(&lib, &meeting)?))
                 .map_err(|_| changed())?;
             meetings.insert(id.clone(), meeting);
@@ -1688,7 +1725,9 @@ impl ReviewEdit {
                         }
                     }
                 }
-                if is_split
+                // Removing a line correction alone can allow a voice match.
+                let can_reidentify = self.line_merge || is_split;
+                if can_reidentify
                     || change
                         .speakers
                         .iter()
@@ -1711,7 +1750,7 @@ impl ReviewEdit {
                                 && s.auto_source == Some(schema::AutoNameSource::Voice)
                                 && s.named_person() == Some(person)
                         });
-                        if still_same_auto || (!is_split && !restores_live) {
+                        if still_same_auto || (!can_reidentify && !restores_live) {
                             continue;
                         }
                         let auto_id = super::unique_weak_sample_id(meeting, orig_sp.id, person)?;
@@ -1724,6 +1763,7 @@ impl ReviewEdit {
                                 // An intervening match is not part of the edit.
                                 // Redo must not restore its weak sample.
                                 if !redo
+                                    && is_split
                                     && !restores_live
                                     && let Some(profile) = people.get_mut(person)
                                 {
