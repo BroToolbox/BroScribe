@@ -3968,6 +3968,7 @@ impl SetupAssistant {
 
     pub fn start_capture(&mut self, purpose: CapturePurpose, cx: &mut Context<Self>) {
         if matches!(self.step, Step::Voice | Step::TryIt) && !self.models_ready(purpose, cx) {
+            self.sync_passage_language_from_config(cx);
             return;
         }
         if !matches!(
@@ -3983,6 +3984,7 @@ impl SetupAssistant {
                     Some(Err(e)) => failure_text("Couldn't start recording.", &sentence(e), ""),
                     _ => "Checking BroScribe Agent. Try again in a moment.".into(),
                 },
+                cx,
             );
             self.load_devices(cx);
             cx.notify();
@@ -3990,7 +3992,6 @@ impl SetupAssistant {
         }
         // Supersede any previous capture without reloading the passage right
         // before opening the microphone, and pause app playback.
-        self.capture_generation += 1;
         self.discard_capture(cx);
         self.state.update(cx, |s, _| {
             if let Some(player) = s.player_mut() {
@@ -4056,6 +4057,7 @@ impl SetupAssistant {
                         Err(e) => this.capture_failed_for(
                             purpose,
                             failure_text("Couldn't record.", &sentence(&e), ""),
+                            cx,
                         ),
                     }
                     cx.notify();
@@ -4151,7 +4153,7 @@ impl SetupAssistant {
                     microphone_instructions(self.system_settings.host_platform()),
                 );
                 if let Some(purpose) = purpose {
-                    self.capture_failed_for(purpose, text);
+                    self.capture_failed_for(purpose, text, cx);
                 }
             }
             Err(_) => {}
@@ -4195,16 +4197,22 @@ impl SetupAssistant {
         let text = "The microphone stopped (was it disconnected?). Try again or pick another \
                     microphone."
             .to_owned();
-        self.capture_failed_for(capture.purpose, text);
+        self.capture_failed_for(capture.purpose, text, cx);
         cx.notify();
     }
 
-    fn capture_failed_for(&mut self, purpose: CapturePurpose, text: String) {
+    fn capture_failed_for(
+        &mut self,
+        purpose: CapturePurpose,
+        text: String,
+        cx: &mut Context<Self>,
+    ) {
         if purpose == CapturePurpose::MicCheck {
             self.mic_check = Some(Outcome::Err(text));
         } else {
             self.capture_error = Some(text);
         }
+        self.sync_passage_language_from_config(cx);
     }
 
     /// Stops the current capture and uses what was recorded.
@@ -13672,7 +13680,11 @@ mod tests {
                 assert!(this.capture.is_some());
                 assert_eq!(this.passage_generation, gen_before);
                 assert_eq!(this.passage.as_ref().unwrap().as_ref().unwrap().lang, "en");
-                this.cancel_capture(cx);
+                // A disconnected device releases the language guard just like Cancel.
+                this.capture_failed(cx);
+                assert!(this.capture_error.is_some());
+                assert!(this.passage.is_none());
+                assert_eq!(this.last_effective_passage_lang.as_deref(), Some("en"));
             })
             .unwrap();
         cx.run_until_parked();
