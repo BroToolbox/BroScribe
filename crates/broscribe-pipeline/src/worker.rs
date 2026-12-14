@@ -9062,6 +9062,90 @@ mod follow_up_tests {
     }
 
     #[test]
+    fn undo_merge_after_the_kept_voice_loses_its_only_reference() {
+        use crate::import::{ImportOptions, import_file};
+        use broscribe_core::ops;
+
+        let fx = Fixture::new();
+        let model = &fx.config.profile.speaker_embedding;
+        let wav = fx.wav("one-voice.wav", &[(Some(0), 6.0)]);
+        let id = import_file(
+            &fx.env(),
+            &mut crate::testutil::models(),
+            &wav,
+            &ImportOptions::default(),
+        )
+        .unwrap()
+        .meeting_id;
+        let first = SpeakerId::new(1).unwrap();
+        let second = SpeakerId::new(2).unwrap();
+        let person = ops::with_index(&fx.lib, |tx, idx| {
+            let mut meeting = tx.load_meeting(&id)?;
+            let mut centroid = meeting.speaker(first).unwrap().centroid.clone().unwrap();
+            set_test_turns(&mut meeting, &[1, 2]);
+            centroid.ranges = vec![[0.0, 3.0]];
+            meeting.speaker_mut(first).unwrap().centroid = Some(centroid.clone());
+            centroid.ranges = vec![[3.0, 6.0]];
+            meeting.speaker_mut(second).unwrap().centroid = Some(centroid);
+            tx.save_meeting(&meeting)?;
+            idx.upsert_meeting(tx, &meeting)?;
+            ops::name_speaker(tx, idx, &id, second, "Synthetic Ana", Vec::new(), model)
+        })
+        .unwrap()
+        .person_id;
+        recheck_matching_voice(&fx);
+        let load = || fx.lib.load_meeting(&id).unwrap();
+        let samples = || fx.lib.load_voiceprints(&person).unwrap().embeddings;
+        let original = load();
+        assert_eq!(
+            ops::auto_person(original.speaker(first).unwrap()),
+            Some(&person)
+        );
+        let evidence = samples();
+        assert_eq!(evidence.len(), 2);
+        let mut edit = ops::with_index(&fx.lib, |tx, idx| {
+            let spec = ops::plan_line_merge(&original, &[0], ops::MergeKeep::First)?;
+            ops::record_review_edit(tx, idx, model, |tx, idx| {
+                ops::merge_transcript_lines(tx, idx, &id, &spec, model, &fx.config.live)
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap();
+        for _ in 0..2 {
+            recheck_matching_voice(&fx);
+            assert_eq!(load().speaker(first).unwrap().assignment, Assignment::None);
+            assert!(samples().is_empty());
+            edit.replay(&fx.lib, false).unwrap();
+            assert_eq!(load().speakers, original.speakers);
+            assert_eq!(samples(), evidence);
+            recheck_matching_voice(&fx);
+            edit.replay(&fx.lib, true).unwrap();
+        }
+        // A user rejecting that same match also clears the name, but the
+        // older merge must now leave the decision and the profile alone.
+        ops::with_index(&fx.lib, |tx, idx| {
+            ops::reject_suggestion(tx, idx, &id, first, Some(person.as_str()), model, None)
+        })
+        .unwrap();
+        let rejected = load();
+        assert!(
+            rejected
+                .speaker(first)
+                .unwrap()
+                .rejected_person_ids
+                .contains(&person)
+        );
+        let remaining = samples();
+        assert_eq!(
+            edit.replay(&fx.lib, false).unwrap_err().code(),
+            "identity_edit_changed"
+        );
+        assert_eq!(load(), rejected);
+        assert_eq!(samples(), remaining);
+    }
+
+    #[test]
     fn undo_merge_after_a_competing_voice_matches_a_retained_line() {
         check_voice_after_moving_a_turn(TurnMatch::Corrected);
     }

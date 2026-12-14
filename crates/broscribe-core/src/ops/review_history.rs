@@ -114,6 +114,14 @@ fn derived_voice_conflict(meeting: &Meeting, expected: &Speaker) -> bool {
             == Some(conflict)
 }
 
+fn clear_match_for_comparison(speaker: &mut Speaker) {
+    speaker.assignment = Assignment::None;
+    speaker.person_id = None;
+    speaker.auto_source = None;
+    speaker.suggestion = None;
+    speaker.live_suggestion_lines = None;
+}
+
 /// Ignore background scores and voice matches on an unnamed speaker. When
 /// restoring a live name, the surviving lines can also suggest that person.
 /// Manual decisions and the underlying line evidence must still match.
@@ -143,13 +151,8 @@ fn speaker_matches_allowing_reidentify(
     if !is_bg_reidentify {
         return false;
     }
-    let mut stripped = cur_id;
-    stripped.assignment = Assignment::None;
-    stripped.person_id = None;
-    stripped.auto_source = None;
-    stripped.suggestion = None;
-    stripped.live_suggestion_lines = None;
-    stripped == exp_id
+    clear_match_for_comparison(&mut cur_id);
+    cur_id == exp_id
 }
 
 fn speaker_sample_supported(meeting: &Meeting, print: &Voiceprint, person: &PersonId) -> bool {
@@ -617,20 +620,37 @@ impl MeetingChange {
                 }
                 state
             };
-            let expected = preserve_explicit_edit(expected.clone());
+            let same_override = expected.live_speaker_override == keep_override;
+            let mut expected = preserve_explicit_edit(expected.clone());
             let desired = preserve_explicit_edit(desired.clone());
             let restoring_live = super::live_speaker::live_name(&desired);
             // Changed corrections are checked by replace below. A merge can
             // also move a turn while leaving all the corrections in place.
+            let checked_merge = merge_before
+                .filter(|m| self.lines.is_some() || self.unchanged_lines == m.utterance_people);
             if identity.identity_conflict != expected.identity_conflict
-                && merge_before.is_some_and(|m| {
-                    (self.lines.is_some() || self.unchanged_lines == m.utterance_people)
-                        && derived_voice_conflict(m, &expected)
-                })
+                && checked_merge.is_some_and(|m| derived_voice_conflict(m, &expected))
             {
                 identity
                     .identity_conflict
                     .clone_from(&expected.identity_conflict);
+            }
+            // A merge can withdraw the only reference for the kept speaker.
+            // Compare voice matches in both directions against the same
+            // unnamed state, retaining every user decision on that speaker.
+            if checked_merge.is_some()
+                && same_override
+                && expected.auto_source == Some(schema::AutoNameSource::Voice)
+                && identity
+                    .auto_source
+                    .is_none_or(|source| source == schema::AutoNameSource::Voice)
+                && matches!(
+                    expected.assignment,
+                    Assignment::Auto | Assignment::Suggested
+                )
+                && expected.live_suggestion_lines.is_none()
+            {
+                clear_match_for_comparison(&mut expected);
             }
             let identity_ok = identity == expected
                 || (retry && identity == desired)
@@ -840,6 +860,47 @@ impl ProfileChange {
             known_prints,
             removed_confirmations,
             kept_checks,
+        }
+    }
+
+    // Reidentification drops the weak sample along with a lost match. The
+    // snapshot still holds the exact sample that survived the merge.
+    fn restore_lost_matches(
+        &self,
+        current: &Meeting,
+        restored: &Meeting,
+        prints: &mut Voiceprints,
+    ) {
+        for sample in self.known_prints.values() {
+            if sample.source.kind != VoiceprintKind::Auto
+                || sample.strength != Strength::Weak
+                || sample.source.meeting_id.as_ref() != Some(&restored.id)
+                || sample.source.speaker_namespace != restored.speaker_namespace
+                || self.prints.contains_key(&sample.id)
+            {
+                continue;
+            }
+            let Some(id) = sample.source.speaker_id else {
+                continue;
+            };
+            let matched = |meeting: &Meeting| {
+                meeting.speaker(id).is_some_and(|s| {
+                    s.auto_source == Some(schema::AutoNameSource::Voice)
+                        && auto_person(s) == Some(&prints.person_id)
+                })
+            };
+            if !matched(current)
+                && matched(restored)
+                && !prints.embeddings.iter().any(|e| e.id == sample.id)
+                && prints
+                    .embeddings
+                    .iter()
+                    .filter(|e| e.model == sample.model && e.strength == Strength::Weak)
+                    .count()
+                    < MAX_WEAK
+            {
+                prints.embeddings.push(sample.clone());
+            }
         }
     }
 
@@ -1978,6 +2039,15 @@ impl ReviewEdit {
             }
             if let Some(replaced) = replaced_weak.get(id) {
                 profile.prints.embeddings.retain(|p| !replaced.contains(p));
+            }
+            if !redo && self.line_merge {
+                for (meeting_id, restored) in &meetings {
+                    change.restore_lost_matches(
+                        &originals[meeting_id],
+                        restored,
+                        &mut profile.prints,
+                    );
+                }
             }
             change.apply(&mut profile, redo, self)?;
             // The original edit may not have changed any line names. Check
