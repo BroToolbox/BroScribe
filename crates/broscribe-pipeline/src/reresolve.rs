@@ -1418,22 +1418,71 @@ mod tests {
 
     #[test]
     fn grouped_reader_removal_checks_the_group_name_for_an_automatic_member() {
-        check_grouped_reader_removal(VoiceprintKind::Captions, ReaderWithdrawal::Remove);
+        check_grouped_reader_removal(
+            VoiceprintKind::Captions,
+            ReaderWithdrawal::Remove,
+            GroupChange::Rename,
+        );
     }
 
     #[test]
     fn grouped_reader_removal_checks_the_group_name_for_a_suggested_member() {
-        check_grouped_reader_removal(VoiceprintKind::UiActivity, ReaderWithdrawal::Remove);
+        check_grouped_reader_removal(
+            VoiceprintKind::UiActivity,
+            ReaderWithdrawal::Remove,
+            GroupChange::Rename,
+        );
     }
 
     #[test]
     fn undo_merge_checks_the_group_with_the_caption_sample_it_would_restore() {
-        check_grouped_reader_removal(VoiceprintKind::Captions, ReaderWithdrawal::MergeLastTurn);
+        check_grouped_reader_removal(
+            VoiceprintKind::Captions,
+            ReaderWithdrawal::MergeLastTurn,
+            GroupChange::Rename,
+        );
     }
 
     #[test]
     fn undo_merge_checks_the_group_for_a_suggested_member_with_promoted_activity() {
-        check_grouped_reader_removal(VoiceprintKind::UiActivity, ReaderWithdrawal::MergeLastTurn);
+        check_grouped_reader_removal(
+            VoiceprintKind::UiActivity,
+            ReaderWithdrawal::MergeLastTurn,
+            GroupChange::Rename,
+        );
+    }
+
+    #[test]
+    fn grouped_reader_removal_after_the_renamed_group_is_unconfirmed() {
+        check_grouped_reader_removal(
+            VoiceprintKind::Captions,
+            ReaderWithdrawal::Remove,
+            GroupChange::Unconfirm,
+        );
+    }
+
+    #[test]
+    fn grouped_reader_removal_after_the_renamed_person_is_forgotten() {
+        check_grouped_reader_removal(
+            VoiceprintKind::Captions,
+            ReaderWithdrawal::Remove,
+            GroupChange::Forget,
+        );
+    }
+
+    #[test]
+    fn undo_merge_after_the_group_is_renamed_and_unconfirmed() {
+        check_grouped_reader_removal(
+            VoiceprintKind::Captions,
+            ReaderWithdrawal::MergeLastTurn,
+            GroupChange::Unconfirm,
+        );
+    }
+
+    enum GroupChange {
+        Rename,
+        Unconfirm,
+        Forget,
     }
 
     enum ReaderWithdrawal {
@@ -1441,7 +1490,11 @@ mod tests {
         MergeLastTurn,
     }
 
-    fn check_grouped_reader_removal(kind: VoiceprintKind, withdrawal: ReaderWithdrawal) {
+    fn check_grouped_reader_removal(
+        kind: VoiceprintKind,
+        withdrawal: ReaderWithdrawal,
+        change: GroupChange,
+    ) {
         use broscribe_core::{
             config::UiSpeakerNaming,
             schema::{GroupOrigin, Strength},
@@ -1555,9 +1608,25 @@ mod tests {
         removal.replay(&fx.lib, true).unwrap();
         let before_rename = load();
         name(bo.as_str());
+        assert_eq!(load().speaker(first).unwrap().named_person(), Some(&bo));
+        match change {
+            GroupChange::Rename => {}
+            GroupChange::Unconfirm => {
+                ops::with_index(&fx.lib, |tx, idx| {
+                    ops::unconfirm_speaker(tx, idx, &id, first, Some(bo.as_str()), &model, None)
+                })
+                .unwrap();
+            }
+            GroupChange::Forget => {
+                ops::with_index(&fx.lib, |tx, idx| ops::forget_person(tx, idx, bo.as_str()))
+                    .unwrap();
+            }
+        }
         let after = load();
         assert_eq!(ops::effective_speaker(&after, member), first);
-        assert_eq!(after.speaker(first).unwrap().named_person(), Some(&bo));
+        if !matches!(change, GroupChange::Rename) {
+            assert!(after.speaker(first).unwrap().named_person().is_none());
+        }
         assert_eq!(after.speaker(member), before_rename.speaker(member));
         let removed = samples();
         let undo = removal.replay(&fx.lib, false);
