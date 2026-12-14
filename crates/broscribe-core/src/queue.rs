@@ -51,7 +51,7 @@
 //!   `source_id` in `meeting.json`), not only by queue keys: the queue may have
 //!   been cleaned or deleted while the meetings remain.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::io::ErrorKind;
@@ -3332,8 +3332,8 @@ impl ConfirmationRequest {
         self.bind_voice(MergeVoiceFence::capture(meeting, speakers)?)
     }
 
-    /// Adding another turn to a speaker does not change the audio or consent
-    /// for an already attributed line. Fence just that segment and its owner.
+    /// A manual attribution belongs to the audio segment. Two corrected
+    /// lines can join under one speaker without changing either decision.
     pub(crate) fn bind_lines(
         self,
         meeting: &crate::schema::Meeting,
@@ -3389,8 +3389,8 @@ impl ConfirmationRequest {
 pub struct MergeVoiceFence {
     recording: String,
     speakers: BTreeMap<crate::SpeakerId, String>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    lines: BTreeMap<u32, crate::SpeakerId>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    lines: BTreeSet<u32>,
 }
 
 impl MergeVoiceFence {
@@ -3405,7 +3405,7 @@ impl MergeVoiceFence {
         Ok(Self {
             recording: Self::recording_revision(meeting)?,
             speakers,
-            lines: BTreeMap::new(),
+            lines: BTreeSet::new(),
         })
     }
 
@@ -3430,18 +3430,19 @@ impl MergeVoiceFence {
         let Some(current) = line.matching_attribution(&meeting.utterance_people) else {
             return Ok(None);
         };
-        let Some((id, speaker)) = Self::line_target(meeting, current) else {
+        let Some(id) = Self::line_target(meeting, current) else {
             return Ok(None);
         };
-        Ok((self.lines.get(&id) == Some(&speaker)
-            && self.recording == Self::recording_revision(meeting)?)
-        .then_some(current))
+        Ok(
+            (self.lines.contains(&id) && self.recording == Self::recording_revision(meeting)?)
+                .then_some(current),
+        )
     }
 
     fn line_target(
         meeting: &crate::schema::Meeting,
         line: &crate::schema::UtterancePerson,
-    ) -> Option<(u32, crate::SpeakerId)> {
+    ) -> Option<u32> {
         let fingerprint = crate::schema::SegmentFingerprint::from(line);
         meeting
             .segments
@@ -3452,7 +3453,7 @@ impl MergeVoiceFence {
                     && segment.end.to_bits() == line.end.to_bits()
                     && crate::ops::segment_fingerprint(segment) == fingerprint
             })
-            .and_then(|segment| Some((segment.id, segment.speaker?)))
+            .map(|segment| segment.id)
     }
 
     fn recording_revision(meeting: &crate::schema::Meeting) -> Result<String> {

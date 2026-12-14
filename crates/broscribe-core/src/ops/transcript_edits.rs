@@ -2404,9 +2404,9 @@ pub fn merge_transcript_lines(
 
     let live_change = live_speaker::line_evidence_changed(tx, &mut meeting)?;
     let revision = TranscriptRevision::capture(&meeting)?;
-    // A prior merge may already have cleared the centroid. Moving another
-    // turn invalidates that queued refresh. Renew it for the remaining audio
-    // only if the speaker still has consent, before withdrawing any samples.
+    // Moving a turn invalidates earlier work for this speaker, including
+    // confirmations queued while the centroid was still valid. Recheck
+    // consent before withdrawing samples and refresh only the remaining audio.
     let mut reconfirm_speakers = BTreeSet::new();
     for &id in &candidate_speakers {
         let Some(sp) = meeting.speaker(id) else {
@@ -2415,11 +2415,10 @@ pub fn merge_transcript_lines(
         let Some(previous) = before_meeting.speaker(id) else {
             continue;
         };
-        if sp.centroid.is_some()
-            || !meeting
-                .segments
-                .iter()
-                .any(|s| s.speaker == Some(id) && s.speech_overlap.is_empty())
+        if !meeting
+            .segments
+            .iter()
+            .any(|s| s.speaker == Some(id) && s.speech_overlap.is_empty())
             || speaker_voice_is_forgotten(
                 &lib,
                 &before_meeting,
@@ -2429,7 +2428,9 @@ pub fn merge_transcript_lines(
         {
             continue;
         }
-        speakers_to_reembed.insert(id);
+        if sp.centroid.is_none() {
+            speakers_to_reembed.insert(id);
+        }
         if sp.assignment == Assignment::Confirmed
             && let Some(pid) = sp.named_person()
         {
