@@ -1262,6 +1262,30 @@ impl Default for Profile {
     }
 }
 
+impl Profile {
+    /// Canonical SHA-256 fingerprint of the four speech-pipeline roles.
+    /// Shared by `models list`, reprocessing fences, and the desktop app.
+    pub fn speech_profile_fingerprint_for(
+        vad: &str,
+        asr: &str,
+        diarization: &str,
+        speaker_embedding: &str,
+    ) -> String {
+        let fields = serde_json::json!([vad, asr, diarization, speaker_embedding]);
+        crate::schema::sha256_hex(fields.to_string().as_bytes())
+    }
+
+    /// Canonical SHA-256 fingerprint of this profile's four speech roles.
+    pub fn speech_profile_fingerprint(&self) -> String {
+        Self::speech_profile_fingerprint_for(
+            &self.vad,
+            &self.asr,
+            &self.diarization,
+            &self.speaker_embedding,
+        )
+    }
+}
+
 /// Cosine-score thresholds for one embedding model; unset means "not calibrated".
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -3129,5 +3153,28 @@ mod notification_tests {
         })
         .unwrap();
         assert!(!bound.invitees_for_suggestions());
+    }
+
+    #[test]
+    fn speech_profile_fingerprint_depends_only_on_the_four_speech_roles() {
+        let base = Profile::default();
+        let fp = base.speech_profile_fingerprint();
+        assert_eq!(fp.len(), 64);
+
+        let mut non_speech = base.clone();
+        non_speech.text_embedding = "off".into();
+        non_speech.llm = vec!["claude".into()];
+        assert_eq!(non_speech.speech_profile_fingerprint(), fp);
+
+        for mutate in [
+            |p: &mut Profile| p.vad = "webrtc-vad".into(),
+            |p: &mut Profile| p.asr = "whisper-small".into(),
+            |p: &mut Profile| p.diarization = "other-diar".into(),
+            |p: &mut Profile| p.speaker_embedding = "3dspeaker-campplus-en".into(),
+        ] {
+            let mut changed = base.clone();
+            mutate(&mut changed);
+            assert_ne!(changed.speech_profile_fingerprint(), fp);
+        }
     }
 }

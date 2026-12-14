@@ -72,7 +72,7 @@ use crate::ui::kit::Button;
 use crate::ui::kit::DialogBody as _;
 use crate::ui::kit::Input;
 use broscribe_core::MeetingId;
-use broscribe_core::config::{Config, ReadingSize};
+use broscribe_core::config::ReadingSize;
 #[cfg(test)]
 use broscribe_core::learning::REIDENTIFY_KIND;
 use broscribe_platform::{AnnouncementPriority, Announcer, HostPlatform, StatusIconPlace};
@@ -2385,27 +2385,11 @@ fn history_destination_in(route: &Route, locale: Locale) -> &'static str {
     i18n::t_in(locale, key)
 }
 
-/// Reads the saved settings again on the background executor and gives them
-/// to the state, which applies only a revision newer than its own (another
-/// process, e.g. `broscribe config`, may have saved them).
+/// Reads the saved settings again on the background executor through
+/// [`AppState::schedule_config_reload`], which serializes reloads in
+/// generation order so equal-revision `models.toml` overrides cannot race.
 pub fn reload_config(state: &Entity<AppState>, cx: &mut App) {
-    let data_dir = state.read(cx).paths().data_dir.clone();
-    let load = state
-        .read(cx)
-        .cli()
-        .spawn(cx.background_executor(), async move {
-            Config::load_effective(&data_dir).map(|(config, _)| config)
-        });
-    let state = state.downgrade();
-    cx.spawn(async move |cx| match load.await {
-        Ok(config) => {
-            state
-                .update(cx, |state, cx| state.set_config(config, cx))
-                .ok();
-        }
-        Err(error) => tracing::warn!(code = error.code(), "reading the settings again"),
-    })
-    .detach();
+    state.update(cx, |state, cx| state.schedule_config_reload(cx));
 }
 
 /// The theme's text sizes before a reading size scaled them, and the sizes

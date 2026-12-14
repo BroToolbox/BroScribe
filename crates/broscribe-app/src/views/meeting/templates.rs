@@ -590,7 +590,7 @@ impl TemplatesTab {
             this.update(cx, |this, cx| {
                 if let Some(config) = config {
                     this.state
-                        .update(cx, |state, cx| state.set_config(config, cx));
+                        .update(cx, |state, cx| state.apply_saved_config(config, cx));
                 }
                 this.finish_export(
                     &id,

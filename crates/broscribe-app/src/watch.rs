@@ -14,6 +14,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use broscribe_core::cleanup::PENDING_FILE;
+use broscribe_core::config::CONFIG_FILE;
 use broscribe_core::paths::{INDEX_DIR, PEOPLE_DIR, QUEUE_DIR};
 use broscribe_core::queue::JOB_JSON;
 use broscribe_core::{Result, activity::CleanupReceipt};
@@ -39,6 +40,10 @@ pub struct Changes {
     pub queue_records: bool,
     /// The pending removals ([`PENDING_FILE`]): Activity's rows.
     pub pending: bool,
+    /// `config.toml` or `models.toml` in the active profile's `data_dir`.
+    pub config: bool,
+    /// `models.toml`, `models/`, or `.model-replacements/` in the active profile's `data_dir`.
+    pub models: bool,
     /// The library root itself: events were dropped, reload everything.
     pub all: bool,
 }
@@ -93,6 +98,8 @@ impl Changes {
             && !self.queue
             && !self.queue_records
             && !self.pending
+            && !self.config
+            && !self.models
             && self.meetings.is_empty()
     }
 
@@ -155,12 +162,158 @@ impl LibraryPaths {
     }
 }
 
-/// A running watch: the platform handle and the task applying its batches.
-/// Dropping it stops both.
+/// Paths under the active profile's `data_dir` (`config.toml`, `models.toml`,
+/// `models/`, `.model-replacements/`, and cleanup receipts).
+#[derive(Clone, Debug)]
+pub struct DataDirPaths {
+    root: PathBuf,
+    canonical: Option<PathBuf>,
+}
+
+impl DataDirPaths {
+    pub fn new(root: &Path) -> Self {
+        Self {
+            root: root.to_path_buf(),
+            canonical: root.canonicalize().ok(),
+        }
+    }
+
+    pub fn classify(&self, paths: &[PathBuf]) -> Changes {
+        let mut changes = Changes::default();
+        self.add_to(&mut changes, paths);
+        changes
+    }
+
+    pub fn add_to(&self, changes: &mut Changes, paths: &[PathBuf]) {
+        for path in paths {
+            let rel = if path.is_relative() {
+                Some(path.as_path())
+            } else {
+                path.strip_prefix(&self.root).ok().or_else(|| {
+                    self.canonical
+                        .as_deref()
+                        .and_then(|c| path.strip_prefix(c).ok())
+                })
+            };
+            let Some(rel) = rel else {
+                continue;
+            };
+            let parts: Vec<&str> = rel
+                .components()
+                .filter_map(|c| match c {
+                    Component::Normal(s) => s.to_str(),
+                    _ => None,
+                })
+                .collect();
+            match parts.as_slice() {
+                [] => {
+                    changes.pending = true;
+                    changes.config = true;
+                    changes.models = true;
+                }
+                [file] if *file == CONFIG_FILE => changes.config = true,
+                ["models.toml"] => {
+                    changes.models = true;
+                    changes.config = true;
+                }
+                ["models"] => changes.models = true,
+                ["models", entry] => {
+                    if !(entry.ends_with(".lock") && self.root.join("models").join(entry).is_file())
+                    {
+                        changes.models = true;
+                    }
+                }
+                ["models", _id, file, ..] if *file != ".partial" => changes.models = true,
+                [".model-replacements"] | [".model-replacements", ..] => changes.models = true,
+                [INDEX_DIR | CleanupReceipt::DIR, file]
+                    if CleanupReceipt::file_profile(file).is_some() =>
+                {
+                    changes.pending = true;
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Cleanup-receipt-only classifier used when `library.cleanup_data_dir()`
+/// points to a different profile directory than `paths.data_dir`.
+#[derive(Clone, Debug)]
+pub struct CleanupOnlyPaths {
+    root: PathBuf,
+    canonical: Option<PathBuf>,
+}
+
+impl CleanupOnlyPaths {
+    pub fn new(root: &Path) -> Self {
+        Self {
+            root: root.to_path_buf(),
+            canonical: root.canonicalize().ok(),
+        }
+    }
+
+    pub fn classify(&self, paths: &[PathBuf]) -> Changes {
+        let mut changes = Changes::default();
+        self.add_to(&mut changes, paths);
+        changes
+    }
+
+    pub fn add_to(&self, changes: &mut Changes, paths: &[PathBuf]) {
+        for path in paths {
+            let rel = if path.is_relative() {
+                Some(path.as_path())
+            } else {
+                path.strip_prefix(&self.root).ok().or_else(|| {
+                    self.canonical
+                        .as_deref()
+                        .and_then(|c| path.strip_prefix(c).ok())
+                })
+            };
+            let Some(rel) = rel else {
+                continue;
+            };
+            let parts: Vec<&str> = rel
+                .components()
+                .filter_map(|c| match c {
+                    Component::Normal(s) => s.to_str(),
+                    _ => None,
+                })
+                .collect();
+            match parts.as_slice() {
+                [] => changes.pending = true,
+                [INDEX_DIR | CleanupReceipt::DIR, file]
+                    if CleanupReceipt::file_profile(file).is_some() =>
+                {
+                    changes.pending = true;
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn same_dir(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+/// A running watch: the platform handles and the task applying their batches.
+/// Dropping it stops all of them.
 pub struct LibraryWatch {
-    _handle: Box<dyn WatchHandle>,
-    _profile: Option<Box<dyn WatchHandle>>,
+    _handles: Vec<Box<dyn WatchHandle>>,
     _task: Task<()>,
+    data_dir_watched: bool,
+}
+
+impl LibraryWatch {
+    pub(crate) fn data_dir_watched(&self) -> bool {
+        self.data_dir_watched
+    }
 }
 
 /// Changes classified on the watcher thread, waiting for the main thread.
@@ -180,28 +333,78 @@ impl AppState {
         cx: &mut Context<Self>,
     ) -> Result<()> {
         let root = self.library().root().to_path_buf();
-        let paths = LibraryPaths::new(&root);
-        let profile = self.library().cleanup_data_dir();
-        let profile_paths = profile.map(LibraryPaths::new);
+        let data_dir = self.paths().data_dir.clone();
+        let cleanup_dir = self.library().cleanup_data_dir().map(Path::to_path_buf);
         let pending: Pending = Arc::default();
         // Queue one wake-up while any accumulated changes await the main thread.
         let (wake, mut woken) = mpsc::unbounded::<()>();
-        let sink = pending.clone();
-        let changed = move |batch: Vec<PathBuf>| {
-            let mut changes = sink.lock().unwrap_or_else(PoisonError::into_inner);
-            let was_empty = changes.is_empty();
-            paths.add_to(&mut changes, &batch);
-            if let Some(paths) = &profile_paths {
-                paths.add_to(&mut changes, &batch);
+
+        let mut handles = Vec::new();
+        {
+            let paths = LibraryPaths::new(&root);
+            let sink = pending.clone();
+            let wake = wake.clone();
+            handles.push(watcher.watch(
+                &root,
+                Box::new(move |batch: Vec<PathBuf>| {
+                    let mut changes = sink.lock().unwrap_or_else(PoisonError::into_inner);
+                    let was_empty = changes.is_empty();
+                    paths.add_to(&mut changes, &batch);
+                    if was_empty && !changes.is_empty() {
+                        let _ = wake.unbounded_send(());
+                    }
+                }),
+            )?);
+        }
+
+        let mut data_dir_watched = false;
+        if data_dir.is_dir() {
+            let data_paths = DataDirPaths::new(&data_dir);
+            let sink = pending.clone();
+            let wake = wake.clone();
+            match watcher.watch(
+                &data_dir,
+                Box::new(move |batch: Vec<PathBuf>| {
+                    let mut changes = sink.lock().unwrap_or_else(PoisonError::into_inner);
+                    let was_empty = changes.is_empty();
+                    data_paths.add_to(&mut changes, &batch);
+                    if was_empty && !changes.is_empty() {
+                        let _ = wake.unbounded_send(());
+                    }
+                }),
+            ) {
+                Ok(handle) => {
+                    handles.push(handle);
+                    data_dir_watched = true;
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        code = error.code(),
+                        "watching data directory failed; falling back to window activation"
+                    );
+                }
             }
-            if was_empty && !changes.is_empty() {
-                let _ = wake.unbounded_send(());
+        }
+
+        if let Some(dir) = cleanup_dir.filter(|dir| dir.is_dir() && !same_dir(dir, &data_dir)) {
+            let cleanup_paths = CleanupOnlyPaths::new(&dir);
+            let sink = pending.clone();
+            let wake = wake.clone();
+            if let Ok(handle) = watcher.watch(
+                &dir,
+                Box::new(move |batch: Vec<PathBuf>| {
+                    let mut changes = sink.lock().unwrap_or_else(PoisonError::into_inner);
+                    let was_empty = changes.is_empty();
+                    cleanup_paths.add_to(&mut changes, &batch);
+                    if was_empty && !changes.is_empty() {
+                        let _ = wake.unbounded_send(());
+                    }
+                }),
+            ) {
+                handles.push(handle);
             }
-        };
-        let handle = watcher.watch(&root, Box::new(changed.clone()))?;
-        let profile = profile
-            .map(|dir| watcher.watch(dir, Box::new(changed)))
-            .transpose()?;
+        }
+
         let task = cx.spawn(async move |this, cx| {
             while woken.next().await.is_some() {
                 let changes = take(&pending);
@@ -217,9 +420,9 @@ impl AppState {
             }
         });
         self.set_watch(LibraryWatch {
-            _handle: handle,
-            _profile: profile,
+            _handles: handles,
             _task: task,
+            data_dir_watched,
         });
         Ok(())
     }
@@ -437,5 +640,136 @@ mod tests {
         );
         // And neither stage would report them on its own.
         assert!(LibraryPaths::new(lib.root()).classify(&changed).is_empty());
+    }
+
+    #[test]
+    fn data_dir_and_cleanup_only_classifiers_are_strictly_scoped() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(data.join("models/speech.lock")).unwrap();
+        std::fs::write(data.join("models/regular.lock"), b"").unwrap();
+        let data_paths = DataDirPaths::new(&data);
+
+        // config.toml sets config only.
+        let c = data_paths.classify(&[data.join("config.toml")]);
+        assert!(c.config && !c.models && !c.all);
+
+        // models.toml sets both models and config.
+        let c = data_paths.classify(&[data.join("models.toml")]);
+        assert!(c.config && c.models && !c.all);
+
+        // Model directories, .verified markers, and .model-replacements set models.
+        for rel in [
+            "models",
+            "models/parakeet/.verified",
+            "models/.custom/.verified",
+            "models/speech.lock",
+            "models/speech.lock/.verified",
+            ".model-replacements",
+            ".model-replacements/parakeet",
+        ] {
+            let c = data_paths.classify(&[data.join(rel)]);
+            assert!(
+                c.models && !c.config && !c.all,
+                "expected models for {rel}: {c:?}"
+            );
+        }
+
+        // Existing standalone regular lock files and .partial paths are ignored.
+        for rel in [
+            "models/regular.lock",
+            "models/parakeet/.partial/tmp.onnx",
+            "config.lock",
+        ] {
+            let c = data_paths.classify(&[data.join(rel)]);
+            assert!(c.is_empty(), "expected empty for {rel}: {c:?}");
+        }
+
+        // Empty rescan on data_dir sets pending+config+models, NEVER `all`.
+        let rescan = data_paths.classify(std::slice::from_ref(&data));
+        assert!(rescan.pending && rescan.config && rescan.models && !rescan.all);
+
+        // CleanupOnlyPaths ignores config.toml and models/ and only tracks receipts / rescan.
+        let cleanup = CleanupOnlyPaths::new(&data);
+        assert!(cleanup.classify(&[data.join("config.toml")]).is_empty());
+        assert!(
+            cleanup
+                .classify(&[data.join("models/parakeet/.verified")])
+                .is_empty()
+        );
+        let cleanup_rescan = cleanup.classify(std::slice::from_ref(&data));
+        assert!(
+            cleanup_rescan.pending
+                && !cleanup_rescan.config
+                && !cleanup_rescan.models
+                && !cleanup_rescan.all
+        );
+    }
+
+    #[gpui::test]
+    fn attach_watcher_deduplicates_cleanup_dir_and_degrades_gracefully(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use broscribe_core::config::Config;
+        use broscribe_platform::fakes::{FakeLibraryWatcher, FakePaths};
+        use broscribe_platform::resolve_paths;
+        use gpui::AppContext as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let lib = Library::open(dir.path().join("lib")).unwrap();
+        let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+        // Ensure data_dir exists so both library root and data_dir are watched.
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        let state = cx.new(|cx| {
+            AppState::new(
+                crate::test_support::app_init(
+                    paths.clone(),
+                    Config::default(),
+                    lib,
+                    dir.path().join("broscribe"),
+                ),
+                cx,
+            )
+        });
+        let watcher = FakeLibraryWatcher::default();
+        state.update(cx, |s, cx| s.attach_watcher(&watcher, cx).unwrap());
+        assert!(state.read_with(cx, |s, _| s.data_dir_watched()));
+
+        // Watcher event on data_dir/config.toml triggers serialized config reload.
+        let mut cfg = Config::default();
+        cfg.default_language = Some("pt-BR".into());
+        cfg.save(&paths.data_dir).unwrap();
+        assert_eq!(
+            watcher.trigger(&paths.data_dir, vec![paths.data_dir.join("config.toml")]),
+            1
+        );
+        cx.run_until_parked();
+        assert_eq!(
+            state.read_with(cx, |s, _| s.config().default_language.clone()),
+            Some("pt-BR".into())
+        );
+
+        // Missing data_dir degrades cleanly without failing attach_watcher.
+        let dir2 = tempfile::tempdir().unwrap();
+        let lib2 = Library::open(dir2.path().join("lib")).unwrap();
+        let paths2 = resolve_paths(&FakePaths::new(dir2.path())).unwrap();
+        let data_dir2 = paths2.data_dir.clone();
+        let state2 = cx.new(|cx| {
+            AppState::new(
+                crate::test_support::app_init(
+                    paths2,
+                    Config::default(),
+                    lib2,
+                    dir2.path().join("broscribe"),
+                ),
+                cx,
+            )
+        });
+        let _ = std::fs::remove_dir_all(&data_dir2);
+        let watcher2 = FakeLibraryWatcher::default();
+        state2.update(cx, |s, cx| s.attach_watcher(&watcher2, cx).unwrap());
+        assert!(!state2.read_with(cx, |s, _| s.data_dir_watched()));
     }
 }

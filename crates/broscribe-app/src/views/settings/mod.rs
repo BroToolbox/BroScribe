@@ -27,10 +27,9 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::ChildStdin;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::ui::kit::Button;
 use crate::ui::kit::Switch;
@@ -40,22 +39,21 @@ use broscribe_core::retention::PreviewFailure;
 use broscribe_core::schema::Handling;
 use broscribe_core::{Library, Result};
 use broscribe_platform_native::NativePlatform;
-use futures::StreamExt as _;
-use futures::channel::mpsc;
 use gpui::component::button::ButtonVariants as _;
 use gpui::component::input::{InputEvent, InputState, TextareaState};
 use gpui::component::{ActiveTheme as _, Disableable as _, Sizable as _};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, AppContext as _, BackgroundExecutor, ClickEvent, Context, Div, ElementId,
-    Entity, FocusHandle, Focusable as _, InteractiveElement as _, IntoElement, ParentElement as _,
-    PathPromptOptions, Render, Role, SharedString, Stateful, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Task, WeakEntity, Window, div, px,
+    AnyElement, App, AppContext as _, ClickEvent, Context, Div, ElementId, Entity, FocusHandle,
+    Focusable as _, InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions,
+    Render, Role, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Task, WeakEntity, Window, div, px,
 };
 use serde_json::Value;
 
-use crate::jobs::activity::DownloadActivity;
-use crate::jobs::{ChildKind, CliError, CliRunner, WorkerState, core_user_text, failure_text};
+#[cfg(test)]
+use crate::jobs::CliRunner;
+use crate::jobs::{ChildKind, CliError, WorkerState, core_user_text, failure_text};
 use crate::state::{AppState, OtherLibrary, SettingsPage, SummarySettingsSection};
 use crate::ui::format::bytes;
 use crate::ui::kit::{self, StatusKind};
@@ -108,7 +106,8 @@ fn ssd_caveat_for(host: broscribe_platform::HostPlatform) -> String {
 /// Applies `edit` to a fresh `config.toml` and saves it as the next
 /// revision under the data directory's config lock (`Config::update`;
 /// blocking, call off the main thread). Returns the saved config. `edit`
-/// only changes values: it takes no other lock and does no I/O.
+/// takes no other lock; read-only, lock-free `models.toml` reads via
+/// `effective_profile(&data_dir)` are permitted.
 pub(crate) fn edit_config(data_dir: &Path, edit: impl FnOnce(&mut Config)) -> Result<Config> {
     Config::update(data_dir, |config| {
         edit(config);
@@ -135,7 +134,7 @@ pub(crate) fn update_config_cause(
             tracing::warn!(code = e.code(), "saving the settings");
             core_user_text(&e)
         })?;
-        state.update(cx, |s, cx| s.set_config(config, cx));
+        state.update(cx, |s, cx| s.apply_saved_config(config, cx));
         Ok(())
     })
 }
@@ -156,19 +155,12 @@ pub(crate) fn update_config(
     })
 }
 
-/// Re-reads `config.toml` (after a CLI child changed it) into [`AppState`].
+/// Re-reads `config.toml` (after a CLI child changed it) into [`AppState`]
+/// through the serialized loader.
 pub(crate) fn reload_config(state: &Entity<AppState>, cx: &mut App) -> Task<()> {
-    let data_dir = state.read(cx).paths().data_dir.clone();
-    let task = state
-        .read(cx)
-        .cli()
-        .spawn(cx.background_executor(), async move {
-            Config::load_effective(&data_dir).map(|(config, _)| config)
-        });
-    let state = state.clone();
-    cx.spawn(async move |cx| match task.await {
-        Ok(config) => state.update(cx, |s, cx| s.set_config(config, cx)),
-        Err(e) => tracing::warn!(code = e.code(), "reloading the config"),
+    let task = state.update(cx, |s, cx| s.reload_config_checked(cx));
+    cx.spawn(async move |_| {
+        let _ = task.await;
     })
 }
 
@@ -874,7 +866,7 @@ fn save_retention_change<V: 'static>(
             let outcome = write.await;
             let _ = view.update_in(cx, |this, window, cx| match outcome {
                 Ok((config, RetentionWrite::Saved)) => {
-                    state.update(cx, |s, cx| s.set_config(config, cx));
+                    state.update(cx, |s, cx| s.apply_saved_config(config, cx));
                     if (request.guard)(this).generation == generation {
                         (request.guard)(this).status = None;
                         (request.on_saved)(this, cx);
@@ -882,14 +874,14 @@ fn save_retention_change<V: 'static>(
                     cx.notify();
                 }
                 Ok((config, RetentionWrite::Superseded)) => {
-                    state.update(cx, |s, cx| s.set_config(config, cx));
+                    state.update(cx, |s, cx| s.apply_saved_config(config, cx));
                     if (request.guard)(this).generation == generation {
                         (request.guard)(this).status = None;
                         cx.notify();
                     }
                 }
                 Ok((config, RetentionWrite::ChangedElsewhere)) => {
-                    state.update(cx, |s, cx| s.set_config(config, cx));
+                    state.update(cx, |s, cx| s.apply_saved_config(config, cx));
                     let guard = request.guard;
                     if guard(this).generation == generation {
                         guard(this).changed_elsewhere = true;
@@ -898,7 +890,7 @@ fn save_retention_change<V: 'static>(
                     cx.notify();
                 }
                 Ok((config, RetentionWrite::AgentElsewhere)) => {
-                    state.update(cx, |s, cx| s.set_config(config, cx));
+                    state.update(cx, |s, cx| s.apply_saved_config(config, cx));
                     let guard = request.guard;
                     if guard(this).generation == generation {
                         guard(this).status = Some(RetentionStatus::Failed(
@@ -1103,294 +1095,14 @@ pub(crate) fn row() -> Div {
         .gap(kit::CONTROL_GAP)
 }
 
-// ---- models ----
+// ---- models (shared in crate::model_catalog) ----
 
-/// One registered model, from `broscribe models list --json`.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct ModelRow {
-    pub id: String,
-    pub display_name: Option<String>,
-    pub roles: Vec<String>,
-    pub license: String,
-    pub license_verified: bool,
-    pub bytes: u64,
-    /// `installed`, `missing` or `corrupt: …`.
-    pub state: String,
-    pub active_for: Vec<String>,
-    /// Whether the speech model takes term hints (`None`: not reported).
-    pub accepts_hotwords: Option<bool>,
-    pub download_hosts: Vec<String>,
-    pub languages: Vec<String>,
-    pub has_model_files: bool,
-    pub platform_supported: bool,
-}
-
-impl ModelRow {
-    pub fn installed(&self) -> bool {
-        self.state == "installed"
-    }
-
-    pub(crate) fn state_label(&self) -> &'static str {
-        model_state_label(&self.state)
-    }
-}
-
-fn model_state_label(state: &str) -> &'static str {
-    match state {
-        "installed" => "Downloaded",
-        "missing" => "Not downloaded",
-        state if state.starts_with("corrupt:") => "Damaged. Download again.",
-        _ => "Download status unavailable",
-    }
-}
-
-/// A profile `models list` offers (design §4.1 step 3): a choice of speech
-/// models from the built-in registry.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct ProfileChoice {
-    pub id: String,
-    /// Names the speech model.
-    pub description: String,
-    pub asr: String,
-    /// The ASR model's registry languages (`*`: any).
-    pub languages: Vec<String>,
-    pub active: bool,
-}
-
-/// `models list --json`: rows plus the registry's profiles.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct ModelsList {
-    pub rows: Vec<ModelRow>,
-    pub profiles: Vec<ProfileChoice>,
-    /// Every model the active profile needs (VAD, ASR, live preview,
-    /// diarization, speaker embedding, each once), as the CLI resolved them
-    /// through the registry's `profile_models`; the error when it could not.
-    pub profile_models: std::result::Result<Vec<String>, String>,
-}
-
-impl ModelsList {
-    /// The name model `id` is shown by: the description of the profile whose
-    /// speech model it is ("Parakeet TDT 0.6B v3") if its registry name is missing.
-    pub(crate) fn model_name(&self, id: &str) -> String {
-        self.rows
-            .iter()
-            .find(|row| row.id == id)
-            .and_then(|row| row.display_name.as_deref())
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .or_else(|| {
-                self.profiles
-                    .iter()
-                    .find(|p| p.asr == id)
-                    .map(|p| p.description.as_str())
-            })
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .unwrap_or("Unnamed model")
-            .to_owned()
-    }
-}
-
-impl ModelsList {
-    pub(crate) fn missing_profile_models(&self) -> Vec<&ModelRow> {
-        self.profile_models.as_ref().map_or_else(
-            |_| Vec::new(),
-            |ids| {
-                ids.iter()
-                    .filter_map(|id| {
-                        self.rows
-                            .iter()
-                            .find(|row| row.id == *id && !row.installed())
-                    })
-                    .collect()
-            },
-        )
-    }
-}
-
-pub(crate) fn transcription_block(missing: &[&ModelRow]) -> Option<String> {
-    (!missing.is_empty()).then(|| {
-        let count = missing.len();
-        let size = bytes(missing.iter().map(|row| row.bytes).sum());
-        format!(
-            "Transcription can’t run until {count} {} downloaded ({size}).",
-            if count == 1 { "model is" } else { "models are" }
-        )
-    })
-}
-
-impl Default for ModelsList {
-    /// The empty list (nothing listed yet): no rows, no profile models.
-    fn default() -> Self {
-        Self {
-            rows: Vec::new(),
-            profiles: Vec::new(),
-            profile_models: Ok(Vec::new()),
-        }
-    }
-}
-
-fn strings(v: &Value) -> Vec<String> {
-    v.as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-pub(crate) fn parse_models_list(v: &Value) -> ModelsList {
-    let rows = v["models"]
-        .as_array()
-        .map(|rows| {
-            rows.iter()
-                .filter_map(|r| {
-                    Some(ModelRow {
-                        id: r["id"].as_str()?.to_owned(),
-                        display_name: r["display_name"].as_str().map(str::to_owned),
-                        roles: strings(&r["roles"]),
-                        license: r["license"].as_str().unwrap_or("").to_owned(),
-                        license_verified: r["license_verified"].as_bool().unwrap_or(false),
-                        bytes: r["bytes"].as_u64().unwrap_or(0),
-                        state: r["state"].as_str().unwrap_or("").to_owned(),
-                        active_for: strings(&r["active_for"]),
-                        accepts_hotwords: r["accepts_hotwords"].as_bool(),
-                        download_hosts: strings(&r["download_hosts"]),
-                        languages: strings(&r["languages"]),
-                        has_model_files: r["has_model_files"].as_bool().unwrap_or_else(|| {
-                            r["state"].as_str().is_some_and(|state| {
-                                state == "installed" || state.starts_with("corrupt:")
-                            })
-                        }),
-                        platform_supported: r["platform_supported"].as_bool().unwrap_or(true),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let profiles = v["profiles"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|p| {
-                    Some(ProfileChoice {
-                        id: p["id"].as_str()?.to_owned(),
-                        description: p["description"].as_str().unwrap_or("").to_owned(),
-                        asr: p["asr"].as_str().unwrap_or("").to_owned(),
-                        languages: strings(&p["languages"]),
-                        active: p["active"].as_bool().unwrap_or(false),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let profile_models = match (v["profile_models"].as_array(), &v["profile_models_error"]) {
-        (Some(_), _) => Ok(strings(&v["profile_models"])),
-        (None, Value::String(e)) => Err(e.clone()),
-        (None, _) => Err("the model list does not name the profile's models".to_owned()),
-    };
-    ModelsList {
-        rows,
-        profiles,
-        profile_models,
-    }
-}
-
-/// The Words step's note when the active speech model ignores term hints:
-/// that model and the registry profiles whose speech model takes them.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct HotwordNote {
-    pub model: String,
-    pub profiles: Vec<String>,
-}
-
-impl HotwordNote {
-    pub fn text(&self) -> String {
-        let mut text = format!("{} doesn’t use your word list.", self.model);
-        if self.profiles.len() == 1 {
-            text.push_str(&format!(" {} does.", self.profiles[0]));
-        } else if !self.profiles.is_empty() {
-            text.push_str(&format!(" These models do: {}.", self.profiles.join(", ")));
-        }
-        text
-    }
-}
-
-/// [`HotwordNote`] from `models list`: the model active for `asr` (else
-/// `configured_asr`), only when the list says it takes no hints.
-pub(crate) fn hotword_note(list: &ModelsList, configured_asr: &str) -> Option<HotwordNote> {
-    let accepts = |id: &str| {
-        list.rows
-            .iter()
-            .find(|r| r.id == id)
-            .and_then(|r| r.accepts_hotwords)
-    };
-    let model = list
-        .rows
-        .iter()
-        .find(|r| r.active_for.iter().any(|role| role == "asr"))
-        .map_or(configured_asr, |r| r.id.as_str());
-    if accepts(model) != Some(false) {
-        return None;
-    }
-    Some(HotwordNote {
-        model: list.model_name(model),
-        profiles: list
-            .profiles
-            .iter()
-            .filter(|p| accepts(&p.asr) == Some(true))
-            .map(|p| list.model_name(&p.asr))
-            .collect(),
-    })
-}
-
-/// Download state of one model.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum PullState {
-    /// Percent done, once the CLI reported it.
-    Running(Option<u8>),
-    /// Cancel was asked; the CLI's own answer ends the pull.
-    Cancelling,
-    Done,
-    /// The CLI confirmed the cancellation: nothing new was installed.
-    Cancelled,
-    /// The failure line shown under the model.
-    Failed(String),
-}
-
-impl PullState {
-    /// The state a finished `models pull` of the model shown as `name`
-    /// ([`ModelsList::model_name`]) leaves.
-    pub(crate) fn finished(name: &str, result: &std::result::Result<Value, CliError>) -> Self {
-        match result {
-            Ok(_) => PullState::Done,
-            Err(e) if e.code == "cancelled" => PullState::Cancelled,
-            Err(e) => PullState::Failed(download_failure(name, e)),
-        }
-    }
-
-    pub(crate) fn in_progress(&self) -> bool {
-        matches!(self, PullState::Running(_) | PullState::Cancelling)
-    }
-}
-
-/// “Couldn't download {model name}. {Cause}. Check your connection, then
-/// try again.” (WRT-08): `name` is [`ModelsList::model_name`]; the CLI's own
-/// `io` there is the download ([`CliError::download_text`]). A model folder
-/// holding unrecognised files already names its own next step.
-pub(crate) fn download_failure(name: &str, error: &CliError) -> String {
-    failure_text(
-        &format!("Couldn't download {name}."),
-        &error.download_text(),
-        if error.code == "model_cache_has_other_files" {
-            ""
-        } else {
-            "Check your connection, then try again."
-        },
-    )
-}
+pub(crate) use crate::model_catalog::{
+    ModelRow, ModelsList, ProfileChoice, PullCancel, PullState, hotword_note, model_state_label,
+    parse_models_list, required_profile_models, spawn_pull, transcription_block, verify_failure,
+};
+#[cfg(test)]
+pub(crate) use crate::model_catalog::{PullProgress, download_failure, parse_pull_line, run_pull};
 
 /// “Couldn't open that folder as a library. {Cause}.” (SET-64, WRT-08).
 pub(crate) fn library_open_failure(cause: &str) -> String {
@@ -1492,169 +1204,6 @@ fn folder_picker_accepts_folders_with_only_os_metadata_files() {
     );
 }
 
-/// "Couldn't check the models. {Cause}." (WRT-08): `models doctor` failed.
-pub(crate) fn verify_failure(cause: &str) -> String {
-    failure_text("Couldn't check the models.", cause, "")
-}
-
-/// Cancels a running [`spawn_pull`] the way the CLI offers it: closing the
-/// child's stdin, which `models pull --cancel-on-stdin-eof` takes as
-/// cancellation (it removes what it staged, keeps an earlier install and
-/// fails with `cancelled`). The child is never killed; its own answer ends
-/// the pull.
-#[derive(Clone, Default)]
-pub(crate) struct PullCancel(Arc<PullCancelInner>);
-
-#[derive(Default)]
-struct PullCancelInner {
-    requested: AtomicBool,
-    stdin: Mutex<Option<ChildStdin>>,
-}
-
-impl PullCancel {
-    pub(crate) fn cancel(&self) {
-        self.0.requested.store(true, Ordering::SeqCst);
-        drop(self.stdin().take());
-    }
-
-    fn stdin(&self) -> std::sync::MutexGuard<'_, Option<ChildStdin>> {
-        self.0.stdin.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Holds the child's stdin open, or closes it at once when cancel came
-    /// before the child started.
-    fn attach(&self, stdin: ChildStdin) {
-        let mut slot = self.stdin();
-        if !self.0.requested.load(Ordering::SeqCst) {
-            *slot = Some(stdin);
-        }
-    }
-}
-
-/// `<id>: <pct>% of <size>`, the progress line `models pull` writes to stderr.
-pub(crate) fn parse_pull_line(line: &str, id: &str) -> Option<u8> {
-    let rest = line.strip_prefix(id)?.strip_prefix(": ")?;
-    let pct = rest.split('%').next()?.trim().parse::<u64>().ok()?;
-    Some(pct.min(100) as u8)
-}
-
-/// The progress slot holding no unread percent.
-const NO_PROGRESS: u8 = u8::MAX;
-
-/// The newest percent of a running [`spawn_pull`], coalesced: the reader
-/// overwrites one slot and wakes the UI at most once until it reads, so a
-/// flood of progress while the UI is busy holds one value, never a queue.
-pub(crate) struct PullProgress {
-    shared: Arc<PullProgressSlot>,
-    wake: mpsc::Receiver<()>,
-}
-
-struct PullProgressSlot {
-    latest: AtomicU8,
-    /// `None` once the pull ended: no more wake-ups.
-    wake: Mutex<Option<mpsc::Sender<()>>>,
-}
-
-impl PullProgressSlot {
-    fn report(&self, pct: u8) {
-        self.latest.store(pct, Ordering::SeqCst);
-        if let Some(wake) = self.wake().as_mut() {
-            // Full: a wake-up is already pending and reads this value.
-            let _ = wake.try_send(());
-        }
-    }
-
-    fn close(&self) {
-        self.wake().take();
-    }
-
-    fn wake(&self) -> std::sync::MutexGuard<'_, Option<mpsc::Sender<()>>> {
-        self.wake.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
-impl PullProgress {
-    fn new() -> Self {
-        let (tx, wake) = mpsc::channel(0);
-        Self {
-            shared: Arc::new(PullProgressSlot {
-                latest: AtomicU8::new(NO_PROGRESS),
-                wake: Mutex::new(Some(tx)),
-            }),
-            wake,
-        }
-    }
-
-    /// The newest percent not read yet, once there is one; `None` once the
-    /// pull ended.
-    pub(crate) async fn next(&mut self) -> Option<u8> {
-        loop {
-            self.wake.next().await?;
-            let pct = self.shared.latest.swap(NO_PROGRESS, Ordering::SeqCst);
-            if pct != NO_PROGRESS {
-                return Some(pct);
-            }
-        }
-    }
-}
-
-/// Runs `broscribe models pull <id> --cancel-on-stdin-eof` through `cli`
-/// on the background executor ([`CliRunner::run_blocking_cooperative`]:
-/// stdout and stderr drained at once, both bounded), with its percent
-/// progress (parsed from stderr) on the returned [`PullProgress`]; the
-/// [`PullCancel`] cancels it. The task's result is the CLI's own answer.
-pub(crate) fn spawn_pull(
-    cli: CliRunner,
-    id: String,
-    allow_unverified_license: bool,
-    executor: &BackgroundExecutor,
-) -> (
-    Task<std::result::Result<Value, CliError>>,
-    PullProgress,
-    PullCancel,
-) {
-    let progress = PullProgress::new();
-    let cancel = PullCancel::default();
-    let handle = cancel.clone();
-    let slot = Arc::clone(&progress.shared);
-    let task = executor.spawn(async move {
-        let result = run_pull(&cli, &id, allow_unverified_license, &handle, &slot);
-        slot.close();
-        result
-    });
-    (task, progress, cancel)
-}
-
-/// [`spawn_pull`] on the calling thread.
-fn run_pull(
-    cli: &CliRunner,
-    id: &str,
-    allow_unverified_license: bool,
-    cancel: &PullCancel,
-    progress: &Arc<PullProgressSlot>,
-) -> std::result::Result<Value, CliError> {
-    let mut pull = args(["models", "pull", id, "--cancel-on-stdin-eof"]);
-    if allow_unverified_license {
-        pull.push("--allow-unverified-license".into());
-    }
-    let reader = Arc::clone(progress);
-    let model = id.to_owned();
-    let result = cli.run_blocking_cooperative(
-        &pull,
-        |stdin| cancel.attach(stdin),
-        move |bytes| {
-            let line = String::from_utf8_lossy(bytes);
-            match parse_pull_line(&line, &model) {
-                Some(pct) => reader.report(pct),
-                None if !line.trim().is_empty() => tracing::info!("models pull: {line}"),
-                None => {}
-            }
-        },
-    );
-    drop(cancel.stdin().take());
-    result
-}
-
 // ---- enrollment passage files ----
 
 // ---------------------------------------------------------------------------
@@ -1673,27 +1222,21 @@ enum SettingNoticeKind {
     OpenSetupFailed,
 }
 
+struct BatchDownload {
+    fingerprint: String,
+    attempted: std::collections::HashSet<String>,
+    awaiting_confirm_refresh: Option<u64>,
+    window: gpui::AnyWindowHandle,
+}
+
 #[derive(Default)]
 struct ModelsModel {
-    list: ModelsList,
-    loading: bool,
-    loaded: bool,
-    error: Option<String>,
-    generation: u64,
-    pulls: BTreeMap<String, PullState>,
-    /// Cancels of the downloads still running.
-    pull_cancels: BTreeMap<String, (PullCancel, String)>,
     advanced: bool,
     details: Option<String>,
     row_focus: RefCell<BTreeMap<String, FocusHandle>>,
-    removing: Option<String>,
-    removal: Option<(String, (StatusKind, String))>,
-    batch: Option<std::collections::VecDeque<String>>,
-    batch_status: Option<(StatusKind, String)>,
-    outcomes: BTreeMap<(String, String), (StatusKind, String)>,
-    using: Option<(String, String)>,
-    doctor: Option<std::result::Result<Value, String>>,
-    doctor_running: bool,
+    batch: Option<BatchDownload>,
+    batch_status: Option<(String, StatusKind, String)>,
+    seen_profile_fingerprint: String,
 }
 
 #[derive(Default)]
@@ -1860,6 +1403,7 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> Self {
         let config = state.read(cx).config().clone();
+        let seen_profile_fingerprint = config.profile.speech_profile_fingerprint();
         let speaker_grouping = SpeakerGroupingEditor::new(&config, window, cx);
         let speaker_naming = SpeakerNamingEditor::new(&config, window, cx);
         let seen_language = language_text(&config);
@@ -1932,14 +1476,25 @@ impl SettingsView {
                     if this.window_page == Some(SettingsPage::Recording) {
                         this.load_permissions(cx);
                     }
-                    if matches!(
+                    let page_uses_models = matches!(
                         this.window_page,
-                        Some(SettingsPage::Transcription | SettingsPage::Search)
-                    ) && !this.models.loading
-                        && !this.models.doctor_running
-                        && !this.model_actions_busy(cx)
-                    {
-                        this.load_models(cx);
+                        Some(
+                            SettingsPage::Transcription
+                                | SettingsPage::Search
+                                | SettingsPage::Voices
+                        )
+                    ) || (this.window_page == Some(SettingsPage::Recording)
+                        && broscribe_platform_native::NativePlatform::host_platform()
+                            == broscribe_platform::HostPlatform::Linux);
+                    if page_uses_models && !this.model_actions_busy(cx) {
+                        let catalog = this.state.read(cx).model_catalog().clone();
+                        let should_refresh = {
+                            let c = catalog.read(cx);
+                            !c.loading() && !c.doctor_running()
+                        };
+                        if should_refresh {
+                            catalog.update(cx, |c, cx| c.schedule_refresh(cx));
+                        }
                     }
                     if this.window_page == Some(SettingsPage::Calendars) {
                         this.integrations.update(cx, |view, cx| view.reload(cx));
@@ -1957,10 +1512,35 @@ impl SettingsView {
                 }
             }),
             cx.observe(&state, |this, state, cx| {
-                let revision = state.read(cx).people_revision();
+                let (revision, fp) = {
+                    let s = state.read(cx);
+                    (
+                        s.people_revision(),
+                        s.config().profile.speech_profile_fingerprint(),
+                    )
+                };
                 if revision != this.people_revision {
                     this.people_revision = revision;
                     this.load_enrollment(cx);
+                }
+                if fp != this.models.seen_profile_fingerprint {
+                    this.models.seen_profile_fingerprint = fp.clone();
+                    if this
+                        .models
+                        .batch_status
+                        .as_ref()
+                        .is_some_and(|(saved_fp, _, _)| saved_fp != &fp)
+                    {
+                        this.models.batch_status = None;
+                    }
+                    if this
+                        .models
+                        .batch
+                        .as_ref()
+                        .is_some_and(|batch| batch.fingerprint != fp)
+                    {
+                        this.clear_batch(cx);
+                    }
                 }
                 cx.notify();
             }),
@@ -2057,7 +1637,10 @@ impl SettingsView {
             library_change_focus: cx.focus_handle(),
             disk_use: None,
             disk_use_generation: 0,
-            models: ModelsModel::default(),
+            models: ModelsModel {
+                seen_profile_fingerprint,
+                ..Default::default()
+            },
             download_all_focus: cx.focus_handle(),
             search_model_focus: cx.focus_handle(),
             enrollment: EnrollmentModel::default(),
@@ -2090,16 +1673,137 @@ impl SettingsView {
         };
         let downloads = state.read(cx).model_downloads().clone();
         this._subscriptions
-            .push(cx.observe(&downloads, |this, downloads, cx| {
-                if matches!(
+            .push(cx.observe(&downloads, |this, _, cx| {
+                let page_uses_models = matches!(
                     this.window_page,
-                    Some(SettingsPage::Transcription | SettingsPage::Search)
-                ) {
-                    if !downloads.read(cx).running() {
-                        this.load_models(cx);
-                    }
+                    Some(SettingsPage::Transcription | SettingsPage::Search | SettingsPage::Voices)
+                ) || (this.window_page == Some(SettingsPage::Recording)
+                    && broscribe_platform_native::NativePlatform::host_platform()
+                        == broscribe_platform::HostPlatform::Linux);
+                if page_uses_models {
                     cx.notify();
                 }
+            }));
+        let catalog = state.read(cx).model_catalog().clone();
+        this._subscriptions
+            .push(cx.observe(&catalog, |this, catalog, cx| {
+                let profile = this.state.read(cx).config().profile.clone();
+                let fp = profile.speech_profile_fingerprint();
+                let (loading, error, revision, matches_profile, all_installed) = {
+                    let c = catalog.read(cx);
+                    (
+                        c.loading(),
+                        c.error().map(str::to_owned),
+                        c.revision(),
+                        c.list_matches_profile(&profile),
+                        c.list().all_profile_models_installed(),
+                    )
+                };
+
+                // Handle refresh errors BEFORE profile-match checks (`list_matches_profile`
+                // returns `false` on catalog errors), so a failed confirmation releases
+                // `batch` and `batch_owner` and both windows become actionable again.
+                if let Some(batch) = this.models.batch.as_ref()
+                    && batch.awaiting_confirm_refresh.is_some()
+                    && !loading
+                    && let Some(err) = error
+                {
+                    this.clear_batch(cx);
+                    this.models.batch_status = Some((fp, StatusKind::Failed, err));
+                    cx.notify();
+                    return;
+                }
+
+                // If a confirmation refresh advances past `min_rev` with a different
+                // fingerprint (e.g., an external CLI switch while no watcher is
+                // available), release the batch and schedule a config reload.
+                if let Some(batch) = this.models.batch.as_ref()
+                    && let Some(min_rev) = batch.awaiting_confirm_refresh
+                    && revision >= min_rev
+                    && !matches_profile
+                {
+                    this.clear_batch(cx);
+                    this.state.update(cx, |s, cx| s.schedule_config_reload(cx));
+                    cx.notify();
+                    return;
+                }
+
+                if matches_profile {
+                    if this
+                        .models
+                        .batch_status
+                        .as_ref()
+                        .is_some_and(|(_, kind, _)| *kind == StatusKind::Done)
+                        && !all_installed
+                    {
+                        this.models.batch_status = None;
+                    }
+
+                    if let Some(min_rev) = this
+                        .models
+                        .batch
+                        .as_ref()
+                        .and_then(|batch| batch.awaiting_confirm_refresh)
+                        && revision >= min_rev
+                    {
+                        if all_installed {
+                            this.clear_batch(cx);
+                            this.models.batch_status = Some((
+                                fp,
+                                StatusKind::Done,
+                                "All models in use are downloaded.".into(),
+                            ));
+                        } else {
+                            let next = {
+                                let c = catalog.read(cx);
+                                match required_profile_models(c.list()) {
+                                    Ok(rows) => {
+                                        let attempted = &this
+                                            .models
+                                            .batch
+                                            .as_ref()
+                                            .expect("batch checked above")
+                                            .attempted;
+                                        Ok(rows
+                                            .into_iter()
+                                            .find(|r| !r.installed() && !attempted.contains(&r.id))
+                                            .map(|r| r.id.clone()))
+                                    }
+                                    Err(err) => Err(err),
+                                }
+                            };
+                            match next {
+                                Ok(Some(_)) => {
+                                    if let Some(batch) = this.models.batch.as_mut() {
+                                        batch.awaiting_confirm_refresh = None;
+                                        let handle = batch.window;
+                                        let view = cx.weak_entity();
+                                        cx.spawn(async move |_, cx| {
+                                            let res = cx.update_window(handle, |_, window, cx| {
+                                                let _ = view.update(cx, |this, cx| {
+                                                    this.next_model_download(window, cx);
+                                                });
+                                            });
+                                            if res.is_err() {
+                                                let _ = view
+                                                    .update(cx, |this, cx| this.clear_batch(cx));
+                                            }
+                                        })
+                                        .detach();
+                                    }
+                                }
+                                Ok(None) => {
+                                    this.clear_batch(cx);
+                                }
+                                Err(err) => {
+                                    this.clear_batch(cx);
+                                    this.models.batch_status = Some((fp, StatusKind::Failed, err));
+                                }
+                            }
+                        }
+                    }
+                }
+                cx.notify();
             }));
         this._subscriptions
             .push(cx.observe(&this.providers, |_, _, cx| cx.notify()));
@@ -2133,7 +1837,11 @@ impl SettingsView {
                     cx.notify();
                 }),
             );
-        this.load_models(cx);
+        state
+            .read(cx)
+            .model_catalog()
+            .clone()
+            .update(cx, |c, cx| c.ensure_loaded(cx));
         this.load_enrollment(cx);
         this.entered_settings(cx);
         this
@@ -2336,7 +2044,14 @@ impl SettingsView {
                 self.load_permissions(cx);
                 if broscribe_platform_native::NativePlatform::host_platform()
                     == broscribe_platform::HostPlatform::Linux
-                    && self.models.list.rows.is_empty()
+                    && self
+                        .state
+                        .read(cx)
+                        .model_catalog()
+                        .read(cx)
+                        .list()
+                        .rows
+                        .is_empty()
                 {
                     self.load_models(cx);
                 }
@@ -2786,7 +2501,8 @@ impl SettingsView {
     /// confirmation taken on the open library no longer applies, and the app
     /// restarts on the new one once no job runs.
     fn library_chosen(&mut self, config: Config, path: PathBuf, cx: &mut Context<Self>) {
-        self.state.update(cx, |s, cx| s.set_config(config, cx));
+        self.state
+            .update(cx, |s, cx| s.apply_saved_config(config, cx));
         self.retention.invalidate();
         self.library_switch = LibrarySwitch::Waiting(path);
         self.maybe_switch_library(cx);
@@ -3304,49 +3020,54 @@ impl SettingsView {
     // ---- Models ----
 
     fn model_actions_busy(&self, cx: &App) -> bool {
-        self.models.batch.is_some()
-            || self.models.using.is_some()
-            || self.models.removing.is_some()
-            || self.models.pulls.values().any(PullState::in_progress)
-            || self.state.read(cx).model_downloads().read(cx).running()
+        self.models.batch.is_some() || self.state.read(cx).model_catalog().read(cx).is_busy(cx)
+    }
+
+    fn clear_batch(&mut self, cx: &mut Context<Self>) {
+        if self.models.batch.take().is_some() {
+            let catalog = self.state.read(cx).model_catalog().clone();
+            catalog.update(cx, |c, cx| c.set_batch_owner(None, cx));
+            cx.notify();
+        }
+    }
+
+    pub(super) fn start_batch_download(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.model_actions_busy(cx) {
+            return;
+        }
+        let profile = self.state.read(cx).config().profile.clone();
+        let catalog = self.state.read(cx).model_catalog().clone();
+        let can_start = {
+            let c = catalog.read(cx);
+            !c.loading()
+                && c.list_matches_profile(&profile)
+                && required_profile_models(c.list())
+                    .is_ok_and(|rows| rows.iter().any(|row| !row.installed()))
+        };
+        if !can_start {
+            return;
+        }
+        let fp = profile.speech_profile_fingerprint();
+        self.models.batch_status = None;
+        self.models.batch = Some(BatchDownload {
+            fingerprint: fp,
+            attempted: std::collections::HashSet::new(),
+            awaiting_confirm_refresh: None,
+            window: window.window_handle(),
+        });
+        let owner = cx.weak_entity();
+        catalog.update(cx, |c, cx| c.set_batch_owner(Some(owner), cx));
+        self.next_model_download(window, cx);
     }
 
     fn load_models(&mut self, cx: &mut Context<Self>) {
-        self.models.generation += 1;
-        let generation = self.models.generation;
-        self.models.loading = true;
-        self.models.error = None;
-        self.models.doctor = None;
-        cx.notify();
-        let task = self
-            .state
-            .read(cx)
-            .run_cli(args(["models", "list"]), ChildKind::Command, cx);
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            this.update(cx, |this, cx| {
-                if this.models.generation != generation {
-                    return;
-                }
-                this.models.loading = false;
-                this.models.loaded = true;
-                match result {
-                    Ok(v) => {
-                        this.models.list = parse_models_list(&v);
-                        this.models.error = None;
-                    }
-                    Err(e) => this.models.error = Some(e.user_text()),
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
+        let catalog = self.state.read(cx).model_catalog().clone();
+        catalog.update(cx, |c, cx| c.refresh(cx));
     }
 
     #[cfg(test)]
     fn pull(&mut self, id: String, allow_unverified: bool, cx: &mut Context<Self>) {
-        self.pull_model(id, allow_unverified, None, None, cx);
+        self.pull_model(id, allow_unverified, None, false, cx);
     }
 
     fn pull_model(
@@ -3354,163 +3075,72 @@ impl SettingsView {
         id: String,
         allow_unverified: bool,
         role: Option<String>,
-        batch_window: Option<gpui::AnyWindowHandle>,
+        for_batch: bool,
         cx: &mut Context<Self>,
-    ) {
-        if self
-            .models
-            .pulls
-            .get(&id)
-            .is_some_and(PullState::in_progress)
-        {
-            return;
-        }
-        self.models
-            .pulls
-            .insert(id.clone(), PullState::Running(None));
-        cx.notify();
-        let cli = self.state.read(cx).cli().clone();
-        let name = self.models.list.model_name(&id);
-        let activity = self.state.read(cx).activity().clone();
-        let activity_id = activity.update(cx, |feed, cx| feed.start_download(&id, &name, cx));
-        let (task, mut progress, cancel) =
-            spawn_pull(cli, id.clone(), allow_unverified, cx.background_executor());
-        self.models
-            .pull_cancels
-            .insert(id.clone(), (cancel.clone(), activity_id.clone()));
-        let owner = cx.weak_entity();
-        let cancel_model = id.clone();
-        let cancel_activity_id = activity_id.clone();
-        let weak_activity = activity.downgrade();
-        let cancel_action = std::rc::Rc::new(move |cx: &mut App| {
-            if owner
-                .update(cx, |settings, cx| settings.cancel_pull(&cancel_model, cx))
-                .is_err()
-            {
-                // The pull task survives closing Settings.
-                cancel.cancel();
-                let _ = weak_activity.update(cx, |feed, cx| {
-                    feed.update_download(&cancel_activity_id, DownloadActivity::Cancelling, cx)
-                });
-            }
-            true
-        });
-        let owner = cx.weak_entity();
-        let retry_model = id.clone();
-        let retry_role = role.clone();
-        let retry_action = (!allow_unverified).then(|| {
-            std::rc::Rc::new(move |cx: &mut App| {
-                owner
-                    .update(cx, |settings, cx| {
-                        settings.pull_model(
-                            retry_model.clone(),
-                            false,
-                            retry_role.clone(),
-                            None,
-                            cx,
-                        )
-                    })
-                    .is_ok()
-            }) as std::rc::Rc<dyn Fn(&mut App) -> bool>
-        });
-        activity.update(cx, |feed, _| {
-            feed.register_download_actions(activity_id.clone(), cancel_action, retry_action)
-        });
-        cx.spawn(async move |this, cx| {
-            while let Some(pct) = progress.next().await {
-                activity.update(cx, |feed, cx| {
-                    feed.update_download(&activity_id, DownloadActivity::Running(Some(pct)), cx)
-                });
-                let id = id.clone();
-                this.update(cx, |this, cx| {
-                    // A cancel being processed keeps its own state.
-                    if let Some(state @ PullState::Running(_)) = this.models.pulls.get_mut(&id)
-                        && *state != PullState::Running(Some(pct))
-                    {
-                        *state = PullState::Running(Some(pct));
+    ) -> bool {
+        let catalog = self.state.read(cx).model_catalog().clone();
+        let name = catalog.read(cx).list().model_name(&id);
+        let on_done = for_batch.then(|| {
+            let view = cx.weak_entity();
+            let batch_fp = self
+                .models
+                .batch
+                .as_ref()
+                .map(|b| b.fingerprint.clone())
+                .unwrap_or_default();
+            let catalog_for_done = catalog.clone();
+            Box::new(move |state: PullState, cx: &mut gpui::AsyncApp| {
+                let _ = view.update(cx, |this, cx| {
+                    let active = this
+                        .models
+                        .batch
+                        .as_ref()
+                        .is_some_and(|b| b.fingerprint == batch_fp);
+                    if !active {
+                        return;
+                    }
+                    if state == PullState::Done {
+                        let min_rev = catalog_for_done.read(cx).revision() + 1;
+                        if let Some(batch) = this.models.batch.as_mut() {
+                            batch.awaiting_confirm_refresh = Some(min_rev);
+                        }
+                        cx.notify();
+                    } else {
+                        this.clear_batch(cx);
+                        this.models.batch_status = Some((
+                            batch_fp,
+                            if state == PullState::Cancelled {
+                                StatusKind::Info
+                            } else {
+                                StatusKind::Failed
+                            },
+                            format!(
+                                "Download stopped at {name}. Models already downloaded are kept."
+                            ),
+                        ));
                         cx.notify();
                     }
-                })
-                .ok();
-            }
-            let result = task.await;
-            let state = PullState::finished(&name, &result);
-            let status = match &state {
-                PullState::Done => DownloadActivity::Done,
-                PullState::Cancelled => DownloadActivity::Cancelled,
-                PullState::Failed(words) => DownloadActivity::Failed(words.clone()),
-                _ => unreachable!("a finished pull returns a terminal state"),
-            };
-            activity.update(cx, |feed, cx| {
-                feed.update_download(&activity_id, status, cx)
-            });
-            this.update(cx, |this, cx| {
-                this.models.pull_cancels.remove(&id);
-                this.models.pulls.insert(id.clone(), state.clone());
-                if state == PullState::Done {
-                    this.models.doctor = None;
-                    if let Some(row) = this.models.list.rows.iter_mut().find(|row| row.id == id) {
-                        row.state = "installed".into();
-                        row.has_model_files = true;
-                    }
-                    if let Some(role) = role {
-                        this.use_model(role, id.clone(), allow_unverified, None, cx);
-                    }
-                } else if let Some(role) = role {
-                    this.models.using = None;
-                    let previous = this
-                        .models
-                        .list
-                        .rows
-                        .iter()
-                        .find(|row| row.active_for.contains(&role))
-                        .map(|row| this.models.list.model_name(&row.id));
-                    let feedback = previous.map_or_else(
-                        || "The active model stayed the same.".into(),
-                        |previous| format!("Still using {previous}."),
-                    );
-                    this.models
-                        .outcomes
-                        .insert((role, id.clone()), (StatusKind::Info, feedback));
-                }
-                if batch_window.is_some() && state != PullState::Done {
-                    this.models.batch = None;
-                    this.models.batch_status = Some((
-                        if state == PullState::Cancelled {
-                            StatusKind::Info
-                        } else {
-                            StatusKind::Failed
-                        },
-                        format!("Download stopped at {name}. Models already downloaded are kept."),
-                    ));
-                }
-                this.load_models(cx);
-                cx.notify();
-            })
-            .ok();
-            if let Some(handle) = batch_window {
-                let _ = cx.update_window(handle, |_, window, cx| {
-                    let _ = this.update(cx, |this, cx| this.next_model_download(window, cx));
                 });
-            }
+            }) as Box<dyn FnOnce(PullState, &mut gpui::AsyncApp) + 'static>
+        });
+        catalog.update(cx, |c, cx| {
+            c.pull_model(
+                crate::model_catalog::PullRequest {
+                    id,
+                    allow_unverified,
+                    use_after_role: role,
+                    for_batch,
+                    on_done,
+                },
+                cx,
+            )
         })
-        .detach();
     }
 
     /// Asks the running download of `id` to stop; its own answer ends it.
     fn cancel_pull(&mut self, id: &str, cx: &mut Context<Self>) {
-        let Some((cancel, activity_id)) = self.models.pull_cancels.get(id) else {
-            return;
-        };
-        cancel.cancel();
-        let activity = self.state.read(cx).activity().clone();
-        activity.update(cx, |feed, cx| {
-            feed.update_download(activity_id, DownloadActivity::Cancelling, cx)
-        });
-        self.models
-            .pulls
-            .insert(id.to_owned(), PullState::Cancelling);
-        cx.notify();
+        let catalog = self.state.read(cx).model_catalog().clone();
+        catalog.update(cx, |c, cx| c.cancel_pull(id, cx));
     }
 
     fn use_model(
@@ -3521,106 +3151,27 @@ impl SettingsView {
         expected_search: Option<&str>,
         cx: &mut Context<Self>,
     ) {
-        // Every switch, including to a search server, replaces the role's
-        // earlier result.
-        self.models.outcomes.retain(|(saved, _), _| saved != &role);
-        self.models.using = Some((role.clone(), id.clone()));
-        cx.notify();
-        let mut a = args([
-            "models",
-            "use",
-            role.as_str(),
-            id.as_str(),
-            "--require-installed",
-        ]);
-        if allow_unverified {
-            a.push("--allow-unverified-license".into());
-        }
-        if role == "text_embedding" {
-            // Local download and switch actions also bind the displayed
-            // choice, in case the registry changes before the CLI runs.
-            let expected = expected_search.map(str::to_owned).unwrap_or_else(|| {
-                broscribe_core::config::SearchDestination::local()
-                    .preview()
-                    .expect("the local Search destination is serializable")
-                    .token
-            });
-            a.extend(args(["--expect-search", &expected]));
-        }
-        let task = self.state.read(cx).run_cli(a, ChildKind::Command, cx);
-        // Named as the download line names it.
-        let name = self
+        let display_name = self
             .search_providers
             .read(cx)
             .rows()
             .find(|provider| role == "text_embedding" && provider.id == id)
-            .map_or_else(
-                || self.models.list.model_name(&id),
-                |provider| provider.name.clone(),
+            .map(|provider| provider.name.clone());
+        let catalog = self.state.read(cx).model_catalog().clone();
+        catalog.update(cx, |c, cx| {
+            c.use_model(
+                crate::model_catalog::UseModelRequest {
+                    role,
+                    id,
+                    display_name,
+                    allow_unverified,
+                    require_installed: true,
+                    expected_search: expected_search.map(str::to_owned),
+                    from_pull: false,
+                },
+                cx,
             );
-        let is_search_off =
-            role == "text_embedding" && broscribe_core::config::is_text_embedding_off(&id);
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            this.update(cx, |this, cx| {
-                this.models.using = None;
-                if result
-                    .as_ref()
-                    .ok()
-                    .and_then(|v| v["refresh_queued"].as_u64())
-                    .is_some_and(|count| count > 0)
-                {
-                    this.state.update(cx, AppState::kick_jobs);
-                }
-                let message = match result {
-                    Ok(v) => {
-                        this.models.doctor = None;
-                        let mut text = if is_search_off {
-                            "Search by meaning is turned off. Keyword search still works."
-                                .to_owned()
-                        } else {
-                            format!(
-                                "{name} is now used for {}.",
-                                role_label(&role).to_lowercase()
-                            )
-                        };
-                        if !is_search_off && v["installed"].as_bool() == Some(false) {
-                            text.push_str(" It is not downloaded yet.");
-                        }
-                        if v["live_model"]["platform_supported"].as_bool() == Some(false) {
-                            text.push_str(
-                                " Its live transcription model is unavailable on this computer.",
-                            );
-                        } else if v["live_model"]["installed"].as_bool() == Some(false) {
-                            text.push_str(
-                                " Download the live transcription model to use live preview.",
-                            );
-                        }
-                        if v["thresholds_calibrated"].as_bool() == Some(false) {
-                            text.push_str(
-                                " Speakers are only suggested until this model is calibrated.",
-                            );
-                        }
-                        Ok(text)
-                    }
-                    Err(e) => Err(failure_text(
-                        &if is_search_off {
-                            "Couldn't turn off search by meaning.".to_owned()
-                        } else {
-                            format!("Couldn't switch to {name}.")
-                        },
-                        &e.user_text(),
-                        "",
-                    )),
-                };
-                this.models.outcomes.insert((role, id), outcome(message));
-                cx.notify();
-                reload_config(&this.state, cx).detach();
-                this.load_models(cx);
-            })
-            .ok();
-        })
-        .detach();
+        });
     }
 
     fn request_model(
@@ -3632,20 +3183,37 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(row) = self.models.list.rows.iter().find(|row| row.id == id) else {
+        let catalog = self.state.read(cx).model_catalog().clone();
+        let row_info = {
+            let c = catalog.read(cx);
+            c.list().rows.iter().find(|row| row.id == id).map(|row| {
+                (
+                    row.platform_supported,
+                    row.installed(),
+                    row.license_verified,
+                    c.list().model_name(&id),
+                    row.license.clone(),
+                )
+            })
+        };
+        let Some((platform_supported, installed, verified, name, license)) = row_info else {
+            if from_batch {
+                self.clear_batch(cx);
+            }
             return;
         };
-        if !from_batch && (!row.platform_supported || self.model_actions_busy(cx)) {
+        if !platform_supported {
+            if from_batch {
+                self.clear_batch(cx);
+            }
             return;
         }
-        let installed = row.installed();
-        let verified = row.license_verified;
-        let name = self.models.list.model_name(&id);
-        let license = row.license.clone();
-        let handle = from_batch.then(|| window.window_handle());
+        if !from_batch && self.model_actions_busy(cx) {
+            return;
+        }
         let speaker = role.as_deref() == Some("speaker_embedding");
         if verified && !speaker {
-            self.start_model_action(id, role, installed, false, handle, cx);
+            self.start_model_action(id, role, installed, false, from_batch, cx);
             return;
         }
         let mut spec = if speaker {
@@ -3711,8 +3279,21 @@ impl SettingsView {
             move |_, cx| {
                 if from_batch {
                     let _ = cancel.update(cx, |this, cx| {
-                        this.models.batch = None;
+                        let fp = this
+                            .models
+                            .batch
+                            .as_ref()
+                            .map(|b| b.fingerprint.clone())
+                            .unwrap_or_else(|| {
+                                this.state
+                                    .read(cx)
+                                    .config()
+                                    .profile
+                                    .speech_profile_fingerprint()
+                            });
+                        this.clear_batch(cx);
                         this.models.batch_status = Some((
+                            fp,
                             StatusKind::Info,
                             "Download cancelled. Models already downloaded are kept.".into(),
                         ));
@@ -3728,7 +3309,7 @@ impl SettingsView {
                         role.clone(),
                         installed,
                         !verified,
-                        handle,
+                        from_batch,
                         cx,
                     )
                 });
@@ -3743,42 +3324,104 @@ impl SettingsView {
         role: Option<String>,
         installed: bool,
         unverified: bool,
-        batch_window: Option<gpui::AnyWindowHandle>,
+        from_batch: bool,
         cx: &mut Context<Self>,
     ) {
-        if batch_window.is_none() && self.model_actions_busy(cx) {
+        let catalog = self.state.read(cx).model_catalog().clone();
+        if from_batch {
+            let profile = self.state.read(cx).config().profile.clone();
+            let current_fp = profile.speech_profile_fingerprint();
+            let valid = self
+                .models
+                .batch
+                .as_ref()
+                .is_some_and(|b| b.fingerprint == current_fp)
+                && {
+                    let c = catalog.read(cx);
+                    c.list_matches_profile(&profile)
+                        && c.list()
+                            .rows
+                            .iter()
+                            .find(|r| r.id == id)
+                            .is_some_and(|r| r.platform_supported)
+                };
+            if !valid {
+                self.clear_batch(cx);
+                return;
+            }
+        } else if self.model_actions_busy(cx) {
             return;
         }
-        if let Some(role) = &role {
-            self.models.outcomes.retain(|(saved, _), _| saved != role);
-            self.models.using = Some((role.clone(), id.clone()));
-        }
-        if self
-            .models
-            .removal
-            .as_ref()
-            .is_some_and(|(removed, _)| removed == &id)
-        {
-            self.models.removal = None;
-        }
+        catalog.update(cx, |c, _| c.clear_removal_for(&id));
         if installed && let Some(role) = role {
             self.use_model(role, id, unverified, None, cx);
         } else {
-            self.pull_model(id, unverified, role, batch_window, cx);
+            let started = self.pull_model(id, unverified, role, from_batch, cx);
+            if from_batch && !started {
+                self.clear_batch(cx);
+            }
         }
     }
 
     fn next_model_download(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(batch) = &mut self.models.batch else {
+        let Some(batch_fp) = self.models.batch.as_ref().map(|b| b.fingerprint.clone()) else {
             return;
         };
-        if let Some(id) = batch.pop_front() {
-            self.request_model(id, None, true, self.download_all_focus.clone(), window, cx);
-        } else {
-            self.models.batch = None;
-            self.models.batch_status =
-                Some((StatusKind::Done, "All models in use are downloaded.".into()));
-            cx.notify();
+        let profile = self.state.read(cx).config().profile.clone();
+        let current_fp = profile.speech_profile_fingerprint();
+        let catalog = self.state.read(cx).model_catalog().clone();
+        let matches_profile = catalog.read(cx).list_matches_profile(&profile);
+        if batch_fp != current_fp || !matches_profile {
+            self.clear_batch(cx);
+            return;
+        }
+        let next = {
+            let c = catalog.read(cx);
+            if c.list().all_profile_models_installed() {
+                Ok(None)
+            } else {
+                match required_profile_models(c.list()) {
+                    Ok(rows) => {
+                        let attempted = &self
+                            .models
+                            .batch
+                            .as_ref()
+                            .expect("batch checked above")
+                            .attempted;
+                        Ok(rows
+                            .into_iter()
+                            .find(|row| !row.installed() && !attempted.contains(&row.id))
+                            .map(|row| row.id.clone()))
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+        };
+        match next {
+            Ok(Some(id)) => {
+                if let Some(batch) = self.models.batch.as_mut() {
+                    batch.attempted.insert(id.clone());
+                    batch.window = window.window_handle();
+                }
+                self.request_model(id, None, true, self.download_all_focus.clone(), window, cx);
+            }
+            Ok(None) => {
+                let all_ready = catalog.read(cx).list().all_profile_models_installed();
+                self.clear_batch(cx);
+                if all_ready {
+                    self.models.batch_status = Some((
+                        current_fp,
+                        StatusKind::Done,
+                        "All models in use are downloaded.".into(),
+                    ));
+                }
+                cx.notify();
+            }
+            Err(err) => {
+                self.clear_batch(cx);
+                self.models.batch_status = Some((current_fp, StatusKind::Failed, err));
+                cx.notify();
+            }
         }
     }
 
@@ -3790,7 +3433,13 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let name = self.models.list.model_name(&id);
+        let name = self
+            .state
+            .read(cx)
+            .model_catalog()
+            .read(cx)
+            .list()
+            .model_name(&id);
         let mut spec = kit::ConfirmSpec::new(
             kit::confirm_line("remove-model-title", format!("Delete {name}?")),
             "remove-model-confirm",
@@ -3819,91 +3468,16 @@ impl SettingsView {
     }
 
     fn remove_model(&mut self, id: String, cx: &mut Context<Self>) {
-        if self.model_actions_busy(cx) {
-            self.models.removal = Some((
-                id,
-                (
-                    StatusKind::Info,
-                    "Wait for the current model action to finish.".into(),
-                ),
-            ));
-            cx.notify();
-            return;
-        }
-        self.models.removing = Some(id.clone());
-        self.models.removal = None;
-        let name = self.models.list.model_name(&id);
-        let task = self.state.read(cx).run_cli(
-            args(["models", "remove", "--yes", "--", &id]),
-            ChildKind::Command,
-            cx,
-        );
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            let _ = this.update(cx, |this, cx| {
-                this.models.removing = None;
-                let message = match result {
-                    Ok(value) => {
-                        if let Some(row) = this.models.list.rows.iter_mut().find(|row| row.id == id)
-                        {
-                            row.state = "missing".into();
-                            row.has_model_files = false;
-                        }
-                        this.models.pulls.remove(&id);
-                        this.models.outcomes.retain(|(_, saved), _| saved != &id);
-                        this.models.doctor = None;
-                        if value["removed"].as_bool() == Some(true) {
-                            Ok(format!("Deleted the downloaded files for {name}."))
-                        } else {
-                            Ok(format!("No downloaded files for {name} were found."))
-                        }
-                    }
-                    Err(error) => Err(failure_text(
-                        &format!("Couldn’t delete {name}."),
-                        &error.user_text(),
-                        "",
-                    )),
-                };
-                this.models.removal = Some((id, outcome(message)));
-                this.load_models(cx);
-            });
-        })
-        .detach();
+        let catalog = self.state.read(cx).model_catalog().clone();
+        catalog.update(cx, |c, cx| c.remove_model(id, cx));
     }
 
     fn run_doctor(&mut self, cx: &mut Context<Self>) {
-        if self.models.doctor_running || self.model_actions_busy(cx) {
+        if self.model_actions_busy(cx) {
             return;
         }
-        let generation = self.models.generation;
-        self.models.doctor_running = true;
-        cx.notify();
-        let task = self
-            .state
-            .read(cx)
-            .run_cli(args(["models", "doctor"]), ChildKind::Command, cx);
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            this.update(cx, |this, cx| {
-                this.finish_model_check(generation, result.map_err(|e| e.user_text()), cx);
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    fn finish_model_check(
-        &mut self,
-        generation: u64,
-        result: std::result::Result<Value, String>,
-        cx: &mut Context<Self>,
-    ) {
-        self.models.doctor_running = false;
-        if self.models.generation == generation {
-            self.models.doctor = Some(result);
-        }
-        cx.notify();
+        let catalog = self.state.read(cx).model_catalog().clone();
+        catalog.update(cx, |c, cx| c.run_doctor(cx));
     }
 
     // ---- Privacy ----
@@ -4499,55 +4073,91 @@ pub(crate) fn parse_retention_days(text: &str) -> Option<u32> {
 pub(crate) fn speech_model_choices<V: 'static>(
     id: &'static str,
     list: &ModelsList,
+    active_asr: &str,
     language: Option<&str>,
     disabled: bool,
     cx: &Context<V>,
     select: fn(&mut V, String, &mut Context<V>),
 ) -> ChoiceGroup {
     let mut choices = ChoiceGroup::new(kit::stack().items_start(), id, "Speech model");
-    for profile in &list.profiles {
-        let name = list.model_name(&profile.asr);
-        let multilingual = profile.languages.iter().any(|lang| lang == "*");
+    let candidates: Vec<&ModelRow> = list
+        .rows
+        .iter()
+        .filter(|row| {
+            row.roles.iter().any(|r| r == "asr") && (row.platform_supported || row.id == active_asr)
+        })
+        .collect();
+    let langs: Vec<String> = language
+        .map(str::trim)
+        .filter(|lang| !lang.is_empty())
+        .map(|lang| vec![lang.to_owned()])
+        .unwrap_or_default();
+    let ranked = crate::model_catalog::rank_speech_models(&candidates, &langs);
+    let recommended_id = (!langs.is_empty())
+        .then(|| {
+            ranked
+                .first()
+                .filter(|row| crate::model_catalog::is_recommended(row, &langs))
+                .map(|row| row.id.as_str())
+        })
+        .flatten();
+    for row in ranked {
+        let name = list.model_name(&row.id);
+        let selected = row.id == active_asr;
+        let is_top_recommended = recommended_id == Some(row.id.as_str());
+        let unverified_custom = !row.license_verified && !selected;
+        let multilingual = row.languages.iter().any(|lang| lang == "*");
         let mut facts = Vec::new();
         if multilingual {
             facts.push("Many languages".to_owned());
-        } else if !profile.languages.is_empty() {
-            facts.push(format!("{} languages", profile.languages.len()));
+        } else if row.languages.len() == 1 {
+            facts.push(crate::ui::format::language_name(&row.languages[0]).to_owned());
+        } else if !row.languages.is_empty() {
+            facts.push(format!("{} languages", row.languages.len()));
         }
-        if let Some(model) = list.rows.iter().find(|row| row.id == profile.asr) {
-            facts.push(bytes(model.bytes));
+        if row.bytes > 0 {
+            facts.push(bytes(row.bytes));
         }
-        if let Some(language) = language.filter(|_| !multilingual && !profile.languages.is_empty())
+        if let Some(lang) = langs.first()
+            && crate::model_catalog::language_score(row, lang)
+                == crate::model_catalog::LanguageSupport::Unsupported
         {
-            let base = language.split('-').next().unwrap_or(language);
-            if !profile.languages.iter().any(|listed| {
-                listed.eq_ignore_ascii_case(language) || listed.eq_ignore_ascii_case(base)
-            }) {
-                facts.push(format!(
-                    "doesn't list {}",
-                    crate::ui::format::language_name(language)
-                ));
-            }
+            facts.push(format!(
+                "doesn't list {}",
+                crate::ui::format::language_name(lang)
+            ));
         }
-        let key = profile.id.clone();
+        if unverified_custom {
+            facts.push("Unverified licence · confirm in Settings › Transcription".to_owned());
+        }
+        let key = row.id.clone();
         let mut option = kit::radio_option(
-            format!("profile-{key}"),
+            format!("speech-model-{key}"),
             name.clone(),
-            profile.active,
-            !disabled,
+            selected,
+            !disabled && !unverified_custom,
             cx,
             move |this, _, cx| select(this, key.clone(), cx),
         );
+        if is_top_recommended {
+            option = option.trailing(kit::badge(kit::BadgeTone::Neutral, "Recommended", cx));
+        }
+        let mut a11y_parts = vec![name];
+        if is_top_recommended {
+            a11y_parts.push("Recommended".to_owned());
+        }
         if !facts.is_empty() {
-            let facts = facts.join(" · ");
-            option = option
-                .accessibility_label(format!("{name} · {facts}"))
-                .details(
-                    div()
-                        .text_role(TextRole::Caption)
-                        .text_color(cx.theme().muted_foreground)
-                        .child(facts),
-                );
+            let facts_text = facts.join(" · ");
+            a11y_parts.push(facts_text.clone());
+            option = option.details(
+                div()
+                    .text_role(TextRole::Caption)
+                    .text_color(cx.theme().muted_foreground)
+                    .child(facts_text),
+            );
+        }
+        if a11y_parts.len() > 1 {
+            option = option.accessibility_label(a11y_parts.join(" · "));
         }
         choices = choices.option(option);
     }
@@ -5576,7 +5186,7 @@ mod tests {
                     view.set_page(page, window, cx);
                     if page == SettingsPage::Transcription {
                         view.models.advanced = true;
-                        view.models.list = parse_models_list(&serde_json::json!({
+                        let list = parse_models_list(&serde_json::json!({
                             "models": [{
                                 "id": "synthetic-model-id",
                                 "display_name": "Synthetic model",
@@ -5584,6 +5194,11 @@ mod tests {
                                 "state": "installed"
                             }]
                         }));
+                        view.state
+                            .read(cx)
+                            .model_catalog()
+                            .clone()
+                            .update(cx, |c, cx| c.set_list_for_tests(list, cx));
                     }
                 })
                 .unwrap();
@@ -5679,18 +5294,20 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (_state, window) =
             settings_window(cx, dir.path(), Arc::new(FakeMicCapture::new(16_000)));
-        let named = |cx: &mut TestAppContext, change: &dyn Fn(&mut SettingsView)| {
-            window
-                .update(cx, |this, window, cx| {
-                    change(this);
-                    spoken_log::while_building(|| Render::render(this, window, cx)).1
-                })
-                .unwrap()
-        };
+        let named =
+            |cx: &mut TestAppContext,
+             change: &dyn Fn(&mut SettingsView, &mut Context<SettingsView>)| {
+                window
+                    .update(cx, |this, window, cx| {
+                        change(this, cx);
+                        spoken_log::while_building(|| Render::render(this, window, cx)).1
+                    })
+                    .unwrap()
+            };
 
         // Loaded: titles, headings and values are named; the synthetic CLI's
         // open-at-login answer is unexpected, so that line is an alert.
-        let loaded = named(cx, &|_| {});
+        let loaded = named(cx, &|_, _| {});
         assert_distinct(&loaded, &[]);
         for (id, role, text) in [
             ("settings-title", Role::Heading, "Settings"),
@@ -5747,20 +5364,22 @@ mod tests {
         assert!(folder.starts_with("Library folder: "), "{folder}");
 
         // Waits read as statuses.
-        let waiting = named(cx, &|this| {
+        let waiting = named(cx, &|this, cx| {
             this.mics.loading = true;
             this.mics.devices = None;
-            this.models.loaded = false;
             this.enrollment.loaded = false;
             this.library_switch = LibrarySwitch::Waiting(PathBuf::from("/synthetic/library"));
-            this.models.list = parse_models_list(&serde_json::json!({"models": [
-                {"id": "synthetic-asr", "display_name": "Synthetic speech model", "roles": ["asr"], "license": "MIT",
-                 "license_verified": true, "bytes": 1024, "state": "missing",
-                 "active_for": ["asr"]}
-            ]}));
-            this.models
-                .pulls
-                .insert("synthetic-asr".into(), PullState::Cancelling);
+            let catalog = this.state.read(cx).model_catalog().clone();
+            catalog.update(cx, |c, cx| {
+                c.clear_for_tests(cx);
+                *c.list_mut_for_tests() = parse_models_list(&serde_json::json!({"models": [
+                    {"id": "synthetic-asr", "display_name": "Synthetic speech model", "roles": ["asr"], "license": "MIT",
+                     "license_verified": true, "bytes": 1024, "state": "missing",
+                     "active_for": ["asr"]}
+                ]}));
+                c.pulls_mut_for_tests()
+                    .insert("synthetic-asr".into(), PullState::Cancelling);
+            });
         });
         assert_distinct(&waiting, &[]);
         for (id, text) in [
@@ -5788,22 +5407,24 @@ mod tests {
         );
 
         // Failures read as alerts, each beside its control.
-        let failed = named(cx, &|this| {
+        let failed = named(cx, &|this, cx| {
             this.mics.loading = false;
             this.mics.error = Some("Couldn't list the microphones. Synthetic cause.".into());
             this.mics.result = Some(Err(
                 "Couldn't change the microphone. Synthetic cause.".into()
             ));
-            this.models.loaded = true;
-            this.models.error = Some("Synthetic cause.".into());
-            this.models.doctor = Some(Err("Synthetic cause.".into()));
-            this.models.pulls.insert(
-                "synthetic-asr".into(),
-                PullState::Failed(download_failure(
-                    "Synthetic speech model",
-                    &CliError::answered("io", "/synthetic/private/partial: disk full"),
-                )),
-            );
+            let catalog = this.state.read(cx).model_catalog().clone();
+            catalog.update(cx, |c, cx| {
+                c.set_error_for_tests("Synthetic cause.".into(), cx);
+                *c.doctor_mut_for_tests() = Some(Err("Synthetic cause.".into()));
+                c.pulls_mut_for_tests().insert(
+                    "synthetic-asr".into(),
+                    PullState::Failed(download_failure(
+                        "Synthetic speech model",
+                        &CliError::answered("io", "/synthetic/private/partial: disk full"),
+                    )),
+                );
+            });
             this.enrollment.loaded = true;
             this.enrollment.error =
                 Some("Couldn't check for your voice reading. Synthetic cause.".into());
@@ -5859,9 +5480,12 @@ mod tests {
         }
 
         // Successes are statuses with their words.
-        let done = named(cx, &|this| {
+        let done = named(cx, &|this, cx| {
             this.mics.result = Some(Ok("Recording with the system default microphone.".into()));
-            this.models.doctor = Some(Ok(serde_json::json!({"ok": true, "models": []})));
+            let catalog = this.state.read(cx).model_catalog().clone();
+            catalog.update(cx, |c, _| {
+                *c.doctor_mut_for_tests() = Some(Ok(serde_json::json!({"ok": true, "models": []})));
+            });
             this.setting_notices.insert(
                 "retention",
                 Notice {
@@ -5967,11 +5591,16 @@ mod tests {
         });
         window.update(&mut visual, |view, window, cx| {
             view.set_page(SettingsPage::Transcription, window, cx);
-            view.models.list = parse_models_list(&serde_json::json!({
+            let list = parse_models_list(&serde_json::json!({
                 "profile_models": ["acorn"],
                 "profiles": [{"id": "example", "asr": "acorn", "languages": ["*"], "active": true}],
                 "models": [{"id": "acorn", "display_name": "Acorn", "roles": ["asr"], "state": "missing"}]
             }));
+            view.state
+                .read(cx)
+                .model_catalog()
+                .clone()
+                .update(cx, |c, cx| c.set_list_for_tests(list, cx));
         }).unwrap();
         visual.update(|window, cx| {
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
@@ -5992,9 +5621,12 @@ mod tests {
         });
         window
             .update(&mut visual, |view, _, cx| {
-                view.models.loaded = true;
-                view.models.error = None;
-                view.models.list.rows[0].state = "installed".into();
+                let catalog = view.state.read(cx).model_catalog().clone();
+                catalog.update(cx, |c, cx| {
+                    let mut list = c.list().clone();
+                    list.rows[0].state = "installed".into();
+                    c.set_list_for_tests(list, cx);
+                });
                 cx.notify();
             })
             .unwrap();
@@ -6007,8 +5639,17 @@ mod tests {
         });
         window
             .update(&mut visual, |view, _, cx| {
-                view.models.batch_status =
-                    Some((StatusKind::Done, "All models in use are downloaded.".into()));
+                let fp = view
+                    .state
+                    .read(cx)
+                    .config()
+                    .profile
+                    .speech_profile_fingerprint();
+                view.models.batch_status = Some((
+                    fp,
+                    StatusKind::Done,
+                    "All models in use are downloaded.".into(),
+                ));
                 cx.notify();
             })
             .unwrap();
@@ -6151,7 +5792,7 @@ mod tests {
             view.set_page(SettingsPage::Transcription, window, cx);
             view.models.advanced = true;
             view.models.details = Some("model-asr-clover".into());
-            view.models.list = parse_models_list(&serde_json::json!({"models": [
+            let list = parse_models_list(&serde_json::json!({"models": [
                 {"id": "acorn", "display_name": "Acorn", "roles": ["asr", "live"], "state": "installed",
                  "active_for": ["live"], "license_verified": true},
                 {"id": "clover", "display_name": "Clover Voice", "roles": ["asr"], "state": "installed",
@@ -6163,7 +5804,12 @@ mod tests {
                 {"id": "fir", "display_name": "Fir", "roles": ["asr"], "state": "missing",
                  "license_verified": true}
             ]}));
-            view.models.pulls.insert("fir".into(), PullState::Running(Some(42)));
+            let catalog = view.state.read(cx).model_catalog().clone();
+            catalog.update(cx, |c, cx| {
+                c.set_list_for_tests(list, cx);
+                c.pulls_mut_for_tests()
+                    .insert("fir".into(), PullState::Running(Some(42)));
+            });
         }).unwrap();
         let scroll = window
             .update(&mut visual, |view, _, _| view.page_scroll.clone())
@@ -6229,10 +5875,15 @@ mod tests {
         window.update(cx, |this, window, cx| {
             this.set_page(SettingsPage::Transcription, window, cx);
             this.models.advanced = true;
-            this.models.list = parse_models_list(&serde_json::json!({"models":[
+            let list = parse_models_list(&serde_json::json!({"models":[
                 {"id":"acorn", "display_name":"Acorn", "roles":["asr"], "state":"missing", "bytes":3456789}
             ]}));
-            this.models.pulls.insert("acorn".into(), PullState::Running(Some(42)));
+            let catalog = this.state.read(cx).model_catalog().clone();
+            catalog.update(cx, |c, cx| {
+                c.set_list_for_tests(list, cx);
+                c.pulls_mut_for_tests()
+                    .insert("acorn".into(), PullState::Running(Some(42)));
+            });
         }).unwrap();
         cx.update_window(window.into(), |_, window, cx| {
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
@@ -6271,10 +5922,15 @@ mod tests {
             settings_window_with(cx, dir.path(), Arc::new(FakeMicCapture::new(16_000)), cli);
         let act = |cx: &mut TestAppContext| {
             window.update(cx, |this, window, cx| {
-            this.models.list = parse_models_list(&serde_json::json!({"models": [
+            let list = parse_models_list(&serde_json::json!({"models": [
                 {"id": "acorn", "display_name": "Acorn", "roles": ["asr"], "state": "missing", "license_verified":true},
                 {"id": "clover", "display_name": "Clover", "active_for":["asr"]}
             ]}));
+            this.state
+                .read(cx)
+                .model_catalog()
+                .clone()
+                .update(cx, |c, cx| c.set_list_for_tests(list, cx));
             this.request_model("acorn".into(), Some("asr".into()), false, cx.focus_handle(), window, cx);
         }).unwrap()
         };
@@ -6286,11 +5942,12 @@ mod tests {
                 .contains("models use asr acorn")
         );
         window
-            .update(cx, |this, _, _| {
-                assert_eq!(this.models.pulls.get("acorn"), Some(&PullState::Cancelled));
+            .update(cx, |this, _, cx| {
+                let catalog = this.state.read(cx).model_catalog().read(cx);
+                assert_eq!(catalog.pulls().get("acorn"), Some(&PullState::Cancelled));
                 assert_eq!(
-                    this.models
-                        .outcomes
+                    catalog
+                        .outcomes()
                         .get(&("asr".into(), "acorn".into()))
                         .unwrap()
                         .1,
@@ -6307,16 +5964,22 @@ mod tests {
                 < lines.rfind("models use asr acorn").unwrap()
         );
         window
-            .update(cx, |this, _, _| {
-                assert_eq!(this.models.pulls.get("acorn"), Some(&PullState::Done))
+            .update(cx, |this, _, cx| {
+                let catalog = this.state.read(cx).model_catalog().read(cx);
+                assert_eq!(catalog.pulls().get("acorn"), Some(&PullState::Done))
             })
             .unwrap();
 
         std::fs::write(&log, "").unwrap();
         window.update(cx, |this, window, cx| {
-            this.models.list = parse_models_list(&serde_json::json!({"models": [
+            let list = parse_models_list(&serde_json::json!({"models": [
                 {"id": "acorn", "state": "installed", "roles": ["asr"], "license_verified": true}
             ]}));
+            this.state
+                .read(cx)
+                .model_catalog()
+                .clone()
+                .update(cx, |c, cx| c.set_list_for_tests(list, cx));
             this.request_model("acorn".into(), Some("asr".into()), false, cx.focus_handle(), window, cx);
         }).unwrap();
         cx.run_until_parked();
@@ -6361,10 +6024,11 @@ mod tests {
             calls.find("models pull acorn").unwrap() < calls.find("models pull beech").unwrap()
         );
         assert!(!calls.contains("models pull clover"));
-        view.read_with(vcx, |this, _| {
-            assert_eq!(this.models.pulls["acorn"], PullState::Done);
-            assert!(matches!(&this.models.pulls["beech"], PullState::Failed(_)));
-            let (kind, words) = this.models.batch_status.as_ref().unwrap();
+        view.read_with(vcx, |this, cx| {
+            let catalog = this.state.read(cx).model_catalog().read(cx);
+            assert_eq!(catalog.pulls()["acorn"], PullState::Done);
+            assert!(matches!(&catalog.pulls()["beech"], PullState::Failed(_)));
+            let (_, kind, words) = this.models.batch_status.as_ref().unwrap();
             assert_eq!(*kind, StatusKind::Failed);
             assert!(words.contains("Models already downloaded are kept."));
         });
@@ -6402,7 +6066,12 @@ mod tests {
             view.update(cx, |this, cx| {
                 this.set_page(SettingsPage::Transcription, window, cx);
                 this.models.advanced = true;
-                this.models.list = parse_models_list(&serde_json::from_str(listing).unwrap());
+                let list = parse_models_list(&serde_json::from_str(listing).unwrap());
+                this.state
+                    .read(cx)
+                    .model_catalog()
+                    .clone()
+                    .update(cx, |c, cx| c.set_list_for_tests(list, cx));
             })
         });
         vcx.run_until_parked();
@@ -6739,10 +6408,13 @@ mod tests {
         let (_, settings) = settings_window(cx, dir.path(), Arc::new(FakeMicCapture::new(16_000)));
         settings
             .update(cx, |this, _, cx| {
-                this.models.outcomes.insert(
-                    ("text_embedding".into(), "bge-m3".into()),
-                    outcome(Ok("BGE-M3 is now used for search.".into())),
-                );
+                let catalog = this.state.read(cx).model_catalog().clone();
+                catalog.update(cx, |c, _| {
+                    c.outcomes_mut_for_tests().insert(
+                        ("text_embedding".into(), "bge-m3".into()),
+                        outcome(Ok("BGE-M3 is now used for search.".into())),
+                    );
+                });
                 this.use_model(
                     "text_embedding".into(),
                     "synthetic-server".into(),
@@ -6751,9 +6423,9 @@ mod tests {
                     cx,
                 );
                 assert!(
-                    !this
-                        .models
-                        .outcomes
+                    !catalog
+                        .read(cx)
+                        .outcomes()
                         .keys()
                         .any(|(role, _)| role == "text_embedding")
                 );
@@ -6781,24 +6453,29 @@ mod tests {
             .update(cx, |_, window, _| window.activate_window())
             .unwrap();
         cx.run_until_parked();
-        let generation = settings
+        let (generation, doctor_gen) = settings
             .update(cx, |this, window, cx| {
                 this.set_page(SettingsPage::Transcription, window, cx);
-                this.models.doctor_running = true;
+                let catalog = this.state.read(cx).model_catalog().clone();
+                catalog.update(cx, |c, cx| c.set_doctor_running_for_tests(true, cx));
                 window.activate_window();
-                this.models.generation
+                let c = catalog.read(cx);
+                (c.generation_for_tests(), c.doctor_generation_for_tests())
             })
             .unwrap();
         cx.run_until_parked();
         settings
             .update(cx, |this, window, cx| {
                 assert!(window.is_window_active());
-                assert_eq!(this.models.generation, generation);
-                this.finish_model_check(generation, Ok(serde_json::json!({"ok": true})), cx);
+                let catalog = this.state.read(cx).model_catalog().clone();
+                assert_eq!(catalog.read(cx).generation_for_tests(), generation);
+                catalog.update(cx, |c, cx| {
+                    c.finish_doctor(doctor_gen, Ok(serde_json::json!({"ok": true})), cx);
+                });
                 assert!(
-                    this.models
-                        .doctor
-                        .as_ref()
+                    catalog
+                        .read(cx)
+                        .doctor()
                         .is_some_and(|result| result.is_ok())
                 );
             })
@@ -6811,14 +6488,19 @@ mod tests {
         let (_, window) = settings_window(cx, dir.path(), Arc::new(FakeMicCapture::new(16_000)));
         window
             .update(cx, |this, _, cx| {
-                let generation = this.models.generation;
-                this.models.doctor_running = true;
-                this.models.doctor = Some(Ok(serde_json::json!({"ok": true})));
-                this.load_models(cx);
-                assert!(this.models.doctor.is_none());
-                this.finish_model_check(generation, Ok(serde_json::json!({"ok": true})), cx);
-                assert!(this.models.doctor.is_none());
-                assert!(!this.models.doctor_running);
+                let catalog = this.state.read(cx).model_catalog().clone();
+                let doctor_gen = catalog.update(cx, |c, cx| {
+                    c.set_doctor_running_for_tests(true, cx);
+                    *c.doctor_mut_for_tests() = Some(Ok(serde_json::json!({"ok": true})));
+                    c.doctor_generation_for_tests()
+                });
+                catalog.update(cx, |c, cx| c.invalidate_doctor(cx));
+                assert!(catalog.read(cx).doctor().is_none());
+                catalog.update(cx, |c, cx| {
+                    c.finish_doctor(doctor_gen, Ok(serde_json::json!({"ok": true})), cx);
+                });
+                assert!(catalog.read(cx).doctor().is_none());
+                assert!(!catalog.read(cx).doctor_running());
             })
             .unwrap();
     }
@@ -6832,10 +6514,15 @@ mod tests {
             view.update(cx, |this, cx| {
                 this.set_page(SettingsPage::Transcription, window, cx);
                 this.models.advanced = true;
-                this.models.list = parse_models_list(&serde_json::json!({"models": [
+                let list = parse_models_list(&serde_json::json!({"models": [
                     {"id":"acorn", "display_name":"Acorn", "roles":["asr"], "state":"missing",
                      "license":"Unknown licence", "license_verified": false}
                 ]}));
+                this.state
+                    .read(cx)
+                    .model_catalog()
+                    .clone()
+                    .update(cx, |c, cx| c.set_list_for_tests(list, cx));
                 this.request_model(
                     "acorn".into(),
                     Some("asr".into()),
@@ -7978,19 +7665,25 @@ mod tests {
                 this.pull("synthetic-model".into(), false, cx);
                 this.cancel_pull("synthetic-model", cx);
                 assert_eq!(
-                    this.models.pulls.get("synthetic-model"),
+                    this.state
+                        .read(cx)
+                        .model_catalog()
+                        .read(cx)
+                        .pulls()
+                        .get("synthetic-model"),
                     Some(&PullState::Cancelling)
                 );
             })
             .unwrap();
         cx.run_until_parked();
         window
-            .update(cx, |this, _, _| {
+            .update(cx, |this, _, cx| {
+                let catalog = this.state.read(cx).model_catalog().read(cx);
                 assert_eq!(
-                    this.models.pulls.get("synthetic-model"),
+                    catalog.pulls().get("synthetic-model"),
                     Some(&PullState::Cancelled)
                 );
-                assert!(this.models.pull_cancels.is_empty());
+                assert!(catalog.pull_cancels_empty_for_tests());
             })
             .unwrap();
     }
@@ -11024,5 +10717,274 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
         let raw = Config::load(&data).unwrap();
         assert_eq!(raw.appearance.reading_size, ReadingSize::Large);
         assert_eq!(raw.profile.speaker_embedding, "nemo-titanet-small");
+    }
+
+    #[gpui::test]
+    fn batch_confirmation_error_releases_batch_and_batch_owner_for_both_windows(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let list_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count_c = Arc::clone(&list_count);
+        let cli = TestCli::fake(move |req, _| {
+            let full = req.full_joined();
+            if full.contains("models list") {
+                let n = count_c.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 1 {
+                    return Ok(serde_json::json!({
+                        "profile_models": ["acorn"],
+                        "models": [{"id": "acorn", "display_name": "Acorn", "roles": ["asr"], "state": "missing", "license_verified": true}]
+                    }));
+                }
+                return Err(CliError::answered("io", "registry temporarily unreadable"));
+            }
+            Ok(serde_json::json!({"installed": "acorn"}))
+        });
+        let (state, view, vcx) = settings_root_window_with(cx, dir.path(), Config::default(), cli);
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.set_page(SettingsPage::Transcription, window, cx);
+                this.start_batch_download(window, cx);
+            });
+        });
+        vcx.run_until_parked();
+
+        // Failed confirmation refresh must clear batch AND batch_owner so both windows are unblocked.
+        view.read_with(vcx, |this, cx| {
+            assert!(
+                this.models.batch.is_none(),
+                "batch must clear on confirmation error"
+            );
+            assert!(
+                !state.read(cx).model_catalog().read(cx).batch_active(),
+                "batch_owner must clear on confirmation error"
+            );
+            assert!(
+                !this.model_actions_busy(cx),
+                "settings must be actionable after failed confirmation"
+            );
+            let (_, kind, words) = this.models.batch_status.as_ref().unwrap();
+            assert_eq!(*kind, StatusKind::Failed);
+            assert!(!words.is_empty(), "failure status must carry user text");
+        });
+    }
+
+    #[gpui::test]
+    fn batch_confirmation_fingerprint_mismatch_without_watcher_releases_batch_and_reloads_config(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let data_for_cli = resolve_paths(&FakePaths::new(dir.path())).unwrap().data_dir;
+        std::fs::create_dir_all(&data_for_cli).unwrap();
+        let mut initial_cfg = Config::default();
+        initial_cfg.profile.asr = "parakeet-tdt-0.6b-v3".into();
+        initial_cfg.save(&data_for_cli).unwrap();
+        let fp_a = initial_cfg.profile.speech_profile_fingerprint();
+
+        let mut external_cfg = initial_cfg.clone();
+        external_cfg.profile.asr = "whisper-small".into();
+        let fp_b = external_cfg.profile.speech_profile_fingerprint();
+        assert_ne!(fp_a, fp_b);
+
+        let list_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count_c = Arc::clone(&list_count);
+        let data_c = data_for_cli.clone();
+        let fp_a_c = fp_a.clone();
+        let fp_b_c = fp_b.clone();
+        let cli = TestCli::fake(move |req, _| {
+            let full = req.full_joined();
+            if full.contains("models list") {
+                let n = count_c.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 1 {
+                    return Ok(serde_json::json!({
+                        "active_speech_profile": { "speech_profile_fingerprint": fp_a_c },
+                        "profile_models": ["parakeet-tdt-0.6b-v3"],
+                        "models": [{"id": "parakeet-tdt-0.6b-v3", "display_name": "Parakeet", "roles": ["asr"], "state": "missing", "license_verified": true}]
+                    }));
+                }
+                // Simulate external CLI switch A -> B (no watcher) before post-pull confirmation returns.
+                let mut switched = Config::load(&data_c).unwrap();
+                switched.profile.asr = "whisper-small".into();
+                switched.save(&data_c).unwrap();
+                return Ok(serde_json::json!({
+                    "active_speech_profile": { "speech_profile_fingerprint": fp_b_c },
+                    "profile_models": ["whisper-small"],
+                    "models": [
+                        {"id": "parakeet-tdt-0.6b-v3", "display_name": "Parakeet", "roles": ["asr"], "state": "installed", "license_verified": true},
+                        {"id": "whisper-small", "display_name": "Whisper Small", "roles": ["asr"], "state": "missing", "license_verified": true}
+                    ]
+                }));
+            }
+            Ok(serde_json::json!({"installed": "parakeet-tdt-0.6b-v3"}))
+        });
+
+        let (state, view, vcx) = settings_root_window_with(cx, dir.path(), initial_cfg, cli);
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.set_page(SettingsPage::Transcription, window, cx);
+                this.start_batch_download(window, cx);
+            });
+        });
+        vcx.run_until_parked();
+
+        // Confirmation saw fp_b != fp_a: batch + batch_owner released, completion suppressed,
+        // and serialized config reload brought AppState up to whisper-small without window activation.
+        view.read_with(vcx, |this, cx| {
+            assert!(this.models.batch.is_none());
+            assert!(!state.read(cx).model_catalog().read(cx).batch_active());
+            assert!(
+                !matches!(this.models.batch_status, Some((_, StatusKind::Done, _))),
+                "mismatched confirmation must suppress Done"
+            );
+            assert_eq!(state.read(cx).config().profile.asr, "whisper-small");
+        });
+    }
+
+    #[gpui::test]
+    fn done_batch_status_is_suppressed_on_catalog_error_and_cleared_on_newly_missing_dependency(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, view, vcx) =
+            settings_root_window_with(cx, dir.path(), Config::default(), synthetic_cli(dir.path()));
+        vcx.run_until_parked();
+        let fp = state.read_with(vcx, |s, _| s.config().profile.speech_profile_fingerprint());
+
+        // Start in confirmed Done state.
+        vcx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.set_page(SettingsPage::Transcription, window, cx);
+                let list = parse_models_list(&serde_json::json!({
+                    "active_speech_profile": { "speech_profile_fingerprint": fp },
+                    "profile_models": ["acorn"],
+                    "models": [{"id": "acorn", "display_name": "Acorn", "roles": ["asr"], "state": "installed", "license_verified": true}]
+                }));
+                state
+                    .read(cx)
+                    .model_catalog()
+                    .clone()
+                    .update(cx, |c, cx| c.set_list_for_tests(list, cx));
+                this.models.batch_status = Some((
+                    fp.clone(),
+                    StatusKind::Done,
+                    "All models in use are downloaded.".into(),
+                ));
+                cx.notify();
+            });
+        });
+
+        // Catalog error arrives: must render catalog error and NEVER simultaneously render Done.
+        state.update(vcx, |s, cx| {
+            s.model_catalog().update(cx, |c, cx| {
+                c.set_error_for_tests("disk read failed".into(), cx)
+            });
+        });
+        vcx.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            tree.find("speech-model-list-error");
+            assert!(tree.all("transcription-download-result").is_empty());
+            assert!(tree.all("transcription-models-ready").is_empty());
+        });
+
+        // Recovery with same fingerprint but newly missing live_model dependency clears stale Done.
+        let missing_live = parse_models_list(&serde_json::json!({
+            "active_speech_profile": { "speech_profile_fingerprint": fp },
+            "profile_models": ["acorn", "acorn-live"],
+            "models": [
+                {"id": "acorn", "display_name": "Acorn", "roles": ["asr"], "state": "installed", "license_verified": true},
+                {"id": "acorn-live", "display_name": "Acorn Live", "roles": ["live"], "state": "missing", "license_verified": true}
+            ]
+        }));
+        state.update(vcx, |s, cx| {
+            s.model_catalog()
+                .update(cx, |c, cx| c.set_list_for_tests(missing_live, cx));
+        });
+        vcx.run_until_parked();
+        view.read_with(vcx, |this, _| {
+            assert!(
+                this.models.batch_status.is_none(),
+                "stale Done must clear when required live_model becomes missing"
+            );
+        });
+        vcx.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            tree.find("transcription-download-all");
+            assert!(tree.all("transcription-download-result").is_empty());
+            assert!(tree.all("transcription-models-ready").is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn pull_survives_closing_settings_and_deduplicates_picker_progress(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let gate = Arc::new(std::sync::Mutex::new(Some(release_rx)));
+        let gate_c = Arc::clone(&gate);
+        let cli = TestCli::fake(move |req, _| {
+            let full = req.full_joined();
+            if full.contains("models pull")
+                && let Some(rx) = gate_c.lock().unwrap().take()
+            {
+                let _ = rx.recv();
+            }
+            Ok(serde_json::json!({
+                "models": [
+                    {"id": "acorn-asr", "display_name": "Acorn ASR", "roles": ["asr"], "state": "missing", "license_verified": true},
+                    {"id": "acorn-vad", "display_name": "Acorn VAD", "roles": ["vad"], "state": "missing", "license_verified": true}
+                ],
+                "profile_models": ["acorn-asr", "acorn-vad"]
+            }))
+        });
+        let (state, view, vcx) = settings_root_window_with(cx, dir.path(), Config::default(), cli);
+        vcx.run_until_parked();
+
+        // Start "Download and use" on ASR: render_model_switch("asr") shows progress, NOT speech_model_status.
+        vcx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.set_page(SettingsPage::Transcription, window, cx);
+                this.request_model(
+                    "acorn-asr".into(),
+                    Some("asr".into()),
+                    false,
+                    cx.focus_handle(),
+                    window,
+                    cx,
+                );
+            });
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            tree.find("asr-model-switching");
+            assert!(
+                tree.all("transcription-download-progress").is_empty(),
+                "ASR picker pull must not duplicate progress in render_speech_model_status"
+            );
+        });
+
+        // Close Settings window while pull is in flight: catalog keeps pull alive!
+        vcx.update(|window, _| window.remove_window());
+        assert!(state.read_with(vcx, |s, cx| {
+            s.model_catalog().read(cx).any_pull_in_progress()
+        }));
+
+        // Reopen Settings on the same AppState and cancel through the catalog.
+        let deps = SetupDeps {
+            mic: Arc::new(FakeMicCapture::new(16_000)),
+            system: Arc::new(broscribe_platform::fakes::FakeSystemInfo::default()),
+        };
+        let reopened =
+            cx.add_window(|window, cx| SettingsView::new(state.clone(), deps, window, cx));
+        reopened
+            .update(cx, |this, window, cx| {
+                this.set_page(SettingsPage::Transcription, window, cx);
+                assert!(this.model_actions_busy(cx));
+                this.cancel_pull("acorn-asr", cx);
+            })
+            .unwrap();
+        release_tx.send(()).unwrap();
+        cx.run_until_parked();
+        assert!(!state.read_with(cx, |s, cx| {
+            s.model_catalog().read(cx).any_pull_in_progress()
+        }));
     }
 }

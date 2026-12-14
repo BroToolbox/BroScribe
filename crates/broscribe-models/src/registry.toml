@@ -348,14 +348,16 @@ archive = true
 path_in_archive_root = "sherpa-onnx-moonshine-base-en-int8"
 
 # ---------------------------------------------------------------------------
-# Profiles (design §4.1 step 3, §8.3): the speech models the setup assistant and
-# `setup --profile` offer. Choosing one sets these four roles; the text-embedding
-# model and LLM providers stay as the user set them. `description` names the
-# speech model; the languages shown come from that model's `languages`. The shipped
-# profiles keep the same speaker-embedding model, so switching never re-embeds
-# the library. `default` matches the built-in config defaults. The live preview
-# model follows the ASR model (itself when it has the `live` role, else its
-# `live_model`) and is installed with the profile.
+# Profiles (design §4.1, §8.3): named presets offered by `setup --profile` and
+# `reprocess --profile` (the desktop setup assistant picks individual ASR models
+# directly via `models use asr <id>`). Choosing a profile sets these four roles;
+# the text-embedding model and LLM providers stay as the user set them.
+# `description` names the speech model; the languages shown come from that
+# model's `languages`. The shipped profiles keep the same speaker-embedding
+# model, so switching never re-embeds the library. `default` matches the
+# built-in config defaults. The live preview model follows the ASR model (itself
+# when it has the `live` role, else its `live_model`) and is installed with the
+# profile.
 
 [[profile]]
 id = "default"

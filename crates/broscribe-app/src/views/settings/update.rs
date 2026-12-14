@@ -1073,15 +1073,16 @@ pub fn start_automatic_checks(state: &Entity<AppState>, cx: &mut App) -> Task<()
             else {
                 return;
             };
-            let Ok((data_dir, cli)) = state.read_with(cx, |state, _| {
-                (state.paths().data_dir.clone(), state.cli().clone())
+            let Ok((cli, updates_before)) = state.read_with(cx, |state, _| {
+                (state.cli().clone(), state.config().updates.clone())
             }) else {
                 return;
             };
-            let config = cx
-                .background_executor()
-                .spawn(async move { Config::load_effective(&data_dir).map(|(config, _)| config) })
-                .await;
+            let Ok(reload_task) = state.update(cx, |state, cx| state.reload_config_checked(cx))
+            else {
+                return;
+            };
+            let config = reload_task.await;
             let Ok((operation_running, retry_status)) = view.read_with(cx, |view, _| {
                 (
                     view.operation_running(),
@@ -1094,14 +1095,20 @@ pub fn start_automatic_checks(state: &Entity<AppState>, cx: &mut App) -> Task<()
                 return;
             };
             // A read superseded by a Settings change cannot drive the check
-            // or refresh the pane. The app's revision guard is independent.
-            if operation_running
-                || !notices
-                    .read_with(cx, |notices, _| {
-                        notices.check_sequence == sequence_before_load
-                    })
-                    .unwrap_or(false)
-            {
+            // or refresh the pane. A sequence bump caused solely by this reload
+            // applying changed update preferences to AppState is not superseding.
+            let seq_changed = !notices
+                .read_with(cx, |notices, _| {
+                    notices.check_sequence == sequence_before_load
+                })
+                .unwrap_or(false);
+            let applied_our_reload = config.as_ref().is_ok_and(|cfg| {
+                cfg.updates != updates_before
+                    && state
+                        .read_with(cx, |s, _| s.config().updates == cfg.updates)
+                        .unwrap_or(false)
+            });
+            if operation_running || (seq_changed && !applied_our_reload) {
                 continue;
             }
             let Ok(attempt) = state.update(cx, |state, cx| {
@@ -1123,9 +1130,6 @@ pub fn start_automatic_checks(state: &Entity<AppState>, cx: &mut App) -> Task<()
                     first_poll = false;
                     due.then(|| (notices.begin_check(now, cx), now))
                 });
-                if let Ok(config) = &config {
-                    state.set_config(config.clone(), cx);
-                }
                 attempt.ok().flatten()
             }) else {
                 return;
@@ -1163,11 +1167,8 @@ pub fn start_automatic_checks(state: &Entity<AppState>, cx: &mut App) -> Task<()
                         .await
                 }
                 Err(error) => {
-                    tracing::warn!(
-                        code = error.code(),
-                        "reading the config for an update check"
-                    );
-                    AutoCheck::Failed(CliError::from_core(&error))
+                    tracing::warn!(code = error.code, "reading the config for an update check");
+                    AutoCheck::Failed(error.into_cli_error())
                 }
             };
             if view
@@ -1489,14 +1490,6 @@ impl UpdateView {
         self.notices.update(cx, |notices, cx| {
             notices.set_preferences(&config.updates, cx)
         });
-        if let Some(state) = self.state.as_ref().and_then(WeakEntity::upgrade) {
-            state.update(cx, |state, cx| {
-                let current = state.config();
-                if config.revision() > current.revision() || config.updates != current.updates {
-                    state.set_config(config, cx);
-                }
-            });
-        }
     }
 
     // Publish only after a read of the local updater. The phase and any
@@ -1504,7 +1497,7 @@ impl UpdateView {
     fn apply_local_status(
         &mut self,
         started: Instant,
-        config: broscribe_core::Result<Config>,
+        config: std::result::Result<Config, crate::state::ConfigReloadError>,
         status: Result<UpdateSnapshot, CliError>,
         mut check: Option<CompletedCheck>,
         cx: &mut Context<Self>,
@@ -1520,7 +1513,7 @@ impl UpdateView {
         match config {
             Ok(config) => self.apply_config(config, cx),
             Err(error) => {
-                tracing::warn!(code = error.code(), "reloading update settings");
+                tracing::warn!(code = error.code, "reloading update settings");
                 if matches!(&status, Ok(snapshot) if snapshot.state == UpdateState::Off) {
                     self.notices.update(cx, |notices, cx| {
                         notices.set_preferences(
@@ -1662,27 +1655,38 @@ impl UpdateView {
 
     fn read_notice_status(&self, check: Option<CompletedCheck>, cx: &mut Context<Self>) {
         let cli = self.cli.clone();
+        let data_dir = cli.admission().data_dir().to_path_buf();
+        let state = self.state.clone();
         let generation = self.generation;
         let started = Instant::now();
-        let task = cx.background_executor().spawn(async move {
-            let status = cli
-                .run_blocking(&Step::Status.args(), ChildKind::Command)
-                .map(|value| parse_status(&value));
-            (
-                Config::load_effective(cli.admission().data_dir()).map(|(config, _)| config),
-                status,
-            )
+        let status_task = cx.background_executor().spawn(async move {
+            cli.run_blocking(&Step::Status.args(), ChildKind::Command)
+                .map(|value| parse_status(&value))
         });
         cx.spawn(async move |this, cx| {
-            let (config, status) = task.await;
+            let status = status_task.await;
+            let config = if let Some(Ok(task)) = state
+                .as_ref()
+                .map(|state| state.update(cx, |state, cx| state.reload_config_checked(cx)))
+            {
+                task.await
+            } else {
+                cx.background_executor()
+                    .spawn(async move {
+                        Config::load_effective(&data_dir)
+                            .map(|(config, _)| config)
+                            .map_err(|error| crate::state::ConfigReloadError::from_core(&error))
+                    })
+                    .await
+            };
             this.update(cx, |this, cx| {
-                if this.operation_running()
-                    || check
-                        .as_ref()
-                        .is_some_and(|check| check.sequence != this.notices.read(cx).check_sequence)
-                {
+                if this.operation_running() {
                     return;
                 }
+                let stale_check = check
+                    .as_ref()
+                    .is_some_and(|check| check.sequence != this.notices.read(cx).check_sequence);
+                let check = if stale_check { None } else { check };
                 if this.generation != generation || started < this.status_valid_since {
                     if check.is_some() {
                         this.read_notice_status(check, cx);
@@ -1736,17 +1740,28 @@ impl UpdateView {
         self.reading = Arc::default();
         let reading = Arc::clone(&self.reading);
         let cli = self.cli.clone();
-        let task = cx.background_executor().spawn(async move {
-            let status = cli
-                .run_blocking_cancellable(&Step::Status.args(), ChildKind::Command, reading)
-                .map(|value| parse_status(&value));
-            (
-                Config::load_effective(cli.admission().data_dir()).map(|(config, _)| config),
-                status,
-            )
+        let data_dir = cli.admission().data_dir().to_path_buf();
+        let state = self.state.clone();
+        let status_task = cx.background_executor().spawn(async move {
+            cli.run_blocking_cancellable(&Step::Status.args(), ChildKind::Command, reading)
+                .map(|value| parse_status(&value))
         });
         self._task = Some(cx.spawn(async move |this, cx| {
-            let (config, status) = task.await;
+            let status = status_task.await;
+            let config = if let Some(Ok(task)) = state
+                .as_ref()
+                .map(|state| state.update(cx, |state, cx| state.reload_config_checked(cx)))
+            {
+                task.await
+            } else {
+                cx.background_executor()
+                    .spawn(async move {
+                        Config::load_effective(&data_dir)
+                            .map(|(config, _)| config)
+                            .map_err(|error| crate::state::ConfigReloadError::from_core(&error))
+                    })
+                    .await
+            };
             this.update(cx, |this, cx| {
                 if this.generation != generation {
                     return;
@@ -2029,12 +2044,22 @@ impl UpdateView {
         self.cancel = Arc::default();
         let cancel = Arc::clone(&self.cancel);
         let cli = self.cli.clone();
-        let load = cli.spawn(cx.background_executor(), {
-            let admission = cli.admission();
-            async move { Config::load_effective(admission.data_dir()).map(|(config, _)| config) }
-        });
+        let state = self.state.clone();
+        let data_dir = cli.admission().data_dir().to_path_buf();
         self._task = Some(cx.spawn(async move |this, cx| {
-            let config = load.await;
+            let config = if let Some(Ok(task)) = state
+                .as_ref()
+                .map(|state| state.update(cx, |state, cx| state.reload_config_checked(cx)))
+            {
+                task.await
+            } else {
+                cli.spawn(cx.background_executor(), async move {
+                    Config::load_effective(&data_dir)
+                        .map(|(config, _)| config)
+                        .map_err(|error| crate::state::ConfigReloadError::from_core(&error))
+                })
+                .await
+            };
             let Ok(Some((at, sequence, scope))) = this.update(cx, |this, cx| {
                 let scope = (|| {
                     if cancel.load(Ordering::SeqCst) {
@@ -2043,7 +2068,7 @@ impl UpdateView {
                     if this.recording(cx) {
                         return Err(CliError::new("recording_active", ""));
                     }
-                    let config = config.map_err(|error| CliError::from_core(&error))?;
+                    let config = config.map_err(crate::state::ConfigReloadError::into_cli_error)?;
                     let scope = UpdateConfig::from_settings(&config.updates)
                         .map(|config| config.feed_scope())
                         .map_err(|error| CliError::from_core(&error));

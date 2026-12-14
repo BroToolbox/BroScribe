@@ -35,11 +35,11 @@ impl SetupAssistant {
             .into_any_element()
     }
 
-    fn audio_check_action(&self) -> StepAction {
+    fn audio_check_action(&self, cx: &App) -> StepAction {
         let disabled = if self.helper != Some(Ok(HelperRoute::Running)) {
             Some("The audio check needs BroScribe Agent. Install it in Recording access.")
         } else {
-            (self.audio_checking || self.busy)
+            (self.audio_checking || self.model_action_busy(cx))
                 .then_some("The current setup action is still running.")
         };
         StepAction {
@@ -54,9 +54,9 @@ impl SetupAssistant {
         }
     }
 
-    pub(super) fn audio_step_action(&self) -> Option<StepAction> {
+    pub(super) fn audio_step_action(&self, cx: &App) -> Option<StepAction> {
         (self.audio_checking || !matches!(self.audio_check, Some(Ok(_))))
-            .then(|| self.audio_check_action())
+            .then(|| self.audio_check_action(cx))
     }
 
     pub(in crate::views::setup) fn render_audio_check(
@@ -90,7 +90,7 @@ impl SetupAssistant {
                 )))
             })
             .when(matches!(self.audio_check, Some(Ok(_))) && !checking, |el| {
-                el.child(self.audio_check_action().button(false, cx))
+                el.child(self.audio_check_action(cx).button(false, cx))
             });
         if checking {
             el = el
@@ -302,16 +302,20 @@ impl SetupAssistant {
     /// Optional local OCR model download on Linux X11 inside Setup → Meeting apps.
     fn render_linux_ocr_setup(&self, cx: &mut Context<Self>) -> Div {
         use broscribe_platform::visual::{LINUX_OCR_MODEL_BYTES, LINUX_OCR_MODEL_ID};
-        let row = self
-            .models
-            .as_ref()
-            .and_then(|res| res.as_ref().ok())
-            .and_then(|list| list.rows.iter().find(|r| r.id == LINUX_OCR_MODEL_ID));
+        let state = self.state.read(cx);
+        let catalog = state.model_catalog().read(cx);
+        let downloads = state.model_downloads().read(cx);
+        let row = catalog
+            .list()
+            .rows
+            .iter()
+            .find(|r| r.id == LINUX_OCR_MODEL_ID);
         let installed = row.is_some_and(ModelRow::installed);
         let size = row.map_or(LINUX_OCR_MODEL_BYTES, |r| r.bytes);
         let bytes = crate::ui::format::bytes(size);
         let x11_available = broscribe_platform_native::NativePlatform::window_titles_available();
-        let running = self.download(cx).read(cx).running();
+        let running = downloads.running();
+        let ocr_running = downloads.is_linux_ocr() && running;
         let low_disk = self.low_disk(size);
         let mut section = kit::stack()
             .items_start()
@@ -352,18 +356,20 @@ impl SetupAssistant {
             section = section
                 .child(
                     Button::new("setup-download-linux-ocr")
-                        .label(if running {
+                        .label(if ocr_running {
+                            "Downloading OCR model…".into()
+                        } else if running {
                             "Waiting for current download…".into()
                         } else {
                             format!("Download OCR model ({bytes})")
                         })
                         .outline()
-                        .disabled(self.busy || running)
+                        .disabled(self.busy || running || catalog.has_action_in_flight())
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.download_linux_ocr(cx);
                         })),
                 )
-                .when(running, |el| el.children(self.render_download(cx)));
+                .children(self.render_download(DownloadTarget::LinuxOcr, cx));
         }
         section
     }

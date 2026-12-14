@@ -611,39 +611,36 @@ impl NotificationHost {
         } else if seen.is_none_or(|build| build < release.build) {
             let save = ui_state::claim_update_notice(cx, &scope, release.build);
             let data_dir = self.data_dir.clone();
-            let disk_config = cx.background_executor().spawn(async move {
-                broscribe_core::config::Config::load_effective(&data_dir)
-                    .ok()
-                    .map(|(config, _)| config)
-            });
+            let app_state_attached = self.app_state.as_ref().and_then(gpui::WeakEntity::upgrade);
+            let disk_config = if let Some(state) = app_state_attached {
+                let task = state.update(cx, |state, cx| state.reload_config_checked(cx));
+                cx.spawn(async move |_, _| task.await.ok())
+            } else {
+                let task = cx.background_executor().spawn(async move {
+                    broscribe_core::config::Config::load_effective(&data_dir)
+                        .ok()
+                        .map(|(config, _)| config)
+                });
+                cx.spawn(async move |_, _| task.await)
+            };
             let scope_for_task = scope.clone();
             let build = release.build;
             let task = cx.spawn(async move |this, cx| {
                 let (saved, disk_config) = futures::future::join(save, disk_config).await;
                 this.update(cx, |this, cx| {
                     let mut skipped_on_disk = false;
-                    if let Some(cfg) = disk_config {
-                        let applied = this
+                    if let Some(cfg) = disk_config
+                        && this
                             .app_state
                             .as_ref()
                             .and_then(gpui::WeakEntity::upgrade)
-                            .map(|state| {
-                                let disk_newer =
-                                    cfg.revision() > state.read(cx).config().revision();
-                                if disk_newer {
-                                    state.update(cx, |state, cx| {
-                                        state.set_config(cfg.clone(), cx);
-                                    });
-                                }
-                                disk_newer
-                            });
-                        if applied.is_none() {
-                            skipped_on_disk = cfg
-                                .update_skips
-                                .get(&scope_for_task)
-                                .copied()
-                                .is_some_and(|skipped| build <= skipped);
-                        }
+                            .is_none()
+                    {
+                        skipped_on_disk = cfg
+                            .update_skips
+                            .get(&scope_for_task)
+                            .copied()
+                            .is_some_and(|skipped| build <= skipped);
                     }
                     let skipped = skipped_on_disk
                         || this

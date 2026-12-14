@@ -143,12 +143,13 @@ impl SetupAssistant {
     }
 
     fn render_words(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let config = self.state.read(cx).config();
+        let state = self.state.read(cx);
+        let config = state.config();
         let saved = config.hotwords.len();
-        let note = match &self.models {
-            Some(Ok(list)) => hotword_note(list, &config.profile.asr),
-            _ => None,
-        };
+        let catalog = state.model_catalog().read(cx);
+        let note = (catalog.loaded() && catalog.error().is_none())
+            .then(|| hotword_note(catalog.list(), &config.profile.asr))
+            .flatten();
         let pending = self.words_count;
         div()
             .flex()

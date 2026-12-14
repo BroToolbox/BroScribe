@@ -22,8 +22,13 @@ impl SetupAssistant {
     }
 
     fn step_download_percent(&self, step: Step, cx: &App) -> Option<u8> {
+        let profile = &self.state.read(cx).config().profile;
         (step == Step::Models)
-            .then(|| self.download(cx).read(cx).percent())
+            .then(|| {
+                self.download(cx)
+                    .read(cx)
+                    .percent_for_speech_profile(profile)
+            })
             .flatten()
     }
 
@@ -403,7 +408,7 @@ impl SetupAssistant {
             Step::Permissions => self.agent_step_action(cx),
             Step::Voice => self.voice_step_action(cx),
             Step::TryIt => self.try_step_action(cx),
-            Step::AudioCheck => self.audio_step_action(),
+            Step::AudioCheck => self.audio_step_action(cx),
             _ => None,
         }
     }
@@ -541,11 +546,22 @@ impl SetupAssistant {
                             },
                         )
                         .when(!self.advancing && self.discard.is_none(), |button| {
-                            button.tooltip(if self.download(cx).read(cx).running() && !self.download(cx).read(cx).stopping() {
+                            let state = self.state.read(cx);
+                            let downloads = state.model_downloads().read(cx);
+                            let profile = &state.config().profile;
+                            let tip = if downloads.running_for_speech_profile(profile)
+                                && !downloads.stopping()
+                            {
                                 "Your progress is saved. The speech models will keep downloading."
+                            } else if downloads.is_linux_ocr()
+                                && downloads.running()
+                                && !downloads.stopping()
+                            {
+                                "Your progress is saved. The Linux tile OCR model will keep downloading."
                             } else {
                                 "Your progress is saved."
-                            })
+                            };
+                            button.tooltip(tip)
                         })
                         .track_focus(&self.close_focus)
                         .tab_stop(true)),

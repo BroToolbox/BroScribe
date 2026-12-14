@@ -859,13 +859,37 @@ pub(super) fn models(ctx: &mut Ctx<'_>, action: ModelsCmd) -> Result<()> {
             } else {
                 None
             };
-            if changed || library.is_some() || require_installed {
+            let speech_role = matches!(
+                role,
+                Role::Vad | Role::Asr | Role::Diarization | Role::SpeakerEmbedding
+            );
+            let reconcile_models_step = speech_role
+                && config
+                    .setup
+                    .completed_steps
+                    .iter()
+                    .any(|step| step == "models");
+            if changed || library.is_some() || require_installed || reconcile_models_step {
                 // Only this role, under the data directory's config lock:
                 // settings another process saved meanwhile survive. Config
                 // only: re-embedding below takes the library's own locks.
                 config = Config::update(&data_dir, |c| {
                     options.check_install(&store, entry)?;
-                    role_slot(c, role).map(|slot| *slot = id.clone())
+                    role_slot(c, role).map(|slot| *slot = id.clone())?;
+                    if speech_role && c.setup.completed_steps.iter().any(|step| step == "models") {
+                        c.setup.completed_steps.retain(|step| step != "models");
+                        let effective = c.effective_profile(&data_dir);
+                        let all_installed =
+                            profile_models(&registry, &effective).is_ok_and(|needed| {
+                                needed.iter().all(|(model, _)| {
+                                    matches!(store.doctor(model, false), Ok(Health::Installed))
+                                })
+                            });
+                        if all_installed {
+                            c.setup.completed_steps.push("models".into());
+                        }
+                    }
+                    Ok(())
                 })?
                 .0
                 .into_effective(&data_dir);
@@ -1394,5 +1418,104 @@ endpoint = "embeddings"
             (saved.asr.as_str(), saved.speaker_embedding.as_str()),
             ("whisper-large-v3-turbo", "wespeaker-resnet34-lm")
         );
+    }
+
+    #[test]
+    fn models_use_reconciles_setup_models_completion_atomically() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = resolve_paths(&FakePaths::new(tmp.path().join("root")))
+            .unwrap()
+            .data_dir;
+        std::fs::create_dir_all(&data).unwrap();
+
+        // Install a tiny custom speech profile (VAD + two ASR models + diarizer + speaker)
+        // in `models.toml` with matching `.verified` markers for the installed set.
+        let payload = b"ok";
+        let sha = broscribe_core::schema::sha256_hex(payload);
+        let write_entry = |id: &str, roles: &str, extra: &str| {
+            format!(
+                "[[model]]\nid = \"{id}\"\nname = \"{id}\"\nroles = [{roles}]\n\
+                 runtime = \"onnx\"\nlicense = \"Apache-2.0\"\nlicense_verified = true\n{extra}\
+                 [[model.files]]\nurl = \"https://example.invalid/{id}.bin\"\n\
+                 sha256 = \"{sha}\"\nbytes = {}\n",
+                payload.len()
+            )
+        };
+        let toml = [
+            write_entry("test-vad", "\"vad\"", ""),
+            write_entry("test-asr-a", "\"asr\", \"live\"", ""),
+            write_entry("test-asr-b", "\"asr\", \"live\"", ""),
+            write_entry("test-asr-missing", "\"asr\", \"live\"", ""),
+            write_entry("test-diar", "\"diarization\"", ""),
+            write_entry("test-spk", "\"speaker_embedding\"", ""),
+        ]
+        .concat();
+        std::fs::write(data.join("models.toml"), toml).unwrap();
+
+        let install = |id: &str| {
+            let dir = data.join("models").join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = format!("{id}.bin");
+            std::fs::write(dir.join(&file), payload).unwrap();
+            let marker = json!({
+                "id": id,
+                "sources": [{ "file": file, "sha256": sha }],
+                "files": [{ "path": file, "sha256": sha, "bytes": payload.len() }],
+            });
+            std::fs::write(dir.join(".verified"), marker.to_string()).unwrap();
+        };
+        for id in [
+            "test-vad",
+            "test-asr-a",
+            "test-asr-b",
+            "test-diar",
+            "test-spk",
+        ] {
+            install(id);
+        }
+
+        // Start with installed profile A and `"models"` absent: switching to installed B
+        // must NOT add `"models"`.
+        Config::update(&data, |c| {
+            c.profile.vad = "test-vad".into();
+            c.profile.asr = "test-asr-a".into();
+            c.profile.diarization = "test-diar".into();
+            c.profile.speaker_embedding = "test-spk".into();
+            c.setup.completed_steps.clear();
+            Ok(())
+        })
+        .unwrap();
+        let _ = use_model(tmp.path(), "asr", "test-asr-b");
+        let saved = Config::load(&data).unwrap();
+        assert!(!saved.setup.completed_steps.iter().any(|s| s == "models"));
+
+        // With `"models"` marked complete, switching to another fully installed speech
+        // profile keeps `"models"` complete.
+        Config::update(&data, |c| {
+            c.setup.completed_steps.push("models".into());
+            Ok(())
+        })
+        .unwrap();
+        let _ = use_model(tmp.path(), "asr", "test-asr-a");
+        let saved = Config::load(&data).unwrap();
+        assert!(saved.setup.completed_steps.iter().any(|s| s == "models"));
+
+        // Switching to an uninstalled ASR atomically removes `"models"`.
+        let _ = use_model(tmp.path(), "asr", "test-asr-missing");
+        let saved = Config::load(&data).unwrap();
+        assert!(!saved.setup.completed_steps.iter().any(|s| s == "models"));
+
+        // Even when another speech role is invalid (not in registry), repairing ASR
+        // never aborts `models use` and clears `"models"`.
+        Config::update(&data, |c| {
+            c.profile.diarization = "nonexistent-diar".into();
+            c.setup.completed_steps.push("models".into());
+            Ok(())
+        })
+        .unwrap();
+        let _ = use_model(tmp.path(), "asr", "test-asr-b");
+        let saved = Config::load(&data).unwrap();
+        assert_eq!(saved.profile.asr, "test-asr-b");
+        assert!(!saved.setup.completed_steps.iter().any(|s| s == "models"));
     }
 }

@@ -379,7 +379,9 @@ fn activate_item(
         }
     } else if item.kind == ActivityKind::ModelDownload {
         let visit = view.state.read(cx).route_visit();
-        if item.id.starts_with("setup-model-download:") && action.verb == ActivityVerb::Cancel {
+        let is_setup_download = item.id.starts_with("setup-model-download:");
+        let is_linux_ocr_download = item.id.starts_with("setup-linux-ocr-download:");
+        if (is_setup_download || is_linux_ocr_download) && action.verb == ActivityVerb::Cancel {
             let downloads = view.state.read(cx).model_downloads().clone();
             downloads.update(cx, ModelDownloads::cancel);
             focus_after_action(view, visit, window, cx);
@@ -393,7 +395,22 @@ fn activate_item(
             if command.is_some_and(|run| run(cx)) {
                 focus_after_action(view, visit, window, cx);
             } else if action.verb == ActivityVerb::Retry {
-                open_models(view, cx);
+                if is_linux_ocr_download {
+                    let state = view.state.clone();
+                    let downloads = state.read(cx).model_downloads().clone();
+                    let started = downloads.update(cx, |downloads, cx| {
+                        downloads.retry_linux_ocr(state.clone(), cx)
+                    });
+                    if started {
+                        focus_after_action(view, visit, window, cx);
+                    } else {
+                        view.state.update(cx, |_, cx| {
+                            cx.emit(AppEvent::OpenSettings(Some(SettingsPage::Recording)));
+                        });
+                    }
+                } else {
+                    open_models(view, cx);
+                }
             }
         }
     }
