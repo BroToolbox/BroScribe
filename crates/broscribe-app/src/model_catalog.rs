@@ -532,7 +532,7 @@ pub(crate) fn language_score(row: &ModelRow, lang: &str) -> LanguageSupport {
     }
 }
 
-fn dedup_normalized_langs(langs: &[String]) -> Vec<String> {
+pub(crate) fn dedup_normalized_langs(langs: &[String]) -> Vec<String> {
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
     for raw in langs {

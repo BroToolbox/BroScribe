@@ -305,14 +305,9 @@ impl Render for SetupAssistant {
             ))
             .capture_action(
                 cx.listener(|this, _: &gpui::component::input::Escape, window, cx| {
-                    let owns_focus = [
-                        &this.language,
-                        &this.name,
-                        &this.emails,
-                        &this.retention_days,
-                    ]
-                    .into_iter()
-                    .any(|input| input.focus_handle(cx).is_focused(window))
+                    let owns_focus = [&this.name, &this.emails, &this.retention_days]
+                        .into_iter()
+                        .any(|input| input.focus_handle(cx).is_focused(window))
                         || this.words.focus_handle(cx).is_focused(window);
                     if owns_focus {
                         this.cancel_transient(window, cx);

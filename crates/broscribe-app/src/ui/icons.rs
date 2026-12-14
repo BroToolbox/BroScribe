@@ -5,6 +5,7 @@ use gpui::component::Icon;
 use gpui::{Styled as _, rems};
 
 pub(crate) const DISCLOSURE_CLOSED: IconName = IconName::ChevronRight;
+pub(crate) const MOVE_EARLIER: IconName = IconName::ChevronLeft;
 pub(crate) const DISCLOSURE_OPEN: IconName = IconName::ChevronDown;
 pub(crate) const DISMISS: IconName = IconName::Close;
 pub(crate) const DONE: IconName = IconName::Check;
@@ -40,6 +41,7 @@ pub(crate) fn icon(name: IconName) -> Icon {
 fn every_action_icon_has_a_bundled_lucide_asset() {
     for name in [
         DISCLOSURE_CLOSED,
+        MOVE_EARLIER,
         DISCLOSURE_OPEN,
         DISMISS,
         DONE,

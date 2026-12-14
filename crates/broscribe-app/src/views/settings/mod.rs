@@ -104,22 +104,29 @@ fn ssd_caveat_for(host: broscribe_platform::HostPlatform) -> String {
 // Shared helpers (also used by the setup assistant)
 // ---------------------------------------------------------------------------
 
-/// Applies `edit` to a fresh `config.toml` and saves it as the next
+#[cfg(test)]
+pub(crate) fn edit_config(data_dir: &Path, edit: impl FnOnce(&mut Config)) -> Result<Config> {
+    try_edit_config(data_dir, |config| {
+        edit(config);
+        Ok(())
+    })
+}
+
+/// Applies fallible `edit` to a fresh `config.toml` and saves it as the next
 /// revision under the data directory's config lock (`Config::update`;
 /// blocking, call off the main thread). Returns the saved config. `edit`
 /// takes no other lock; read-only, lock-free `models.toml` reads via
 /// `effective_profile(&data_dir)` are permitted.
-pub(crate) fn edit_config(data_dir: &Path, edit: impl FnOnce(&mut Config)) -> Result<Config> {
-    Config::update(data_dir, |config| {
-        edit(config);
-        Ok(())
-    })
-    .map(|(config, ())| config.into_effective(data_dir))
+pub(crate) fn try_edit_config(
+    data_dir: &Path,
+    edit: impl FnOnce(&mut Config) -> Result<()>,
+) -> Result<Config> {
+    Config::update(data_dir, edit).map(|(config, ())| config.into_effective(data_dir))
 }
 
-pub(crate) fn update_config_cause(
+pub(crate) fn try_update_config_cause(
     state: &Entity<AppState>,
-    edit: impl FnOnce(&mut Config) + Send + 'static,
+    edit: impl FnOnce(&mut Config) -> Result<()> + Send + 'static,
     cx: &mut App,
 ) -> Task<std::result::Result<(), String>> {
     let data_dir = state.read(cx).paths().data_dir.clone();
@@ -127,7 +134,7 @@ pub(crate) fn update_config_cause(
         .read(cx)
         .cli()
         .spawn(cx.background_executor(), async move {
-            edit_config(&data_dir, edit)
+            try_edit_config(&data_dir, edit)
         });
     let state = state.clone();
     cx.spawn(async move |cx| {
@@ -140,7 +147,7 @@ pub(crate) fn update_config_cause(
     })
 }
 
-/// [`edit_config`] on the background executor, then hands the saved config
+/// [`try_edit_config`] on the background executor, then hands the saved config
 /// to [`AppState`] (which drops it if a newer revision is already applied).
 /// Resolves to the failure line on failure ("Couldn't save the settings.
 /// {Cause}."), the error itself going to the log.
@@ -149,7 +156,23 @@ pub(crate) fn update_config(
     edit: impl FnOnce(&mut Config) + Send + 'static,
     cx: &mut App,
 ) -> Task<std::result::Result<(), String>> {
-    let task = update_config_cause(state, edit, cx);
+    try_update_config(
+        state,
+        move |config| {
+            edit(config);
+            Ok(())
+        },
+        cx,
+    )
+}
+
+/// Fallible counterpart of [`update_config`] for callers that validate before saving.
+pub(crate) fn try_update_config(
+    state: &Entity<AppState>,
+    edit: impl FnOnce(&mut Config) -> Result<()> + Send + 'static,
+    cx: &mut App,
+) -> Task<std::result::Result<(), String>> {
+    let task = try_update_config_cause(state, edit, cx);
     cx.spawn(async move |_| {
         task.await
             .map_err(|cause| failure_text("Couldn't save the settings.", &cause, ""))
@@ -1979,10 +2002,26 @@ impl SettingsView {
         edit: impl FnOnce(&mut Config) + Send + 'static,
         cx: &mut Context<Self>,
     ) {
+        self.try_apply_setting(
+            control,
+            move |config| {
+                edit(config);
+                Ok(())
+            },
+            cx,
+        );
+    }
+
+    fn try_apply_setting(
+        &mut self,
+        control: &'static str,
+        edit: impl FnOnce(&mut Config) -> Result<()> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
         if !self.begin_save(control, cx) {
             return;
         }
-        let task = update_config_cause(&self.state, edit, cx);
+        let task = try_update_config_cause(&self.state, edit, cx);
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| this.finish_save_cause(control, result, cx));
@@ -4098,17 +4137,19 @@ pub(crate) fn speech_model_choices<V: 'static>(
     id: &'static str,
     list: &ModelsList,
     active_asr: &str,
-    language: Option<&str>,
+    languages: &[String],
     disabled: bool,
     cx: &Context<V>,
     select: fn(&mut V, String, &mut Context<V>),
 ) -> ChoiceGroup {
     use crate::i18n::{self, Key};
+    let locale = i18n::locale(cx);
     let mut choices = ChoiceGroup::new(
-        kit::stack().items_start(),
+        kit::stack().w_full().min_w_0().items_start(),
         id,
         i18n::t(Key::SpeechModel, cx),
-    );
+    )
+    .always_radios();
     let candidates: Vec<&ModelRow> = list
         .rows
         .iter()
@@ -4116,18 +4157,18 @@ pub(crate) fn speech_model_choices<V: 'static>(
             row.roles.iter().any(|r| r == "asr") && (row.platform_supported || row.id == active_asr)
         })
         .collect();
-    let langs: Vec<String> = language
-        .map(str::trim)
-        .filter(|lang| !lang.is_empty())
-        .map(|lang| vec![lang.to_owned()])
-        .unwrap_or_default();
-    let ranked = crate::model_catalog::rank_speech_models(&candidates, &langs);
-    let recommended_id = crate::model_catalog::recommended_speech_model(&ranked, &langs);
+    let ranked = crate::model_catalog::rank_speech_models(&candidates, languages);
+    let recommended_id = crate::model_catalog::recommended_speech_model(&ranked, languages);
+    let badge_langs = crate::model_catalog::dedup_normalized_langs(languages);
     for row in ranked {
         let name = list.model_name(&row.id);
         let selected = row.id == active_asr;
         let is_top_recommended = recommended_id == Some(row.id.as_str());
         let unverified_custom = !row.license_verified && !selected;
+        let avg_fit = (!languages.is_empty())
+            .then(|| crate::model_catalog::fit_score(row, languages))
+            .flatten();
+        let dimmed = !row.platform_supported || avg_fit.is_some_and(|score| score < 2.0);
         let multilingual = row.languages.iter().any(|lang| lang == "*");
         let mut facts = Vec::new();
         if multilingual {
@@ -4142,7 +4183,7 @@ pub(crate) fn speech_model_choices<V: 'static>(
             ));
         }
         if row.bytes > 0 {
-            facts.push(crate::ui::format::bytes_in(i18n::locale(cx), row.bytes));
+            facts.push(crate::ui::format::bytes_in(locale, row.bytes));
         }
         let runtime_label = row
             .runtime_label
@@ -4152,19 +4193,10 @@ pub(crate) fn speech_model_choices<V: 'static>(
         if let Some(runtime) = runtime_label {
             facts.push(runtime.to_owned());
         }
-        let lang_badge = langs
-            .first()
-            .map(|lang| speech_models::language_score_badge_parts(row, lang, cx));
-        if let Some(lang) = langs.first()
-            && crate::model_catalog::language_score(row, lang)
-                == crate::model_catalog::LanguageSupport::Unsupported
-        {
-            facts.push(i18n::fmt(
-                Key::SpeechUnsupported,
-                &[("language", crate::ui::format::language_name(lang))],
-                cx,
-            ));
-        }
+        let lang_badges: Vec<_> = badge_langs
+            .iter()
+            .map(|lang| speech_models::language_score_badge_parts(row, lang, cx))
+            .collect();
         if unverified_custom {
             facts.push(i18n::t(Key::SpeechUnverified, cx).to_owned());
         }
@@ -4176,17 +4208,15 @@ pub(crate) fn speech_model_choices<V: 'static>(
             !disabled && !unverified_custom,
             cx,
             move |this, _, cx| select(this, key.clone(), cx),
-        );
+        )
+        .dimmed(dimmed);
+        let best_label = i18n::t(Key::SpeechModelsBestForYou, cx);
         if is_top_recommended {
-            option = option.trailing(kit::badge(
-                kit::BadgeTone::Neutral,
-                i18n::t(Key::SpeechRecommended, cx),
-                cx,
-            ));
+            option = option.trailing(kit::badge(kit::BadgeTone::Strong, best_label, cx));
         }
         let mut a11y_parts = vec![name];
         if is_top_recommended {
-            a11y_parts.push(i18n::t(Key::SpeechRecommended, cx).to_owned());
+            a11y_parts.push(best_label.to_owned());
         }
         if !facts.is_empty() {
             a11y_parts.push(facts.join(" · "));
@@ -4207,10 +4237,21 @@ pub(crate) fn speech_model_choices<V: 'static>(
                 cx,
             ));
         }
-        if let Some((_, ref badge_label)) = lang_badge {
+        let for_text = (!badge_langs.is_empty())
+            .then(|| speech_models::for_your_languages_label(badge_langs.len(), cx));
+        let fit_score_display =
+            avg_fit.map(|score| speech_models::fit_score_display(score, locale, cx));
+        if let (Some(for_label), Some((score_text, _))) = (for_text, &fit_score_display) {
+            a11y_parts.push(format!("{for_label} {score_text}"));
+        } else if let Some(for_label) = for_text
+            && !lang_badges.is_empty()
+        {
+            a11y_parts.push(for_label.to_owned());
+        }
+        for (_, badge_label) in &lang_badges {
             a11y_parts.push(badge_label.clone());
         }
-        let has_metrics = row.accuracy.is_some() || row.speed.is_some() || lang_badge.is_some();
+        let has_metrics = row.accuracy.is_some() || row.speed.is_some() || !lang_badges.is_empty();
         if !facts.is_empty() || has_metrics {
             let facts_text = facts.join(" · ");
             let mut details = kit::stack().w_full().min_w_0().gap_1();
@@ -4244,7 +4285,24 @@ pub(crate) fn speech_model_choices<V: 'static>(
                         cx,
                     ));
                 }
-                if let Some((tone, badge_label)) = lang_badge {
+                if let Some(for_label) = for_text {
+                    meter_row = meter_row.child(
+                        div()
+                            .text_role(TextRole::Caption)
+                            .text_color(cx.theme().muted_foreground)
+                            .child(for_label),
+                    );
+                }
+                if let Some((score_text, color)) = fit_score_display {
+                    meter_row = meter_row.child(
+                        div()
+                            .text_role(TextRole::Caption)
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(color)
+                            .child(score_text),
+                    );
+                }
+                for (tone, badge_label) in lang_badges {
                     meter_row = meter_row.child(kit::badge(tone, badge_label, cx));
                 }
                 details = details.child(meter_row);
