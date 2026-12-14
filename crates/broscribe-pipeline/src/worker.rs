@@ -1718,22 +1718,8 @@ impl ConfirmationPublication {
         meeting: &'a Meeting,
         line: &UtterancePerson,
     ) -> Result<Option<&'a UtterancePerson>> {
-        let mut candidates = meeting.utterance_people.iter().filter(|current| {
-            current.track == line.track
-                && current.start.to_bits() == line.start.to_bits()
-                && current.end.to_bits() == line.end.to_bits()
-                && current.person_id == line.person_id
-                && current.at == line.at
-                && current.live_decision == line.live_decision
-        });
-        // A shared time span needs an exact fingerprint to disambiguate.
-        let current = match candidates.next() {
-            None => return Ok(None),
-            Some(first) if first == line || candidates.next().is_none() => first,
-            Some(_) => match meeting.utterance_people.iter().find(|c| *c == line) {
-                Some(exact) => exact,
-                None => return Ok(None),
-            },
+        let Some(current) = line.matching_attribution(&meeting.utterance_people) else {
+            return Ok(None);
         };
         if let Some(fence) = &self.merge_voice_fence {
             let Some(speaker) = MergeVoiceFence::line_speaker(meeting, current) else {
@@ -6886,7 +6872,12 @@ mod follow_up_tests {
         );
     }
 
-    fn correct_segment(fx: &Fixture, id: &MeetingId, model: &str, index: usize) {
+    fn correct_segment(
+        fx: &Fixture,
+        id: &MeetingId,
+        model: &str,
+        index: usize,
+    ) -> broscribe_core::ops::ReviewEdit {
         use broscribe_core::ops;
         ops::with_index(&fx.lib, |tx, idx| {
             let meeting = tx.load_meeting(id)?;
@@ -6894,9 +6885,13 @@ mod follow_up_tests {
                 fingerprint: ops::segment_fingerprint(&meeting.segments[index]),
                 text: "Updated spelling.".into(),
             }];
-            ops::edit_transcript_text(tx, idx, id, &edits, None, Some(model))
+            ops::record_review_edit(tx, idx, model, |tx, idx| {
+                ops::edit_transcript_text(tx, idx, id, &edits, None, Some(model))
+            })
         })
-        .unwrap();
+        .unwrap()
+        .1
+        .expect("spelling edit produces Undo receipt")
     }
 
     #[test]
@@ -7519,19 +7514,31 @@ mod follow_up_tests {
             );
 
             edit.replay(&fx.lib, true).unwrap();
-            if case == "renewed-line-merges-and-replays" {
-                // Correct the moved segment before the authorized job has run.
-                correct_segment(&fx, &out.meeting_id, &model, 1);
-            }
+            // Correct the moved segment before the authorized job has run.
+            let spelling = (case == "renewed-line-merges-and-replays")
+                .then(|| correct_segment(&fx, &out.meeting_id, &model, 1));
             let _ = super::tests::run(&fx, &cache);
-            if case == "renewed-line-merges-and-replays" {
+            if let Some(mut spelling) = spelling {
                 let sources = line_sources();
                 assert_eq!(sources.len(), 2, "{case}: Redo re-creates sample for seg 1");
                 let updated = fx.lib.load_meeting(&out.meeting_id).unwrap();
                 let corrected = ops::segment_fingerprint(&updated.segments[1]);
                 assert_ne!(corrected, fp1);
-                assert!(sources.contains(&Some(corrected)));
-                assert!(sources.contains(&Some(fp2)));
+                assert!(sources.contains(&Some(corrected.clone())));
+                assert!(sources.contains(&Some(fp2.clone())));
+                // The worker saved a sample after the spelling edit's receipt.
+                // Undo and Redo must rekey it without needing the recording.
+                for (redo, expected) in [(false, fp1), (true, corrected)] {
+                    spelling.replay(&fx.lib, redo).unwrap();
+                    let sources = line_sources();
+                    assert_eq!(
+                        sources.len(),
+                        2,
+                        "spelling replay lost evidence, redo={redo}"
+                    );
+                    assert!(sources.contains(&Some(expected)));
+                    assert!(sources.contains(&Some(fp2.clone())));
+                }
             } else {
                 assert_eq!(
                     line_sources(),

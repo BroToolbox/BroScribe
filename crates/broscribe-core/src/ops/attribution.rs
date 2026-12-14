@@ -452,6 +452,27 @@ impl From<&UtterancePerson> for SegmentFingerprint {
     }
 }
 
+impl UtterancePerson {
+    /// Match the same decision across spelling changes. A shared audio span
+    /// requires the exact text fingerprint to distinguish two assignments.
+    pub fn matching_attribution<'a>(&self, lines: &'a [Self]) -> Option<&'a Self> {
+        let mut candidates = lines.iter().filter(|current| {
+            current.track == self.track
+                && current.start.to_bits() == self.start.to_bits()
+                && current.end.to_bits() == self.end.to_bits()
+                && current.person_id == self.person_id
+                && current.at == self.at
+                && current.live_decision == self.live_decision
+        });
+        let first = candidates.next()?;
+        if first == self || candidates.next().is_none() {
+            Some(first)
+        } else {
+            lines.iter().find(|line| *line == self)
+        }
+    }
+}
+
 impl LineConfirmationInput {
     /// Diarization coverage for a queued line that still has its explicit attribution.
     pub fn clean_ranges(&self, meeting: &Meeting, line: &UtterancePerson) -> Vec<(f64, f64)> {

@@ -1500,6 +1500,7 @@ impl ReviewEdit {
             }
             if change.lines.is_some() && self.merge.is_none() {
                 let before = &originals[&meeting.id].utterance_people;
+                let mut rekeyed = Vec::new();
                 let mut lines_to_confirm = Vec::new();
                 for line in meeting
                     .utterance_people
@@ -1507,6 +1508,21 @@ impl ReviewEdit {
                     .filter(|line| !before.contains(line))
                 {
                     let person = &line.person_id;
+                    // Pending confirmations already follow the same attribution.
+                    // Move any completed evidence in place without learning again.
+                    if !change.segments.is_empty()
+                        && let Some(previous) = line.matching_attribution(before)
+                        && previous.text_sha256 != line.text_sha256
+                    {
+                        if line.live_decision.is_none() {
+                            rekeyed.push((
+                                person.clone(),
+                                SegmentFingerprint::from(previous),
+                                SegmentFingerprint::from(line),
+                            ));
+                        }
+                        continue;
+                    }
                     let fence = live_identity::forget_fence(&lib, person.as_str())?;
                     let had_withdrawn_line_sample = !redo
                         && self.people.get(person).is_some_and(|p| {
@@ -1525,6 +1541,7 @@ impl ReviewEdit {
                         lines_to_confirm.push(line);
                     }
                 }
+                super::transcript_edits::rekey_line_samples(tx, &meeting, rekeyed)?;
                 if self.line_merge {
                     let requests = super::attribution::line_confirmation_requests(
                         tx,
@@ -1540,7 +1557,7 @@ impl ReviewEdit {
                         &meeting,
                         &self.model,
                         lines_to_confirm.into_iter(),
-                        false,
+                        !change.segments.is_empty(),
                     )?;
                 }
                 let revision = crate::publication::TranscriptRevision::capture(&meeting)?;

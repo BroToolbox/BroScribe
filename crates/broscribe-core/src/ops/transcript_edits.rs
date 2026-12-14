@@ -696,42 +696,7 @@ fn apply_transcript_text_edits_inner(
             .retain(|up| !empty_line_fps.iter().any(|fp| utterance_matches_fp(up, fp)));
     }
 
-    // Keep line-derived voiceprints synchronized with the updated text hash,
-    // recomputing each updated sample's derived ID so re-attributing never duplicates it.
-    if !line_fp_updates.is_empty() {
-        let origin = schema::VoiceprintOrigin::of_meeting(&meeting);
-        let mut by_person: BTreeMap<PersonId, Vec<(SegmentFingerprint, SegmentFingerprint)>> =
-            BTreeMap::new();
-        for (person, old_fp, new_fp) in line_fp_updates {
-            by_person.entry(person).or_default().push((old_fp, new_fp));
-        }
-        for (person, pairs) in by_person {
-            let mut prints = lib.load_voiceprints(&person)?;
-            let mut touched = false;
-            let mut id_renames: Vec<(String, String)> = Vec::new();
-            for print in &mut prints.embeddings {
-                if print.source.meeting_id.as_ref() == Some(&meeting.id)
-                    && let Some(line) = &mut print.source.line
-                    && let Some((_, new_fp)) = pairs.iter().find(|(old_fp, _)| old_fp == line)
-                {
-                    let old_id = print.id.clone();
-                    *line = new_fp.clone();
-                    let new_id = print.source.id_for(&person, &print.model, origin);
-                    print.id.clone_from(&new_id);
-                    if old_id != new_id {
-                        id_renames.push((old_id, new_id));
-                    }
-                    touched = true;
-                }
-            }
-            if touched {
-                let mut seen = BTreeSet::new();
-                prints.embeddings.retain(|vp| seen.insert(vp.id.clone()));
-                tx.save_voiceprints(&prints)?;
-                identity_checks::rename_sample_kept_checks(tx, &person, &id_renames)?;
-            }
-        }
-    }
+    rekey_line_samples(tx, &meeting, line_fp_updates)?;
 
     if !empty_line_fps.is_empty() {
         let _ = live_speaker::line_evidence_changed(tx, &mut meeting)?;
@@ -754,6 +719,49 @@ fn apply_transcript_text_edits_inner(
         segments: all_segment_ids,
         changed: true,
     })
+}
+
+/// Keep the sample ID and any review decisions in sync with a spelling edit,
+/// including evidence learned after the edit's Undo receipt was captured.
+pub(super) fn rekey_line_samples(
+    tx: &mut WriteTx<'_>,
+    meeting: &Meeting,
+    line_fp_updates: Vec<(PersonId, SegmentFingerprint, SegmentFingerprint)>,
+) -> Result<()> {
+    let origin = schema::VoiceprintOrigin::of_meeting(meeting);
+    let mut by_person: BTreeMap<PersonId, Vec<(SegmentFingerprint, SegmentFingerprint)>> =
+        BTreeMap::new();
+    for (person, old_fp, new_fp) in line_fp_updates {
+        by_person.entry(person).or_default().push((old_fp, new_fp));
+    }
+    for (person, pairs) in by_person {
+        let mut prints = tx.library().load_voiceprints(&person)?;
+        validate_voiceprints_owner(&person, &prints)?;
+        let mut touched = false;
+        let mut id_renames: Vec<(String, String)> = Vec::new();
+        for print in &mut prints.embeddings {
+            if print.source.meeting_id.as_ref() == Some(&meeting.id)
+                && let Some(line) = &mut print.source.line
+                && let Some((_, new_fp)) = pairs.iter().find(|(old_fp, _)| old_fp == line)
+            {
+                let old_id = print.id.clone();
+                *line = new_fp.clone();
+                let new_id = print.source.id_for(&person, &print.model, origin);
+                print.id.clone_from(&new_id);
+                if old_id != new_id {
+                    id_renames.push((old_id, new_id));
+                }
+                touched = true;
+            }
+        }
+        if touched {
+            let mut seen = BTreeSet::new();
+            prints.embeddings.retain(|vp| seen.insert(vp.id.clone()));
+            tx.save_voiceprints(&prints)?;
+            identity_checks::rename_sample_kept_checks(tx, &person, &id_renames)?;
+        }
+    }
+    Ok(())
 }
 
 // ---- Speech-turn splitting ----
@@ -4729,7 +4737,8 @@ mod tests {
 
     #[test]
     fn undo_text_edit_keeps_an_independent_speaker_confirmation() {
-        let meeting = test_meeting();
+        let mut meeting = test_meeting();
+        meeting.recording = Some(available_recording());
         let person = schema::Person::new(pid("p-a1a1a1"), "Robin Synthetic");
         let (_tmp, lib) = merge_library(&meeting, &[&person]);
         let model = "nemo-titanet-large";
@@ -4774,7 +4783,14 @@ mod tests {
         })
         .unwrap();
 
+        let queue = Queue::open(lib.root()).unwrap();
+        let before = queue.list(queue::CONFIRM_KIND).unwrap().len();
         edit.unwrap().replay(&lib, false).unwrap();
+        assert_eq!(
+            queue.list(queue::CONFIRM_KIND).unwrap().len(),
+            before,
+            "undoing spelling must not enqueue new learning that can evict other samples"
+        );
         assert_eq!(
             lib.load_voiceprints(&person.id).unwrap().embeddings,
             prints.embeddings
