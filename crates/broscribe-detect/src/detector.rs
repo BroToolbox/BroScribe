@@ -8,7 +8,8 @@ use std::time::{Duration, Instant, SystemTime};
 use broscribe_platform::{MicUsageMonitor, Result, WindowInspector};
 
 use crate::machine::{
-    Answer, DetectEvent, DetectState, DetectionMachine, OpenDetection, PolicySample,
+    Answer, DetectEvent, DetectState, DetectionMachine, OpenDetection, PolicyChoice, PolicySample,
+    Rearm,
 };
 use crate::observe::{Sighting, observe};
 use crate::rules::{DetectRules, Policy, PolicyOverrides};
@@ -90,6 +91,8 @@ impl Clock for FakeClock {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Observation {
     pub at: ClockReading,
+    /// When the mic users were read, before inspecting windows.
+    mic_sampled_at: Instant,
     pub sightings: BTreeMap<String, Sighting>,
 }
 
@@ -152,19 +155,48 @@ impl Detector {
     /// detections whose policy changed are reclassified (see
     /// [`DetectionMachine::reclassify`]), except `recording`'s, whose
     /// recording runs; act on the returned events as on [`poll`](Self::poll)'s.
+    ///
+    /// `config_unreadable`: `policies` is the fail-safe cap for a `config.toml`
+    /// that does not load, which also holds explicit occurrence choices at `ask`.
     #[must_use]
     pub fn set_policies(
         &mut self,
         policies: PolicyOverrides,
         recording: Option<&str>,
+        config_unreadable: bool,
     ) -> Vec<DetectEvent> {
         self.policies = policies;
+        self.machine.set_config_unreadable(config_unreadable);
         self.machine
             .reclassify(&self.rules, &self.policies, recording)
     }
 
+    pub fn config_unreadable(&self) -> bool {
+        self.machine.config_unreadable()
+    }
+
     pub fn state(&self, app_id: &str) -> DetectState {
         self.machine.state(app_id)
+    }
+
+    /// Whether `app_id` is currently latched quiet for an ongoing mic hold.
+    pub fn is_off_held(&self, app_id: &str) -> bool {
+        self.machine.is_off_held(app_id)
+    }
+
+    /// Why a quiet microphone hold may start recording on a later poll.
+    pub fn pending_rearm(&self, app_id: &str) -> Option<&Rearm> {
+        self.machine.pending_rearm(app_id)
+    }
+
+    /// Apply a saved policy to a uniquely matched, still-latched hold.
+    pub fn update_off_held(
+        &mut self,
+        app_id: &str,
+        occurrence: &str,
+        choice: Option<PolicyChoice>,
+    ) {
+        self.machine.update_off_held(app_id, occurrence, choice);
     }
 
     /// Apps whose meeting is detected or asked about.
@@ -228,18 +260,19 @@ impl Detector {
     /// holds the mic, a detection is open (to confirm its end) or an app is
     /// watched. A failure clears the last observation.
     pub fn poll(&mut self) -> Result<Vec<DetectEvent>> {
-        self.poll_with_policy_cap(|_, _| (Policy::Auto, None))
+        self.poll_with_event_policy(|_, _| (PolicyChoice::Cap(Policy::Auto), None))
     }
 
-    /// Resolve an additional cap only when a new meeting would otherwise
-    /// start or ask, with the ID of any occurrence linked at that time.
+    /// Resolve the calendar's say on a new meeting when an app holds the mic
+    /// with a matching rule, with the ID of any occurrence linked at that time.
     /// Both remain with the detection through policy reloads.
-    pub fn poll_with_policy_cap(
+    pub fn poll_with_event_policy(
         &mut self,
-        mut cap: impl FnMut(&str, ClockReading) -> (Policy, Option<String>),
+        mut event_policy: impl FnMut(&str, ClockReading) -> (PolicyChoice, Option<String>),
     ) -> Result<Vec<DetectEvent>> {
         self.last = None;
         let users = self.mic.mic_users()?;
+        let mic_sampled_at = self.clock.now();
         let any_app_on_mic = users.iter().any(|u| {
             self.rules
                 .resolve_app_bundle(u)
@@ -260,21 +293,25 @@ impl Detector {
         };
         let sightings = observe(&self.rules, &users, &windows);
         let at = self.reading();
-        let events = self.machine.step_with_policy_cap(
+        let events = self.machine.step_with_event_policy(
             at.mono,
             &self.rules,
             &self.policies,
             &sightings,
             |app| {
-                let (maximum, occurrence_id) = cap(app, at);
+                let (choice, occurrence_id) = event_policy(app, at);
                 Some(PolicySample {
-                    maximum,
+                    choice,
                     occurrence_id,
                     detected_at: at.wall,
                 })
             },
         );
-        self.last = Some(Observation { at, sightings });
+        self.last = Some(Observation {
+            at,
+            mic_sampled_at,
+            sightings,
+        });
         Ok(events)
     }
 
@@ -283,9 +320,17 @@ impl Detector {
         self.machine.answer(app_id, answer)
     }
 
-    /// The user stopped a detected recording by hand.
+    /// A reminder can start a recording while another browser tab is
+    /// visible. Stop must cover that mic hold even with no matching title.
     pub fn dismiss(&mut self, app_id: &str) {
-        self.machine.dismiss(app_id);
+        let mic_held = self.last.as_ref().is_some_and(|last| {
+            self.clock
+                .now()
+                .saturating_duration_since(last.mic_sampled_at)
+                <= Self::POLL_INTERVAL * 3
+                && last.sightings.get(app_id).is_some_and(|s| s.mic_held)
+        });
+        self.machine.dismiss_with_mic(app_id, mic_held);
     }
 }
 
@@ -380,6 +425,79 @@ mod tests {
             detector.poll(),
             Err(broscribe_platform::Error::Internal(_))
         ));
+    }
+
+    #[test]
+    fn stop_while_another_tab_is_visible_only_mutes_a_held_mic() {
+        for held in [true, false] {
+            let mic = Arc::new(FakeMicUsageMonitor::default());
+            let browser = MicUser {
+                pid: 7,
+                bundle_id: Some("com.google.Chrome".into()),
+                ..Default::default()
+            };
+            let tab = |title: &str| {
+                Box::new(FakeWindowInspector {
+                    windows: vec![WindowInfo {
+                        pid: 7,
+                        app: "Browser".into(),
+                        bundle_id: browser.bundle_id.clone(),
+                        title: Some(title.into()),
+                    }],
+                })
+            };
+            let mut detector = Detector::new(
+                DetectRules::builtin().unwrap(),
+                Box::new(SharedMic(mic.clone())),
+                tab("Inbox"),
+                Box::new(FakeClock::new()),
+            );
+            if held {
+                mic.set(vec![browser.clone()]);
+            }
+            assert!(detector.poll().unwrap().is_empty());
+            assert_eq!(detector.state("meet"), DetectState::Idle);
+            detector.dismiss("meet");
+            // Returning to Meet after Stop is not a new call on the same hold.
+            mic.set(vec![browser.clone()]);
+            detector.windows = tab("Meet - Sync");
+            let events = detector.poll().unwrap();
+            assert_eq!(events.is_empty(), held);
+        }
+    }
+
+    #[test]
+    fn slow_window_inspection_does_not_refresh_mic_evidence_for_stop() {
+        struct SlowWindows(Arc<FakeClock>);
+
+        impl WindowInspector for SlowWindows {
+            fn windows(&self) -> Result<Vec<WindowInfo>> {
+                self.0.advance(Detector::POLL_INTERVAL * 4);
+                Ok(vec![WindowInfo {
+                    pid: 7,
+                    app: "Browser".into(),
+                    bundle_id: Some("com.google.Chrome".into()),
+                    title: Some("Inbox".into()),
+                }])
+            }
+        }
+
+        let clock = Arc::new(FakeClock::new());
+        let mic = FakeMicUsageMonitor::new(vec![MicUser {
+            pid: 7,
+            bundle_id: Some("com.google.Chrome".into()),
+            ..Default::default()
+        }]);
+        let mut detector = Detector::new(
+            DetectRules::builtin().unwrap(),
+            Box::new(mic),
+            Box::new(SlowWindows(clock.clone())),
+            Box::new(SharedClock(clock.clone())),
+        );
+        assert!(detector.poll().unwrap().is_empty());
+        assert_eq!(detector.last_observation().unwrap().at.mono, clock.now());
+        detector.dismiss("meet");
+        assert_eq!(detector.state("meet"), DetectState::Idle);
     }
 
     #[test]

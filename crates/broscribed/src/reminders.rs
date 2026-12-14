@@ -244,9 +244,12 @@ fn calendar(s: &Shared, settings: &NotificationsSettings, now: DateTime<Utc>) {
         due
     };
     for due in due {
-        // Decided once: a recording, a detection ask or a "Don't record"
-        // occurrence or app makes this occurrence's reminder moot.
-        if s.capturing() || s.has_detection_ask() || never_records(s, &due) {
+        // Decide once per due key. Recheck the policy if the user presses Record.
+        if s.capturing()
+            || s.has_detection_ask()
+            || check_reminder_policy(s, &due.event_id, due.event.app.as_deref(), read.incomplete)
+                .is_err()
+        {
             continue;
         }
         let reminder = CalendarReminder {
@@ -284,14 +287,33 @@ fn calendar(s: &Shared, settings: &NotificationsSettings, now: DateTime<Utc>) {
     }
 }
 
-/// The occurrence or its app is set to "Don't record", or its saved choice
-/// can't be read (treated as "Don't record", as detection does).
-fn never_records(s: &Shared, due: &Due<'_>) -> bool {
-    match crate::calendar::read_policy(s, &due.event_id) {
-        Ok(Some(EventRecordingPolicy::Never)) | Err(_) => return true,
-        Ok(_) => {}
+/// Use the same rule when posting a reminder and when Record is pressed.
+/// Only an explicit choice with a complete calendar read can lift app Off.
+fn check_reminder_policy(
+    s: &Shared,
+    event_id: &str,
+    app: Option<&str>,
+    incomplete: bool,
+) -> Result<(), IpcError> {
+    let choice = crate::calendar::read_policy(s, event_id).map_err(|_| {
+        IpcError::new(
+            "event_policy_unavailable",
+            "BroScribe couldn't check this meeting's recording choice. Start the recording yourself.",
+        )
+    })?;
+    if choice.is_some_and(|c| c.policy == EventRecordingPolicy::Never) {
+        return Err(IpcError::new(
+            "event_not_recorded",
+            "This meeting is set to Don’t record. Start the recording yourself.",
+        ));
     }
-    app_off(s, due.event.app.as_deref())
+    if (incomplete || !choice.is_some_and(|c| c.explicit_override)) && app_off(s, app) {
+        return Err(IpcError::new(
+            "app_not_recorded",
+            "This meeting's app is set to Don’t record. Start the recording yourself.",
+        ));
+    }
+    Ok(())
 }
 
 /// The meeting app is set to "Don't record".
@@ -373,7 +395,7 @@ fn calendar_notice(
 /// Checks a Record answer to `reminder` again and gives the start it makes.
 /// A reminder of another profile or library, an expired one, one answered
 /// while something records or starts, one whose occurrence was cancelled or
-/// moved in the calendar cache, or one whose occurrence or app is now "Don't
+/// moved in the calendar cache, or one whose effective policy is now "Don't
 /// record" starts nothing. Install and maintenance holds are checked by the
 /// start itself. Reads the calendar cache: call it off the async runtime.
 pub(crate) fn admit_reminder_start(
@@ -401,21 +423,6 @@ pub(crate) fn admit_reminder_start(
             "BroScribe is already recording.",
         ));
     }
-    match crate::calendar::read_policy(s, &reminder.event_id) {
-        Ok(Some(EventRecordingPolicy::Never)) => {
-            return Err(IpcError::new(
-                "event_not_recorded",
-                "This meeting is set to Don’t record. Start the recording yourself.",
-            ));
-        }
-        Ok(_) => {}
-        Err(_) => {
-            return Err(IpcError::new(
-                "event_policy_unavailable",
-                "BroScribe couldn't check this meeting's recording choice. Start the recording yourself.",
-            ));
-        }
-    }
     let read = crate::integrations::cached_calendars(s, false)
         .map_err(|_| {
             IpcError::new(
@@ -430,12 +437,7 @@ pub(crate) fn admit_reminder_start(
             "This meeting was cancelled or moved. Start the recording yourself.",
         ));
     };
-    if app_off(s, event.app.as_deref()) {
-        return Err(IpcError::new(
-            "app_not_recorded",
-            "This meeting's app is set to Don’t record. Start the recording yourself.",
-        ));
-    }
+    check_reminder_policy(s, &reminder.event_id, event.app.as_deref(), read.incomplete)?;
     Ok(RecordStartParams {
         title: event.title.clone(),
         app: event.app.clone(),

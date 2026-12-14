@@ -9,6 +9,7 @@ use gpui::{
 };
 
 use super::{body, caption, column, label, row, section};
+use crate::i18n::{self, Key};
 use crate::state::{AppEvent, SettingsPage};
 use crate::ui::kit::{
     self, ActionSize, ActionStyle, ActionVariant, AvatarIdentity, FlagKind, StatusKind,
@@ -267,12 +268,8 @@ impl TodayView {
             .effective_policy
             .or_else(|| event.policy.filter(|choice| event.allows_policy(*choice)));
         let app_cap = match event.app_policy {
-            Some(EventRecordingPolicy::Ask) => {
-                Some("The meeting app is set to Ask me in Recording settings.")
-            }
-            Some(EventRecordingPolicy::Never) => {
-                Some("The meeting app is set to Don’t record in Recording settings.")
-            }
+            Some(EventRecordingPolicy::Ask) => Some(i18n::t(Key::TodayPolicyAppAsk, cx)),
+            Some(EventRecordingPolicy::Never) => Some(i18n::t(Key::TodayPolicyAppNever, cx)),
             _ => None,
         };
         self.policy_popover.render(

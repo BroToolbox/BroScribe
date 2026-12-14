@@ -6,7 +6,9 @@
 # A meeting starts when an app below holds the microphone and its rule
 # matches. Rules with `title_patterns` also need a window title to match;
 # titles depend on the platform (optional Screen Recording on macOS; X11
-# on Linux) — without them `policy_without_titles` applies.
+# on Linux). When titles are unreadable, `policy_without_titles` caps
+# detection. If omitted, the rule's own `policy` is the cap. A setting for
+# the app or a calendar event cannot raise it.
 # Patterns are case-insensitive globs (`*` any run, `?` one character).
 # `bundle_ids` accepts macOS bundles, Linux PipeWire application ids / binary
 # names, and Windows executable file names (never installation paths).

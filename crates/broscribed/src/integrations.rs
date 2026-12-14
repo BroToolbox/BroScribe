@@ -2618,7 +2618,7 @@ mod tests {
     #[tokio::test]
     async fn calendar_authority_failure_excludes_its_events_and_requires_recording_confirmation() {
         use broscribe_core::{calendar::EventRecordingPolicy, fsutil};
-        use broscribe_detect::Policy;
+        use broscribe_detect::{Policy, PolicyChoice};
         use broscribe_integrations::{AccountState, AccountStatus, upcoming::set_event_policy};
         use chrono::{TimeDelta, Utc};
 
@@ -2670,28 +2670,32 @@ mod tests {
             let accounts = Arc::new(accounts);
             let daemon = calendar_policy_daemon(tmp.path(), accounts.clone(), "auto");
             let cap = |app| {
-                crate::calendar::detection_cap(&daemon.shared, &Default::default(), app, now).0
+                crate::calendar::detection_policy(&daemon.shared, &Default::default(), app, now).0
             };
-            assert_eq!(cap("teams"), Policy::Auto);
+            assert_eq!(cap("teams"), PolicyChoice::Cap(Policy::Auto));
             for (policy, detection_policy) in [
                 (EventRecordingPolicy::Never, Policy::Off),
                 (EventRecordingPolicy::Ask, Policy::Ask),
             ] {
-                set_event_policy(&data, &id, policy).unwrap();
-                assert_eq!(cap("teams"), detection_policy);
+                // The failed source may hide an occurrence rule, so even an
+                // explicit choice only caps while the read is incomplete.
+                set_event_policy(&data, &id, policy, false).unwrap();
+                assert_eq!(cap("teams"), PolicyChoice::Cap(detection_policy));
+                set_event_policy(&data, &id, policy, true).unwrap();
+                assert_eq!(cap("teams"), PolicyChoice::Override(detection_policy));
                 *lock(&accounts.calendar_failure) = Some(provider);
                 let (read, _) = cached_calendars(&daemon.shared, true).unwrap();
                 assert!(read.incomplete);
                 assert!(read.cache.events.iter().all(|event| event.app.is_none()));
                 assert!(read.cache.events.iter().any(|event| event.id == "event-b"));
-                assert_eq!(cap("teams"), Policy::Ask);
+                assert_eq!(cap("teams"), PolicyChoice::IncompleteCalendar);
                 *lock(&accounts.calendar_failure) = None;
             }
 
             // The failed source could hide a saved Never. Check both app rules
             // through the daemon with a held mic and an active prompt subscriber.
             *lock(&accounts.calendar_failure) = Some(provider);
-            set_event_policy(&data, &id, EventRecordingPolicy::Never).unwrap();
+            set_event_policy(&data, &id, EventRecordingPolicy::Never, true).unwrap();
             assert_calendar_failure_requires_confirmation(&daemon).await;
         }
     }
@@ -2700,7 +2704,7 @@ mod tests {
     #[tokio::test]
     async fn calendar_metadata_failures_require_recording_confirmation() {
         use broscribe_core::{calendar::EventRecordingPolicy, fsutil};
-        use broscribe_detect::Policy;
+        use broscribe_detect::{Policy, PolicyChoice};
         use broscribe_integrations::upcoming::set_event_policy;
         use chrono::{TimeDelta, Utc};
 
@@ -2743,20 +2747,21 @@ mod tests {
             .unwrap();
 
             let daemon = calendar_policy_daemon(tmp.path(), Arc::new(accounts), "auto");
-            set_event_policy(&data, &id, EventRecordingPolicy::Never).unwrap();
+            set_event_policy(&data, &id, EventRecordingPolicy::Never, true).unwrap();
             let cap = || {
-                crate::calendar::detection_cap(&daemon.shared, &Default::default(), "teams", now).0
+                crate::calendar::detection_policy(&daemon.shared, &Default::default(), "teams", now)
+                    .0
             };
-            assert_eq!(cap(), Policy::Off);
+            assert_eq!(cap(), PolicyChoice::Override(Policy::Off));
 
             let path = dir.join(file);
             std::fs::rename(&path, dir.join("hidden.json")).unwrap();
-            assert_eq!(cap(), Policy::Auto, "missing {file}");
+            assert_eq!(cap(), PolicyChoice::Cap(Policy::Auto), "missing {file}");
             // A symlink loop fails path lookup even when run with elevated permissions.
             std::os::unix::fs::symlink(file, &path).unwrap();
             let error = std::fs::metadata(&path).unwrap_err();
             assert_ne!(error.kind(), std::io::ErrorKind::NotFound);
-            assert_eq!(cap(), Policy::Ask, "unreadable {file}");
+            assert_eq!(cap(), PolicyChoice::IncompleteCalendar, "unreadable {file}");
             let (read, _) = cached_calendars(&daemon.shared, true).unwrap();
             assert!(read.incomplete);
             assert!(read.cache.events.iter().all(|event| event.app.is_none()));
@@ -2955,7 +2960,7 @@ mod tests {
 
         for policy in [EventRecordingPolicy::Ask, EventRecordingPolicy::Never] {
             let error = daemon
-                .handle(Request::new(Call::CalendarPolicy {
+                .handle(Request::new(Call::CalendarPolicyOverride {
                     event_id: event_id.clone(),
                     policy,
                 }))
@@ -2965,8 +2970,16 @@ mod tests {
             assert_eq!(error.code, "already_detected");
         }
         assert_eq!(event_policy(&data, &event_id).unwrap(), None);
+        let error = daemon
+            .handle(Request::new(Call::CalendarPolicyClear {
+                event_id: event_id.clone(),
+            }))
+            .await
+            .outcome
+            .unwrap_err();
+        assert_eq!(error.code, "already_detected");
         daemon
-            .handle(Request::new(Call::CalendarPolicy {
+            .handle(Request::new(Call::CalendarPolicyOverride {
                 event_id: later_id.clone(),
                 policy: EventRecordingPolicy::Never,
             }))
@@ -2974,7 +2987,7 @@ mod tests {
             .outcome
             .unwrap();
         assert_eq!(
-            event_policy(&data, &later_id).unwrap(),
+            event_policy(&data, &later_id).unwrap().map(|c| c.policy),
             Some(EventRecordingPolicy::Never)
         );
 
@@ -3157,6 +3170,7 @@ mod tests {
                 "Recording policy unconfirmed"
             );
 
+            // An older caller: the choice can only lower the app rule.
             let saved = daemon
                 .handle(Request::new(Call::CalendarPolicy {
                     event_id: id.clone(),
@@ -3214,6 +3228,904 @@ mod tests {
                 "agenda read triggered a sync"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn calendar_explicit_event_choice_replaces_the_app_rule_and_default_restores_it() {
+        use broscribe_core::calendar::EventRecordingPolicy;
+        use broscribe_detect::{DetectState, FakeClock, Policy, PolicyChoice};
+        use broscribe_integrations::upcoming::{UpcomingCalendar, event_policy, set_event_policy};
+        use broscribe_ipc::{Call, Request};
+        use broscribe_platform::fakes::{FakeMicUsageMonitor, FakeWindowInspector};
+        use chrono::{TimeDelta, Utc};
+
+        // An app rule of off or auto, lifted or lowered for one occurrence.
+        for (app_setting, choice, expected, label) in [
+            (
+                "off",
+                EventRecordingPolicy::Auto,
+                DetectState::Active,
+                "Will record automatically",
+            ),
+            (
+                "off",
+                EventRecordingPolicy::Ask,
+                DetectState::Asking,
+                "Will ask before recording",
+            ),
+            (
+                "auto",
+                EventRecordingPolicy::Never,
+                DetectState::Ignored,
+                "Won’t record automatically",
+            ),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let data = tmp.path().join("data");
+            let starts = Utc::now() + TimeDelta::minutes(2);
+            let account = remote_ref('a');
+            let mut accounts = remote_fixture(starts);
+            accounts.allow_google_authority = true;
+            let event = &mut accounts.caches.get_mut(&account).unwrap().events[0];
+            event.occurrence_id = Some(starts.to_rfc3339());
+            event.app = Some("teams".into());
+            let id = event.recording_policy_id().unwrap();
+            let accounts = Arc::new(accounts);
+            let daemon = calendar_policy_daemon(tmp.path(), accounts.clone(), app_setting);
+            let call = |policy, explicit_override| {
+                Request::new(match policy {
+                    Some(policy) if explicit_override => Call::CalendarPolicyOverride {
+                        event_id: id.clone(),
+                        policy,
+                    },
+                    Some(policy) => Call::CalendarPolicy {
+                        event_id: id.clone(),
+                        policy,
+                    },
+                    None => Call::CalendarPolicyClear {
+                        event_id: id.clone(),
+                    },
+                })
+            };
+            let agenda = || async {
+                let result = daemon
+                    .handle(Request::new(Call::CalendarUpcoming {
+                        limit: 10,
+                        library: None,
+                    }))
+                    .await
+                    .outcome
+                    .unwrap();
+                serde_json::from_value::<UpcomingCalendar>(result)
+                    .unwrap()
+                    .events
+                    .into_iter()
+                    .find(|event| event.event_id.as_deref() == Some(id.as_str()))
+                    .unwrap()
+            };
+            // No mic holder yet: the detector only supplies the app rules.
+            daemon
+                .start_detection(
+                    Box::new(FakeMicUsageMonitor::new(Vec::new())),
+                    Box::new(FakeWindowInspector::default()),
+                    Box::new(FakeClock::new()),
+                )
+                .unwrap();
+
+            let before = agenda().await;
+            assert!(before.allows_policy(EventRecordingPolicy::Auto));
+            assert!(!before.policy_overridden && !before.explicit_override);
+            let app_rule = before.effective_policy;
+
+            let reminder = crate::reminders::CalendarReminder {
+                data_dir: data.clone(),
+                library: daemon.shared.lib.root().to_owned(),
+                event_id: id.clone(),
+                title: None,
+                app: Some("teams".into()),
+                start: starts,
+                expires_at: starts + TimeDelta::minutes(10),
+            };
+            let can_record = || {
+                crate::reminders::admit_reminder_start(&daemon.shared, &reminder, starts).is_ok()
+            };
+
+            // An older caller's choice only lowers the app rule, never lifts it.
+            let saved = daemon
+                .handle(call(Some(EventRecordingPolicy::Auto), false))
+                .await
+                .outcome
+                .unwrap();
+            assert_eq!(saved["explicit_override"], false);
+            assert_eq!(saved["effective_policy"], serde_json::json!(app_rule));
+            let legacy = agenda().await;
+            assert!(legacy.policy_overridden && !legacy.explicit_override);
+            assert_eq!(legacy.effective_policy, app_rule);
+            assert_eq!(can_record(), app_setting != "off");
+
+            let saved = daemon
+                .handle(call(Some(choice), true))
+                .await
+                .outcome
+                .unwrap();
+            assert_eq!(saved["explicit_override"], true);
+            assert_eq!(saved["effective_policy"], serde_json::json!(choice));
+            assert_eq!(saved["policy_label"], label);
+            let explicit = agenda().await;
+            assert!(explicit.policy_overridden && explicit.explicit_override);
+            assert_eq!(explicit.effective_policy, Some(choice));
+            assert_eq!(explicit.policy_label, label);
+            assert_eq!(can_record(), choice != EventRecordingPolicy::Never);
+            if app_setting == "off" {
+                // A failed read of a different source can hide restrictions.
+                *lock(&accounts.calendar_failure) = Some(IntegrationId::Google);
+                assert_eq!(
+                    crate::reminders::admit_reminder_start(&daemon.shared, &reminder, starts)
+                        .unwrap_err()
+                        .code,
+                    "app_not_recorded"
+                );
+                *lock(&accounts.calendar_failure) = None;
+            }
+            assert_eq!(
+                crate::calendar::detection_policy(
+                    &daemon.shared,
+                    &Default::default(),
+                    "teams",
+                    starts
+                )
+                .0,
+                PolicyChoice::Override(match choice {
+                    EventRecordingPolicy::Auto => Policy::Auto,
+                    EventRecordingPolicy::Ask => Policy::Ask,
+                    EventRecordingPolicy::Never => Policy::Off,
+                })
+            );
+
+            // `default` removes the file and returns to the app rule.
+            let cleared = daemon.handle(call(None, true)).await.outcome.unwrap();
+            assert_eq!(cleared["policy"], serde_json::Value::Null);
+            assert_eq!(cleared["effective_policy"], serde_json::json!(app_rule));
+            assert_eq!(event_policy(&data, &id).unwrap(), None);
+            let restored = agenda().await;
+            assert!(!restored.policy_overridden && !restored.explicit_override);
+            assert_eq!(restored.effective_policy, app_rule);
+            assert_eq!(can_record(), app_setting != "off");
+
+            // A held mic now follows the saved choice, also across a reload.
+            set_event_policy(&data, &id, choice, true).unwrap();
+            daemon
+                .start_detection(
+                    Box::new(FakeMicUsageMonitor::new(vec![
+                        broscribe_platform::MicUser {
+                            pid: 42,
+                            bundle_id: Some("com.microsoft.teams2".into()),
+                            ..Default::default()
+                        },
+                    ])),
+                    Box::new(FakeWindowInspector::default()),
+                    Box::new(FakeClock::new()),
+                )
+                .unwrap();
+            crate::detection::tick(&daemon).await;
+            daemon
+                .handle(Request::new(Call::DetectReload))
+                .await
+                .outcome
+                .unwrap();
+            assert_eq!(
+                lock(&daemon.shared.detector)
+                    .as_ref()
+                    .unwrap()
+                    .state("teams"),
+                expected,
+                "app rule {app_setting}"
+            );
+            // An open prompt is already this call's detection, so neither a change
+            // nor `default` applies. A silenced one is not open.
+            for request in [
+                call(Some(EventRecordingPolicy::Auto), true),
+                call(None, true),
+            ] {
+                let outcome = daemon.handle(request).await.outcome;
+                if matches!(expected, DetectState::Asking | DetectState::Active) {
+                    assert_eq!(outcome.unwrap_err().code, "already_detected");
+                } else {
+                    // A change cannot undo an Ignore during this mic hold.
+                    assert_eq!(outcome.unwrap()["effective_policy"], "never");
+                    assert_eq!(
+                        agenda().await.effective_policy,
+                        Some(EventRecordingPolicy::Never)
+                    );
+                    crate::detection::tick(&daemon).await;
+                    assert_eq!(
+                        lock(&daemon.shared.detector)
+                            .as_ref()
+                            .unwrap()
+                            .state("teams"),
+                        DetectState::Ignored
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn calendar_unreadable_config_caps_explicit_auto_at_ask_and_recovers() {
+        use broscribe_core::calendar::EventRecordingPolicy;
+        use broscribe_detect::{DetectState, FakeClock};
+        use broscribe_integrations::upcoming::UpcomingCalendar;
+        use broscribe_ipc::{Call, Request};
+        use broscribe_platform::fakes::{FakeMicUsageMonitor, FakeWindowInspector};
+        use chrono::{TimeDelta, Utc};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let starts = Utc::now() + TimeDelta::minutes(2);
+        let account = remote_ref('a');
+        let mut accounts = remote_fixture(starts);
+        accounts.allow_google_authority = true;
+        let event = &mut accounts.caches.get_mut(&account).unwrap().events[0];
+        event.occurrence_id = Some(starts.to_rfc3339());
+        event.app = Some("teams".into());
+        let id = event.recording_policy_id().unwrap();
+        let daemon = calendar_policy_daemon(tmp.path(), Arc::new(accounts), "off");
+        daemon
+            .start_detection(
+                Box::new(FakeMicUsageMonitor::new(vec![
+                    broscribe_platform::MicUser {
+                        pid: 42,
+                        bundle_id: Some("com.microsoft.teams2".into()),
+                        ..Default::default()
+                    },
+                ])),
+                Box::new(FakeWindowInspector::default()),
+                Box::new(FakeClock::new()),
+            )
+            .unwrap();
+
+        std::fs::write(data.join("config.toml"), "[broken\n").unwrap();
+        daemon
+            .handle(Request::new(Call::DetectReload))
+            .await
+            .outcome
+            .unwrap();
+
+        let saved = daemon
+            .handle(Request::new(Call::CalendarPolicyOverride {
+                event_id: id.clone(),
+                policy: EventRecordingPolicy::Auto,
+            }))
+            .await
+            .outcome
+            .unwrap();
+        assert_eq!(saved["effective_policy"], "ask");
+        assert_eq!(saved["policy_label"], "Will ask before recording");
+
+        let agenda: UpcomingCalendar = serde_json::from_value(
+            daemon
+                .handle(Request::new(Call::CalendarUpcoming {
+                    limit: 10,
+                    library: None,
+                }))
+                .await
+                .outcome
+                .unwrap(),
+        )
+        .unwrap();
+        let item = agenda
+            .events
+            .iter()
+            .find(|event| event.event_id.as_deref() == Some(id.as_str()))
+            .unwrap();
+        assert_eq!(item.effective_policy, Some(EventRecordingPolicy::Ask));
+
+        crate::detection::tick(&daemon).await;
+        assert_eq!(
+            lock(&daemon.shared.detector)
+                .as_ref()
+                .unwrap()
+                .state("teams"),
+            DetectState::Asking
+        );
+
+        std::fs::write(
+            data.join("config.toml"),
+            "[detect.policies]\nteams = \"off\"\n",
+        )
+        .unwrap();
+        daemon
+            .handle(Request::new(Call::DetectReload))
+            .await
+            .outcome
+            .unwrap();
+        let recovered: UpcomingCalendar = serde_json::from_value(
+            daemon
+                .handle(Request::new(Call::CalendarUpcoming {
+                    limit: 10,
+                    library: None,
+                }))
+                .await
+                .outcome
+                .unwrap(),
+        )
+        .unwrap();
+        let item = recovered
+            .events
+            .iter()
+            .find(|event| event.event_id.as_deref() == Some(id.as_str()))
+            .unwrap();
+        assert_eq!(item.effective_policy, Some(EventRecordingPolicy::Auto));
+    }
+
+    #[tokio::test]
+    async fn calendar_off_held_early_join_reports_never_and_explicit_policy_rearms_the_call() {
+        calendar_off_held_early_join(false, None).await;
+    }
+
+    #[tokio::test]
+    async fn calendar_never_saved_during_an_off_held_call_latches_ignored() {
+        calendar_off_held_early_join(true, None).await;
+        calendar_off_held_early_join(true, Some(IntegrationId::SystemCalendar)).await;
+    }
+
+    async fn calendar_off_held_early_join(
+        exclude_call: bool,
+        failed_source: Option<IntegrationId>,
+    ) {
+        use broscribe_core::{calendar::EventRecordingPolicy, fsutil};
+        use broscribe_detect::{Clock as _, DetectState, FakeClock, Rearm};
+        use broscribe_integrations::upcoming::{UpcomingCalendar, set_event_policy};
+        use broscribe_ipc::{Call, Request};
+        use broscribe_platform::{
+            MicUser,
+            fakes::{FakeMicUsageMonitor, FakeWindowInspector},
+        };
+        use chrono::{TimeDelta, Utc};
+
+        // 1. Joining an off-app call before the 5-minute window latches OffHeld;
+        // once the occurrence enters the window, no recording starts and the
+        // agenda reports "Won’t record automatically" for that hold.
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let clock = FakeClock::new();
+        let now: chrono::DateTime<Utc> = clock.wall().into();
+        let starts = now + TimeDelta::minutes(10);
+        let mut accounts = remote_fixture(now);
+        let stamp = GoogleCalendarStamp {
+            generation: 7,
+            selection_generation: 11,
+        };
+        accounts.caches.clear();
+        lock(&accounts.accounts).clear();
+        accounts.allow_google_authority = true;
+        accounts.google_authority = Some(stamp);
+
+        let dir = broscribe_integrations::account_dir(&data, IntegrationId::Google);
+        std::fs::create_dir_all(&dir).unwrap();
+        fsutil::write_json_atomic(
+            &dir.join("state.json"),
+            &AccountState {
+                generation: stamp.generation,
+                selection_generation: stamp.selection_generation,
+                status: AccountStatus::Active,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut event = broscribe_integrations::CalendarEvent {
+            id: "ev-early".into(),
+            integration: IntegrationId::Google,
+            title: Some("Early join".into()),
+            start: starts,
+            end: starts + TimeDelta::minutes(30),
+            join_links: Vec::new(),
+            app: Some("teams".into()),
+            attendees: Vec::new(),
+            account_generation: None,
+            remote: None,
+            google: Some(stamp),
+            ical_uid: Some("uid-early".into()),
+            occurrence_id: Some(starts.to_rfc3339()),
+        };
+        let id = event.recording_policy_id().unwrap();
+        CalendarCache {
+            events: vec![event.clone()],
+        }
+        .save_private(&dir.join("calendar.json"))
+        .unwrap();
+        set_event_policy(&data, &id, EventRecordingPolicy::Auto, true).unwrap();
+
+        let accounts = Arc::new(accounts);
+        let daemon = calendar_policy_daemon(tmp.path(), accounts.clone(), "off");
+        daemon
+            .start_detection(
+                Box::new(FakeMicUsageMonitor::new(vec![MicUser {
+                    pid: 42,
+                    bundle_id: Some("com.microsoft.teams2".into()),
+                    ..Default::default()
+                }])),
+                Box::new(FakeWindowInspector::default()),
+                Box::new(clock),
+            )
+            .unwrap();
+        crate::detection::tick(&daemon).await;
+        assert!(
+            lock(&daemon.shared.detector)
+                .as_ref()
+                .unwrap()
+                .is_off_held("teams")
+        );
+
+        // Shift start into the 5-minute matching window while keeping the same occurrence ID.
+        event.start = now + TimeDelta::minutes(2);
+        event.end = now + TimeDelta::minutes(32);
+        CalendarCache {
+            events: vec![event.clone()],
+        }
+        .save_private(&dir.join("calendar.json"))
+        .unwrap();
+        crate::detection::tick(&daemon).await;
+        assert_eq!(
+            lock(&daemon.shared.detector)
+                .as_ref()
+                .unwrap()
+                .state("teams"),
+            DetectState::Idle
+        );
+        let agenda: UpcomingCalendar = serde_json::from_value(
+            daemon
+                .handle(Request::new(Call::CalendarUpcoming {
+                    limit: 10,
+                    library: None,
+                }))
+                .await
+                .outcome
+                .unwrap(),
+        )
+        .unwrap();
+        let row = agenda
+            .events
+            .iter()
+            .find(|e| e.event_id.as_deref() == Some(id.as_str()))
+            .unwrap();
+        assert!(row.meeting_app_detected);
+        assert_eq!(row.effective_policy, Some(EventRecordingPolicy::Never));
+        assert_eq!(row.policy_label, "Won’t record automatically");
+
+        if exclude_call {
+            // A successful Never save takes effect for this hold, even if a
+            // subsequent write replaces it before the detector polls again.
+            *lock(&accounts.calendar_failure) = failed_source;
+            let saved = daemon
+                .handle(Request::new(Call::CalendarPolicyOverride {
+                    event_id: id.clone(),
+                    policy: EventRecordingPolicy::Never,
+                }))
+                .await
+                .outcome
+                .unwrap();
+            if failed_source.is_some() {
+                assert!(saved["effective_policy"].is_null());
+                *lock(&accounts.calendar_failure) = None;
+            } else {
+                assert_eq!(saved["effective_policy"], "never");
+            }
+            assert_eq!(
+                lock(&daemon.shared.detector)
+                    .as_ref()
+                    .unwrap()
+                    .state("teams"),
+                DetectState::Ignored
+            );
+        }
+
+        let saved = daemon
+            .handle(Request::new(Call::CalendarPolicyOverride {
+                event_id: id.clone(),
+                policy: EventRecordingPolicy::Auto,
+            }))
+            .await
+            .outcome
+            .unwrap();
+        if exclude_call {
+            assert_eq!(saved["effective_policy"], "never");
+        } else {
+            assert!(saved["effective_policy"].is_null());
+        }
+        assert_eq!(
+            lock(&daemon.shared.detector)
+                .as_ref()
+                .unwrap()
+                .pending_rearm("teams")
+                .cloned(),
+            (!exclude_call).then(|| Rearm::Occurrence(id.clone()))
+        );
+        if exclude_call {
+            broscribe_core::config::Config::update(&data, |config| {
+                config.detect.policies.insert("teams".into(), "auto".into());
+                Ok(())
+            })
+            .unwrap();
+            daemon
+                .handle(Request::new(Call::DetectReload))
+                .await
+                .outcome
+                .unwrap();
+            // Once the occurrence has disappeared, the app rule still
+            // cannot restart the call on the same microphone hold.
+            CalendarCache::default()
+                .save_private(&dir.join("calendar.json"))
+                .unwrap();
+        }
+        crate::detection::tick(&daemon).await;
+        assert_eq!(
+            lock(&daemon.shared.detector)
+                .as_ref()
+                .unwrap()
+                .state("teams"),
+            if exclude_call {
+                DetectState::Ignored
+            } else {
+                DetectState::Active
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn calendar_off_held_rearms_across_nonmatching_tab_and_mic_debounce() {
+        use broscribe_core::{calendar::EventRecordingPolicy, fsutil};
+        use broscribe_detect::{Clock as _, DetectState, FakeClock, Rearm};
+        use broscribe_integrations::upcoming::{UpcomingCalendar, set_event_policy};
+        use broscribe_ipc::{Call, Request};
+        use broscribe_platform::{
+            MicUsageMonitor, MicUser, WindowInfo, WindowInspector, fakes::FakeMicUsageMonitor,
+        };
+        use chrono::{TimeDelta, Utc};
+        use std::time::Duration;
+
+        struct SharedMic(Arc<FakeMicUsageMonitor>);
+        impl MicUsageMonitor for SharedMic {
+            fn mic_users(&self) -> broscribe_platform::Result<Vec<MicUser>> {
+                self.0.mic_users()
+            }
+        }
+        struct SharedWindows(Arc<Mutex<Vec<WindowInfo>>>);
+        impl WindowInspector for SharedWindows {
+            fn windows(&self) -> broscribe_platform::Result<Vec<WindowInfo>> {
+                Ok(lock(&self.0).clone())
+            }
+        }
+        struct SharedClock(Arc<FakeClock>);
+        impl broscribe_detect::Clock for SharedClock {
+            fn now(&self) -> std::time::Instant {
+                self.0.now()
+            }
+            fn wall(&self) -> std::time::SystemTime {
+                self.0.wall()
+            }
+        }
+
+        // Case 1: OffHeld on a browser rule (`meet`) survives a non-matching tab
+        // while `mic_held == true`, keeps `effective_policy: "never"`, and
+        // still rearms on an explicit Auto save.
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let clock = Arc::new(FakeClock::new());
+        let now: chrono::DateTime<Utc> = clock.wall().into();
+        let starts = now + TimeDelta::minutes(10);
+        let mut accounts = remote_fixture(now);
+        let stamp = GoogleCalendarStamp {
+            generation: 7,
+            selection_generation: 11,
+        };
+        accounts.caches.clear();
+        lock(&accounts.accounts).clear();
+        accounts.allow_google_authority = true;
+        accounts.google_authority = Some(stamp);
+
+        let dir = broscribe_integrations::account_dir(&data, IntegrationId::Google);
+        std::fs::create_dir_all(&dir).unwrap();
+        fsutil::write_json_atomic(
+            &dir.join("state.json"),
+            &AccountState {
+                generation: stamp.generation,
+                selection_generation: stamp.selection_generation,
+                status: AccountStatus::Active,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut event = broscribe_integrations::CalendarEvent {
+            id: "ev-meet-tab".into(),
+            integration: IntegrationId::Google,
+            title: Some("Browser sync".into()),
+            start: starts,
+            end: starts + TimeDelta::minutes(30),
+            join_links: Vec::new(),
+            app: Some("meet".into()),
+            attendees: Vec::new(),
+            account_generation: None,
+            remote: None,
+            google: Some(stamp),
+            ical_uid: Some("uid-meet-tab".into()),
+            occurrence_id: Some(starts.to_rfc3339()),
+        };
+        let meet_id = event.recording_policy_id().unwrap();
+        CalendarCache {
+            events: vec![event.clone()],
+        }
+        .save_private(&dir.join("calendar.json"))
+        .unwrap();
+
+        let daemon = calendar_policy_daemon(tmp.path(), Arc::new(accounts), "off");
+        broscribe_core::config::Config::update(&data, |config| {
+            config.detect.policies.insert("meet".into(), "off".into());
+            Ok(())
+        })
+        .unwrap();
+        let mic = Arc::new(FakeMicUsageMonitor::new(vec![MicUser {
+            pid: 42,
+            bundle_id: Some("com.google.Chrome".into()),
+            ..Default::default()
+        }]));
+        let windows = Arc::new(Mutex::new(vec![WindowInfo {
+            pid: 42,
+            app: "Google Chrome".into(),
+            bundle_id: Some("com.google.Chrome".into()),
+            title: Some("Meet - Browser sync".into()),
+        }]));
+        daemon
+            .start_detection(
+                Box::new(SharedMic(mic.clone())),
+                Box::new(SharedWindows(windows.clone())),
+                Box::new(SharedClock(clock.clone())),
+            )
+            .unwrap();
+        crate::detection::tick(&daemon).await;
+        assert!(
+            lock(&daemon.shared.detector)
+                .as_ref()
+                .unwrap()
+                .is_off_held("meet")
+        );
+
+        // Enter the 5-minute window and switch Chrome to a non-matching tab while holding the mic.
+        event.start = now + TimeDelta::minutes(2);
+        event.end = now + TimeDelta::minutes(32);
+        let mut other = event.clone();
+        other.id = "ev-other-tab".into();
+        other.ical_uid = Some("uid-other-tab".into());
+        other.start = starts;
+        other.end = starts + TimeDelta::minutes(30);
+        let other_id = other.recording_policy_id().unwrap();
+        CalendarCache {
+            events: vec![event.clone(), other.clone()],
+        }
+        .save_private(&dir.join("calendar.json"))
+        .unwrap();
+        *lock(&windows) = vec![WindowInfo {
+            pid: 42,
+            app: "Google Chrome".into(),
+            bundle_id: Some("com.google.Chrome".into()),
+            title: Some("Inbox - Browser".into()),
+        }];
+        clock.advance(Duration::from_secs(1));
+        crate::detection::tick(&daemon).await;
+
+        // A hidden tab can start on return after an app-rule upgrade.
+        // Reverting the rule cancels that pending change.
+        for policy in ["off", "auto", "off"] {
+            broscribe_core::config::Config::update(&data, |config| {
+                config.detect.policies.insert("meet".into(), policy.into());
+                Ok(())
+            })
+            .unwrap();
+            daemon.reload_detection().await.unwrap();
+            crate::detection::tick(&daemon).await;
+            let agenda: UpcomingCalendar = serde_json::from_value(
+                daemon
+                    .handle(Request::new(Call::CalendarUpcoming {
+                        limit: 10,
+                        library: None,
+                    }))
+                    .await
+                    .outcome
+                    .unwrap(),
+            )
+            .unwrap();
+            let row = agenda
+                .events
+                .iter()
+                .find(|e| e.event_id.as_deref() == Some(meet_id.as_str()))
+                .unwrap();
+            assert!(!row.meeting_app_detected);
+            if policy == "auto" {
+                assert_eq!(row.effective_policy, None);
+                assert_eq!(row.policy_label, "Recording policy unconfirmed");
+            } else {
+                assert_eq!(row.effective_policy, Some(EventRecordingPolicy::Never));
+                assert_eq!(row.policy_label, "Won’t record automatically");
+            }
+        }
+
+        let saved = daemon
+            .handle(Request::new(Call::CalendarPolicyOverride {
+                event_id: meet_id.clone(),
+                policy: EventRecordingPolicy::Auto,
+            }))
+            .await
+            .outcome
+            .unwrap();
+        assert!(saved["effective_policy"].is_null(), "{saved}");
+        assert_eq!(saved["policy_label"], "Recording policy unconfirmed");
+        let held = || {
+            let detector = lock(&daemon.shared.detector);
+            let detector = detector.as_ref().unwrap();
+            (
+                detector.state("meet"),
+                detector.pending_rearm("meet").cloned(),
+            )
+        };
+        assert_eq!(
+            held(),
+            (DetectState::Idle, Some(Rearm::Occurrence(meet_id.clone())))
+        );
+
+        daemon
+            .handle(Request::new(Call::CalendarPolicyOverride {
+                event_id: other_id.clone(),
+                policy: EventRecordingPolicy::Never,
+            }))
+            .await
+            .outcome
+            .unwrap();
+        assert_eq!(
+            held(),
+            (DetectState::Idle, Some(Rearm::Occurrence(meet_id.clone())))
+        );
+
+        // While the browser tab is hidden, the cache changes which
+        // occurrence matches. A complete qualifying poll must reject B.
+        other.start = event.start;
+        other.end = event.end;
+        set_event_policy(&data, &other_id, EventRecordingPolicy::Auto, true).unwrap();
+        CalendarCache {
+            events: vec![other],
+        }
+        .save_private(&dir.join("calendar.json"))
+        .unwrap();
+        crate::detection::tick(&daemon).await;
+        assert_eq!(
+            held(),
+            (DetectState::Idle, Some(Rearm::Occurrence(meet_id.clone())))
+        );
+
+        lock(&windows)[0].title = Some("Meet - Browser sync".into());
+        crate::detection::tick(&daemon).await;
+        assert_eq!(held(), (DetectState::Idle, None));
+
+        CalendarCache {
+            events: vec![event.clone()],
+        }
+        .save_private(&dir.join("calendar.json"))
+        .unwrap();
+        crate::detection::tick(&daemon).await;
+        assert_eq!(held(), (DetectState::Idle, None));
+
+        daemon
+            .handle(Request::new(Call::CalendarPolicyOverride {
+                event_id: meet_id.clone(),
+                policy: EventRecordingPolicy::Auto,
+            }))
+            .await
+            .outcome
+            .unwrap();
+        std::fs::write(dir.join("calendar.json"), b"broken cache").unwrap();
+        crate::detection::tick(&daemon).await;
+        assert_eq!(
+            held(),
+            (DetectState::Idle, Some(Rearm::Occurrence(meet_id)))
+        );
+
+        CalendarCache {
+            events: vec![event.clone()],
+        }
+        .save_private(&dir.join("calendar.json"))
+        .unwrap();
+        crate::detection::tick(&daemon).await;
+        assert_eq!(held(), (DetectState::Active, None));
+
+        // Case 2: OffHeld during the <20s mic-release debounce still rearms on
+        // an explicit Auto save, so re-acquiring the mic starts on the next tick.
+        let mut teams_event = event.clone();
+        teams_event.id = "ev-teams-debounce".into();
+        teams_event.app = Some("teams".into());
+        teams_event.ical_uid = Some("uid-teams-debounce".into());
+        teams_event.start = now + TimeDelta::minutes(10);
+        teams_event.end = now + TimeDelta::minutes(40);
+        teams_event.occurrence_id = Some(teams_event.start.to_rfc3339());
+        let teams_id = teams_event.recording_policy_id().unwrap();
+        CalendarCache {
+            events: vec![teams_event.clone()],
+        }
+        .save_private(&dir.join("calendar.json"))
+        .unwrap();
+        mic.set(vec![MicUser {
+            pid: 99,
+            bundle_id: Some("com.microsoft.teams2".into()),
+            ..Default::default()
+        }]);
+        clock.advance(Duration::from_secs(1));
+        crate::detection::tick(&daemon).await;
+        assert!(
+            lock(&daemon.shared.detector)
+                .as_ref()
+                .unwrap()
+                .is_off_held("teams")
+        );
+
+        // Release mic for 5s (<20s debounce) while occurrence enters the matching window.
+        mic.set(Vec::new());
+        crate::detection::tick(&daemon).await;
+        teams_event.start = now + TimeDelta::minutes(2);
+        teams_event.end = now + TimeDelta::minutes(32);
+        CalendarCache {
+            events: vec![teams_event],
+        }
+        .save_private(&dir.join("calendar.json"))
+        .unwrap();
+        clock.advance(Duration::from_secs(5));
+        crate::detection::tick(&daemon).await;
+        assert!(
+            lock(&daemon.shared.detector)
+                .as_ref()
+                .unwrap()
+                .is_off_held("teams")
+        );
+
+        let saved = daemon
+            .handle(Request::new(Call::CalendarPolicyOverride {
+                event_id: teams_id.clone(),
+                policy: EventRecordingPolicy::Auto,
+            }))
+            .await
+            .outcome
+            .unwrap();
+        assert!(saved["effective_policy"].is_null());
+        assert_eq!(saved["policy_label"], "Recording policy unconfirmed");
+        assert_eq!(
+            lock(&daemon.shared.detector)
+                .as_ref()
+                .unwrap()
+                .pending_rearm("teams")
+                .cloned(),
+            Some(Rearm::Occurrence(teams_id.clone()))
+        );
+        crate::detection::tick(&daemon).await;
+        assert_eq!(
+            lock(&daemon.shared.detector)
+                .as_ref()
+                .unwrap()
+                .pending_rearm("teams")
+                .cloned(),
+            Some(Rearm::Occurrence(teams_id.clone()))
+        );
+
+        mic.set(vec![MicUser {
+            pid: 99,
+            bundle_id: Some("com.microsoft.teams2".into()),
+            ..Default::default()
+        }]);
+        clock.advance(Duration::from_secs(1));
+        crate::detection::tick(&daemon).await;
+        assert_eq!(
+            lock(&daemon.shared.detector)
+                .as_ref()
+                .unwrap()
+                .state("teams"),
+            DetectState::Active
+        );
     }
 
     #[tokio::test]

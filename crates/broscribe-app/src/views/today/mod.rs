@@ -826,7 +826,7 @@ impl TodayView {
             "Saving recording policy…".into(),
         ));
         let write = daemon.read(cx).request(
-            Call::CalendarPolicy {
+            Call::CalendarPolicyOverride {
                 event_id: id.clone(),
                 policy,
             },
@@ -838,13 +838,11 @@ impl TodayView {
             let _ = view.update(cx, |view, cx| {
                 view.policy_pending = false;
                 let (kind, text) = match result {
-                    Ok(value) => {
-                        let outcome = value
-                            .get("policy_label")
-                            .and_then(serde_json::Value::as_str)
-                            .unwrap_or("Recording policy unconfirmed");
-                        (StatusKind::Done, format!("Saved. {outcome}."))
-                    }
+                    // Only the refreshed agenda can describe the current mic hold.
+                    Ok(_) => (
+                        StatusKind::Done,
+                        crate::i18n::t(crate::i18n::Key::TodayPolicySaved, cx).to_owned(),
+                    ),
                     Err(error) => (
                         StatusKind::Failed,
                         format!(

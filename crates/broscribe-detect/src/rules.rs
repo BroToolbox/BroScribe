@@ -119,6 +119,12 @@ impl AppRule {
         !self.title_patterns.is_empty()
     }
 
+    /// The cap comes from the detection rule, before app or event overrides.
+    pub fn unreadable_title_cap(&self) -> Option<Policy> {
+        self.needs_title()
+            .then_some(self.policy_without_titles.unwrap_or(self.policy))
+    }
+
     pub fn title_matches(&self, title: &str) -> bool {
         self.title_patterns.iter().any(|p| glob_match(p, title))
     }

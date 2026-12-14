@@ -1790,7 +1790,15 @@ impl Daemon {
                 blocking(move || crate::calendar::upcoming(&s, limit, library.as_deref())).await
             }
             Call::CalendarPolicy { event_id, policy } => {
-                blocking(move || crate::calendar::set_policy(&s, &event_id, policy)).await
+                blocking(move || crate::calendar::set_policy(&s, &event_id, Some(policy), false))
+                    .await
+            }
+            Call::CalendarPolicyOverride { event_id, policy } => {
+                blocking(move || crate::calendar::set_policy(&s, &event_id, Some(policy), true))
+                    .await
+            }
+            Call::CalendarPolicyClear { event_id } => {
+                blocking(move || crate::calendar::set_policy(&s, &event_id, None, false)).await
             }
             Call::AudioCheck { seconds } => {
                 blocking(move || crate::audio_check::run(&s, seconds)).await
@@ -7982,6 +7990,7 @@ pub(crate) mod tests {
             &data,
             &event_id,
             broscribe_core::calendar::EventRecordingPolicy::Never,
+            true,
         )
         .unwrap();
         d.shared
@@ -7993,6 +8002,7 @@ pub(crate) mod tests {
             &data,
             &event_id,
             broscribe_core::calendar::EventRecordingPolicy::Ask,
+            true,
         )
         .unwrap();
 
@@ -8170,6 +8180,7 @@ pub(crate) mod tests {
         let events = teams.set_policies(
             [("teams".to_owned(), broscribe_detect::Policy::Off)].into(),
             None,
+            false,
         );
         assert!(events.is_empty());
         teams.poll().unwrap();
@@ -8687,6 +8698,7 @@ pub(crate) mod tests {
                 .into_iter()
                 .collect(),
             None,
+            false,
         );
         assert!(events.is_empty(), "{events:?}");
         detector.poll().unwrap();
