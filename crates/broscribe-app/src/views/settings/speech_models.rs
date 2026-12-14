@@ -272,6 +272,10 @@ impl SettingsView {
         let error = catalog.error().is_some();
         let asr_test = catalog.asr_test().clone();
         let pulls = catalog.pulls().clone();
+        let using_asr = catalog
+            .using()
+            .filter(|(role, _)| role == ROLE_ASR)
+            .map(|(_, id)| id.to_owned());
         let removing = catalog.removing().map(str::to_owned);
         let removal = catalog.removal().cloned();
         let busy = loading || self.model_actions_busy(cx);
@@ -351,7 +355,9 @@ impl SettingsView {
             ));
         } else {
             for row in visible_rows {
-                let pull = pulls.get(&row.id);
+                let pull = (using_asr.as_deref() != Some(row.id.as_str()))
+                    .then(|| pulls.get(&row.id))
+                    .flatten();
                 let is_removing = removing.as_deref() == Some(row.id.as_str());
                 let card_removal = removal
                     .as_ref()
@@ -625,6 +631,7 @@ impl SettingsView {
         let all_btn = Button::new("settings-speech-filter-all")
             .small()
             .label(i18n::t(Key::SpeechModelsFilterAll, cx))
+            .toggled(active_filter == SpeechModelFilter::All)
             .track_focus(&all_focus)
             .map(|b| {
                 if active_filter == SpeechModelFilter::All {
@@ -642,6 +649,7 @@ impl SettingsView {
         let downloaded_btn = Button::new("settings-speech-filter-downloaded")
             .small()
             .label(i18n::t(Key::SpeechModelsFilterDownloaded, cx))
+            .toggled(active_filter == SpeechModelFilter::Downloaded)
             .map(|b| {
                 if active_filter == SpeechModelFilter::Downloaded {
                     b.outline()
@@ -661,6 +669,7 @@ impl SettingsView {
         let recommended_btn = Button::new("settings-speech-filter-recommended")
             .small()
             .label(i18n::t(Key::SpeechModelsFilterRecommended, cx))
+            .toggled(active_filter == SpeechModelFilter::Recommended)
             .track_focus(&rec_focus)
             .map(|b| {
                 if active_filter == SpeechModelFilter::Recommended {
@@ -795,58 +804,67 @@ impl SettingsView {
         // Badges
         let mut badges = div().flex().items_center().flex_wrap().gap_1p5();
         if in_use {
-            badges = badges.child(kit::badge(
+            badges = badges.child(kit::state_badge(
+                format!("speech-card-{key}-badge-active"),
                 kit::BadgeTone::Strong,
                 i18n::t(Key::SpeechModelsInUse, cx),
                 cx,
             ));
             if corrupt {
-                badges = badges.child(kit::badge(
+                badges = badges.child(kit::state_badge(
+                    format!("speech-card-{key}-badge-damaged"),
                     kit::BadgeTone::Failed,
                     i18n::t(Key::SpeechModelsDamaged, cx),
                     cx,
                 ));
             } else if incomplete {
-                badges = badges.child(kit::badge(
+                badges = badges.child(kit::state_badge(
+                    format!("speech-card-{key}-badge-incomplete"),
                     kit::BadgeTone::Attention,
                     i18n::t(Key::SpeechModelsIncompleteDownload, cx),
                     cx,
                 ));
             } else if !row.installed() {
-                badges = badges.child(kit::badge(
+                badges = badges.child(kit::state_badge(
+                    format!("speech-card-{key}-badge-missing"),
                     kit::BadgeTone::Attention,
                     i18n::t(Key::SpeechModelsNotDownloaded, cx),
                     cx,
                 ));
             }
         } else if corrupt {
-            badges = badges.child(kit::badge(
+            badges = badges.child(kit::state_badge(
+                format!("speech-card-{key}-badge-damaged"),
                 kit::BadgeTone::Failed,
                 i18n::t(Key::SpeechModelsDamaged, cx),
                 cx,
             ));
         } else if row.installed() {
-            badges = badges.child(kit::badge(
+            badges = badges.child(kit::state_badge(
+                format!("speech-card-{key}-badge-downloaded"),
                 kit::BadgeTone::Neutral,
                 i18n::t(Key::SpeechModelsDownloaded, cx),
                 cx,
             ));
         } else if incomplete {
-            badges = badges.child(kit::badge(
+            badges = badges.child(kit::state_badge(
+                format!("speech-card-{key}-badge-incomplete"),
                 kit::BadgeTone::Attention,
                 i18n::t(Key::SpeechModelsIncompleteDownload, cx),
                 cx,
             ));
         }
         if !row.platform_supported {
-            badges = badges.child(kit::badge(
+            badges = badges.child(kit::state_badge(
+                format!("speech-card-{key}-badge-unsupported"),
                 kit::BadgeTone::Neutral,
                 i18n::t(Key::SpeechModelsUnavailablePlatform, cx),
                 cx,
             ));
         }
         if is_recommended_top {
-            badges = badges.child(kit::badge(
+            badges = badges.child(kit::state_badge(
+                format!("speech-card-{key}-badge-recommended"),
                 kit::BadgeTone::Strong,
                 i18n::t(Key::SpeechRecommended, cx),
                 cx,
@@ -1567,17 +1585,24 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> Div {
         let locale = i18n::locale(cx);
-        let (total, has_unmeasured) = measured_models_disk_usage(list);
-        let size_str = crate::ui::format::bytes_in(locale, total);
-        let disk_text = if has_unmeasured {
-            i18n::fmt(
-                Key::SpeechModelsDiskUsageAtLeast,
-                &[("size", &size_str)],
-                cx,
-            )
-        } else {
-            i18n::fmt(Key::SpeechModelsDiskUsage, &[("size", &size_str)], cx)
+        let (loaded, has_error) = {
+            let catalog = self.state.read(cx).model_catalog().read(cx);
+            (catalog.loaded(), catalog.error().is_some())
         };
+        let disk_summary = (loaded && !has_error).then(|| {
+            let (total, has_unmeasured) = measured_models_disk_usage(list);
+            let size_str = crate::ui::format::bytes_in(locale, total);
+            let disk_text = if has_unmeasured {
+                i18n::fmt(
+                    Key::SpeechModelsDiskUsageAtLeast,
+                    &[("size", &size_str)],
+                    cx,
+                )
+            } else {
+                i18n::fmt(Key::SpeechModelsDiskUsage, &[("size", &size_str)], cx)
+            };
+            muted("settings-models-disk-usage", disk_text, cx)
+        });
         let models_dir = list.models_dir.clone();
         let data_dir = self.state.read(cx).paths().data_dir.clone();
         let reveal_label = i18n::reveal_label(NativePlatform::host_platform(), cx);
@@ -1591,7 +1616,7 @@ impl SettingsView {
             .justify_between()
             .flex_wrap()
             .gap_2()
-            .child(muted("settings-models-disk-usage", disk_text, cx))
+            .children(disk_summary)
             .child(
                 Button::new("settings-models-reveal")
                     .ghost()

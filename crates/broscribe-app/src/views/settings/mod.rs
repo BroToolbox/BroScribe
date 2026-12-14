@@ -1239,6 +1239,7 @@ struct ModelsModel {
     batch: Option<BatchDownload>,
     batch_status: Option<(String, StatusKind, String)>,
     seen_profile_fingerprint: String,
+    seen_text_embedding: String,
 }
 
 #[derive(Default)]
@@ -1407,6 +1408,7 @@ impl SettingsView {
     ) -> Self {
         let config = state.read(cx).config().clone();
         let seen_profile_fingerprint = config.profile.speech_profile_fingerprint();
+        let seen_text_embedding = config.profile.text_embedding.clone();
         let speaker_grouping = SpeakerGroupingEditor::new(&config, window, cx);
         let speaker_naming = SpeakerNamingEditor::new(&config, window, cx);
         let seen_language = language_text(&config);
@@ -1515,16 +1517,25 @@ impl SettingsView {
                 }
             }),
             cx.observe(&state, |this, state, cx| {
-                let (revision, fp) = {
+                let (revision, fp, text_embedding) = {
                     let s = state.read(cx);
                     (
                         s.people_revision(),
                         s.config().profile.speech_profile_fingerprint(),
+                        s.config().profile.text_embedding.clone(),
                     )
                 };
                 if revision != this.people_revision {
                     this.people_revision = revision;
                     this.load_enrollment(cx);
+                }
+                if text_embedding != this.models.seen_text_embedding {
+                    this.models.seen_text_embedding = text_embedding.clone();
+                    if this.window_page == Some(SettingsPage::Transcription)
+                        && !broscribe_core::config::is_text_embedding_off(&text_embedding)
+                    {
+                        this.search_providers.update(cx, |view, cx| view.reload(cx));
+                    }
                 }
                 if fp != this.models.seen_profile_fingerprint {
                     this.models.seen_profile_fingerprint = fp.clone();
@@ -1642,6 +1653,7 @@ impl SettingsView {
             disk_use_generation: 0,
             models: ModelsModel {
                 seen_profile_fingerprint,
+                seen_text_embedding,
                 ..Default::default()
             },
             download_all_focus: cx.focus_handle(),
@@ -2062,11 +2074,7 @@ impl SettingsView {
             }
             SettingsPage::Transcription => {
                 let active_search = self.state.read(cx).config().profile.text_embedding.clone();
-                let needs_reload = {
-                    let providers = self.search_providers.read(cx);
-                    !providers.is_loaded() || providers.has_error()
-                };
-                if !broscribe_core::config::is_text_embedding_off(&active_search) && needs_reload {
+                if !broscribe_core::config::is_text_embedding_off(&active_search) {
                     self.search_providers.update(cx, |view, cx| view.reload(cx));
                 }
             }

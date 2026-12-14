@@ -2224,6 +2224,7 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                             | "progress"
                             | "heading"
                             | "subheading"
+                            | "state_badge"
                             | "section"
                             | "section_divider"
                             | "disclosure"
