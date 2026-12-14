@@ -91,17 +91,19 @@ fn speaker_identity(speaker: &Speaker) -> Speaker {
 }
 
 /// Checks whether `current` matches `expected`, permitting background voice-only
-/// `reidentify` output (`Auto(Voice)` or non-live `Suggested`) when `expected`
-/// was left unnamed (`Assignment::None`) by a split. Manual confirmations,
+/// `reidentify` output (a score, `Auto(Voice)` or non-live `Suggested`) when
+/// a split or merge left the expected speaker unnamed. Manual confirmations,
 /// rejections, dismissals and non-voice assignments stay strictly fenced.
 fn speaker_matches_allowing_reidentify(current: &Speaker, expected: &Speaker) -> bool {
-    let cur_id = speaker_identity(current);
+    let mut cur_id = speaker_identity(current);
     let exp_id = speaker_identity(expected);
-    if cur_id == exp_id {
-        return true;
-    }
     if exp_id.assignment != Assignment::None {
-        return false;
+        return cur_id == exp_id;
+    }
+    // Reidentification can score a restored voice without suggesting a name.
+    cur_id.score = exp_id.score;
+    if cur_id.assignment == Assignment::None {
+        return cur_id == exp_id;
     }
     let is_bg_reidentify = (cur_id.assignment == Assignment::Auto
         && cur_id.auto_source == Some(schema::AutoNameSource::Voice))
@@ -113,7 +115,6 @@ fn speaker_matches_allowing_reidentify(current: &Speaker, expected: &Speaker) ->
     stripped.assignment = Assignment::None;
     stripped.person_id = None;
     stripped.auto_source = None;
-    stripped.score = None;
     stripped.suggestion = None;
     stripped == exp_id
 }
@@ -1641,8 +1642,10 @@ impl ReviewEdit {
                 .recording
                 .as_ref()
                 .is_some_and(|r| r.state == RecordingState::Available);
-            let mut redo_reconfirm = BTreeSet::new();
-            if redo && audio_available && !self.merge_reconfirm.is_empty() {
+            // Undo can withdraw a sample spanning multiple merged lines. The
+            // previous request may already have expired when the next merge ran.
+            let mut authorized_reconfirm = BTreeSet::new();
+            if audio_available && !self.merge_reconfirm.is_empty() {
                 let revision = crate::publication::TranscriptRevision::capture(&meeting)?;
                 for (&id, (person, promotion_at)) in &self.merge_reconfirm {
                     if let Some(sp) = meeting.speaker(id)
@@ -1651,7 +1654,7 @@ impl ReviewEdit {
                         && sp.live_promotion.as_ref().map(|promo| promo.at) == *promotion_at
                         && super::effective_speaker(&meeting, id) == id
                     {
-                        redo_reconfirm.insert(id);
+                        authorized_reconfirm.insert(id);
                         if sp.centroid.is_some()
                             || (sp.live_promotion.is_some() && !self.merge_centroids.contains(&id))
                         {
@@ -1706,7 +1709,9 @@ impl ReviewEdit {
                             let fence = live_identity::forget_fence(&lib, pid.as_str())?;
                             forget_fences.insert(sp_id, (pid.clone(), fence.clone()));
                             if sp.assignment == Assignment::Confirmed
-                                && (!self.line_merge || !redo || redo_reconfirm.contains(&sp_id))
+                                && (!self.line_merge
+                                    || !redo
+                                    || authorized_reconfirm.contains(&sp_id))
                                 && (super::effective_speaker(&meeting, sp_id) == sp_id
                                     || super::group_of(&meeting, sp_id).is_none())
                             {

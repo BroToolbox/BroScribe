@@ -6889,14 +6889,17 @@ mod follow_up_tests {
     }
 
     #[test]
-    fn merge_redo_reissues_immediate_confirmation_after_undo_withdraws_samples() {
+    fn chained_merge_replay_reissues_confirmation_for_the_restored_audio() {
         use crate::import::{ImportOptions, import_file};
         use broscribe_core::ops;
 
         let fx = Fixture::new();
         let cache = fx._tmp.path().join("cache");
         let model = fx.config.profile.speaker_embedding.clone();
-        let wav = fx.wav("redo-merge.wav", &[(Some(0), 3.0), (Some(1), 3.0)]);
+        let wav = fx.wav(
+            "redo-merge.wav",
+            &[(Some(0), 3.0), (Some(1), 3.0), (Some(2), 3.0)],
+        );
         let out = import_file(
             &fx.env(),
             &mut crate::testutil::models(),
@@ -6910,43 +6913,57 @@ mod follow_up_tests {
             .write(|tx| {
                 tx.save_person(&person)?;
                 let mut meeting = tx.load_meeting(&out.meeting_id)?;
+                let centroid = meeting.speaker(s1).unwrap().centroid.clone().unwrap();
+                set_test_turns(&mut meeting, &[1, 2, 3]);
                 let speaker = meeting.speaker_mut(s1).unwrap();
-                assert!(speaker.centroid.is_some());
+                speaker.centroid = Some(centroid);
                 speaker.assignment = Assignment::Confirmed;
                 speaker.person_id = Some(person.id.clone());
                 tx.save_meeting(&meeting)
             })
             .unwrap();
-        let meeting = fx.lib.load_meeting(&out.meeting_id).unwrap();
-        let spec = ops::plan_line_merge(&meeting, &[0], ops::MergeKeep::First).unwrap();
-        let (_, edit) = ops::with_index(&fx.lib, |tx, idx| {
-            ops::record_review_edit(tx, idx, &model, |tx, idx| {
-                ops::merge_transcript_lines(tx, idx, &meeting.id, &spec, &model)
+        let merge_next = || {
+            ops::with_index(&fx.lib, |tx, idx| {
+                let meeting = tx.load_meeting(&out.meeting_id)?;
+                let spec = ops::plan_line_merge(&meeting, &[0], ops::MergeKeep::First)?;
+                ops::record_review_edit(tx, idx, &model, |tx, idx| {
+                    ops::merge_transcript_lines(tx, idx, &meeting.id, &spec, &model)
+                })
             })
-        })
-        .unwrap();
-        let mut edit = edit.unwrap();
-        let learned_moved_audio = || {
+            .unwrap()
+            .1
+            .unwrap()
+        };
+        let mut first = merge_next();
+        let mut second = merge_next();
+        let learned_after = |time| {
             fx.lib
                 .load_voiceprints(&person.id)
                 .unwrap()
                 .embeddings
                 .iter()
-                .any(|sample| sample.source.end > 3.5)
+                .any(|sample| sample.source.end > time)
         };
         let _ = super::tests::run(&fx, &cache);
-        assert!(
-            learned_moved_audio(),
-            "initial merge learns from the moved segment"
-        );
-        edit.replay(&fx.lib, false).unwrap();
-        assert!(!learned_moved_audio(), "Undo withdraws the sample");
-        edit.replay(&fx.lib, true).unwrap();
+        assert!(learned_after(6.5));
+        second.replay(&fx.lib, false).unwrap();
+        assert!(!learned_after(6.5), "Undo withdraws ABC");
         let _ = super::tests::run(&fx, &cache);
         assert!(
-            learned_moved_audio(),
-            "Redo learns from the moved segment again"
+            learned_after(3.5) && !learned_after(6.5),
+            "Undo refreshes AB"
         );
+        first.replay(&fx.lib, false).unwrap();
+        assert!(!learned_after(3.5));
+        first.replay(&fx.lib, true).unwrap();
+        let _ = super::tests::run(&fx, &cache);
+        assert!(
+            learned_after(3.5) && !learned_after(6.5),
+            "Redo refreshes AB"
+        );
+        second.replay(&fx.lib, true).unwrap();
+        let _ = super::tests::run(&fx, &cache);
+        assert!(learned_after(6.5), "Redo refreshes ABC");
     }
 
     fn correct_segment(
