@@ -404,7 +404,7 @@ struct PickerState {
     label: SharedString,
     locale: crate::i18n::Locale,
     choose: Rc<RefCell<Choose>>,
-    _subscription: Subscription,
+    _subscriptions: [Subscription; 2],
 }
 
 /// A controlled Select. Its owner retains the accepted value when a write
@@ -582,13 +582,27 @@ impl RenderOnce for Picker {
             let choose = Rc::new(RefCell::new(self.choose.clone()));
             let on_confirm = choose.clone();
             let clearable = self.clearable;
-            let subscription = cx.subscribe_in(&select, window, move |_, _, event, window, cx| {
+            let confirm = cx.subscribe_in(&select, window, move |_, _, event, window, cx| {
                 let SelectEvent::Confirm(value) = event;
                 if value.is_some() || clearable {
                     let callback = on_confirm.borrow().clone();
                     callback(value.as_deref().unwrap_or_default(), window, cx);
                 }
             });
+            // A refresh while filtering can commit an index in the search
+            // results. Restore it by value only after the menu closes, so
+            // the cursor can still follow the visible results while open.
+            let dismiss = cx.subscribe_in(
+                &select,
+                window,
+                |state: &mut PickerState, select, _: &gpui::DismissEvent, window, cx| {
+                    if select.read(cx).selected_value() == Some(&state.selected) {
+                        select.update(cx, |control, cx| {
+                            control.set_selected_value(&state.selected, window, cx);
+                        });
+                    }
+                },
+            );
             PickerState {
                 select,
                 search,
@@ -598,7 +612,7 @@ impl RenderOnce for Picker {
                 label: self.label.clone(),
                 locale,
                 choose,
-                _subscription: subscription,
+                _subscriptions: [confirm, dismiss],
             }
         });
         let current = state.read(cx);
@@ -1220,11 +1234,15 @@ mod tests {
             assert_eq!(trigger.value(), Some("yue-Hant"));
             trigger.bounds()
         });
-        visual.simulate_click(
-            gpui::point(trigger.center().x, trigger.top() + gpui::px(12.)),
-            Default::default(),
-        );
-        visual.run_until_parked();
+        let open = |visual: &mut gpui::VisualTestContext| {
+            visual.run_until_parked();
+            visual.simulate_click(
+                gpui::point(trigger.center().x, trigger.top() + gpui::px(12.)),
+                Default::default(),
+            );
+            visual.run_until_parked();
+        };
+        open(visual);
         visual.simulate_input("gsw");
         visual.run_until_parked();
         // A preferences edit in another window must preserve this open search.
@@ -1258,12 +1276,7 @@ mod tests {
             probe.selected.clear();
             cx.notify();
         });
-        visual.run_until_parked();
-        visual.simulate_click(
-            gpui::point(trigger.center().x, trigger.top() + gpui::px(12.)),
-            Default::default(),
-        );
-        visual.run_until_parked();
+        open(visual);
         visual.update(|window, cx| {
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
             let list_ix = tree
@@ -1306,6 +1319,29 @@ mod tests {
         assert_eq!(
             view.read_with(visual, |probe, _| probe.selected.clone()),
             "gsw"
+        );
+
+        // A matching selection is row zero only while filtering. After
+        // Escape, reopening and confirming must keep English, not Automatic.
+        view.update(visual, |probe, cx| {
+            probe.preferred = vec!["en".into()];
+            probe.selected = "en".into();
+            cx.notify();
+        });
+        open(visual);
+        visual.simulate_input("en");
+        visual.run_until_parked();
+        view.update(visual, |probe, cx| {
+            probe.preferred.push("fr".into());
+            cx.notify();
+        });
+        visual.run_until_parked();
+        visual.simulate_keystrokes("escape");
+        open(visual);
+        visual.simulate_keystrokes("enter");
+        assert_eq!(
+            view.read_with(visual, |probe, _| probe.selected.clone()),
+            "en"
         );
     }
 

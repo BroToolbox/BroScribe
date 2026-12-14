@@ -801,6 +801,7 @@ pub(super) fn models(ctx: &mut Ctx<'_>, action: ModelsCmd) -> Result<()> {
             require_installed,
             expect_search,
             preselect_asr_from,
+            preselect_languages,
         } => {
             let options = UseOptions {
                 allow_unverified_license,
@@ -847,6 +848,16 @@ pub(super) fn models(ctx: &mut Ctx<'_>, action: ModelsCmd) -> Result<()> {
                 if preselect_asr_from.is_some() || ctx.request_library.is_some() {
                     live.check_license(false)?;
                 }
+                if preselect_asr_from.is_some()
+                    && let Some(unsupported) = [entry, live]
+                        .into_iter()
+                        .find(|m| !supports_this_platform(m))
+                {
+                    return Err(Error::InvalidInput(format!(
+                        "model {} is unavailable on this platform",
+                        unsupported.id
+                    )));
+                }
                 Some((
                     live.id.as_str(),
                     store.doctor(live, false)? == Health::Installed,
@@ -888,6 +899,7 @@ pub(super) fn models(ctx: &mut Ctx<'_>, action: ModelsCmd) -> Result<()> {
                     if let Some(expected) = &preselect_asr_from {
                         if !c.setup.allows_asr_preselection()
                             || c.effective_profile(&data_dir).asr != *expected
+                            || c.effective_preferred_languages() != preselect_languages
                         {
                             return Ok(false);
                         }
@@ -1310,6 +1322,7 @@ mod tests {
                         require_installed: false,
                         expect_search: None,
                         preselect_asr_from: from.map(str::to_owned),
+                        preselect_languages: from.map(|_| vec!["en".into()]).unwrap_or_default(),
                     },
                 )
             },
@@ -1409,6 +1422,7 @@ endpoint = "embeddings"
                     require_installed: true,
                     expect_search: Some(shown.token),
                     preselect_asr_from: None,
+                    preselect_languages: Vec::new(),
                 },
             )
         })?;
@@ -1458,13 +1472,18 @@ endpoint = "embeddings"
     }
 
     #[test]
-    fn queued_recommendation_respects_a_newer_model_and_an_explicit_default() {
+    fn queued_recommendation_respects_new_languages_a_newer_model_and_an_explicit_default() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let data = resolve_paths(deps(root).paths.as_ref()).unwrap().data_dir;
         let default = Profile::default().asr;
         let whisper = "whisper-large-v3-turbo";
         let recommend = || select_model(root, "asr", whisper, Some(&default)).unwrap();
+        let (edited, ()) =
+            Config::update(&data, |c| c.set_preferred_languages(["en", "ja"])).unwrap();
+        assert_eq!(recommend()["skipped"], "selection_changed");
+        assert_eq!(Config::load(&data).unwrap(), edited);
+        Config::update(&data, |c| c.set_preferred_languages(["en"])).unwrap();
         assert_eq!(recommend()["changed"], true);
         let automatic = Config::load(&data).unwrap();
         assert_eq!(automatic.profile.asr, whisper);
@@ -1478,14 +1497,12 @@ endpoint = "embeddings"
     }
 
     #[test]
-    fn automatic_selection_requires_a_verified_live_model() {
+    fn automatic_selection_requires_a_verified_and_supported_live_model() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let data = resolve_paths(deps(root).paths.as_ref()).unwrap().data_dir;
         std::fs::create_dir_all(&data).unwrap();
-        std::fs::write(
-            data.join("models.toml"),
-            r#"[[model]]
+        let models = r#"[[model]]
 id = "test-asr"
 roles = ["asr"]
 runtime = "onnx"
@@ -1497,14 +1514,20 @@ id = "test-live"
 roles = ["live"]
 runtime = "onnx"
 license = "Apache-2.0"
-license_verified = false
-"#,
-        )
-        .unwrap();
+"#;
         let before = Config::load(&data).unwrap();
-        let err = select_model(root, "asr", "test-asr", Some(&before.profile.asr)).unwrap_err();
-        assert!(err.to_string().contains("licence of test-live"), "{err}");
-        assert_eq!(Config::load(&data).unwrap(), before);
+        for (settings, reason) in [
+            ("license_verified = false", "licence of test-live"),
+            (
+                "license_verified = true\nplatforms = ['another-os']",
+                "test-live is unavailable",
+            ),
+        ] {
+            std::fs::write(data.join("models.toml"), format!("{models}{settings}\n")).unwrap();
+            let err = select_model(root, "asr", "test-asr", Some(&before.profile.asr)).unwrap_err();
+            assert!(err.to_string().contains(reason), "{err}");
+            assert_eq!(Config::load(&data).unwrap(), before);
+        }
     }
 
     #[test]

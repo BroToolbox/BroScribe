@@ -4394,7 +4394,7 @@ impl SetupAssistant {
     fn start_speech_model_use(
         &mut self,
         model_id: String,
-        preselect_asr_from: Option<String>,
+        preselect_asr_from: Option<(String, Vec<String>)>,
         cx: &mut Context<Self>,
     ) -> bool {
         if self.busy || self.preferred_languages_saving || self.advancing {
@@ -4469,24 +4469,38 @@ impl SetupAssistant {
         else {
             return;
         };
-        let is_verified = candidates
-            .iter()
-            .any(|row| row.id == recommended_id && row.license_verified);
-        if !is_verified {
+        let Some(model) = candidates.iter().find(|row| row.id == recommended_id) else {
+            return;
+        };
+        if !model.license_verified {
             return;
         }
-        let recommended_id = recommended_id.to_owned();
+        if !model.has_role(crate::model_catalog::ROLE_LIVE)
+            && let Some(live) = &model.live_model
+            && !catalog.list().rows.iter().any(|row| {
+                row.id == *live
+                    && row.has_role(crate::model_catalog::ROLE_LIVE)
+                    && row.license_verified
+                    && row.platform_supported
+            })
+        {
+            return;
+        }
         if recommended_id == config.profile.asr {
             self.last_auto_preselect_attempt = None;
             return;
         }
-        let key = (langs, recommended_id.clone());
-        if self.last_auto_preselect_attempt.as_ref() == Some(&key) {
+        if self
+            .last_auto_preselect_attempt
+            .as_ref()
+            .is_some_and(|(previous, id)| *previous == langs && id == recommended_id)
+        {
             return;
         }
-        if self.start_speech_model_use(recommended_id.clone(), Some(config.profile.asr.clone()), cx)
-        {
-            self.last_auto_preselect_attempt = Some(key);
+        let expected = (config.profile.asr.clone(), langs.clone());
+        let recommended_id = recommended_id.to_owned();
+        if self.start_speech_model_use(recommended_id.clone(), Some(expected), cx) {
+            self.last_auto_preselect_attempt = Some((langs, recommended_id.clone()));
             self.pending_auto_preselect_asr = Some(recommended_id);
         }
     }
@@ -13139,7 +13153,7 @@ mod tests {
         assert_eq!(cfg_after_ja.profile.asr, "whisper-large-v3");
         assert!(
             std::fs::read_to_string(&log).unwrap().contains(
-                "models use asr whisper-large-v3 --preselect-asr-from parakeet-tdt-0.6b-v3"
+                "models use asr whisper-large-v3 --preselect-asr-from parakeet-tdt-0.6b-v3 --preselect-languages en,ja"
             )
         );
         visual.update(|window, cx| {

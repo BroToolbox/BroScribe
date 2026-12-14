@@ -882,7 +882,8 @@ pub(crate) struct UseModelRequest {
     pub allow_unverified: bool,
     pub require_installed: bool,
     pub expected_search: Option<String>,
-    pub preselect_asr_from: Option<String>,
+    /// The active model and ordered languages used to rank a recommendation.
+    pub preselect_asr_from: Option<(String, Vec<String>)>,
     pub from_pull: bool,
 }
 
@@ -1534,8 +1535,13 @@ impl ModelCatalog {
         cx.notify();
 
         let mut a = cli_args(["models", "use", role.as_str(), id.as_str()]);
-        if let Some(expected) = &preselect_asr_from {
-            a.extend(cli_args(["--preselect-asr-from", expected]));
+        if let Some((expected, languages)) = &preselect_asr_from {
+            a.extend(cli_args([
+                "--preselect-asr-from",
+                expected,
+                "--preselect-languages",
+                &languages.join(","),
+            ]));
         }
         if require_installed {
             a.push("--require-installed".into());

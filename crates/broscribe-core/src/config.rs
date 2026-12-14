@@ -97,6 +97,7 @@ pub struct Config {
     /// Per-model naming choices. Named presets resolve from the current release.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     speaker_naming_presets: BTreeMap<String, SpeakerNamingPreset>,
+    #[serde(default = "SetupProgress::legacy")]
     pub setup: SetupProgress,
     /// What happens to recordings the library owns (design §7.2).
     pub retention: Retention,
@@ -1626,11 +1627,11 @@ impl Thresholds {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default = "SetupProgress::legacy")]
 pub struct SetupProgress {
     pub completed_steps: Vec<String>,
-    /// An explicit model or profile choice, even if it matches the default.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    /// Preserve explicit choices, including the default, and legacy profiles.
+    /// Persist false as well so new, unfinished setups can still preselect.
     pub asr_chosen: bool,
     /// The user asked to start the app without showing the assistant.
     pub defer_assistant: bool,
@@ -1648,6 +1649,15 @@ pub struct SetupProgress {
 }
 
 impl SetupProgress {
+    // Older writers drop unknown fields. A missing marker on disk cannot
+    // distinguish an untouched profile from a deliberate choice of the default.
+    fn legacy() -> Self {
+        Self {
+            asr_chosen: true,
+            ..Self::default()
+        }
+    }
+
     /// Shared by the recommendation UI and the writer under the config lock.
     pub fn allows_asr_preselection(&self) -> bool {
         !self.asr_chosen
@@ -2370,6 +2380,37 @@ mod tests {
         assert_eq!(c, Config::default());
         assert_eq!(c.profile.speaker_embedding, "nemo-titanet-large");
         assert_eq!(c.import_handling, Handling::Copy);
+    }
+
+    #[test]
+    fn only_a_fresh_or_explicitly_unchosen_profile_allows_preselection() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut fresh = Config::load(dir.path()).unwrap();
+        assert!(fresh.setup.allows_asr_preselection());
+        fresh.save(dir.path()).unwrap();
+        assert!(
+            Config::load(dir.path())
+                .unwrap()
+                .setup
+                .allows_asr_preselection()
+        );
+
+        // A previous CLI rewriting settings drops the choice marker.
+        for legacy in [
+            "",
+            "[setup]\ncompleted_steps = []\ndefer_assistant = false\n",
+        ] {
+            std::fs::write(Config::path(dir.path()), legacy).unwrap();
+            let mut cfg = Config::load(dir.path()).unwrap();
+            assert!(!cfg.setup.allows_asr_preselection());
+            cfg.save(dir.path()).unwrap();
+            assert!(
+                !Config::load(dir.path())
+                    .unwrap()
+                    .setup
+                    .allows_asr_preselection()
+            );
+        }
     }
 
     #[test]

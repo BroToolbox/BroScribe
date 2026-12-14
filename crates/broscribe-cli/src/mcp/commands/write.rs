@@ -1338,6 +1338,7 @@ impl Server {
                     require_installed: false,
                     expect_search: None,
                     preselect_asr_from: None,
+                    preselect_languages: Vec::new(),
                 },
             },
             None,
