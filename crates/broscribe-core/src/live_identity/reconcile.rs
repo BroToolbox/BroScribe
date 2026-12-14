@@ -110,6 +110,26 @@ fn reconcile(
                 .collect()
         })
         .collect();
+    // Coverage is shared by all decisions for a person on a track. A
+    // different name still conflicts at the individual segment below.
+    let mut coverage = BTreeMap::<_, Vec<_>>::new();
+    for record in records.iter().filter(|r| active(r)) {
+        coverage
+            .entry((record.person_id.as_ref(), &record.range.track))
+            .or_default()
+            .push(span(record));
+    }
+    for ranges in coverage.values_mut() {
+        ranges.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut merged: Vec<(f64, f64)> = Vec::new();
+        for (start, end) in ranges.drain(..) {
+            match merged.last_mut() {
+                Some(last) if start <= last.1 + ROUNDING_S => last.1 = last.1.max(end),
+                _ => merged.push((start, end)),
+            }
+        }
+        *ranges = merged;
+    }
     let mut outcomes = Vec::with_capacity(records.len());
     for (idx, r) in records.iter().enumerate() {
         if !active(r) {
@@ -144,28 +164,11 @@ fn reconcile(
             outcomes.push((LiveOutcome::Conflicting, parts));
             continue;
         }
-        // Covered only by this person's reviewed ranges on the track
-        // (adjacent turns join only when they touch, up to rounding).
-        let mut same: Vec<(f64, f64)> = records
-            .iter()
-            .filter(|o| {
-                active(o) && o.person_id.as_ref() == person && o.range.track == r.range.track
-            })
-            .map(span)
-            .collect();
-        same.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let mut merged: Vec<(f64, f64)> = Vec::new();
-        for (a, b) in same {
-            match merged.last_mut() {
-                Some(last) if a <= last.1 + ROUNDING_S => last.1 = last.1.max(b),
-                _ => merged.push((a, b)),
-            }
-        }
+        let merged = &coverage[&(person, &r.range.track)];
         let full = segs.iter().all(|&i| {
             let s = &meeting.segments[i];
-            merged
-                .iter()
-                .any(|&(a, b)| a <= s.start + ROUNDING_S && b >= s.end - ROUNDING_S)
+            let end = merged.partition_point(|&(start, _)| start <= s.start + ROUNDING_S);
+            end > 0 && merged[end - 1].1 >= s.end - ROUNDING_S
         });
         if full {
             let whole = segs

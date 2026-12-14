@@ -1732,6 +1732,18 @@ impl ConfirmationPublication {
         self.matches_merge(meeting, speaker)
     }
 
+    // Older centroid requests have no per-turn binding. A merge can free
+    // a speaker number for a later split in the same namespace.
+    fn matches_centroid(&self, meeting: &Meeting, speaker: SpeakerId) -> Result<bool> {
+        if let Some(fence) = &self.merge_voice_fence {
+            return fence.matches(meeting, speaker);
+        }
+        match &self.publication_revision {
+            Some(original) => original.matches(meeting),
+            None => Ok(false),
+        }
+    }
+
     fn matches_merge(&self, meeting: &Meeting, speaker: SpeakerId) -> Result<bool> {
         if let Some(fence) = &self.merge_voice_fence {
             return fence.matches(meeting, speaker);
@@ -2073,7 +2085,7 @@ fn confirm_centroids_job(
             continue;
         };
         if sp.centroid.is_some()
-            || !publication.matches_merge(&snapshot, id)?
+            || !publication.matches_centroid(&snapshot, id)?
             || centroid_speaker_forgotten(env.lib, &inp, &snapshot, id)?
         {
             continue;
@@ -2181,7 +2193,7 @@ fn commit_speaker_centroids(
     let lib = tx.library().clone();
     let mut updates = Vec::new();
     for (id, c) in centroids {
-        if !publication.matches_merge(&meeting, *id)?
+        if !publication.matches_centroid(&meeting, *id)?
             || centroid_speaker_forgotten(&lib, inp, &meeting, *id)?
         {
             continue;
@@ -2194,6 +2206,10 @@ fn commit_speaker_centroids(
     }
     let updated = updates.len();
     if updated == 0 {
+        // A previous attempt can publish the centroid but fail its upsert.
+        if Index::pending_review_meetings(tx.root())?.contains(&meeting.id) {
+            Index::repair_meeting(tx, &meeting, &tx.meeting_dir(&meeting.id)?)?;
+        }
         broscribe_core::queue::dispatch_confirmations(tx, &mut meeting)?;
         return Ok(("no speaker centroids updated".into(), None));
     }
@@ -2474,6 +2490,8 @@ fn save_confirmed_samples(
     } else {
         usize::MAX
     };
+    let replacing_centroid = vps.embeddings.len() < before.embeddings.len();
+    let mut replacements = Vec::new();
     let mut n = 0;
     for p in prints {
         if slots == 0 {
@@ -2486,6 +2504,9 @@ fn save_confirmed_samples(
             }
             vps.renew_confirmation(&p);
         }
+        if replacing_centroid {
+            replacements.push(p.id.clone());
+        }
         if !vps.embeddings.iter().any(|e| e.id == p.id) {
             vps.embeddings.push(p);
             slots -= 1;
@@ -2494,6 +2515,11 @@ fn save_confirmed_samples(
     }
     if !publication.preserve_existing_samples {
         cap_confirmed_voiceprints(&mut vps, model)?;
+    }
+    // Only retire the fallback if an authorized turn survived both
+    // individual sample removals and the profile's size limit.
+    if replacing_centroid && !vps.embeddings.iter().any(|p| replacements.contains(&p.id)) {
+        return Ok(("0 voice samples confirmed".into(), None));
     }
     let message = format!("{n} voice samples confirmed");
     if &vps == before {

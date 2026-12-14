@@ -990,17 +990,28 @@ impl Queue {
             && input.get("live_promotion_at").is_none()
             && let Some(person) = input["person_id"].as_str()
         {
-            let prints = tx
-                .library()
-                .load_voiceprints(&crate::PersonId::parse(person)?)?;
-            if !prints.removed_confirmations.is_empty() {
-                input["removal_stamps"] = serde_json::json!(
-                    prints
-                        .removed_confirmations
-                        .into_values()
-                        .map(|removal| removal.stamp)
-                        .collect::<Vec<_>>()
-                );
+            let person = crate::PersonId::parse(person)?;
+            // Never authorize renewal from a caller-supplied or unreadable stamp.
+            if let Some(fields) = input.as_object_mut() {
+                fields.remove("removal_stamps");
+            }
+            match tx.library().load_voiceprints(&person) {
+                Ok(prints)
+                    if prints.person_id == person && !prints.removed_confirmations.is_empty() =>
+                {
+                    input["removal_stamps"] = serde_json::json!(
+                        prints
+                            .removed_confirmations
+                            .into_values()
+                            .map(|r| r.stamp)
+                            .collect::<Vec<_>>()
+                    );
+                }
+                Ok(_) => {}
+                Err(error) => tracing::warn!(
+                    code = error.code(),
+                    "could not check sample removals; confirmation cannot renew them"
+                ),
             }
         }
         // Immediate speaker confirmations (including splits) must keep the
@@ -3362,7 +3373,7 @@ pub struct ConfirmationRequest {
     pub input: serde_json::Value,
     pub revision: crate::publication::TranscriptRevision,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    profile: Option<String>,
+    pub(crate) profile: Option<String>,
 }
 
 impl ConfirmationRequest {

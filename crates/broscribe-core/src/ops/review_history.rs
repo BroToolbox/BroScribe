@@ -1800,7 +1800,31 @@ impl ReviewEdit {
     /// failing to enqueue the meeting's search-vector refresh) separately from
     /// replay failure so callers keep their Undo/Redo stacks aligned with disk.
     pub fn replay_with_followup(&mut self, lib: &Library, redo: bool) -> Result<Option<Error>> {
-        with_index(lib, |tx, index| self.replay_locked(tx, index, redo))
+        self.replay_checked(lib, redo, || Ok(()))
+            .map(|warning| warning.map(|(_, error)| error))
+    }
+
+    /// Check cancellation after acquiring the writer and keep the warning
+    /// code separate from a refusal to apply the edit.
+    pub fn replay_checked(
+        &mut self,
+        lib: &Library,
+        redo: bool,
+        check: impl FnOnce() -> Result<()>,
+    ) -> Result<Option<(&'static str, Error)>> {
+        with_index_checked(lib, check, |tx, index| {
+            if self.line_merge
+                && let Some(meeting) = self.meetings.keys().next().cloned()
+            {
+                let mut next = self.clone();
+                let warning =
+                    tx.with_transcript_merge(&meeting, |tx| next.replay_locked(tx, index, redo))?;
+                *self = next;
+                Ok(warning)
+            } else {
+                self.replay_locked(tx, index, redo)
+            }
+        })
     }
 
     /// Reclaim slots filled by delayed reconfirmation in either direction.
@@ -1883,7 +1907,7 @@ impl ReviewEdit {
         tx: &mut WriteTx<'_>,
         index: &mut Index,
         redo: bool,
-    ) -> Result<Option<Error>> {
+    ) -> Result<Option<(&'static str, Error)>> {
         let lib = tx.library().clone();
         if person_merge::pending_person_merge(&lib)?.is_some() {
             return Err(Error::LibraryBusy(
@@ -2483,7 +2507,7 @@ impl ReviewEdit {
         let needs_live_notes =
             self.merge.is_some() || self.meetings.values().any(|c| c.live.is_some());
         let names = needs_live_notes.then(|| person_names(&lib)).transpose()?;
-        let mut followup_error: Option<Error> = None;
+        let mut followup_error = None;
         for mut meeting in meetings.into_values() {
             let change = &self.meetings[&meeting.id];
             if let Some(names) = &names
@@ -2713,16 +2737,26 @@ impl ReviewEdit {
                     dispatch_confirmations = true;
                 }
             }
-            save_and_index(tx, index, &mut meeting)?;
+            if self.line_merge {
+                meeting.updated_at = schema::now();
+                if let Some(error) = tx.publish_transcript_edit(&meeting)? {
+                    followup_error.get_or_insert(("meeting_save_incomplete", error));
+                }
+                if let Err(error) = index.upsert_meeting(tx, &meeting) {
+                    followup_error.get_or_insert(("index_refresh_failed", error));
+                }
+            } else {
+                save_and_index(tx, index, &mut meeting)?;
+            }
             if (change.groups.is_some() || change.lines.is_some() || !change.segments.is_empty())
                 && let Err(error) = queue::request_vectors(tx, &meeting.id, None)
             {
-                followup_error.get_or_insert(error);
+                followup_error.get_or_insert(("search_refresh_failed", error));
             }
             if dispatch_confirmations
                 && let Err(error) = queue::dispatch_confirmations(tx, &mut meeting)
             {
-                followup_error.get_or_insert(error);
+                followup_error.get_or_insert(("voice_refresh_pending", error));
             }
         }
         for sidecar in sidecars {

@@ -335,6 +335,21 @@ fn two_lines_confirm_once_and_one_line_stays_a_suggestion_even_with_a_voice_matc
             .decision_ids,
         [1, 2]
     );
+    let mut shared = two.clone();
+    let mut secondary = shared.live_attributions[0].clone();
+    secondary.decision = 3;
+    shared.live_attributions[0].user_override = true;
+    shared.live_attributions.push(secondary);
+    reconcile_live_speakers(&lib, &mut shared, &LiveConfig::default()).unwrap();
+    assert_eq!(
+        shared.speakers[0]
+            .live_promotion
+            .as_ref()
+            .unwrap()
+            .decision_ids,
+        [2, 3]
+    );
+
     let first = two.clone();
     reconcile_live_speakers(&lib, &mut two, &LiveConfig::default()).unwrap();
     assert_eq!(two, first);

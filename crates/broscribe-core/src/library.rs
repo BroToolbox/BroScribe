@@ -20,6 +20,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
+mod merge_recovery;
+
 use crate::error::{StoredError, clone_lookup_error};
 
 use crate::index::IndexItem;
@@ -490,6 +492,7 @@ impl Library {
             review_edit: None,
             learning_search_confirmation: None,
         };
+        merge_recovery::recover(&tx)?;
         if let Err(error) = crate::ledger::migrate_library(&tx) {
             tracing::warn!(
                 code = error.code(),
@@ -1170,6 +1173,7 @@ pub struct WriteTx<'a> {
 /// What a transaction remembers between its operations.
 #[derive(Default)]
 struct TxState {
+    merge: Option<merge_recovery::Pending>,
     /// Meeting folders by the short hex ID their names end with, sorted as
     /// [`Library::list_meeting_dirs`] lists them; `None` until the first
     /// lookup or after a lookup found them out of date.
@@ -1436,12 +1440,14 @@ impl WriteTx<'_> {
     pub(crate) fn save_confirmation_queue(&mut self, meeting: &Meeting) -> Result<()> {
         let item = IndexItem::Meeting(meeting.id.clone());
         let synced = self.state().index_synced.contains(&item);
-        let newly_marked = self.index_changed(item.clone())?;
-        self.save_meeting(meeting)?;
-        if synced || newly_marked {
-            self.index_synced(&item);
-        }
-        Ok(())
+        let dir = self.save_dir(meeting)?;
+        self.write_meeting_at(
+            meeting,
+            dir,
+            MeetingWrite::QueueOnly { synced },
+            None,
+            &mut false,
+        )
     }
 
     /// Collects conflicting template files into `kept` (or reports them in
@@ -1452,7 +1458,7 @@ impl WriteTx<'_> {
         kept: Option<&mut Vec<crate::cleanup::LeftItem>>,
     ) -> Result<()> {
         let dir = self.save_dir(meeting)?;
-        self.write_meeting_at(meeting, dir, TemplateConflictPolicy::KeepAll, kept)
+        self.write_meeting_at(meeting, dir, MeetingWrite::KeepAll, kept, &mut false)
     }
 
     /// An explicit template run refuses a conflict at that template's path.
@@ -1465,8 +1471,9 @@ impl WriteTx<'_> {
         self.write_meeting_at(
             meeting,
             dir,
-            TemplateConflictPolicy::Refuse(template_id),
+            MeetingWrite::Refuse(template_id),
             None,
+            &mut false,
         )
     }
 
@@ -1524,15 +1531,28 @@ impl WriteTx<'_> {
                 "the recovered meeting folder changed".into(),
             ));
         }
-        self.write_meeting_at(meeting, dir, TemplateConflictPolicy::KeepAll, None)
+        self.write_meeting_at(meeting, dir, MeetingWrite::KeepAll, None, &mut false)
+    }
+
+    /// The JSON rename is the point at which the edit becomes visible.
+    /// A later sync or rendered-output failure still leaves an undoable edit.
+    pub(crate) fn publish_transcript_edit(&mut self, meeting: &Meeting) -> Result<Option<Error>> {
+        let dir = self.save_dir(meeting)?;
+        let mut published = false;
+        match self.write_meeting_at(meeting, dir, MeetingWrite::KeepAll, None, &mut published) {
+            Ok(()) => Ok(None),
+            Err(error) if published => Ok(Some(error)),
+            Err(error) => Err(error),
+        }
     }
 
     fn write_meeting_at(
         &mut self,
         meeting: &Meeting,
         dir: PathBuf,
-        policy: TemplateConflictPolicy,
+        policy: MeetingWrite,
         out_kept: Option<&mut Vec<crate::cleanup::LeftItem>>,
+        published: &mut bool,
     ) -> Result<()> {
         crate::ops::check_meeting_write(self.lib, meeting)?;
         crate::ops::check_overlay(meeting, None).map_err(|e| {
@@ -1591,7 +1611,7 @@ impl WriteTx<'_> {
         let mut to_write = Vec::with_capacity(outputs.len());
         let mut kept = Vec::new();
         for (path, result) in outputs {
-            let keep_conflict = policy != TemplateConflictPolicy::Refuse(&result.template_id);
+            let keep_conflict = policy != MeetingWrite::Refuse(&result.template_id);
             let before = files.template_write_mark(&owner, &path, || {
                 let saved = stored.get_or_insert_with(|| self.lib.load_meeting_at(&dir).ok());
                 Ok(saved.as_ref().and_then(|old| {
@@ -1634,7 +1654,7 @@ impl WriteTx<'_> {
                 crate::ledger::reserve_meeting_record(self.root(), &dir, &meeting.id)?;
                 wrote_record = true;
             }
-            fsutil::write_json_atomic_tracked(&record, meeting, &mut wrote_record)?;
+            fsutil::write_json_atomic_tracked(&record, meeting, published)?;
             #[cfg(test)]
             if FAIL_AFTER_MEETING_JSON.replace(false) {
                 return Err(Error::Internal("failpoint after meeting.json".into()));
@@ -1671,10 +1691,18 @@ impl WriteTx<'_> {
             }
             Ok(())
         })();
-        if wrote_record {
+        if *published || wrote_record {
             self.state().record_writes += 1;
         } else if write_result.is_err() && marked_index {
             self.index_unmark(&index_item);
+        }
+        // The same write owns both the new mark and its rollback. Only a
+        // complete queue-only update can preserve a previously clean index.
+        if let MeetingWrite::QueueOnly { synced } = policy
+            && (write_result.is_ok() && (marked_index || synced)
+                || synced && !*published && !wrote_record)
+        {
+            self.index_synced(&index_item);
         }
         write_result
     }
@@ -1709,6 +1737,7 @@ impl WriteTx<'_> {
         let mut person = person.clone();
         person.hue = Some(self.hue_to_store(&person)?);
         let text = render_person_md(&person, notes)?;
+        self.before_merge_write(&person.id, paths::PERSON_MD, Some(text.as_bytes()))?;
         let dir = self.lib.person_dir(&person.id);
         let index_item = IndexItem::Person(person.id.clone());
         let marked_index = self.index_changed(index_item.clone())?;
@@ -1880,7 +1909,14 @@ impl WriteTx<'_> {
             };
             &fixed
         };
-        fsutil::write_json_atomic(&dir.join(paths::VOICEPRINTS_JSON), voiceprints)
+        let path = dir.join(paths::VOICEPRINTS_JSON);
+        let bytes = fsutil::json_bytes(&path, voiceprints)?;
+        self.before_merge_write(
+            &voiceprints.person_id,
+            paths::VOICEPRINTS_JSON,
+            Some(&bytes),
+        )?;
+        fsutil::write_atomic(&path, &bytes)
     }
 
     fn capture_review_person(&mut self, id: &PersonId) -> Result<()> {
@@ -1963,7 +1999,8 @@ pub(crate) fn canonical_file_present(path: &Path) -> Result<bool> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum TemplateConflictPolicy<'a> {
+enum MeetingWrite<'a> {
+    QueueOnly { synced: bool },
     KeepAll,
     Refuse(&'a str),
 }
@@ -2376,6 +2413,48 @@ mod tests {
             device: None,
             strength: Strength::Confirmed,
             created_at: schema::now(),
+        }
+    }
+
+    #[test]
+    fn interrupted_line_merge_recovers_only_unpublished_withdrawals() {
+        for published in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let lib = Library::open(tmp.path()).unwrap();
+            let mut meeting = sample_meeting();
+            let person = ana();
+            let mut prints = Voiceprints::empty(person.id.clone());
+            prints.embeddings.push(vp(&person.id, 0.0));
+            lib.write(|tx| {
+                tx.create_meeting_dir(&meeting)?;
+                tx.save_meeting(&meeting)?;
+                tx.save_person(&person)?;
+                tx.save_voiceprints(&prints)?;
+                // Simulate process exit on either side of the meeting rename.
+                tx.begin_transcript_merge(&meeting.id)?;
+                tx.save_voiceprints(&Voiceprints::empty(person.id.clone()))?;
+                if published {
+                    meeting.segments[0].speaker = None;
+                    tx.publish_transcript_edit(&meeting)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+            assert!(
+                lib.load_voiceprints(&person.id)
+                    .unwrap()
+                    .embeddings
+                    .is_empty()
+            );
+            Library::open(tmp.path())
+                .unwrap()
+                .write(|tx| {
+                    assert_eq!(tx.load_meeting(&meeting.id)?, meeting);
+                    let recovered = tx.library().load_voiceprints(&person.id)?;
+                    assert_eq!(recovered.embeddings.len(), usize::from(!published));
+                    Ok(())
+                })
+                .unwrap();
         }
     }
 

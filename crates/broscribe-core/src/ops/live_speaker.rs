@@ -120,7 +120,7 @@ fn reconcile_selected_speakers(
                     }) && proven.get(raw).is_none_or(|named| named == person)
                 })
             {
-                let decisions = supporting_decisions(&records, &lines, person);
+                let decisions = promotion_decisions(&records, &lines, person);
                 let fence = live_identity::forget_fence(lib, person.as_str())?;
                 let current = decisions.iter().all(|decision| {
                     records[decision]
@@ -207,42 +207,45 @@ fn supporting_lines<'a>(
     for raw in group {
         let start = lines.len();
         lines.extend(evidence.raw_lines(*raw).iter().filter(|line| {
-            line.live_decision
-                .and_then(|decision| records.get(&decision))
-                .is_some_and(|record| {
-                    record.outcome == LiveOutcome::Applied && !record.user_override
-                })
+            line.live_decision.is_some() && supporting_decisions(records, line).next().is_some()
         }));
         most = most.max(lines.len() - start);
     }
     (lines, most)
 }
 
-fn supporting_decisions(
+// A line can keep its original decision ID when another decision for
+// the same person also supports it. An override disqualifies only that ID.
+fn supporting_decisions<'a>(
+    records: &'a BTreeMap<u64, &live_identity::LiveAttribution>,
+    line: &'a super::identity_conflict::NamedLine,
+) -> impl Iterator<Item = u64> + 'a {
+    let primary = line.live_decision.and_then(|id| records.get(&id));
+    records
+        .values()
+        .filter(move |r| {
+            !r.user_override
+                && r.outcome == LiveOutcome::Applied
+                && r.person_id.as_ref() == Some(&line.person_id)
+                && primary.is_some_and(|first| {
+                    first.range.track == r.range.track
+                        && (first.decision == r.decision
+                            || r.supported.contains(&[line.start, line.end]))
+                })
+        })
+        .map(|r| r.decision)
+}
+
+fn promotion_decisions(
     records: &BTreeMap<u64, &live_identity::LiveAttribution>,
     lines: &[&super::identity_conflict::NamedLine],
     person: &PersonId,
 ) -> BTreeSet<u64> {
-    let mut decisions = BTreeSet::new();
-    for line in lines {
-        let decision = line.live_decision.expect("filtered above");
-        let record = records[&decision];
-        // Adjacent ranges from the same person can support one final line.
-        decisions.insert(decision);
-        decisions.extend(
-            records
-                .values()
-                .filter(|other| {
-                    !other.user_override
-                        && other.outcome == LiveOutcome::Applied
-                        && other.person_id.as_ref() == Some(person)
-                        && other.range.track == record.range.track
-                        && other.supported.contains(&[line.start, line.end])
-                })
-                .map(|other| other.decision),
-        );
-    }
-    decisions
+    lines
+        .iter()
+        .filter(|line| &line.person_id == person)
+        .flat_map(|line| supporting_decisions(records, line))
+        .collect()
 }
 
 pub(super) fn clear_name(speaker: &mut Speaker) {
@@ -617,7 +620,7 @@ pub(super) fn line_evidence_changed(
             // Snapshot the remaining evidence before the edit captures its
             // Undo receipt and binds learning to this speaker.
             promotion.line_count = lines.len();
-            promotion.decision_ids = supporting_decisions(&records, &lines, &promotion.person_id)
+            promotion.decision_ids = promotion_decisions(&records, &lines, &promotion.person_id)
                 .into_iter()
                 .collect();
             speaker.live_promotion = Some(promotion);

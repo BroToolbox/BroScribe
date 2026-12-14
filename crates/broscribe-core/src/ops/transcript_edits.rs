@@ -2142,7 +2142,28 @@ pub(super) fn speech_sample_owners(
         }
     }
     for person in lib.list_people()? {
-        let prints = lib.load_voiceprints(&person.id)?;
+        let prints = match lib.load_voiceprints(&person.id) {
+            Ok(prints) => prints,
+            // Named owners and known corrections are checked separately.
+            // A broken profile elsewhere must not make all speech uneditable.
+            Err(error)
+                if !ids.iter().filter_map(|&id| before.speaker(id)).any(|sp| {
+                    sp.named_person() == Some(&person.id)
+                        || sp
+                            .suggestion
+                            .as_ref()
+                            .is_some_and(|s| s.person_id == person.id)
+                        || sp.rejected_person_ids.contains(&person.id)
+                }) =>
+            {
+                tracing::warn!(
+                    code = error.code(),
+                    "could not inspect a voice profile with no known link to the affected speakers"
+                );
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         for sample in prints.embeddings.iter().filter(|p| {
             p.source.meeting_id.as_ref() == Some(&before.id)
                 && matches!(
@@ -2254,6 +2275,19 @@ fn drop_contaminated_identity(sp: &mut Speaker) {
 /// left without lines is removed only when nothing refers to it. Queues
 /// `CONFIRM_KIND` follow-ups only; the caller schedules search vectors.
 pub fn merge_transcript_lines(
+    tx: &mut WriteTx<'_>,
+    index: &mut Index,
+    meeting_id: &MeetingId,
+    spec: &MergeLinesSpec,
+    model: &str,
+    live: &crate::config::LiveConfig,
+) -> Result<MergeLinesOutcome> {
+    tx.with_transcript_merge(meeting_id, |tx| {
+        merge_lines_locked(tx, index, meeting_id, spec, model, live)
+    })
+}
+
+fn merge_lines_locked(
     tx: &mut WriteTx<'_>,
     index: &mut Index,
     meeting_id: &MeetingId,
@@ -2637,8 +2671,15 @@ pub fn merge_transcript_lines(
         reconfirm_speakers.insert((kept_shown, pid.clone()));
     }
 
-    speakers_to_reembed.retain(|id| !forgotten.contains(id));
-    reconfirm_speakers.retain(|(id, _)| !forgotten.contains(id));
+    let eligible = |id: &SpeakerId| {
+        !forgotten.contains(id)
+            && meeting
+                .segments
+                .iter()
+                .any(|s| s.speaker == Some(*id) && s.speech_overlap.is_empty())
+    };
+    speakers_to_reembed.retain(eligible);
+    reconfirm_speakers.retain(|(id, _)| eligible(id));
     meeting.set_generated_stale();
     let mut requests = Vec::new();
     let audio_available = meeting
@@ -2668,11 +2709,17 @@ pub fn merge_transcript_lines(
     let has_requests = !requests.is_empty();
     meeting.pending_confirmations.extend(requests);
     meeting.updated_at = schema::now();
-    tx.save_meeting(&meeting)?;
+    let mut followup_warnings = Vec::new();
+    if let Some(error) = tx.publish_transcript_edit(&meeting)? {
+        tracing::warn!(
+            code = error.code(),
+            "transcript merge published; meeting save incomplete"
+        );
+        followup_warnings.push("meeting_save_incomplete");
+    }
     if let Some(capture) = &mut tx.review_edit {
         capture.line_merge = true;
     }
-    let mut followup_warnings = Vec::new();
     if let Err(error) = index.upsert_meeting(tx, &meeting) {
         tracing::warn!(
             code = error.code(),
@@ -4594,7 +4641,15 @@ mod tests {
     fn merge_reassigns_without_touching_segments_removes_emptied_speaker_and_undo_restores_it() {
         let mut m = test_meeting();
         m.recording = Some(available_recording());
-        let (_tmp, lib) = merge_library(&m, &[]);
+        let other = schema::Person::new(pid("p-111222"), "Other Example");
+        let (_tmp, lib) = merge_library(&m, &[&other]);
+        // An unrelated broken profile must not prevent the merge or its replay.
+        std::fs::write(
+            lib.person_dir(&other.id)
+                .join(crate::paths::VOICEPRINTS_JSON),
+            b"{",
+        )
+        .unwrap();
         let spec = plan_line_merge(&m, &[0], MergeKeep::First).unwrap();
         assert_eq!(spec.first.len(), 2);
         assert_eq!(spec.second.len(), 1);
@@ -4683,9 +4738,27 @@ mod tests {
         let (_tmp, lib) = merge_library(&m, &[&ana]);
         lib.write(|tx| tx.save_voiceprints(&prints)).unwrap();
 
-        // Ana's two lines join the later speaker's line.
+        // Failure after the profile rename, before the meeting rename.
         let spec = plan_line_merge(&m, &[0], MergeKeep::Second).unwrap();
+        crate::fsutil::fail_next_dir_sync_for(Some(crate::paths::VOICEPRINTS_JSON));
+        let failed = super::super::with_index(&lib, |tx, idx| {
+            merge_transcript_lines(
+                tx,
+                idx,
+                &m.id,
+                &spec,
+                "nemo-titanet-large",
+                &Default::default(),
+            )
+        });
+        assert!(failed.is_err());
+        assert_eq!(lib.load_voiceprints(&ana.id).unwrap(), prints);
+        assert_eq!(lib.load_meeting(&m.id).unwrap(), m);
+
+        // A failure after the meeting rename leaves the merge undoable.
+        crate::fsutil::fail_next_dir_sync_for(Some(crate::paths::MEETING_JSON));
         let (outcome, mut edit) = recorded_merge(&lib, &m.id, &spec);
+        assert_eq!(outcome.followup_warnings, ["meeting_save_incomplete"]);
         assert_eq!(outcome.speaker, sid(2));
         assert_eq!(outcome.moved_segment_ids, vec![0, 1]);
         assert_eq!(outcome.voiceprints_withdrawn, 2);
@@ -4702,9 +4775,14 @@ mod tests {
         assert!(s1.clean_speech.is_empty());
         assert!(s1.talk_s.abs() < 1e-9);
         assert!(lib.load_voiceprints(&ana.id).unwrap().embeddings.is_empty());
-        assert!(queued_centroid_speakers(&lib).contains(&sid(1)));
+        assert_eq!(queued_centroid_speakers(&lib), BTreeSet::from([sid(2)]));
 
-        edit.replay(&lib, false).unwrap();
+        crate::library::FAIL_AFTER_MEETING_JSON.set(true);
+        let warning = edit
+            .replay_checked(&lib, false, || Ok(()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(warning.0, "meeting_save_incomplete");
         assert_eq!(lib.load_voiceprints(&ana.id).unwrap().embeddings.len(), 2);
         assert_eq!(evidence(&lib.load_meeting(&m.id).unwrap()), evidence(&m));
         edit.replay(&lib, true).unwrap();

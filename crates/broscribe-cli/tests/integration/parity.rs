@@ -3035,6 +3035,11 @@ fn session_merge_keeps_undo_when_search_is_busy_and_applies_retention() {
     assert_eq!(replies[0]["can_undo"], true);
     assert_eq!(replies[1]["result"], "undone");
     assert_eq!(
+        replies[1]["followup_warnings"],
+        json!(["search_refresh_failed"])
+    );
+    assert_eq!(replies[1]["can_redo"], true);
+    assert_eq!(
         lib.load_meeting(id).unwrap().segments[1].speaker,
         SpeakerId::new(2).ok()
     );

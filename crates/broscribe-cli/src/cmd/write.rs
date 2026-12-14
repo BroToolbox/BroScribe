@@ -744,7 +744,7 @@ pub(super) fn merge_transcript(
     } else {
         None
     };
-    let outcome = ops::with_index_checked(
+    let mut outcome = ops::with_index_checked(
         &lib,
         || ctx.check_request_cancelled(),
         |tx, index| {
@@ -762,16 +762,22 @@ pub(super) fn merge_transcript(
         },
     )?;
 
-    super::after_identity(
+    if !super::after_identity(
         ctx,
         &lib,
         &config,
         std::slice::from_ref(&outcome.publication),
-    );
+    ) {
+        outcome.followup_warnings.push("search_refresh_failed");
+    }
     for warning in &outcome.followup_warnings {
         let detail = match *warning {
             "voice_refresh_pending" => {
                 "Voice confirmation will retry during recording maintenance."
+            }
+            "search_refresh_failed" => "Search may be out of date.",
+            "meeting_save_incomplete" => {
+                "The meeting was updated, but the save did not finish. Check the library before closing."
             }
             _ => "The library index could not be refreshed.",
         };

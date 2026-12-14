@@ -1894,6 +1894,8 @@ pub(crate) mod tests {
         .unwrap()
         .1
         .unwrap();
+        let removed = fx.lib.load_voiceprints(&person.id).unwrap();
+        assert!(removed.explicitly_removed(&samples[0]));
         removal.replay(&fx.lib, false).unwrap();
         assert!(
             fx.lib
@@ -1903,6 +1905,14 @@ pub(crate) mod tests {
                 .contains(&samples[0])
         );
         removal.replay(&fx.lib, true).unwrap();
+        let redone = fx.lib.load_voiceprints(&person.id).unwrap();
+        // Redo retains the decision, but activates it with a new stamp.
+        assert_eq!(redone.embeddings, removed.embeddings);
+        assert!(redone.explicitly_removed(&samples[0]));
+        assert_ne!(
+            redone.removal_stamp(&samples[0]),
+            removed.removal_stamp(&samples[0])
+        );
         let group = ops::group_of(&meeting, speaker.id).unwrap();
         ops::with_index(&fx.lib, |tx, idx| {
             ops::ungroup_speakers(tx, idx, &id, &group.id, &ops::SpeakerFence::of(&meeting))

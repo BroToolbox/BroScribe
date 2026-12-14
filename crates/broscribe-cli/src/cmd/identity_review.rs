@@ -332,21 +332,24 @@ fn apply_session_command(
     undo_limit: usize,
 ) -> Result<serde_json::Value> {
     ctx.check_request_cancelled()?;
-    let (result, publication) = session_command(
+    let (result, publication, warning) = session_command(
         lib,
         config,
         command,
         &mut history.undo,
         &mut history.redo,
         undo_limit,
+        || ctx.check_request_cancelled(),
     )?;
     super::retain_publications(ctx, lib, publication.as_slice());
     if let Err(e) = super::kick_agent(ctx) {
         ctx.note(format!("note: the agent could not be notified: {e}"));
     }
-    Ok(
-        json!({ "result": result, "can_undo": !history.undo.is_empty(), "can_redo": !history.redo.is_empty() }),
-    )
+    let mut reply = json!({ "result": result, "can_undo": !history.undo.is_empty(), "can_redo": !history.redo.is_empty() });
+    if let Some(code) = warning {
+        reply["followup_warnings"] = json!([code]);
+    }
+    Ok(reply)
 }
 
 fn session_command(
@@ -356,18 +359,23 @@ fn session_command(
     undo: &mut Vec<ops::ReviewEdit>,
     redo: &mut Vec<ops::ReviewEdit>,
     undo_limit: usize,
-) -> Result<(serde_json::Value, Option<TranscriptRevision>)> {
+    check: impl FnOnce() -> Result<()>,
+) -> Result<(
+    serde_json::Value,
+    Option<TranscriptRevision>,
+    Option<&'static str>,
+)> {
     if matches!(command, SessionCommand::Undo | SessionCommand::Redo) {
         let redoing = matches!(command, SessionCommand::Redo);
         let (from, to) = if redoing { (redo, undo) } else { (undo, redo) };
         let mut edit = from
             .pop()
             .ok_or_else(|| Error::NotFound("identity edit".into()))?;
-        match edit.replay(lib, redoing) {
-            Ok(()) => {
+        match edit.replay_checked(lib, redoing, check) {
+            Ok(warning) => {
                 to.push(edit);
                 let result = if redoing { "redone" } else { "undone" };
-                return Ok((json!(result), None));
+                return Ok((json!(result), None, warning.map(|(code, _)| code)));
             }
             Err(e) => {
                 if e.code() != "identity_edit_changed" {
@@ -379,7 +387,7 @@ fn session_command(
     }
     let model = &config.profile.speaker_embedding;
     let thresholds = config.thresholds(model);
-    let (result, edit) = ops::with_index(lib, |tx, index| {
+    let (result, edit) = ops::with_index_checked(lib, check, |tx, index| {
         ops::record_review_edit(tx, index, model, |tx, index| {
             use broscribe_core::queue::Queue;
             use broscribe_core::schema::GroupOrigin;
@@ -740,7 +748,7 @@ fn session_command(
         undo.push(edit);
         redo.clear();
     }
-    Ok(result)
+    Ok((result.0, result.1, None))
 }
 
 #[cfg(test)]
@@ -782,6 +790,7 @@ mod tests {
                 &mut undo,
                 &mut redo,
                 limit,
+                || Ok(()),
             )
             .unwrap();
             undo.resize(limit, undo[0].clone());
@@ -792,6 +801,7 @@ mod tests {
                 &mut undo,
                 &mut redo,
                 limit,
+                || Ok(()),
             )
             .unwrap();
             assert_eq!(undo.len(), limit);
@@ -802,6 +812,7 @@ mod tests {
                 &mut undo,
                 &mut redo,
                 limit,
+                || Ok(()),
             )
             .unwrap();
             assert_eq!(
@@ -846,6 +857,7 @@ mod tests {
                 &mut undo,
                 &mut redo,
                 CLI_UNDO_LIMIT,
+                || Ok(()),
             )
             .unwrap();
             assert_eq!(lib.load_meeting(&id).unwrap().speaker_groups.len(), groups);
@@ -903,6 +915,7 @@ mod tests {
                 &mut undo,
                 &mut redo,
                 CLI_UNDO_LIMIT,
+                || Ok(()),
             )
             .unwrap()
         };
@@ -1035,6 +1048,7 @@ mod tests {
                 &mut undo,
                 &mut redo,
                 CLI_UNDO_LIMIT,
+                || Ok(()),
             )
             .unwrap()
         };

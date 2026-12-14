@@ -2003,11 +2003,13 @@ mod tests {
         })
         .unwrap();
         let rejected = load();
+        let prints = fx.lib.load_voiceprints(&person).unwrap();
         assert_eq!(
             merge.replay(&fx.lib, false).unwrap_err().code(),
             "identity_edit_changed"
         );
         assert_eq!(load(), rejected);
+        assert_eq!(fx.lib.load_voiceprints(&person).unwrap(), prints);
     }
 
     #[test]

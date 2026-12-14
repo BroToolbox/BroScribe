@@ -783,6 +783,14 @@ fn apply_with(
                         if !source.accepts(&meeting)? {
                             return Ok(());
                         }
+                        // Dispatch may clear an already completed request. A
+                        // confirmed pass never gains new deletion targets.
+                        if matches!(source, PolicySource::Confirmed { .. })
+                            && !source.expects(&Target::Recording(meeting.id.clone()))
+                            && meeting.pending_confirmations.is_empty()
+                        {
+                            return Ok(());
+                        }
                     }
                     Decision::Plan(Box::new(planner.plan_meeting(config, dir, *meeting, true)))
                 }
@@ -1795,7 +1803,12 @@ impl Planner<'_> {
                 .collect(),
             None => Vec::new(),
         };
-        let held = !live_jobs.is_empty() || !meeting.pending_confirmations.is_empty();
+        let held = !live_jobs.is_empty()
+            || broscribe_core::ops::confirmations_hold_recording(
+                self.lib,
+                &meeting,
+                self.purpose != PlanPurpose::StorageRule,
+            );
         let mut status = retention::explain(&meeting, config, now, held);
         let missing_retry = self.purpose == PlanPurpose::DeleteRetry
             && meeting.processing.status == schema::ProcessingStatus::Done
@@ -2063,6 +2076,11 @@ fn commit_meeting(
                 rec.retention_override = Some(schema::RetentionOverride::DeleteNow);
             }
             rec.delete_after = None;
+        }
+        if !stays {
+            // The deletion and cancellation of foreign, undispatched work
+            // are one record write. A preview or failed preflight cancels nothing.
+            meeting.pending_confirmations.clear();
         }
         meeting.updated_at = schema::now();
         save_and_index(tx, &meeting, kept)?;
@@ -2861,6 +2879,87 @@ mod tests {
         assert!(second_audio.is_file());
         assert_eq!(report.deleted.len(), 1);
         assert_eq!(report.deleted[0].meeting_id, first);
+    }
+
+    #[test]
+    fn pending_confirmations_do_not_expand_approved_deletions_or_trap_foreign_audio() {
+        use broscribe_core::{publication::TranscriptRevision, queue::ConfirmationRequest};
+
+        let mut fx = Fixture::new();
+        let held = import(
+            &fx,
+            "held.wav",
+            0,
+            Handling::Copy,
+            Some("2026-01-01T00:00:00Z"),
+        );
+        let approved = import(
+            &fx,
+            "approved.wav",
+            1,
+            Handling::Copy,
+            Some("2026-02-01T00:00:00Z"),
+        );
+        let data = fx.input.join("data");
+        fx.config.retention = Retention::DeleteImmediately {
+            wait_until_named: false,
+        };
+        fx.config.save(&data).unwrap();
+        let defer = |foreign| {
+            fx.lib
+                .write(|tx| {
+                    let mut meeting = tx.load_meeting(&held)?;
+                    let revision = TranscriptRevision::capture(&meeting)?;
+                    let mut request = ConfirmationRequest::new(
+                        tx,
+                        "test".into(),
+                        serde_json::json!({}),
+                        revision,
+                    );
+                    if foreign {
+                        let mut value = serde_json::to_value(request).unwrap();
+                        value["profile"] = "another-profile".into();
+                        request = serde_json::from_value(value).unwrap();
+                    } else {
+                        meeting.segments[0].text.push_str(" changed");
+                    }
+                    meeting.pending_confirmations.push(request);
+                    tx.save_meeting(&meeting)
+                })
+                .unwrap()
+        };
+        defer(false);
+        let opts = RetentionOptions::default();
+        let preview = confirmation(&fx.lib, &fx.config, &fx.probe, &opts).unwrap();
+        assert_eq!(preview.label.recording_count(RecordingOutcome::Removed), 1);
+        apply_confirmed(&fx.lib, &data, None, &preview.token, &fx.probe, &opts).unwrap();
+        assert_eq!(state(&fx, &held), RecordingState::Available);
+        assert!(
+            fx.lib
+                .load_meeting(&held)
+                .unwrap()
+                .pending_confirmations
+                .is_empty()
+        );
+        assert_eq!(state(&fx, &approved), RecordingState::Deleted);
+
+        defer(true);
+        run(&fx, None, false);
+        assert_eq!(state(&fx, &held), RecordingState::Available);
+        let explicit = RetentionOptions {
+            delete_now: true,
+            meetings: Some(vec![held.clone()]),
+            ..Default::default()
+        };
+        apply(&fx.lib, &fx.config, &fx.probe, &explicit).unwrap();
+        assert_eq!(state(&fx, &held), RecordingState::Deleted);
+        assert!(
+            fx.lib
+                .load_meeting(&held)
+                .unwrap()
+                .pending_confirmations
+                .is_empty()
+        );
     }
 
     #[test]

@@ -215,6 +215,19 @@ pub fn recording_job_in_use(
     }
 }
 
+/// Only an explicit deletion may abandon undelivered requests from a
+/// different profile. Queued or running jobs are always checked separately.
+pub fn confirmations_hold_recording(
+    lib: &Library,
+    meeting: &Meeting,
+    explicit_delete: bool,
+) -> bool {
+    meeting
+        .pending_confirmations
+        .iter()
+        .any(|request| !explicit_delete || request.profile.as_deref() == lib.job_profile())
+}
+
 /// Pending confirmations need the recording even before they reach the ledger.
 pub fn recording_in_use(
     lib: &Library,
@@ -222,7 +235,7 @@ pub fn recording_in_use(
     meeting: &Meeting,
     now: DateTime<FixedOffset>,
 ) -> Result<bool> {
-    if !meeting.pending_confirmations.is_empty() {
+    if confirmations_hold_recording(lib, meeting, false) {
         return Ok(true);
     }
     let Some(queue) = Queue::open_existing(lib.root())? else {

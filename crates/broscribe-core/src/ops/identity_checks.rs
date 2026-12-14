@@ -271,12 +271,16 @@ pub(super) fn write_kept(tx: &WriteTx<'_>, person: &PersonId, kept: &Kept) -> Re
     if kept.is_empty() {
         forget_identity_checks(tx, person)
     } else {
-        fsutil::write_json_atomic(&kept_path(tx.library(), person), kept)
+        let path = kept_path(tx.library(), person);
+        let bytes = fsutil::json_bytes(&path, kept)?;
+        tx.before_merge_write(person, KEPT_FILE, Some(&bytes))?;
+        fsutil::write_atomic(&path, &bytes)
     }
 }
 
 pub(super) fn forget_identity_checks(tx: &WriteTx<'_>, person: &PersonId) -> Result<()> {
     let path = kept_path(tx.library(), person);
+    tx.before_merge_write(person, KEPT_FILE, None)?;
     match fs::remove_file(&path) {
         Ok(()) => fsutil::sync_dir(&tx.library().person_dir(person)),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
