@@ -4469,14 +4469,15 @@ mod tests {
             // 86,311 B before adding edit_transcript_text, split_transcript_line and their
             // edit_meeting_session variants; ~89,700 B with those two tools included;
             // 90,379 B tools/list (91,007 B handshake) after adding get_app_language and set_app_language;
-            // 92,552 B after adding try_setup's asr_only.
+            // 92,552 B after adding try_setup's asr_only;
+            // 93,412 B tools/list (94,040 B handshake) after adding get_preferred_languages, set_preferred_languages and complete_setup_step(languages).
             assert!(
-                tools_bytes <= 93_000,
-                "tools/list grew to {tools_bytes} B (budget <= 93,000 B; baseline 120,665 B)"
+                tools_bytes <= 94_000,
+                "tools/list grew to {tools_bytes} B (budget <= 94,000 B; baseline 120,665 B)"
             );
             assert!(
-                handshake_bytes <= 93_500,
-                "handshake grew to {handshake_bytes} B (budget <= 93,500 B; baseline 125,064 B)"
+                handshake_bytes <= 94_500,
+                "handshake grew to {handshake_bytes} B (budget <= 94,500 B; baseline 125,064 B)"
             );
 
             fn assert_schema_compacted(obj: &serde_json::Map<String, Value>, tool: &str) {
