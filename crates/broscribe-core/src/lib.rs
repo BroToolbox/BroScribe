@@ -11,6 +11,7 @@ pub mod detected_apps;
 pub mod display_units;
 pub mod error;
 pub mod export;
+pub mod follow_up;
 pub mod fsutil;
 pub mod identity;
 pub mod ids;

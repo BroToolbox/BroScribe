@@ -29,8 +29,8 @@ pub use machine::{
     LinuxPaths, LinuxProcessPriority, LinuxProcessProbe, LinuxResourceUsage, LinuxSystemInfo,
 };
 pub use services::{
-    LinuxAutostart, LinuxBrowserLauncher, LinuxNotifier, LinuxSecretStore, LinuxSystemSettings,
-    SECRET_SERVICE_BASE,
+    LinuxAutostart, LinuxBrowserLauncher, LinuxFollowUpLauncher, LinuxNotifier, LinuxSecretStore,
+    LinuxSystemSettings, SECRET_SERVICE_BASE,
 };
 pub use status::LinuxStatusItem;
 pub use update::LinuxUpdatePlatform;
