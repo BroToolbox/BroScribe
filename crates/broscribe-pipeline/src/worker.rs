@@ -9237,6 +9237,11 @@ mod follow_up_tests {
     }
 
     #[test]
+    fn undo_split_after_a_merge_refresh_finds_a_conflicting_voice() {
+        check_voice_after_moving_a_turn(TurnMatch::SplitWhileRefreshing);
+    }
+
+    #[test]
     fn undo_merge_after_auto_naming_does_not_restore_weak_evidence_on_redo() {
         check_voice_after_moving_a_turn(TurnMatch::FirstMatch);
     }
@@ -9254,20 +9259,28 @@ mod follow_up_tests {
     enum TurnMatch {
         FirstMatch,
         Corrected,
+        SplitWhileRefreshing,
         Rematch { moved: u32 },
     }
 
     fn check_voice_after_moving_a_turn(case: TurnMatch) {
         use crate::import::{ImportOptions, import_file};
         use broscribe_core::ops;
-        let corrected = matches!(case, TurnMatch::Corrected);
+        let split = matches!(case, TurnMatch::SplitWhileRefreshing);
+        let corrected = split || matches!(case, TurnMatch::Corrected);
         let moved = match case {
             TurnMatch::Rematch { moved } => moved,
             _ => 1,
         };
         let (fx, _, person) = three_turns_with_confirmed_first();
         let model = &fx.config.profile.speaker_embedding;
-        let wav = fx.wav("remaining-turn.wav", &[(Some(0), 18.0)]);
+        let turns: &[_] = if split {
+            // S2's old centroid comes from the turn that the merge moves.
+            &[(Some(0), 3.0), (Some(1), 3.0), (Some(0), 12.0)]
+        } else {
+            &[(Some(0), 18.0)]
+        };
+        let wav = fx.wav("remaining-turn.wav", turns);
         let id = import_file(
             &fx.env(),
             &mut crate::testutil::models(),
@@ -9280,17 +9293,25 @@ mod follow_up_tests {
         let second = SpeakerId::new(2).unwrap();
         ops::with_index(&fx.lib, |tx, idx| {
             let mut meeting = tx.load_meeting(&id)?;
-            let mut centroid = meeting.speaker(first).unwrap().centroid.clone().unwrap();
+            let centroid = match case {
+                TurnMatch::SplitWhileRefreshing => {
+                    meeting.speaker(second).unwrap().centroid.clone()
+                }
+                TurnMatch::Rematch { .. } => {
+                    let mut old = meeting.speaker(first).unwrap().centroid.clone().unwrap();
+                    old.ranges = vec![[3.0, 6.0], [9.0, 12.0], [15.0, 18.0]];
+                    Some(old)
+                }
+                _ => None,
+            };
             // Even with a corrected line, S2 has a separate clean turn to match.
             set_test_turns(&mut meeting, &[1, 2, 3, 2, 3, 2]);
-            if matches!(case, TurnMatch::Rematch { .. }) {
-                let sp = meeting.speaker_mut(second).unwrap();
-                centroid.ranges = vec![[3.0, 6.0], [9.0, 12.0], [15.0, 18.0]];
-                sp.centroid = Some(centroid);
-            }
+            meeting.speaker_mut(second).unwrap().centroid = centroid;
             tx.save_meeting(&meeting)?;
             idx.upsert_meeting(tx, &meeting)?;
-            ops::name_speaker(tx, idx, &id, first, person.as_str(), Vec::new(), model)?;
+            if !split {
+                ops::name_speaker(tx, idx, &id, first, person.as_str(), Vec::new(), model)?;
+            }
             if corrected {
                 let fp = ops::segment_fingerprint(&meeting.segments[3]);
                 ops::set_utterance_people(tx, idx, &id, &[fp], Some("Synthetic Bo"), model)?;
@@ -9329,8 +9350,11 @@ mod follow_up_tests {
             usize::from(matches!(case, TurnMatch::Rematch { .. }))
         );
         let mut edit = ops::with_index(&fx.lib, |tx, idx| {
-            let spec =
-                ops::plan_line_merge(&tx.load_meeting(&id)?, &[moved - 1], ops::MergeKeep::First)?;
+            let meeting = tx.load_meeting(&id)?;
+            if split {
+                assert!(meeting.speaker(second).unwrap().centroid.is_some());
+            }
+            let spec = ops::plan_line_merge(&meeting, &[moved - 1], ops::MergeKeep::First)?;
             ops::record_review_edit(tx, idx, model, |tx, idx| {
                 ops::merge_transcript_lines(tx, idx, &id, &spec, model, &fx.config.live)
             })
@@ -9339,6 +9363,25 @@ mod follow_up_tests {
         .1
         .unwrap();
         assert!(weak().is_empty());
+        let pending = fx.lib.load_meeting(&id).unwrap();
+        if split {
+            // Separate another turn before the merge's centroid job runs.
+            let speaker = pending.speaker(second).unwrap();
+            assert!(speaker.centroid.is_none());
+            assert!(speaker.identity_conflict.is_none());
+            let mut spec =
+                ops::plan_line_split(&pending, &[5], 2, ops::SplitSpeakerTarget::NewSpeaker)
+                    .unwrap();
+            spec.split_segment.as_mut().unwrap().split_at_s = Some(17.0);
+            edit = ops::with_index(&fx.lib, |tx, idx| {
+                ops::record_review_edit(tx, idx, model, |tx, idx| {
+                    ops::split_transcript_line(tx, idx, &id, &spec, model)
+                })
+            })
+            .unwrap()
+            .1
+            .unwrap();
+        }
         let _ = super::tests::run(&fx, &fx._tmp.path().join("cache"));
         recheck_matching_voice(&fx);
         let checked = fx.lib.load_meeting(&id).unwrap();
@@ -9359,11 +9402,15 @@ mod follow_up_tests {
         }
         edit.replay(&fx.lib, false).unwrap();
         assert_eq!(weak(), original);
+        if split {
+            let undone = fx.lib.load_meeting(&id).unwrap();
+            assert_eq!(undone.segments, pending.segments);
+            assert_eq!(undone.utterance_people, pending.utterance_people);
+        }
         edit.replay(&fx.lib, true).unwrap();
-        assert_eq!(
-            ops::auto_person(fx.lib.load_meeting(&id).unwrap().speaker(second).unwrap()),
-            None
-        );
+        let redone = fx.lib.load_meeting(&id).unwrap();
+        assert_eq!(redone.segments, checked.segments);
+        assert_eq!(ops::auto_person(redone.speaker(second).unwrap()), None);
         assert!(weak().is_empty());
         if corrected {
             // A new manual correction can yield the same competing voice.

@@ -26,6 +26,17 @@ struct Change<T> {
     after: T,
 }
 
+impl Change<Option<Segment>> {
+    fn moves_speech(&self) -> bool {
+        match (&self.before, &self.after) {
+            (Some(a), Some(b)) => {
+                a.speaker != b.speaker || a.track != b.track || a.start != b.start || a.end != b.end
+            }
+            _ => true,
+        }
+    }
+}
+
 impl<T: Clone + PartialEq> Change<T> {
     fn between(before: T, after: T) -> Option<Self> {
         (before != after).then_some(Self { before, after })
@@ -283,6 +294,10 @@ struct MeetingChange {
 }
 
 impl MeetingChange {
+    fn split_or_merge(&self, line_merge: bool) -> bool {
+        line_merge || self.segments.values().any(Change::moves_speech)
+    }
+
     fn between(before: MeetingState, after: MeetingState) -> Option<Self> {
         let (actions, actions_revision) = match (before.actions, after.actions) {
             (Some((old_at, old)), Some((new_at, new))) if old_at == new_at => {
@@ -478,7 +493,7 @@ impl MeetingChange {
         meeting: &mut Meeting,
         redo: bool,
         retry: bool,
-        merge_before: Option<&Meeting>,
+        speech_before: Option<&Meeting>,
     ) -> Result<()> {
         if self.namespace != meeting.speaker_namespace {
             return Err(changed());
@@ -548,7 +563,7 @@ impl MeetingChange {
                 (None, None) => {}
             }
         }
-        let allow_reidentify = merge_before.is_some() || !self.segments.is_empty();
+        let allow_reidentify = speech_before.is_some() || !self.segments.is_empty();
         let (to_add, to_remove) = if redo {
             (&self.speakers_added, &self.speakers_removed)
         } else {
@@ -597,6 +612,11 @@ impl MeetingChange {
                 meeting.speakers.insert(at, added.clone());
             }
         }
+        // A split or merge can move speech without changing the corrections.
+        // In that case check the saved labels here. Changed labels are checked
+        // by replace below before any writes.
+        let checked_speech = speech_before
+            .filter(|m| self.lines.is_some() || self.unchanged_lines == m.utterance_people);
         for change in &self.speakers {
             let speaker = meeting.speaker_mut(change.before.id).ok_or_else(changed)?;
             let mut identity = speaker_identity(speaker);
@@ -624,12 +644,8 @@ impl MeetingChange {
             let mut expected = preserve_explicit_edit(expected.clone());
             let desired = preserve_explicit_edit(desired.clone());
             let restoring_live = super::live_speaker::live_name(&desired);
-            // Changed corrections are checked by replace below. A merge can
-            // also move a turn while leaving all the corrections in place.
-            let checked_merge = merge_before
-                .filter(|m| self.lines.is_some() || self.unchanged_lines == m.utterance_people);
             if identity.identity_conflict != expected.identity_conflict
-                && checked_merge.is_some_and(|m| derived_voice_conflict(m, &expected))
+                && checked_speech.is_some_and(|m| derived_voice_conflict(m, &expected))
             {
                 identity
                     .identity_conflict
@@ -638,7 +654,7 @@ impl MeetingChange {
             // A merge can withdraw the only reference for the kept speaker.
             // Compare voice matches in both directions against the same
             // unnamed state, retaining every user decision on that speaker.
-            if checked_merge.is_some()
+            if checked_speech.is_some()
                 && same_override
                 && expected.auto_source == Some(schema::AutoNameSource::Voice)
                 && identity
@@ -695,7 +711,7 @@ impl MeetingChange {
         }
         replace(&self.lines, &mut meeting.utterance_people, redo, retry)?;
         replace(&self.live, &mut meeting.live_attributions, redo, retry)?;
-        if let Some(before) = merge_before {
+        if let Some(before) = speech_before {
             // A first automatic match can arrive after a correction-only merge
             // that recorded no speaker change. Resolve it before the replay
             // compares old and new names to withdraw weak samples.
@@ -1231,7 +1247,7 @@ impl ReviewCapture {
                 MeetingState::of(before),
                 MeetingState::of(&lookup.load(id)?),
             ) {
-                if self.line_merge && change.lines.is_none() {
+                if change.lines.is_none() && change.split_or_merge(self.line_merge) {
                     change.unchanged_lines.clone_from(&before.utterance_people);
                 }
                 affected.extend(
@@ -1689,7 +1705,9 @@ impl ReviewEdit {
                 &mut meeting,
                 redo,
                 self.retrying,
-                self.line_merge.then(|| &originals[id]),
+                change
+                    .split_or_merge(self.line_merge)
+                    .then(|| &originals[id]),
             )?;
             check_overlay(&meeting, Some(&caption_proven(&lib, &meeting)?))
                 .map_err(|_| changed())?;
@@ -1714,12 +1732,7 @@ impl ReviewEdit {
                 let mut segment_speakers = BTreeSet::new();
                 for seg_change in change.segments.values() {
                     // Text-only edits leave independently confirmed audio in place.
-                    if let (Some(before), Some(after)) = (&seg_change.before, &seg_change.after)
-                        && before.speaker == after.speaker
-                        && before.track == after.track
-                        && before.start == after.start
-                        && before.end == after.end
-                    {
+                    if !seg_change.moves_speech() {
                         continue;
                     }
                     for seg in [&seg_change.before, &seg_change.after]
