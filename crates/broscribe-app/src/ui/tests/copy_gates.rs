@@ -2271,6 +2271,7 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                         "Switch::new"
                             | "Picker::new"
                             | "Picker::add_language"
+                            | "PreferredLanguagesEditor::new"
                             | "Button::new"
                             | "OptionItem::new"
                             | "MenuItemSpec::new"

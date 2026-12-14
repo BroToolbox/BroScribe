@@ -5,8 +5,8 @@ use gpui::component::button::ButtonVariants as _;
 use gpui::component::{ActiveTheme as _, Sizable as _};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Context, Div, InteractiveElement as _, ParentElement as _, Role, Stateful, Styled as _, Window,
-    div,
+    Context, Div, InteractiveElement as _, ParentElement as _, Role, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled as _, Window, div,
 };
 
 use super::Spoken as _;
@@ -34,13 +34,10 @@ pub(crate) fn apply_preferred_language_action(
     let mut next = config.effective_preferred_languages();
     match action {
         PreferredLanguageAction::Add(raw) => {
-            let trimmed = raw.trim();
-            let Some(canonical) = broscribe_core::config::valid_preferred_language_tag(trimmed)
-                .then(|| broscribe_core::config::normalize_language_tag(trimmed))
-                .flatten()
+            let Some(canonical) = broscribe_core::config::validate_preferred_languages([raw])?
+                .into_iter()
+                .next()
             else {
-                // Delegate to core so validation and error copy stay single-sourced.
-                config.set_preferred_languages([trimmed])?;
                 return Ok(false);
             };
             if next
@@ -87,21 +84,23 @@ pub(crate) fn apply_preferred_language_action(
 /// Ordered chips (`<`, `×`) plus an inline searchable `Add a language…` picker.
 pub(crate) struct PreferredLanguagesEditor<'a> {
     id_prefix: &'static str,
+    aria_label: Option<SharedString>,
     languages: &'a [String],
     saving: bool,
 }
 
 impl<'a> PreferredLanguagesEditor<'a> {
-    pub(crate) fn new(languages: &'a [String], saving: bool) -> Self {
+    pub(crate) fn new(id_prefix: &'static str, languages: &'a [String], saving: bool) -> Self {
         Self {
-            id_prefix: "",
+            id_prefix,
+            aria_label: None,
             languages,
             saving,
         }
     }
 
-    pub(crate) fn id(mut self, id_prefix: &'static str) -> Self {
-        self.id_prefix = id_prefix;
+    pub(crate) fn aria_label(mut self, aria_label: impl Into<SharedString>) -> Self {
+        self.aria_label = Some(aria_label.into());
         self
     }
 
@@ -124,6 +123,8 @@ impl<'a> PreferredLanguagesEditor<'a> {
         let mut row = div()
             .id(format!("{prefix}-chips"))
             .debug_selector(move || format!("{prefix}-chips"))
+            .role(Role::Group)
+            .when_some(self.aria_label, |el, label| el.aria_label(label))
             .w_full()
             .min_w_0()
             .flex()
@@ -134,6 +135,7 @@ impl<'a> PreferredLanguagesEditor<'a> {
         for (index, tag) in self.languages.iter().enumerate() {
             let code = tag.to_ascii_uppercase();
             let name = language_display_name(tag);
+            let bare_code = name.eq_ignore_ascii_case(&code);
             let move_disabled = index == 0 || self.saving;
             let move_reason = if self.saving {
                 saving_reason
@@ -153,21 +155,46 @@ impl<'a> PreferredLanguagesEditor<'a> {
             let on_remove = on_action.clone();
 
             let label = div()
-                .id(format!("{prefix}-chip-{index}"))
-                .spoken(Role::Label, format!("{code} · {name}"))
+                .id(format!("{prefix}-chip-{tag}"))
+                .spoken(
+                    Role::Label,
+                    if bare_code {
+                        name.clone()
+                    } else {
+                        format!("{code} · {name}")
+                    },
+                )
                 .flex()
+                .flex_shrink(1.)
                 .items_center()
                 .gap_1p5()
                 .min_w_0()
-                .child(
-                    div()
-                        .flex_none()
-                        .text_role(TextRole::Caption)
-                        .font_family(theme.mono_font_family.clone())
-                        .text_color(theme.muted_foreground)
-                        .child(code),
-                )
-                .child(div().min_w_0().truncate().child(name.clone()));
+                .map(|el| {
+                    if bare_code {
+                        el.child(
+                            div()
+                                .min_w_0()
+                                .max_w_full()
+                                .truncate()
+                                .text_role(TextRole::Caption)
+                                .font_family(theme.mono_font_family.clone())
+                                .text_color(theme.foreground)
+                                .child(code),
+                        )
+                    } else {
+                        el.child(
+                            div()
+                                .min_w_0()
+                                .max_w(gpui::rems(7.))
+                                .truncate()
+                                .text_role(TextRole::Caption)
+                                .font_family(theme.mono_font_family.clone())
+                                .text_color(theme.muted_foreground)
+                                .child(code),
+                        )
+                        .child(div().min_w_0().truncate().child(name.clone()))
+                    }
+                });
 
             let move_label = i18n::fmt_in(
                 locale,
@@ -180,7 +207,7 @@ impl<'a> PreferredLanguagesEditor<'a> {
                 &[("language", &name)],
             );
 
-            let move_btn = Button::new(format!("{prefix}-move-{index}"))
+            let move_btn = Button::new(format!("{prefix}-move-{tag}"))
                 .ghost()
                 .xsmall()
                 .flex_none()
@@ -197,7 +224,7 @@ impl<'a> PreferredLanguagesEditor<'a> {
                     );
                 }));
 
-            let remove_btn = Button::new(format!("{prefix}-remove-{index}"))
+            let remove_btn = Button::new(format!("{prefix}-remove-{tag}"))
                 .ghost()
                 .xsmall()
                 .flex_none()
@@ -279,7 +306,7 @@ mod tests {
         assert_eq!(cfg.default_language.as_deref(), Some("fr"));
         assert!(cfg.setup.completed_steps.is_empty());
 
-        // Case-insensitive duplicate and out-of-bounds MoveEarlier are no-ops.
+        // Case-insensitive duplicate and MoveEarlier at index 0 are no-ops.
         assert!(
             !apply_preferred_language_action(
                 &mut cfg,

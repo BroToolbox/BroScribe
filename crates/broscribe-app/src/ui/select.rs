@@ -150,19 +150,29 @@ impl Options {
                 .excluded
                 .iter()
                 .any(|existing| existing.eq_ignore_ascii_case(&canonical))
-            && !self
+        {
+            if let Some(exact_ix) = self
                 .shown
                 .iter()
-                .any(|item| item.value.eq_ignore_ascii_case(&canonical))
-        {
-            self.shown.push(OptionItem::new(
-                canonical.clone(),
-                crate::i18n::fmt_in(
-                    self.locale,
-                    crate::i18n::Key::SelectLanguageUseCode,
-                    &[("code", &canonical)],
-                ),
-            ));
+                .position(|item| item.value.eq_ignore_ascii_case(&canonical))
+            {
+                if exact_ix > 0 {
+                    let exact = self.shown.remove(exact_ix);
+                    self.shown.insert(0, exact);
+                }
+            } else {
+                self.shown.insert(
+                    0,
+                    OptionItem::new(
+                        canonical.clone(),
+                        crate::i18n::fmt_in(
+                            self.locale,
+                            crate::i18n::Key::SelectLanguageUseCode,
+                            &[("code", &canonical)],
+                        ),
+                    ),
+                );
+            }
         }
     }
 }
@@ -1381,6 +1391,12 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["pt-BR"]
         );
+        // Exact code queries prioritize the exact code ahead of incidental display-name matches.
+        search_options.search("es");
+        assert_eq!(search_options.shown[0].value, "es");
+        search_options.search("ga");
+        assert_eq!(search_options.shown[0].value, "ga");
+        assert_eq!(search_options.shown[0].title(), "Use language code “ga”");
         search_options.search("yue-hant");
         assert_eq!(search_options.shown[0].value, "yue-Hant");
         assert_eq!(
@@ -1390,32 +1406,67 @@ mod tests {
 
         let (probe, visual) =
             crate::ui::kit::root_window(cx, 800., 600., |_, cx| cx.new(|_| Probe(excluded)));
-        let trigger = visual.update(|window, cx| {
-            crate::ui::a11y_tree::draw_and_read(window, cx);
-            gpui::base::test_support::snapshots(window)
-                .into_iter()
-                .find(|node| node.role() == Some(gpui::Role::ComboBox))
-                .expect("add-language ComboBox")
-        });
-        assert_eq!(trigger.value(), Some("Add a language…"));
+        let click_add = |visual: &mut gpui::VisualTestContext| {
+            let bounds = visual.update(|window, cx| {
+                crate::ui::a11y_tree::draw_and_read(window, cx);
+                gpui::base::test_support::snapshots(window)
+                    .into_iter()
+                    .find(|node| node.role() == Some(gpui::Role::ComboBox))
+                    .expect("add-language ComboBox")
+                    .bounds()
+            });
+            visual.simulate_click(
+                gpui::point(bounds.center().x, bounds.top() + gpui::px(12.)),
+                Default::default(),
+            );
+            visual.run_until_parked();
+        };
 
-        visual.simulate_click(
-            gpui::point(
-                trigger.bounds().center().x,
-                trigger.bounds().top() + gpui::px(12.),
-            ),
-            Default::default(),
-        );
-        visual.run_until_parked();
-        visual.simulate_keystrokes("Spanish");
+        // Typing "es" confirms Spanish ("es"), not Portuguese ("pt" is excluded anyway, and with
+        // only "en" excluded earlier "pt" substring-matched "es"). Verify keyboard Enter commits "es".
+        click_add(visual);
+        visual.simulate_input("es");
         visual.run_until_parked();
         visual.simulate_keystrokes("enter");
         visual.run_until_parked();
-
         assert_eq!(
             probe.read_with(visual, |p, _| p.0.clone()),
             vec!["pt", "en", "es"]
         );
+
+        // Typing custom code "ga" prioritizes "Use language code “ga”" over "Português (Portugal)".
+        click_add(visual);
+        visual.simulate_input("ga");
+        visual.run_until_parked();
+        visual.simulate_keystrokes("enter");
+        visual.run_until_parked();
+        assert_eq!(
+            probe.read_with(visual, |p, _| p.0.clone()),
+            vec!["pt", "en", "es", "ga"]
+        );
+
+        // Once "ga" is added, live excluded updates ensure searching "ga" no longer offers "ga".
+        click_add(visual);
+        visual.simulate_input("ga");
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            let list_ix = tree
+                .nodes
+                .iter()
+                .position(|node| node.role == "List" && node.name == "Add a language…")
+                .expect("Add a language… open list");
+            let items: Vec<&str> = tree
+                .subtree(list_ix)
+                .into_iter()
+                .filter(|&ix| tree.nodes[ix].role == "ListItem")
+                .map(|ix| tree.nodes[ix].name.as_str())
+                .collect();
+            assert!(!items.contains(&"Use language code “ga”"), "{items:?}");
+        });
+        visual.simulate_keystrokes("escape");
+        visual.run_until_parked();
+
         visual.update(|window, cx| {
             crate::ui::a11y_tree::draw_and_read(window, cx);
             let value = gpui::base::test_support::snapshots(window)

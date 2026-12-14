@@ -212,20 +212,12 @@ impl SettingsView {
         self.state.read(cx).config().effective_preferred_languages()
     }
 
-    pub(super) fn effective_speech_filter(&self, langs: &[String]) -> SpeechModelFilter {
-        if self.models.filter == SpeechModelFilter::Recommended && langs.is_empty() {
-            SpeechModelFilter::All
-        } else {
-            self.models.filter
-        }
-    }
-
     /// Returns the IDs of ASR cards currently visible under the active filter.
     pub(super) fn visible_speech_card_ids(&self, cx: &App) -> Vec<String> {
         let state = self.state.read(cx);
         let active_asr = state.config().profile.asr.as_str();
         let langs = self.configured_speech_languages(cx);
-        let filter = self.effective_speech_filter(&langs);
+        let filter = self.models.filter;
         let catalog = state.model_catalog().read(cx);
         let candidates: Vec<&ModelRow> = catalog
             .list()
@@ -256,7 +248,7 @@ impl SettingsView {
         let config = state.config();
         let active_asr = config.profile.asr.clone();
         let langs = self.configured_speech_languages(cx);
-        let filter = self.effective_speech_filter(&langs);
+        let filter = self.models.filter;
         let catalog = state.model_catalog().read(cx);
         let list = catalog.list().clone();
         let loaded = catalog.loaded();
@@ -305,7 +297,7 @@ impl SettingsView {
             cx,
         );
 
-        // Filter bar + Meeting language summary
+        // Filter bar + Your languages summary
         let filter_bar = self.render_speech_filter_bar(&langs, filter, cx);
 
         // Neutral FLEURS footnote (only when visible cards carry language scores or proxy notes)
@@ -613,9 +605,14 @@ impl SettingsView {
             .map(|tag| tag.to_ascii_uppercase())
             .collect::<Vec<_>>()
             .join(" · ");
+        let spoken_names = langs
+            .iter()
+            .map(|tag| crate::ui::format::language_display_name(tag))
+            .collect::<Vec<_>>()
+            .join(", ");
         let summary_a11y = i18n::fmt(
             Key::SpeechModelsYourLanguagesSummary,
-            &[("languages", &codes_joined)],
+            &[("languages", &spoken_names)],
             cx,
         );
 
@@ -711,6 +708,7 @@ impl SettingsView {
                             .id("settings-speech-languages-summary")
                             .spoken(Role::Label, summary_a11y)
                             .min_w_0()
+                            .max_w_full()
                             .flex()
                             .items_center()
                             .flex_wrap()
@@ -723,6 +721,8 @@ impl SettingsView {
                             )
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .max_w_full()
                                     .font_family(cx.theme().mono_font_family.clone())
                                     .text_color(cx.theme().foreground)
                                     .child(codes_joined),
@@ -736,6 +736,7 @@ impl SettingsView {
                             .accessibility_label(i18n::t(Key::SpeechModelsChangeLanguagesAria, cx))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.set_page(SettingsPage::General, window, cx);
+                                this.focus_first_control(window, cx);
                             })),
                     ),
             )
@@ -2020,7 +2021,7 @@ mod tests {
             assert!(tree.all("speech-card-custom-unmeasured-speed").is_empty());
             assert!(tree.nodes.iter().any(|n| n.name == "PT unmeasured"));
             let (_, summary) = tree.read(tree.find("settings-speech-languages-summary"));
-            assert!(summary.contains("PT-BR"), "{summary}");
+            assert!(summary.contains("Portuguese"), "{summary}");
         });
 
         // Recommended filter shows both qualifying models (fast-eu + balanced), hides custom-unmeasured.
@@ -2689,7 +2690,7 @@ mod tests {
         ) in [
             (
                 Locale::EnUs,
-                "Your languages: PT-BR · PT-PT · EN",
+                "Your languages: Português (Brasil) · Portuguese (Brazil), Português (Portugal) · Portuguese (Portugal), English",
                 "Best for you",
                 "For your languages",
                 "0.0 of 5",
@@ -2697,7 +2698,7 @@ mod tests {
             ),
             (
                 Locale::FrFr,
-                "Vos langues\u{00a0}: PT-BR · PT-PT · EN",
+                "Vos langues\u{00a0}: Português (Brasil) · Portuguese (Brazil), Português (Portugal) · Portuguese (Portugal), English",
                 "Le meilleur pour vous",
                 "Pour vos langues",
                 "0,0 sur 5",
@@ -2756,15 +2757,15 @@ mod tests {
                                 tree.read(tree.find("speech-card-ja-only-lang-0")).1,
                                 expected_unsupported
                             );
-                            let use_disabled = gpui::base::test_support::snapshots(window)
+                            let use_button = gpui::base::test_support::snapshots(window)
                                 .into_iter()
                                 .find(|node| {
                                     node.path().last().is_some_and(|part| {
                                         part.to_string() == "speech-card-ja-only-use"
                                     })
                                 })
-                                .and_then(|node| node.disabled());
-                            assert_ne!(use_disabled, Some(true));
+                                .expect("speech-card-ja-only-use button");
+                            assert_ne!(use_button.disabled(), Some(true));
                         });
                         let content = vcx.debug_bounds("settings-page-content").unwrap();
                         let summary_row =
@@ -2795,7 +2796,7 @@ mod tests {
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
             assert_eq!(
                 tree.read(tree.find("settings-speech-languages-summary")).1,
-                "Your languages: JA"
+                "Your languages: 日本語 · Japanese"
             );
             assert_eq!(
                 tree.read(tree.find("speech-card-ja-only-badge-recommended"))
@@ -2812,12 +2813,19 @@ mod tests {
             );
         });
 
-        // Clicking "Change" navigates straight to Settings › General's Your languages section.
+        // Clicking "Change" navigates straight to Settings › General's Your languages section
+        // and keeps keyboard focus inside the newly opened page instead of dropping it.
         click_button(vcx, "settings-speech-change-languages");
         draw_twice(vcx);
         vcx.update(|window, cx| {
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
             assert!(!tree.all("settings-your-languages").is_empty());
+            let (pane_focus, _, page) = view.read(cx).page_focus_for_test();
+            assert_eq!(page, Some(SettingsPage::General));
+            assert!(
+                pane_focus.contains_focused(window, cx),
+                "navigating via Change must land keyboard focus in General settings"
+            );
         });
     }
 }

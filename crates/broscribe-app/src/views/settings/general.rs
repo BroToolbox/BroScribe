@@ -217,28 +217,12 @@ impl SettingsView {
         action: PreferredLanguageAction,
         cx: &mut Context<Self>,
     ) {
-        let current = self.state.read(cx).config().effective_preferred_languages();
-        let noop = match &action {
-            PreferredLanguageAction::Add(raw) => {
-                let trimmed = raw.trim();
-                broscribe_core::config::normalize_language_tag(trimmed).is_some_and(|canonical| {
-                    current
-                        .iter()
-                        .any(|existing| existing.eq_ignore_ascii_case(&canonical))
-                })
-            }
-            PreferredLanguageAction::MoveEarlier(code) => current
-                .iter()
-                .position(|existing| existing.eq_ignore_ascii_case(code))
-                .is_none_or(|idx| idx == 0),
-            PreferredLanguageAction::Remove(code) => {
-                current.len() <= 1
-                    || !current
-                        .iter()
-                        .any(|existing| existing.eq_ignore_ascii_case(code))
-            }
-        };
-        if noop {
+        let mut preview = self.state.read(cx).config().clone();
+        if matches!(
+            crate::ui::preferred_languages::apply_preferred_language_action(&mut preview, &action),
+            Ok(false)
+        ) {
+            cx.notify();
             return;
         }
         self.try_apply_setting(
@@ -264,9 +248,9 @@ impl SettingsView {
                     "settings-your-languages-help".into(),
                     i18n::t_in(locale, Key::PreferredLanguagesHelp).into(),
                 )),
-                |_| {
-                    PreferredLanguagesEditor::new(&languages, saving)
-                        .id("settings-your-languages")
+                |label| {
+                    PreferredLanguagesEditor::new("settings-your-languages", &languages, saving)
+                        .aria_label(label)
                         .render(cx, |this, action, _, cx| {
                             this.apply_preferred_language_action(action, cx);
                         })
@@ -795,7 +779,13 @@ mod tests {
             assert!(note.1.contains("es-ES"), "{note:?}");
             let select = gpui::base::test_support::snapshots(window)
                 .into_iter()
-                .find(|node| node.role() == Some(Role::ComboBox))
+                .find(|node| {
+                    node.role() == Some(Role::ComboBox)
+                        && node
+                            .path()
+                            .last()
+                            .is_some_and(|part| part.to_string() == "app-language")
+                })
                 .expect("app-language picker");
             assert_eq!(select.value(), Some("System · English (United States)"));
         });
@@ -923,7 +913,13 @@ mod tests {
             let combo = visual.update(|window, _| {
                 gpui::base::test_support::snapshots(window)
                     .into_iter()
-                    .find(|node| node.role() == Some(Role::ComboBox))
+                    .find(|node| {
+                        node.role() == Some(Role::ComboBox)
+                            && node
+                                .path()
+                                .last()
+                                .is_some_and(|part| part.to_string() == "app-language")
+                    })
                     .expect("app-language combo box")
                     .bounds()
             });
@@ -976,7 +972,7 @@ mod tests {
         });
         visual.run_until_parked();
 
-        let is_disabled = |window: &mut Window, id: &str| {
+        let button_snapshot = |window: &mut Window, id: &str| {
             gpui::base::test_support::snapshots(window)
                 .into_iter()
                 .find(|node| {
@@ -984,44 +980,53 @@ mod tests {
                         .last()
                         .is_some_and(|part| part.to_string() == id)
                 })
-                .and_then(|node| node.disabled())
         };
         visual.update(|window, cx| {
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
             assert_eq!(
-                tree.read(tree.find("settings-your-languages-chip-0")),
+                tree.read(tree.find("settings-your-languages-chips")),
+                ("Group", "Your languages")
+            );
+            assert_eq!(
+                tree.read(tree.find("settings-your-languages-chip-fr")),
                 ("Label", "FR · Français · French")
             );
-            assert!(tree.all("settings-your-languages-chip-1").is_empty());
             assert_eq!(
-                is_disabled(window, "settings-your-languages-move-0"),
+                button_snapshot(window, "settings-your-languages-move-fr")
+                    .and_then(|n| n.disabled()),
                 Some(true)
             );
             assert_eq!(
-                is_disabled(window, "settings-your-languages-remove-0"),
+                button_snapshot(window, "settings-your-languages-remove-fr")
+                    .and_then(|n| n.disabled()),
                 Some(true)
             );
             assert_eq!(
-                tree.nodes[tree.find("settings-your-languages-remove-0")].description,
+                tree.nodes[tree.find("settings-your-languages-remove-fr")].description,
                 "Keep at least one language."
             );
         });
 
-        let add_bounds = visual.update(|window, cx| {
-            crate::ui::a11y_tree::draw_and_read(window, cx);
-            gpui::base::test_support::snapshots(window)
-                .into_iter()
-                .find(|node| {
-                    node.role() == Some(Role::ComboBox) && node.value() == Some("Add a language…")
-                })
-                .expect("Add a language… ComboBox")
-                .bounds()
-        });
-        visual.simulate_click(
-            gpui::point(add_bounds.center().x, add_bounds.top() + px(12.)),
-            Default::default(),
-        );
-        visual.run_until_parked();
+        let open_add_list = |visual: &mut gpui::VisualTestContext| {
+            let add_bounds = visual.update(|window, cx| {
+                crate::ui::a11y_tree::draw_and_read(window, cx);
+                gpui::base::test_support::snapshots(window)
+                    .into_iter()
+                    .find(|node| {
+                        node.role() == Some(Role::ComboBox)
+                            && node.value() == Some("Add a language…")
+                    })
+                    .expect("Add a language… ComboBox")
+                    .bounds()
+            });
+            visual.simulate_click(
+                gpui::point(add_bounds.center().x, add_bounds.top() + px(12.)),
+                Default::default(),
+            );
+            visual.run_until_parked();
+        };
+
+        open_add_list(visual);
         visual.update(|window, cx| {
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
             let list_ix = tree
@@ -1048,23 +1053,33 @@ mod tests {
         assert_eq!(saved.default_language.as_deref(), Some("fr"));
         assert_eq!(saved.setup.completed_steps, vec!["models"]);
 
-        // Add a custom tag "ja" and move it earlier twice so it promotes to index 0.
-        let add_bounds = visual.update(|window, cx| {
-            crate::ui::a11y_tree::draw_and_read(window, cx);
-            gpui::base::test_support::snapshots(window)
-                .into_iter()
-                .find(|node| {
-                    node.role() == Some(Role::ComboBox) && node.value() == Some("Add a language…")
-                })
-                .expect("Add a language… ComboBox after pt-BR")
-                .bounds()
-        });
-        visual.simulate_click(
-            gpui::point(add_bounds.center().x, add_bounds.top() + px(12.)),
-            Default::default(),
-        );
+        // Re-opening Add a language… no longer offers the newly added Portuguese (Brazil).
+        open_add_list(visual);
+        visual.simulate_input("Portug");
         visual.run_until_parked();
-        visual.simulate_input("ja");
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            let list_ix = tree
+                .nodes
+                .iter()
+                .position(|node| node.role == "List" && node.name == "Add a language…")
+                .expect("Add a language… filtered list");
+            let names: Vec<&str> = tree
+                .subtree(list_ix)
+                .into_iter()
+                .filter(|&ix| tree.nodes[ix].role == "ListItem")
+                .map(|ix| tree.nodes[ix].name.as_str())
+                .collect();
+            assert!(
+                !names.contains(&"Português (Brasil) · Portuguese (Brazil)"),
+                "{names:?}"
+            );
+        });
+        // Add an unlisted custom tag "yue-Hant".
+        visual.simulate_keystrokes("escape");
+        visual.run_until_parked();
+        open_add_list(visual);
+        visual.simulate_input("yue-hant");
         visual.run_until_parked();
         visual.simulate_keystrokes("enter");
         visual.run_until_parked();
@@ -1072,36 +1087,110 @@ mod tests {
             Config::load(&data_dir)
                 .unwrap()
                 .effective_preferred_languages(),
-            vec!["fr", "pt-BR", "ja"]
-        );
-
-        kit::dialog_gate::click(visual, "settings-your-languages-move-2", Role::Button);
-        visual.run_until_parked();
-        assert_eq!(
-            Config::load(&data_dir)
-                .unwrap()
-                .effective_preferred_languages(),
-            vec!["fr", "ja", "pt-BR"]
-        );
-
-        kit::dialog_gate::click(visual, "settings-your-languages-remove-0", Role::Button);
-        visual.run_until_parked();
-        kit::dialog_gate::click(visual, "settings-your-languages-remove-1", Role::Button);
-        visual.run_until_parked();
-        assert_eq!(
-            Config::load(&data_dir)
-                .unwrap()
-                .effective_preferred_languages(),
-            vec!["ja"]
+            vec!["fr", "pt-BR", "yue-Hant"]
         );
         visual.update(|window, cx| {
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
             assert_eq!(
-                tree.read(tree.find("settings-your-languages-chip-0")),
-                ("Label", "JA · 日本語 · Japanese")
+                tree.read(tree.find("settings-your-languages-chip-yue-Hant")),
+                ("Label", "yue-Hant")
+            );
+        });
+
+        // Keyboard focus follows "Move yue-Hant earlier" when promoted twice to index 0.
+        for _ in 0..32 {
+            let focused = visual.update(|window, cx| {
+                crate::ui::a11y_tree::draw_and_read(window, cx);
+                button_snapshot(window, "settings-your-languages-move-yue-Hant")
+                    .and_then(|n| n.focused())
+                    == Some(true)
+            });
+            if focused {
+                break;
+            }
+            visual.simulate_keystrokes("tab");
+            visual.run_until_parked();
+        }
+        visual.update(|window, cx| {
+            crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                button_snapshot(window, "settings-your-languages-move-yue-Hant")
+                    .and_then(|n| n.focused()),
+                Some(true),
+                "tab navigation should reach Move yue-Hant earlier"
+            );
+        });
+        let press_enter = |visual: &mut gpui::VisualTestContext| {
+            let keystroke = gpui::Keystroke::parse("enter").unwrap();
+            visual.simulate_event(gpui::KeyDownEvent {
+                keystroke: keystroke.clone(),
+                is_held: false,
+                prefer_character_input: false,
+            });
+            visual.simulate_event(gpui::KeyUpEvent { keystroke });
+            visual.run_until_parked();
+        };
+        press_enter(visual);
+        assert_eq!(
+            Config::load(&data_dir)
+                .unwrap()
+                .effective_preferred_languages(),
+            vec!["fr", "yue-Hant", "pt-BR"]
+        );
+        visual.update(|window, cx| {
+            crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                button_snapshot(window, "settings-your-languages-move-yue-Hant")
+                    .and_then(|n| n.focused()),
+                Some(true),
+                "keyboard focus must follow yue-Hant after first Move earlier"
+            );
+        });
+        press_enter(visual);
+        assert_eq!(
+            Config::load(&data_dir)
+                .unwrap()
+                .effective_preferred_languages(),
+            vec!["yue-Hant", "fr", "pt-BR"]
+        );
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                button_snapshot(window, "settings-your-languages-move-yue-Hant")
+                    .and_then(|n| n.focused()),
+                Some(true),
+                "keyboard focus stays on the first Move earlier button with its disabled reason"
             );
             assert_eq!(
-                is_disabled(window, "settings-your-languages-remove-0"),
+                button_snapshot(window, "settings-your-languages-move-yue-Hant")
+                    .and_then(|n| n.disabled()),
+                Some(true)
+            );
+            assert_eq!(
+                tree.nodes[tree.find("settings-your-languages-move-yue-Hant")].description,
+                "Already first."
+            );
+        });
+
+        kit::dialog_gate::click(visual, "settings-your-languages-remove-fr", Role::Button);
+        visual.run_until_parked();
+        kit::dialog_gate::click(visual, "settings-your-languages-remove-pt-BR", Role::Button);
+        visual.run_until_parked();
+        assert_eq!(
+            Config::load(&data_dir)
+                .unwrap()
+                .effective_preferred_languages(),
+            vec!["yue-Hant"]
+        );
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("settings-your-languages-chip-yue-Hant")),
+                ("Label", "yue-Hant")
+            );
+            assert_eq!(
+                button_snapshot(window, "settings-your-languages-remove-yue-Hant")
+                    .and_then(|n| n.disabled()),
                 Some(true)
             );
         });
@@ -1115,7 +1204,12 @@ mod tests {
         let stopped = Arc::new(AtomicBool::new(true));
         let mut initial = Config::default();
         initial
-            .set_preferred_languages(["pt-BR", "fr-CA", "yue-Hant", "en"])
+            .set_preferred_languages([
+                "pt-BR",
+                "fr-CA",
+                "yue-Hant",
+                "en-abcdefgh-abcdefgh-abcdefgh-abcdefgh-abcdefgh-abcdef",
+            ])
             .unwrap();
         let (state, view, visual) =
             settings_root_window_with(cx, dir.path(), initial, agent_ready_cli(stopped));

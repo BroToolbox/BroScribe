@@ -627,7 +627,7 @@
   "preferred_languages.title": "Vos langues",
   "preferred_languages.help": "Par ordre d’usage. Elles notent les modèles vocaux et apparaissent en premier dans les sélecteurs de langue.",
   "preferred_languages.add": "Ajouter une langue…",
-  "preferred_languages.move_earlier": "Déplacer {language} avant",
+  "preferred_languages.move_earlier": "Avancer {language}",
   "preferred_languages.already_first": "Déjà en premier.",
   "preferred_languages.remove": "Retirer {language}",
   "preferred_languages.keep_one": "Conservez au moins une langue.",
