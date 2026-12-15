@@ -335,6 +335,21 @@ fn two_lines_confirm_once_and_one_line_stays_a_suggestion_even_with_a_voice_matc
             .decision_ids,
         [1, 2]
     );
+    let mut shared = two.clone();
+    let mut secondary = shared.live_attributions[0].clone();
+    secondary.decision = 3;
+    shared.live_attributions[0].user_override = true;
+    shared.live_attributions.push(secondary);
+    reconcile_live_speakers(&lib, &mut shared, &LiveConfig::default()).unwrap();
+    assert_eq!(
+        shared.speakers[0]
+            .live_promotion
+            .as_ref()
+            .unwrap()
+            .decision_ids,
+        [2, 3]
+    );
+
     let first = two.clone();
     reconcile_live_speakers(&lib, &mut two, &LiveConfig::default()).unwrap();
     assert_eq!(two, first);
@@ -651,6 +666,82 @@ fn grouping_and_ungrouping_preserve_a_members_live_promotion_and_voiceprint() {
             .embeddings
             .contains(&print)
     );
+}
+
+#[test]
+fn undo_manual_name_restores_the_live_suggestion_after_rechecking() {
+    let mut m = speaker_lines(&[ANA]);
+    let (_tmp, lib) = setup(live_people(), vec![m.clone()]);
+    reconcile_live_speakers(&lib, &mut m, &LiveConfig::default()).unwrap();
+    let mut edit = with_index(&lib, |tx, index| {
+        save_and_index(tx, index, &mut m)?;
+        record_review_edit(tx, index, MODEL, |tx, index| {
+            name_speaker(tx, index, &m.id, sid(1), BIA, Vec::new(), MODEL)
+        })
+    })
+    .unwrap()
+    .1
+    .unwrap();
+    edit.replay(&lib, false).unwrap();
+    let mut restored = lib.load_meeting(&m.id).unwrap();
+    reconcile_live_speakers(&lib, &mut restored, &LiveConfig::default()).unwrap();
+    assert_eq!(restored.speakers[0], m.speakers[0]);
+    lib.write(|tx| tx.save_meeting(&restored)).unwrap();
+    edit.replay(&lib, true).unwrap();
+}
+
+#[test]
+fn merging_away_the_only_live_suggestion_is_reversible_after_reevaluation() {
+    let mut m = speaker_lines(&[ANA]);
+    let mut other = spk(2, None);
+    other.track = "system".into();
+    m.speakers.push(other);
+    let mut second = seg(1, 2, 4.0, "Other voice");
+    second.track = "system".into();
+    m.segments.push(second);
+    let (_tmp, lib) = setup(live_people(), vec![m.clone()]);
+    reconcile_live_speakers(&lib, &mut m, &LiveConfig::default()).unwrap();
+    assert_eq!(m.speakers[0].live_suggestion_lines, Some(1));
+    let mut edit = with_index(&lib, |tx, index| {
+        save_and_index(tx, index, &mut m)?;
+        let spec = plan_line_merge(&m, &[0], MergeKeep::Second)?;
+        record_review_edit(tx, index, MODEL, |tx, index| {
+            merge_transcript_lines(tx, index, &m.id, &spec, MODEL, &Default::default())
+        })
+    })
+    .unwrap()
+    .1
+    .unwrap();
+    let mut merged = lib.load_meeting(&m.id).unwrap();
+    reconcile_live_speakers(&lib, &mut merged, &LiveConfig::default()).unwrap();
+    lib.write(|tx| tx.save_meeting(&merged)).unwrap();
+    edit.replay(&lib, false).unwrap();
+    assert_eq!(
+        lib.load_meeting(&m.id).unwrap().speakers[0].live_suggestion_lines,
+        Some(1)
+    );
+    edit.replay(&lib, true).unwrap();
+    assert!(
+        lib.load_meeting(&m.id).unwrap().speakers[0]
+            .suggestion
+            .is_none()
+    );
+    let mut name = with_index(&lib, |tx, index| {
+        record_review_edit(tx, index, MODEL, |tx, index| {
+            name_speaker(tx, index, &m.id, sid(1), BIA, Vec::new(), MODEL)
+        })
+    })
+    .unwrap()
+    .1
+    .unwrap();
+    name.replay(&lib, false).unwrap();
+    let unnamed = lib.load_meeting(&m.id).unwrap();
+    assert!(unnamed.speakers[0].live_speaker_override);
+    assert_eq!(
+        edit.replay(&lib, false).unwrap_err().code(),
+        "identity_edit_changed"
+    );
+    assert_eq!(lib.load_meeting(&m.id).unwrap(), unnamed);
 }
 
 #[test]

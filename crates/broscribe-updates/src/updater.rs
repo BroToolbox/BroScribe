@@ -1202,6 +1202,21 @@ impl<'a> Updater<'a> {
         self.check_location(&journal.install_root)?;
         self.check_location(&journal.staging)?;
         self.check_restore_trees(journal)?;
+        // Both in-place rollback and the detached runner restore here. Hold
+        // existing libraries through the swap and recheck profile settings,
+        // which may have changed since staging.
+        let mut paths = self.protected_paths.clone();
+        for data in &self.profiles {
+            paths.extend(self.configured_library(data)?);
+        }
+        let roots: std::collections::BTreeSet<_> = paths
+            .iter()
+            .map(|p| broscribe_platform::stable_path(p))
+            .collect();
+        let _guards = roots
+            .iter()
+            .map(|p| broscribe_core::Library::guard_rollback(p))
+            .collect::<Result<Vec<_>>>()?;
         journal.phase = Phase::RollingBack;
         journal.owner_pid = std::process::id();
         journal.updated_at = Utc::now();

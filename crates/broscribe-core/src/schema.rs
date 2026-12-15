@@ -148,6 +148,10 @@ pub struct Meeting {
     /// first renumbering, and in meetings older than this field.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub speaker_namespace: String,
+    /// Opaque per-speaker revisions. Forget can remove the assignment itself,
+    /// so old work cannot rely on looking up the speaker's current person.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub speaker_forget_revisions: BTreeMap<SpeakerId, String>,
     /// Over-split speakers shown as one (design §6.4): a display overlay
     /// that never rewrites speakers, segments or samples. A speaker is in at
     /// most one group; read through `ops::effective_speaker`. Omitted when
@@ -187,6 +191,9 @@ pub struct Meeting {
     /// its result was saved; cancellation still has to see publication.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub published_generation_runs: BTreeMap<String, String>,
+    /// Confirmation requests published with a transcript edit, awaiting the queue.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_confirmations: Vec<crate::queue::ConfirmationRequest>,
     /// References enrichment or reprocessing could not map (e.g. ambiguous
     /// speakers, old confirmations without a new speaker) that the user
     /// should check; omitted when empty.
@@ -233,6 +240,7 @@ impl Meeting {
             tracks: Vec::new(),
             speakers: Vec::new(),
             speaker_namespace: String::new(),
+            speaker_forget_revisions: BTreeMap::new(),
             speaker_groups: Vec::new(),
             not_same: Vec::new(),
             segments: Vec::new(),
@@ -244,6 +252,7 @@ impl Meeting {
             previous_enrichment: None,
             previous_template_results: BTreeMap::new(),
             published_generation_runs: BTreeMap::new(),
+            pending_confirmations: Vec::new(),
             review_notes: Vec::new(),
             live_attributions: Vec::new(),
             ledger_tracked: true,
@@ -608,6 +617,20 @@ pub struct SegmentFingerprint {
     pub text_sha256: String,
 }
 
+impl SegmentFingerprint {
+    // One line can produce several model-sized samples. Identify their
+    // common source without retaining text or depending on its spelling.
+    pub(crate) fn removal_scope(&self, meeting: &MeetingId, recording: Option<&str>) -> String {
+        let scope = format!(
+            "{meeting}\n{recording:?}\n{:?}\n{}\n{}",
+            self.track,
+            self.start.to_bits(),
+            self.end.to_bits(),
+        );
+        sha256_hex(scope.as_bytes())
+    }
+}
+
 /// A user's attribution of one transcript segment to a person, overriding
 /// its speaker's person for that segment only. The segment is identified by
 /// its fingerprint: track, exact start and end, and the SHA-256 of its text.
@@ -737,9 +760,14 @@ pub trait GeneratedContent {
     fn attribution_revision(&self) -> &str;
     /// Calls `f` with each prose text that may hold placeholders and what it
     /// is (for review notes).
+    fn for_each_text(&self, f: &mut dyn FnMut(&str, &str));
+    /// Mutable counterpart of [`Self::for_each_text`].
     fn for_each_text_mut(&mut self, f: &mut dyn FnMut(&str, &mut String));
-    /// Calls `f` with each speaker reference field and the provider name
-    /// beside it (decisions' `by_*`, actions' `owner_*`) and what it is.
+    /// Calls `f` with each speaker reference field (decisions' `by_*`, actions'
+    /// `owner_*`) and what it is.
+    fn for_each_speaker_ref(&self, f: &mut dyn FnMut(&str, Option<SpeakerId>));
+    /// Mutable counterpart of [`Self::for_each_speaker_ref`], also exposing
+    /// the provider-written name beside each field.
     fn for_each_speaker_ref_mut(&mut self, f: &mut SpeakerRefVisitor<'_>);
 }
 
@@ -766,6 +794,15 @@ impl GeneratedContent for Enrichment {
     fn attribution_revision(&self) -> &str {
         &self.attribution_revision
     }
+    fn for_each_text(&self, f: &mut dyn FnMut(&str, &str)) {
+        f("summary", &self.summary);
+        for d in &self.decisions {
+            f(&format!("decision {}", d.id), &d.text);
+        }
+        for a in &self.actions {
+            f(&format!("action {}", a.id), &a.text);
+        }
+    }
     fn for_each_text_mut(&mut self, f: &mut dyn FnMut(&str, &mut String)) {
         f("summary", &mut self.summary);
         for d in &mut self.decisions {
@@ -773,6 +810,17 @@ impl GeneratedContent for Enrichment {
         }
         for a in &mut self.actions {
             f(&format!("action {}", a.id), &mut a.text);
+        }
+    }
+    fn for_each_speaker_ref(&self, f: &mut dyn FnMut(&str, Option<SpeakerId>)) {
+        for d in &self.decisions {
+            f(&format!("decision {} by", d.id), d.by_speaker);
+        }
+        for a in &self.actions {
+            f(&format!("action {} owner", a.id), a.owner_speaker);
+            if let Some(owner) = &a.original_owner {
+                f(&format!("action {} original owner", a.id), owner.speaker);
+            }
         }
     }
     fn for_each_speaker_ref_mut(&mut self, f: &mut SpeakerRefVisitor<'_>) {
@@ -819,10 +867,15 @@ impl GeneratedContent for TemplateResult {
     fn attribution_revision(&self) -> &str {
         &self.attribution_revision
     }
+    fn for_each_text(&self, f: &mut dyn FnMut(&str, &str)) {
+        let what = format!("template {}", self.template_id);
+        f(&what, &self.markdown);
+    }
     fn for_each_text_mut(&mut self, f: &mut dyn FnMut(&str, &mut String)) {
         let what = format!("template {}", self.template_id);
         f(&what, &mut self.markdown);
     }
+    fn for_each_speaker_ref(&self, _f: &mut dyn FnMut(&str, Option<SpeakerId>)) {}
     fn for_each_speaker_ref_mut(&mut self, _f: &mut SpeakerRefVisitor<'_>) {}
 }
 
@@ -1428,6 +1481,227 @@ pub fn least_used_hue<'a>(people: impl IntoIterator<Item = &'a Person>) -> u8 {
     index as u8 + 1
 }
 
+/// Replay recognizes the same removal decision across Undo/Redo. Background
+/// jobs must also match the particular time that decision took effect.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ConfirmationRemoval {
+    #[serde(flatten)]
+    pub(crate) decision: RemovalDecision,
+    stamp: String,
+    // Undo of one partial renewal must invalidate old jobs for just that
+    // speech. Jobs for the untouched intervals still have the base stamp.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    reinstated: BTreeMap<String, RemovedSpeech>,
+}
+
+impl ConfirmationRemoval {
+    pub(crate) fn stamps(&self, sample: Option<&Voiceprint>) -> impl Iterator<Item = &str> {
+        let audio = sample.and_then(Voiceprint::speaker_audio);
+        std::iter::once(self.stamp.as_str()).chain(self.reinstated.iter().filter_map(
+            move |(stamp, speech)| {
+                audio
+                    .as_ref()
+                    .is_none_or(|a| a.overlaps(speech))
+                    .then_some(stamp.as_str())
+            },
+        ))
+    }
+
+    fn exclude(&mut self, audio: &RemovedSpeech) {
+        self.reinstated.retain(|_, speech| {
+            speech.exclude(audio);
+            !speech.is_empty()
+        });
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct RemovalDecision {
+    #[serde(rename = "decision")]
+    id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    speech: Option<RemovedSpeech>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) line_scope: Option<String>,
+}
+
+impl RemovalDecision {
+    pub(crate) fn renewed_part(&self, after: &Self) -> Option<Self> {
+        if self.id != after.id {
+            return None;
+        }
+        let mut part = self.clone();
+        part.speech.as_mut()?.exclude(after.speech.as_ref()?);
+        Some(part)
+    }
+
+    // Keep the decision ID and stamp for any still-removed speech. History
+    // uses this same subtraction when attributing delayed work to an edit.
+    pub(crate) fn remaining_after(&self, print: &Voiceprint) -> Option<Self> {
+        self.remaining_after_speech(&print.speaker_audio()?)
+    }
+
+    pub(crate) fn covers_speech_in(&self, audio: &RemovedSpeech) -> bool {
+        self.speech.as_ref().is_some_and(|s| s.overlaps(audio))
+    }
+
+    pub(crate) fn remaining_after_speech(&self, audio: &RemovedSpeech) -> Option<Self> {
+        let mut speech = self.speech.clone()?;
+        speech.exclude(audio);
+        (!speech.is_empty()).then(|| Self {
+            id: self.id.clone(),
+            speech: Some(speech),
+            line_scope: None,
+        })
+    }
+}
+
+// A centroid and its extracted turns have different sample keys. Keep only
+// opaque recording/track keys and relative offsets for speaker removals.
+type SpeechRanges = Vec<[i64; 2]>;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct RemovedSpeech {
+    origin: String,
+    // A legacy removal without a proven track applies to every track by
+    // default. An explicit confirmation can release a range on just one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    ranges_ms: SpeechRanges,
+    // An empty override means this track has been fully renewed.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    tracks: BTreeMap<String, SpeechRanges>,
+}
+
+impl RemovedSpeech {
+    pub(crate) fn from_turns(
+        meeting: &Meeting,
+        track: &str,
+        turns: impl Iterator<Item = (f64, f64)>,
+    ) -> Option<Self> {
+        let ranges = turns
+            .map(|(a, b)| [a, b].map(|t| (t * 1000.).round() as i64))
+            .collect();
+        Self::new(VoiceprintOrigin::of_meeting(meeting), Some(track), ranges)
+    }
+
+    fn new(
+        origin: VoiceprintOrigin<'_>,
+        track: Option<&str>,
+        mut ranges_ms: SpeechRanges,
+    ) -> Option<Self> {
+        Self::normalize(&mut ranges_ms);
+        if ranges_ms.is_empty() {
+            return None;
+        }
+        let mut tracks = BTreeMap::new();
+        if let Some(track) = track {
+            tracks.insert(sha256_hex(track.as_bytes()), std::mem::take(&mut ranges_ms));
+        }
+        Some(Self {
+            origin: Self::origin(origin),
+            ranges_ms,
+            tracks,
+        })
+    }
+
+    fn normalize(ranges: &mut SpeechRanges) {
+        ranges.sort_unstable();
+        for [start, end] in std::mem::take(ranges) {
+            if let Some(last) = ranges.last_mut()
+                && start <= last[1]
+            {
+                last[1] = last[1].max(end);
+            } else if start < end {
+                ranges.push([start, end]);
+            }
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.ranges_ms.is_empty() && self.tracks.values().all(Vec::is_empty)
+    }
+
+    fn on_track(&self, track: &str) -> &[[i64; 2]] {
+        self.tracks.get(track).unwrap_or(&self.ranges_ms)
+    }
+
+    fn origin(recording: VoiceprintOrigin<'_>) -> String {
+        voiceprint_key(
+            "speaker-removal",
+            "",
+            recording,
+            0.0,
+            0.0,
+            VoiceprintKind::Confirmation,
+        )
+    }
+
+    // Two centroids can have the same endpoints but cover different turns.
+    fn key(&self) -> String {
+        let mut digest = Sha256::new();
+        digest.update(self.origin.as_bytes());
+        for offset in self.ranges_ms.iter().flatten() {
+            digest.update(offset.to_le_bytes());
+        }
+        for (track, ranges) in &self.tracks {
+            digest.update(track.as_bytes());
+            for offset in ranges.iter().flatten() {
+                digest.update(offset.to_le_bytes());
+            }
+        }
+        hex(&digest.finalize()[..8])
+    }
+
+    fn overlaps(&self, other: &Self) -> bool {
+        let overlaps = |left: &[[i64; 2]], right: &[[i64; 2]]| {
+            left.iter()
+                .any(|[a, b]| right.iter().any(|[c, d]| a < d && c < b))
+        };
+        self.origin == other.origin
+            && (overlaps(&self.ranges_ms, &other.ranges_ms)
+                || self
+                    .tracks
+                    .keys()
+                    .chain(other.tracks.keys())
+                    .any(|track| overlaps(self.on_track(track), other.on_track(track))))
+    }
+
+    // Work on each track against its original default, then update the
+    // default. Undo uses the same operation with the two sets combined.
+    fn update_ranges(&mut self, other: &Self, update: impl Fn(&mut SpeechRanges, &[[i64; 2]])) {
+        for track in other.tracks.keys() {
+            self.tracks
+                .entry(track.clone())
+                .or_insert_with(|| self.ranges_ms.clone());
+        }
+        update(&mut self.ranges_ms, &other.ranges_ms);
+        self.tracks.retain(|track, ranges| {
+            update(ranges, other.on_track(track));
+            ranges != &self.ranges_ms
+        });
+    }
+
+    fn exclude(&mut self, kept: &Self) {
+        if !self.overlaps(kept) {
+            return;
+        }
+        self.update_ranges(kept, |ranges, cut| {
+            for &[start, end] in cut {
+                *ranges = ranges
+                    .iter()
+                    .flat_map(|&[a, b]| {
+                        [
+                            (a < start).then_some([a, b.min(start)]),
+                            (end < b).then_some([end.max(a), b]),
+                        ]
+                    })
+                    .flatten()
+                    .collect();
+            }
+        });
+    }
+}
+
 /// `people/<id>/voiceprints.json`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Voiceprints {
@@ -1436,6 +1710,9 @@ pub struct Voiceprints {
     pub person_id: PersonId,
     #[serde(default)]
     pub embeddings: Vec<Voiceprint>,
+    /// Opaque keys for sample removals and speech excluded when naming.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub removed_confirmations: BTreeMap<String, ConfirmationRemoval>,
 }
 
 impl Voiceprints {
@@ -1444,7 +1721,236 @@ impl Voiceprints {
             schema_version: VOICEPRINTS_SCHEMA_VERSION,
             person_id,
             embeddings: Vec::new(),
+            removed_confirmations: BTreeMap::new(),
         }
+    }
+
+    pub(crate) fn mark_removed(&mut self, sample: &Voiceprint) {
+        if let Some(key) = sample.removal_key() {
+            let source = &sample.source;
+            let line_scope = source
+                .line
+                .as_ref()
+                .zip(source.meeting_id.as_ref())
+                .map(|(line, meeting)| line.removal_scope(meeting, source.sha256.as_deref()));
+            self.record_removal(key, sample.speaker_audio(), line_scope);
+        }
+    }
+
+    fn record_removal(
+        &mut self,
+        key: String,
+        speech: Option<RemovedSpeech>,
+        line_scope: Option<String>,
+    ) {
+        self.restore_removal(
+            key,
+            RemovalDecision {
+                id: format!("{:032x}", rand::random::<u128>()),
+                speech,
+                line_scope,
+            },
+        );
+    }
+
+    // A successful confirmation of another turn must not release this
+    // speech. Use the same recording, track and replay rules as a removal.
+    pub(crate) fn exclude_speaker_turns(
+        &mut self,
+        meeting: &Meeting,
+        track: &str,
+        turns: impl Iterator<Item = (f64, f64)>,
+    ) {
+        if let Some(mut speech) = RemovedSpeech::from_turns(meeting, track, turns) {
+            self.exclude_decided_speech(&mut speech, &self.confirmed_speech());
+            if !speech.is_empty() {
+                self.record_removal(speech.key(), Some(speech), None);
+            }
+        }
+    }
+
+    pub(crate) fn restore_removal(&mut self, key: String, decision: RemovalDecision) {
+        self.removed_confirmations.insert(
+            key,
+            ConfirmationRemoval {
+                decision,
+                stamp: format!("{:032x}", rand::random::<u128>()),
+                reinstated: BTreeMap::new(),
+            },
+        );
+    }
+
+    // Sibling confirmations can finish in either order. Replay only the
+    // interval this edit renewed, even if the other intervals are gone.
+    pub(crate) fn replay_partial_renewal(
+        &mut self,
+        key: &str,
+        part: RemovalDecision,
+        redo: bool,
+        retry: bool,
+    ) -> bool {
+        let Some(current) = self.removed_confirmations.get_mut(key) else {
+            if redo {
+                return retry;
+            }
+            self.restore_removal(key.to_owned(), part);
+            return true;
+        };
+        let (Some(audio), Some(delta)) = (&mut current.decision.speech, part.speech) else {
+            return false;
+        };
+        if current.decision.id != part.id || audio.origin != delta.origin {
+            return false;
+        }
+        let mut missing = delta.clone();
+        missing.exclude(audio);
+        let covered = missing.is_empty();
+        let disjoint = !audio.overlaps(&delta);
+        if redo {
+            if !covered {
+                return retry && disjoint;
+            }
+            audio.exclude(&delta);
+            if audio.is_empty() {
+                self.removed_confirmations.remove(key);
+            } else {
+                current.exclude(&delta);
+            }
+        } else {
+            if !disjoint {
+                return retry && covered;
+            }
+            audio.update_ranges(&delta, |ranges, restored| {
+                ranges.extend_from_slice(restored);
+                RemovedSpeech::normalize(ranges);
+            });
+            current
+                .reinstated
+                .insert(format!("{:032x}", rand::random::<u128>()), delta);
+        }
+        true
+    }
+
+    fn confirmed_speech(&self) -> Vec<RemovedSpeech> {
+        self.embeddings
+            .iter()
+            .filter(|print| print.source.speaker_track.is_some())
+            .filter_map(Voiceprint::speaker_audio)
+            .collect()
+    }
+
+    fn exclude_decided_speech(&self, speech: &mut RemovedSpeech, kept: &[RemovedSpeech]) {
+        for other in kept {
+            speech.exclude(other);
+        }
+        self.exclude_removals(speech);
+    }
+
+    pub(crate) fn exclude_removals(&self, speech: &mut RemovedSpeech) {
+        // A surviving decision may itself have been partly renewed.
+        for other in self
+            .removed_confirmations
+            .values()
+            .filter_map(|r| r.decision.speech.as_ref())
+        {
+            speech.exclude(other);
+        }
+    }
+
+    /// The receiving profile keeps its own samples. A removed turn can
+    /// span more speech than those samples, even with the same outer bounds.
+    pub(crate) fn inherit_removals(&mut self, removals: BTreeMap<String, ConfirmationRemoval>) {
+        if removals.is_empty() {
+            return;
+        }
+        let kept = self.confirmed_speech();
+        for (mut key, mut removal) in removals {
+            if let Some(speech) = &mut removal.decision.speech {
+                self.exclude_decided_speech(speech, &kept);
+                if speech.is_empty() {
+                    continue;
+                }
+                key = speech.key();
+            } else if self
+                .embeddings
+                .iter()
+                .any(|p| p.removal_key().as_ref() == Some(&key))
+            {
+                continue;
+            }
+            self.removed_confirmations.entry(key).or_insert(removal);
+        }
+    }
+
+    /// The activation stamp of an exact removal, e.g. a caption sample.
+    pub fn removal_stamp(&self, sample: &Voiceprint) -> Option<&str> {
+        self.removed_confirmations
+            .get(&sample.removal_key()?)
+            .map(|r| r.stamp.as_str())
+    }
+
+    pub fn explicitly_removed(&self, sample: &Voiceprint) -> bool {
+        sample
+            .removals(&self.removed_confirmations)
+            .next()
+            .is_some()
+    }
+
+    /// Ranges to exclude when an automatic refresh combines adjacent turns.
+    pub fn removed_speaker_ranges(&self, meeting: &Meeting, speaker: SpeakerId) -> Vec<(f64, f64)> {
+        let track = meeting
+            .speaker(speaker)
+            .map(|s| sha256_hex(s.track.as_bytes()));
+        let origin = RemovedSpeech::origin(VoiceprintOrigin::of_meeting(meeting));
+        self.removed_confirmations
+            .values()
+            .filter_map(|r| r.decision.speech.as_ref())
+            .filter(|s| s.origin == origin)
+            .flat_map(|s| {
+                let ranges = track
+                    .as_ref()
+                    .map_or(s.ranges_ms.as_slice(), |t| s.on_track(t));
+                ranges
+                    .iter()
+                    .chain(s.tracks.values().filter(|_| track.is_none()).flatten())
+            })
+            .map(|&[a, b]| (a as f64 / 1000.0, b as f64 / 1000.0))
+            .collect()
+    }
+
+    /// A single new turn can span several removals. Check every grant
+    /// before changing any of them, then release only the supplied speech.
+    pub fn renew_confirmation(
+        &mut self,
+        sample: &Voiceprint,
+        authorized: impl Fn(&str, &str) -> bool,
+    ) -> bool {
+        let mut updates = Vec::new();
+        for (key, removal) in sample.removals(&self.removed_confirmations) {
+            if (removal.decision.speech.is_some() && sample.source.speaker_track.is_none())
+                || !removal
+                    .stamps(Some(sample))
+                    .all(|stamp| authorized(key, stamp))
+            {
+                return false;
+            }
+            updates.push((key.clone(), removal.decision.remaining_after(sample)));
+        }
+        for (key, remaining) in updates {
+            if let Some(decision) = remaining {
+                let current = self
+                    .removed_confirmations
+                    .get_mut(&key)
+                    .expect("matched removal");
+                if let Some(audio) = sample.speaker_audio() {
+                    current.exclude(&audio);
+                }
+                current.decision = decision;
+            } else {
+                self.removed_confirmations.remove(&key);
+            }
+        }
+        true
     }
 
     /// Inserts each voiceprint, replacing one with the same ID.
@@ -1473,6 +1979,85 @@ pub struct Voiceprint {
 }
 
 impl Voiceprint {
+    // Line decisions, captions and activity remain independent even when
+    // their timestamps match a speaker confirmation.
+    fn speaker_audio(&self) -> Option<RemovedSpeech> {
+        let source = &self.source;
+        if source.line.is_some()
+            || !matches!(
+                source.kind,
+                VoiceprintKind::Confirmation | VoiceprintKind::LiveConfirmation
+            )
+        {
+            return None;
+        }
+        let origin = VoiceprintOrigin::of_source(source)?;
+        let ranges_ms = source
+            .audio_ranges()
+            .map(|range| range.map(|t| (f64::from(t) * 1000.0).round() as i64))
+            .collect();
+        RemovedSpeech::new(origin, source.speaker_track.as_deref(), ranges_ms)
+    }
+
+    // A different model can split the same recording at different times.
+    // Speaker removals follow actual audio. Line and reader decisions match
+    // their own exact source independent of the model used to encode it.
+    pub(crate) fn removals<'a>(
+        &self,
+        decisions: &'a BTreeMap<String, ConfirmationRemoval>,
+    ) -> impl Iterator<Item = (&'a String, &'a ConfirmationRemoval)> {
+        let audio = (!decisions.is_empty())
+            .then(|| self.speaker_audio())
+            .flatten();
+        let key = if audio.is_none() && !decisions.is_empty() {
+            self.removal_key()
+        } else {
+            None
+        };
+        decisions
+            .iter()
+            .filter(move |(id, r)| match &r.decision.speech {
+                Some(speech) => audio.as_ref().is_some_and(|a| speech.overlaps(a)),
+                None => key.as_ref() == Some(*id),
+            })
+    }
+
+    /// Captions and speaker activity are independently removable even on
+    /// the same audio. Replaying a name cannot renew either sample.
+    pub(crate) fn removal_key(&self) -> Option<String> {
+        match self.source.kind {
+            VoiceprintKind::Captions | VoiceprintKind::UiActivity => Some(self.source.sample_key(
+                "removal",
+                "",
+                VoiceprintOrigin::of_source(&self.source)?,
+            )),
+            _ => self.confirmation_key(),
+        }
+    }
+
+    /// Bind an explicit removal to the audio, independent of spelling edits
+    /// and speaker renumbering. No audio, names or embeddings are retained.
+    pub(crate) fn confirmation_key(&self) -> Option<String> {
+        let source = &self.source;
+        if !matches!(
+            source.kind,
+            VoiceprintKind::Confirmation | VoiceprintKind::LiveConfirmation
+        ) {
+            return None;
+        }
+        // A speaker turn keeps one removal decision when a recording-time
+        // name becomes manual or vice versa. Line samples stay independent.
+        if let Some(audio) = self.speaker_audio() {
+            return Some(audio.key());
+        }
+        let mut stable = source.clone();
+        stable.kind = VoiceprintKind::Confirmation;
+        if let Some(line) = &mut stable.line {
+            line.text_sha256.clear();
+        }
+        Some(stable.sample_key("removal", "", VoiceprintOrigin::of_source(source)?))
+    }
+
     pub fn vector(&self) -> Result<Vec<f32>> {
         decode_vector(&self.vector_b64, self.dim)
     }
@@ -1496,6 +2081,10 @@ pub struct VoiceprintSource {
     /// meeting's; otherwise (and for older samples) attributed by range.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speaker_id: Option<SpeakerId>,
+    /// Recording track that supplied the voice, stable across speaker
+    /// renumbering and changes of embedding model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker_track: Option<String>,
     /// [`Meeting::speaker_namespace`] that `speaker_id` belongs to.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub speaker_namespace: String,
@@ -1507,7 +2096,13 @@ pub struct VoiceprintSource {
 impl VoiceprintSource {
     /// The ID for this source, including line provenance when present.
     pub fn id_for(&self, person: &PersonId, model: &str, origin: VoiceprintOrigin<'_>) -> String {
-        let mut id = voiceprint_id(person, model, origin, self.start, self.end, self.kind);
+        self.sample_key(person.as_str(), model, origin)
+    }
+
+    // Sample IDs belong to a person. Removal keys already live inside a
+    // profile and must survive consolidation without retaining the old ID.
+    fn sample_key(&self, scope: &str, model: &str, origin: VoiceprintOrigin<'_>) -> String {
+        let mut id = voiceprint_key(scope, model, origin, self.start, self.end, self.kind);
         if let Some(line) = &self.line {
             let key = format!(
                 "{id}\n{:?}\n{:?}\n{}\n{}\n{}",
@@ -1518,6 +2113,16 @@ impl VoiceprintSource {
                 line.text_sha256,
             );
             id = sha256_hex(key.as_bytes());
+            id.truncate(16);
+        } else if matches!(
+            self.kind,
+            VoiceprintKind::Confirmation | VoiceprintKind::LiveConfirmation
+        ) && let Some(track) = &self.speaker_track
+            && track != "t0"
+        {
+            // Keep the original ID on the default single track, but don't
+            // coalesce simultaneous confirmations from different tracks.
+            id = sha256_hex(format!("{id}\n{track}").as_bytes());
             id.truncate(16);
         }
         id
@@ -1536,6 +2141,7 @@ impl VoiceprintSource {
     /// current analysis.
     pub fn set_speaker(&mut self, meeting: &Meeting, speaker: SpeakerId) {
         self.speaker_id = Some(speaker);
+        self.speaker_track = meeting.speaker(speaker).map(|s| s.track.clone());
         self.speaker_namespace
             .clone_from(&meeting.speaker_namespace);
     }
@@ -1677,12 +2283,23 @@ pub fn voiceprint_id(
     end: f64,
     kind: VoiceprintKind,
 ) -> String {
+    voiceprint_key(person.as_str(), model, origin, start, end, kind)
+}
+
+fn voiceprint_key(
+    scope: &str,
+    model: &str,
+    origin: VoiceprintOrigin<'_>,
+    start: f64,
+    end: f64,
+    kind: VoiceprintKind,
+) -> String {
     let source: &dyn std::fmt::Display = match &origin {
         VoiceprintOrigin::Recording { sha256 } => sha256,
         VoiceprintOrigin::Meeting { id } => id,
     };
     let key = format!(
-        "{person}\n{model}\n{source}\n{}\n{}\n{}",
+        "{scope}\n{model}\n{source}\n{}\n{}\n{}",
         (start * 1000.0).round() as i64,
         (end * 1000.0).round() as i64,
         kind.as_str()
@@ -2155,6 +2772,7 @@ pub(crate) mod tests {
             end: 2.0,
             ranges: Vec::new(),
             speaker_id: None,
+            speaker_track: None,
             speaker_namespace: String::new(),
             line: None,
         };
@@ -2177,6 +2795,7 @@ pub(crate) mod tests {
                 end: 1.0,
                 ranges: Vec::new(),
                 speaker_id: None,
+                speaker_track: None,
                 speaker_namespace: String::new(),
                 line: None,
             },

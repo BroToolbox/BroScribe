@@ -9685,6 +9685,7 @@ mod tests {
                 end: 12.0,
                 ranges: Vec::new(),
                 speaker_id: None,
+                speaker_track: None,
                 speaker_namespace: String::new(),
                 line: None,
             },
@@ -9702,6 +9703,7 @@ mod tests {
                     schema_version: schema::VOICEPRINTS_SCHEMA_VERSION,
                     person_id: me.id.clone(),
                     embeddings: vec![print],
+                    removed_confirmations: Default::default(),
                 })?;
                 let cancellation = std::thread::spawn(move || {
                     started.send(()).unwrap();

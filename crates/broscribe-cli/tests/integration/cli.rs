@@ -1097,13 +1097,14 @@ fn queue_work_runs_jobs_with_json_progress_and_status() {
         .profile
         .speaker_embedding;
     lib.write(|tx| {
-        queue.enqueue(
+        let meeting = tx.load_meeting(&MeetingId::parse(&id)?)?;
+        queue.enqueue_confirmation(
             tx,
-            "confirm-samples",
             &format!("{id}/S1/{person}/{model}"),
             serde_json::json!({
                 "meeting_id": id, "speaker_id": "S1", "person_id": person, "model": model,
             }),
+            &broscribe_core::publication::TranscriptRevision::capture(&meeting)?,
         )?;
         queue.enqueue(
             tx,
@@ -1800,6 +1801,7 @@ fn people_recheck_json_groups_confirmed_mismatches_with_the_comparison_evidence(
                     end: 4.0,
                     ranges: Vec::new(),
                     speaker_id: None,
+                    speaker_track: None,
                     speaker_namespace: String::new(),
                     line: None,
                 },
@@ -1919,6 +1921,7 @@ fn both_self_enrollment_paths_cap_confirmed_samples_and_request_rechecking() {
                                 end: 2.0,
                                 ranges: Vec::new(),
                                 speaker_id: None,
+                                speaker_track: None,
                                 speaker_namespace: String::new(),
                                 line: None,
                             },
@@ -4647,13 +4650,13 @@ fn confirm_embedding_child_abort_never_partially_confirms() {
         .speaker_embedding;
     let job = lib
         .write(|tx| {
-            queue.enqueue(
+            queue.enqueue_confirmation(
                 tx,
-                "confirm-samples",
                 "aborting",
                 serde_json::json!({
                     "meeting_id": id, "speaker_id": "S1", "person_id": person, "model": model,
                 }),
+                &broscribe_core::publication::TranscriptRevision::capture(&meeting)?,
             )
         })
         .unwrap();

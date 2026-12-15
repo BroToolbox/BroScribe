@@ -647,7 +647,7 @@ fn reprocess_published(
             cur.models.vad = models_used.vad.clone();
             cur.models.asr = models_used.asr.clone();
             let dropped = reapply_utterance_people(&mut cur);
-            ops::withdraw_line_samples(tx, &published.utterance_people, &cur, None)?;
+            let _ = ops::withdraw_line_samples(tx, &published.utterance_people, &cur, None)?;
             cur.add_review_notes(ReviewSource::Reprocess, dropped.iter().cloned());
             crate::live_identity::recheck_meeting(tx.library(), &mut cur)?;
             ops::guard_automatic_names(&mut cur);
@@ -802,7 +802,7 @@ fn reprocess_published(
             cur.set_review_notes(ReviewSource::Reprocess, plan.review.iter().cloned());
             // Line corrections follow their text to the new segments.
             let dropped = reapply_utterance_people(&mut cur);
-            ops::withdraw_line_samples(tx, &old.utterance_people, &cur, None)?;
+            let _ = ops::withdraw_line_samples(tx, &old.utterance_people, &cur, None)?;
             cur.add_review_notes(ReviewSource::Reprocess, dropped.iter().cloned());
             crate::live_identity::recheck_meeting(tx.library(), &mut cur)?;
 
@@ -2658,6 +2658,7 @@ mod tests {
                 end: 4.0,
                 ranges: Vec::new(),
                 speaker_id: None,
+                speaker_track: None,
                 speaker_namespace: String::new(),
                 line: None,
             },
@@ -3055,6 +3056,7 @@ mod tests {
                 end: 2.0,
                 ranges: Vec::new(),
                 speaker_id: None,
+                speaker_track: None,
                 speaker_namespace: String::new(),
                 line: None,
             },

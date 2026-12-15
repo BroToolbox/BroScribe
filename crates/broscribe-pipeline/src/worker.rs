@@ -44,6 +44,7 @@
 //! removed right away, so enqueueing the same key later runs it again.
 
 use std::collections::{BTreeMap, HashSet};
+use std::ops::ControlFlow::{self, Break, Continue};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -51,14 +52,13 @@ use broscribe_core::identity;
 use broscribe_core::index::Index;
 use broscribe_core::ops::{
     ConfirmationSample, HINTS_JSON, LineConfirmationInput, SegmentFingerprint,
-    SpeakerCentroidsInput, cap_confirmed_voiceprints, line_sample_supported,
-    playback_cache_candidate, ready_playback_cache,
+    SpeakerCentroidsInput, line_sample_supported, playback_cache_candidate, ready_playback_cache,
 };
 use broscribe_core::process::ProcessProbe;
 use broscribe_core::publication::{RetentionTarget, TranscriptRevision};
 use broscribe_core::queue::{
-    CONFIRM_KIND, IMPORT_KIND, Job, JobId, JobState, LeaseHandle, MANIFEST_KIND, Next,
-    PLAYBACK_KIND, Queue, REPROCESS_KIND, VECTORS_KIND,
+    CONFIRM_KIND, ConfirmationRequest, IMPORT_KIND, Job, JobId, JobState, LeaseHandle,
+    MANIFEST_KIND, MergeVoiceFence, Next, PLAYBACK_KIND, Queue, REPROCESS_KIND, VECTORS_KIND,
 };
 use broscribe_core::retention::PLAYBACK_CACHE_DIR;
 use broscribe_core::schema::{
@@ -70,13 +70,14 @@ use broscribe_models::{ModelProvider, ModelSet};
 use serde::{Deserialize, Serialize};
 
 use crate::Env;
-use crate::analyze::{centroid_of, stored_clean_turns};
+use crate::analyze::centroid_of;
 use crate::audio::TARGET_RATE;
 use crate::batch::{BatchSummary, MeetingFailure, job_batch_active, resume_batches};
 #[cfg(test)]
 use crate::confirm::confirmation_samples;
 use crate::confirm::{
-    confirmation_samples_for, decode_confirmation_track, embed_confirmation_turns,
+    confirmation_samples_in, decode_confirmation_track, embed_confirmation_turns,
+    speaker_centroid_turns,
 };
 use crate::enrich::{ENRICH_KIND, QueuedRun};
 use crate::import::{
@@ -1290,7 +1291,14 @@ fn leased_job(
             Ok(Outcome::Done(message))
         }
         Err(e) => {
-            let _ = lease.fail(env.lib, e.to_string());
+            if matches!(
+                e.code(),
+                CENTROID_REVIEW_REQUIRED | PROMOTION_REVIEW_REQUIRED
+            ) {
+                let _ = lease.fail_terminal(env.lib, e.to_string());
+            } else {
+                let _ = lease.fail(env.lib, e.to_string());
+            }
             let _ = lease.release(env.lib);
             Err(e)
         }
@@ -1602,7 +1610,7 @@ pub struct ConfirmInput {
 }
 
 impl ConfirmInput {
-    /// The job's queue key: `<meeting>/<speaker>/<person>/<model>`.
+    /// Base queue key. Explicit names also bind the request's authorization at enqueue time.
     pub fn key(&self) -> String {
         format!(
             "{}/{}/{}/{}",
@@ -1647,39 +1655,160 @@ pub fn confirm_stale_reason(
     inp: &ConfirmInput,
     active_model: &str,
 ) -> Result<Option<&'static str>> {
+    Ok(confirmation_meeting(lib, inp, active_model, false)?.break_value())
+}
+
+fn confirmation_meeting(
+    lib: &Library,
+    inp: &ConfirmInput,
+    active_model: &str,
+    explicit_name: bool,
+) -> Result<ControlFlow<&'static str, Meeting>> {
     if inp.model != active_model {
-        return Ok(Some("the active speaker-embedding model changed"));
+        return Ok(Break("the active speaker-embedding model changed"));
     }
     // "Could not look" is an error (the job is retried), never "forgotten".
     if !broscribe_core::cleanup::is_file(&lib.person_dir(&inp.person_id).join(paths::PERSON_MD))? {
-        return Ok(Some("the person was forgotten"));
+        return Ok(Break("the person was forgotten"));
     }
     let meeting = match lib.load_meeting(&inp.meeting_id) {
         Ok(m) => m,
-        Err(Error::NotFound(_)) => return Ok(Some("the meeting was deleted")),
+        Err(Error::NotFound(_)) => return Ok(Break("the meeting was deleted")),
         Err(e) => return Err(e),
     };
     let Some(speaker) = meeting.speaker(inp.speaker_id) else {
-        return Ok(Some("the speaker no longer exists"));
+        return Ok(Break("the speaker no longer exists"));
     };
     if speaker.assignment != Assignment::Confirmed
         || speaker.person_id.as_ref() != Some(&inp.person_id)
     {
-        return Ok(Some("the speaker is no longer named as this person"));
+        return Ok(Break("the speaker is no longer named as this person"));
     }
-    if speaker.centroid.is_none() && speaker.live_promotion.is_none() {
-        return Ok(Some("the person's voice was forgotten"));
+    // A new explicit name can supply clean samples even if Forget removed
+    // the old centroid. A stale name must still fail after another Forget.
+    if !explicit_name && speaker.centroid.is_none() && speaker.live_promotion.is_none() {
+        return Ok(Break("the person's voice was forgotten"));
     }
-    Ok(None)
+    Ok(Continue(meeting))
 }
 
 #[derive(Default, Deserialize)]
 struct ConfirmationPublication {
+    live_promotion_at: Option<chrono::DateTime<chrono::FixedOffset>>,
+    live_speaker_namespace: Option<String>,
     publication_revision: Option<TranscriptRevision>,
     search_confirmation: Option<String>,
+    #[serde(default)]
+    preserve_existing_samples: bool,
+    #[serde(default)]
+    removal_stamps: HashSet<String>,
+    forget_fence: Option<String>,
+    naming_revision: Option<String>,
+    naming_conflicts: Option<std::collections::BTreeSet<usize>>,
+    merge_voice_fence: Option<MergeVoiceFence>,
 }
 
 impl ConfirmationPublication {
+    /// Check the same grant before decoding and again under the write lock.
+    /// The matching decision also determines which Undo owns the samples.
+    fn speaker_sample_kind(
+        &self,
+        lib: &Library,
+        meeting: &Meeting,
+        inp: &ConfirmInput,
+    ) -> Result<Option<VoiceprintKind>> {
+        let person = &inp.person_id;
+        let speaker = inp.speaker_id;
+        // A legacy job without a fence cannot establish consent after a forget.
+        let fence = self
+            .forget_fence
+            .as_deref()
+            .unwrap_or(broscribe_core::live_identity::NEVER_FORGOTTEN);
+        if broscribe_core::live_identity::forget_fence(lib, person.as_str())? != fence {
+            return Ok(None);
+        }
+        let Some(current) = meeting.speaker(speaker) else {
+            return Ok(None);
+        };
+        if current.assignment != Assignment::Confirmed || current.person_id.as_ref() != Some(person)
+        {
+            return Ok(None);
+        }
+        if !self.matches_speech(meeting, speaker)?
+            || self.legacy_needs_renewal(lib, meeting, current, &inp.model, fence)?
+        {
+            return Ok(None);
+        }
+        match (&current.live_promotion, self.live_promotion_at) {
+            (None, None) => Ok(Some(VoiceprintKind::Confirmation)),
+            (Some(promotion), Some(at))
+                if promotion.at == at
+                    && promotion.person_id == *person
+                    && self.live_speaker_namespace.as_deref()
+                        == Some(&meeting.speaker_namespace) =>
+            {
+                Ok(Some(VoiceprintKind::LiveConfirmation))
+            }
+            (Some(_), None) => Err(missing_promotion()),
+            _ => Ok(None),
+        }
+    }
+
+    // A pre-upgrade split copied the most recent forget stamp even when
+    // consent had not been renewed. Check both the parent and its child.
+    fn legacy_needs_renewal(
+        &self,
+        lib: &Library,
+        meeting: &Meeting,
+        speaker: &schema::Speaker,
+        model: &str,
+        forget: &str,
+    ) -> Result<bool> {
+        Ok(self.merge_voice_fence.is_none()
+            && self.naming_revision.is_none()
+            && forget != broscribe_core::live_identity::NEVER_FORGOTTEN
+            && broscribe_core::ops::speaker_voice_is_forgotten(lib, meeting, speaker, model)?)
+    }
+
+    // Older requests have no per-turn binding. They cannot acquire a
+    // different speaker's audio just because the speaker number still fits.
+    fn matches_speech(&self, meeting: &Meeting, speaker: SpeakerId) -> Result<bool> {
+        if let Some(fence) = &self.merge_voice_fence {
+            return fence.matches(meeting, speaker);
+        }
+        if !broscribe_core::queue::matches_naming_revision(
+            meeting,
+            speaker,
+            self.naming_revision.as_deref(),
+            self.naming_conflicts.as_ref(),
+        )? {
+            return Ok(false);
+        }
+        if self.naming_revision.is_some() {
+            return Ok(true);
+        }
+        let Some(original) = &self.publication_revision else {
+            return Ok(false);
+        };
+        match original.retention_target() {
+            Some(target) => target.matches(meeting),
+            None => original.matches(meeting),
+        }
+    }
+
+    /// A spelling edit changes the fingerprint, not the original attribution.
+    /// Resolve it again at commit under the same forget and recording fences.
+    fn current_line<'a>(
+        &self,
+        meeting: &'a Meeting,
+        line: &UtterancePerson,
+    ) -> Result<Option<&'a UtterancePerson>> {
+        if let Some(fence) = &self.merge_voice_fence {
+            return fence.current_line(meeting, line);
+        }
+        Ok(line.matching_attribution(&meeting.utterance_people))
+    }
+
     fn current_target(&self, meeting: &Meeting) -> Result<Option<RetentionTarget>> {
         let target = self
             .publication_revision
@@ -1710,6 +1839,58 @@ impl ConfirmationPublication {
     }
 }
 
+// Finish a stale request in the same write that observed it. Undo can
+// then restart its key immediately, even before this worker returns.
+fn confirmation_snapshot<T>(
+    lib: &Library,
+    lease: &LeaseHandle,
+    read: impl FnOnce(&Library) -> Result<ControlFlow<&'static str, T>>,
+) -> Result<ControlFlow<&'static str, T>> {
+    lib.write(|tx| {
+        let snapshot = read(tx.library())?;
+        if snapshot.is_break() {
+            lease.update_in(tx, Some(Next::DoneAndRelease), |_| Ok(()))?;
+        }
+        Ok(snapshot)
+    })
+}
+
+fn speaker_confirmation_snapshot(
+    lib: &Library,
+    lease: &LeaseHandle,
+    inp: &ConfirmInput,
+    active: &str,
+    publication: &ConfirmationPublication,
+) -> Result<ControlFlow<&'static str, Meeting>> {
+    confirmation_snapshot(lib, lease, |lib| {
+        let snapshot =
+            confirmation_meeting(lib, inp, active, publication.naming_revision.is_some())?;
+        if let Continue(meeting) = &snapshot
+            && publication
+                .speaker_sample_kind(lib, meeting, inp)?
+                .is_none()
+        {
+            return Ok(Break("the speaker or recording changed"));
+        }
+        Ok(snapshot)
+    })
+}
+
+// A merge may invalidate the request during extraction. Check ownership
+// before publishing, then finish and release even if publication skipped
+// the samples. No confirmation uses its job folder after this write.
+fn finish_confirmation<T>(
+    lib: &Library,
+    lease: &LeaseHandle,
+    publish: impl FnOnce(&mut broscribe_core::WriteTx<'_>) -> Result<T>,
+) -> Result<T> {
+    lib.write(|tx| {
+        lease.read_in(tx)?;
+        let result = publish(tx)?;
+        lease.update_in(tx, Some(Next::DoneAndRelease), |_| Ok(result))
+    })
+}
+
 fn confirm_job(
     env: &Env<'_>,
     provider: &dyn ModelProvider,
@@ -1726,24 +1907,16 @@ fn confirm_job(
         return confirm_lines_job(env, provider, lease, job, data_dir, emit, &publication);
     }
     let inp = ConfirmInput::from_json(job)?;
-    let live: LiveConfirmationFence = input(job)?;
     // The active model as configured now, not when the worker started.
     let active = broscribe_core::config::Config::load_effective(data_dir)?
         .0
         .profile
         .speaker_embedding;
-    if let Some(reason) = confirm_stale_reason(env.lib, &inp, &active)? {
-        lease.commit(env.lib, JobState::Done, |_, _| Ok(()))?;
-        return Ok((format!("skipped: {reason}"), None));
-    }
-    // The speaker IDs the samples are taken under; read before sampling, so
-    // a reanalysis that lands meanwhile shows as a different namespace.
-    let meeting = env.lib.load_meeting(&inp.meeting_id)?;
-    if !live.matches(&meeting, inp.speaker_id) {
-        lease.commit(env.lib, JobState::Done, |_, _| Ok(()))?;
-        return Ok(("skipped: the recording-time name changed".into(), None));
-    }
-    let namespace = meeting.speaker_namespace;
+    let meeting = match speaker_confirmation_snapshot(env.lib, lease, &inp, &active, &publication)?
+    {
+        Continue(meeting) => meeting,
+        Break(reason) => return Ok((format!("skipped: {reason}"), None)),
+    };
     emit(&WorkerEvent::job(
         WorkerEventKind::Progress,
         job,
@@ -1751,13 +1924,23 @@ fn confirm_job(
         Some("embedding the speaker's turns".into()),
     ));
     let embedder = provider.load_embedder(&inp.model)?;
-    let samples = confirmation_samples_for(
+    // A merge may have joined removed speech to a new clean turn. Extract
+    // only the remaining speech and recheck removals under the commit lock.
+    let excluded = if publication.preserve_existing_samples {
+        env.lib
+            .load_voiceprints(&inp.person_id)?
+            .removed_speaker_ranges(&meeting, inp.speaker_id)
+    } else {
+        Vec::new()
+    };
+    let samples = confirmation_samples_in(
         env.lib,
         env.decoders,
         embedder.as_ref(),
-        &inp.meeting_id,
+        &meeting,
         inp.speaker_id,
         Some(&inp.person_id),
+        &excluded,
     )?;
     emit(&WorkerEvent::job(
         WorkerEventKind::Progress,
@@ -1767,12 +1950,15 @@ fn confirm_job(
     ));
     // The active model may have changed while the samples were embedded:
     // revalidate against the configuration as it is now, under the lock.
-    lease.commit(env.lib, JobState::Done, |tx, _| {
+    env.lib.write(|tx| {
+        lease.read_in(tx)?;
         let active = broscribe_core::config::Config::load_effective(data_dir)?
             .0
             .profile
             .speaker_embedding;
-        commit_confirmation(tx, &inp, &active, &namespace, &samples, &live, &publication)
+        let (message, target, next) =
+            commit_confirmation(tx, &inp, &active, &meeting, &samples, &publication)?;
+        lease.update_in(tx, Some(next), |_| Ok((message, target)))
     })
 }
 
@@ -1780,7 +1966,15 @@ fn line_confirmation_meeting(
     lib: &Library,
     data_dir: &Path,
     inp: &LineConfirmationInput,
+    publication: &ConfirmationPublication,
 ) -> Result<Option<Meeting>> {
+    // Older splits copied the forget stamp even for inherited attributions.
+    // After Forget, only a new request bound to the line can teach it again.
+    if publication.merge_voice_fence.is_none()
+        && inp.forget_fence != broscribe_core::live_identity::NEVER_FORGOTTEN
+    {
+        return Ok(None);
+    }
     let active = broscribe_core::config::Config::load_effective(data_dir)?
         .0
         .profile
@@ -1826,37 +2020,39 @@ fn confirm_lines_job(
     publication: &ConfirmationPublication,
 ) -> Result<(String, Option<RetentionTarget>)> {
     let inp: LineConfirmationInput = input(job)?;
-    // Take the read under the library lock so enqueueing and publishing the
-    // attribution in one edit cannot make the worker observe an old line.
-    let snapshot = env
-        .lib
-        .write(|tx| line_confirmation_meeting(tx.library(), data_dir, &inp))?;
-    let Some((meeting, source)) = snapshot.as_ref().and_then(|meeting| {
-        line_confirmation_source(meeting, &inp).map(|source| (meeting, source))
-    }) else {
-        lease.commit(env.lib, JobState::Done, |_, _| Ok(()))?;
-        return Ok((
-            "skipped: line confirmation is no longer current or its recording is unavailable"
-                .into(),
-            None,
-        ));
+    let snapshot = confirmation_snapshot(env.lib, lease, |lib| {
+        let Some((meeting, source)) = line_confirmation_meeting(lib, data_dir, &inp, publication)?
+            .and_then(|meeting| {
+                line_confirmation_source(&meeting, &inp).map(|source| (meeting, source))
+            })
+        else {
+            return Ok(Break(
+                "skipped: line confirmation is no longer current or its recording is unavailable",
+            ));
+        };
+        let mut lines = Vec::new();
+        for line in &inp.lines {
+            let Some(line) = publication.current_line(&meeting, line)? else {
+                continue;
+            };
+            let turns = inp.clean_ranges(&meeting, line);
+            if !turns.is_empty() {
+                lines.push((line.clone(), turns));
+            }
+        }
+        if lines.is_empty() {
+            return Ok(Break("no eligible transcript lines to sample"));
+        }
+        Ok(Continue((meeting, source, lines)))
+    })?;
+    let (meeting, source, mut lines) = match snapshot {
+        Continue(snapshot) => snapshot,
+        Break(reason) => return Ok((reason.into(), None)),
     };
-    let mut lines: Vec<_> = inp
-        .lines
-        .iter()
-        .filter_map(|line| {
-            let turns = inp.clean_ranges(meeting, line);
-            (!turns.is_empty()).then_some((line, turns))
-        })
-        .collect();
     lines.sort_by(|(a, _), (b, _)| (b.end - b.start).total_cmp(&(a.end - a.start)));
     lines.truncate(crate::analyze::MAX_CLEAN_TURNS);
-    if lines.is_empty() {
-        lease.commit(env.lib, JobState::Done, |_, _| Ok(()))?;
-        return Ok(("no eligible transcript lines to sample".into(), None));
-    }
-    let Some(audio) = decode_confirmation_track(env.lib, env.decoders, meeting, &source)? else {
-        lease.commit(env.lib, JobState::Done, |_, _| Ok(()))?;
+    let Some(audio) = decode_confirmation_track(env.lib, env.decoders, &meeting, &source)? else {
+        finish_confirmation(env.lib, lease, |_| Ok(()))?;
         return Ok(("recording unavailable for line confirmation".into(), None));
     };
     emit(&WorkerEvent::job(
@@ -1867,14 +2063,14 @@ fn confirm_lines_job(
     ));
     let embedder = provider.load_embedder(&inp.model)?;
     let mut samples = Vec::new();
-    for (line, turns) in lines {
+    for (line, turns) in &lines {
         samples.extend(
-            embed_confirmation_turns(&audio, embedder.as_ref(), &turns, source.offset_s)?
+            embed_confirmation_turns(&audio, embedder.as_ref(), turns, source.offset_s)?
                 .into_iter()
                 .map(|sample| (line, sample)),
         );
     }
-    lease.commit(env.lib, JobState::Done, |tx, _| {
+    finish_confirmation(env.lib, lease, |tx| {
         commit_line_confirmation(tx, data_dir, &inp, &source, &samples, publication)
     })
 }
@@ -1903,22 +2099,8 @@ fn centroids_meeting(
     }
 }
 
-fn speaker_centroid_turns(meeting: &Meeting, speaker_id: SpeakerId) -> Vec<(f64, f64)> {
-    let mut turns = stored_clean_turns(meeting, speaker_id);
-    if let Some(person) = meeting.speaker(speaker_id).and_then(|s| s.named_person()) {
-        let evidence = broscribe_core::ops::UserSpeakerEvidence::of(meeting);
-        turns.retain(|&(a, b)| evidence.allows_sample(speaker_id, person, a, b));
-    } else if !meeting.utterance_people.is_empty() {
-        let evidence = broscribe_core::ops::UserSpeakerEvidence::of(meeting);
-        let named = evidence.raw_lines(speaker_id);
-        if !named.is_empty() {
-            turns.retain(|&(a, b)| named.iter().all(|line| b <= line.start || a >= line.end));
-        }
-    }
-    turns
-}
-
 fn centroid_speaker_forgotten(
+    publication: &ConfirmationPublication,
     lib: &Library,
     inp: &SpeakerCentroidsInput,
     meeting: &Meeting,
@@ -1927,6 +2109,9 @@ fn centroid_speaker_forgotten(
     let Some(sp) = meeting.speaker(id) else {
         return Ok(true);
     };
+    if inp.speaker_forget_revisions.get(&id) != meeting.speaker_forget_revisions.get(&id) {
+        return Ok(true);
+    }
     if let Some((pid, fence)) = inp.forget_fences.get(&id)
         && (sp.named_person() != Some(pid)
             || broscribe_core::live_identity::forget_fence(lib, pid.as_str())? != *fence)
@@ -1942,8 +2127,15 @@ fn centroid_speaker_forgotten(
         if broscribe_core::live_identity::forget_fence(lib, pid.as_str())? != expected {
             return Ok(true);
         }
+        return publication.legacy_needs_renewal(lib, meeting, sp, &inp.model, expected);
     }
     Ok(false)
+}
+
+struct CentroidTarget {
+    id: SpeakerId,
+    track: String,
+    turns: Vec<(f64, f64)>,
 }
 
 fn confirm_centroids_job(
@@ -1960,26 +2152,24 @@ fn confirm_centroids_job(
         .lib
         .write(|tx| centroids_meeting(tx.library(), data_dir, &inp))?;
     let Some(snapshot) = snapshot else {
-        lease.commit(env.lib, JobState::Done, |_, _| Ok(()))?;
+        finish_confirmation(env.lib, lease, |_| Ok(()))?;
         return Ok((
             "skipped: speaker centroid refresh is no longer current".into(),
             None,
         ));
     };
-    struct CentroidTarget {
-        id: SpeakerId,
-        track: String,
-        turns: Vec<(f64, f64)>,
-    }
     let mut targets = Vec::new();
     for &id in &inp.speakers {
         let Some(sp) = snapshot.speaker(id) else {
             continue;
         };
-        if sp.centroid.is_some() || centroid_speaker_forgotten(env.lib, &inp, &snapshot, id)? {
+        if sp.centroid.is_some()
+            || !publication.matches_speech(&snapshot, id)?
+            || centroid_speaker_forgotten(publication, env.lib, &inp, &snapshot, id)?
+        {
             continue;
         }
-        let turns = speaker_centroid_turns(&snapshot, id);
+        let turns = speaker_centroid_turns(env.lib, &snapshot, id)?;
         if !turns.is_empty() {
             targets.push(CentroidTarget {
                 id,
@@ -1989,8 +2179,9 @@ fn confirm_centroids_job(
         }
     }
     if targets.is_empty() {
-        lease.commit(env.lib, JobState::Done, |_, _| Ok(()))?;
-        return Ok(("no speakers needing centroid refresh".into(), None));
+        return finish_confirmation(env.lib, lease, |tx| {
+            commit_speaker_centroids(tx, data_dir, &job.id, &inp, &snapshot, &[], publication)
+        });
     }
     let track_sources: BTreeMap<String, crate::audio::TrackSource> =
         crate::audio::meeting_tracks(&snapshot)
@@ -2011,7 +2202,7 @@ fn confirm_centroids_job(
         }
     }
     if decoded.is_empty() {
-        lease.commit(env.lib, JobState::Done, |_, _| Ok(()))?;
+        finish_confirmation(env.lib, lease, |_| Ok(()))?;
         return Ok(("recording unavailable for centroid refresh".into(), None));
     }
     emit(&WorkerEvent::job(
@@ -2021,8 +2212,8 @@ fn confirm_centroids_job(
         Some("embedding split speakers".into()),
     ));
     let embedder = provider.load_embedder(&inp.model)?;
-    let mut centroids: Vec<(SpeakerId, schema::Centroid)> = Vec::new();
-    for target in &targets {
+    let mut centroids = Vec::new();
+    for target in targets {
         let Some((source, samples)) = decoded.get(&target.track) else {
             continue;
         };
@@ -2036,7 +2227,7 @@ fn confirm_centroids_job(
             for range in &mut c.ranges {
                 *range = range.map(|t| (f64::from(t) + source.offset_s) as f32);
             }
-            centroids.push((target.id, c));
+            centroids.push((target, c));
         }
     }
     emit(&WorkerEvent::job(
@@ -2045,17 +2236,36 @@ fn confirm_centroids_job(
         Some(0.9),
         Some("saving updated speaker centroids".into()),
     ));
-    lease.commit(env.lib, JobState::Done, |tx, _| {
-        commit_speaker_centroids(tx, data_dir, &inp, &snapshot, &centroids, publication)
+    finish_confirmation(env.lib, lease, |tx| {
+        commit_speaker_centroids(
+            tx,
+            data_dir,
+            &job.id,
+            &inp,
+            &snapshot,
+            &centroids,
+            publication,
+        )
     })
+}
+
+const CENTROID_REVIEW_REQUIRED: &str = "centroid_review_required";
+const PROMOTION_REVIEW_REQUIRED: &str = "promotion_review_required";
+
+fn missing_promotion() -> Error {
+    Error::Service {
+        code: PROMOTION_REVIEW_REQUIRED,
+        message: "This older voice request cannot verify the recording-time name. Confirm the speaker again to learn from this recording.".into(),
+    }
 }
 
 fn commit_speaker_centroids(
     tx: &mut broscribe_core::WriteTx<'_>,
     data_dir: &Path,
+    parent: &JobId,
     inp: &SpeakerCentroidsInput,
     snapshot: &Meeting,
-    centroids: &[(SpeakerId, schema::Centroid)],
+    centroids: &[(CentroidTarget, schema::Centroid)],
     publication: &ConfirmationPublication,
 ) -> Result<(String, Option<RetentionTarget>)> {
     let Some(mut meeting) = centroids_meeting(tx.library(), data_dir, inp)? else {
@@ -2070,61 +2280,144 @@ fn commit_speaker_centroids(
         return Ok(("skipped: the recording changed".into(), None));
     }
     let lib = tx.library().clone();
-    let mut updated_ids = Vec::new();
-    for (id, c) in centroids {
-        if centroid_speaker_forgotten(&lib, inp, &meeting, *id)? {
+    let mut updates = Vec::new();
+    for (sampled, c) in centroids {
+        let id = sampled.id;
+        if !publication.matches_speech(&meeting, id)?
+            || centroid_speaker_forgotten(publication, &lib, inp, &meeting, id)?
+        {
             continue;
         }
-        let unchanged = meeting.speaker(*id).is_some_and(|s| s.centroid.is_none())
-            && speaker_centroid_turns(&meeting, *id) == speaker_centroid_turns(snapshot, *id);
-        if unchanged && let Some(sp) = meeting.speaker_mut(*id) {
-            sp.centroid = Some(c.clone());
-            updated_ids.push(*id);
+        // A profile exclusion can change during extraction without any
+        // change to the meeting. Compare against what was actually decoded.
+        let unchanged = meeting.speaker(id).is_some_and(|s| s.centroid.is_none())
+            && speaker_centroid_turns(&lib, &meeting, id)? == sampled.turns;
+        if unchanged {
+            updates.push((id, c));
         }
     }
-    let updated = updated_ids.len();
+    let updated = updates.len();
+    // A previous attempt may already have saved the centroid. Its missing
+    // promotion proof still needs review after index/dispatch recovery.
+    let mut missing_live_proof = false;
+    for (&id, (pid, fence)) in &inp.reconfirm_speakers {
+        if !inp.reconfirm_live_promotions.contains_key(&id)
+            && inp.speakers.contains(&id)
+            && meeting.speaker(id).is_some_and(|sp| {
+                sp.live_promotion.is_some()
+                    && sp.assignment == Assignment::Confirmed
+                    && sp.named_person() == Some(pid)
+                    && (sp.centroid.is_some() || updates.iter().any(|&(s, _)| s == id))
+            })
+            && publication.matches_speech(&meeting, id)?
+            && !centroid_speaker_forgotten(publication, &lib, inp, &meeting, id)?
+            && broscribe_core::live_identity::forget_fence(&lib, pid.as_str())? == *fence
+        {
+            missing_live_proof = true;
+            break;
+        }
+    }
     if updated == 0 {
+        // A previous attempt can publish the centroid but fail its upsert.
+        if Index::pending_review_meetings(tx.root())?.contains(&meeting.id) {
+            Index::repair_meeting(tx, &meeting, &tx.meeting_dir(&meeting.id)?)?;
+        }
+        broscribe_core::queue::dispatch_confirmations(tx, &mut meeting)?;
+        if missing_live_proof {
+            return Err(missing_promotion());
+        }
+        // A pre-upgrade request cannot prove which turns it was given
+        // after any transcript change. Repeating it cannot recover that
+        // proof. Leave a visible failure only if work is still needed.
+        if publication.merge_voice_fence.is_none() {
+            for &id in &inp.speakers {
+                if meeting.speaker(id).is_some_and(|s| s.centroid.is_none())
+                    && !publication.matches_speech(&meeting, id)?
+                    && !centroid_speaker_forgotten(publication, &lib, inp, &meeting, id)?
+                    && !speaker_centroid_turns(&lib, &meeting, id)?.is_empty()
+                {
+                    return Err(Error::Service {
+                        code: CENTROID_REVIEW_REQUIRED,
+                        message: "The transcript changed after this voice refresh was queued. Review the speakers and reprocess the meeting to refresh their voices.".into(),
+                    });
+                }
+            }
+        }
         return Ok(("no speaker centroids updated".into(), None));
     }
-    meeting.updated_at = schema::now();
-    tx.save_meeting(&meeting)?;
-    let mut index = Index::open(tx.root())?;
-    index.upsert_meeting(tx, &meeting)?;
-    let revision = TranscriptRevision::capture(&meeting)?;
-    // Now that the clean centroid is saved, queue confirmation refresh for any
-    // confirmed affected speaker whose voice wasn't forgotten meanwhile.
-    if !inp.reconfirm_speakers.is_empty() {
-        let queue = Queue::open(tx.root())?;
-        for &sp_id in &updated_ids {
-            let Some((pid, fence)) = inp.reconfirm_speakers.get(&sp_id) else {
-                continue;
-            };
-            let still_confirmed = meeting.speaker(sp_id).is_some_and(|s| {
-                s.assignment == Assignment::Confirmed && s.named_person() == Some(pid)
-            });
-            if !still_confirmed
-                || broscribe_core::live_identity::forget_fence(&lib, pid.as_str())? != *fence
-            {
-                continue;
-            }
-            let key = broscribe_core::ops::reconfirm_job_key(&meeting.id, sp_id, pid, &inp.model);
-            queue.enqueue_confirmation(
-                tx,
-                &key,
-                serde_json::json!({
-                    "meeting_id": meeting.id,
-                    "speaker_id": sp_id,
-                    "person_id": pid,
-                    "model": inp.model,
-                }),
-                &revision,
-            )?;
+    let target = publication.current_target(&meeting)?;
+    let revision = match &publication.publication_revision {
+        Some(revision) if publication.preserve_existing_samples => revision.clone(),
+        _ => TranscriptRevision::capture(&meeting)?,
+    };
+    for &(id, centroid) in &updates {
+        if let Some(speaker) = meeting.speaker_mut(id) {
+            speaker.centroid = Some(centroid.clone());
         }
     }
     if let Some(approval) = &publication.search_confirmation {
         tx.bind_learning_search(approval);
     }
-    broscribe_core::learning::request_for_publication(tx, &inp.model, &revision)?;
+    // Publish the clean centroid and its deferred confirmation together.
+    if !inp.reconfirm_speakers.is_empty() {
+        for &(sp_id, _) in &updates {
+            let Some((pid, fence)) = inp.reconfirm_speakers.get(&sp_id) else {
+                continue;
+            };
+            let Some(sp) = meeting.speaker(sp_id) else {
+                continue;
+            };
+            let still_confirmed =
+                sp.assignment == Assignment::Confirmed && sp.named_person() == Some(pid);
+            if !still_confirmed
+                || broscribe_core::live_identity::forget_fence(&lib, pid.as_str())? != *fence
+            {
+                continue;
+            }
+            let mut payload = serde_json::json!({
+                "meeting_id": meeting.id,
+                "speaker_id": sp_id,
+                "person_id": pid,
+                "model": inp.model,
+                "forget_fence": fence,
+                "preserve_existing_samples": publication.preserve_existing_samples,
+            });
+            if let Some(&promo_at) = inp.reconfirm_live_promotions.get(&sp_id) {
+                if sp.live_promotion.as_ref().is_none_or(|p| p.at != promo_at) {
+                    continue;
+                }
+                payload["live_promotion_at"] = serde_json::json!(promo_at);
+                payload["live_speaker_namespace"] = serde_json::json!(meeting.speaker_namespace);
+            } else if sp.live_promotion.is_some() {
+                continue;
+            }
+            let key = format!("{}/reconfirm/{parent}/{sp_id}", meeting.id);
+            let request = ConfirmationRequest::new(tx, key, payload, revision.clone());
+            let request = if publication.merge_voice_fence.is_some()
+                || publication.preserve_existing_samples
+            {
+                request.bind_speakers(&meeting, [sp_id])?
+            } else {
+                request
+            };
+            meeting.pending_confirmations.push(request);
+        }
+    }
+    if publication.preserve_existing_samples {
+        publication.request_recheck(tx, &inp.model, target.as_ref())?;
+    } else {
+        broscribe_core::learning::request_for_publication(tx, &inp.model, &revision)?;
+    }
+    meeting.updated_at = schema::now();
+    tx.save_meeting(&meeting)?;
+    let mut index = Index::open(tx.root())?;
+    index.upsert_meeting(tx, &meeting)?;
+    broscribe_core::queue::dispatch_confirmations(tx, &mut meeting)?;
+    // Keep clean centroids and other speakers' work. A retry cannot
+    // recover a promotion timestamp that the split never recorded.
+    if missing_live_proof {
+        return Err(missing_promotion());
+    }
     Ok((format!("{updated} speaker centroids refreshed"), None))
 }
 
@@ -2136,7 +2429,7 @@ fn commit_line_confirmation(
     samples: &[(&UtterancePerson, ConfirmationSample)],
     publication: &ConfirmationPublication,
 ) -> Result<(String, Option<RetentionTarget>)> {
-    let Some(meeting) = line_confirmation_meeting(tx.library(), data_dir, inp)? else {
+    let Some(meeting) = line_confirmation_meeting(tx.library(), data_dir, inp, publication)? else {
         return Ok((
             "skipped: line confirmation is no longer current".into(),
             None,
@@ -2145,28 +2438,34 @@ fn commit_line_confirmation(
     if line_confirmation_source(&meeting, inp).as_ref() != Some(source) {
         return Ok(("skipped: the recording track changed".into(), None));
     }
-    let prints: Vec<_> = samples
-        .iter()
-        .filter(|(line, _)| !inp.clean_ranges(&meeting, line).is_empty())
-        .map(|(line, sample)| {
-            let source = VoiceprintSource {
-                kind: VoiceprintKind::Confirmation,
-                meeting_id: Some(meeting.id.clone()),
-                sha256: meeting
-                    .recording
-                    .as_ref()
-                    .map(|recording| recording.sha256.clone()),
-                start: f64::from(sample.start),
-                end: f64::from(sample.end),
-                ranges: vec![[sample.start, sample.end]],
-                speaker_id: None,
-                speaker_namespace: String::new(),
-                line: Some(SegmentFingerprint::from(*line)),
-            };
-            confirmation_voiceprint(&inp.person_id, &inp.model, &meeting, source, sample)
-        })
-        .filter(|print| line_sample_supported(&meeting, print, &inp.person_id))
-        .collect();
+    let mut prints = Vec::new();
+    for (line, sample) in samples {
+        let Some(line) = publication.current_line(&meeting, line)? else {
+            continue;
+        };
+        if inp.clean_ranges(&meeting, line).is_empty() {
+            continue;
+        }
+        let source = VoiceprintSource {
+            kind: VoiceprintKind::Confirmation,
+            meeting_id: Some(meeting.id.clone()),
+            sha256: meeting
+                .recording
+                .as_ref()
+                .map(|recording| recording.sha256.clone()),
+            start: f64::from(sample.start),
+            end: f64::from(sample.end),
+            ranges: vec![[sample.start, sample.end]],
+            speaker_id: None,
+            speaker_track: None,
+            speaker_namespace: String::new(),
+            line: Some(SegmentFingerprint::from(line)),
+        };
+        let print = confirmation_voiceprint(&inp.person_id, &inp.model, &meeting, source, sample);
+        if line_sample_supported(&meeting, &print, &inp.person_id) {
+            prints.push(print);
+        }
+    }
     if prints.is_empty() {
         return Ok(("no eligible transcript line samples".into(), None));
     }
@@ -2182,74 +2481,59 @@ fn commit_line_confirmation(
     )
 }
 
-#[derive(Default, Deserialize)]
-struct LiveConfirmationFence {
-    live_promotion_at: Option<chrono::DateTime<chrono::FixedOffset>>,
-    live_speaker_namespace: Option<String>,
-}
-
-impl LiveConfirmationFence {
-    fn matches(&self, meeting: &broscribe_core::schema::Meeting, speaker: SpeakerId) -> bool {
-        self.live_promotion_at.is_none_or(|at| {
-            self.live_speaker_namespace.as_deref() == Some(&meeting.speaker_namespace)
-                && meeting
-                    .speaker(speaker)
-                    .and_then(|s| s.live_promotion.as_ref())
-                    .is_some_and(|promotion| promotion.at == at)
-        })
-    }
-
-    fn kind(&self) -> VoiceprintKind {
-        if self.live_promotion_at.is_some() {
-            VoiceprintKind::LiveConfirmation
-        } else {
-            VoiceprintKind::Confirmation
-        }
-    }
-}
-
 /// Inside the commit: revalidates, replaces the centroid voiceprint naming
 /// added for this meeting with one confirmed voiceprint per sample (the IDs
 /// `speakers name` gives them), caps the person's samples and updates the
-/// index. `namespace` is the meeting's speaker namespace the samples were
-/// taken under: they are stamped with it, and refused when the meeting has
-/// been reanalysed since (their speaker ID may name another speaker now).
+/// index. The snapshot identifies the speaker namespace and the turns
+/// eligible when extraction began.
 fn commit_confirmation(
     tx: &mut broscribe_core::WriteTx<'_>,
     inp: &ConfirmInput,
     active_model: &str,
-    namespace: &str,
+    snapshot: &Meeting,
     samples: &[ConfirmationSample],
-    live: &LiveConfirmationFence,
     publication: &ConfirmationPublication,
-) -> Result<(String, Option<RetentionTarget>)> {
+) -> Result<(String, Option<RetentionTarget>, Next)> {
     let lib = tx.library().clone();
-    if let Some(reason) = confirm_stale_reason(&lib, inp, active_model)? {
-        return Ok((format!("skipped: {reason}"), None));
-    }
-    let meeting = lib.load_meeting(&inp.meeting_id)?;
+    let done = |message| Ok((message, None, Next::DoneAndRelease));
+    let meeting = match confirmation_meeting(
+        &lib,
+        inp,
+        active_model,
+        publication.naming_revision.is_some(),
+    )? {
+        Continue(meeting) => meeting,
+        Break(reason) => return done(format!("skipped: {reason}")),
+    };
+    let namespace = snapshot.speaker_namespace.as_str();
     if meeting.speaker_namespace != namespace {
-        return Ok((
-            "skipped: the meeting was reanalysed while its samples were taken".into(),
-            None,
-        ));
+        return done("skipped: the meeting was reanalysed while its samples were taken".into());
     }
-    if !live.matches(&meeting, inp.speaker_id) {
-        return Ok(("skipped: the recording-time name changed".into(), None));
+    let Some(kind) = publication.speaker_sample_kind(&lib, &meeting, inp)? else {
+        return done("skipped: the speaker or recording changed".into());
+    };
+    // Undo can restore a turn while this same request is running. Enqueue
+    // deduplicates it, so repeat extraction under the original permission
+    // if the current selection includes a turn we could not have sampled.
+    let shown_speaker = broscribe_core::ops::effective_speaker(&meeting, inp.speaker_id);
+    if publication.naming_conflicts.is_some()
+        && snapshot.utterance_people != meeting.utterance_people
+    {
+        let turns =
+            |m| crate::confirm::confirmation_turns(m, shown_speaker, Some(&inp.person_id), &[]);
+        let sampled = turns(snapshot);
+        if turns(&meeting).iter().any(|turn| !sampled.contains(turn)) {
+            return Ok((
+                "speaker turns restored, retrying extraction".into(),
+                None,
+                Next::Requeue { not_before: None },
+            ));
+        }
     }
     if samples.is_empty() {
-        return Ok((
-            "no audio to sample: the centroid voiceprint stays".into(),
-            None,
-        ));
+        return done("no audio to sample: the centroid voiceprint stays".into());
     }
-    let centroid = meeting
-        .speaker(inp.speaker_id)
-        .and_then(|s| s.centroid.as_ref())
-        .map(|c| c.vector())
-        .transpose()?;
     let user = broscribe_core::ops::UserSpeakerEvidence::of(&meeting);
-    let shown_speaker = broscribe_core::ops::effective_speaker(&meeting, inp.speaker_id);
     let current_runs =
         crate::analyze::speaker_ranges(&crate::analyze::segment_runs(&meeting), shown_speaker);
     let rounding = broscribe_core::live_identity::ROUNDING_S;
@@ -2276,32 +2560,36 @@ fn commit_confirmation(
                 inp.speaker_id,
                 namespace,
                 s,
-                live.kind(),
+                kind,
             )
         })
         .collect();
     let n = prints.len();
     if n == 0 {
-        return Ok(("no eligible audio to sample".into(), None));
+        return done("no eligible audio to sample".into());
     }
-    let new_ids: HashSet<String> = prints.iter().map(|p| p.id.clone()).collect();
     let mut vps = lib.load_voiceprints(&inp.person_id)?;
     let before = vps.clone();
-    if let Some(c) = &centroid {
-        let mut kept = Vec::with_capacity(vps.embeddings.len());
-        for e in vps.embeddings.drain(..) {
-            let is_centroid = !new_ids.contains(&e.id)
-                && e.model == inp.model
-                && e.source.kind == live.kind()
-                && e.source.meeting_id.as_ref() == Some(&inp.meeting_id)
-                && identity::cosine(&e.vector()?, c) > 0.9999;
-            if !is_centroid {
-                kept.push(e);
-            }
-        }
-        vps.embeddings = kept;
+    if !publication.preserve_existing_samples
+        && kind == VoiceprintKind::Confirmation
+        && let Some(centroid) =
+            broscribe_core::ops::confirmation_centroid(&meeting, inp.speaker_id, &inp.person_id)?
+        && centroid.model == inp.model
+        && !prints.iter().any(|p| p.id == centroid.id)
+    {
+        // A line or another speaker can have the same voice vector. The
+        // same centroid may still carry the previous analysis namespace.
+        vps.embeddings.retain(|p| {
+            p.id != centroid.id
+                || p.source.meeting_id != centroid.source.meeting_id
+                || p.source.speaker_id != centroid.source.speaker_id
+                || p.source.ranges != centroid.source.ranges
+                || p.vector_b64 != centroid.vector_b64
+        });
     }
-    save_confirmed_samples(tx, &meeting, &inp.model, vps, &before, prints, publication)
+    let (message, target) =
+        save_confirmed_samples(tx, &meeting, &inp.model, vps, &before, prints, publication)?;
+    Ok((message, target, Next::DoneAndRelease))
 }
 
 fn save_confirmed_samples(
@@ -2313,14 +2601,43 @@ fn save_confirmed_samples(
     prints: Vec<Voiceprint>,
     publication: &ConfirmationPublication,
 ) -> Result<(String, Option<RetentionTarget>)> {
-    let n = prints.len();
-    // Samples already stored keep their record (and creation time).
+    // Delayed work runs after the edit captured its Undo state. A naming
+    // job may replace its own fallback centroid, but an unrelated eviction
+    // would be indistinguishable from an independent removal in People.
+    let mut slots = identity::MAX_CONFIRMED.saturating_sub(
+        vps.embeddings
+            .iter()
+            .filter(|print| print.model == model && print.strength == Strength::Confirmed)
+            .count(),
+    );
+    let replacing_centroid = vps.embeddings.len() < before.embeddings.len();
+    let mut replacements = Vec::new();
+    let mut n = 0;
     for p in prints {
-        if !vps.embeddings.iter().any(|e| e.id == p.id) {
+        // A later turn in the batch can renew an existing copy even at capacity.
+        let present = vps.embeddings.iter().any(|e| e.id == p.id);
+        if slots == 0 && !present {
+            continue;
+        }
+        if !vps.renew_confirmation(&p, |_, stamp| {
+            !publication.preserve_existing_samples && publication.removal_stamps.contains(stamp)
+        }) {
+            continue;
+        }
+        if replacing_centroid {
+            replacements.push(p.id.clone());
+        }
+        if !present {
             vps.embeddings.push(p);
+            slots -= 1;
+            n += 1;
         }
     }
-    cap_confirmed_voiceprints(&mut vps, model)?;
+    // Only retire the fallback if an authorized turn survived both
+    // individual sample removals and the profile's size limit.
+    if replacing_centroid && !vps.embeddings.iter().any(|p| replacements.contains(&p.id)) {
+        return Ok(("0 voice samples confirmed".into(), None));
+    }
     let message = format!("{n} voice samples confirmed");
     if &vps == before {
         return Ok((message, None));
@@ -2358,6 +2675,7 @@ fn sample_voiceprint(
             Vec::new()
         },
         speaker_id: Some(speaker),
+        speaker_track: meeting.speaker(speaker).map(|s| s.track.clone()),
         speaker_namespace: namespace.to_owned(),
         line: None,
     };
@@ -2614,6 +2932,16 @@ mod tests {
         assert_eq!(line, r#"{"event":"idle"}"#);
     }
 
+    fn queue_name(tx: &mut broscribe_core::WriteTx<'_>, confirm: &ConfirmInput) -> Result<JobId> {
+        let revision = TranscriptRevision::capture(&tx.load_meeting(&confirm.meeting_id)?)?;
+        Queue::open(tx.root())?.enqueue_confirmation(
+            tx,
+            &confirm.key(),
+            confirm.to_json(),
+            &revision,
+        )
+    }
+
     #[test]
     fn playback_cache_and_confirm_samples_run_and_are_removed() {
         let fx = Fixture::new();
@@ -2645,7 +2973,7 @@ mod tests {
         let queue = Queue::open(fx.lib.root()).unwrap();
         fx.lib
             .write(|tx| {
-                queue.enqueue(tx, CONFIRM_KIND, &confirm.key(), confirm.to_json())?;
+                queue_name(tx, &confirm)?;
                 queue.enqueue(
                     tx,
                     PLAYBACK_KIND,
@@ -2694,9 +3022,7 @@ mod tests {
         assert!(from_meeting[0].source.end > from_meeting[0].source.start + 1.5);
 
         // Running the same job again changes nothing (deterministic IDs).
-        fx.lib
-            .write(|tx| queue.enqueue(tx, CONFIRM_KIND, &confirm.key(), confirm.to_json()))
-            .unwrap();
+        fx.lib.write(|tx| queue_name(tx, &confirm)).unwrap();
         run(&fx, &cache);
         assert_eq!(fx.lib.load_voiceprints(&named.person_id).unwrap(), vps);
     }
@@ -3260,11 +3586,7 @@ endpoint = "embeddings"
             person_id: named.person_id.clone(),
             model: model.clone(),
         };
-        let sampled_under = fx
-            .lib
-            .load_meeting(&out.meeting_id)
-            .unwrap()
-            .speaker_namespace;
+        let sampled_under = fx.lib.load_meeting(&out.meeting_id).unwrap();
         let samples =
             confirmation_samples(&fx.lib, &fx.chain, m.embedder.as_ref(), &out.meeting_id, s1)
                 .unwrap();
@@ -3278,19 +3600,19 @@ endpoint = "embeddings"
                 tx.save_meeting(&meeting)
             })
             .unwrap();
+        let publication = ConfirmationPublication {
+            publication_revision: Some(
+                TranscriptRevision::capture(&fx.lib.load_meeting(&out.meeting_id).unwrap())
+                    .unwrap()
+                    .search_only(),
+            ),
+            ..Default::default()
+        };
         let before = fx.lib.load_voiceprints(&named.person_id).unwrap();
-        let (message, target) = fx
+        let (message, target, _) = fx
             .lib
             .write(|tx| {
-                commit_confirmation(
-                    tx,
-                    &confirm,
-                    &model,
-                    &sampled_under,
-                    &samples,
-                    &LiveConfirmationFence::default(),
-                    &ConfirmationPublication::default(),
-                )
+                commit_confirmation(tx, &confirm, &model, &sampled_under, &samples, &publication)
             })
             .unwrap();
         assert!(message.starts_with("skipped"), "{message}");
@@ -3298,18 +3620,11 @@ endpoint = "embeddings"
         assert_eq!(fx.lib.load_voiceprints(&named.person_id).unwrap(), before);
 
         // Taken under the current analysis: stamped with its namespace.
-        let (message, target) = fx
+        let (message, target, _) = fx
             .lib
             .write(|tx| {
-                commit_confirmation(
-                    tx,
-                    &confirm,
-                    &model,
-                    reanalysed,
-                    &samples,
-                    &LiveConfirmationFence::default(),
-                    &ConfirmationPublication::default(),
-                )
+                let current = tx.load_meeting(&out.meeting_id)?;
+                commit_confirmation(tx, &confirm, &model, &current, &samples, &publication)
             })
             .unwrap();
         assert!(message.ends_with("voice samples confirmed"), "{message}");
@@ -3365,10 +3680,7 @@ endpoint = "embeddings"
             person_id: named.person_id.clone(),
             model: "another-embedder".into(),
         };
-        let queue = Queue::open(fx.lib.root()).unwrap();
-        fx.lib
-            .write(|tx| queue.enqueue(tx, CONFIRM_KIND, &confirm.key(), confirm.to_json()))
-            .unwrap();
+        fx.lib.write(|tx| queue_name(tx, &confirm)).unwrap();
         let (summary, events) = run(&fx, &fx._tmp.path().join("cache"));
         // The old model's reevaluation ends, the new samples request one
         // for the new model.
@@ -4146,10 +4458,13 @@ endpoint = "embeddings"
         let job = fx
             .lib
             .write(|tx| {
-                if legacy {
-                    return queue.enqueue(tx, CONFIRM_KIND, &input.key(), input.to_json());
-                }
                 let revision = TranscriptRevision::capture(&tx.load_meeting(&out.meeting_id)?)?;
+                if legacy {
+                    // Pre-assignment jobs carry the transcript but cannot authorize retention.
+                    let mut payload = input.to_json();
+                    payload["publication_revision"] = serde_json::json!(revision.search_only());
+                    return queue.enqueue(tx, CONFIRM_KIND, &input.key(), payload);
+                }
                 queue.enqueue_confirmation(tx, &input.key(), input.to_json(), &revision)
             })
             .unwrap();
@@ -4218,6 +4533,7 @@ endpoint = "embeddings"
             );
             return;
         }
+        assert_eq!(completion.as_deref(), Some("1 voice samples confirmed"));
         let prints = fx.lib.load_voiceprints(&named.person_id).unwrap();
         assert!(
             prints
@@ -4277,7 +4593,7 @@ endpoint = "embeddings"
                 let before = meeting.utterance_people.clone();
                 let speaker = meeting.segments[0].speaker.unwrap();
                 meeting.speaker_mut(speaker).unwrap().clean_speech = vec![[0.0, 2.0]];
-                ops::withdraw_line_samples(tx, &before, &meeting, None)
+                ops::withdraw_line_samples(tx, &before, &meeting, None).map(|_| ())
             })
             .unwrap();
         assert!(
@@ -5337,6 +5653,7 @@ mod follow_up_tests {
                             end: line.end,
                             ranges: Vec::new(),
                             speaker_id: Some(speaker.id),
+                            speaker_track: None,
                             speaker_namespace: source.speaker_namespace.clone(),
                             line: Some(line),
                         },
@@ -6524,11 +6841,6 @@ mod follow_up_tests {
             person_id: ana.person_id.clone(),
             model: model.clone(),
         };
-        let ns = fx
-            .lib
-            .load_meeting(&out.meeting_id)
-            .unwrap()
-            .speaker_namespace;
         // Temporarily restore a dummy centroid so confirm_stale_reason doesn't short-circuit first,
         // exercising the range-ownership filter directly.
         fx.lib
@@ -6539,21 +6851,31 @@ mod follow_up_tests {
                 tx.save_meeting(&m)
             })
             .unwrap();
-        let (msg, _) = fx
-            .lib
-            .write(|tx| {
-                commit_confirmation(
-                    tx,
-                    &confirm,
-                    &model,
-                    &ns,
-                    &pre_split_samples,
-                    &LiveConfirmationFence::default(),
-                    &ConfirmationPublication::default(),
-                )
-            })
-            .unwrap();
-        assert_eq!(msg, "no eligible audio to sample");
+        let commit = |publication_revision| {
+            fx.lib
+                .write(|tx| {
+                    commit_confirmation(
+                        tx,
+                        &confirm,
+                        &model,
+                        &before_split,
+                        &pre_split_samples,
+                        &ConfirmationPublication {
+                            publication_revision,
+                            ..Default::default()
+                        },
+                    )
+                })
+                .unwrap()
+                .0
+        };
+        let original = TranscriptRevision::capture(&before_split).unwrap();
+        assert!(commit(None).starts_with("skipped"));
+        assert!(commit(Some(original)).starts_with("skipped"));
+        // Even a current revision cannot authorize the old combined audio.
+        let current =
+            TranscriptRevision::capture(&fx.lib.load_meeting(&out.meeting_id).unwrap()).unwrap();
+        assert_eq!(commit(Some(current)), "no eligible audio to sample");
         // Restore centroid to None, then run forget-voice for Ana BEFORE queue work runs.
         fx.lib
             .write(|tx| {
@@ -6591,5 +6913,6892 @@ mod follow_up_tests {
                 .is_some(),
             "unforgotten newly split speaker still receives its centroid"
         );
+    }
+
+    #[test]
+    fn merge_never_rebuilds_a_forgotten_voice_through_worker_undo_or_redo() {
+        use crate::import::{ImportOptions, import_file};
+        use crate::testutil;
+        use broscribe_core::ops;
+
+        let fx = Fixture::new();
+        let cache = fx._tmp.path().join("cache");
+        let model = fx.config.profile.speaker_embedding.clone();
+        let mut m = testutil::models();
+
+        let wav = fx.wav("forgotten-merge.wav", &[(Some(0), 3.0), (Some(1), 3.0)]);
+        let out = import_file(&fx.env(), &mut m, &wav, &ImportOptions::default()).unwrap();
+        let s1 = SpeakerId::new(1).unwrap();
+        let s2 = SpeakerId::new(2).unwrap();
+
+        let ana = ops::with_index(&fx.lib, |tx, idx| {
+            let samples = confirmation_samples(
+                tx.library(),
+                &fx.chain,
+                m.embedder.as_ref(),
+                &out.meeting_id,
+                s1,
+            )?;
+            ops::name_speaker(
+                tx,
+                idx,
+                &out.meeting_id,
+                s1,
+                "Synthetic Ana",
+                samples,
+                &model,
+            )
+        })
+        .unwrap();
+        ops::with_index(&fx.lib, |tx, idx| {
+            ops::forget_voice(tx, idx, ana.person_id.as_str())
+        })
+        .unwrap();
+
+        let before_merge = fx.lib.load_meeting(&out.meeting_id).unwrap();
+        let spec = ops::plan_line_merge(&before_merge, &[0], ops::MergeKeep::First).unwrap();
+        let (_outcome, edit) = ops::with_index(&fx.lib, |tx, idx| {
+            ops::record_review_edit(tx, idx, &model, |tx, idx| {
+                ops::merge_transcript_lines(
+                    tx,
+                    idx,
+                    &out.meeting_id,
+                    &spec,
+                    &model,
+                    &fx.config.live,
+                )
+            })
+        })
+        .unwrap();
+        let mut edit = edit.expect("merge produces Undo receipt");
+
+        let _ = super::tests::run(&fx, &cache);
+        let after_merge = fx.lib.load_meeting(&out.meeting_id).unwrap();
+        assert!(after_merge.speaker(s1).unwrap().centroid.is_none());
+        assert!(
+            fx.lib
+                .load_voiceprints(&ana.person_id)
+                .unwrap()
+                .embeddings
+                .is_empty()
+        );
+        assert!(after_merge.speaker(s2).is_none());
+
+        edit.replay(&fx.lib, false).unwrap();
+        let _ = super::tests::run(&fx, &cache);
+        let after_undo = fx.lib.load_meeting(&out.meeting_id).unwrap();
+        assert!(after_undo.speaker(s1).unwrap().centroid.is_none());
+        assert!(
+            fx.lib
+                .load_voiceprints(&ana.person_id)
+                .unwrap()
+                .embeddings
+                .is_empty()
+        );
+
+        edit.replay(&fx.lib, true).unwrap();
+        let _ = super::tests::run(&fx, &cache);
+        let after_redo = fx.lib.load_meeting(&out.meeting_id).unwrap();
+        assert!(after_redo.speaker(s1).unwrap().centroid.is_none());
+        assert!(
+            fx.lib
+                .load_voiceprints(&ana.person_id)
+                .unwrap()
+                .embeddings
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn chained_merges_keep_pending_line_confirmations() {
+        use crate::import::{ImportOptions, import_file};
+        use broscribe_core::ops;
+        // Join from the left, or from the right when both earlier lines
+        // already carry the same explicit correction on different speakers.
+        for (first_join, drop_correction) in [(0, false), (1, false), (0, true)] {
+            let fx = Fixture::new();
+            let cache = fx._tmp.path().join("cache");
+            let model = fx.config.profile.speaker_embedding.clone();
+            let wav = fx.wav(
+                "chained.wav",
+                &[
+                    (Some(0), 4.0),
+                    (None, 1.0),
+                    (Some(1), 4.0),
+                    (None, 1.0),
+                    (Some(2), 4.0),
+                ],
+            );
+            let out = import_file(
+                &fx.env(),
+                &mut crate::testutil::models(),
+                &wav,
+                &ImportOptions::default(),
+            )
+            .unwrap();
+            let meeting = fx.lib.load_meeting(&out.meeting_id).unwrap();
+            let person = schema::Person::new(fx.lib.new_person_id(), "Synthetic Ana");
+            let lines: Vec<_> = meeting
+                .segments
+                .iter()
+                .map(ops::segment_fingerprint)
+                .collect();
+            assert_eq!(lines.len(), 3);
+            ops::with_index(&fx.lib, |tx, idx| {
+                tx.save_person(&person)?;
+                idx.upsert_person(tx, &person)?;
+                ops::set_utterance_people(
+                    tx,
+                    idx,
+                    &meeting.id,
+                    &lines[..=first_join],
+                    Some(person.id.as_str()),
+                    &model,
+                )?;
+                Ok(())
+            })
+            .unwrap();
+            let _ = super::tests::run(&fx, &cache);
+            let merge_next = |segment, keep| {
+                ops::with_index(&fx.lib, |tx, idx| {
+                    let current = tx.load_meeting(&meeting.id)?;
+                    let spec = ops::plan_line_merge(&current, &[segment], keep)?;
+                    ops::record_review_edit(tx, idx, &model, |tx, idx| {
+                        ops::merge_transcript_lines(
+                            tx,
+                            idx,
+                            &meeting.id,
+                            &spec,
+                            &model,
+                            &fx.config.live,
+                        )
+                    })
+                })
+                .unwrap()
+                .1
+                .unwrap()
+            };
+            let mut first = merge_next(first_join as u32, ops::MergeKeep::First);
+            let check = |count| {
+                let _ = super::tests::run(&fx, &cache);
+                let learned = fx.lib.load_voiceprints(&person.id).unwrap();
+                assert_eq!(learned.embeddings.len(), count);
+                for line in &lines[..count] {
+                    assert!(
+                        learned
+                            .embeddings
+                            .iter()
+                            .any(|vp| vp.source.line.as_ref() == Some(line))
+                    );
+                }
+            };
+            if drop_correction {
+                // B was learned between two edits. Redo its withdrawal both
+                // before and after the first merge's worker learns B again.
+                let mut replay = |second: &mut ops::ReviewEdit, remaining| {
+                    check(remaining);
+                    for finish_first in [false, true] {
+                        second.replay(&fx.lib, false).unwrap();
+                        first.replay(&fx.lib, false).unwrap();
+                        check(1);
+                        first.replay(&fx.lib, true).unwrap();
+                        if finish_first {
+                            check(2);
+                        }
+                        second.replay(&fx.lib, true).unwrap();
+                        check(remaining);
+                    }
+                };
+                check(2);
+                let mut second = merge_next(0, ops::MergeKeep::Second);
+                replay(&mut second, 0);
+                second.replay(&fx.lib, false).unwrap();
+                check(2);
+                let mut clear = ops::with_index(&fx.lib, |tx, idx| {
+                    ops::record_review_edit(tx, idx, &model, |tx, idx| {
+                        ops::set_utterance_people(tx, idx, &meeting.id, &lines[1..2], None, &model)
+                    })
+                })
+                .unwrap()
+                .1
+                .unwrap();
+                replay(&mut clear, 1);
+                // A separate decision in People must survive both the
+                // receipt and the worker scheduled by attribution replay.
+                clear.replay(&fx.lib, false).unwrap();
+                check(2);
+                let removed = fx
+                    .lib
+                    .load_voiceprints(&person.id)
+                    .unwrap()
+                    .embeddings
+                    .into_iter()
+                    .find(|p| p.source.line.as_ref() == Some(&lines[1]))
+                    .unwrap();
+                fx.lib
+                    .write(|tx| ops::remove_voice_sample(tx, &person.id, &removed.id))
+                    .unwrap();
+                clear.replay(&fx.lib, true).unwrap();
+                clear.replay(&fx.lib, false).unwrap();
+                check(1);
+                assert!(
+                    fx.lib
+                        .load_voiceprints(&person.id)
+                        .unwrap()
+                        .explicitly_removed(&removed)
+                );
+                continue;
+            }
+            let mut second = merge_next(0, ops::MergeKeep::First);
+            check(3);
+            second.replay(&fx.lib, false).unwrap();
+            check(2 + first_join);
+            second.replay(&fx.lib, true).unwrap();
+            check(3);
+        }
+    }
+
+    fn three_turns_with_confirmed_first() -> (Fixture, MeetingId, PersonId) {
+        confirmed_first_with_turns(&[1, 2, 3])
+    }
+
+    fn confirmed_first_with_turns(labels: &[u32]) -> (Fixture, MeetingId, PersonId) {
+        use crate::import::{ImportOptions, import_file};
+        use broscribe_core::ops;
+
+        let fx = Fixture::new();
+        let model = fx.config.profile.speaker_embedding.clone();
+        let tones: Vec<_> = labels
+            .iter()
+            .map(|&s| (Some(s as usize - 1), 3.0))
+            .collect();
+        let wav = fx.wav("redo-merge.wav", &tones);
+        let mut models = crate::testutil::models();
+        let out = import_file(&fx.env(), &mut models, &wav, &ImportOptions::default()).unwrap();
+        let s1 = SpeakerId::new(1).unwrap();
+        fx.lib
+            .write(|tx| {
+                let mut meeting = tx.load_meeting(&out.meeting_id)?;
+                let centroid = meeting.speaker(s1).unwrap().centroid.clone().unwrap();
+                set_test_turns(&mut meeting, labels);
+                meeting.speaker_mut(s1).unwrap().centroid = Some(centroid);
+                tx.save_meeting(&meeting)
+            })
+            .unwrap();
+        let person = ops::with_index(&fx.lib, |tx, idx| {
+            let samples = confirmation_samples(
+                tx.library(),
+                &fx.chain,
+                models.embedder.as_ref(),
+                &out.meeting_id,
+                s1,
+            )?;
+            ops::name_speaker(
+                tx,
+                idx,
+                &out.meeting_id,
+                s1,
+                "Synthetic Ana",
+                samples,
+                &model,
+            )
+        })
+        .unwrap()
+        .person_id;
+        (fx, out.meeting_id, person)
+    }
+
+    #[test]
+    fn replay_unconfirm_preserves_a_sample_removed_in_people() {
+        use broscribe_core::ops;
+        let (fx, id, person) = three_turns_with_confirmed_first();
+        let model = &fx.config.profile.speaker_embedding;
+        let original = fx.lib.load_voiceprints(&person).unwrap().embeddings[0].clone();
+        let kept = fx.lib.person_dir(&person).join("identity-checks.json");
+        let entry = format!("sample/{}/{model}", original.id);
+        fsutil::write_json_atomic(&kept, &serde_json::json!({entry: "kept"})).unwrap();
+        let mut edit = ops::with_index(&fx.lib, |tx, idx| {
+            ops::record_review_edit(tx, idx, model, |tx, idx| {
+                ops::unconfirm_speaker(
+                    tx,
+                    idx,
+                    &id,
+                    SpeakerId::new(1).unwrap(),
+                    Some(person.as_str()),
+                    model,
+                    None,
+                )
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap();
+        edit.replay(&fx.lib, false).unwrap();
+        assert!(kept.exists());
+        fx.lib
+            .write(|tx| ops::remove_voice_sample(tx, &person, &original.id))
+            .unwrap();
+        assert!(!kept.exists());
+        for redo in [true, false] {
+            edit.replay(&fx.lib, redo).unwrap();
+            let _ = super::tests::run(&fx, &fx._tmp.path().join("cache"));
+            let prints = fx.lib.load_voiceprints(&person).unwrap();
+            assert!(prints.explicitly_removed(&original));
+            assert!(prints.embeddings.is_empty());
+            assert!(!kept.exists());
+        }
+    }
+
+    #[test]
+    fn legacy_split_after_forget_cannot_renew_its_own_permission() {
+        use broscribe_core::{live_identity, ops};
+        let (fx, id, person) = three_turns_with_confirmed_first();
+        let first = SpeakerId::new(1).unwrap();
+        let model = &fx.config.profile.speaker_embedding;
+        let queue = Queue::open(fx.lib.root()).unwrap();
+        let job = ops::with_index(&fx.lib, |tx, idx| {
+            ops::forget_voice(tx, idx, person.as_str())?;
+            let mut meeting = tx.load_meeting(&id)?;
+            // Before the upgrade, Forget kept the name but wrote only the
+            // person tombstone. A subsequent split copied that very stamp.
+            meeting.speaker_forget_revisions.clear();
+            tx.save_meeting(&meeting)?;
+            let target = ops::SplitSpeakerTarget::Speaker { speaker_id: first };
+            let spec = ops::plan_line_split(&meeting, &[2], 2, target)?;
+            ops::split_transcript_line(tx, idx, &id, &spec, model)?;
+            let split = tx.load_meeting(&id)?;
+            let fence = live_identity::forget_fence(tx.library(), person.as_str())?;
+            assert_ne!(fence, live_identity::NEVER_FORGOTTEN);
+            assert!(split.speaker(first).unwrap().centroid.is_none());
+            let input = serde_json::json!({
+                "meeting_id": id, "model": model, "speaker_namespace": split.speaker_namespace,
+                "speakers": [first], "forget_fences": {"S1": [person, fence]},
+                "person_forget_fences": live_identity::forget_fences(tx.library())?,
+                "reconfirm_speakers": {"S1": [person, fence]},
+                "publication_revision": TranscriptRevision::capture(&split)?,
+            });
+            queue.enqueue(tx, CONFIRM_KIND, &format!("{id}/centroids/legacy"), input)
+        })
+        .unwrap();
+        let (_, events) = run_job(&fx, &job);
+        assert!(!events.iter().any(|e| e.event == WorkerEventKind::Progress));
+        let meeting = fx.lib.load_meeting(&id).unwrap();
+        assert!(meeting.speaker(first).unwrap().centroid.is_none());
+        assert!(meeting.pending_confirmations.is_empty());
+        assert!(
+            fx.lib
+                .load_voiceprints(&person)
+                .unwrap()
+                .embeddings
+                .is_empty()
+        );
+
+        // An already queued child with the same stamp cannot pass consent
+        // to the next merge either.
+        ops::with_index(&fx.lib, |tx, idx| {
+            let input = serde_json::json!({
+                "meeting_id": id, "model": model, "speaker_id": first, "person_id": person,
+                "forget_fence": live_identity::forget_fence(tx.library(), person.as_str())?,
+                "publication_revision": TranscriptRevision::capture(&meeting)?,
+            });
+            queue.enqueue(
+                tx,
+                CONFIRM_KIND,
+                &format!("{id}/reconfirm/legacy/S1"),
+                input,
+            )?;
+            let spec = ops::plan_line_merge(&meeting, &[0], ops::MergeKeep::First)?;
+            ops::merge_transcript_lines(tx, idx, &id, &spec, model, &fx.config.live)
+        })
+        .unwrap();
+        let _ = super::tests::run(&fx, &fx._tmp.path().join("cache"));
+        let merged = fx.lib.load_meeting(&id).unwrap();
+        assert!(merged.speaker(first).unwrap().centroid.is_none());
+        assert!(
+            fx.lib
+                .load_voiceprints(&person)
+                .unwrap()
+                .embeddings
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn legacy_split_line_after_forget_cannot_teach_a_voice_or_authorize_a_merge() {
+        use broscribe_core::{live_identity, ops};
+        let (fx, id, person) = three_turns_with_confirmed_first();
+        let model = &fx.config.profile.speaker_embedding;
+        let cache = fx._tmp.path().join("cache");
+        let job = ops::with_index(&fx.lib, |tx, idx| {
+            let fp = ops::segment_fingerprint(&tx.load_meeting(&id)?.segments[1]);
+            ops::set_utterance_people(tx, idx, &id, &[fp], Some(person.as_str()), model)?;
+            ops::forget_voice(tx, idx, person.as_str())?;
+            let mut spec = ops::plan_line_split(
+                &tx.load_meeting(&id)?,
+                &[1],
+                1,
+                ops::SplitSpeakerTarget::NewSpeaker,
+            )?;
+            spec.split_segment.as_mut().unwrap().split_at_s = Some(5.0);
+            ops::split_transcript_line(tx, idx, &id, &spec, model)?;
+            let split = tx.load_meeting(&id)?;
+            // Older versions queued the retained half with the latest forget
+            // stamp, even when nobody had confirmed the line again.
+            let line = &split.utterance_people[0];
+            let input = LineConfirmationInput {
+                meeting_id: id.clone(),
+                person_id: person.clone(),
+                model: model.clone(),
+                speaker_namespace: split.speaker_namespace.clone(),
+                forget_fence: live_identity::forget_fence(tx.library(), person.as_str())?,
+                track: line.track.clone(),
+                lines: vec![line.clone()],
+            };
+            assert!(!input.clean_ranges(&split, line).is_empty());
+            Queue::open(tx.root())?.enqueue_confirmation(
+                tx,
+                &format!("{id}/line/legacy"),
+                serde_json::json!(input),
+                &TranscriptRevision::capture(&split)?,
+            )
+        })
+        .unwrap();
+        correct_segment(&fx, &id, model, 1);
+        let (summary, events) = run_job(&fx, &job);
+        assert_eq!(summary.done, 1);
+        let samples = || fx.lib.load_voiceprints(&person).unwrap().embeddings;
+        assert!(samples().is_empty());
+        assert!(!events.iter().any(|e| e.event == WorkerEventKind::Progress));
+        ops::with_index(&fx.lib, |tx, idx| {
+            let spec = ops::plan_line_merge(&tx.load_meeting(&id)?, &[1], ops::MergeKeep::First)?;
+            ops::merge_transcript_lines(tx, idx, &id, &spec, model, &fx.config.live)
+        })
+        .unwrap();
+        let _ = super::tests::run(&fx, &cache);
+        assert!(samples().is_empty());
+    }
+
+    #[test]
+    fn legacy_centroid_without_promotion_time_keeps_the_centroid_and_requests_review() {
+        use broscribe_core::{live_identity, ops};
+        let (fx, id, person) = three_turns_with_confirmed_first();
+        let speaker = SpeakerId::new(2).unwrap();
+        let queue = Queue::open(fx.lib.root()).unwrap();
+        let job = fx.lib.write(|tx| {
+            let mut meeting = tx.load_meeting(&id)?;
+            set_test_turns(&mut meeting, &[1, 2, 2]);
+            mark_live_lines(&mut meeting, 1..3, &person);
+            ops::reconcile_live_speakers(tx.library(), &mut meeting, &fx.config.live)?;
+            assert!(meeting.speaker(speaker).unwrap().live_promotion.is_some());
+            tx.save_meeting(&meeting)?;
+            let input = serde_json::json!({
+                "meeting_id": id, "model": fx.config.profile.speaker_embedding,
+                "speaker_namespace": meeting.speaker_namespace, "speakers": [speaker],
+                "reconfirm_speakers": { (speaker.to_string()): [person, live_identity::NEVER_FORGOTTEN] },
+                "publication_revision": TranscriptRevision::capture(&meeting)?,
+            });
+            queue.enqueue(tx, CONFIRM_KIND, &format!("{id}/centroids/legacy"), input)
+        }).unwrap();
+        let before = fx.lib.load_voiceprints(&person).unwrap();
+        run_job(&fx, &job);
+        let job = queue.get(&job).unwrap();
+        assert_eq!(job.state, JobState::Failed);
+        assert!(!job.claimable_state());
+        let meeting = fx.lib.load_meeting(&id).unwrap();
+        assert!(meeting.speaker(speaker).unwrap().centroid.is_some());
+        assert!(meeting.pending_confirmations.is_empty());
+        assert_eq!(queue.list(CONFIRM_KIND).unwrap().len(), 1);
+        // Replay the same input after publication, as on a retry following
+        // failed indexing. No centroid needs extraction this time.
+        let retry = fx
+            .lib
+            .write(|tx| {
+                queue.enqueue(
+                    tx,
+                    CONFIRM_KIND,
+                    &format!("{id}/centroids/retry"),
+                    job.input,
+                )
+            })
+            .unwrap();
+        run_job(&fx, &retry);
+        let retry = queue.get(&retry).unwrap();
+        assert_eq!(retry.state, JobState::Failed);
+        assert!(!retry.claimable_state());
+        assert_eq!(fx.lib.load_voiceprints(&person).unwrap(), before);
+    }
+
+    #[test]
+    fn stale_legacy_centroid_request_surfaces_for_review_after_a_bookmark() {
+        let (fx, id, _) = three_turns_with_confirmed_first();
+        let speaker = SpeakerId::new(2).unwrap();
+        let queue = Queue::open(fx.lib.root()).unwrap();
+        let job = fx
+            .lib
+            .write(|tx| {
+                let mut meeting = tx.load_meeting(&id)?;
+                let input = serde_json::json!({
+                    "meeting_id": id,
+                    "model": fx.config.profile.speaker_embedding,
+                    "speaker_namespace": meeting.speaker_namespace,
+                    "speakers": [speaker],
+                    "publication_revision": TranscriptRevision::capture(&meeting)?,
+                });
+                let job =
+                    queue.enqueue(tx, CONFIRM_KIND, &format!("{id}/centroids/legacy"), input)?;
+                meeting.bookmarks.push(schema::Bookmark {
+                    at_s: 2.0,
+                    label: None,
+                });
+                tx.save_meeting(&meeting)?;
+                Ok(job)
+            })
+            .unwrap();
+        run_job(&fx, &job);
+        let job = queue.get(&job).unwrap();
+        assert_eq!(job.state, JobState::Failed);
+        assert!(!job.claimable_state());
+        assert!(
+            fx.lib
+                .load_meeting(&id)
+                .unwrap()
+                .speaker(speaker)
+                .unwrap()
+                .centroid
+                .is_none()
+        );
+    }
+
+    fn run_centroid_refresh(fx: &Fixture) {
+        let first = SpeakerId::new(1).unwrap();
+        let queue = Queue::open(fx.lib.root()).unwrap();
+        let parent = queue
+            .list(CONFIRM_KIND)
+            .unwrap()
+            .into_iter()
+            .find(|job| job.key.contains("/centroids/"))
+            .unwrap();
+        run_job(fx, &parent.id);
+        assert!(
+            queue
+                .list(CONFIRM_KIND)
+                .unwrap()
+                .iter()
+                .any(|job| job.input["speaker_id"] == first.to_string()
+                    && job.state == JobState::Queued)
+        );
+    }
+
+    fn merge_profiles(
+        fx: &Fixture,
+        keep: &PersonId,
+        source: &PersonId,
+    ) -> broscribe_core::ops::ReviewEdit {
+        use broscribe_core::ops;
+        let model = &fx.config.profile.speaker_embedding;
+        let pair = ops::PersonPair::new(keep.clone(), source.clone());
+        let request = ops::MergePeople {
+            revision: ops::preview_person_merge(&fx.lib, &pair, model)
+                .unwrap()
+                .revision,
+            keep: keep.clone(),
+            source: source.clone(),
+        };
+        ops::with_index(&fx.lib, |tx, idx| {
+            ops::record_review_edit(tx, idx, model, |tx, idx| {
+                ops::merge_people(tx, idx, &request, model, None)
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap()
+    }
+
+    fn forgotten_profiles(legacy: bool) -> (Fixture, MeetingId, PersonId, PersonId) {
+        use broscribe_core::ops;
+        let (fx, id, source) = three_turns_with_confirmed_first();
+        let keep = ops::with_index(&fx.lib, |tx, idx| {
+            ops::forget_voice(tx, idx, source.as_str())?;
+            if legacy {
+                // Older libraries stored the decision only on the source profile.
+                let mut meeting = tx.load_meeting(&id)?;
+                meeting.speaker_forget_revisions.clear();
+                tx.save_meeting(&meeting)?;
+            }
+            ops::add_person(
+                tx,
+                idx,
+                &ops::NewPersonSpec {
+                    name: "Synthetic Bo".into(),
+                    emails: vec![],
+                    notes: String::new(),
+                },
+            )
+        })
+        .unwrap()
+        .id;
+        (fx, id, source, keep)
+    }
+
+    #[test]
+    fn undo_profile_merge_cannot_leave_later_confirmation_on_the_survivor() {
+        use broscribe_core::ops;
+        let (fx, id, source) = three_turns_with_confirmed_first();
+        let model = &fx.config.profile.speaker_embedding;
+        let speaker = SpeakerId::new(2).unwrap();
+        let keep = ops::with_index(&fx.lib, |tx, idx| {
+            ops::name_speaker(tx, idx, &id, speaker, source.as_str(), vec![], model)?;
+            ops::name_speaker(
+                tx,
+                idx,
+                &id,
+                SpeakerId::new(3).unwrap(),
+                "Synthetic Bo",
+                vec![],
+                model,
+            )
+        })
+        .unwrap()
+        .person_id;
+        let mut merge = merge_profiles(&fx, &keep, &source);
+        // No centroid and no prior Forget. The worker alone supplies the
+        // samples and a repeat in the session must still be reversible.
+        let original = fx.lib.load_voiceprints(&keep).unwrap();
+        let mut renewal = confirm_in_session(&fx, &id, speaker, &keep);
+        let _ = super::tests::run(&fx, &fx._tmp.path().join("cache"));
+        assert_ne!(fx.lib.load_voiceprints(&keep).unwrap(), original);
+        renewal.replay(&fx.lib, false).unwrap();
+        assert_eq!(fx.lib.load_voiceprints(&keep).unwrap(), original);
+        let samples = confirmation_samples(
+            &fx.lib,
+            &fx.chain,
+            crate::testutil::models().embedder.as_ref(),
+            &id,
+            speaker,
+        )
+        .unwrap();
+        ops::with_index(&fx.lib, |tx, idx| {
+            ops::name_speaker(tx, idx, &id, speaker, keep.as_str(), samples, model)
+        })
+        .unwrap();
+        let before = fx.lib.load_voiceprints(&keep).unwrap();
+        assert!(
+            before
+                .embeddings
+                .iter()
+                .any(|vp| vp.source.speaker_id == Some(speaker))
+        );
+        assert_eq!(
+            merge.clone().replay(&fx.lib, false).unwrap_err().code(),
+            "identity_edit_changed"
+        );
+        // A later line correction can contradict the sample without
+        // removing it from the survivor or changing its speaker.
+        ops::with_index(&fx.lib, |tx, idx| {
+            let fp = ops::segment_fingerprint(&tx.load_meeting(&id)?.segments[1]);
+            ops::set_utterance_people(tx, idx, &id, &[fp], Some("Synthetic Kit"), model)
+        })
+        .unwrap();
+        assert_eq!(fx.lib.load_voiceprints(&keep).unwrap(), before);
+        let corrected = fx.lib.load_meeting(&id).unwrap();
+        assert_eq!(
+            merge.replay(&fx.lib, false).unwrap_err().code(),
+            "identity_edit_changed"
+        );
+        assert_eq!(fx.lib.load_meeting(&id).unwrap(), corrected);
+        assert_eq!(fx.lib.load_voiceprints(&keep).unwrap(), before);
+    }
+
+    fn confirm_in_session(
+        fx: &Fixture,
+        id: &MeetingId,
+        speaker: SpeakerId,
+        person: &PersonId,
+    ) -> broscribe_core::ops::ReviewEdit {
+        use broscribe_core::ops;
+        let model = &fx.config.profile.speaker_embedding;
+        ops::with_index(&fx.lib, |tx, idx| {
+            ops::record_review_edit(tx, idx, model, |tx, idx| {
+                ops::name_speaker(tx, idx, id, speaker, person.as_str(), vec![], model)?;
+                let input = ConfirmInput {
+                    meeting_id: id.clone(),
+                    speaker_id: speaker,
+                    person_id: person.clone(),
+                    model: model.clone(),
+                };
+                let revision = TranscriptRevision::capture(&tx.load_meeting(id)?)?;
+                Queue::open(tx.root())?.enqueue_confirmation(
+                    tx,
+                    &input.key(),
+                    input.to_json(),
+                    &revision,
+                )
+            })
+        })
+        .unwrap()
+        .1
+        .expect("a new learning decision needs its own Undo")
+    }
+
+    #[test]
+    fn undo_repeated_confirmation_resumes_the_first_renewal_after_forget() {
+        use broscribe_core::ops;
+        for forget_again in [false, true] {
+            let (fx, id, person) = three_turns_with_confirmed_first();
+            let speaker = SpeakerId::new(1).unwrap();
+            let model = &fx.config.profile.speaker_embedding;
+            let forget = || {
+                ops::with_index(&fx.lib, |tx, idx| {
+                    ops::forget_voice(tx, idx, person.as_str())
+                })
+                .unwrap();
+            };
+            let drain = || {
+                let _ = super::tests::run(&fx, &fx._tmp.path().join("cache"));
+                fx.lib.load_voiceprints(&person).unwrap().embeddings.len()
+            };
+            forget();
+            let mut first = confirm_in_session(&fx, &id, speaker, &person);
+            let pending = || {
+                Queue::open(fx.lib.root())
+                    .unwrap()
+                    .list(CONFIRM_KIND)
+                    .unwrap()
+                    .into_iter()
+                    .filter(Job::claimable_state)
+                    .map(|job| (job.key, job.input))
+                    .collect::<Vec<_>>()
+            };
+            let original = pending();
+            assert_eq!(original.len(), 1);
+            let mut repeat = confirm_in_session(&fx, &id, speaker, &person);
+            assert_eq!(drain(), 1);
+            repeat.replay(&fx.lib, false).unwrap();
+            let meeting = fx.lib.load_meeting(&id).unwrap();
+            let sp = meeting.speaker(speaker).unwrap();
+            assert!(sp.centroid.is_none());
+            assert!(
+                fx.lib
+                    .load_voiceprints(&person)
+                    .unwrap()
+                    .embeddings
+                    .is_empty()
+            );
+            assert!(!ops::speaker_voice_is_forgotten(&fx.lib, &meeting, sp, model).unwrap());
+            assert_eq!(pending(), original);
+            if forget_again {
+                forget();
+                assert_eq!(drain(), 0);
+                assert_eq!(
+                    repeat.replay(&fx.lib, true).unwrap_err().code(),
+                    "identity_edit_changed"
+                );
+            } else {
+                first.replay(&fx.lib, false).unwrap();
+                assert_eq!(drain(), 0);
+                first.replay(&fx.lib, true).unwrap();
+                assert_eq!(drain(), 1);
+                repeat.replay(&fx.lib, true).unwrap();
+                repeat.replay(&fx.lib, false).unwrap();
+                assert!(pending().is_empty());
+                assert_eq!(drain(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn undo_rename_resumes_the_previous_persons_pending_confirmation() {
+        check_displaced_name(false);
+    }
+
+    #[test]
+    fn undo_unconfirm_resumes_the_previous_persons_pending_confirmation() {
+        check_displaced_name(true);
+    }
+
+    fn check_displaced_name(unconfirm: bool) {
+        use broscribe_core::ops;
+        let (fx, id, first) = three_turns_with_confirmed_first();
+        let speaker = SpeakerId::new(1).unwrap();
+        let other = schema::Person::new(fx.lib.new_person_id(), "Synthetic Kit");
+        ops::with_index(&fx.lib, |tx, idx| {
+            tx.save_person(&other)?;
+            ops::forget_voice(tx, idx, first.as_str())
+        })
+        .unwrap();
+        let _first = confirm_in_session(&fx, &id, speaker, &first);
+        let mut edit = if unconfirm {
+            let model = &fx.config.profile.speaker_embedding;
+            ops::with_index(&fx.lib, |tx, idx| {
+                ops::record_review_edit(tx, idx, model, |tx, idx| {
+                    ops::unconfirm_speaker(tx, idx, &id, speaker, Some(first.as_str()), model, None)
+                })
+            })
+            .unwrap()
+            .1
+            .unwrap()
+        } else {
+            confirm_in_session(&fx, &id, speaker, &other.id)
+        };
+        let drain = || {
+            let _ = super::tests::run(&fx, &fx._tmp.path().join("cache"));
+            [&first, &other.id].map(|p| fx.lib.load_voiceprints(p).unwrap().embeddings.len())
+        };
+        let after = if unconfirm { [0, 0] } else { [0, 1] };
+        assert_eq!(drain(), after);
+        for redo in [false, true, false] {
+            edit.replay(&fx.lib, redo).unwrap();
+            assert_eq!(drain(), if redo { after } else { [1, 0] });
+        }
+    }
+
+    #[test]
+    fn undo_repeat_excludes_a_removed_part_of_a_model_split_turn() {
+        check_repeated_confirmation(1, true);
+    }
+
+    #[test]
+    fn undo_repeated_confirmation_restores_the_first_pending_centroid() {
+        check_repeated_confirmation(0, false);
+    }
+
+    #[test]
+    fn undo_repeated_confirmation_respects_turns_removed_in_people() {
+        check_repeated_confirmation(1, false);
+        check_repeated_confirmation(2, false);
+    }
+
+    // Keep the worker path intact, including its limit on the size of
+    // individual embeddings. Only the time scale differs from a long turn.
+    struct SixSecondModel;
+
+    impl ModelProvider for SixSecondModel {
+        fn load(&self, profile: &broscribe_core::config::Profile) -> Result<ModelSet> {
+            FakeModelProvider::default().load(profile)
+        }
+        fn load_vad(&self, model: &str) -> Result<Box<dyn broscribe_models::Vad + Send>> {
+            FakeModelProvider::default().load_vad(model)
+        }
+        fn load_asr(&self, model: &str) -> Result<Box<dyn broscribe_models::Asr + Send>> {
+            FakeModelProvider::default().load_asr(model)
+        }
+        fn load_embedder(
+            &self,
+            model: &str,
+        ) -> Result<Box<dyn broscribe_models::SpeakerEmbedder + Send>> {
+            let mut embedder = broscribe_models::fakes::ToneEmbedder::new(model, 16);
+            embedder.max_samples = Some(6 * 16_000);
+            Ok(Box::new(embedder))
+        }
+    }
+
+    fn two_sample_speaker(model_split: bool) -> (Fixture, MeetingId, PersonId) {
+        let (fx, id, person) = three_turns_with_confirmed_first();
+        let first = SpeakerId::new(1).unwrap();
+        fx.lib
+            .write(|tx| {
+                let mut meeting = tx.load_meeting(&id)?;
+                let mut centroid = meeting.speaker(first).unwrap().centroid.clone().unwrap();
+                if model_split {
+                    // One run split at 4.5s, inside the second diarization interval.
+                    set_test_turns(&mut meeting, &[1, 1, 1]);
+                    centroid.ranges = vec![[0.0, 3.0], [3.5, 9.0]];
+                } else {
+                    set_test_turns(&mut meeting, &[1, 2, 1]);
+                    centroid.ranges = vec![[0.0, 2.9], [6.1, 9.0]];
+                }
+                meeting.speaker_mut(first).unwrap().centroid = Some(centroid);
+                tx.save_meeting(&meeting)?;
+                tx.save_voiceprints(&Voiceprints::empty(person.clone()))
+            })
+            .unwrap();
+        (fx, id, person)
+    }
+
+    #[test]
+    fn legacy_removal_releases_only_explicitly_confirmed_track_and_range() {
+        check_legacy_track_removal(false);
+    }
+
+    #[test]
+    fn profile_merge_keeps_its_own_track_under_a_legacy_removal() {
+        check_legacy_track_removal(true);
+    }
+
+    fn check_legacy_track_removal(merge: bool) {
+        use broscribe_core::ops;
+        let (fx, id, person) = three_turns_with_confirmed_first();
+        let a = SpeakerId::new(1).unwrap();
+        let b = SpeakerId::new(2).unwrap();
+        let mut meeting = fx.lib.load_meeting(&id).unwrap();
+        meeting.tracks = ["t0", "t1"]
+            .map(|id| schema::Track {
+                id: id.into(),
+                role: schema::TrackRole::Participant,
+            })
+            .into();
+        meeting.speaker_mut(b).unwrap().track = "t1".into();
+        meeting.segments[1].track = "t1".into();
+        let original = fx.lib.load_voiceprints(&person).unwrap().embeddings[0].clone();
+        let source = schema::Person::new(fx.lib.new_person_id(), "Synthetic Robin");
+        let owner = if merge { &source.id } else { &person };
+        // This older sample predates reanalysis. Its speaker number no
+        // longer proves which of the simultaneous tracks it came from.
+        let mut old = original.clone();
+        old.source.speaker_track = None;
+        old.source.speaker_namespace = "previous".into();
+        // Exercise both a partial renewal and a whole-track exception
+        // that must survive a save and reload with an empty range list.
+        let end = if merge { 3. } else { 5. };
+        old.source.end = end;
+        old.source.ranges = vec![[0., end as f32]];
+        old.id = old
+            .source
+            .id_for(owner, &old.model, VoiceprintOrigin::of_meeting(&meeting));
+        fx.lib
+            .write(|tx| {
+                tx.save_meeting(&meeting)?;
+                if merge {
+                    tx.save_person(&source)?;
+                }
+                let mut prints = Voiceprints::empty(owner.clone());
+                prints.upsert(vec![old.clone()]);
+                tx.save_voiceprints(&prints)?;
+                ops::remove_voice_sample(tx, owner, &old.id)?;
+                Ok(())
+            })
+            .unwrap();
+        let mut removed = fx.lib.load_voiceprints(owner).unwrap();
+        assert_eq!(removed.removed_speaker_ranges(&meeting, a), [(0., end)]);
+        assert_eq!(removed.removed_speaker_ranges(&meeting, b), [(0., end)]);
+        assert!(!removed.renew_confirmation(&original, |_, _| false));
+        let mut edit = if merge {
+            merge_profiles(&fx, &person, owner)
+        } else {
+            let edit = confirm_in_session(&fx, &id, a, &person);
+            super::tests::run(&fx, &fx._tmp.path().join("cache"));
+            edit
+        };
+        let check = || {
+            let prints = fx.lib.load_voiceprints(&person).unwrap();
+            assert!(prints.embeddings.iter().any(|e| e.id == original.id));
+            assert!(!prints.explicitly_removed(&original));
+            let remaining = prints.removed_speaker_ranges(&meeting, a);
+            if merge {
+                assert!(remaining.is_empty());
+            } else {
+                assert_eq!(remaining, [(3., end)]);
+            }
+            assert_eq!(prints.removed_speaker_ranges(&meeting, b), [(0., end)]);
+        };
+        check();
+        edit.replay(&fx.lib, false).unwrap();
+        let undone = fx.lib.load_voiceprints(owner).unwrap();
+        assert_eq!(undone.removed_speaker_ranges(&meeting, a), [(0., end)]);
+        assert_eq!(undone.removed_speaker_ranges(&meeting, b), [(0., end)]);
+        edit.replay(&fx.lib, true).unwrap();
+        check();
+    }
+
+    #[test]
+    fn speaker_removals_follow_the_recording_track_across_overlapping_turns() {
+        let (fx, id, person) = three_turns_with_confirmed_first();
+        let mut meeting = fx.lib.load_meeting(&id).unwrap();
+        let a = SpeakerId::new(1).unwrap();
+        let b = SpeakerId::new(2).unwrap();
+        meeting.speaker_mut(b).unwrap().track = "t1".into();
+        let sample = |speaker, start, end| {
+            sample_voiceprint(
+                &person,
+                &fx.config.profile.speaker_embedding,
+                &meeting,
+                speaker,
+                &meeting.speaker_namespace,
+                &ConfirmationSample {
+                    start,
+                    end,
+                    vector: vec![0., 1.],
+                    namespace: None,
+                },
+                VoiceprintKind::Confirmation,
+            )
+        };
+        let original = sample(a, 0., 4.);
+        assert_ne!(original.id, sample(b, 0., 4.).id);
+        let mut prints = Voiceprints::empty(person.clone());
+        prints.upsert(vec![original.clone()]);
+        fx.lib
+            .write(|tx| {
+                tx.save_voiceprints(&prints)?;
+                broscribe_core::ops::remove_voice_sample(tx, &person, &original.id)?;
+                Ok(())
+            })
+            .unwrap();
+        let mut prints = fx.lib.load_voiceprints(&person).unwrap();
+        assert_eq!(prints.removed_speaker_ranges(&meeting, a), [(0., 4.)]);
+        assert!(prints.removed_speaker_ranges(&meeting, b).is_empty());
+        assert!(prints.renew_confirmation(&sample(b, 1., 5.), |_, _| true));
+        assert_eq!(prints.removed_speaker_ranges(&meeting, a), [(0., 4.)]);
+        assert!(!prints.renew_confirmation(&sample(a, 1., 5.), |_, _| false));
+        assert!(prints.renew_confirmation(&sample(a, 1., 5.), |_, _| true));
+        assert_eq!(prints.removed_speaker_ranges(&meeting, a), [(0., 1.)]);
+    }
+
+    #[test]
+    fn removing_a_pending_centroid_blocks_its_queued_turns_until_confirmed_again() {
+        for split in [false, true] {
+            let (fx, id, person) = two_sample_speaker(split);
+            let speaker = SpeakerId::new(1).unwrap();
+            let drain =
+                || work_queue(&fx.env(), &SixSecondModel, &options(&fx), &mut |_| {}).unwrap();
+            let prints = || fx.lib.load_voiceprints(&person).unwrap();
+            let _first = confirm_in_session(&fx, &id, speaker, &person);
+            let fallback = prints().embeddings.remove(0);
+            fx.lib
+                .write(|tx| broscribe_core::ops::remove_voice_sample(tx, &person, &fallback.id))
+                .unwrap();
+            let removed = prints();
+            assert!(removed.embeddings.is_empty());
+            drain();
+            assert_eq!(prints(), removed);
+            let mut renewal = confirm_in_session(&fx, &id, speaker, &person);
+            drain();
+            assert_eq!(prints().embeddings.len(), 2);
+            renewal.replay(&fx.lib, false).unwrap();
+            assert!(prints().explicitly_removed(&fallback));
+            assert!(prints().embeddings.is_empty());
+
+            // Direct naming supplies the extracted turns in the same write.
+            let model = &fx.config.profile.speaker_embedding;
+            let embedder = SixSecondModel.load_embedder(model).unwrap();
+            let turns =
+                confirmation_samples(&fx.lib, &fx.chain, embedder.as_ref(), &id, speaker).unwrap();
+            broscribe_core::ops::with_index(&fx.lib, |tx, idx| {
+                broscribe_core::ops::name_speaker(
+                    tx,
+                    idx,
+                    &id,
+                    speaker,
+                    person.as_str(),
+                    turns,
+                    model,
+                )
+            })
+            .unwrap();
+            assert_eq!(prints().embeddings.len(), 2);
+            assert!(prints().removed_confirmations.is_empty());
+        }
+    }
+
+    fn remove_in_session(
+        fx: &Fixture,
+        person: &PersonId,
+        sample: &str,
+    ) -> broscribe_core::ops::ReviewEdit {
+        use broscribe_core::ops;
+        let model = &fx.config.profile.speaker_embedding;
+        ops::with_index(&fx.lib, |tx, idx| {
+            ops::record_review_edit(tx, idx, model, |tx, _| {
+                ops::remove_voice_sample(tx, person, sample)
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap()
+    }
+
+    #[test]
+    fn undo_centroid_removal_refuses_a_later_turn_removal_and_keeps_its_review_cleared() {
+        use broscribe_core::ops;
+        let (fx, id, person) = two_sample_speaker(true);
+        let speaker = SpeakerId::new(1).unwrap();
+        let model = &fx.config.profile.speaker_embedding;
+        let prints = || fx.lib.load_voiceprints(&person).unwrap();
+        let _first = confirm_in_session(&fx, &id, speaker, &person);
+        let fallback = prints().embeddings.remove(0);
+        let kept = fx.lib.person_dir(&person).join("identity-checks.json");
+        let entry = format!("sample/{}/{model}", fallback.id);
+        fsutil::write_json_atomic(&kept, &serde_json::json!({entry: "kept"})).unwrap();
+        let mut removal = remove_in_session(&fx, &person, &fallback.id);
+        assert!(!kept.exists());
+        removal.replay(&fx.lib, false).unwrap();
+        assert!(kept.exists());
+        removal.replay(&fx.lib, true).unwrap();
+        let mut other = confirm_in_session(&fx, &id, speaker, &person);
+        work_queue(&fx.env(), &SixSecondModel, &options(&fx), &mut |_| {}).unwrap();
+        let learned = prints();
+        assert_eq!(learned.embeddings.len(), 2);
+        fx.lib
+            .write(|tx| ops::remove_voice_sample(tx, &person, &learned.embeddings[0].id))
+            .unwrap();
+        other.replay(&fx.lib, false).unwrap();
+        let before = prints();
+        assert_eq!(before.removed_confirmations.len(), 2);
+        assert_eq!(
+            removal.replay(&fx.lib, false).unwrap_err().code(),
+            "identity_edit_changed"
+        );
+        assert_eq!(prints(), before);
+        assert!(!kept.exists());
+        let _fresh = confirm_in_session(&fx, &id, speaker, &person);
+        work_queue(&fx.env(), &SixSecondModel, &options(&fx), &mut |_| {}).unwrap();
+        assert_eq!(prints().embeddings.len(), 2);
+        assert!(prints().removed_confirmations.is_empty());
+    }
+
+    #[test]
+    fn redo_removal_refuses_turns_learned_while_the_centroid_was_restored() {
+        let (fx, id, person) = two_sample_speaker(false);
+        let _name = confirm_in_session(&fx, &id, SpeakerId::new(1).unwrap(), &person);
+        let prints = || fx.lib.load_voiceprints(&person).unwrap();
+        let fallback = prints().embeddings.remove(0);
+        let mut removal = remove_in_session(&fx, &person, &fallback.id);
+        removal.replay(&fx.lib, false).unwrap();
+        let _ = super::tests::run(&fx, &fx._tmp.path().join("cache"));
+        let learned = prints();
+        assert_eq!(learned.embeddings.len(), 2);
+        assert!(!learned.embeddings.contains(&fallback));
+        assert_eq!(
+            removal.replay(&fx.lib, true).unwrap_err().code(),
+            "identity_edit_changed"
+        );
+        assert_eq!(prints(), learned);
+    }
+
+    #[test]
+    fn profile_merge_keeps_the_uncovered_part_of_a_speaker_removal() {
+        use broscribe_core::ops;
+        let (fx, id, source) = two_sample_speaker(true);
+        let model = &fx.config.profile.speaker_embedding;
+        let drain = || super::tests::run(&fx, &fx._tmp.path().join("cache"));
+        let _name = confirm_in_session(&fx, &id, SpeakerId::new(1).unwrap(), &source);
+        drain();
+        let sample = fx
+            .lib
+            .load_voiceprints(&source)
+            .unwrap()
+            .embeddings
+            .remove(0);
+        assert_eq!((sample.source.start, sample.source.end), (0., 9.));
+        let right = ops::with_index(&fx.lib, |tx, idx| {
+            ops::remove_voice_sample(tx, &source, &sample.id)?;
+            let spec = ops::plan_line_split(
+                &tx.load_meeting(&id)?,
+                &[0, 1, 2],
+                3,
+                ops::SplitSpeakerTarget::NewSpeaker,
+            )?;
+            ops::split_transcript_line(tx, idx, &id, &spec, model)
+        })
+        .unwrap()
+        .new_speaker;
+        let keep = schema::Person::new(fx.lib.new_person_id(), "Synthetic Kit");
+        fx.lib.write(|tx| tx.save_person(&keep)).unwrap();
+        let _right = confirm_in_session(&fx, &id, right, &keep.id);
+        drain();
+        let prints = || fx.lib.load_voiceprints(&keep.id).unwrap();
+        let right_only = prints().embeddings;
+        assert_eq!(right_only.len(), 1);
+        assert_eq!(
+            (right_only[0].source.start, right_only[0].source.end),
+            (3., 9.)
+        );
+        let mut merge = merge_profiles(&fx, &keep.id, &source);
+        merge.replay(&fx.lib, false).unwrap();
+        merge.replay(&fx.lib, true).unwrap();
+        let mut renewal = confirm_in_session(&fx, &id, SpeakerId::new(1).unwrap(), &keep.id);
+        drain();
+        assert!(prints().removed_confirmations.is_empty());
+        assert_eq!(prints().embeddings.len(), 2);
+        renewal.replay(&fx.lib, false).unwrap();
+        ops::with_index(&fx.lib, |tx, idx| {
+            let spec = ops::plan_line_merge(&tx.load_meeting(&id)?, &[0], ops::MergeKeep::Second)?;
+            ops::merge_transcript_lines(tx, idx, &id, &spec, model, &fx.config.live)
+        })
+        .unwrap();
+        drain();
+        assert_eq!(prints().embeddings, right_only);
+        assert_eq!(
+            prints().removed_speaker_ranges(
+                &fx.lib.load_meeting(&id).unwrap(),
+                SpeakerId::new(1).unwrap()
+            ),
+            [(0., 3.)]
+        );
+    }
+
+    #[test]
+    fn profile_merge_respects_removals_inside_a_pending_centroid() {
+        use broscribe_core::ops;
+        for split in [false, true] {
+            let (fx, id, source) = two_sample_speaker(split);
+            let speaker = SpeakerId::new(1).unwrap();
+            let keep = schema::Person::new(fx.lib.new_person_id(), "Synthetic Kit");
+            fx.lib.write(|tx| tx.save_person(&keep)).unwrap();
+            let _pending = confirm_in_session(&fx, &id, speaker, &source);
+            let mut merge = merge_profiles(&fx, &keep.id, &source);
+            merge.replay(&fx.lib, false).unwrap();
+            let mut other = confirm_in_session(&fx, &id, speaker, &keep.id);
+            work_queue(&fx.env(), &SixSecondModel, &options(&fx), &mut |_| {}).unwrap();
+            let prints = || fx.lib.load_voiceprints(&keep.id).unwrap();
+            let learned = prints();
+            assert_eq!(learned.embeddings.len(), 2);
+            for turn in learned.embeddings.iter().take(if split { 1 } else { 2 }) {
+                fx.lib
+                    .write(|tx| ops::remove_voice_sample(tx, &keep.id, &turn.id))
+                    .unwrap();
+            }
+            other.replay(&fx.lib, false).unwrap();
+            let removed = prints();
+            assert!(removed.embeddings.is_empty());
+            let original = fx.lib.load_voiceprints(&source).unwrap();
+            assert_eq!(original.embeddings.len(), 1);
+            assert_eq!(
+                merge.replay(&fx.lib, true).unwrap_err().code(),
+                "identity_edit_changed"
+            );
+            assert_eq!(prints(), removed);
+            assert_eq!(fx.lib.load_voiceprints(&source).unwrap(), original);
+            let _fresh = merge_profiles(&fx, &keep.id, &source);
+            assert_eq!(prints(), removed);
+        }
+    }
+
+    fn switch_voice_model(fx: &mut Fixture, model: &str) {
+        fx.config.profile.speaker_embedding = model.into();
+        fx.config.save(fx._tmp.path()).unwrap();
+        let next = broscribe_models::fakes::ToneEmbedder::new(model, 16);
+        crate::reembed::reembed(&fx.lib, &fx.chain, &next).unwrap();
+    }
+
+    #[test]
+    fn undo_repeated_line_after_model_switch_respects_the_original_grant() {
+        use broscribe_core::ops;
+        for forget in [true, false] {
+            let (mut fx, id, _) = confirmed_first_with_turns(&[1, 2, 1]);
+            let original = fx.config.profile.speaker_embedding.clone();
+            let next = "wespeaker-resnet34-lm";
+            let drain = |fx: &Fixture| super::tests::run(fx, &fx._tmp.path().join("cache"));
+            let line = ops::segment_fingerprint(&fx.lib.load_meeting(&id).unwrap().segments[1]);
+            let lines = std::slice::from_ref(&line);
+            let person = ops::with_index(&fx.lib, |tx, idx| {
+                ops::set_utterance_people(tx, idx, &id, lines, Some("Synthetic Bo"), &original)
+            })
+            .unwrap()
+            .utterance_people[0]
+                .person_id
+                .clone();
+            drain(&fx);
+            assert_eq!(
+                fx.lib.load_voiceprints(&person).unwrap().embeddings.len(),
+                1
+            );
+            if forget {
+                ops::with_index(&fx.lib, |tx, idx| {
+                    ops::forget_voice(tx, idx, person.as_str())
+                })
+                .unwrap();
+            }
+            let mut renewal = ops::with_index(&fx.lib, |tx, idx| {
+                ops::record_review_edit(tx, idx, &original, |tx, idx| {
+                    ops::set_utterance_people(tx, idx, &id, lines, Some(person.as_str()), &original)
+                })
+            })
+            .unwrap()
+            .1
+            .unwrap();
+            drain(&fx);
+            switch_voice_model(&mut fx, next);
+            let prints = || fx.lib.load_voiceprints(&person).unwrap().embeddings;
+            let copies = prints();
+            assert_eq!(copies.len(), 2);
+            assert!(copies.iter().any(|vp| vp.model == next));
+            for redo in [false, true, false] {
+                renewal.replay(&fx.lib, redo).unwrap();
+                drain(&fx);
+                if forget && !redo {
+                    assert!(prints().is_empty());
+                } else {
+                    assert_eq!(prints(), copies);
+                }
+            }
+            ops::with_index(&fx.lib, |tx, idx| {
+                let spec =
+                    ops::plan_line_merge(&tx.load_meeting(&id)?, &[1], ops::MergeKeep::First)?;
+                ops::merge_transcript_lines(tx, idx, &id, &spec, next, &fx.config.live)
+            })
+            .unwrap();
+            drain(&fx);
+            assert_eq!(prints().iter().any(|p| p.source.start == 6.), !forget);
+        }
+    }
+
+    fn removed_in_second_model() -> (Fixture, MeetingId, PersonId) {
+        let (mut fx, id, person) = two_sample_speaker(false);
+        let original = fx.config.profile.speaker_embedding.clone();
+        let _name = confirm_in_session(&fx, &id, SpeakerId::new(1).unwrap(), &person);
+        let _ = super::tests::run(&fx, &fx._tmp.path().join("cache"));
+        let second = "wespeaker-resnet34-lm";
+        switch_voice_model(&mut fx, second);
+        let prints = fx.lib.load_voiceprints(&person).unwrap();
+        let removed = prints
+            .embeddings
+            .iter()
+            .find(|p| p.model == second && p.source.start == 0.)
+            .unwrap();
+        fx.lib
+            .write(|tx| broscribe_core::ops::remove_voice_sample(tx, &person, &removed.id))
+            .unwrap();
+        switch_voice_model(&mut fx, &original);
+        let prints = fx.lib.load_voiceprints(&person).unwrap();
+        assert_eq!(prints.removed_confirmations.len(), 1);
+        assert!(
+            prints
+                .embeddings
+                .iter()
+                .any(|p| p.model == original && prints.explicitly_removed(p))
+        );
+        (fx, id, person)
+    }
+
+    #[test]
+    fn undo_second_model_copy_removal_restores_only_that_copy() {
+        let (mut fx, _, person) = removed_in_second_model();
+        let prints = || fx.lib.load_voiceprints(&person).unwrap();
+        let before = prints();
+        let copy = before
+            .embeddings
+            .iter()
+            .find(|p| before.explicitly_removed(p))
+            .unwrap();
+        let mut removal = remove_in_session(&fx, &person, &copy.id);
+        let after = prints();
+        assert!(!after.embeddings.contains(copy));
+        for redo in [false, true, false] {
+            removal.replay(&fx.lib, redo).unwrap();
+            let current = prints();
+            let expected = if redo { &after } else { &before };
+            assert_eq!(current.embeddings, expected.embeddings);
+            assert!(current.explicitly_removed(copy));
+        }
+        switch_voice_model(&mut fx, "wespeaker-resnet34-lm");
+        assert_eq!(
+            fx.lib.load_voiceprints(&person).unwrap().embeddings,
+            before.embeddings
+        );
+        // A new decision for the same turn still invalidates the old edit.
+        let _later = remove_in_session(&fx, &person, &copy.id);
+        let latest = fx.lib.load_voiceprints(&person).unwrap();
+        assert_eq!(
+            removal.replay(&fx.lib, true).unwrap_err().code(),
+            "identity_edit_changed"
+        );
+        assert_eq!(fx.lib.load_voiceprints(&person).unwrap(), latest);
+    }
+
+    #[test]
+    fn undo_renewal_restores_removal_even_when_the_turn_already_exists() {
+        let (mut fx, id, person) = removed_in_second_model();
+        // Renewing an existing turn needs no free slot in the active model.
+        let model = &fx.config.profile.speaker_embedding;
+        let mut before = fx.lib.load_voiceprints(&person).unwrap();
+        let count = before
+            .embeddings
+            .iter()
+            .filter(|p| p.model == *model)
+            .count();
+        let full = full_voice_profile(&person, model, crate::testutil::models().embedder.dim());
+        before
+            .embeddings
+            .extend(full.embeddings.into_iter().skip(count));
+        fx.lib.write(|tx| tx.save_voiceprints(&before)).unwrap();
+        let mut edit = confirm_in_session(&fx, &id, SpeakerId::new(1).unwrap(), &person);
+        let _ = super::tests::run(&fx, &fx._tmp.path().join("cache"));
+        let prints = || fx.lib.load_voiceprints(&person).unwrap();
+        assert!(prints().removed_confirmations.is_empty());
+        for redo in [false, true, false] {
+            edit.replay(&fx.lib, redo).unwrap();
+            let current = prints();
+            assert_eq!(current.embeddings, before.embeddings);
+            assert_eq!(current.removed_confirmations.is_empty(), redo);
+        }
+        switch_voice_model(&mut fx, "wespeaker-resnet34-lm");
+        assert_eq!(
+            fx.lib.load_voiceprints(&person).unwrap().embeddings,
+            before.embeddings
+        );
+    }
+
+    #[test]
+    fn profile_merge_replay_preserves_an_existing_cross_model_removal() {
+        let (fx, _, keep) = removed_in_second_model();
+        let source = schema::Person::new(fx.lib.new_person_id(), "Synthetic Robin");
+        fx.lib.write(|tx| tx.save_person(&source)).unwrap();
+        let before = fx.lib.load_voiceprints(&keep).unwrap();
+        let mut merge = merge_profiles(&fx, &keep, &source.id);
+        for redo in [false, true] {
+            merge.replay(&fx.lib, redo).unwrap();
+            assert_eq!(fx.lib.load_voiceprints(&keep).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn correcting_one_line_preserves_pending_learning_after_sample_removal() {
+        check_narrowed_renewal(false, false);
+    }
+
+    #[test]
+    fn correcting_one_line_preserves_pending_learning_after_forget() {
+        check_narrowed_renewal(true, false);
+    }
+
+    #[test]
+    fn undo_correction_during_narrowed_extraction_resumes_both_turns() {
+        check_narrowed_renewal(false, true);
+    }
+
+    fn check_narrowed_renewal(forget: bool, undo_during_extraction: bool) {
+        use broscribe_core::ops;
+        let (fx, id, person) = two_sample_speaker(false);
+        let model = &fx.config.profile.speaker_embedding;
+        let speaker = SpeakerId::new(1).unwrap();
+        let drain = || super::tests::run(&fx, &fx._tmp.path().join("cache"));
+        let _name = confirm_in_session(&fx, &id, speaker, &person);
+        drain();
+        let prints = || fx.lib.load_voiceprints(&person).unwrap();
+        let original = prints();
+        assert_eq!(original.embeddings.len(), 2);
+        if forget {
+            ops::with_index(&fx.lib, |tx, idx| {
+                ops::forget_voice(tx, idx, person.as_str())
+            })
+            .unwrap();
+        } else {
+            for sample in &original.embeddings {
+                fx.lib
+                    .write(|tx| ops::remove_voice_sample(tx, &person, &sample.id))
+                    .unwrap();
+            }
+        }
+        let _renewal = confirm_in_session(&fx, &id, speaker, &person);
+        let mut correction = ops::with_index(&fx.lib, |tx, idx| {
+            let line = ops::segment_fingerprint(&tx.load_meeting(&id)?.segments[2]);
+            ops::record_review_edit(tx, idx, model, |tx, idx| {
+                ops::set_utterance_people(tx, idx, &id, &[line], Some("Synthetic Bo"), model)
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap();
+        if undo_during_extraction {
+            let queue = Queue::open(fx.lib.root()).unwrap();
+            let job = queue
+                .list(CONFIRM_KIND)
+                .unwrap()
+                .into_iter()
+                .find(|j| j.state == JobState::Queued && j.input["naming_revision"].is_string())
+                .unwrap();
+            let lease = queue.claim(&fx.lib, &job.id, &fx.probe).unwrap().unwrap();
+            let mut undone = false;
+            confirm_job(
+                &fx.env(),
+                &FakeModelProvider::default(),
+                &lease,
+                lease.claimed_job(),
+                fx._tmp.path(),
+                &mut |event| {
+                    if event.fraction == Some(0.9) {
+                        correction.replay(&fx.lib, false).unwrap();
+                        undone = true;
+                    }
+                },
+            )
+            .unwrap();
+            assert!(undone);
+            lease.release(&fx.lib).unwrap();
+            let retry = queue.get(&job.id).unwrap();
+            assert!(runnable(&queue, &retry, &fx.probe));
+            assert_eq!(retry.input, job.input);
+        } else {
+            drain();
+            let narrowed = prints();
+            for sample in &original.embeddings {
+                let corrected = sample.source.start > 0.;
+                assert_eq!(narrowed.explicitly_removed(sample), !forget && corrected);
+                assert_eq!(
+                    narrowed.embeddings.iter().any(|e| e.id == sample.id),
+                    !corrected
+                );
+            }
+            correction.replay(&fx.lib, false).unwrap();
+        }
+        drain();
+        let restored = prints();
+        for sample in &original.embeddings {
+            assert!(restored.embeddings.iter().any(|e| e.id == sample.id));
+            assert!(!restored.explicitly_removed(sample));
+        }
+    }
+
+    #[test]
+    fn undo_completed_renewal_after_clearing_a_conflict_restores_removals() {
+        use broscribe_core::ops;
+        let (fx, id, person) = confirmed_first_with_turns(&[1, 2, 1]);
+        let speaker = SpeakerId::new(1).unwrap();
+        let model = &fx.config.profile.speaker_embedding;
+        let drain = || super::tests::run(&fx, &fx._tmp.path().join("cache"));
+        let prints = || fx.lib.load_voiceprints(&person).unwrap();
+        let removed = prints().embeddings;
+        assert_eq!(removed.len(), 2);
+        for sample in &removed {
+            fx.lib
+                .write(|tx| ops::remove_voice_sample(tx, &person, &sample.id))
+                .unwrap();
+        }
+        let correct = |name| {
+            ops::with_index(&fx.lib, |tx, idx| {
+                let line = ops::segment_fingerprint(&tx.load_meeting(&id)?.segments[2]);
+                ops::set_utterance_people(tx, idx, &id, &[line], name, model)
+            })
+            .unwrap();
+        };
+        correct(Some("Synthetic Bo"));
+        let mut renewal = confirm_in_session(&fx, &id, speaker, &person);
+        drain();
+        let learned = prints().embeddings;
+        assert_eq!(learned.len(), 1);
+        assert_eq!((learned[0].source.start, learned[0].source.end), (0., 3.));
+
+        // Clearing the correction invalidates extraction, but the first
+        // turn has already been renewed by this decision.
+        correct(None);
+        renewal.replay(&fx.lib, false).unwrap();
+        let undone = prints();
+        ops::with_index(&fx.lib, |tx, idx| {
+            let spec = ops::plan_line_merge(&tx.load_meeting(&id)?, &[0], ops::MergeKeep::First)?;
+            ops::merge_transcript_lines(tx, idx, &id, &spec, model, &fx.config.live)
+        })
+        .unwrap();
+        drain();
+        let merged = prints();
+        let ranges: Vec<_> = merged
+            .embeddings
+            .iter()
+            .map(|p| (p.source.start, p.source.end))
+            .collect();
+        assert_eq!(ranges, [(3., 6.)]);
+        assert!(undone.embeddings.is_empty());
+        for sample in &removed {
+            assert!(undone.explicitly_removed(sample));
+            assert!(merged.explicitly_removed(sample));
+        }
+    }
+
+    #[test]
+    fn correction_only_merge_cannot_expand_a_pending_confirmation() {
+        check_pending_confirmation_scope(false);
+    }
+
+    #[test]
+    fn correction_only_merge_cannot_expand_a_forgotten_voice_renewal() {
+        check_pending_confirmation_scope(true);
+    }
+
+    fn restricted_speaker_renewal() -> (
+        Fixture,
+        MeetingId,
+        PersonId,
+        broscribe_core::ops::ReviewEdit,
+    ) {
+        use broscribe_core::ops;
+        let (fx, id, person) = confirmed_first_with_turns(&[1, 1, 2, 1]);
+        let speaker = SpeakerId::new(1).unwrap();
+        let model = &fx.config.profile.speaker_embedding;
+        ops::with_index(&fx.lib, |tx, idx| {
+            ops::forget_voice(tx, idx, person.as_str())?;
+            let line = ops::segment_fingerprint(&tx.load_meeting(&id)?.segments[1]);
+            ops::set_utterance_people(tx, idx, &id, &[line], Some("Synthetic Bo"), model)
+        })
+        .unwrap();
+        let restricted = confirm_in_session(&fx, &id, speaker, &person);
+        super::tests::run(&fx, &fx._tmp.path().join("cache"));
+        let allowed = fx.lib.load_voiceprints(&person).unwrap().embeddings;
+        assert_eq!(allowed.len(), 1);
+        assert_eq!(allowed[0].source.start, 9.);
+        (fx, id, person, restricted)
+    }
+
+    fn evict_second_copy(fx: &Fixture, person: &PersonId, renewed: &Voiceprint) -> Vec<Voiceprint> {
+        let model = &fx.config.profile.speaker_embedding;
+        // Both turns have the same tone. Diverse samples from another
+        // meeting displace the second copy at the profile limit.
+        let mut profile = fx.lib.load_voiceprints(person).unwrap();
+        let other = full_voice_profile(person, model, renewed.dim);
+        for mut sample in other.embeddings.into_iter().skip(1) {
+            let mut vector = vec![0.; renewed.dim];
+            (vector[0], vector[1]) = (sample.source.start as f32 * 0.05).sin_cos();
+            sample.vector_b64 = schema::encode_vector(&vector);
+            profile.embeddings.push(sample);
+        }
+        broscribe_core::ops::cap_confirmed_voiceprints(&mut profile, model).unwrap();
+        assert_eq!(profile.embeddings.len(), identity::MAX_CONFIRMED);
+        assert!(!profile.embeddings.contains(renewed));
+        fx.lib.write(|tx| tx.save_voiceprints(&profile)).unwrap();
+        profile.embeddings
+    }
+
+    #[test]
+    fn undo_line_renewal_after_eviction_restores_only_the_line_removal() {
+        use broscribe_core::ops;
+        let (fx, id, person) = confirmed_first_with_turns(&[1, 2, 1]);
+        let model = &fx.config.profile.speaker_embedding;
+        let drain = || super::tests::run(&fx, &fx._tmp.path().join("cache"));
+        let prints = || fx.lib.load_voiceprints(&person).unwrap();
+        let confirm = || {
+            ops::with_index(&fx.lib, |tx, idx| {
+                ops::record_review_edit(tx, idx, model, |tx, idx| {
+                    let fp = ops::segment_fingerprint(&tx.load_meeting(&id)?.segments[0]);
+                    ops::set_utterance_people(tx, idx, &id, &[fp], Some(person.as_str()), model)
+                })
+            })
+            .unwrap()
+            .1
+            .unwrap()
+        };
+        let speaker = prints()
+            .embeddings
+            .into_iter()
+            .find(|p| p.source.start == 0.)
+            .unwrap();
+        remove_in_session(&fx, &person, &speaker.id);
+        confirm();
+        drain();
+        let line = prints()
+            .embeddings
+            .into_iter()
+            .find(|p| p.source.line.is_some())
+            .unwrap();
+        assert!(prints().explicitly_removed(&speaker));
+        remove_in_session(&fx, &person, &line.id);
+        let mut renewal = confirm();
+        drain();
+        assert!(prints().explicitly_removed(&speaker));
+        assert!(!prints().explicitly_removed(&line));
+        let renewed = prints()
+            .embeddings
+            .into_iter()
+            .find(|p| p.id == line.id)
+            .unwrap();
+        let expected = evict_second_copy(&fx, &person, &renewed);
+        for redo in [false, true, false] {
+            renewal.replay(&fx.lib, redo).unwrap();
+            drain();
+            let current = prints();
+            assert!(current.explicitly_removed(&speaker));
+            assert_eq!(current.explicitly_removed(&line), !redo);
+            assert_eq!(current.embeddings, expected);
+        }
+    }
+
+    #[test]
+    fn undo_partial_renewal_withdraws_a_centroid_that_used_excluded_speech() {
+        check_undo_partial_renewal(false);
+    }
+
+    #[test]
+    fn undo_renewal_after_eviction_restores_excluded_speech() {
+        check_undo_partial_renewal(true);
+    }
+
+    fn check_undo_partial_renewal(evict: bool) {
+        use broscribe_core::ops;
+        let (fx, id, person, _) = restricted_speaker_renewal();
+        let speaker = SpeakerId::new(1).unwrap();
+        let model = &fx.config.profile.speaker_embedding;
+        let drain = || super::tests::run(&fx, &fx._tmp.path().join("cache"));
+        let prints = || fx.lib.load_voiceprints(&person).unwrap();
+        let centroid = || {
+            fx.lib
+                .load_meeting(&id)
+                .unwrap()
+                .speaker(speaker)
+                .unwrap()
+                .centroid
+                .clone()
+        };
+        let allowed = prints().embeddings;
+        ops::with_index(&fx.lib, |tx, idx| {
+            let line = ops::segment_fingerprint(&tx.load_meeting(&id)?.segments[1]);
+            ops::set_utterance_people(tx, idx, &id, &[line], None, model)
+        })
+        .unwrap();
+        let mut renewal = confirm_in_session(&fx, &id, speaker, &person);
+        drain();
+        let renewed = prints()
+            .embeddings
+            .into_iter()
+            .find(|p| p.source.start == 0.)
+            .unwrap();
+        assert_eq!(renewed.source.end, 6.);
+        let mut merge = ops::with_index(&fx.lib, |tx, idx| {
+            let spec =
+                ops::plan_line_merge(&tx.load_meeting(&id)?, &[0, 1], ops::MergeKeep::First)?;
+            ops::record_review_edit(tx, idx, model, |tx, idx| {
+                ops::merge_transcript_lines(tx, idx, &id, &spec, model, &fx.config.live)
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap();
+        merge.replay(&fx.lib, false).unwrap();
+        drain();
+        assert_eq!(centroid().unwrap().ranges, [[0., 6.], [9., 12.]]);
+        let expected = if evict {
+            evict_second_copy(&fx, &person, &renewed)
+        } else {
+            allowed
+        };
+        let check = || {
+            let current = prints();
+            assert!(current.explicitly_removed(&renewed));
+            assert_eq!(current.embeddings, expected);
+            assert!(centroid().is_none_or(|c| c.ranges == [[9., 12.]]));
+        };
+        for redo in [false, true, false] {
+            renewal.replay(&fx.lib, redo).unwrap();
+            if redo {
+                drain();
+                assert!(!prints().explicitly_removed(&renewed));
+                assert_eq!(prints().embeddings.contains(&renewed), !evict);
+            } else {
+                check();
+                drain();
+                check();
+            }
+        }
+    }
+
+    #[test]
+    fn completed_renewal_after_forget_keeps_excluded_speech_out_of_a_merge() {
+        use broscribe_core::ops;
+        let (fx, id, person, mut restricted) = restricted_speaker_renewal();
+        let speaker = SpeakerId::new(1).unwrap();
+        let model = &fx.config.profile.speaker_embedding;
+        let drain = || super::tests::run(&fx, &fx._tmp.path().join("cache"));
+        let samples = || fx.lib.load_voiceprints(&person).unwrap().embeddings;
+        let allowed = samples();
+        let mut merge = ops::with_index(&fx.lib, |tx, idx| {
+            let spec = ops::plan_line_merge(&tx.load_meeting(&id)?, &[0], ops::MergeKeep::First)?;
+            ops::record_review_edit(tx, idx, model, |tx, idx| {
+                ops::merge_transcript_lines(tx, idx, &id, &spec, model, &fx.config.live)
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap();
+        let check = || {
+            drain();
+            assert_eq!(samples(), allowed);
+            let m = fx.lib.load_meeting(&id).unwrap();
+            if let Some(c) = &m.speaker(speaker).unwrap().centroid {
+                assert!(c.ranges.iter().all(|r| r[0] >= 9.));
+            }
+        };
+        check();
+        for redo in [false, true] {
+            merge.replay(&fx.lib, redo).unwrap();
+            check();
+        }
+        let centroid = || {
+            fx.lib
+                .load_meeting(&id)
+                .unwrap()
+                .speaker(speaker)
+                .unwrap()
+                .centroid
+                .clone()
+        };
+        let compatible = centroid().unwrap();
+        let mut fresh = confirm_in_session(&fx, &id, speaker, &person);
+        drain();
+        assert!(
+            samples()
+                .iter()
+                .any(|p| p.source.start == 0. && p.source.end == 6.)
+        );
+        fresh.replay(&fx.lib, false).unwrap();
+        check();
+        assert_eq!(centroid(), Some(compatible));
+        merge.replay(&fx.lib, false).unwrap();
+        check();
+        // Merge Undo rebuilt the centroid from the authorized turn. Undo
+        // of the name itself must also withdraw that derived evidence.
+        assert!(centroid().is_some());
+        for redo in [false, true, false] {
+            restricted.replay(&fx.lib, redo).unwrap();
+            if redo {
+                check();
+            } else {
+                assert!(samples().is_empty() && centroid().is_none());
+                drain();
+                assert!(samples().is_empty() && centroid().is_none());
+            }
+        }
+    }
+
+    fn check_pending_confirmation_scope(forget: bool) {
+        use broscribe_core::ops;
+        let (fx, id, person) = two_sample_speaker(true);
+        let speaker = SpeakerId::new(1).unwrap();
+        let model = &fx.config.profile.speaker_embedding;
+        let drain = || super::tests::run(&fx, &fx._tmp.path().join("cache"));
+        let prints = || fx.lib.load_voiceprints(&person).unwrap();
+        let _name = confirm_in_session(&fx, &id, speaker, &person);
+        drain();
+        let original = prints().embeddings[0].clone();
+        assert_eq!((original.source.start, original.source.end), (0., 9.));
+        ops::with_index(&fx.lib, |tx, idx| {
+            if forget {
+                ops::forget_voice(tx, idx, person.as_str())?;
+            } else {
+                ops::remove_voice_sample(tx, &person, &original.id)?;
+            }
+            let line = ops::segment_fingerprint(&tx.load_meeting(&id)?.segments[1]);
+            ops::set_utterance_people(tx, idx, &id, &[line], Some("Synthetic Bo"), model)
+        })
+        .unwrap();
+        let _renewal = confirm_in_session(&fx, &id, speaker, &person);
+        ops::with_index(&fx.lib, |tx, idx| {
+            let spec = ops::plan_line_merge(&tx.load_meeting(&id)?, &[0], ops::MergeKeep::First)?;
+            ops::merge_transcript_lines(tx, idx, &id, &spec, model, &fx.config.live)
+        })
+        .unwrap();
+        drain();
+        // Only People removed this exact sample. In both cases the
+        // restricted name leaves the excluded speech protected.
+        assert_eq!(prints().removal_stamp(&original).is_some(), !forget);
+        assert!(prints().explicitly_removed(&original));
+        assert!(prints().embeddings.is_empty());
+        let _fresh = confirm_in_session(&fx, &id, speaker, &person);
+        drain();
+        assert!(!prints().explicitly_removed(&original));
+        assert!(prints().embeddings.iter().any(|e| e.id == original.id));
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum MergeTiming {
+        BeforeClaim,
+        AfterClaim,
+        DuringExtraction,
+    }
+
+    fn undo_displaced_confirmation(
+        fx: &Fixture,
+        timing: MergeTiming,
+        removed: &Voiceprint,
+        person: &PersonId,
+        merge: impl Fn() -> broscribe_core::ops::ReviewEdit,
+    ) -> broscribe_core::ops::ReviewEdit {
+        let still_removed = || {
+            fx.lib
+                .load_voiceprints(person)
+                .unwrap()
+                .explicitly_removed(removed)
+        };
+        if timing == MergeTiming::BeforeClaim {
+            let mut edit = merge();
+            super::tests::run(fx, &fx._tmp.path().join("cache"));
+            assert!(still_removed());
+            edit.replay(&fx.lib, false).unwrap();
+            return edit;
+        }
+
+        let queue = Queue::open(fx.lib.root()).unwrap();
+        let job = queue
+            .list(CONFIRM_KIND)
+            .unwrap()
+            .into_iter()
+            .find(|j| j.state == JobState::Queued && j.input["removal_stamps"].is_array())
+            .unwrap();
+        let lease = queue.claim(&fx.lib, &job.id, &fx.probe).unwrap().unwrap();
+        let mut edit = (timing == MergeTiming::AfterClaim).then(&merge);
+        confirm_job(
+            &fx.env(),
+            &FakeModelProvider::default(),
+            &lease,
+            lease.claimed_job(),
+            fx._tmp.path(),
+            &mut |event| {
+                // Extraction has selected its source and released the library lock.
+                if event.event == WorkerEventKind::Progress && edit.is_none() {
+                    edit = Some(merge());
+                }
+            },
+        )
+        .unwrap();
+        let mut edit = edit.expect("worker did not begin extraction");
+        assert!(still_removed());
+        assert_eq!(queue.get(&job.id).unwrap().state, JobState::Done);
+        // Undo before leased_job drops its old handle. The next worker
+        // must be able to claim the renewed request immediately.
+        edit.replay(&fx.lib, false).unwrap();
+        let restarted = queue.get(&job.id).unwrap();
+        assert_eq!(restarted.state, JobState::Queued);
+        assert!(runnable(&queue, &restarted, &fx.probe));
+        let next = queue.claim(&fx.lib, &job.id, &fx.probe).unwrap().unwrap();
+        lease.release(&fx.lib).unwrap();
+        // The old handle must leave its successor's lease alone.
+        fx.lib.write(|tx| next.read_in(tx)).unwrap();
+        next.release(&fx.lib).unwrap();
+        edit
+    }
+
+    #[test]
+    fn undo_merge_resumes_a_displaced_explicit_speaker_renewal() {
+        check_displaced_speaker_renewal(MergeTiming::BeforeClaim);
+    }
+
+    #[test]
+    fn undo_merge_while_a_stale_speaker_job_is_held() {
+        check_displaced_speaker_renewal(MergeTiming::AfterClaim);
+    }
+
+    #[test]
+    fn undo_merge_after_speaker_extraction() {
+        check_displaced_speaker_renewal(MergeTiming::DuringExtraction);
+    }
+
+    fn check_displaced_speaker_renewal(timing: MergeTiming) {
+        use broscribe_core::ops;
+        for keep in [ops::MergeKeep::First, ops::MergeKeep::Second] {
+            let keeping_first = matches!(keep, ops::MergeKeep::First);
+            let (fx, id, person) = two_sample_speaker(false);
+            let speaker = SpeakerId::new(1).unwrap();
+            let model = &fx.config.profile.speaker_embedding;
+            let drain = || super::tests::run(&fx, &fx._tmp.path().join("cache"));
+            let _name = confirm_in_session(&fx, &id, speaker, &person);
+            drain();
+            let prints = || fx.lib.load_voiceprints(&person).unwrap();
+            let first = prints()
+                .embeddings
+                .into_iter()
+                .find(|p| p.source.start == 0.)
+                .unwrap();
+            fx.lib
+                .write(|tx| ops::remove_voice_sample(tx, &person, &first.id))
+                .unwrap();
+            let _renewal = confirm_in_session(&fx, &id, speaker, &person);
+            let mut edit = undo_displaced_confirmation(&fx, timing, &first, &person, || {
+                ops::with_index(&fx.lib, |tx, idx| {
+                    let spec = ops::plan_line_merge(&tx.load_meeting(&id)?, &[0], keep)?;
+                    ops::record_review_edit(tx, idx, model, |tx, idx| {
+                        ops::merge_transcript_lines(tx, idx, &id, &spec, model, &fx.config.live)
+                    })
+                })
+                .unwrap()
+                .1
+                .unwrap()
+            });
+            drain();
+            let restored = prints();
+            assert!(!restored.explicitly_removed(&first));
+            assert!(restored.embeddings.iter().any(|e| e.id == first.id));
+            edit.replay(&fx.lib, true).unwrap();
+            drain();
+            assert_eq!(
+                prints().embeddings.iter().any(|e| e.id == first.id),
+                keeping_first
+            );
+            edit.replay(&fx.lib, false).unwrap();
+            drain();
+            assert!(prints().embeddings.iter().any(|e| e.id == first.id));
+        }
+    }
+
+    #[test]
+    fn merge_refresh_keeps_removed_speech_out_after_switching_models() {
+        use broscribe_core::ops;
+        let (mut fx, id, person) = two_sample_speaker(false);
+        let speaker = SpeakerId::new(1).unwrap();
+        let drain = |fx: &Fixture| super::tests::run(fx, &fx._tmp.path().join("cache"));
+        let _name = confirm_in_session(&fx, &id, speaker, &person);
+        drain(&fx);
+        let first = fx
+            .lib
+            .load_voiceprints(&person)
+            .unwrap()
+            .embeddings
+            .into_iter()
+            .find(|p| p.source.start == 0.)
+            .unwrap();
+        assert_eq!(first.source.end, 3.);
+        fx.lib
+            .write(|tx| ops::remove_voice_sample(tx, &person, &first.id))
+            .unwrap();
+        let model = "wespeaker-resnet34-lm";
+        switch_voice_model(&mut fx, model);
+        let prints = || fx.lib.load_voiceprints(&person).unwrap().embeddings;
+        assert!(
+            prints()
+                .iter()
+                .any(|p| p.model == model && p.source.start == 6.)
+        );
+        ops::with_index(&fx.lib, |tx, idx| {
+            let spec = ops::plan_line_merge(&tx.load_meeting(&id)?, &[0], ops::MergeKeep::First)?;
+            ops::merge_transcript_lines(tx, idx, &id, &spec, model, &fx.config.live)
+        })
+        .unwrap();
+        drain(&fx);
+        assert!(prints().iter().all(|p| p.source.start >= 3.));
+        assert!(
+            prints()
+                .iter()
+                .any(|p| p.model == model && (p.source.start, p.source.end) == (3., 9.))
+        );
+        let mut renewal = confirm_in_session(&fx, &id, speaker, &person);
+        drain(&fx);
+        assert!(
+            prints()
+                .iter()
+                .any(|p| p.model == model && p.source.start == 0.)
+        );
+        renewal.replay(&fx.lib, false).unwrap();
+        drain(&fx);
+        assert!(prints().iter().all(|p| p.source.start >= 3.));
+    }
+
+    fn split_removed_speech() -> (Fixture, MeetingId, PersonId, SpeakerId) {
+        use broscribe_core::ops;
+        let (fx, id, person) = two_sample_speaker(true);
+        let model = &fx.config.profile.speaker_embedding;
+        let speaker = SpeakerId::new(1).unwrap();
+        let drain = || super::tests::run(&fx, &fx._tmp.path().join("cache"));
+        let _name = confirm_in_session(&fx, &id, speaker, &person);
+        drain();
+        let prints = || fx.lib.load_voiceprints(&person).unwrap();
+        let whole = prints().embeddings.remove(0);
+        assert_eq!((whole.source.start, whole.source.end), (0., 9.));
+        let right = ops::with_index(&fx.lib, |tx, idx| {
+            ops::remove_voice_sample(tx, &person, &whole.id)?;
+            let spec = ops::plan_line_split(
+                &tx.load_meeting(&id)?,
+                &[0, 1, 2],
+                3,
+                ops::SplitSpeakerTarget::NewSpeaker,
+            )?;
+            ops::split_transcript_line(tx, idx, &id, &spec, model)
+        })
+        .unwrap()
+        .new_speaker;
+        drain();
+        (fx, id, person, right)
+    }
+
+    #[test]
+    fn undo_one_split_renewal_keeps_completed_sibling() {
+        check_split_renewals(false);
+    }
+
+    #[test]
+    fn undo_one_split_renewal_keeps_queued_sibling() {
+        check_split_renewals(true);
+    }
+
+    fn check_split_renewals(queued: bool) {
+        use broscribe_core::ops;
+        let (fx, id, person, right) = split_removed_speech();
+        let model = &fx.config.profile.speaker_embedding;
+        let drain = || super::tests::run(&fx, &fx._tmp.path().join("cache"));
+        let prints = || fx.lib.load_voiceprints(&person).unwrap();
+        let mut first = confirm_in_session(&fx, &id, SpeakerId::new(1).unwrap(), &person);
+        let mut second = if queued {
+            // Complete the second confirmation before the first job runs.
+            let embedder = SixSecondModel.load_embedder(model).unwrap();
+            let samples =
+                confirmation_samples(&fx.lib, &fx.chain, embedder.as_ref(), &id, right).unwrap();
+            ops::with_index(&fx.lib, |tx, idx| {
+                ops::record_review_edit(tx, idx, model, |tx, idx| {
+                    ops::name_speaker(tx, idx, &id, right, person.as_str(), samples, model)
+                })
+            })
+            .unwrap()
+            .1
+            .unwrap()
+        } else {
+            let edit = confirm_in_session(&fx, &id, right, &person);
+            drain();
+            edit
+        };
+        assert_eq!(prints().embeddings.len(), if queued { 1 } else { 2 });
+        second.replay(&fx.lib, false).unwrap();
+        drain();
+        let left = prints();
+        assert_eq!(left.embeddings.len(), 1);
+        assert_eq!(left.embeddings[0].source.start, 0.);
+        assert_eq!(
+            left.removed_speaker_ranges(
+                &fx.lib.load_meeting(&id).unwrap(),
+                SpeakerId::new(1).unwrap()
+            ),
+            [(3.5, 9.)]
+        );
+        first.replay(&fx.lib, false).unwrap();
+        assert!(prints().embeddings.is_empty());
+        first.replay(&fx.lib, true).unwrap();
+        second.replay(&fx.lib, true).unwrap();
+        drain();
+        assert_eq!(prints().embeddings.len(), 2);
+        assert!(prints().removed_confirmations.is_empty());
+    }
+
+    #[test]
+    fn confirming_after_split_renews_only_the_supplied_speech() {
+        use broscribe_core::ops;
+        let (fx, id, person, _) = split_removed_speech();
+        let model = &fx.config.profile.speaker_embedding;
+        let speaker = SpeakerId::new(1).unwrap();
+        let drain = || super::tests::run(&fx, &fx._tmp.path().join("cache"));
+        let prints = || fx.lib.load_voiceprints(&person).unwrap();
+        let check = |renewed: bool| {
+            let saved = prints();
+            assert_eq!(saved.embeddings.len(), usize::from(renewed));
+            if renewed {
+                let s = &saved.embeddings[0].source;
+                assert_eq!((s.start, s.end), (0., 3.));
+            }
+            assert_eq!(
+                saved.removed_speaker_ranges(
+                    &fx.lib.load_meeting(&id).unwrap(),
+                    SpeakerId::new(1).unwrap()
+                ),
+                if renewed {
+                    vec![(3.5, 9.)]
+                } else {
+                    vec![(0., 3.), (3.5, 9.)]
+                }
+            );
+        };
+        check(false);
+        let mut edit = confirm_in_session(&fx, &id, speaker, &person);
+        drain();
+        check(true);
+        for redo in [false, true, false] {
+            edit.replay(&fx.lib, redo).unwrap();
+            drain();
+            check(redo);
+        }
+        let embedder = SixSecondModel.load_embedder(model).unwrap();
+        let samples =
+            confirmation_samples(&fx.lib, &fx.chain, embedder.as_ref(), &id, speaker).unwrap();
+        ops::with_index(&fx.lib, |tx, idx| {
+            ops::name_speaker(tx, idx, &id, speaker, person.as_str(), samples, model)
+        })
+        .unwrap();
+        check(true);
+    }
+
+    #[test]
+    fn redo_after_an_independent_renewal_and_removal() {
+        check_redo_after_removal(false);
+    }
+
+    #[test]
+    fn redo_after_removal_and_model_switch_keeps_the_old_fallback_out() {
+        check_redo_after_removal(true);
+    }
+
+    fn check_redo_after_removal(switch_model: bool) {
+        let (mut fx, id, person) = two_sample_speaker(false);
+        let speaker = SpeakerId::new(1).unwrap();
+        let drain = |fx: &Fixture| {
+            work_queue(&fx.env(), &SixSecondModel, &options(fx), &mut |_| {}).unwrap()
+        };
+        let prints = || fx.lib.load_voiceprints(&person).unwrap();
+        let mut original = confirm_in_session(&fx, &id, speaker, &person);
+        original.replay(&fx.lib, false).unwrap();
+        let mut other = confirm_in_session(&fx, &id, speaker, &person);
+        drain(&fx);
+        let learned = prints();
+        assert_eq!(learned.embeddings.len(), 2);
+        for turn in learned.embeddings {
+            fx.lib
+                .write(|tx| broscribe_core::ops::remove_voice_sample(tx, &person, &turn.id))
+                .unwrap();
+        }
+        other.replay(&fx.lib, false).unwrap();
+        let removed = prints();
+        assert!(removed.embeddings.is_empty());
+        assert_eq!(removed.removed_confirmations.len(), 2);
+        if switch_model {
+            let model = "wespeaker-resnet34-lm";
+            fx.config.profile.speaker_embedding = model.into();
+            let next = broscribe_models::fakes::ToneEmbedder::new(model, 8);
+            crate::reembed::reembed(&fx.lib, &fx.chain, &next).unwrap();
+            let meeting = fx.lib.load_meeting(&id).unwrap();
+            assert_eq!(
+                meeting
+                    .speaker(speaker)
+                    .unwrap()
+                    .centroid
+                    .as_ref()
+                    .unwrap()
+                    .model,
+                model
+            );
+        }
+        original.replay(&fx.lib, true).unwrap();
+        assert_eq!(prints(), removed);
+        drain(&fx);
+        assert_eq!(prints(), removed);
+    }
+
+    #[test]
+    fn redo_repeated_confirmation_cannot_restore_independently_removed_turns() {
+        for (model_split, count) in [(false, 2), (true, 1)] {
+            let (fx, id, person) = two_sample_speaker(model_split);
+            let speaker = SpeakerId::new(1).unwrap();
+            let drain =
+                || work_queue(&fx.env(), &SixSecondModel, &options(&fx), &mut |_| {}).unwrap();
+            let prints = || fx.lib.load_voiceprints(&person).unwrap();
+            let _original = confirm_in_session(&fx, &id, speaker, &person);
+            drain();
+            let learned = prints();
+            assert_eq!(learned.embeddings.len(), 2);
+
+            let mut repeat = confirm_in_session(&fx, &id, speaker, &person);
+            assert_eq!(prints(), learned);
+            repeat.replay(&fx.lib, false).unwrap();
+            assert_eq!(prints(), learned);
+            for turn in learned.embeddings.iter().take(count) {
+                fx.lib
+                    .write(|tx| broscribe_core::ops::remove_voice_sample(tx, &person, &turn.id))
+                    .unwrap();
+            }
+            let removed = prints();
+            assert_eq!(removed.embeddings.len(), 2 - count);
+            for redo in [true, false, true] {
+                repeat.replay(&fx.lib, redo).unwrap();
+                assert_eq!(prints(), removed);
+                drain();
+                assert_eq!(prints(), removed);
+            }
+        }
+    }
+
+    fn check_repeated_confirmation(removed: usize, model_split: bool) {
+        let (fx, id, person) = two_sample_speaker(model_split);
+        let first = SpeakerId::new(1).unwrap();
+        let drain = || work_queue(&fx.env(), &SixSecondModel, &options(&fx), &mut |_| {}).unwrap();
+        let mut original = confirm_in_session(&fx, &id, first, &person);
+        let prints = || fx.lib.load_voiceprints(&person).unwrap();
+        let pending = prints();
+        assert_eq!(pending.embeddings.len(), 1);
+        let mut repeat = confirm_in_session(&fx, &id, first, &person);
+        assert_eq!(prints(), pending);
+        drain();
+        let learned = prints();
+        assert_eq!(learned.embeddings.len(), 2);
+        if model_split {
+            assert!(learned.embeddings.iter().any(|p| p.source.end == 4.5));
+        }
+        if removed > 0 {
+            for turn in learned.embeddings.iter().take(removed) {
+                fx.lib
+                    .write(|tx| broscribe_core::ops::remove_voice_sample(tx, &person, &turn.id))
+                    .unwrap();
+            }
+            let decisions = prints().removed_confirmations;
+            // Neither the combined fallback nor a later worker may
+            // bring back any part of the removed speech.
+            let check = || {
+                let current = prints();
+                assert_eq!(current.removed_confirmations, decisions);
+                assert!(current.embeddings.iter().all(|vp| {
+                    learned.embeddings[removed..]
+                        .iter()
+                        .any(|kept| kept.id == vp.id)
+                }));
+                current.embeddings.len()
+            };
+            for redo in [false, true, false] {
+                repeat.replay(&fx.lib, redo).unwrap();
+                check();
+                drain();
+                assert_eq!(check(), 2 - removed);
+            }
+            return;
+        }
+        repeat.replay(&fx.lib, false).unwrap();
+        assert_eq!(prints(), pending);
+        repeat.replay(&fx.lib, true).unwrap();
+        assert_eq!(prints(), learned);
+        repeat.replay(&fx.lib, false).unwrap();
+        original.replay(&fx.lib, false).unwrap();
+        assert!(prints().embeddings.is_empty());
+    }
+
+    #[test]
+    fn undo_same_name_after_removing_a_turn_in_people() {
+        use broscribe_core::ops;
+        for (completed, repeated) in [(false, false), (true, false), (true, true)] {
+            let (fx, id, person) = three_turns_with_confirmed_first();
+            let first = SpeakerId::new(1).unwrap();
+            let sample = fx
+                .lib
+                .load_voiceprints(&person)
+                .unwrap()
+                .embeddings
+                .remove(0);
+            fx.lib
+                .write(|tx| {
+                    let mut m = tx.load_meeting(&id)?;
+                    let saved = m.speaker(first).unwrap().clone();
+                    set_test_turns(&mut m, &[1, 2, 1]);
+                    let speaker = m.speaker_mut(first).unwrap();
+                    speaker.centroid = saved.centroid;
+                    speaker.centroid.as_mut().unwrap().ranges = vec![[0.0, 3.0], [6.0, 9.0]];
+                    speaker.person_id = saved.person_id;
+                    speaker.assignment = saved.assignment;
+                    speaker.live_speaker_override = true;
+                    tx.save_meeting(&m)?;
+                    ops::remove_voice_sample(tx, &person, &sample.id)?;
+                    Ok(())
+                })
+                .unwrap();
+            let mut edit = confirm_in_session(&fx, &id, first, &person);
+            let run = || {
+                let _ = super::tests::run(&fx, &fx._tmp.path().join("cache"));
+            };
+            let check = |removed: bool| {
+                let vps = fx.lib.load_voiceprints(&person).unwrap();
+                assert_eq!(vps.explicitly_removed(&sample), removed);
+                assert_eq!(vps.embeddings.is_empty(), removed);
+                assert_eq!(vps.embeddings.iter().any(|vp| vp.id == sample.id), !removed);
+            };
+            if repeated {
+                let mut repeat = confirm_in_session(&fx, &id, first, &person);
+                run();
+                check(false);
+                // Both confirmations authorized the same removed turn.
+                // Undoing only the second must preserve the first renewal.
+                for redo in [false, true, false] {
+                    repeat.replay(&fx.lib, redo).unwrap();
+                    run();
+                    check(false);
+                }
+            } else if completed {
+                run();
+                check(false);
+            }
+            edit.replay(&fx.lib, false).unwrap();
+            run();
+            check(true);
+            edit.replay(&fx.lib, true).unwrap();
+            run();
+            check(false);
+            edit.replay(&fx.lib, false).unwrap();
+            check(true);
+        }
+    }
+
+    #[test]
+    fn undo_same_name_renewal_before_and_after_learning() {
+        use broscribe_core::ops;
+        for (completed, full) in [(false, false), (true, false), (true, true)] {
+            let (fx, id, source, keep) = forgotten_profiles(false);
+            let first = SpeakerId::new(1).unwrap();
+            let model = &fx.config.profile.speaker_embedding;
+            if full {
+                let dim = crate::testutil::models().embedder.dim();
+                let existing = full_voice_profile(&keep, model, dim);
+                fx.lib.write(|tx| tx.save_voiceprints(&existing)).unwrap();
+            }
+            let mut merge = merge_profiles(&fx, &keep, &source);
+            let baseline = fx.lib.load_voiceprints(&keep).unwrap();
+            let mut renewal = confirm_in_session(&fx, &id, first, &keep);
+            let run = || {
+                let _ = super::tests::run(&fx, &fx._tmp.path().join("cache"));
+            };
+            let learned = || {
+                fx.lib
+                    .load_voiceprints(&keep)
+                    .unwrap()
+                    .embeddings
+                    .iter()
+                    .any(|vp| vp.source.meeting_id.as_ref() == Some(&id))
+            };
+            if completed {
+                run();
+            }
+            assert_eq!(learned(), completed && !full);
+            // Another session cannot move this speech out from under the renewal.
+            assert_eq!(
+                merge.clone().replay(&fx.lib, false).unwrap_err().code(),
+                "identity_edit_changed"
+            );
+            renewal.replay(&fx.lib, false).unwrap();
+            run();
+            assert_eq!(fx.lib.load_voiceprints(&keep).unwrap(), baseline);
+            let m = fx.lib.load_meeting(&id).unwrap();
+            let sp = m.speaker(first).unwrap();
+            assert_eq!(sp.named_person(), Some(&keep));
+            assert!(ops::speaker_voice_is_forgotten(&fx.lib, &m, sp, model).unwrap());
+            merge.replay(&fx.lib, false).unwrap();
+            assert_eq!(
+                fx.lib
+                    .load_meeting(&id)
+                    .unwrap()
+                    .speaker(first)
+                    .unwrap()
+                    .named_person(),
+                Some(&source)
+            );
+            merge.replay(&fx.lib, true).unwrap();
+            renewal.replay(&fx.lib, true).unwrap();
+            run();
+            assert_eq!(learned(), !full);
+            renewal.replay(&fx.lib, false).unwrap();
+            assert_eq!(fx.lib.load_voiceprints(&keep).unwrap(), baseline);
+        }
+    }
+
+    #[test]
+    fn profile_merge_preserves_a_legacy_speaker_forget_until_explicit_renewal() {
+        use broscribe_core::ops;
+        let (fx, id, source, keep) = forgotten_profiles(true);
+        let first = SpeakerId::new(1).unwrap();
+        let model = &fx.config.profile.speaker_embedding;
+        let mut merge = merge_profiles(&fx, &keep, &source);
+        let forgotten = || {
+            let m = fx.lib.load_meeting(&id).unwrap();
+            ops::speaker_voice_is_forgotten(&fx.lib, &m, m.speaker(first).unwrap(), model).unwrap()
+        };
+        assert!(forgotten());
+        merge.replay(&fx.lib, false).unwrap();
+        assert!(forgotten());
+        merge.replay(&fx.lib, true).unwrap();
+        let mut lines = ops::with_index(&fx.lib, |tx, idx| {
+            let spec = ops::plan_line_merge(&tx.load_meeting(&id)?, &[0], ops::MergeKeep::First)?;
+            ops::record_review_edit(tx, idx, model, |tx, idx| {
+                ops::merge_transcript_lines(tx, idx, &id, &spec, model, &fx.config.live)
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap();
+        let prints = || fx.lib.load_voiceprints(&keep).unwrap().embeddings;
+        for redo in [None, Some(false), Some(true)] {
+            if let Some(redo) = redo {
+                lines.replay(&fx.lib, redo).unwrap();
+            }
+            let _ = super::tests::run(&fx, &fx._tmp.path().join("cache"));
+            let meeting = fx.lib.load_meeting(&id).unwrap();
+            let speaker = meeting.speaker(first).unwrap();
+            assert_eq!(speaker.named_person(), Some(&keep));
+            assert!(prints().is_empty(), "replay={redo:?}");
+            assert!(speaker.centroid.is_none());
+        }
+        let samples = confirmation_samples(
+            &fx.lib,
+            &fx.chain,
+            crate::testutil::models().embedder.as_ref(),
+            &id,
+            first,
+        )
+        .unwrap();
+        ops::with_index(&fx.lib, |tx, idx| {
+            ops::name_speaker(tx, idx, &id, first, keep.as_str(), samples, model)
+        })
+        .unwrap();
+        assert!(!prints().is_empty());
+        assert!(!forgotten());
+    }
+
+    #[test]
+    fn redo_profile_merge_respects_a_new_removal_on_the_survivor() {
+        check_new_profile_removal(false);
+    }
+
+    #[test]
+    fn redo_profile_merge_preserves_a_new_removal_on_the_source() {
+        check_new_profile_removal(true);
+    }
+
+    fn check_new_profile_removal(on_source: bool) {
+        use broscribe_core::ops;
+        let (fx, id, keep) = three_turns_with_confirmed_first();
+        let model = &fx.config.profile.speaker_embedding;
+        let cache = fx._tmp.path().join("cache");
+        let attribute = |segment: usize, name: &str| {
+            let result = ops::with_index(&fx.lib, |tx, idx| {
+                let fp = ops::segment_fingerprint(&tx.load_meeting(&id)?.segments[segment]);
+                ops::record_review_edit(tx, idx, model, |tx, idx| {
+                    ops::set_utterance_people(tx, idx, &id, &[fp], Some(name), model)
+                })
+            })
+            .unwrap();
+            let _ = super::tests::run(&fx, &cache);
+            result
+        };
+        let source = attribute(1, "Synthetic Bo").0.utterance_people[0]
+            .person_id
+            .clone();
+        let mut merge = merge_profiles(&fx, &keep, &source);
+        merge.replay(&fx.lib, false).unwrap();
+
+        // A second session restores the transcript but leaves a People removal in place.
+        let (owner, segment) = if on_source { (&source, 2) } else { (&keep, 1) };
+        let (meeting, edit) = attribute(segment, owner.as_str());
+        let fp = ops::segment_fingerprint(&meeting.segments[segment]);
+        let sample = fx
+            .lib
+            .load_voiceprints(owner)
+            .unwrap()
+            .embeddings
+            .into_iter()
+            .find(|p| p.source.line.as_ref() == Some(&fp))
+            .unwrap();
+        fx.lib
+            .write(|tx| ops::remove_voice_sample(tx, owner, &sample.id))
+            .unwrap();
+        edit.unwrap().replay(&fx.lib, false).unwrap();
+        assert!(
+            fx.lib
+                .load_voiceprints(owner)
+                .unwrap()
+                .explicitly_removed(&sample)
+        );
+
+        let snapshot = || {
+            (
+                fx.lib.load_meeting(&id).unwrap(),
+                fx.lib.load_voiceprints(&keep).unwrap(),
+                fx.lib.load_voiceprints(&source).unwrap(),
+            )
+        };
+        let before = snapshot();
+        assert_eq!(before.0.utterance_people[0].person_id, source);
+        assert!(before.2.embeddings.iter().any(|p| p.source.line.is_some()));
+        assert_eq!(
+            merge.replay(&fx.lib, true).unwrap_err().code(),
+            "identity_edit_changed"
+        );
+        assert_eq!(snapshot(), before);
+    }
+
+    #[test]
+    fn profile_merge_keeps_a_forgotten_line_private_through_undo() {
+        check_profile_merge_line_consent(true);
+    }
+
+    #[test]
+    fn profile_merge_keeps_a_removed_line_sample_out_through_undo() {
+        check_profile_merge_line_consent(false);
+    }
+
+    fn check_profile_merge_line_consent(forget: bool) {
+        use broscribe_core::ops;
+        let (fx, id, keep) = three_turns_with_confirmed_first();
+        let model = &fx.config.profile.speaker_embedding;
+        let cache = fx._tmp.path().join("cache");
+        let confirm = |name: &str| {
+            let m = ops::with_index(&fx.lib, |tx, idx| {
+                let fp = ops::segment_fingerprint(&tx.load_meeting(&id)?.segments[1]);
+                ops::set_utterance_people(tx, idx, &id, &[fp], Some(name), model)
+            })
+            .unwrap();
+            let _ = super::tests::run(&fx, &cache);
+            m.utterance_people[0].person_id.clone()
+        };
+        let source = confirm("Synthetic Bo");
+        let sample = fx
+            .lib
+            .load_voiceprints(&source)
+            .unwrap()
+            .embeddings
+            .remove(0);
+        assert!(sample.source.line.is_some());
+        if forget {
+            ops::with_index(&fx.lib, |tx, idx| {
+                ops::forget_voice(tx, idx, source.as_str())
+            })
+            .unwrap();
+        } else {
+            fx.lib
+                .write(|tx| ops::remove_voice_sample(tx, &source, &sample.id))
+                .unwrap();
+        }
+        let mut merge = merge_profiles(&fx, &keep, &source);
+        let removed = |id| {
+            fx.lib
+                .load_voiceprints(id)
+                .unwrap()
+                .explicitly_removed(&sample)
+        };
+        assert_eq!(removed(&keep), !forget);
+        merge.replay(&fx.lib, false).unwrap();
+        assert!(!removed(&keep));
+        assert_eq!(removed(&source), !forget);
+        merge.replay(&fx.lib, true).unwrap();
+        assert_eq!(removed(&keep), !forget);
+        let mut edit = ops::with_index(&fx.lib, |tx, idx| {
+            let spec = ops::plan_line_merge(&tx.load_meeting(&id)?, &[1], ops::MergeKeep::Second)?;
+            ops::record_review_edit(tx, idx, model, |tx, idx| {
+                ops::merge_transcript_lines(tx, idx, &id, &spec, model, &fx.config.live)
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap();
+        edit.replay(&fx.lib, false).unwrap();
+        let _ = super::tests::run(&fx, &cache);
+        assert_eq!(
+            fx.lib.load_meeting(&id).unwrap().utterance_people[0].person_id,
+            keep
+        );
+        let learned = || {
+            fx.lib
+                .load_voiceprints(&keep)
+                .unwrap()
+                .embeddings
+                .iter()
+                .any(|vp| vp.source.line.is_some())
+        };
+        assert!(!learned());
+        let attribute = |name| {
+            ops::with_index(&fx.lib, |tx, idx| {
+                let fp = ops::segment_fingerprint(&tx.load_meeting(&id)?.segments[1]);
+                ops::record_review_edit(tx, idx, model, |tx, idx| {
+                    ops::set_utterance_people(tx, idx, &id, &[fp], name, model)
+                })
+            })
+            .unwrap()
+            .1
+            .expect("reconfirming a line needs its own Undo")
+        };
+        let mut renewal = attribute(Some(keep.as_str()));
+        if !forget {
+            let mut clear = attribute(None);
+            let _ = super::tests::run(&fx, &cache);
+            assert!(!learned());
+            clear.replay(&fx.lib, false).unwrap();
+            let mut repeat = attribute(Some(keep.as_str()));
+            let _ = super::tests::run(&fx, &cache);
+            assert!(learned());
+            for redo in [false, true, false] {
+                repeat.replay(&fx.lib, redo).unwrap();
+                let _ = super::tests::run(&fx, &cache);
+                assert!(learned());
+                assert!(!removed(&keep));
+            }
+            for redo in [true, false] {
+                clear.replay(&fx.lib, redo).unwrap();
+                let _ = super::tests::run(&fx, &cache);
+                assert_eq!(learned(), !redo);
+            }
+        }
+        renewal.replay(&fx.lib, false).unwrap();
+        let _ = super::tests::run(&fx, &cache);
+        assert!(!learned());
+        assert_eq!(removed(&keep), !forget);
+        for _ in 0..2 {
+            renewal.replay(&fx.lib, true).unwrap();
+            let _ = super::tests::run(&fx, &cache);
+            assert!(learned());
+            assert!(!removed(&keep));
+            renewal.replay(&fx.lib, false).unwrap();
+            assert!(!learned());
+            assert_eq!(removed(&keep), !forget);
+        }
+        merge.replay(&fx.lib, false).unwrap();
+        assert_eq!(removed(&source), !forget);
+    }
+
+    #[test]
+    fn queued_line_confirmation_cannot_reverse_a_later_removal() {
+        check_displaced_line_renewal(MergeTiming::BeforeClaim);
+    }
+
+    #[test]
+    fn undo_merge_after_line_extraction() {
+        check_displaced_line_renewal(MergeTiming::DuringExtraction);
+    }
+
+    fn check_displaced_line_renewal(timing: MergeTiming) {
+        use broscribe_core::ops;
+        let (fx, id, _) = three_turns_with_confirmed_first();
+        let model = &fx.config.profile.speaker_embedding;
+        let cache = fx._tmp.path().join("cache");
+        let confirm = || {
+            ops::with_index(&fx.lib, |tx, idx| {
+                let fp = ops::segment_fingerprint(&tx.load_meeting(&id)?.segments[1]);
+                ops::set_utterance_people(tx, idx, &id, &[fp], Some("Synthetic Bo"), model)
+            })
+            .unwrap()
+            .utterance_people[0]
+                .person_id
+                .clone()
+        };
+        let person = confirm();
+        let _ = super::tests::run(&fx, &cache);
+        let sample = fx.lib.load_voiceprints(&person).unwrap().embeddings[0].clone();
+        confirm();
+        fx.lib
+            .write(|tx| ops::remove_voice_sample(tx, &person, &sample.id))
+            .unwrap();
+        correct_segment(&fx, &id, model, 1);
+        let _ = super::tests::run(&fx, &cache);
+        let removed = fx.lib.load_voiceprints(&person).unwrap();
+        assert!(removed.explicitly_removed(&sample));
+        assert!(removed.embeddings.is_empty());
+
+        confirm();
+        let mut edit = undo_displaced_confirmation(&fx, timing, &sample, &person, || {
+            ops::with_index(&fx.lib, |tx, idx| {
+                let spec =
+                    ops::plan_line_merge(&tx.load_meeting(&id)?, &[1], ops::MergeKeep::Second)?;
+                ops::record_review_edit(tx, idx, model, |tx, idx| {
+                    ops::merge_transcript_lines(tx, idx, &id, &spec, model, &fx.config.live)
+                })
+            })
+            .unwrap()
+            .1
+            .unwrap()
+        });
+        let _ = super::tests::run(&fx, &cache);
+        let renewed = fx.lib.load_voiceprints(&person).unwrap();
+        assert!(!renewed.explicitly_removed(&sample));
+        assert_eq!(renewed.embeddings.len(), 1);
+        edit.replay(&fx.lib, true).unwrap();
+        assert!(
+            fx.lib
+                .load_voiceprints(&person)
+                .unwrap()
+                .embeddings
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn removing_line_and_speaker_samples_of_the_same_audio_blocks_an_older_job() {
+        use broscribe_core::ops;
+        let (fx, id, person) = three_turns_with_confirmed_first();
+        let model = &fx.config.profile.speaker_embedding;
+        let cache = fx._tmp.path().join("cache");
+        let confirm = || {
+            ops::with_index(&fx.lib, |tx, idx| {
+                let fp = ops::segment_fingerprint(&tx.load_meeting(&id)?.segments[0]);
+                ops::set_utterance_people(tx, idx, &id, &[fp], Some(person.as_str()), model)
+            })
+            .unwrap();
+        };
+        let prints = || fx.lib.load_voiceprints(&person).unwrap();
+        let remove = |key: &str| {
+            fx.lib
+                .write(|tx| ops::remove_voice_sample(tx, &person, key))
+                .unwrap();
+        };
+        let speaker = prints().embeddings.remove(0);
+        confirm();
+        let _ = super::tests::run(&fx, &cache);
+        let line = prints()
+            .embeddings
+            .into_iter()
+            .find(|p| p.source.line.is_some())
+            .unwrap();
+        assert_eq!(
+            (speaker.source.start, speaker.source.end),
+            (line.source.start, line.source.end)
+        );
+        remove(&speaker.id);
+        confirm();
+        remove(&line.id);
+        let _ = super::tests::run(&fx, &cache);
+        assert!(prints().embeddings.is_empty());
+        confirm();
+        let _ = super::tests::run(&fx, &cache);
+        let renewed = prints();
+        assert_eq!(renewed.embeddings[0].id, line.id);
+        assert!(renewed.explicitly_removed(&speaker));
+    }
+
+    #[test]
+    fn redo_sample_removal_rejects_a_line_rekeyed_by_an_independent_edit() {
+        use broscribe_core::ops;
+        let (fx, id, _) = three_turns_with_confirmed_first();
+        let model = &fx.config.profile.speaker_embedding;
+        let person = ops::with_index(&fx.lib, |tx, idx| {
+            let fp = ops::segment_fingerprint(&tx.load_meeting(&id)?.segments[1]);
+            ops::set_utterance_people(tx, idx, &id, &[fp], Some("Synthetic Bo"), model)
+        })
+        .unwrap()
+        .utterance_people[0]
+            .person_id
+            .clone();
+        let _ = super::tests::run(&fx, &fx._tmp.path().join("cache"));
+        let prints = || fx.lib.load_voiceprints(&person).unwrap();
+        let sample = prints().embeddings.remove(0);
+        let mut edit = ops::with_index(&fx.lib, |tx, idx| {
+            ops::record_review_edit(tx, idx, model, |tx, _| {
+                ops::remove_voice_sample(tx, &person, &sample.id)
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap();
+        edit.replay(&fx.lib, false).unwrap();
+        correct_segment(&fx, &id, model, 1);
+        let corrected = prints();
+        assert_ne!(corrected.embeddings[0].id, sample.id);
+        assert_eq!(
+            edit.replay(&fx.lib, true).unwrap_err().code(),
+            "identity_edit_changed"
+        );
+        assert_eq!(prints(), corrected);
+    }
+
+    #[test]
+    fn undo_sample_removal_respects_a_slot_filled_by_merge_learning() {
+        use broscribe_core::ops;
+        let (fx, id, person) = three_turns_with_confirmed_first();
+        let model = &fx.config.profile.speaker_embedding;
+        let prints = || fx.lib.load_voiceprints(&person).unwrap();
+        let mut full = prints();
+        let original = full.embeddings[0].clone();
+        for n in 1..identity::MAX_CONFIRMED {
+            let mut unrelated = original.clone();
+            unrelated.source.meeting_id = Some(fx.lib.new_meeting_id().unwrap());
+            unrelated.source.sha256 = None;
+            unrelated.id = format!("unrelated-{n}");
+            full.embeddings.push(unrelated);
+        }
+        fx.lib.write(|tx| tx.save_voiceprints(&full)).unwrap();
+        let mut removal = ops::with_index(&fx.lib, |tx, idx| {
+            let spec = ops::plan_line_merge(&tx.load_meeting(&id)?, &[0], ops::MergeKeep::First)?;
+            ops::merge_transcript_lines(tx, idx, &id, &spec, model, &fx.config.live)?;
+            ops::record_review_edit(tx, idx, model, |tx, _| {
+                ops::remove_voice_sample(tx, &person, &original.id)
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap();
+        assert_eq!(prints().embeddings.len(), identity::MAX_CONFIRMED - 1);
+        let _ = super::tests::run(&fx, &fx._tmp.path().join("cache"));
+        let refilled = prints();
+        assert_eq!(refilled.embeddings.len(), identity::MAX_CONFIRMED);
+        assert!(
+            full.embeddings[1..]
+                .iter()
+                .all(|p| refilled.embeddings.contains(p))
+        );
+        let new = refilled
+            .embeddings
+            .iter()
+            .find(|p| p.source.meeting_id.as_ref() == Some(&id))
+            .unwrap();
+        assert_eq!((new.source.start, new.source.end), (3.0, 6.0));
+        assert_eq!(
+            removal.replay(&fx.lib, false).unwrap_err().code(),
+            "identity_edit_changed"
+        );
+        assert_eq!(prints(), refilled);
+    }
+
+    #[test]
+    fn redo_split_keeps_renewed_line_learning_until_another_forget() {
+        use broscribe_core::ops;
+        let (fx, id, person) = three_turns_with_confirmed_first();
+        let model = &fx.config.profile.speaker_embedding;
+        let cache = fx._tmp.path().join("cache");
+        ops::with_index(&fx.lib, |tx, idx| {
+            ops::forget_voice(tx, idx, person.as_str())?;
+            let fp = ops::segment_fingerprint(&tx.load_meeting(&id)?.segments[1]);
+            ops::set_utterance_people(tx, idx, &id, &[fp], Some(person.as_str()), model)
+        })
+        .unwrap();
+        let check = |end| {
+            let _ = super::tests::run(&fx, &cache);
+            let prints = fx.lib.load_voiceprints(&person).unwrap();
+            assert_eq!(prints.embeddings.len(), 1);
+            assert_eq!(prints.embeddings[0].source.line.as_ref().unwrap().end, end);
+        };
+        check(6.0);
+        let mut edit = ops::with_index(&fx.lib, |tx, idx| {
+            let mut spec = ops::plan_line_split(
+                &tx.load_meeting(&id)?,
+                &[1],
+                1,
+                ops::SplitSpeakerTarget::NewSpeaker,
+            )?;
+            spec.split_segment.as_mut().unwrap().split_at_s = Some(5.0);
+            ops::record_review_edit(tx, idx, model, |tx, idx| {
+                ops::split_transcript_line(tx, idx, &id, &spec, model)
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap();
+        check(5.0);
+        edit.replay(&fx.lib, false).unwrap();
+        check(6.0);
+        edit.replay(&fx.lib, true).unwrap();
+        check(5.0);
+        edit.replay(&fx.lib, false).unwrap();
+        ops::with_index(&fx.lib, |tx, idx| {
+            ops::forget_voice(tx, idx, person.as_str())
+        })
+        .unwrap();
+        assert_eq!(
+            edit.replay(&fx.lib, true).unwrap_err().code(),
+            "identity_edit_changed"
+        );
+        let _ = super::tests::run(&fx, &cache);
+        assert!(
+            fx.lib
+                .load_voiceprints(&person)
+                .unwrap()
+                .embeddings
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn redo_split_withdraws_only_audio_transferred_after_undo() {
+        use broscribe_core::ops;
+        // Split at a segment boundary and inside the second segment.
+        for (words, boundary) in [(3, 3.0), (4, 4.5)] {
+            let (fx, id, person) = three_turns_with_confirmed_first();
+            let cache = fx._tmp.path().join("cache");
+            let model = &fx.config.profile.speaker_embedding;
+            let samples = || fx.lib.load_voiceprints(&person).unwrap().embeddings;
+            let original = samples()[0].id.clone();
+            let mut split = ops::with_index(&fx.lib, |tx, idx| {
+                let merge =
+                    ops::plan_line_merge(&tx.load_meeting(&id)?, &[0], ops::MergeKeep::First)?;
+                ops::merge_transcript_lines(tx, idx, &id, &merge, model, &fx.config.live)?;
+                let mut spec = ops::plan_line_split(
+                    &tx.load_meeting(&id)?,
+                    &[0, 1],
+                    words,
+                    ops::SplitSpeakerTarget::NewSpeaker,
+                )?;
+                if let Some(part) = &mut spec.split_segment {
+                    part.split_at_s = Some(boundary);
+                }
+                ops::record_review_edit(tx, idx, model, |tx, idx| {
+                    ops::split_transcript_line(tx, idx, &id, &spec, model)
+                })
+            })
+            .unwrap()
+            .1
+            .unwrap();
+            split.replay(&fx.lib, false).unwrap();
+            let _ = super::tests::run(&fx, &cache);
+            assert!(
+                samples()
+                    .iter()
+                    .any(|p| p.source.start == 0.0 && p.source.end == 6.0)
+            );
+
+            split.replay(&fx.lib, true).unwrap();
+            let check = || {
+                let current = samples();
+                assert!(
+                    current.iter().all(|p| p.source.end <= boundary),
+                    "split at {boundary}"
+                );
+                assert!(current.iter().any(|p| p.id == original));
+            };
+            check();
+            let _ = super::tests::run(&fx, &cache);
+            check();
+        }
+    }
+
+    #[test]
+    fn redo_split_keeps_the_unchanged_turn_learned_after_a_merge() {
+        use broscribe_core::ops;
+        let (fx, id, person) = three_turns_with_confirmed_first();
+        let cache = fx._tmp.path().join("cache");
+        let model = &fx.config.profile.speaker_embedding;
+        let first = SpeakerId::new(1).unwrap();
+        let mut split = ops::with_index(&fx.lib, |tx, idx| {
+            let merge = ops::plan_line_merge(&tx.load_meeting(&id)?, &[0], ops::MergeKeep::First)?;
+            ops::merge_transcript_lines(tx, idx, &id, &merge, model, &fx.config.live)?;
+            let mut spec = ops::plan_line_split(
+                &tx.load_meeting(&id)?,
+                &[2],
+                1,
+                ops::SplitSpeakerTarget::Speaker { speaker_id: first },
+            )?;
+            spec.split_segment.as_mut().unwrap().split_at_s = Some(7.5);
+            ops::record_review_edit(tx, idx, model, |tx, idx| {
+                ops::split_transcript_line(tx, idx, &id, &spec, model)
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap();
+        let _ = super::tests::run(&fx, &cache);
+        let samples = || fx.lib.load_voiceprints(&person).unwrap().embeddings;
+        let joined = samples()
+            .into_iter()
+            .find(|p| p.source.start == 0.0 && p.source.end == 6.0)
+            .unwrap();
+        split.replay(&fx.lib, false).unwrap();
+        let _ = super::tests::run(&fx, &cache);
+        assert!(samples().iter().all(|p| p.source.end <= 6.0));
+        split.replay(&fx.lib, true).unwrap();
+        assert!(samples().contains(&joined));
+    }
+
+    #[test]
+    fn split_refresh_survives_redo_and_a_second_edit_after_renewal() {
+        use broscribe_core::ops;
+        enum Next {
+            Redo,
+            Merge,
+            UndoSecondSplit,
+        }
+        for (next, refresh_first, forget) in [
+            (Next::Merge, true, false),
+            (Next::Merge, true, true),
+            (Next::Merge, false, false),
+            (Next::Redo, false, false),
+            (Next::UndoSecondSplit, false, false),
+            (Next::UndoSecondSplit, true, false),
+        ] {
+            let (fx, id, person) = three_turns_with_confirmed_first();
+            let model = &fx.config.profile.speaker_embedding;
+            let first = SpeakerId::new(1).unwrap();
+            let cache = fx._tmp.path().join("cache");
+            let (_, edit) = ops::with_index(&fx.lib, |tx, idx| {
+                ops::forget_voice(tx, idx, person.as_str())?;
+                let mut m = tx.load_meeting(&id)?;
+                set_test_turns(&mut m, &[1, 1, 1]);
+                let mut centroid = schema::Centroid::new(model, &[0.6, 0.8], 1);
+                centroid.ranges = vec![[0.0, 9.0]];
+                m.speaker_mut(first).unwrap().centroid = Some(centroid);
+                tx.save_meeting(&m)?;
+                idx.upsert_meeting(tx, &m)?;
+                ops::name_speaker(tx, idx, &id, first, person.as_str(), vec![], model)?;
+                let spec = ops::plan_line_split(
+                    &tx.load_meeting(&id)?,
+                    &[0, 1],
+                    3,
+                    ops::SplitSpeakerTarget::NewSpeaker,
+                )?;
+                ops::record_review_edit(tx, idx, model, |tx, idx| {
+                    ops::split_transcript_line(tx, idx, &id, &spec, model)
+                })
+            })
+            .unwrap();
+            assert!(
+                fx.lib
+                    .load_voiceprints(&person)
+                    .unwrap()
+                    .embeddings
+                    .is_empty()
+            );
+            if refresh_first {
+                run_centroid_refresh(&fx);
+            }
+            if matches!(next, Next::Redo) {
+                let mut edit = edit.unwrap();
+                edit.replay(&fx.lib, false).unwrap();
+                let _ = super::tests::run(&fx, &cache);
+                edit.replay(&fx.lib, true).unwrap();
+            } else if matches!(next, Next::UndoSecondSplit) {
+                let mut later = ops::with_index(&fx.lib, |tx, idx| {
+                    let mut spec = ops::plan_line_split(
+                        &tx.load_meeting(&id)?,
+                        &[2],
+                        1,
+                        ops::SplitSpeakerTarget::NewSpeaker,
+                    )?;
+                    spec.split_segment.as_mut().unwrap().split_at_s = Some(7.5);
+                    ops::record_review_edit(tx, idx, model, |tx, idx| {
+                        ops::split_transcript_line(tx, idx, &id, &spec, model)
+                    })
+                })
+                .unwrap()
+                .1
+                .unwrap();
+                // Both the earlier centroid job and its child can have expired.
+                let _ = super::tests::run(&fx, &cache);
+                later.replay(&fx.lib, false).unwrap();
+            } else {
+                // Move another turn away while either job is still pending.
+                ops::with_index(&fx.lib, |tx, idx| {
+                    if forget {
+                        ops::forget_voice(tx, idx, person.as_str())?;
+                    }
+                    let spec =
+                        ops::plan_line_merge(&tx.load_meeting(&id)?, &[0], ops::MergeKeep::Second)?;
+                    ops::merge_transcript_lines(tx, idx, &id, &spec, model, &fx.config.live)
+                })
+                .unwrap();
+            }
+            let _ = super::tests::run(&fx, &cache);
+            let m = fx.lib.load_meeting(&id).unwrap();
+            let centroid = m.speaker(first).unwrap().centroid.as_ref();
+            let samples = fx.lib.load_voiceprints(&person).unwrap();
+            assert_eq!(centroid.is_some(), !forget, "refresh={refresh_first}");
+            assert_eq!(samples.embeddings.is_empty(), forget);
+            if !forget && matches!(next, Next::Merge) {
+                assert_eq!(centroid.unwrap().ranges, [[6.0, 9.0]]);
+            }
+        }
+    }
+
+    #[test]
+    fn undo_shortening_a_displayed_line_preserves_both_samples_and_keep() {
+        use broscribe_core::ops;
+        let (fx, id, _) = three_turns_with_confirmed_first();
+        let model = &fx.config.profile.speaker_embedding;
+        let cache = fx._tmp.path().join("cache");
+        let person = ops::with_index(&fx.lib, |tx, idx| {
+            let mut m = tx.load_meeting(&id)?;
+            set_test_turns(&mut m, &[1, 1, 3]);
+            tx.save_meeting(&m)?;
+            let fps = m.segments[..2]
+                .iter()
+                .map(ops::segment_fingerprint)
+                .collect::<Vec<_>>();
+            ops::set_utterance_people(tx, idx, &id, &fps, Some("Synthetic Bo"), model)
+        })
+        .unwrap()
+        .utterance_people[0]
+            .person_id
+            .clone();
+        let _ = super::tests::run(&fx, &cache);
+        let prints = || fx.lib.load_voiceprints(&person).unwrap().embeddings;
+        let original = prints();
+        assert_eq!(original.len(), 2);
+        let first = original
+            .iter()
+            .find(|p| p.source.line.as_ref().unwrap().start == 0.0)
+            .unwrap();
+        let kept = fx.lib.person_dir(&person).join("identity-checks.json");
+        let entry = format!("sample/{}/{model}", first.id);
+        let decision = serde_json::json!({entry: "kept"});
+        fsutil::write_json_atomic(&kept, &decision).unwrap();
+        let mut edit = ops::with_index(&fx.lib, |tx, idx| {
+            let edits = ops::plan_line_text_edits(&tx.load_meeting(&id)?, &[0, 1], "Shortened")?;
+            ops::record_review_edit(tx, idx, model, |tx, idx| {
+                ops::edit_transcript_text(tx, idx, &id, &edits, None, Some(model))
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap();
+        for _ in 0..2 {
+            let _ = super::tests::run(&fx, &cache);
+            assert_eq!(prints().len(), 1);
+            edit.replay(&fx.lib, false).unwrap();
+            let restored = prints();
+            assert_eq!(restored.len(), 2);
+            assert!(original.iter().all(|sample| restored.contains(sample)));
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&std::fs::read(&kept).unwrap())
+                    .unwrap(),
+                decision
+            );
+            edit.replay(&fx.lib, true).unwrap();
+        }
+    }
+
+    #[test]
+    fn renaming_after_forgetting_a_different_person_refreshes_the_speaker() {
+        use broscribe_core::ops;
+        for drain_before_split in [true, false] {
+            let (fx, id, person) = three_turns_with_confirmed_first();
+            let model = &fx.config.profile.speaker_embedding;
+            let first = SpeakerId::new(1).unwrap();
+            let queue = Queue::open(fx.lib.root()).unwrap();
+            let cache = fx._tmp.path().join("cache");
+            let name = || {
+                ops::with_index(&fx.lib, |tx, idx| {
+                    let named =
+                        ops::name_speaker(tx, idx, &id, first, person.as_str(), vec![], model)?;
+                    let input = ConfirmInput {
+                        meeting_id: id.clone(),
+                        speaker_id: named.speaker_id,
+                        person_id: named.person_id,
+                        model: model.clone(),
+                    };
+                    let revision = TranscriptRevision::capture(&tx.load_meeting(&id)?)?;
+                    queue.enqueue_confirmation(tx, &input.key(), input.to_json(), &revision)
+                })
+                .unwrap()
+            };
+            let old = name();
+            if drain_before_split {
+                let _ = super::tests::run(&fx, &cache);
+            } else {
+                // Simulate the interval between worker completion and cleanup.
+                fx.lib
+                    .write(|tx| queue.set_state(tx, &old, JobState::Done, None))
+                    .unwrap();
+            }
+            ops::with_index(&fx.lib, |tx, idx| {
+                let other = ops::name_speaker(tx, idx, &id, first, "Synthetic Bo", vec![], model)?;
+                ops::forget_person(tx, idx, other.person_id.as_str())
+            })
+            .unwrap();
+            let prints = || fx.lib.load_voiceprints(&person).unwrap().embeddings;
+            let renewed = name();
+            assert!(prints().is_empty());
+            if drain_before_split {
+                let _ = super::tests::run(&fx, &cache);
+                assert!(
+                    !prints().is_empty(),
+                    "a fresh name can learn without the old centroid"
+                );
+                assert_ne!(old, renewed);
+                // A new explicit request also restarts identical completed work.
+                let done = name();
+                fx.lib
+                    .write(|tx| queue.set_state(tx, &done, JobState::Done, None))
+                    .unwrap();
+                let repeated = name();
+                assert_eq!(queue.get(&repeated).unwrap().state, JobState::Queued);
+                let _ = super::tests::run(&fx, &cache);
+            }
+            ops::with_index(&fx.lib, |tx, idx| {
+                let mut spec = ops::plan_line_split(
+                    &tx.load_meeting(&id)?,
+                    &[0],
+                    1,
+                    ops::SplitSpeakerTarget::NewSpeaker,
+                )?;
+                spec.split_segment.as_mut().unwrap().split_at_s = Some(1.75);
+                ops::split_transcript_line(tx, idx, &id, &spec, model)
+            })
+            .unwrap();
+            let _ = super::tests::run(&fx, &cache);
+            assert!(
+                fx.lib
+                    .load_meeting(&id)
+                    .unwrap()
+                    .speaker(first)
+                    .unwrap()
+                    .centroid
+                    .is_some()
+            );
+            assert!(prints().iter().any(|vp| vp.source.end == 1.75));
+        }
+    }
+
+    #[test]
+    fn split_or_merge_respects_a_pending_session_name_and_a_later_forget() {
+        use broscribe_core::ops;
+        for (merge_after_spelling, forget_again) in
+            [(false, true), (false, false), (true, true), (true, false)]
+        {
+            let (fx, id, person) = three_turns_with_confirmed_first();
+            let model = &fx.config.profile.speaker_embedding;
+            let first = SpeakerId::new(1).unwrap();
+            ops::with_index(&fx.lib, |tx, idx| {
+                // The first queued request loses its authorization at Forget.
+                // The new explicit name uses the same meeting, speaker and person.
+                let old = ConfirmInput {
+                    meeting_id: id.clone(),
+                    speaker_id: first,
+                    person_id: person.clone(),
+                    model: model.clone(),
+                };
+                let revision = TranscriptRevision::capture(&tx.load_meeting(&id)?)?;
+                Queue::open(tx.root())?.enqueue_confirmation(
+                    tx,
+                    &old.key(),
+                    old.to_json(),
+                    &revision,
+                )?;
+                ops::forget_voice(tx, idx, person.as_str())?;
+                let named = ops::name_speaker(tx, idx, &id, first, person.as_str(), vec![], model)?;
+                let input = ConfirmInput {
+                    meeting_id: id.clone(),
+                    speaker_id: named.speaker_id,
+                    person_id: named.person_id,
+                    model: model.clone(),
+                };
+                let m = tx.load_meeting(&id)?;
+                assert!(m.speaker(first).unwrap().centroid.is_none());
+                Queue::open(tx.root())?.enqueue_confirmation(
+                    tx,
+                    &input.key(),
+                    input.to_json(),
+                    &TranscriptRevision::capture(&m)?,
+                )?;
+                Ok(())
+            })
+            .unwrap();
+            if merge_after_spelling {
+                // Editing the third speaker changes the transcript revision
+                // without changing the first speaker's recording or turns.
+                ops::with_index(&fx.lib, |tx, idx| {
+                    let edits = ops::plan_line_text_edits(
+                        &tx.load_meeting(&id)?,
+                        &[2],
+                        "Revised sentence.",
+                    )?;
+                    ops::edit_transcript_text(tx, idx, &id, &edits, None, Some(model))
+                })
+                .unwrap();
+            }
+            ops::with_index(&fx.lib, |tx, idx| {
+                if forget_again {
+                    ops::forget_voice(tx, idx, person.as_str())?;
+                }
+                if merge_after_spelling {
+                    let spec =
+                        ops::plan_line_merge(&tx.load_meeting(&id)?, &[0], ops::MergeKeep::First)?;
+                    ops::merge_transcript_lines(tx, idx, &id, &spec, model, &fx.config.live)?;
+                    return Ok(());
+                }
+                let mut spec = ops::plan_line_split(
+                    &tx.load_meeting(&id)?,
+                    &[0],
+                    1,
+                    ops::SplitSpeakerTarget::NewSpeaker,
+                )?;
+                spec.split_segment.as_mut().unwrap().split_at_s = Some(1.75);
+                ops::split_transcript_line(tx, idx, &id, &spec, model)?;
+                Ok(())
+            })
+            .unwrap();
+            let _ = super::tests::run(&fx, &fx._tmp.path().join("cache"));
+            let m = fx.lib.load_meeting(&id).unwrap();
+            assert_eq!(m.speaker(first).unwrap().centroid.is_none(), forget_again);
+            assert_eq!(
+                fx.lib
+                    .load_voiceprints(&person)
+                    .unwrap()
+                    .embeddings
+                    .is_empty(),
+                forget_again
+            );
+        }
+    }
+
+    #[test]
+    fn undo_split_keeps_a_new_line_correction_on_the_right_half() {
+        use broscribe_core::ops;
+        let (fx, id, person) = three_turns_with_confirmed_first();
+        let model = &fx.config.profile.speaker_embedding;
+        let mut edit = ops::with_index(&fx.lib, |tx, idx| {
+            let mut spec = ops::plan_line_split(
+                &tx.load_meeting(&id)?,
+                &[0],
+                1,
+                ops::SplitSpeakerTarget::NewSpeaker,
+            )?;
+            spec.split_segment.as_mut().unwrap().split_at_s = Some(1.5);
+            ops::record_review_edit(tx, idx, model, |tx, idx| {
+                ops::split_transcript_line(tx, idx, &id, &spec, model)
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap();
+        let corrected = ops::with_index(&fx.lib, |tx, idx| {
+            let m = tx.load_meeting(&id)?;
+            let right = m.segments.iter().find(|s| s.start == 1.5).unwrap();
+            ops::set_utterance_people(
+                tx,
+                idx,
+                &id,
+                &[ops::segment_fingerprint(right)],
+                Some("Synthetic Bo"),
+                model,
+            )
+        })
+        .unwrap();
+        assert_eq!(
+            edit.replay(&fx.lib, false).unwrap_err().code(),
+            "identity_edit_changed"
+        );
+        assert_eq!(fx.lib.load_meeting(&id).unwrap(), corrected);
+        assert!(
+            fx.lib
+                .load_voiceprints(&person)
+                .unwrap()
+                .embeddings
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn undo_sample_removal_rechecks_the_line_or_speaker_after_a_merge() {
+        use broscribe_core::ops;
+        for line in [true, false] {
+            let (fx, id, mut person) = three_turns_with_confirmed_first();
+            let model = &fx.config.profile.speaker_embedding;
+            if line {
+                let corrected = ops::with_index(&fx.lib, |tx, idx| {
+                    let fp = ops::segment_fingerprint(&tx.load_meeting(&id)?.segments[1]);
+                    ops::set_utterance_people(tx, idx, &id, &[fp], Some("Synthetic Bo"), model)
+                })
+                .unwrap();
+                person = corrected.utterance_people[0].person_id.clone();
+                let _ = super::tests::run(&fx, &fx._tmp.path().join("cache"));
+            }
+            let original = fx.lib.load_voiceprints(&person).unwrap().embeddings[0].clone();
+            assert_eq!(original.source.line.is_some(), line);
+            let mut removal = ops::with_index(&fx.lib, |tx, idx| {
+                ops::record_review_edit(tx, idx, model, |tx, _| {
+                    ops::remove_voice_sample(tx, &person, &original.id)
+                })
+            })
+            .unwrap()
+            .1
+            .unwrap();
+            // Before the merge the same receipt is reversible.
+            removal.replay(&fx.lib, false).unwrap();
+            assert!(
+                fx.lib
+                    .load_voiceprints(&person)
+                    .unwrap()
+                    .embeddings
+                    .contains(&original)
+            );
+            removal.replay(&fx.lib, true).unwrap();
+            ops::with_index(&fx.lib, |tx, idx| {
+                let spec = ops::plan_line_merge(
+                    &tx.load_meeting(&id)?,
+                    &[u32::from(line)],
+                    ops::MergeKeep::Second,
+                )?;
+                ops::merge_transcript_lines(tx, idx, &id, &spec, model, &fx.config.live)
+            })
+            .unwrap();
+            assert_eq!(
+                removal.replay(&fx.lib, false).unwrap_err().code(),
+                "identity_edit_changed"
+            );
+            let prints = fx.lib.load_voiceprints(&person).unwrap();
+            assert!(prints.explicitly_removed(&original));
+            assert!(prints.embeddings.is_empty());
+        }
+    }
+
+    #[test]
+    fn split_does_not_restore_a_removed_sample_from_an_untouched_turn() {
+        use broscribe_core::ops;
+        let (fx, id, person) = three_turns_with_confirmed_first();
+        let model = &fx.config.profile.speaker_embedding;
+        let sample = fx.lib.load_voiceprints(&person).unwrap().embeddings[0].clone();
+        ops::with_index(&fx.lib, |tx, idx| {
+            let mut m = tx.load_meeting(&id)?;
+            let first = SpeakerId::new(1).unwrap();
+            let name = m.speaker(first).unwrap().clone();
+            set_test_turns(&mut m, &[1, 2, 1]);
+            let sp = m.speaker_mut(first).unwrap();
+            sp.assignment = name.assignment;
+            sp.person_id = name.person_id;
+            sp.centroid = name.centroid;
+            tx.save_meeting(&m)?;
+            idx.upsert_meeting(tx, &m)?;
+            ops::remove_voice_sample(tx, &person, &sample.id)?;
+            let mut spec = ops::plan_line_split(&m, &[2], 1, ops::SplitSpeakerTarget::NewSpeaker)?;
+            spec.split_segment.as_mut().unwrap().split_at_s = Some(7.5);
+            ops::split_transcript_line(tx, idx, &id, &spec, model)
+        })
+        .unwrap();
+        let _ = super::tests::run(&fx, &fx._tmp.path().join("cache"));
+        let prints = fx.lib.load_voiceprints(&person).unwrap();
+        assert!(prints.explicitly_removed(&sample));
+        assert!(prints.embeddings.iter().all(|p| p.id != sample.id));
+    }
+
+    #[test]
+    fn undo_correction_only_merge_rechecks_the_confirmed_owner() {
+        use broscribe_core::ops;
+        for rename in [true, false] {
+            let (fx, id, ana) = three_turns_with_confirmed_first();
+            let model = &fx.config.profile.speaker_embedding;
+            let first = SpeakerId::new(1).unwrap();
+            let original = fx.lib.load_voiceprints(&ana).unwrap();
+            assert_eq!(original.embeddings.len(), 1);
+            // Both turns belong to the same speaker. Only the second
+            // line has a correction, so the first still teaches Ana.
+            let corrected = ops::with_index(&fx.lib, |tx, idx| {
+                let join =
+                    ops::plan_line_merge(&tx.load_meeting(&id)?, &[0], ops::MergeKeep::First)?;
+                ops::merge_transcript_lines(tx, idx, &id, &join, model, &fx.config.live)?;
+                let line = ops::segment_fingerprint(&tx.load_meeting(&id)?.segments[1]);
+                ops::set_utterance_people(tx, idx, &id, &[line], Some("Synthetic Bo"), model)
+            })
+            .unwrap();
+            let bo = &corrected.utterance_people[0].person_id;
+            assert_eq!(fx.lib.load_voiceprints(&ana).unwrap(), original);
+            let mut edit = ops::with_index(&fx.lib, |tx, idx| {
+                let join = ops::plan_line_merge(&corrected, &[0], ops::MergeKeep::Second)?;
+                ops::record_review_edit(tx, idx, model, |tx, idx| {
+                    ops::merge_transcript_lines(tx, idx, &id, &join, model, &fx.config.live)
+                })
+            })
+            .unwrap()
+            .1
+            .unwrap();
+            assert!(fx.lib.load_voiceprints(&ana).unwrap().embeddings.is_empty());
+            if !rename {
+                edit.replay(&fx.lib, false).unwrap();
+                assert_eq!(fx.lib.load_voiceprints(&ana).unwrap(), original);
+                edit.replay(&fx.lib, true).unwrap();
+            }
+            ops::with_index(&fx.lib, |tx, idx| {
+                if rename {
+                    ops::name_speaker(tx, idx, &id, first, bo.as_str(), vec![], model)?;
+                } else {
+                    ops::unconfirm_speaker(tx, idx, &id, first, Some(ana.as_str()), model, None)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+            let after = fx.lib.load_meeting(&id).unwrap();
+            let samples = |person| fx.lib.load_voiceprints(person).unwrap();
+            let before = (samples(&ana), samples(bo));
+            assert!(before.0.embeddings.is_empty());
+            assert_ne!(after.speaker(first).unwrap().named_person(), Some(&ana));
+            let undo = edit.replay(&fx.lib, false);
+            assert!(
+                !samples(&ana).embeddings.contains(&original.embeddings[0]),
+                "Undo restored the former owner's original confirmation"
+            );
+            assert_eq!(undo.unwrap_err().code(), "identity_edit_changed");
+            assert_eq!(fx.lib.load_meeting(&id).unwrap(), after);
+            assert_eq!((samples(&ana), samples(bo)), before);
+        }
+    }
+
+    #[test]
+    fn undo_unconfirm_respects_a_later_line_correction() {
+        use broscribe_core::ops;
+        let (fx, id, person) = three_turns_with_confirmed_first();
+        let model = &fx.config.profile.speaker_embedding;
+        let mut edit = ops::with_index(&fx.lib, |tx, idx| {
+            ops::record_review_edit(tx, idx, model, |tx, idx| {
+                ops::unconfirm_speaker(
+                    tx,
+                    idx,
+                    &id,
+                    SpeakerId::new(1).unwrap(),
+                    Some(person.as_str()),
+                    model,
+                    None,
+                )
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap();
+        let corrected = ops::with_index(&fx.lib, |tx, idx| {
+            let line = ops::segment_fingerprint(&tx.load_meeting(&id)?.segments[0]);
+            ops::set_utterance_people(tx, idx, &id, &[line], Some("Synthetic Bo"), model)
+        })
+        .unwrap();
+        assert_eq!(
+            edit.replay(&fx.lib, false).unwrap_err().code(),
+            "identity_edit_changed"
+        );
+        assert_eq!(fx.lib.load_meeting(&id).unwrap(), corrected);
+        assert!(
+            fx.lib
+                .load_voiceprints(&person)
+                .unwrap()
+                .embeddings
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn split_refreshes_an_automatic_match_in_a_later_meeting_after_renewal() {
+        use crate::import::{ImportOptions, import_file};
+        use broscribe_core::ops;
+        let (fx, id, person) = three_turns_with_confirmed_first();
+        let model = &fx.config.profile.speaker_embedding;
+        let first = SpeakerId::new(1).unwrap();
+        let mut models = crate::testutil::models();
+        ops::with_index(&fx.lib, |tx, idx| {
+            ops::forget_voice(tx, idx, person.as_str())?;
+            let samples = confirmation_samples(
+                tx.library(),
+                &fx.chain,
+                models.embedder.as_ref(),
+                &id,
+                first,
+            )?;
+            ops::name_speaker(tx, idx, &id, first, person.as_str(), samples, model)
+        })
+        .unwrap();
+        assert!(
+            !fx.lib
+                .load_voiceprints(&person)
+                .unwrap()
+                .embeddings
+                .is_empty()
+        );
+        let wav = fx.wav("later.wav", &[(Some(0), 3.0), (Some(1), 3.0)]);
+        let later = import_file(&fx.env(), &mut models, &wav, &ImportOptions::default())
+            .unwrap()
+            .meeting_id;
+        ops::with_index(&fx.lib, |tx, idx| {
+            let mut m = tx.load_meeting(&later)?;
+            set_test_turns(&mut m, &[1, 1]);
+            let sp = m.speaker_mut(first).unwrap();
+            sp.assignment = Assignment::Auto;
+            sp.auto_source = Some(schema::AutoNameSource::Voice);
+            sp.person_id = Some(person.clone());
+            let mut centroid = schema::Centroid::new(model, &[0.6, 0.8], 1);
+            centroid.ranges = vec![[0.0, 6.0]];
+            sp.centroid = Some(centroid);
+            tx.save_meeting(&m)?;
+            idx.upsert_meeting(tx, &m)?;
+            let spec = ops::plan_line_split(&m, &[0, 1], 3, ops::SplitSpeakerTarget::NewSpeaker)?;
+            ops::split_transcript_line(tx, idx, &later, &spec, model)
+        })
+        .unwrap();
+        let _ = super::tests::run(&fx, &fx._tmp.path().join("cache"));
+        let m = fx.lib.load_meeting(&later).unwrap();
+        assert!(m.speaker(first).unwrap().centroid.is_some());
+    }
+
+    #[test]
+    fn replay_split_allows_naming_before_the_centroid_refresh() {
+        use broscribe_core::ops;
+        let (fx, id, _) = three_turns_with_confirmed_first();
+        let model = &fx.config.profile.speaker_embedding;
+        let cache = fx._tmp.path().join("cache");
+        ops::with_index(&fx.lib, |tx, idx| {
+            let spec = ops::plan_line_merge(&tx.load_meeting(&id)?, &[1], ops::MergeKeep::First)?;
+            ops::merge_transcript_lines(tx, idx, &id, &spec, model, &fx.config.live)
+        })
+        .unwrap();
+        let _ = super::tests::run(&fx, &cache);
+        let (outcome, edit) = ops::with_index(&fx.lib, |tx, idx| {
+            let spec = ops::plan_line_split(
+                &tx.load_meeting(&id)?,
+                &[1, 2],
+                3,
+                ops::SplitSpeakerTarget::NewSpeaker,
+            )?;
+            ops::record_review_edit(tx, idx, model, |tx, idx| {
+                ops::split_transcript_line(tx, idx, &id, &spec, model)
+            })
+        })
+        .unwrap();
+        let mut edit = edit.unwrap();
+        let (_, events) = super::tests::run(&fx, &cache);
+        let refreshed = || {
+            fx.lib
+                .load_meeting(&id)
+                .unwrap()
+                .speaker(outcome.new_speaker)
+                .unwrap()
+                .centroid
+                .is_some()
+        };
+        assert!(refreshed(), "{events:?}");
+        edit.replay(&fx.lib, false).unwrap();
+        edit.replay(&fx.lib, true).unwrap();
+        assert!(!refreshed());
+        ops::with_index(&fx.lib, |tx, idx| {
+            ops::name_speaker(
+                tx,
+                idx,
+                &id,
+                outcome.new_speaker,
+                "Synthetic Bo",
+                vec![],
+                model,
+            )
+        })
+        .unwrap();
+        let _ = super::tests::run(&fx, &cache);
+        assert!(refreshed(), "naming must not discard the pending refresh");
+    }
+
+    #[test]
+    fn chained_merge_replay_restores_pending_work_for_an_emptied_speaker() {
+        use broscribe_core::ops;
+        let (fx, id, person) = three_turns_with_confirmed_first();
+        let model = &fx.config.profile.speaker_embedding;
+        let cache = fx._tmp.path().join("cache");
+        let original = fx.lib.load_voiceprints(&person).unwrap().embeddings[0].clone();
+        fx.lib
+            .write(|tx| ops::remove_voice_sample(tx, &person, &original.id))
+            .unwrap();
+        let merge = |keep| {
+            ops::with_index(&fx.lib, |tx, idx| {
+                let spec = ops::plan_line_merge(&tx.load_meeting(&id)?, &[0], keep)?;
+                ops::record_review_edit(tx, idx, model, |tx, idx| {
+                    ops::merge_transcript_lines(tx, idx, &id, &spec, model, &fx.config.live)
+                })
+            })
+            .unwrap()
+            .1
+            .unwrap()
+        };
+        let mut first = merge(ops::MergeKeep::First);
+        let mut second = merge(ops::MergeKeep::Second);
+        let _ = super::tests::run(&fx, &cache);
+        assert!(
+            fx.lib
+                .load_voiceprints(&person)
+                .unwrap()
+                .embeddings
+                .is_empty()
+        );
+        second.replay(&fx.lib, false).unwrap();
+        let _ = super::tests::run(&fx, &cache);
+        let prints = fx.lib.load_voiceprints(&person).unwrap();
+        assert!(prints.explicitly_removed(&original));
+        assert!(
+            prints.embeddings.iter().any(|vp| vp.source.end > 3.5),
+            "Undo refreshes AB"
+        );
+        first.replay(&fx.lib, false).unwrap();
+        let _ = super::tests::run(&fx, &cache);
+        assert!(
+            fx.lib
+                .load_voiceprints(&person)
+                .unwrap()
+                .embeddings
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn chained_merge_replay_reissues_confirmation_for_the_restored_audio() {
+        use broscribe_core::ops;
+        let (fx, id, person) = three_turns_with_confirmed_first();
+        let cache = fx._tmp.path().join("cache");
+        let model = fx.config.profile.speaker_embedding.clone();
+        let original = fx.lib.load_voiceprints(&person).unwrap().embeddings[0]
+            .id
+            .clone();
+        let merge_next = || {
+            ops::with_index(&fx.lib, |tx, idx| {
+                let meeting = tx.load_meeting(&id)?;
+                let spec = ops::plan_line_merge(&meeting, &[0], ops::MergeKeep::First)?;
+                ops::record_review_edit(tx, idx, &model, |tx, idx| {
+                    ops::merge_transcript_lines(
+                        tx,
+                        idx,
+                        &meeting.id,
+                        &spec,
+                        &model,
+                        &fx.config.live,
+                    )
+                })
+            })
+            .unwrap()
+            .1
+            .unwrap()
+        };
+        let mut first = merge_next();
+        let mut second = merge_next();
+        let learned_after = |time| {
+            fx.lib
+                .load_voiceprints(&person)
+                .unwrap()
+                .embeddings
+                .iter()
+                .any(|sample| sample.source.end > time)
+        };
+        let _ = super::tests::run(&fx, &cache);
+        assert!(learned_after(6.5));
+        fx.lib
+            .write(|tx| ops::remove_voice_sample(tx, &person, &original))
+            .unwrap();
+        second.replay(&fx.lib, false).unwrap();
+        assert!(!learned_after(6.5), "Undo withdraws ABC");
+        let _ = super::tests::run(&fx, &cache);
+        assert!(
+            learned_after(3.5) && !learned_after(6.5),
+            "Undo refreshes AB"
+        );
+        first.replay(&fx.lib, false).unwrap();
+        assert!(!learned_after(3.5));
+        let _ = super::tests::run(&fx, &cache);
+        assert!(
+            !fx.lib
+                .load_voiceprints(&person)
+                .unwrap()
+                .embeddings
+                .iter()
+                .any(|vp| vp.id == original),
+            "Undo must not relearn a sample removed in People"
+        );
+        first.replay(&fx.lib, true).unwrap();
+        let _ = super::tests::run(&fx, &cache);
+        assert!(
+            learned_after(3.5) && !learned_after(6.5),
+            "Redo refreshes AB"
+        );
+        second.replay(&fx.lib, true).unwrap();
+        let _ = super::tests::run(&fx, &cache);
+        assert!(learned_after(6.5), "Redo refreshes ABC");
+
+        // This sample did not exist in either merge receipt.
+        let abc = fx
+            .lib
+            .load_voiceprints(&person)
+            .unwrap()
+            .embeddings
+            .into_iter()
+            .find(|sample| sample.source.end > 6.5)
+            .unwrap()
+            .id;
+        let mut removal = ops::with_index(&fx.lib, |tx, idx| {
+            ops::record_review_edit(tx, idx, &model, |tx, _| {
+                ops::remove_voice_sample(tx, &person, &abc)
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap();
+        let has_abc = || {
+            fx.lib
+                .load_voiceprints(&person)
+                .unwrap()
+                .embeddings
+                .iter()
+                .any(|vp| vp.id == abc)
+        };
+        assert!(!has_abc());
+        // The user undoes both decisions in order, then redoes them.
+        // Background learning may complete on either side of removal Redo.
+        for finish_first in [false, true] {
+            removal.replay(&fx.lib, false).unwrap();
+            assert!(has_abc());
+            second.replay(&fx.lib, false).unwrap();
+            assert!(!has_abc());
+            second.replay(&fx.lib, true).unwrap();
+            if finish_first {
+                let _ = super::tests::run(&fx, &cache);
+                assert!(has_abc());
+            }
+            removal.replay(&fx.lib, true).unwrap();
+            let _ = super::tests::run(&fx, &cache);
+            assert!(!has_abc());
+        }
+        second.replay(&fx.lib, false).unwrap();
+        let _ = super::tests::run(&fx, &cache);
+        second.replay(&fx.lib, true).unwrap();
+        let _ = super::tests::run(&fx, &cache);
+        assert!(
+            !has_abc(),
+            "Redo must not relearn a later sample removed in People"
+        );
+    }
+
+    #[test]
+    fn replay_distinguishes_moved_samples_from_manual_removals() {
+        use crate::import::{ImportOptions, import_file};
+        use broscribe_core::ops;
+        let fx = Fixture::new();
+        let cache = fx._tmp.path().join("cache");
+        let model = fx.config.profile.speaker_embedding.clone();
+        let wav = fx.wav("same-person.wav", &[(Some(0), 6.0)]);
+        let mut models = crate::testutil::models();
+        let out = import_file(&fx.env(), &mut models, &wav, &ImportOptions::default()).unwrap();
+        let id = &out.meeting_id;
+        let first = SpeakerId::new(1).unwrap();
+        let second = SpeakerId::new(2).unwrap();
+        let person = schema::Person::new(fx.lib.new_person_id(), "Synthetic Ana");
+        fx.lib
+            .write(|tx| {
+                tx.save_person(&person)?;
+                let mut m = tx.load_meeting(id)?;
+                let centroid = m.speaker(first).unwrap().centroid.clone().unwrap();
+                set_test_turns(&mut m, &[1, 2]);
+                m.segments[0].end = 2.5;
+                m.speakers[0].clean_speech = vec![[0.0, 2.5]];
+                m.speakers[0].talk_s = 2.5;
+                // Empty text is hidden in the transcript. The unassigned
+                // interval still separates the worker's two audio ranges.
+                let mut gap = m.segments[0].clone();
+                gap.id = 2;
+                gap.start = 2.5;
+                gap.end = 3.0;
+                gap.speaker = None;
+                gap.text.clear();
+                m.segments.insert(1, gap);
+                for sp in &mut m.speakers {
+                    sp.centroid = Some(centroid.clone());
+                    sp.assignment = Assignment::Confirmed;
+                    sp.person_id = Some(person.id.clone());
+                }
+                tx.save_meeting(&m)?;
+                let samples = confirmation_samples(
+                    tx.library(),
+                    &fx.chain,
+                    models.embedder.as_ref(),
+                    id,
+                    second,
+                )?;
+                let sample = sample_voiceprint(
+                    &person.id,
+                    &model,
+                    &m,
+                    second,
+                    &m.speaker_namespace,
+                    &samples[0],
+                    VoiceprintKind::Confirmation,
+                );
+                tx.upsert_voiceprints(&person.id, vec![sample])?;
+                Ok(())
+            })
+            .unwrap();
+        let prints = || fx.lib.load_voiceprints(&person.id).unwrap().embeddings;
+        let moved = prints()[0].id.clone();
+        let mut edit = ops::with_index(&fx.lib, |tx, idx| {
+            let spec = ops::plan_line_merge(&tx.load_meeting(id)?, &[0], ops::MergeKeep::First)?;
+            ops::record_review_edit(tx, idx, &model, |tx, idx| {
+                ops::merge_transcript_lines(tx, idx, id, &spec, &model, &fx.config.live)
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap();
+        edit.replay(&fx.lib, false).unwrap();
+        edit.replay(&fx.lib, true).unwrap();
+        let _ = super::tests::run(&fx, &cache);
+        assert!(
+            prints()
+                .iter()
+                .any(|vp| vp.id == moved && vp.source.speaker_id == Some(first))
+        );
+        let mut removal = ops::with_index(&fx.lib, |tx, idx| {
+            ops::record_review_edit(tx, idx, &model, |tx, _| {
+                ops::remove_voice_sample(tx, &person.id, &moved)
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap();
+        edit.replay(&fx.lib, false).unwrap();
+        assert!(
+            !prints().iter().any(|vp| vp.id == moved),
+            "Undo must respect a manual removal after a speaker change"
+        );
+        edit.replay(&fx.lib, true).unwrap();
+        let _ = super::tests::run(&fx, &cache);
+        assert!(!prints().iter().any(|vp| vp.id == moved));
+        let mut renewal = ops::with_index(&fx.lib, |tx, idx| {
+            let samples =
+                confirmation_samples(tx.library(), &fx.chain, models.embedder.as_ref(), id, first)?;
+            ops::record_review_edit(tx, idx, &model, |tx, idx| {
+                ops::name_speaker(tx, idx, id, first, person.id.as_str(), samples, &model)
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap();
+        let renewed = || {
+            let profile = fx.lib.load_voiceprints(&person.id).unwrap();
+            profile
+                .embeddings
+                .iter()
+                .any(|p| p.id == moved && !profile.explicitly_removed(p))
+        };
+        assert!(renewed());
+        renewal.replay(&fx.lib, false).unwrap();
+        assert!(!renewed());
+        removal.replay(&fx.lib, false).unwrap();
+        assert!(renewed());
+        removal.replay(&fx.lib, true).unwrap();
+        assert!(!renewed());
+        renewal.replay(&fx.lib, true).unwrap();
+        assert!(renewed());
+        // A separate deletion of the same sample wins over the old receipt.
+        fx.lib
+            .write(|tx| ops::remove_voice_sample(tx, &person.id, &moved))
+            .unwrap();
+        assert_eq!(
+            removal.replay(&fx.lib, false).unwrap_err().code(),
+            "identity_edit_changed"
+        );
+        assert!(!renewed());
+    }
+
+    fn correct_segment(
+        fx: &Fixture,
+        id: &MeetingId,
+        model: &str,
+        index: usize,
+    ) -> broscribe_core::ops::ReviewEdit {
+        use broscribe_core::ops;
+        ops::with_index(&fx.lib, |tx, idx| {
+            let meeting = tx.load_meeting(id)?;
+            let edits = [ops::SegmentTextEdit {
+                fingerprint: ops::segment_fingerprint(&meeting.segments[index]),
+                text: "Updated spelling.".into(),
+            }];
+            ops::record_review_edit(tx, idx, model, |tx, idx| {
+                ops::edit_transcript_text(tx, idx, id, &edits, None, Some(model))
+            })
+        })
+        .unwrap()
+        .1
+        .expect("spelling edit produces Undo receipt")
+    }
+
+    // One three-second transcript turn per tone, independent of fake ASR boundaries.
+    fn set_test_turns(m: &mut Meeting, labels: &[u32]) {
+        let base = m.segments[0].clone();
+        m.segments.clear();
+        m.speakers.clear();
+        for (i, label) in labels.iter().copied().enumerate() {
+            let id = SpeakerId::new(label).unwrap();
+            let start = i as f64 * 3.0;
+            let mut seg = base.clone();
+            seg.text = format!("Synthetic line {i}");
+            seg.id = i as u32;
+            seg.start = start;
+            seg.end = start + 3.0;
+            seg.speaker = Some(id);
+            seg.speech_overlap.clear();
+            seg.words.clear();
+            m.segments.push(seg);
+            if m.speaker(id).is_none() {
+                m.speakers.push(schema::Speaker::new(id, &base.track));
+            }
+            let sp = m.speaker_mut(id).unwrap();
+            sp.talk_s += 3.0;
+            sp.clean_speech.push([start, start + 3.0]);
+        }
+    }
+
+    #[test]
+    fn split_confirmation_cannot_relearn_after_forget_and_reprocessing() {
+        use broscribe_core::ops;
+        let (fx, id, person) = three_turns_with_confirmed_first();
+        let first = SpeakerId::new(1).unwrap();
+        let model = &fx.config.profile.speaker_embedding;
+        ops::with_index(&fx.lib, |tx, idx| {
+            let target = ops::SplitSpeakerTarget::Speaker { speaker_id: first };
+            let spec = ops::plan_line_split(&tx.load_meeting(&id)?, &[2], 2, target)?;
+            ops::split_transcript_line(tx, idx, &id, &spec, model)
+        })
+        .unwrap();
+        let request = Queue::open(fx.lib.root())
+            .unwrap()
+            .list(CONFIRM_KIND)
+            .unwrap()
+            .into_iter()
+            .find(|job| job.input["speaker_id"] == first.to_string())
+            .unwrap();
+        assert_eq!(
+            request.input["forget_fence"],
+            broscribe_core::live_identity::forget_fence(&fx.lib, person.as_str()).unwrap()
+        );
+        ops::with_index(&fx.lib, |tx, idx| {
+            ops::forget_voice(tx, idx, person.as_str())
+        })
+        .unwrap();
+        crate::reprocess::reprocess(
+            &fx.env(),
+            &mut crate::testutil::models(),
+            &id,
+            Default::default(),
+        )
+        .unwrap();
+        let meeting = fx.lib.load_meeting(&id).unwrap();
+        let speaker = meeting.speaker(first).unwrap();
+        assert_eq!(speaker.named_person(), Some(&person));
+        assert!(speaker.centroid.is_some());
+        run_job(&fx, &request.id);
+        assert!(
+            fx.lib
+                .load_voiceprints(&person)
+                .unwrap()
+                .embeddings
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn reprocessing_a_forgotten_voice_does_not_authorize_merge_learning() {
+        use broscribe_core::ops;
+        let (fx, id, person) = three_turns_with_confirmed_first();
+        ops::with_index(&fx.lib, |tx, idx| {
+            ops::forget_voice(tx, idx, person.as_str())
+        })
+        .unwrap();
+        crate::reprocess::reprocess(
+            &fx.env(),
+            &mut crate::testutil::models(),
+            &id,
+            Default::default(),
+        )
+        .unwrap();
+        let before = fx.lib.load_meeting(&id).unwrap();
+        let speaker = before.speaker(before.segments[0].speaker.unwrap()).unwrap();
+        assert_eq!(speaker.named_person(), Some(&person));
+        assert!(before.speaker_forget_revisions.contains_key(&speaker.id));
+        assert!(
+            fx.lib
+                .load_voiceprints(&person)
+                .unwrap()
+                .embeddings
+                .is_empty()
+        );
+        let spec =
+            ops::plan_line_merge(&before, &[before.segments[0].id], ops::MergeKeep::First).unwrap();
+        let model = &fx.config.profile.speaker_embedding;
+        let mut edit = ops::with_index(&fx.lib, |tx, idx| {
+            ops::record_review_edit(tx, idx, model, |tx, idx| {
+                ops::merge_transcript_lines(tx, idx, &id, &spec, model, &fx.config.live)
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap();
+        for redo in [None, Some(false), Some(true)] {
+            if let Some(redo) = redo {
+                edit.replay(&fx.lib, redo).unwrap();
+            }
+            let _ = super::tests::run(&fx, &fx._tmp.path().join("cache"));
+            assert!(
+                fx.lib
+                    .load_voiceprints(&person)
+                    .unwrap()
+                    .embeddings
+                    .is_empty(),
+                "replay={redo:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn forget_person_blocks_centroid_refresh_before_and_after_a_merge() {
+        use broscribe_core::ops;
+        for forget_first in [false, true] {
+            let (fx, id, _) = three_turns_with_confirmed_first();
+            let model = &fx.config.profile.speaker_embedding;
+            let moved = SpeakerId::new(2).unwrap();
+            let kept = SpeakerId::new(3).unwrap();
+            ops::with_index(&fx.lib, |tx, idx| {
+                let mut meeting = tx.load_meeting(&id)?;
+                set_test_turns(&mut meeting, &[2, 3, 2]);
+                let mut centroid = schema::Centroid::new(model, &[0.6, 0.8], 1);
+                centroid.ranges = vec![[0.0, 3.0]];
+                meeting.speaker_mut(moved).unwrap().centroid = Some(centroid);
+                tx.save_meeting(&meeting)?;
+                idx.upsert_meeting(tx, &meeting)
+            })
+            .unwrap();
+            let forget = || {
+                ops::with_index(&fx.lib, |tx, idx| {
+                    let name =
+                        ops::name_speaker(tx, idx, &id, moved, "Synthetic Bo", vec![], model)?;
+                    ops::forget_person(tx, idx, name.person_id.as_str())
+                })
+                .unwrap();
+            };
+            if forget_first {
+                forget();
+            }
+            let mut edit = ops::with_index(&fx.lib, |tx, idx| {
+                let spec =
+                    ops::plan_line_merge(&tx.load_meeting(&id)?, &[0], ops::MergeKeep::Second)?;
+                ops::record_review_edit(tx, idx, model, |tx, idx| {
+                    ops::merge_transcript_lines(tx, idx, &id, &spec, model, &fx.config.live)
+                })
+            })
+            .unwrap()
+            .1
+            .unwrap();
+            if !forget_first {
+                forget();
+            }
+            let drain = || {
+                let _ = super::tests::run(&fx, &fx._tmp.path().join("cache"));
+                let meeting = fx.lib.load_meeting(&id).unwrap();
+                assert!(
+                    meeting.speaker(moved).unwrap().centroid.is_none(),
+                    "forget_first={forget_first}"
+                );
+                meeting
+            };
+            assert!(drain().speaker(kept).unwrap().centroid.is_some());
+            if forget_first {
+                for redo in [false, true] {
+                    edit.replay(&fx.lib, redo).unwrap();
+                    drain();
+                }
+                // Returning a turn to this same anonymous speaker is not consent.
+                ops::with_index(&fx.lib, |tx, idx| {
+                    let target = ops::SplitSpeakerTarget::Speaker { speaker_id: moved };
+                    let spec = ops::plan_line_split(&tx.load_meeting(&id)?, &[0, 1], 3, target)?;
+                    ops::split_transcript_line(tx, idx, &id, &spec, model)
+                })
+                .unwrap();
+                drain();
+                // A new confirmation with samples authorizes this speaker again.
+                let samples = confirmation_samples(
+                    &fx.lib,
+                    &fx.chain,
+                    crate::testutil::models().embedder.as_ref(),
+                    &id,
+                    moved,
+                )
+                .unwrap();
+                assert!(!samples.is_empty());
+                ops::with_index(&fx.lib, |tx, idx| {
+                    ops::name_speaker(tx, idx, &id, moved, "Synthetic Cy", samples, model)?;
+                    let spec =
+                        ops::plan_line_merge(&tx.load_meeting(&id)?, &[0], ops::MergeKeep::Second)?;
+                    ops::merge_transcript_lines(tx, idx, &id, &spec, model, &fx.config.live)
+                })
+                .unwrap();
+                let _ = super::tests::run(&fx, &fx._tmp.path().join("cache"));
+                assert!(
+                    fx.lib
+                        .load_meeting(&id)
+                        .unwrap()
+                        .speaker(moved)
+                        .unwrap()
+                        .centroid
+                        .is_some()
+                );
+            } else {
+                assert_eq!(
+                    edit.replay(&fx.lib, false).unwrap_err().code(),
+                    "identity_edit_changed"
+                );
+                drain();
+            }
+        }
+    }
+
+    #[test]
+    fn replay_renewed_voice_refreshes_the_surviving_turn() {
+        use broscribe_core::ops;
+        let (fx, id, person) = three_turns_with_confirmed_first();
+        let model = &fx.config.profile.speaker_embedding;
+        let first = SpeakerId::new(1).unwrap();
+        let cache = fx._tmp.path().join("cache");
+        let (_, edit) = ops::with_index(&fx.lib, |tx, idx| {
+            ops::forget_voice(tx, idx, person.as_str())?;
+            let mut meeting = tx.load_meeting(&id)?;
+            set_test_turns(&mut meeting, &[1, 2, 1]);
+            let mut centroid = schema::Centroid::new(model, &[0.6, 0.8], 1);
+            centroid.ranges = vec![[0.0, 3.0]];
+            meeting.speaker_mut(first).unwrap().centroid = Some(centroid);
+            tx.save_meeting(&meeting)?;
+            idx.upsert_meeting(tx, &meeting)?;
+            ops::name_speaker(tx, idx, &id, first, person.as_str(), vec![], model)?;
+            let spec = ops::plan_line_merge(&tx.load_meeting(&id)?, &[0], ops::MergeKeep::Second)?;
+            ops::record_review_edit(tx, idx, model, |tx, idx| {
+                ops::merge_transcript_lines(tx, idx, &id, &spec, model, &fx.config.live)
+            })
+        })
+        .unwrap();
+        let mut edit = edit.unwrap();
+        // Let the first refresh expire on Undo before processing Redo.
+        assert!(Index::health(fx.lib.root()).unwrap().is_current());
+        let queue = Queue::open(fx.lib.root()).unwrap();
+        let refresh = queue
+            .list(CONFIRM_KIND)
+            .unwrap()
+            .into_iter()
+            .find(|job| job.key.contains("/centroids/"))
+            .unwrap();
+        edit.replay(&fx.lib, false).unwrap();
+        run_job(&fx, &refresh.id);
+        edit.replay(&fx.lib, true).unwrap();
+        let _ = super::tests::run(&fx, &cache);
+        let meeting = fx.lib.load_meeting(&id).unwrap();
+        let centroid = meeting.speaker(first).unwrap().centroid.as_ref().unwrap();
+        assert_eq!(centroid.ranges, [[6.0, 9.0]]);
+        let prints = fx.lib.load_voiceprints(&person).unwrap();
+        assert!(prints.embeddings.iter().any(|vp| vp.source.start >= 6.0));
+    }
+
+    #[test]
+    fn successive_merges_refresh_only_the_remaining_voice_unless_forgotten() {
+        use crate::import::{ImportOptions, import_file};
+        use broscribe_core::ops;
+        for (renew, refresh_first, forget) in [
+            (false, false, false),
+            (true, false, false),
+            (true, false, true),
+            (true, true, false),
+            (true, true, true),
+        ] {
+            let fx = Fixture::new();
+            let cache = fx._tmp.path().join("cache");
+            let model = fx.config.profile.speaker_embedding.clone();
+            let wav = fx.wav(
+                "successive.wav",
+                &[
+                    (Some(0), 3.0),
+                    (Some(1), 3.0),
+                    (Some(0), 3.0),
+                    (Some(2), 3.0),
+                    (Some(0), 3.0),
+                ],
+            );
+            let out = import_file(
+                &fx.env(),
+                &mut crate::testutil::models(),
+                &wav,
+                &ImportOptions::default(),
+            )
+            .unwrap();
+            let person = schema::Person::new(fx.lib.new_person_id(), "Synthetic Ana");
+            let first = SpeakerId::new(1).unwrap();
+            ops::with_index(&fx.lib, |tx, idx| {
+                tx.save_person(&person)?;
+                idx.upsert_person(tx, &person)?;
+                if renew {
+                    ops::forget_voice(tx, idx, person.id.as_str())?;
+                }
+                let mut m = tx.load_meeting(&out.meeting_id)?;
+                set_test_turns(&mut m, &[1, 2, 1, 3, 1]);
+                let sp = m.speaker_mut(first).unwrap();
+                sp.assignment = Assignment::Confirmed;
+                sp.person_id = Some(person.id.clone());
+                let mut centroid = schema::Centroid::new(&model, &[0.6, 0.8], 3);
+                centroid.ranges = vec![[0.0, 3.0], [6.0, 9.0], [12.0, 15.0]];
+                sp.centroid = Some(centroid);
+                tx.save_meeting(&m)?;
+                idx.upsert_meeting(tx, &m)?;
+                if renew {
+                    ops::name_speaker(tx, idx, &m.id, first, person.id.as_str(), vec![], &model)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+            for segment in [0, 2] {
+                if segment == 2 && refresh_first {
+                    // Finish the centroid refresh, leaving its confirmation queued.
+                    run_centroid_refresh(&fx);
+                }
+                ops::with_index(&fx.lib, |tx, idx| {
+                    if segment == 2 && forget {
+                        ops::forget_voice(tx, idx, person.id.as_str())?;
+                    }
+                    let m = tx.load_meeting(&out.meeting_id)?;
+                    let spec = ops::plan_line_merge(&m, &[segment], ops::MergeKeep::Second)?;
+                    ops::merge_transcript_lines(tx, idx, &m.id, &spec, &model, &fx.config.live)
+                })
+                .unwrap();
+            }
+            let _ = super::tests::run(&fx, &cache);
+            let m = fx.lib.load_meeting(&out.meeting_id).unwrap();
+            let restored = m.speaker(first).unwrap().centroid.as_ref();
+            let learned = fx.lib.load_voiceprints(&person.id).unwrap();
+            if forget {
+                assert!(restored.is_none() && learned.embeddings.is_empty());
+            } else {
+                assert_eq!(
+                    restored.expect("refresh the remaining turn").ranges,
+                    [[12.0, 15.0]]
+                );
+                assert!(!learned.embeddings.is_empty());
+                assert!(learned.embeddings.iter().all(|vp| vp.source.start >= 12.0));
+            }
+        }
+    }
+
+    #[test]
+    fn successive_merges_preserve_queued_speaker_and_centroid_work() {
+        use crate::import::{ImportOptions, import_file};
+        use broscribe_core::ops;
+
+        for (deferred, lose_turn) in [(false, false), (true, false), (false, true)] {
+            let fx = Fixture::new();
+            let cache = fx._tmp.path().join("cache");
+            let model = fx.config.profile.speaker_embedding.clone();
+            let wav = fx.wav(
+                "independent-merges.wav",
+                &[
+                    (Some(0), 3.0),
+                    (Some(1), 3.0),
+                    (Some(2), 3.0),
+                    (Some(3), 3.0),
+                ],
+            );
+            let out = import_file(
+                &fx.env(),
+                &mut crate::testutil::models(),
+                &wav,
+                &ImportOptions::default(),
+            )
+            .unwrap();
+            let person = schema::Person::new(fx.lib.new_person_id(), "Synthetic Ana");
+            let first = SpeakerId::new(1).unwrap();
+            fx.lib
+                .write(|tx| {
+                    tx.save_person(&person)?;
+                    let mut meeting = tx.load_meeting(&out.meeting_id)?;
+                    let mut centroid = meeting.speaker(first).unwrap().centroid.clone();
+                    // The last turn can belong to S1 but lie outside the centroid.
+                    if lose_turn {
+                        centroid.as_mut().unwrap().ranges = vec![[0.0, 3.0]];
+                    }
+                    set_test_turns(&mut meeting, &[1, 2, 3, if lose_turn { 1 } else { 4 }]);
+                    let speaker = meeting.speaker_mut(first).unwrap();
+                    speaker.assignment = Assignment::Confirmed;
+                    speaker.person_id = Some(person.id.clone());
+                    if !deferred {
+                        speaker.centroid = centroid;
+                    }
+                    tx.save_meeting(&meeting)
+                })
+                .unwrap();
+            for segment in [0, 2] {
+                let meeting = fx.lib.load_meeting(&out.meeting_id).unwrap();
+                let spec =
+                    ops::plan_line_merge(&meeting, &[segment], ops::MergeKeep::First).unwrap();
+                ops::with_index(&fx.lib, |tx, idx| {
+                    ops::merge_transcript_lines(
+                        tx,
+                        idx,
+                        &meeting.id,
+                        &spec,
+                        &model,
+                        &fx.config.live,
+                    )
+                })
+                .unwrap();
+            }
+            // Correcting a word does not move the audio being learned.
+            correct_segment(&fx, &out.meeting_id, &model, 0);
+            let _ = super::tests::run(&fx, &cache);
+            let meeting = fx.lib.load_meeting(&out.meeting_id).unwrap();
+            assert!(
+                meeting.speaker(first).unwrap().centroid.is_some(),
+                "deferred={deferred}"
+            );
+            assert!(
+                fx.lib
+                    .load_voiceprints(&person.id)
+                    .unwrap()
+                    .embeddings
+                    .iter()
+                    .any(|sample| sample.source.end > 3.5),
+                "the first merge still learns from its own audio, deferred={deferred} lose_turn={lose_turn}"
+            );
+        }
+    }
+
+    fn full_voice_profile(person: &PersonId, model: &str, dim: usize) -> Voiceprints {
+        let other = Meeting::new(
+            MeetingId::parse("m-222222").unwrap(),
+            schema::Source::Import,
+            schema::now(),
+        );
+        let mut sample = ConfirmationSample {
+            start: 0.0,
+            end: 2.0,
+            vector: vec![0.0; dim],
+            namespace: None,
+        };
+        sample.vector[0] = 1.0;
+        let speaker = SpeakerId::new(1).unwrap();
+        let mut existing = Voiceprints::empty(person.clone());
+        for _ in 0..identity::MAX_CONFIRMED {
+            existing.embeddings.push(sample_voiceprint(
+                person,
+                model,
+                &other,
+                speaker,
+                "",
+                &sample,
+                VoiceprintKind::Confirmation,
+            ));
+            sample.start += 2.0;
+            sample.end += 2.0;
+        }
+        existing
+    }
+
+    #[test]
+    fn merge_confirmation_at_the_cap_keeps_samples_from_other_meetings() {
+        let fx = Fixture::new();
+        let model = fx.config.profile.speaker_embedding.clone();
+        let person = schema::Person::new(fx.lib.new_person_id(), "Robin Synthetic");
+        let meeting = Meeting::new(
+            MeetingId::parse("m-111111").unwrap(),
+            schema::Source::Import,
+            schema::now(),
+        );
+        let existing = full_voice_profile(&person.id, &model, 2);
+        let candidate = sample_voiceprint(
+            &person.id,
+            &model,
+            &meeting,
+            SpeakerId::new(1).unwrap(),
+            "",
+            &ConfirmationSample {
+                start: 0.0,
+                end: 1.0,
+                vector: vec![0.0, 1.0],
+                namespace: None,
+            },
+            VoiceprintKind::Confirmation,
+        );
+        fx.lib
+            .write(|tx| {
+                tx.save_person(&person)?;
+                tx.save_voiceprints(&existing)?;
+                let (message, _) = save_confirmed_samples(
+                    tx,
+                    &meeting,
+                    &model,
+                    existing.clone(),
+                    &existing,
+                    vec![candidate],
+                    &ConfirmationPublication {
+                        preserve_existing_samples: true,
+                        ..Default::default()
+                    },
+                )?;
+                assert_eq!(message, "0 voice samples confirmed");
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(fx.lib.load_voiceprints(&person.id).unwrap(), existing);
+    }
+
+    fn mark_live_lines(meeting: &mut Meeting, range: std::ops::Range<usize>, person: &PersonId) {
+        use broscribe_core::live_identity::{LiveAction, LiveAttribution, LiveOutcome, LiveRange};
+        use broscribe_core::ops;
+        for segment in &meeting.segments[range] {
+            let fp = ops::segment_fingerprint(segment);
+            let decision = u64::from(segment.id) + 1;
+            meeting.live_attributions.push(LiveAttribution {
+                turn_id: format!("synthetic-{decision}"),
+                decision,
+                action: LiveAction::Name,
+                person_id: Some(person.clone()),
+                range: LiveRange {
+                    track: fp.track.clone(),
+                    from_sample: (fp.start * 16_000.0) as u64,
+                    to_sample: (fp.end * 16_000.0) as u64,
+                    from: None,
+                    to: None,
+                },
+                from_s: Some(fp.start),
+                to_s: Some(fp.end),
+                supported: vec![[fp.start, fp.end]],
+                outcome: LiveOutcome::Applied,
+                at: schema::now(),
+                user_override: false,
+                forget_fence: None,
+            });
+            meeting.utterance_people.push(schema::UtterancePerson {
+                track: fp.track,
+                start: fp.start,
+                end: fp.end,
+                text_sha256: fp.text_sha256,
+                person_id: person.clone(),
+                at: schema::now(),
+                live_decision: Some(decision),
+            });
+        }
+    }
+
+    #[test]
+    fn undo_merge_after_live_suggestion_becomes_a_promotion() {
+        check_reevaluated_live_merge(LiveMerge::Promote);
+        check_reevaluated_live_merge(LiveMerge::CombineSuggestions);
+    }
+
+    #[test]
+    fn undo_merge_after_manual_correction_conflicts_with_live_decisions() {
+        check_reevaluated_live_merge(LiveMerge::Conflict);
+    }
+
+    #[test]
+    fn undo_merge_after_a_manual_line_gains_a_live_suggestion() {
+        check_reevaluated_live_merge(LiveMerge::Suggest);
+    }
+
+    enum LiveMerge {
+        Promote,
+        CombineSuggestions,
+        Conflict,
+        Suggest,
+    }
+
+    fn check_reevaluated_live_merge(case: LiveMerge) {
+        use crate::import::{ImportOptions, import_file};
+        use broscribe_core::{live_identity::LiveOutcome, ops};
+        let fx = Fixture::new();
+        let model = &fx.config.profile.speaker_embedding;
+        let wav = fx.wav("live-reevaluate.wav", &[(Some(0), 9.0)]);
+        let id = import_file(
+            &fx.env(),
+            &mut crate::testutil::models(),
+            &wav,
+            &ImportOptions::default(),
+        )
+        .unwrap()
+        .meeting_id;
+        let first = SpeakerId::new(1).unwrap();
+        let second = SpeakerId::new(2).unwrap();
+        let mut a = schema::Person::new(fx.lib.new_person_id(), "Synthetic Iris");
+        a.needs_review = true;
+        let b = schema::Person::new(fx.lib.new_person_id(), "Synthetic Jade");
+        let (first_line, keep, target) = match case {
+            LiveMerge::Promote | LiveMerge::Conflict => {
+                (&[0, 1][..], ops::MergeKeep::Second, second)
+            }
+            LiveMerge::CombineSuggestions | LiveMerge::Suggest => {
+                (&[0][..], ops::MergeKeep::First, first)
+            }
+        };
+        let before = ops::with_index(&fx.lib, |tx, idx| {
+            for person in [&a, &b] {
+                tx.save_person(person)?;
+                idx.upsert_person(tx, person)?;
+            }
+            let mut meeting = tx.load_meeting(&id)?;
+            if target == second {
+                set_test_turns(&mut meeting, &[1, 1, 2]);
+                mark_live_lines(&mut meeting, 0..3, &a.id);
+                if matches!(case, LiveMerge::Conflict) {
+                    meeting.live_attributions.pop();
+                    meeting.utterance_people[2].person_id = b.id.clone();
+                    meeting.utterance_people[2].live_decision = None;
+                }
+            } else {
+                set_test_turns(&mut meeting, &[1, 2, 2]);
+                mark_live_lines(&mut meeting, 0..2, &a.id);
+                if matches!(case, LiveMerge::Suggest) {
+                    meeting.live_attributions.remove(0);
+                    meeting.utterance_people[0].live_decision = None;
+                }
+            }
+            crate::live_identity::recheck_meeting(tx.library(), &mut meeting)?;
+            ops::reconcile_live_speakers(tx.library(), &mut meeting, &fx.config.live)?;
+            assert_eq!(
+                meeting.speaker(first).unwrap().live_promotion.is_some(),
+                target == second
+            );
+            assert_eq!(
+                meeting.speaker(target).unwrap().live_suggestion_lines,
+                matches!(case, LiveMerge::Promote | LiveMerge::CombineSuggestions).then_some(1)
+            );
+            ops::sync_live_promotions(tx, None, &meeting, model)?;
+            tx.save_meeting(&meeting)?;
+            idx.upsert_meeting(tx, &meeting)?;
+            Ok(meeting)
+        })
+        .unwrap();
+        let cache = fx._tmp.path().join("cache");
+        let _ = super::tests::run(&fx, &cache);
+        let needs_review = || fx.lib.load_person(&a.id).unwrap().needs_review;
+        let before_review = needs_review();
+        assert_eq!(before_review, target == first);
+        let mut edit = ops::with_index(&fx.lib, |tx, idx| {
+            let spec = ops::plan_line_merge(&tx.load_meeting(&id)?, first_line, keep)?;
+            ops::record_review_edit(tx, idx, model, |tx, idx| {
+                ops::merge_transcript_lines(tx, idx, &id, &spec, model, &fx.config.live)
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap();
+        let edited = fx.lib.load_meeting(&id).unwrap();
+        let still_suggested = matches!(case, LiveMerge::Suggest);
+        assert_eq!(needs_review(), still_suggested);
+        let _ = super::tests::run(&fx, &cache);
+        crate::reresolve::re_resolve(&fx.lib, model, None).unwrap();
+        let checked = fx.lib.load_meeting(&id).unwrap();
+        let destination = checked.speaker(target).unwrap();
+        if matches!(case, LiveMerge::Conflict) {
+            assert_eq!(checked.live_attributions.len(), 2);
+            assert!(
+                checked
+                    .live_attributions
+                    .iter()
+                    .all(|r| r.user_override && r.outcome == LiveOutcome::Conflicting)
+            );
+        } else if matches!(case, LiveMerge::Suggest) {
+            assert_eq!(destination.live_suggestion_lines, Some(1));
+            assert_eq!(destination.suggestion.as_ref().unwrap().person_id, a.id);
+            assert!(destination.live_promotion.is_none());
+        } else {
+            assert_eq!(
+                destination.live_promotion.as_ref().unwrap().decision_ids,
+                if target == second {
+                    &[1, 2, 3][..]
+                } else {
+                    &[1, 2][..]
+                }
+            );
+        }
+        edit.replay(&fx.lib, false).unwrap();
+        let undone = fx.lib.load_meeting(&id).unwrap();
+        assert_eq!(needs_review(), before_review);
+        assert_eq!(undone.live_attributions, before.live_attributions);
+        assert_eq!(undone.utterance_people, before.utterance_people);
+        assert_eq!(
+            undone.speaker(first).unwrap().live_promotion,
+            before.speaker(first).unwrap().live_promotion
+        );
+        edit.replay(&fx.lib, true).unwrap();
+        assert_eq!(needs_review(), still_suggested);
+        let redone = fx.lib.load_meeting(&id).unwrap();
+        for meeting in [edited, redone] {
+            assert_eq!(meeting.live_attributions, checked.live_attributions);
+            let actual = meeting.speaker(target).unwrap();
+            assert_eq!(actual.live_promotion, destination.live_promotion);
+            assert_eq!(
+                actual.live_suggestion_lines,
+                destination.live_suggestion_lines
+            );
+        }
+    }
+
+    fn recheck_matching_voice(fx: &Fixture) {
+        let thresholds = broscribe_core::config::Thresholds {
+            auto_name: Some(0.95),
+            ..Default::default()
+        };
+        crate::reresolve::re_resolve(
+            &fx.lib,
+            &fx.config.profile.speaker_embedding,
+            Some(&thresholds),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn undo_merge_after_refreshing_a_voice_suggestion() {
+        check_refreshed_voice_suggestion(false);
+    }
+
+    #[test]
+    fn undo_split_after_refreshing_a_voice_suggestion() {
+        check_refreshed_voice_suggestion(true);
+    }
+
+    fn check_refreshed_voice_suggestion(split: bool) {
+        use crate::import::{ImportOptions, import_file};
+        use broscribe_core::ops;
+
+        let (fx, _, person) = three_turns_with_confirmed_first();
+        let model = &fx.config.profile.speaker_embedding;
+        let wav = fx.wav("suggested-voice.wav", &[(Some(0), 9.0)]);
+        let id = import_file(
+            &fx.env(),
+            &mut crate::testutil::models(),
+            &wav,
+            &ImportOptions::default(),
+        )
+        .unwrap()
+        .meeting_id;
+        let first = SpeakerId::new(1).unwrap();
+        ops::with_index(&fx.lib, |tx, idx| {
+            let mut meeting = tx.load_meeting(&id)?;
+            let mut centroid = meeting.speaker(first).unwrap().centroid.clone().unwrap();
+            set_test_turns(&mut meeting, &[1, 2, 1]);
+            centroid.ranges = vec![[0.0, 3.0], [6.0, 9.0]];
+            meeting.speaker_mut(first).unwrap().centroid = Some(centroid);
+            tx.save_meeting(&meeting)?;
+            idx.upsert_meeting(tx, &meeting)
+        })
+        .unwrap();
+        let recheck = || {
+            crate::reresolve::re_resolve(&fx.lib, model, None).unwrap();
+            let meeting = fx.lib.load_meeting(&id).unwrap();
+            let speaker = meeting.speaker(first).unwrap();
+            assert_eq!(speaker.assignment, Assignment::Suggested);
+            assert_eq!(speaker.auto_source, Some(schema::AutoNameSource::Voice));
+            assert_eq!(speaker.suggestion.as_ref().unwrap().person_id, person);
+            meeting
+        };
+        let before = recheck();
+        let mut edit = ops::with_index(&fx.lib, |tx, idx| {
+            ops::record_review_edit(tx, idx, model, |tx, idx| {
+                if split {
+                    let mut spec = ops::plan_line_split(
+                        &before,
+                        &[0],
+                        1,
+                        ops::SplitSpeakerTarget::NewSpeaker,
+                    )?;
+                    spec.split_segment.as_mut().unwrap().split_at_s = Some(1.5);
+                    ops::split_transcript_line(tx, idx, &id, &spec, model)?;
+                } else {
+                    let spec = ops::plan_line_merge(&before, &[0], ops::MergeKeep::Second)?;
+                    ops::merge_transcript_lines(tx, idx, &id, &spec, model, &fx.config.live)?;
+                }
+                Ok(())
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap();
+        let _ = super::tests::run(&fx, &fx._tmp.path().join("cache"));
+        let refreshed = recheck();
+        assert_ne!(
+            refreshed.speaker(first).unwrap().centroid,
+            before.speaker(first).unwrap().centroid
+        );
+        edit.replay(&fx.lib, false).unwrap();
+        assert_eq!(
+            fx.lib.load_meeting(&id).unwrap().speaker(first),
+            before.speaker(first)
+        );
+        edit.replay(&fx.lib, true).unwrap();
+        let redone = fx.lib.load_meeting(&id).unwrap();
+        let speaker = redone.speaker(first).unwrap();
+        assert_eq!(speaker.assignment, Assignment::None);
+        assert_eq!(speaker.auto_source, None);
+        assert_eq!(speaker.score, None);
+    }
+
+    #[test]
+    fn redo_merge_before_the_split_speaker_suggestion_returns() {
+        check_split_speaker_redo(Assignment::Suggested, broscribe_core::ops::MergeKeep::First);
+    }
+
+    #[test]
+    fn redo_merge_before_the_split_speaker_auto_match_returns() {
+        check_split_speaker_redo(Assignment::Auto, broscribe_core::ops::MergeKeep::First);
+    }
+
+    #[test]
+    fn redo_merge_before_the_split_speaker_refresh_keeps_its_voice() {
+        for assignment in [Assignment::Suggested, Assignment::Auto] {
+            check_split_speaker_redo(assignment, broscribe_core::ops::MergeKeep::Second);
+        }
+    }
+
+    fn check_split_speaker_redo(assignment: Assignment, keep: broscribe_core::ops::MergeKeep) {
+        use crate::import::{ImportOptions, import_file};
+        use broscribe_core::ops;
+        let (fx, _, person) = three_turns_with_confirmed_first();
+        let model = &fx.config.profile.speaker_embedding;
+        let wav = fx.wav("split-again.wav", &[(Some(1), 3.0), (Some(0), 3.0)]);
+        let id = import_file(
+            &fx.env(),
+            &mut crate::testutil::models(),
+            &wav,
+            &ImportOptions::default(),
+        )
+        .unwrap()
+        .meeting_id;
+        let load = || fx.lib.load_meeting(&id).unwrap();
+        let (out, split) = ops::with_index(&fx.lib, |tx, idx| {
+            let mut m = tx.load_meeting(&id)?;
+            set_test_turns(&mut m, &[1, 1]);
+            tx.save_meeting(&m)?;
+            idx.upsert_meeting(tx, &m)?;
+            let spec = ops::plan_line_split(&m, &[0, 1], 3, ops::SplitSpeakerTarget::NewSpeaker)?;
+            ops::record_review_edit(tx, idx, model, |tx, idx| {
+                ops::split_transcript_line(tx, idx, &id, &spec, model)
+            })
+        })
+        .unwrap();
+        let mut split = split.unwrap();
+        let new = out.new_speaker;
+        let weak = || {
+            fx.lib
+                .load_voiceprints(&person)
+                .unwrap()
+                .embeddings
+                .into_iter()
+                .filter(|vp| {
+                    vp.source.kind == VoiceprintKind::Auto
+                        && vp.source.meeting_id.as_ref() == Some(&id)
+                        && vp.source.speaker_id == Some(new)
+                })
+                .collect::<Vec<_>>()
+        };
+        let identify = || {
+            let _ = super::tests::run(&fx, &fx._tmp.path().join("cache"));
+            if assignment == Assignment::Auto {
+                recheck_matching_voice(&fx);
+            } else {
+                crate::reresolve::re_resolve(&fx.lib, model, None).unwrap();
+            }
+            assert_eq!(load().speaker(new).unwrap().assignment, assignment);
+        };
+        identify();
+        let original = weak();
+        assert_eq!(original.len(), usize::from(assignment == Assignment::Auto));
+        let mut merge = ops::with_index(&fx.lib, |tx, idx| {
+            let spec = ops::plan_line_merge(&tx.load_meeting(&id)?, &[0], keep)?;
+            ops::record_review_edit(tx, idx, model, |tx, idx| {
+                ops::merge_transcript_lines(tx, idx, &id, &spec, model, &fx.config.live)
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap();
+        let merged = load();
+        let first = SpeakerId::new(1).unwrap();
+        let (kept, removed) = match keep {
+            ops::MergeKeep::First => (first, new),
+            ops::MergeKeep::Second => (new, first),
+        };
+        let centroid = merged.speaker(kept).unwrap().centroid.as_ref().unwrap();
+        assert!(merged.speaker(removed).is_none());
+        let merged_samples = weak();
+        assert_eq!(
+            merged_samples.len(),
+            if kept == new { original.len() } else { 0 }
+        );
+        for refresh in [false, true] {
+            merge.replay(&fx.lib, false).unwrap();
+            assert_eq!(weak(), original);
+            split.replay(&fx.lib, false).unwrap();
+            assert!(weak().is_empty());
+            split.replay(&fx.lib, true).unwrap();
+            assert_eq!(load().speaker(new).unwrap().assignment, Assignment::None);
+            if refresh {
+                identify();
+            }
+            merge.replay(&fx.lib, true).unwrap();
+            if !refresh {
+                assert_eq!(weak(), merged_samples);
+            }
+            let _ = super::tests::run(&fx, &fx._tmp.path().join("cache"));
+            let redone = load();
+            assert_eq!(redone.segments, merged.segments);
+            assert!(redone.speaker(removed).is_none());
+            assert_eq!(
+                redone.speaker(kept).unwrap().centroid.as_ref(),
+                Some(centroid)
+            );
+            if kept != new {
+                assert!(weak().is_empty());
+            }
+        }
+        // A rejection is independent of the refresh and must keep the speaker.
+        merge.replay(&fx.lib, false).unwrap();
+        ops::with_index(&fx.lib, |tx, idx| {
+            ops::reject_suggestion(tx, idx, &id, new, Some(person.as_str()), model, None)
+        })
+        .unwrap();
+        let rejected = load();
+        assert_eq!(
+            merge.replay(&fx.lib, true).unwrap_err().code(),
+            "identity_edit_changed"
+        );
+        assert_eq!(load(), rejected);
+        assert!(weak().is_empty());
+    }
+
+    #[test]
+    fn undo_merge_after_the_kept_voice_loses_its_only_reference() {
+        use crate::import::{ImportOptions, import_file};
+        use broscribe_core::ops;
+
+        let fx = Fixture::new();
+        let model = &fx.config.profile.speaker_embedding;
+        let wav = fx.wav("one-voice.wav", &[(Some(0), 6.0)]);
+        let id = import_file(
+            &fx.env(),
+            &mut crate::testutil::models(),
+            &wav,
+            &ImportOptions::default(),
+        )
+        .unwrap()
+        .meeting_id;
+        let first = SpeakerId::new(1).unwrap();
+        let second = SpeakerId::new(2).unwrap();
+        let person = ops::with_index(&fx.lib, |tx, idx| {
+            let mut meeting = tx.load_meeting(&id)?;
+            let mut centroid = meeting.speaker(first).unwrap().centroid.clone().unwrap();
+            set_test_turns(&mut meeting, &[1, 2]);
+            centroid.ranges = vec![[0.0, 3.0]];
+            meeting.speaker_mut(first).unwrap().centroid = Some(centroid.clone());
+            centroid.ranges = vec![[3.0, 6.0]];
+            meeting.speaker_mut(second).unwrap().centroid = Some(centroid);
+            tx.save_meeting(&meeting)?;
+            idx.upsert_meeting(tx, &meeting)?;
+            ops::name_speaker(tx, idx, &id, second, "Synthetic Ana", Vec::new(), model)
+        })
+        .unwrap()
+        .person_id;
+        recheck_matching_voice(&fx);
+        let load = || fx.lib.load_meeting(&id).unwrap();
+        let samples = || fx.lib.load_voiceprints(&person).unwrap().embeddings;
+        let original = load();
+        assert_eq!(
+            ops::auto_person(original.speaker(first).unwrap()),
+            Some(&person)
+        );
+        let evidence = samples();
+        assert_eq!(evidence.len(), 2);
+        let mut edit = ops::with_index(&fx.lib, |tx, idx| {
+            let spec = ops::plan_line_merge(&original, &[0], ops::MergeKeep::First)?;
+            ops::record_review_edit(tx, idx, model, |tx, idx| {
+                ops::merge_transcript_lines(tx, idx, &id, &spec, model, &fx.config.live)
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap();
+        for _ in 0..2 {
+            recheck_matching_voice(&fx);
+            assert_eq!(load().speaker(first).unwrap().assignment, Assignment::None);
+            assert!(samples().is_empty());
+            edit.replay(&fx.lib, false).unwrap();
+            assert_eq!(load().speakers, original.speakers);
+            assert_eq!(samples(), evidence);
+            recheck_matching_voice(&fx);
+            edit.replay(&fx.lib, true).unwrap();
+        }
+        // A user rejecting that same match also clears the name, but the
+        // older merge must now leave the decision and the profile alone.
+        ops::with_index(&fx.lib, |tx, idx| {
+            ops::reject_suggestion(tx, idx, &id, first, Some(person.as_str()), model, None)
+        })
+        .unwrap();
+        let rejected = load();
+        assert!(
+            rejected
+                .speaker(first)
+                .unwrap()
+                .rejected_person_ids
+                .contains(&person)
+        );
+        let remaining = samples();
+        assert_eq!(
+            edit.replay(&fx.lib, false).unwrap_err().code(),
+            "identity_edit_changed"
+        );
+        assert_eq!(load(), rejected);
+        assert_eq!(samples(), remaining);
+    }
+
+    #[test]
+    fn undo_merge_after_moving_the_voice_that_caused_a_conflict() {
+        check_moved_conflicting_voice(false);
+    }
+
+    #[test]
+    fn split_drops_the_voice_conflict_even_without_a_new_match() {
+        check_moved_conflicting_voice(true);
+    }
+
+    fn check_moved_conflicting_voice(split: bool) {
+        use crate::import::{ImportOptions, import_file};
+        use broscribe_core::ops;
+        let (fx, reference, ana) = three_turns_with_confirmed_first();
+        let model = &fx.config.profile.speaker_embedding;
+        let mut models = crate::testutil::models();
+        let first = SpeakerId::new(1).unwrap();
+        let second = SpeakerId::new(2).unwrap();
+        let wav = fx.wav("mixed-speaker.wav", &[(Some(1), 9.0), (Some(0), 6.0)]);
+        let id = import_file(&fx.env(), &mut models, &wav, &ImportOptions::default())
+            .unwrap()
+            .meeting_id;
+        let load = || fx.lib.load_meeting(&id).unwrap();
+        ops::with_index(&fx.lib, |tx, idx| {
+            if !split {
+                // Only this variant has a reference for the remaining speech.
+                let samples = confirmation_samples(
+                    tx.library(),
+                    &fx.chain,
+                    models.embedder.as_ref(),
+                    &reference,
+                    second,
+                )?;
+                ops::name_speaker(tx, idx, &reference, second, "Synthetic Bo", samples, model)?;
+            }
+            let mut m = tx.load_meeting(&id)?;
+            // The mixed speaker was identified using only Ana's turn.
+            let mut centroid = m.speaker(second).unwrap().centroid.clone().unwrap();
+            centroid.ranges = vec![[9.0, 12.0]];
+            set_test_turns(&mut m, &[1, 2, 1, 1, 3]);
+            m.speaker_mut(first).unwrap().centroid = Some(centroid);
+            tx.save_meeting(&m)?;
+            idx.upsert_meeting(tx, &m)?;
+            // A separate unlabeled turn supplies clean speech after the edit.
+            let fp = ops::segment_fingerprint(&m.segments[if split { 0 } else { 2 }]);
+            ops::set_utterance_people(tx, idx, &id, &[fp], Some("Synthetic Bo"), model)
+        })
+        .unwrap();
+        let drain = || {
+            let _ = super::tests::run(&fx, &fx._tmp.path().join("cache"));
+            recheck_matching_voice(&fx);
+        };
+        drain();
+        let before = load();
+        let original = before.speaker(first).unwrap();
+        assert_eq!(
+            original.identity_conflict.as_ref().unwrap().candidate,
+            Some(ana)
+        );
+        let mut edit = ops::with_index(&fx.lib, |tx, idx| {
+            ops::record_review_edit(tx, idx, model, |tx, idx| {
+                if split {
+                    let spec = ops::plan_line_split(
+                        &before,
+                        &[2, 3],
+                        3,
+                        ops::SplitSpeakerTarget::NewSpeaker,
+                    )?;
+                    ops::split_transcript_line(tx, idx, &id, &spec, model)?;
+                } else {
+                    let spec = ops::plan_line_merge(&before, &[3], ops::MergeKeep::Second)?;
+                    ops::merge_transcript_lines(tx, idx, &id, &spec, model, &fx.config.live)?;
+                }
+                Ok(())
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap();
+        let pending = load();
+        assert!(pending.speaker(first).unwrap().centroid.is_none());
+        assert!(pending.speaker(first).unwrap().identity_conflict.is_none());
+        drain();
+        let refreshed = load();
+        let speaker = refreshed.speaker(first).unwrap();
+        assert!(speaker.centroid.is_some());
+        assert!(speaker.identity_conflict.is_none());
+        assert_eq!(
+            ops::auto_person(speaker),
+            (!split).then_some(&before.utterance_people[0].person_id)
+        );
+        edit.replay(&fx.lib, false).unwrap();
+        assert_eq!(load().speaker(first).unwrap(), original);
+        edit.replay(&fx.lib, true).unwrap();
+        assert!(load().speaker(first).unwrap().identity_conflict.is_none());
+        assert_eq!(load().utterance_people, before.utterance_people);
+    }
+
+    #[test]
+    fn undo_merge_after_a_competing_voice_matches_a_retained_line() {
+        check_voice_after_moving_a_turn(TurnMatch::Corrected);
+    }
+
+    #[test]
+    fn undo_split_after_a_merge_refresh_finds_a_conflicting_voice() {
+        check_voice_after_moving_a_turn(TurnMatch::SplitWhileRefreshing);
+    }
+
+    #[test]
+    fn undo_merge_after_auto_naming_does_not_restore_weak_evidence_on_redo() {
+        check_voice_after_moving_a_turn(TurnMatch::FirstMatch);
+    }
+
+    #[test]
+    fn undo_merge_after_rematching_the_same_voice_with_a_shorter_span() {
+        check_voice_after_moving_a_turn(TurnMatch::Rematch { moved: 1 });
+    }
+
+    #[test]
+    fn undo_merge_after_rematching_the_same_voice_with_a_gap() {
+        check_voice_after_moving_a_turn(TurnMatch::Rematch { moved: 3 });
+    }
+
+    enum TurnMatch {
+        FirstMatch,
+        Corrected,
+        SplitWhileRefreshing,
+        Rematch { moved: u32 },
+    }
+
+    fn check_voice_after_moving_a_turn(case: TurnMatch) {
+        use crate::import::{ImportOptions, import_file};
+        use broscribe_core::ops;
+        let split = matches!(case, TurnMatch::SplitWhileRefreshing);
+        let corrected = split || matches!(case, TurnMatch::Corrected);
+        let moved = match case {
+            TurnMatch::Rematch { moved } => moved,
+            _ => 1,
+        };
+        let (fx, _, person) = three_turns_with_confirmed_first();
+        let model = &fx.config.profile.speaker_embedding;
+        let turns: &[_] = if split {
+            // S2's old centroid comes from the turn that the merge moves.
+            &[(Some(0), 3.0), (Some(1), 3.0), (Some(0), 12.0)]
+        } else {
+            &[(Some(0), 18.0)]
+        };
+        let wav = fx.wav("remaining-turn.wav", turns);
+        let id = import_file(
+            &fx.env(),
+            &mut crate::testutil::models(),
+            &wav,
+            &ImportOptions::default(),
+        )
+        .unwrap()
+        .meeting_id;
+        let first = SpeakerId::new(1).unwrap();
+        let second = SpeakerId::new(2).unwrap();
+        ops::with_index(&fx.lib, |tx, idx| {
+            let mut meeting = tx.load_meeting(&id)?;
+            let centroid = match case {
+                TurnMatch::SplitWhileRefreshing => {
+                    meeting.speaker(second).unwrap().centroid.clone()
+                }
+                TurnMatch::Rematch { .. } => {
+                    let mut old = meeting.speaker(first).unwrap().centroid.clone().unwrap();
+                    old.ranges = vec![[3.0, 6.0], [9.0, 12.0], [15.0, 18.0]];
+                    Some(old)
+                }
+                _ => None,
+            };
+            // Even with a corrected line, S2 has a separate clean turn to match.
+            set_test_turns(&mut meeting, &[1, 2, 3, 2, 3, 2]);
+            meeting.speaker_mut(second).unwrap().centroid = centroid;
+            tx.save_meeting(&meeting)?;
+            idx.upsert_meeting(tx, &meeting)?;
+            if !split {
+                ops::name_speaker(tx, idx, &id, first, person.as_str(), Vec::new(), model)?;
+            }
+            if corrected {
+                let fp = ops::segment_fingerprint(&meeting.segments[3]);
+                ops::set_utterance_people(tx, idx, &id, &[fp], Some("Synthetic Bo"), model)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        if corrected {
+            // Keep the label but remove its competing voice reference in People.
+            let _ = super::tests::run(&fx, &fx._tmp.path().join("cache"));
+            let other = &fx.lib.load_meeting(&id).unwrap().utterance_people[0].person_id;
+            let sample = &fx.lib.load_voiceprints(other).unwrap().embeddings[0].id;
+            fx.lib
+                .write(|tx| ops::remove_voice_sample(tx, other, sample))
+                .unwrap();
+        }
+        let weak = || {
+            fx.lib
+                .load_voiceprints(&person)
+                .unwrap()
+                .embeddings
+                .into_iter()
+                .filter(|vp| {
+                    vp.source.kind == VoiceprintKind::Auto
+                        && vp.source.meeting_id.as_ref() == Some(&id)
+                        && vp.source.speaker_id == Some(second)
+                })
+                .collect::<Vec<_>>()
+        };
+        if matches!(case, TurnMatch::Rematch { .. }) {
+            recheck_matching_voice(&fx);
+        }
+        let original = weak();
+        assert_eq!(
+            original.len(),
+            usize::from(matches!(case, TurnMatch::Rematch { .. }))
+        );
+        let mut edit = ops::with_index(&fx.lib, |tx, idx| {
+            let meeting = tx.load_meeting(&id)?;
+            if split {
+                assert!(meeting.speaker(second).unwrap().centroid.is_some());
+            }
+            let spec = ops::plan_line_merge(&meeting, &[moved - 1], ops::MergeKeep::First)?;
+            ops::record_review_edit(tx, idx, model, |tx, idx| {
+                ops::merge_transcript_lines(tx, idx, &id, &spec, model, &fx.config.live)
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap();
+        assert!(weak().is_empty());
+        let pending = fx.lib.load_meeting(&id).unwrap();
+        if split {
+            // Separate another turn before the merge's centroid job runs.
+            let speaker = pending.speaker(second).unwrap();
+            assert!(speaker.centroid.is_none());
+            assert!(speaker.identity_conflict.is_none());
+            let mut spec =
+                ops::plan_line_split(&pending, &[5], 2, ops::SplitSpeakerTarget::NewSpeaker)
+                    .unwrap();
+            spec.split_segment.as_mut().unwrap().split_at_s = Some(17.0);
+            edit = ops::with_index(&fx.lib, |tx, idx| {
+                ops::record_review_edit(tx, idx, model, |tx, idx| {
+                    ops::split_transcript_line(tx, idx, &id, &spec, model)
+                })
+            })
+            .unwrap()
+            .1
+            .unwrap();
+        }
+        let _ = super::tests::run(&fx, &fx._tmp.path().join("cache"));
+        recheck_matching_voice(&fx);
+        let checked = fx.lib.load_meeting(&id).unwrap();
+        let speaker = checked.speaker(second).unwrap();
+        if corrected {
+            assert_eq!(
+                speaker.identity_conflict.as_ref().unwrap().candidate,
+                Some(person.clone())
+            );
+        } else {
+            assert_eq!(ops::auto_person(speaker), Some(&person));
+            assert_eq!(weak().len(), 1);
+            if let Some(old) = original.first() {
+                let current = &weak()[0];
+                assert_ne!(old.source.ranges, current.source.ranges);
+                assert_eq!(old.id == current.id, moved == 3);
+            }
+        }
+        edit.replay(&fx.lib, false).unwrap();
+        assert_eq!(weak(), original);
+        if split {
+            let undone = fx.lib.load_meeting(&id).unwrap();
+            assert_eq!(undone.segments, pending.segments);
+            assert_eq!(undone.utterance_people, pending.utterance_people);
+        }
+        edit.replay(&fx.lib, true).unwrap();
+        let redone = fx.lib.load_meeting(&id).unwrap();
+        assert_eq!(redone.segments, checked.segments);
+        assert_eq!(ops::auto_person(redone.speaker(second).unwrap()), None);
+        assert!(weak().is_empty());
+        if corrected {
+            // A new manual correction can yield the same competing voice.
+            // Its changed line evidence must still block the original Undo.
+            let _ = super::tests::run(&fx, &fx._tmp.path().join("cache"));
+            ops::with_index(&fx.lib, |tx, idx| {
+                let fp = ops::segment_fingerprint(&tx.load_meeting(&id)?.segments[3]);
+                ops::set_utterance_people(tx, idx, &id, &[fp], Some("Synthetic Kit"), model)
+            })
+            .unwrap();
+            recheck_matching_voice(&fx);
+            let changed = fx.lib.load_meeting(&id).unwrap();
+            assert!(changed.speaker(second).unwrap().identity_conflict.is_some());
+            assert_eq!(
+                edit.replay(&fx.lib, false).unwrap_err().code(),
+                "identity_edit_changed"
+            );
+            assert_eq!(fx.lib.load_meeting(&id).unwrap(), changed);
+        }
+    }
+
+    #[test]
+    fn undo_merge_after_two_manual_labels_become_one_and_a_voice_matches() {
+        use broscribe_core::ops;
+        let (fx, reference, person) = three_turns_with_confirmed_first();
+        let model = &fx.config.profile.speaker_embedding;
+        let first = SpeakerId::new(1).unwrap();
+        let wav = fx.wav("two-labels.wav", &[(Some(0), 6.0)]);
+        let id = crate::import::import_file(
+            &fx.env(),
+            &mut crate::testutil::models(),
+            &wav,
+            &Default::default(),
+        )
+        .unwrap()
+        .meeting_id;
+        let mut edit = ops::with_index(&fx.lib, |tx, idx| {
+            let mut meeting = tx.load_meeting(&id)?;
+            set_test_turns(&mut meeting, &[1, 1]);
+            meeting.speaker_mut(first).unwrap().centroid = tx
+                .load_meeting(&reference)?
+                .speaker(first)
+                .unwrap()
+                .centroid
+                .clone();
+            tx.save_meeting(&meeting)?;
+            idx.upsert_meeting(tx, &meeting)?;
+            for (seg, name) in meeting
+                .segments
+                .iter()
+                .zip(["Synthetic Bo", "Synthetic Kit"])
+            {
+                let fp = ops::segment_fingerprint(seg);
+                ops::set_utterance_people(tx, idx, &id, &[fp], Some(name), model)?;
+            }
+            let spec = ops::plan_line_merge(&tx.load_meeting(&id)?, &[0], ops::MergeKeep::First)?;
+            ops::record_review_edit(tx, idx, model, |tx, idx| {
+                ops::merge_transcript_lines(tx, idx, &id, &spec, model, &fx.config.live)
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap();
+        for redo in [false, true] {
+            recheck_matching_voice(&fx);
+            let meeting = fx.lib.load_meeting(&id).unwrap();
+            let conflict = meeting
+                .speaker(first)
+                .unwrap()
+                .identity_conflict
+                .as_ref()
+                .unwrap();
+            assert_eq!(conflict.candidate.as_ref(), Some(&person));
+            edit.replay(&fx.lib, redo).unwrap();
+            let lines = fx.lib.load_meeting(&id).unwrap().utterance_people;
+            assert_eq!(lines[0].person_id == lines[1].person_id, redo);
+        }
+    }
+
+    #[test]
+    fn undo_merge_after_a_voice_match_on_an_unchanged_speaker() {
+        check_correction_only_merge(VoiceMatch::BeforeMerge);
+    }
+
+    #[test]
+    fn undo_merge_after_the_first_voice_match_removes_the_conflicting_name() {
+        check_correction_only_merge(VoiceMatch::AfterMerge);
+    }
+
+    #[test]
+    fn undo_merge_after_forgetting_a_conflict_candidate_is_refused() {
+        check_correction_only_merge(VoiceMatch::Forgotten);
+    }
+
+    enum VoiceMatch {
+        BeforeMerge,
+        AfterMerge,
+        Forgotten,
+    }
+
+    fn check_correction_only_merge(case: VoiceMatch) {
+        use crate::import::{ImportOptions, import_file};
+        use broscribe_core::ops;
+        let (fx, reference, person) = three_turns_with_confirmed_first();
+        let first = SpeakerId::new(1).unwrap();
+        let model = &fx.config.profile.speaker_embedding;
+        let wav = fx.wav("correction-only.wav", &[(Some(0), 3.0), (Some(1), 3.0)]);
+        let id = import_file(
+            &fx.env(),
+            &mut crate::testutil::models(),
+            &wav,
+            &ImportOptions::default(),
+        )
+        .unwrap()
+        .meeting_id;
+        ops::with_index(&fx.lib, |tx, idx| {
+            let mut meeting = tx.load_meeting(&id)?;
+            set_test_turns(&mut meeting, &[1, 1]);
+            meeting.speaker_mut(first).unwrap().centroid = tx
+                .load_meeting(&reference)?
+                .speaker(first)
+                .unwrap()
+                .centroid
+                .clone();
+            tx.save_meeting(&meeting)?;
+            idx.upsert_meeting(tx, &meeting)
+        })
+        .unwrap();
+        let speaker = || {
+            fx.lib
+                .load_meeting(&id)
+                .unwrap()
+                .speaker(first)
+                .unwrap()
+                .clone()
+        };
+        let weak = || {
+            fx.lib
+                .load_voiceprints(&person)
+                .unwrap()
+                .embeddings
+                .iter()
+                .any(|vp| {
+                    vp.source.kind == VoiceprintKind::Auto
+                        && vp.source.meeting_id.as_ref() == Some(&id)
+                })
+        };
+        if !matches!(case, VoiceMatch::AfterMerge) {
+            recheck_matching_voice(&fx);
+            assert_eq!(ops::auto_person(&speaker()), Some(&person));
+        }
+        let other = ops::with_index(&fx.lib, |tx, idx| {
+            let fp = ops::segment_fingerprint(&tx.load_meeting(&id)?.segments[1]);
+            ops::set_utterance_people(tx, idx, &id, &[fp], Some("Synthetic Bo"), model)
+        })
+        .unwrap()
+        .utterance_people[0]
+            .person_id
+            .clone();
+        if !matches!(case, VoiceMatch::AfterMerge) {
+            let _ = super::tests::run(&fx, &fx._tmp.path().join("cache"));
+        }
+        let conflict = speaker().identity_conflict;
+        assert_eq!(conflict.is_none(), matches!(case, VoiceMatch::AfterMerge));
+        let original = fx.lib.load_voiceprints(&other).unwrap().embeddings;
+        assert_eq!(original.is_empty(), matches!(case, VoiceMatch::AfterMerge));
+        let mut edit = ops::with_index(&fx.lib, |tx, idx| {
+            let spec = ops::plan_line_merge(&tx.load_meeting(&id)?, &[0], ops::MergeKeep::First)?;
+            ops::record_review_edit(tx, idx, model, |tx, idx| {
+                ops::merge_transcript_lines(tx, idx, &id, &spec, model, &fx.config.live)
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap();
+        assert!(speaker().identity_conflict.is_none());
+        if matches!(case, VoiceMatch::Forgotten) {
+            ops::with_index(&fx.lib, |tx, idx| {
+                ops::forget_person(tx, idx, person.as_str())
+            })
+            .unwrap();
+            let forgotten = fx.lib.load_meeting(&id).unwrap();
+            assert_eq!(
+                edit.replay(&fx.lib, false).unwrap_err().code(),
+                "identity_edit_changed"
+            );
+            assert_eq!(fx.lib.load_meeting(&id).unwrap(), forgotten);
+            return;
+        }
+        recheck_matching_voice(&fx);
+        assert_eq!(ops::auto_person(&speaker()), Some(&person));
+        assert!(weak());
+        edit.replay(&fx.lib, false).unwrap();
+        assert_eq!(ops::auto_person(&speaker()), None);
+        assert_eq!(
+            speaker().identity_conflict.unwrap().candidate,
+            Some(person.clone())
+        );
+        if conflict.is_some() {
+            assert_eq!(speaker().identity_conflict, conflict);
+        }
+        assert_eq!(
+            fx.lib.load_voiceprints(&other).unwrap().embeddings,
+            original
+        );
+        assert!(!weak());
+        edit.replay(&fx.lib, true).unwrap();
+        assert!(speaker().identity_conflict.is_none());
+        assert!(!weak());
+        if matches!(case, VoiceMatch::AfterMerge) {
+            return;
+        }
+
+        // Confirming that very same match is a separate user decision.
+        ops::with_index(&fx.lib, |tx, idx| {
+            ops::name_speaker(tx, idx, &id, first, person.as_str(), Vec::new(), model)
+        })
+        .unwrap();
+        let confirmed = fx.lib.load_meeting(&id).unwrap();
+        assert_eq!(
+            edit.replay(&fx.lib, false).unwrap_err().code(),
+            "identity_edit_changed"
+        );
+        assert_eq!(fx.lib.load_meeting(&id).unwrap(), confirmed);
+    }
+
+    #[test]
+    fn undo_merge_after_a_shared_conflict_unlocks_another_live_name() {
+        check_shared_promotion(SharedPromotion::Manual);
+    }
+
+    #[test]
+    fn undo_merge_after_another_meeting_accepted_the_profile() {
+        check_shared_promotion(SharedPromotion::AcceptedElsewhere);
+    }
+
+    #[test]
+    fn redo_manual_confirmation_after_the_original_job_expired() {
+        check_shared_promotion(SharedPromotion::Pending);
+    }
+
+    enum SharedPromotion {
+        Manual,
+        Pending,
+        AcceptedElsewhere,
+    }
+
+    fn check_shared_promotion(case: SharedPromotion) {
+        use crate::import::{ImportOptions, import_file};
+        use broscribe_core::ops;
+        let accepted_elsewhere = matches!(case, SharedPromotion::AcceptedElsewhere);
+        let fx = Fixture::new();
+        let model = &fx.config.profile.speaker_embedding;
+        let wav = fx.wav("shared-conflict.wav", &[(Some(0), 15.0)]);
+        let id = import_file(
+            &fx.env(),
+            &mut crate::testutil::models(),
+            &wav,
+            &ImportOptions::default(),
+        )
+        .unwrap()
+        .meeting_id;
+        let first = SpeakerId::new(1).unwrap();
+        let a = schema::Person::new(fx.lib.new_person_id(), "Synthetic Iris");
+        let mut b = schema::Person::new(fx.lib.new_person_id(), "Synthetic Jade");
+        b.needs_review = true;
+        let c = schema::Person::new(fx.lib.new_person_id(), "Synthetic Kit");
+        let mut edit = ops::with_index(&fx.lib, |tx, idx| {
+            for person in [&a, &b, &c] {
+                tx.save_person(person)?;
+                idx.upsert_person(tx, person)?;
+            }
+            let mut meeting = tx.load_meeting(&id)?;
+            let mut centroid = meeting.speaker(first).unwrap().centroid.clone().unwrap();
+            set_test_turns(&mut meeting, &[1, 2, 3, 1, 1]);
+            centroid.ranges = vec![[0.0, 3.0], [9.0, 15.0]];
+            meeting.speaker_mut(first).unwrap().centroid = Some(centroid);
+            // The first decision names both S1 and S2. A manual correction on
+            // S3 will override it, leaving only the last two names on S1.
+            mark_live_lines(&mut meeting, 0..1, &a.id);
+            meeting.live_attributions[0].to_s = Some(6.0);
+            meeting.live_attributions[0].range.to_sample = 6 * 16_000;
+            mark_live_lines(&mut meeting, 2..3, &c.id);
+            meeting.live_attributions.pop();
+            meeting.utterance_people.last_mut().unwrap().live_decision = None;
+            mark_live_lines(&mut meeting, 3..5, &b.id);
+            crate::live_identity::recheck_meeting(tx.library(), &mut meeting)?;
+            ops::reconcile_live_speakers(tx.library(), &mut meeting, &fx.config.live)?;
+            assert!(meeting.speaker(first).unwrap().identity_conflict.is_some());
+            tx.save_meeting(&meeting)?;
+            idx.upsert_meeting(tx, &meeting)?;
+            let spec = ops::plan_line_merge(&meeting, &[1], ops::MergeKeep::Second)?;
+            ops::record_review_edit(tx, idx, model, |tx, idx| {
+                ops::merge_transcript_lines(tx, idx, &id, &spec, model, &fx.config.live)
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap();
+        let learned = || {
+            fx.lib
+                .load_voiceprints(&b.id)
+                .unwrap()
+                .embeddings
+                .iter()
+                .any(|vp| {
+                    vp.source.kind == VoiceprintKind::LiveConfirmation
+                        && vp.source.speaker_id == Some(first)
+                })
+        };
+        let check_promoted = || {
+            let meeting = fx.lib.load_meeting(&id).unwrap();
+            let promo = meeting
+                .speaker(first)
+                .unwrap()
+                .live_promotion
+                .as_ref()
+                .unwrap();
+            assert_eq!(promo.person_id, b.id);
+            assert_eq!(promo.decision_ids, [4, 5]);
+            assert!(!fx.lib.load_person(&b.id).unwrap().needs_review);
+            let cache = fx._tmp.path().join("cache");
+            let _ = super::tests::run(&fx, &cache);
+            crate::reresolve::re_resolve(&fx.lib, model, None).unwrap();
+            let _ = super::tests::run(&fx, &cache);
+            assert!(learned());
+        };
+        check_promoted();
+        if accepted_elsewhere {
+            let wav = fx.wav("other-confirmation.wav", &[(Some(1), 3.0)]);
+            let other = import_file(
+                &fx.env(),
+                &mut crate::testutil::models(),
+                &wav,
+                &ImportOptions::default(),
+            )
+            .unwrap()
+            .meeting_id;
+            ops::with_index(&fx.lib, |tx, idx| {
+                ops::name_speaker(tx, idx, &other, first, b.id.as_str(), Vec::new(), model)
+            })
+            .unwrap();
+        }
+        edit.replay(&fx.lib, false).unwrap();
+        let undone = fx.lib.load_meeting(&id).unwrap();
+        assert!(undone.speaker(first).unwrap().identity_conflict.is_some());
+        assert_eq!(
+            fx.lib.load_person(&b.id).unwrap().needs_review,
+            !accepted_elsewhere
+        );
+        assert!(!learned());
+        edit.replay(&fx.lib, true).unwrap();
+        check_promoted();
+        if accepted_elsewhere {
+            return;
+        }
+
+        // The user explicitly confirms the same person the merge promoted.
+        let promoted = fx.lib.load_meeting(&id).unwrap();
+        let samples = || fx.lib.load_voiceprints(&b.id).unwrap().embeddings;
+        let live_samples = samples();
+        let mut confirmation = ops::with_index(&fx.lib, |tx, idx| {
+            ops::record_review_edit(tx, idx, model, |tx, idx| {
+                let named =
+                    ops::name_speaker(tx, idx, &id, first, b.id.as_str(), Vec::new(), model)?;
+                let input = ConfirmInput {
+                    meeting_id: id.clone(),
+                    speaker_id: named.speaker_id,
+                    person_id: named.person_id,
+                    model: model.clone(),
+                };
+                Queue::open(tx.root())?.enqueue_confirmation(
+                    tx,
+                    &input.key(),
+                    input.to_json(),
+                    &TranscriptRevision::capture(&tx.load_meeting(&id)?)?,
+                )
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap();
+        let cache = fx._tmp.path().join("cache");
+        if matches!(case, SharedPromotion::Pending) {
+            confirmation.replay(&fx.lib, false).unwrap();
+            let _ = super::tests::run(&fx, &cache);
+            assert_eq!(samples(), live_samples);
+            assert_eq!(live_samples.len(), 2);
+            // Redo resumes the original request, without renewing a removal
+            // made while the manual confirmation was undone.
+            fx.lib
+                .write(|tx| ops::remove_voice_sample(tx, &b.id, &live_samples[0].id))
+                .unwrap();
+            confirmation.replay(&fx.lib, true).unwrap();
+            let _ = super::tests::run(&fx, &cache);
+            let restored = samples();
+            assert_eq!(restored.len(), 1);
+            assert_eq!(restored[0].source.kind, VoiceprintKind::Confirmation);
+            assert_eq!(restored[0].source.ranges, live_samples[1].source.ranges);
+            confirmation.replay(&fx.lib, false).unwrap();
+            assert_eq!(samples(), live_samples[1..]);
+            return;
+        }
+        let _ = super::tests::run(&fx, &cache);
+        let manual_samples = samples();
+        assert_eq!(manual_samples.len(), 2);
+        assert!(!learned());
+        assert!(
+            manual_samples
+                .iter()
+                .any(|p| p.source.kind == VoiceprintKind::Confirmation)
+        );
+        let confirmed = fx.lib.load_meeting(&id).unwrap();
+        assert!(confirmed.speaker(first).unwrap().live_promotion.is_none());
+        assert_eq!(
+            edit.replay(&fx.lib, false).unwrap_err().code(),
+            "identity_edit_changed"
+        );
+        assert_eq!(fx.lib.load_meeting(&id).unwrap(), confirmed);
+        assert!(!fx.lib.load_person(&b.id).unwrap().needs_review);
+
+        confirmation.replay(&fx.lib, false).unwrap();
+        assert_eq!(samples(), live_samples);
+        assert_eq!(
+            fx.lib.load_meeting(&id).unwrap().speaker(first),
+            promoted.speaker(first)
+        );
+        confirmation.replay(&fx.lib, true).unwrap();
+        assert_eq!(samples(), manual_samples);
+        confirmation.replay(&fx.lib, false).unwrap();
+        assert_eq!(samples(), live_samples);
+        edit.replay(&fx.lib, false).unwrap();
+        assert!(samples().is_empty());
+        assert!(fx.lib.load_person(&b.id).unwrap().needs_review);
+        edit.replay(&fx.lib, true).unwrap();
+        confirmation.replay(&fx.lib, true).unwrap();
+        assert_eq!(samples(), manual_samples);
+        assert_eq!(
+            fx.lib.load_meeting(&id).unwrap().speaker(first),
+            confirmed.speaker(first)
+        );
+        // Removing a turn in People also retires its recording-time version.
+        let removed = &manual_samples[0];
+        fx.lib
+            .write(|tx| ops::remove_voice_sample(tx, &b.id, &removed.id))
+            .unwrap();
+        confirmation.replay(&fx.lib, false).unwrap();
+        let remaining = samples();
+        assert_eq!(remaining.len(), 1);
+        assert!(live_samples.contains(&remaining[0]));
+        assert_ne!(remaining[0].source.ranges, removed.source.ranges);
+    }
+
+    #[test]
+    fn undo_merge_after_overriding_a_live_decision_shared_with_another_speaker() {
+        use crate::import::{ImportOptions, import_file};
+        use broscribe_core::{live_identity::LiveOutcome, ops};
+
+        for conflict in [true, false] {
+            let (fx, reference, competing) = three_turns_with_confirmed_first();
+            let model = &fx.config.profile.speaker_embedding;
+            let wav = fx.wav("shared-decision.wav", &[(Some(0), 12.0)]);
+            let id = import_file(
+                &fx.env(),
+                &mut crate::testutil::models(),
+                &wav,
+                &ImportOptions::default(),
+            )
+            .unwrap()
+            .meeting_id;
+            let first = SpeakerId::new(1).unwrap();
+            let a = schema::Person::new(fx.lib.new_person_id(), "Synthetic Iris");
+            let b = schema::Person::new(fx.lib.new_person_id(), "Synthetic Jade");
+            let before = ops::with_index(&fx.lib, |tx, idx| {
+                for person in [&a, &b] {
+                    tx.save_person(person)?;
+                    idx.upsert_person(tx, person)?;
+                }
+                let mut meeting = tx.load_meeting(&id)?;
+                set_test_turns(&mut meeting, &[1, 1, 2, 3]);
+                if !conflict {
+                    meeting.speaker_mut(first).unwrap().centroid = tx
+                        .load_meeting(&reference)?
+                        .speaker(first)
+                        .unwrap()
+                        .centroid
+                        .clone();
+                }
+                // One recording-time decision covers the first two speakers.
+                mark_live_lines(&mut meeting, 0..1, &a.id);
+                let record = &mut meeting.live_attributions[0];
+                record.to_s = Some(9.0);
+                record.range.to_sample = 9 * 16_000;
+                if conflict {
+                    mark_live_lines(&mut meeting, 3..4, &b.id);
+                    meeting.live_attributions.pop();
+                    meeting.utterance_people.last_mut().unwrap().live_decision = None;
+                }
+                crate::live_identity::recheck_meeting(tx.library(), &mut meeting)?;
+                ops::reconcile_live_speakers(tx.library(), &mut meeting, &fx.config.live)?;
+                ops::sync_live_promotions(tx, None, &meeting, model)?;
+                tx.save_meeting(&meeting)?;
+                idx.upsert_meeting(tx, &meeting)?;
+                Ok(meeting)
+            })
+            .unwrap();
+            let promotion = before
+                .speaker(first)
+                .unwrap()
+                .live_promotion
+                .as_ref()
+                .unwrap();
+            assert_eq!(promotion.decision_ids, [1]);
+            assert_eq!(promotion.line_count, 2);
+            let cache = fx._tmp.path().join("cache");
+            let _ = super::tests::run(&fx, &cache);
+            let samples = || {
+                fx.lib
+                    .load_voiceprints(&a.id)
+                    .unwrap()
+                    .embeddings
+                    .into_iter()
+                    .filter(|vp| {
+                        vp.source.kind == VoiceprintKind::LiveConfirmation
+                            && vp.source.speaker_id == Some(first)
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let saved = samples();
+            assert!(!saved.is_empty());
+            let mut edit = ops::with_index(&fx.lib, |tx, idx| {
+                let spec =
+                    ops::plan_line_merge(&tx.load_meeting(&id)?, &[2], ops::MergeKeep::Second)?;
+                ops::record_review_edit(tx, idx, model, |tx, idx| {
+                    ops::merge_transcript_lines(tx, idx, &id, &spec, model, &fx.config.live)
+                })
+            })
+            .unwrap()
+            .1
+            .unwrap();
+            let check_withdrawn = || {
+                let meeting = fx.lib.load_meeting(&id).unwrap();
+                let record = &meeting.live_attributions[0];
+                assert!(record.user_override);
+                assert_eq!(
+                    record.outcome,
+                    if conflict {
+                        LiveOutcome::Conflicting
+                    } else {
+                        LiveOutcome::Applied
+                    }
+                );
+                assert!(meeting.speaker(first).unwrap().live_promotion.is_none());
+                assert!(samples().is_empty());
+            };
+            check_withdrawn();
+            let _ = super::tests::run(&fx, &cache);
+            recheck_matching_voice(&fx);
+            if !conflict {
+                let checked = fx.lib.load_meeting(&id).unwrap();
+                let derived = checked
+                    .speaker(first)
+                    .unwrap()
+                    .identity_conflict
+                    .as_ref()
+                    .unwrap();
+                assert_eq!(derived.candidate, Some(competing));
+            }
+            check_withdrawn();
+            edit.replay(&fx.lib, false).unwrap();
+            let undone = fx.lib.load_meeting(&id).unwrap();
+            assert_eq!(
+                undone.speaker(first).unwrap().live_promotion.as_ref(),
+                Some(promotion)
+            );
+            assert_eq!(undone.utterance_people, before.utterance_people);
+            assert_eq!(samples(), saved);
+            edit.replay(&fx.lib, true).unwrap();
+            check_withdrawn();
+            if conflict {
+                // Undoing a different name on an unnamed speaker leaves its
+                // override in place. Never convert a live name to a manual one.
+                let mut name = ops::with_index(&fx.lib, |tx, idx| {
+                    ops::record_review_edit(tx, idx, model, |tx, idx| {
+                        ops::name_speaker(tx, idx, &id, first, b.id.as_str(), Vec::new(), model)
+                    })
+                })
+                .unwrap()
+                .1
+                .unwrap();
+                name.replay(&fx.lib, false).unwrap();
+                let unnamed = fx.lib.load_meeting(&id).unwrap();
+                assert!(unnamed.speaker(first).unwrap().live_speaker_override);
+                assert_eq!(
+                    edit.replay(&fx.lib, false).unwrap_err().code(),
+                    "identity_edit_changed"
+                );
+                assert_eq!(fx.lib.load_meeting(&id).unwrap(), unnamed);
+                assert!(samples().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn undo_merge_after_rechecking_a_surviving_live_promotion() {
+        use crate::import::{ImportOptions, import_file};
+        use broscribe_core::ops;
+        let fx = Fixture::new();
+        let model = &fx.config.profile.speaker_embedding;
+        let wav = fx.wav("live-survivor.wav", &[(Some(0), 12.0)]);
+        let id = import_file(
+            &fx.env(),
+            &mut crate::testutil::models(),
+            &wav,
+            &ImportOptions::default(),
+        )
+        .unwrap()
+        .meeting_id;
+        let first = SpeakerId::new(1).unwrap();
+        let person = schema::Person::new(fx.lib.new_person_id(), "Synthetic Iris");
+        ops::with_index(&fx.lib, |tx, idx| {
+            tx.save_person(&person)?;
+            idx.upsert_person(tx, &person)?;
+            let mut meeting = tx.load_meeting(&id)?;
+            set_test_turns(&mut meeting, &[1, 1, 2, 1]);
+            mark_live_lines(&mut meeting, 0..2, &person.id);
+            mark_live_lines(&mut meeting, 3..4, &person.id);
+            ops::reconcile_live_speakers(tx.library(), &mut meeting, &fx.config.live)?;
+            ops::sync_live_promotions(tx, None, &meeting, model)?;
+            tx.save_meeting(&meeting)?;
+            idx.upsert_meeting(tx, &meeting)
+        })
+        .unwrap();
+        let cache = fx._tmp.path().join("cache");
+        let _ = super::tests::run(&fx, &cache);
+        let last_sample = || {
+            fx.lib
+                .load_voiceprints(&person.id)
+                .unwrap()
+                .embeddings
+                .iter()
+                .any(|vp| {
+                    vp.source.kind == VoiceprintKind::LiveConfirmation && vp.source.start >= 9.0
+                })
+        };
+        assert!(last_sample());
+        let promotion = || {
+            fx.lib
+                .load_meeting(&id)
+                .unwrap()
+                .speaker(first)
+                .unwrap()
+                .live_promotion
+                .clone()
+                .unwrap()
+        };
+        let original = promotion();
+        assert_eq!(original.decision_ids, [1, 2, 4]);
+        let mut edit = ops::with_index(&fx.lib, |tx, idx| {
+            let spec = ops::plan_line_merge(&tx.load_meeting(&id)?, &[2], ops::MergeKeep::First)?;
+            ops::record_review_edit(tx, idx, model, |tx, idx| {
+                ops::merge_transcript_lines(tx, idx, &id, &spec, model, &fx.config.live)
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap();
+        assert!(!last_sample());
+        let edited = promotion();
+        fx.lib
+            .write(|tx| {
+                let mut meeting = tx.load_meeting(&id)?;
+                ops::reconcile_live_speakers(tx.library(), &mut meeting, &fx.config.live)?;
+                tx.save_meeting(&meeting)
+            })
+            .unwrap();
+        let checked = promotion();
+        assert_eq!(checked.line_count, 2);
+        assert_eq!(checked.decision_ids, [1, 2]);
+        assert_eq!(checked.at, original.at);
+        edit.replay(&fx.lib, false).unwrap();
+        assert_eq!(promotion(), original);
+        assert!(last_sample());
+        edit.replay(&fx.lib, true).unwrap();
+        assert_eq!(promotion(), checked);
+        assert!(!last_sample());
+        assert_eq!(edited, checked);
+    }
+
+    #[test]
+    fn pending_recording_time_name_survives_asr_realignment() {
+        use crate::import::{ImportOptions, import_file};
+        use crate::reprocess::{ReprocessOptions, reprocess};
+        use broscribe_core::ops;
+        let fx = Fixture::new();
+        let model = &fx.config.profile.speaker_embedding;
+        let wav = fx.wav(
+            "live-asr.wav",
+            &[
+                (Some(0), 3.0),
+                (None, 1.0),
+                (Some(0), 3.0),
+                (None, 1.0),
+                (Some(0), 3.0),
+            ],
+        );
+        let mut models = crate::testutil::models();
+        let id = import_file(&fx.env(), &mut models, &wav, &ImportOptions::default())
+            .unwrap()
+            .meeting_id;
+        let first = SpeakerId::new(1).unwrap();
+        let person = schema::Person::new(fx.lib.new_person_id(), "Synthetic Iris");
+        let (promotion, end) = ops::with_index(&fx.lib, |tx, idx| {
+            tx.save_person(&person)?;
+            idx.upsert_person(tx, &person)?;
+            let mut meeting = tx.load_meeting(&id)?;
+            assert!(meeting.segments.len() >= 3, "{}", meeting.segments.len());
+            // The first two segments support the live name. Only the third
+            // segment ends at a different time in the first transcript.
+            meeting.segments[2].end -= 0.25;
+            meeting.segments[2].words.clear();
+            mark_live_lines(&mut meeting, 0..2, &person.id);
+            ops::reconcile_live_speakers(tx.library(), &mut meeting, &fx.config.live)?;
+            let promotion = meeting
+                .speaker(first)
+                .unwrap()
+                .live_promotion
+                .clone()
+                .unwrap();
+            ops::sync_live_promotions(tx, None, &meeting, model)?;
+            tx.save_meeting(&meeting)?;
+            idx.upsert_meeting(tx, &meeting)?;
+            Ok((promotion, meeting.segments[2].end))
+        })
+        .unwrap();
+        reprocess(
+            &fx.env(),
+            &mut models,
+            &id,
+            ReprocessOptions { asr_only: true },
+        )
+        .unwrap();
+        let updated = fx.lib.load_meeting(&id).unwrap();
+        assert_ne!(updated.segments[2].end, end);
+        assert_eq!(
+            updated.speaker(first).unwrap().live_promotion.as_ref(),
+            Some(&promotion)
+        );
+        let _ = super::tests::run(&fx, &fx._tmp.path().join("cache"));
+        let prints = fx.lib.load_voiceprints(&person.id).unwrap();
+        assert!(
+            prints
+                .embeddings
+                .iter()
+                .any(|vp| vp.source.kind == VoiceprintKind::LiveConfirmation)
+        );
+    }
+
+    #[test]
+    fn undo_merge_reissues_a_live_confirmation_that_expired_before_undo() {
+        use crate::import::{ImportOptions, import_file};
+        use broscribe_core::ops;
+        let (fx, reference, competing) = three_turns_with_confirmed_first();
+        let cache = fx._tmp.path().join("cache");
+        let model = &fx.config.profile.speaker_embedding;
+        let wav = fx.wav("live-undo.wav", &[(Some(0), 12.0)]);
+        let id = import_file(
+            &fx.env(),
+            &mut crate::testutil::models(),
+            &wav,
+            &ImportOptions::default(),
+        )
+        .unwrap()
+        .meeting_id;
+        let first = SpeakerId::new(1).unwrap();
+        let person = schema::Person::new(fx.lib.new_person_id(), "Synthetic Iris");
+        let mut edit = ops::with_index(&fx.lib, |tx, idx| {
+            tx.save_person(&person)?;
+            idx.upsert_person(tx, &person)?;
+            let mut meeting = tx.load_meeting(&id)?;
+            set_test_turns(&mut meeting, &[1, 1, 2, 1]);
+            meeting.speaker_mut(first).unwrap().centroid = tx
+                .load_meeting(&reference)?
+                .speaker(first)
+                .unwrap()
+                .centroid
+                .clone();
+            mark_live_lines(&mut meeting, 1..2, &person.id);
+            mark_live_lines(&mut meeting, 3..4, &person.id);
+            ops::reconcile_live_speakers(tx.library(), &mut meeting, &fx.config.live)?;
+            assert!(meeting.speaker(first).unwrap().live_promotion.is_some());
+            ops::sync_live_promotions(tx, None, &meeting, model)?;
+            tx.save_meeting(&meeting)?;
+            idx.upsert_meeting(tx, &meeting)?;
+            let spec = ops::plan_line_merge(&meeting, &[0], ops::MergeKeep::First)?;
+            ops::record_review_edit(tx, idx, model, |tx, idx| {
+                ops::merge_transcript_lines(tx, idx, &id, &spec, model, &fx.config.live)
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap();
+        let samples = || fx.lib.load_voiceprints(&person.id).unwrap().embeddings;
+        let drain = || {
+            let _ = super::tests::run(&fx, &cache);
+        };
+        drain();
+        assert!(samples().is_empty());
+        // The surviving recording-time line still suggests a different person.
+        recheck_matching_voice(&fx);
+        let checked = fx.lib.load_meeting(&id).unwrap();
+        let speaker = checked.speaker(first).unwrap();
+        assert_eq!(speaker.live_suggestion_lines, Some(1));
+        assert_eq!(
+            speaker.identity_conflict.as_ref().unwrap().candidate,
+            Some(competing)
+        );
+        edit.replay(&fx.lib, false).unwrap();
+        assert!(samples().is_empty());
+        drain();
+        let learned = samples();
+        let live = learned
+            .iter()
+            .find(|vp| vp.source.kind == VoiceprintKind::LiveConfirmation)
+            .unwrap();
+        edit.replay(&fx.lib, true).unwrap();
+        drain();
+        assert!(samples().is_empty());
+        edit.replay(&fx.lib, false).unwrap();
+        drain();
+        assert!(samples().iter().any(|vp| vp.id == live.id));
+        fx.lib
+            .write(|tx| ops::remove_voice_sample(tx, &person.id, &live.id))
+            .unwrap();
+        edit.replay(&fx.lib, true).unwrap();
+        edit.replay(&fx.lib, false).unwrap();
+        drain();
+        assert!(samples().iter().all(|vp| vp.id != live.id));
+        edit.replay(&fx.lib, true).unwrap();
+        ops::with_index(&fx.lib, |tx, idx| {
+            ops::forget_voice(tx, idx, person.id.as_str())
+        })
+        .unwrap();
+        assert_eq!(
+            edit.replay(&fx.lib, false).unwrap_err().code(),
+            "identity_edit_changed"
+        );
+        drain();
+        assert!(samples().is_empty());
+    }
+
+    #[test]
+    fn redo_split_retracts_live_samples_outside_the_moved_turn() {
+        check_live_retraction(false);
+    }
+
+    #[test]
+    fn redo_line_clear_retracts_live_samples_without_moving_audio() {
+        check_live_retraction(true);
+    }
+
+    fn check_live_retraction(clear_line: bool) {
+        use crate::import::{ImportOptions, import_file};
+        use broscribe_core::ops;
+        let fx = Fixture::new();
+        let model = &fx.config.profile.speaker_embedding;
+        let s1 = SpeakerId::new(1).unwrap();
+        let cache = fx._tmp.path().join("cache");
+        let wav = fx.wav("live-split.wav", &[(Some(0), 15.0)]);
+        let id = import_file(
+            &fx.env(),
+            &mut crate::testutil::models(),
+            &wav,
+            &ImportOptions::default(),
+        )
+        .unwrap()
+        .meeting_id;
+        let person = schema::Person::new(fx.lib.new_person_id(), "Synthetic Iris");
+        let mut edit = ops::with_index(&fx.lib, |tx, idx| {
+            tx.save_person(&person)?;
+            idx.upsert_person(tx, &person)?;
+            let mut meeting = tx.load_meeting(&id)?;
+            set_test_turns(&mut meeting, &[1, 2, 3, 1, 1]);
+            mark_live_lines(&mut meeting, 3..5, &person.id);
+            ops::reconcile_live_speakers(tx.library(), &mut meeting, &fx.config.live)?;
+            assert!(meeting.speaker(s1).unwrap().live_promotion.is_some());
+            tx.save_meeting(&meeting)?;
+            idx.upsert_meeting(tx, &meeting)?;
+            let merge = ops::plan_line_merge(&meeting, &[0], ops::MergeKeep::First)?;
+            ops::merge_transcript_lines(tx, idx, &id, &merge, model, &fx.config.live)?;
+            let merged = tx.load_meeting(&id)?;
+            ops::record_review_edit(tx, idx, model, |tx, idx| {
+                if clear_line {
+                    let line = ops::segment_fingerprint(&merged.segments[4]);
+                    ops::set_utterance_people(tx, idx, &id, &[line], None, model)?;
+                } else {
+                    let spec = ops::plan_line_split(
+                        &merged,
+                        &[3, 4],
+                        3,
+                        ops::SplitSpeakerTarget::NewSpeaker,
+                    )?;
+                    ops::split_transcript_line(tx, idx, &id, &spec, model)?;
+                }
+                Ok(())
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap();
+        let live_samples = || {
+            fx.lib
+                .load_voiceprints(&person.id)
+                .unwrap()
+                .embeddings
+                .into_iter()
+                .filter(|p| p.source.kind == VoiceprintKind::LiveConfirmation)
+                .collect::<Vec<_>>()
+        };
+        edit.replay(&fx.lib, false).unwrap();
+        let _ = super::tests::run(&fx, &cache);
+        assert!(live_samples().iter().any(|p| p.source.end <= 6.0));
+        edit.replay(&fx.lib, true).unwrap();
+        assert!(
+            fx.lib
+                .load_meeting(&id)
+                .unwrap()
+                .speaker(s1)
+                .unwrap()
+                .live_promotion
+                .is_none()
+        );
+        assert!(live_samples().is_empty());
+        let _ = super::tests::run(&fx, &cache);
+        assert!(live_samples().is_empty());
+        let drained = fx.lib.load_meeting(&id).unwrap();
+        assert_eq!(drained.utterance_people.len(), 1);
+        assert_eq!(drained.utterance_people[0].start, drained.segments[3].start);
+
+        edit.replay(&fx.lib, false).unwrap();
+        ops::with_index(&fx.lib, |tx, idx| {
+            ops::name_speaker(tx, idx, &id, s1, person.id.as_str(), Vec::new(), model)
+        })
+        .unwrap();
+        let manual = fx.lib.load_meeting(&id).unwrap();
+        assert_eq!(
+            edit.replay(&fx.lib, true).unwrap_err().code(),
+            "identity_edit_changed"
+        );
+        assert_eq!(fx.lib.load_meeting(&id).unwrap(), manual);
+    }
+
+    #[test]
+    fn merge_into_live_promoted_speaker_preserves_live_confirmation_provenance_until_retraction() {
+        use crate::import::{ImportOptions, import_file};
+        use crate::testutil;
+        use broscribe_core::live_identity;
+        use broscribe_core::ops;
+
+        for clear_centroid_for_deferred_path in [false, true] {
+            let fx = Fixture::new();
+            let cache = fx._tmp.path().join("cache");
+            let model = fx.config.profile.speaker_embedding.clone();
+            let s1 = SpeakerId::new(1).unwrap();
+            let mut m = testutil::models();
+            let wav = fx.wav(
+                if clear_centroid_for_deferred_path {
+                    "live-merge-deferred.wav"
+                } else {
+                    "live-merge-immediate.wav"
+                },
+                &[(Some(0), 6.0), (None, 0.5), (Some(1), 3.0)],
+            );
+            let out = import_file(&fx.env(), &mut m, &wav, &ImportOptions::default()).unwrap();
+            let profile = schema::Person::new(
+                fx.lib.new_person_id(),
+                if clear_centroid_for_deferred_path {
+                    "Synthetic Iris"
+                } else {
+                    "Synthetic Nora"
+                },
+            );
+            ops::with_index(&fx.lib, |tx, index| {
+                tx.save_person(&profile)?;
+                index.upsert_person(tx, &profile)?;
+                let mut meeting = tx.library().load_meeting(&out.meeting_id)?;
+                // Ensure S1 has two live-named segments followed by S2's segment.
+                let base_s1 = meeting
+                    .segments
+                    .iter()
+                    .find(|seg| seg.speaker == Some(s1))
+                    .cloned()
+                    .unwrap_or_else(|| meeting.segments[0].clone());
+                let mid = (base_s1.start + base_s1.end) / 2.0;
+                let mut seg0 = base_s1.clone();
+                seg0.id = 0;
+                seg0.speaker = Some(s1);
+                seg0.end = mid;
+                seg0.words.clear();
+                let mut seg1 = base_s1;
+                seg1.id = 1;
+                seg1.speaker = Some(s1);
+                seg1.start = mid;
+                seg1.words.clear();
+                let mut seg2 = meeting
+                    .segments
+                    .iter()
+                    .find(|seg| seg.speaker != Some(s1))
+                    .cloned()
+                    .unwrap_or_else(|| meeting.segments[1].clone());
+                seg2.id = 2;
+                meeting.segments = vec![seg0, seg1, seg2];
+                mark_live_lines(&mut meeting, 0..2, &profile.id);
+                if clear_centroid_for_deferred_path {
+                    ops::forget_voice(tx, index, profile.id.as_str())?;
+                    let fence = live_identity::forget_fence(tx.library(), profile.id.as_str())?;
+                    for decision in &mut meeting.live_attributions {
+                        decision.forget_fence = Some(fence.clone());
+                    }
+                }
+                ops::reconcile_live_speakers(tx.library(), &mut meeting, &fx.config.live)?;
+                assert_eq!(
+                    live_identity::speaker_namings(&meeting).len(),
+                    1,
+                    "{meeting:?}"
+                );
+                if clear_centroid_for_deferred_path {
+                    meeting.speaker_mut(s1).unwrap().centroid = None;
+                    ops::sync_live_promotions(tx, None, &meeting, &model)?;
+                }
+                tx.save_meeting(&meeting)?;
+                index.upsert_meeting(tx, &meeting)
+            })
+            .unwrap();
+
+            if clear_centroid_for_deferred_path {
+                ops::with_index(&fx.lib, |tx, idx| {
+                    let edits = ops::plan_line_text_edits(
+                        &tx.load_meeting(&out.meeting_id)?,
+                        &[2],
+                        "Edited second voice.",
+                    )?;
+                    ops::edit_transcript_text(tx, idx, &out.meeting_id, &edits, None, Some(&model))
+                })
+                .unwrap();
+            }
+            let before_merge = fx.lib.load_meeting(&out.meeting_id).unwrap();
+            // A split queued by the previous version carried a publication
+            // revision, but no timestamp for the recording-time name.
+            let legacy = |meeting: &Meeting| {
+                let input = serde_json::json!({
+                    "meeting_id": meeting.id, "speaker_id": s1, "person_id": profile.id,
+                    "model": model, "publication_revision": TranscriptRevision::capture(meeting).unwrap(),
+                });
+                let key = ops::reconfirm_job_key(&meeting.id, s1, &profile.id, &model);
+                fx.lib
+                    .write(|tx| Queue::open(tx.root())?.enqueue(tx, CONFIRM_KIND, &key, input))
+                    .unwrap()
+            };
+            let old_job = (!clear_centroid_for_deferred_path).then(|| legacy(&before_merge));
+            let spec = ops::plan_line_merge(&before_merge, &[0], ops::MergeKeep::First).unwrap();
+            ops::with_index(&fx.lib, |tx, idx| {
+                ops::merge_transcript_lines(
+                    tx,
+                    idx,
+                    &out.meeting_id,
+                    &spec,
+                    &model,
+                    &fx.config.live,
+                )
+            })
+            .unwrap();
+
+            if let Some(job) = old_job {
+                // Neither the old revision nor an unchanged revision can
+                // turn a live promotion into a manual confirmation.
+                let before = fx.lib.load_voiceprints(&profile.id).unwrap();
+                let (stale, _) = run_job(&fx, &job);
+                assert_eq!(stale.done, 1);
+                assert_eq!(fx.lib.load_voiceprints(&profile.id).unwrap(), before);
+                let current = legacy(&fx.lib.load_meeting(&out.meeting_id).unwrap());
+                let (unproven, _) = run_job(&fx, &current);
+                assert_eq!(unproven.failed, 1);
+                assert!(
+                    !Queue::open(fx.lib.root())
+                        .unwrap()
+                        .get(&current)
+                        .unwrap()
+                        .claimable_state()
+                );
+                assert_eq!(fx.lib.load_voiceprints(&profile.id).unwrap(), before);
+            } else {
+                let queue = Queue::open(fx.lib.root()).unwrap();
+                let parent = queue
+                    .list(CONFIRM_KIND)
+                    .unwrap()
+                    .into_iter()
+                    .find(|job| job.input.get("speakers").is_some())
+                    .unwrap();
+                let key = format!("{}/reconfirm/{}/{s1}", out.meeting_id, parent.id);
+                let blocker = queue.job_dir(&JobId::for_key(CONFIRM_KIND, &key));
+                std::fs::write(&blocker, b"synthetic obstruction").unwrap();
+                let (summary, _) = super::tests::run(&fx, &cache);
+                assert!(summary.failed > 0);
+                let pending = fx.lib.load_meeting(&out.meeting_id).unwrap();
+                assert!(pending.speaker(s1).unwrap().centroid.is_some());
+                assert_eq!(pending.pending_confirmations[0].key, key);
+                std::fs::remove_file(blocker).unwrap();
+                fx.lib
+                    .write(|tx| queue.enqueue(tx, CONFIRM_KIND, &parent.key, parent.input))
+                    .unwrap();
+            }
+            let _ = super::tests::run(&fx, &cache);
+            let speaker_prints: Vec<_> = fx
+                .lib
+                .load_voiceprints(&profile.id)
+                .unwrap()
+                .embeddings
+                .into_iter()
+                .filter(|vp| {
+                    vp.source.meeting_id.as_ref() == Some(&out.meeting_id)
+                        && vp.source.speaker_id == Some(s1)
+                        && vp.source.line.is_none()
+                })
+                .collect();
+            assert!(
+                !speaker_prints.is_empty(),
+                "path deferred={clear_centroid_for_deferred_path}"
+            );
+            assert!(
+                speaker_prints
+                    .iter()
+                    .all(|vp| vp.source.kind == VoiceprintKind::LiveConfirmation),
+                "speaker confirmation must stay LiveConfirmation (deferred={clear_centroid_for_deferred_path}): {speaker_prints:?}"
+            );
+
+            let meeting = fx.lib.load_meeting(&out.meeting_id).unwrap();
+            let naming = live_identity::speaker_namings(&meeting)
+                .into_iter()
+                .find(|n| n.speaker_id == s1)
+                .unwrap();
+            ops::with_index(&fx.lib, |tx, idx| {
+                ops::undo_live_promotion(tx, idx, &out.meeting_id, &naming)
+            })
+            .unwrap();
+            assert!(
+                fx.lib
+                    .load_voiceprints(&profile.id)
+                    .unwrap()
+                    .embeddings
+                    .iter()
+                    .all(
+                        |vp| !(vp.source.meeting_id.as_ref() == Some(&out.meeting_id)
+                            && vp.source.speaker_id == Some(s1)
+                            && vp.source.line.is_none())
+                    ),
+                "undo_live_promotion must retract all LiveConfirmation speaker prints"
+            );
+        }
+    }
+
+    #[test]
+    fn merge_never_rebuilds_a_forgotten_voice_through_line_attribution_or_replay() {
+        use crate::import::{ImportOptions, import_file};
+        use crate::testutil;
+        use broscribe_core::ops;
+
+        // Cases (a1: different shown speakers -> S2, a2: same shown speaker S1 -> S1,
+        // and b: drop retained forgotten correction then Undo).
+        for case in ["inherit-cross", "inherit-same", "drop-then-undo"] {
+            let fx = Fixture::new();
+            let cache = fx._tmp.path().join("cache");
+            let model = fx.config.profile.speaker_embedding.clone();
+            let mut m = testutil::models();
+
+            let wav = fx.wav(
+                &format!("forgotten-line-{case}.wav"),
+                &[(Some(0), 3.0), (Some(1), 3.0)],
+            );
+            let out = import_file(&fx.env(), &mut m, &wav, &ImportOptions::default()).unwrap();
+            let s1 = SpeakerId::new(1).unwrap();
+            if case == "inherit-same" {
+                ops::with_index(&fx.lib, |tx, idx| {
+                    let mut meeting = tx.library().load_meeting(&out.meeting_id)?;
+                    for seg in &mut meeting.segments {
+                        seg.speaker = Some(s1);
+                    }
+                    let clean_speech: Vec<[f64; 2]> =
+                        meeting.segments.iter().map(|s| [s.start, s.end]).collect();
+                    if let Some(sp) = meeting.speaker_mut(s1) {
+                        sp.clean_speech = clean_speech;
+                    }
+                    tx.save_meeting(&meeting)?;
+                    idx.upsert_meeting(tx, &meeting)
+                })
+                .unwrap();
+            }
+
+            let loaded = fx.lib.load_meeting(&out.meeting_id).unwrap();
+            assert!(loaded.segments.len() >= 2, "{case}");
+            let kept_seg_idx = 1usize;
+            let fp1 = ops::segment_fingerprint(&loaded.segments[kept_seg_idx]);
+
+            let ana = schema::Person::new(fx.lib.new_person_id(), "Synthetic Ana");
+            ops::with_index(&fx.lib, |tx, idx| {
+                tx.save_person(&ana)?;
+                idx.upsert_person(tx, &ana)?;
+                ops::set_utterance_people(
+                    tx,
+                    idx,
+                    &out.meeting_id,
+                    &[fp1],
+                    Some(ana.id.as_str()),
+                    &model,
+                )?;
+                Ok(())
+            })
+            .unwrap();
+            let _ = super::tests::run(&fx, &cache);
+            assert!(
+                !fx.lib
+                    .load_voiceprints(&ana.id)
+                    .unwrap()
+                    .embeddings
+                    .is_empty(),
+                "{case}: pre-forget line confirmation sample must exist"
+            );
+
+            // `forget_voice` clears voiceprints and writes tombstone while retaining `utterance_people`.
+            ops::with_index(&fx.lib, |tx, idx| {
+                ops::forget_voice(tx, idx, ana.id.as_str())
+            })
+            .unwrap();
+            assert!(
+                fx.lib
+                    .load_meeting(&out.meeting_id)
+                    .unwrap()
+                    .utterance_people
+                    .iter()
+                    .any(|up| up.person_id == ana.id),
+                "{case}: line correction stays after forget_voice"
+            );
+
+            let before_merge = fx.lib.load_meeting(&out.meeting_id).unwrap();
+            let keep = if case == "drop-then-undo" {
+                ops::MergeKeep::First
+            } else {
+                ops::MergeKeep::Second
+            };
+            let spec = ops::plan_line_merge(&before_merge, &[0], keep).unwrap();
+            let (_outcome, edit) = ops::with_index(&fx.lib, |tx, idx| {
+                ops::record_review_edit(tx, idx, &model, |tx, idx| {
+                    ops::merge_transcript_lines(
+                        tx,
+                        idx,
+                        &out.meeting_id,
+                        &spec,
+                        &model,
+                        &fx.config.live,
+                    )
+                })
+            })
+            .unwrap();
+            let mut edit = edit.expect("merge produces Undo receipt");
+
+            let _ = super::tests::run(&fx, &cache);
+            assert!(
+                fx.lib
+                    .load_voiceprints(&ana.id)
+                    .unwrap()
+                    .embeddings
+                    .is_empty(),
+                "{case}: initial merge must never recreate forgotten voice"
+            );
+
+            edit.replay(&fx.lib, false).unwrap();
+            let _ = super::tests::run(&fx, &cache);
+            assert!(
+                fx.lib
+                    .load_voiceprints(&ana.id)
+                    .unwrap()
+                    .embeddings
+                    .is_empty(),
+                "{case}: Undo must never recreate forgotten voice"
+            );
+            if case == "drop-then-undo" {
+                assert!(
+                    fx.lib
+                        .load_meeting(&out.meeting_id)
+                        .unwrap()
+                        .utterance_people
+                        .iter()
+                        .any(|up| up.person_id == ana.id),
+                    "Undo of dropped correction restores label without rebuilding voiceprints"
+                );
+            }
+
+            edit.replay(&fx.lib, true).unwrap();
+            let _ = super::tests::run(&fx, &cache);
+            assert!(
+                fx.lib
+                    .load_voiceprints(&ana.id)
+                    .unwrap()
+                    .embeddings
+                    .is_empty(),
+                "{case}: Redo must never recreate forgotten voice"
+            );
+            if case != "drop-then-undo" {
+                correct_segment(&fx, &out.meeting_id, &model, 0);
+                let _ = super::tests::run(&fx, &cache);
+                assert!(
+                    fx.lib
+                        .load_voiceprints(&ana.id)
+                        .unwrap()
+                        .embeddings
+                        .is_empty(),
+                    "{case}: correcting text does not renew consent for inherited speech"
+                );
+            }
+        }
+
+        // Unrelated renewed line in the same meeting must not grant Undo/Redo consent
+        // to an un-renewed pre-forget line, whereas merging into the renewed line itself
+        // learns on execution and replays across Undo/Redo under the same forget fence.
+        for case in [
+            "unrelated-renewed-drop-preforget",
+            "unrelated-renewed-keep-preforget",
+            "renewed-line-merges-and-replays",
+            "pending-renewed-drop",
+            "pending-renewed-keep",
+            "pending-unrelated",
+            "pending-forgotten-again",
+        ] {
+            let fx = Fixture::new();
+            let cache = fx._tmp.path().join("cache");
+            let model = fx.config.profile.speaker_embedding.clone();
+            let mut m = testutil::models();
+
+            let wav = fx.wav(
+                &format!("forgotten-line-{case}.wav"),
+                &[
+                    (Some(0), 4.0),
+                    (None, 1.0),
+                    (Some(1), 4.0),
+                    (None, 1.0),
+                    (Some(2), 4.0),
+                ],
+            );
+            let out = import_file(&fx.env(), &mut m, &wav, &ImportOptions::default()).unwrap();
+            let loaded = fx.lib.load_meeting(&out.meeting_id).unwrap();
+            assert!(loaded.segments.len() >= 3, "{case}");
+            let fp0 = ops::segment_fingerprint(&loaded.segments[0]);
+            let fp1 = ops::segment_fingerprint(&loaded.segments[1]);
+            let fp2 = ops::segment_fingerprint(&loaded.segments[2]);
+
+            let ana = schema::Person::new(fx.lib.new_person_id(), "Synthetic Ana");
+            ops::with_index(&fx.lib, |tx, idx| {
+                tx.save_person(&ana)?;
+                idx.upsert_person(tx, &ana)?;
+                ops::set_utterance_people(
+                    tx,
+                    idx,
+                    &out.meeting_id,
+                    std::slice::from_ref(&fp0),
+                    Some(ana.id.as_str()),
+                    &model,
+                )?;
+                Ok(())
+            })
+            .unwrap();
+            let _ = super::tests::run(&fx, &cache);
+            assert_eq!(
+                fx.lib.load_voiceprints(&ana.id).unwrap().embeddings.len(),
+                1
+            );
+
+            ops::with_index(&fx.lib, |tx, idx| {
+                ops::forget_voice(tx, idx, ana.id.as_str())
+            })
+            .unwrap();
+
+            // Explicitly renew an unrelated line (segment 2) after forget_voice.
+            ops::with_index(&fx.lib, |tx, idx| {
+                ops::set_utterance_people(
+                    tx,
+                    idx,
+                    &out.meeting_id,
+                    std::slice::from_ref(&fp2),
+                    Some(ana.id.as_str()),
+                    &model,
+                )?;
+                Ok(())
+            })
+            .unwrap();
+            if !case.starts_with("pending-") {
+                let _ = super::tests::run(&fx, &cache);
+                let renewed_prints = fx.lib.load_voiceprints(&ana.id).unwrap().embeddings;
+                assert_eq!(renewed_prints.len(), 1, "{case}: expected vp_C only");
+                assert_eq!(renewed_prints[0].source.line.as_ref(), Some(&fp2));
+            }
+
+            let before_merge = fx.lib.load_meeting(&out.meeting_id).unwrap();
+            let spec = match case {
+                "unrelated-renewed-drop-preforget" => {
+                    ops::plan_line_merge(&before_merge, &[0], ops::MergeKeep::Second).unwrap()
+                }
+                "unrelated-renewed-keep-preforget" | "pending-unrelated" => {
+                    ops::plan_line_merge(&before_merge, &[0], ops::MergeKeep::First).unwrap()
+                }
+                "pending-renewed-drop" => {
+                    ops::plan_line_merge(&before_merge, &[1], ops::MergeKeep::First).unwrap()
+                }
+                _ => ops::plan_line_merge(&before_merge, &[1], ops::MergeKeep::Second).unwrap(),
+            };
+            let (_outcome, edit) = ops::with_index(&fx.lib, |tx, idx| {
+                ops::record_review_edit(tx, idx, &model, |tx, idx| {
+                    ops::merge_transcript_lines(
+                        tx,
+                        idx,
+                        &out.meeting_id,
+                        &spec,
+                        &model,
+                        &fx.config.live,
+                    )
+                })
+            })
+            .unwrap();
+            let mut edit = edit.expect("merge produces Undo receipt");
+
+            let line_sources = || {
+                fx.lib
+                    .load_voiceprints(&ana.id)
+                    .unwrap()
+                    .embeddings
+                    .into_iter()
+                    .map(|vp| vp.source.line)
+                    .collect::<Vec<_>>()
+            };
+
+            if case == "pending-forgotten-again" {
+                ops::with_index(&fx.lib, |tx, idx| {
+                    ops::forget_voice(tx, idx, ana.id.as_str())
+                })
+                .unwrap();
+                let _ = super::tests::run(&fx, &cache);
+                assert!(line_sources().is_empty());
+                assert!(edit.replay(&fx.lib, false).is_err());
+                continue;
+            }
+            let _ = super::tests::run(&fx, &cache);
+            if case.starts_with("pending-") {
+                let expected = match case {
+                    "pending-renewed-drop" => vec![],
+                    "pending-renewed-keep" => vec![Some(fp1), Some(fp2.clone())],
+                    _ => vec![Some(fp2.clone())],
+                };
+                let check_merged = || {
+                    let sources = line_sources();
+                    assert_eq!(sources.len(), expected.len(), "{case}: merged");
+                    assert!(expected.iter().all(|fp| sources.contains(fp)));
+                };
+                check_merged();
+                edit.replay(&fx.lib, false).unwrap();
+                let _ = super::tests::run(&fx, &cache);
+                assert_eq!(line_sources(), vec![Some(fp2.clone())], "{case}: Undo");
+                edit.replay(&fx.lib, true).unwrap();
+                let _ = super::tests::run(&fx, &cache);
+                check_merged();
+                continue;
+            }
+            if case == "renewed-line-merges-and-replays" {
+                let sources = line_sources();
+                assert_eq!(sources.len(), 2, "{case}: merge creates sample for seg 1");
+                assert!(sources.contains(&Some(fp1.clone())));
+                assert!(sources.contains(&Some(fp2.clone())));
+                // This edit sees an already learned sample. Merge Undo withdraws
+                // it, and spelling Redo may run before or after it returns.
+                let mut spelling = correct_segment(&fx, &out.meeting_id, &model, 1);
+                for finish_first in [false, true] {
+                    spelling.replay(&fx.lib, false).unwrap();
+                    edit.replay(&fx.lib, false).unwrap();
+                    edit.replay(&fx.lib, true).unwrap();
+                    if finish_first {
+                        let _ = super::tests::run(&fx, &cache);
+                        assert!(line_sources().contains(&Some(fp1.clone())));
+                    }
+                    spelling.replay(&fx.lib, true).unwrap();
+                    let _ = super::tests::run(&fx, &cache);
+                    let updated = fx.lib.load_meeting(&out.meeting_id).unwrap();
+                    assert_eq!(updated.segments[1].text, "Updated spelling.");
+                    let corrected = ops::segment_fingerprint(&updated.segments[1]);
+                    assert!(line_sources().contains(&Some(corrected)));
+                    assert_eq!(line_sources().len(), 2);
+                }
+                spelling.replay(&fx.lib, false).unwrap();
+            } else {
+                assert_eq!(
+                    line_sources(),
+                    vec![Some(fp2.clone())],
+                    "{case}: initial merge must keep only unrelated vp_C"
+                );
+            }
+
+            edit.replay(&fx.lib, false).unwrap();
+            let _ = super::tests::run(&fx, &cache);
+            assert_eq!(
+                line_sources(),
+                vec![Some(fp2.clone())],
+                "{case}: Undo must leave only unrelated vp_C"
+            );
+
+            edit.replay(&fx.lib, true).unwrap();
+            // Correct the moved segment before the authorized job has run.
+            let spelling = (case == "renewed-line-merges-and-replays")
+                .then(|| correct_segment(&fx, &out.meeting_id, &model, 1));
+            let _ = super::tests::run(&fx, &cache);
+            if let Some(mut spelling) = spelling {
+                let sources = line_sources();
+                assert_eq!(sources.len(), 2, "{case}: Redo re-creates sample for seg 1");
+                let updated = fx.lib.load_meeting(&out.meeting_id).unwrap();
+                let corrected = ops::segment_fingerprint(&updated.segments[1]);
+                assert_ne!(corrected, fp1);
+                assert!(sources.contains(&Some(corrected.clone())));
+                assert!(sources.contains(&Some(fp2.clone())));
+                // The worker saved a sample after the spelling edit's receipt.
+                // Undo and Redo must rekey it without needing the recording.
+                for (redo, expected) in [(false, fp1), (true, corrected)] {
+                    spelling.replay(&fx.lib, redo).unwrap();
+                    let sources = line_sources();
+                    assert_eq!(
+                        sources.len(),
+                        2,
+                        "spelling replay lost evidence, redo={redo}"
+                    );
+                    assert!(sources.contains(&Some(expected)));
+                    assert!(sources.contains(&Some(fp2.clone())));
+                }
+            } else {
+                assert_eq!(
+                    line_sources(),
+                    vec![Some(fp2)],
+                    "{case}: Redo must keep only unrelated vp_C"
+                );
+            }
+        }
     }
 }

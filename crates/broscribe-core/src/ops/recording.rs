@@ -7,9 +7,7 @@ use chrono::{DateTime, FixedOffset, Local};
 use crate::cleanup::{self, Target};
 use crate::config::{Config, Retention};
 use crate::process::ProcessProbe;
-use crate::queue::{
-    ENRICH_KIND, Job, JobId, JobState, PLAYBACK_KIND, Queue, RECORD_FINAL_KIND, TEMPLATE_KIND,
-};
+use crate::queue::{ENRICH_KIND, Job, JobId, JobState, PLAYBACK_KIND, Queue, RECORD_FINAL_KIND};
 use crate::retention::{self, PLAYBACK_CACHE_DIR, PLAYBACK_WAV_SUFFIX, RetentionStatus};
 use crate::schema::{
     self, Assignment, Meeting, Recording, RecordingState, RetentionOverride, VoiceprintKind,
@@ -194,8 +192,8 @@ pub fn set_recording_keep_checked(
 }
 
 /// A job may read the recording until it finishes and releases its lease.
-/// Enrichment blocks retention only while its lease is held. Template jobs
-/// use the transcript alone. A final recording job holds its recording and
+/// Enrichment blocks retention only while its lease is held. Template and
+/// Search jobs use the transcript alone. A final recording job holds its recording and
 /// capture journal until it reaches `Done` (including after exhausting
 /// retries) so Storage never removes a capture held for recovery.
 pub fn recording_job_in_use(
@@ -205,7 +203,7 @@ pub fn recording_job_in_use(
     now: DateTime<FixedOffset>,
 ) -> bool {
     match job.kind.as_str() {
-        TEMPLATE_KIND => false,
+        _ if job.uses_transcript_only() => false,
         ENRICH_KIND => queue.holder(job, probe, now).running(),
         RECORD_FINAL_KIND => job.state != JobState::Done || queue.holder(job, probe, now).running(),
         _ => {
@@ -217,14 +215,29 @@ pub fn recording_job_in_use(
     }
 }
 
-/// Whether a job listed in the meeting's ledger may still read its
-/// recording (the holder state retention uses).
+/// Only an explicit deletion may abandon undelivered requests from a
+/// different profile. Queued or running jobs are always checked separately.
+pub fn confirmations_hold_recording(
+    lib: &Library,
+    meeting: &Meeting,
+    explicit_delete: bool,
+) -> bool {
+    meeting
+        .pending_confirmations
+        .iter()
+        .any(|request| !explicit_delete || request.profile.as_deref() == lib.job_profile())
+}
+
+/// Pending confirmations need the recording even before they reach the ledger.
 pub fn recording_in_use(
     lib: &Library,
     probe: &dyn ProcessProbe,
     meeting: &Meeting,
     now: DateTime<FixedOffset>,
 ) -> Result<bool> {
+    if confirmations_hold_recording(lib, meeting, false) {
+        return Ok(true);
+    }
     let Some(queue) = Queue::open_existing(lib.root())? else {
         return Ok(false);
     };

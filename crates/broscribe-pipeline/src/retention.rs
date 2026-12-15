@@ -761,12 +761,36 @@ fn apply_with(
         let mut planned = false;
         let outcome = (|| -> Result<()> {
             let decision = match candidate {
-                Candidate::Meeting(dir, meeting) => {
+                Candidate::Meeting(dir, mut meeting) => {
                     if !source.accepts(&meeting)? {
                         return Ok(());
                     }
                     report.checked += 1;
-                    Decision::Plan(Box::new(planner.plan_meeting(config, dir, *meeting, true)))
+                    let dispatch = !opts.dry_run && !meeting.pending_confirmations.is_empty();
+                    if dispatch {
+                        meeting = writer.write(|tx| {
+                            let mut latest = tx.load_meeting(&meeting.id)?;
+                            if source.accepts(&latest)? {
+                                dispatch_before_cleanup(tx, &mut latest);
+                            }
+                            Ok(Box::new(latest))
+                        })?;
+                        if !source.accepts(&meeting)? {
+                            return Ok(());
+                        }
+                    }
+                    // Dispatch can either transfer the hold to a queued job or
+                    // clear stale work. Report the former without expanding the
+                    // set of recordings approved for deletion in the latter.
+                    let unapproved = dispatch
+                        && matches!(source, PolicySource::Confirmed { .. })
+                        && !source.expects(&Target::Recording(meeting.id.clone()))
+                        && meeting.pending_confirmations.is_empty();
+                    let plan = planner.plan_meeting(config, dir, *meeting, true);
+                    if unapproved && !matches!(plan.action, Action::KeptForLiveJobs { .. }) {
+                        return Ok(());
+                    }
+                    Decision::Plan(Box::new(plan))
                 }
                 Candidate::Blocked(removal) => {
                     if !strict
@@ -1151,6 +1175,12 @@ fn restart_failed_final_save(tx: &mut WriteTx<'_>, meeting: &Meeting) -> Result<
     }
 }
 
+fn dispatch_before_cleanup(tx: &mut WriteTx<'_>, meeting: &mut Meeting) {
+    if let Err(error) = broscribe_core::queue::dispatch_confirmations(tx, meeting) {
+        tracing::warn!(code = error.code(), "confirmation requests still pending");
+    }
+}
+
 /// Re-plan a pending retention target inside its admitted transaction.
 pub fn retry_pending(
     tx: &mut WriteTx<'_>,
@@ -1165,6 +1195,11 @@ pub fn retry_pending(
         let now = schema::now();
         match &entry.target {
             Target::Recording(id) => {
+                // Dispatch can create the queue. Open it afterwards so the
+                // planner sees any jobs that just took over the audio hold.
+                if let Some(Candidate::Meeting(_, mut meeting)) = Candidate::for_id(&lib, id)? {
+                    dispatch_before_cleanup(tx, &mut meeting);
+                }
                 let queue = Queue::open_existing(lib.root())?;
                 let planner = Planner::new(
                     &lib,
@@ -1463,6 +1498,13 @@ enum Candidate {
 }
 
 impl Candidate {
+    fn for_id(lib: &Library, id: &MeetingId) -> Result<Option<Self>> {
+        Ok(Self::from_folders(
+            id.clone(),
+            lifecycle::meeting_record_folders(lib, id)?,
+        ))
+    }
+
     fn from_folders(id: MeetingId, mut folders: Vec<(PathBuf, Result<Meeting>)>) -> Option<Self> {
         if folders.len() == 1 && folders[0].1.is_ok() {
             let (dir, meeting) = folders.pop().expect("one folder");
@@ -1762,7 +1804,13 @@ impl Planner<'_> {
                 .into_iter()
                 .flat_map(Vec::into_iter)
                 .filter(|j| match self.purpose {
-                    PlanPurpose::StorageRule => is_live(j, queue, self.probe, now),
+                    PlanPurpose::StorageRule => {
+                        // A released lease during retry backoff still needs the audio.
+                        is_live(j, queue, self.probe, now)
+                            || (j.kind == broscribe_core::queue::CONFIRM_KIND
+                                && j.state == JobState::Failed
+                                && j.claimable_state())
+                    }
                     PlanPurpose::DeletePreview
                     | PlanPurpose::DeleteRequest
                     | PlanPurpose::DeleteRetry => {
@@ -1777,7 +1825,13 @@ impl Planner<'_> {
                 .collect(),
             None => Vec::new(),
         };
-        let mut status = retention::explain(&meeting, config, now, !live_jobs.is_empty());
+        let held = !live_jobs.is_empty()
+            || broscribe_core::ops::confirmations_hold_recording(
+                self.lib,
+                &meeting,
+                self.purpose != PlanPurpose::StorageRule,
+            );
+        let mut status = retention::explain(&meeting, config, now, held);
         let missing_retry = self.purpose == PlanPurpose::DeleteRetry
             && meeting.processing.status == schema::ProcessingStatus::Done
             && meeting.recording.as_ref().is_some_and(|rec| {
@@ -1790,7 +1844,7 @@ impl Planner<'_> {
             && (missing_retry
                 || lifecycle::failed_missing_recording(self.lib, self.queue, &dir, &meeting))
         {
-            status.verdict = if live_jobs.is_empty() {
+            status.verdict = if !held {
                 Verdict::Delete(DeleteReason::Override)
             } else {
                 Verdict::Keep(retention::KeepReason::LiveJobs)
@@ -1827,7 +1881,7 @@ impl Planner<'_> {
                 bytes,
                 removal,
             }
-        } else if !live_jobs.is_empty() {
+        } else if held {
             if due || self.purpose.is_delete_request() {
                 Action::KeptForLiveJobs {
                     bytes: recorded_bytes,
@@ -1940,9 +1994,7 @@ fn plan_target(
     planner: &Planner<'_>,
     id: &MeetingId,
 ) -> Result<Option<Decision>> {
-    let candidate =
-        Candidate::from_folders(id.clone(), lifecycle::meeting_record_folders(lib, id)?);
-    Ok(match candidate {
+    Ok(match Candidate::for_id(lib, id)? {
         Some(Candidate::Meeting(dir, meeting)) if source.accepts(&meeting)? => Some(
             Decision::Plan(Box::new(planner.plan_meeting(config, dir, *meeting, false))),
         ),
@@ -2044,6 +2096,11 @@ fn commit_meeting(
                 rec.retention_override = Some(schema::RetentionOverride::DeleteNow);
             }
             rec.delete_after = None;
+        }
+        if !stays {
+            // The deletion and cancellation of foreign, undispatched work
+            // are one record write. A preview or failed preflight cancels nothing.
+            meeting.pending_confirmations.clear();
         }
         meeting.updated_at = schema::now();
         save_and_index(tx, &meeting, kept)?;
@@ -2845,6 +2902,135 @@ mod tests {
     }
 
     #[test]
+    fn confirmed_dispatch_counts_the_hold_through_retry_backoff_only() {
+        use broscribe_core::{
+            publication::TranscriptRevision,
+            queue::{CONFIRM_KIND, ConfirmationRequest},
+        };
+        let mut fx = Fixture::new();
+        let id = import(&fx, "held.wav", 0, Handling::Copy, None);
+        let data = fx.input.join("data");
+        fx.config.retention = Retention::DeleteImmediately {
+            wait_until_named: false,
+        };
+        fx.config.save(&data).unwrap();
+        let bytes = fx
+            .lib
+            .write(|tx| {
+                let mut meeting = tx.load_meeting(&id)?;
+                meeting.pending_confirmations.push(ConfirmationRequest::new(
+                    tx,
+                    format!("{id}/centroids/deferred"),
+                    serde_json::json!({"meeting_id": id}),
+                    TranscriptRevision::capture(&meeting)?,
+                ));
+                tx.save_meeting(&meeting)?;
+                Ok(meeting.recording.unwrap().bytes)
+            })
+            .unwrap();
+        let opts = RetentionOptions::default();
+        let preview = confirmation(&fx.lib, &fx.config, &fx.probe, &opts).unwrap();
+        let (_, report) =
+            apply_confirmed(&fx.lib, &data, None, &preview.token, &fx.probe, &opts).unwrap();
+        assert_eq!(
+            (report.kept_for_live_jobs, report.kept_for_live_jobs_bytes),
+            (1, bytes)
+        );
+        let queue = Queue::open(fx.lib.root()).unwrap();
+        let job = queue.list(CONFIRM_KIND).unwrap().pop().unwrap().id;
+        let lease = queue.claim(&fx.lib, &job, &fx.probe).unwrap().unwrap();
+        lease.fail(&fx.lib, "temporary").unwrap();
+        lease.release(&fx.lib).unwrap();
+        assert_eq!(run(&fx, None, false).kept_for_live_jobs, 1);
+        assert!(audio(&fx, &id).is_file());
+        let lease = queue.claim(&fx.lib, &job, &fx.probe).unwrap().unwrap();
+        lease.fail_terminal(&fx.lib, "needs review").unwrap();
+        lease.release(&fx.lib).unwrap();
+        assert_eq!(run(&fx, None, false).deleted.len(), 1);
+    }
+
+    #[test]
+    fn pending_confirmations_do_not_expand_approved_deletions_or_trap_foreign_audio() {
+        use broscribe_core::{publication::TranscriptRevision, queue::ConfirmationRequest};
+
+        let mut fx = Fixture::new();
+        let held = import(
+            &fx,
+            "held.wav",
+            0,
+            Handling::Copy,
+            Some("2026-01-01T00:00:00Z"),
+        );
+        let approved = import(
+            &fx,
+            "approved.wav",
+            1,
+            Handling::Copy,
+            Some("2026-02-01T00:00:00Z"),
+        );
+        let data = fx.input.join("data");
+        fx.config.retention = Retention::DeleteImmediately {
+            wait_until_named: false,
+        };
+        fx.config.save(&data).unwrap();
+        let defer = |foreign| {
+            fx.lib
+                .write(|tx| {
+                    let mut meeting = tx.load_meeting(&held)?;
+                    let revision = TranscriptRevision::capture(&meeting)?;
+                    let mut request = ConfirmationRequest::new(
+                        tx,
+                        "test".into(),
+                        serde_json::json!({}),
+                        revision,
+                    );
+                    if foreign {
+                        let mut value = serde_json::to_value(request).unwrap();
+                        value["profile"] = "another-profile".into();
+                        request = serde_json::from_value(value).unwrap();
+                    } else {
+                        meeting.segments[0].text.push_str(" changed");
+                    }
+                    meeting.pending_confirmations.push(request);
+                    tx.save_meeting(&meeting)
+                })
+                .unwrap()
+        };
+        defer(false);
+        let opts = RetentionOptions::default();
+        let preview = confirmation(&fx.lib, &fx.config, &fx.probe, &opts).unwrap();
+        assert_eq!(preview.label.recording_count(RecordingOutcome::Removed), 1);
+        apply_confirmed(&fx.lib, &data, None, &preview.token, &fx.probe, &opts).unwrap();
+        assert_eq!(state(&fx, &held), RecordingState::Available);
+        assert!(
+            fx.lib
+                .load_meeting(&held)
+                .unwrap()
+                .pending_confirmations
+                .is_empty()
+        );
+        assert_eq!(state(&fx, &approved), RecordingState::Deleted);
+
+        defer(true);
+        run(&fx, None, false);
+        assert_eq!(state(&fx, &held), RecordingState::Available);
+        let explicit = RetentionOptions {
+            delete_now: true,
+            meetings: Some(vec![held.clone()]),
+            ..Default::default()
+        };
+        apply(&fx.lib, &fx.config, &fx.probe, &explicit).unwrap();
+        assert_eq!(state(&fx, &held), RecordingState::Deleted);
+        assert!(
+            fx.lib
+                .load_meeting(&held)
+                .unwrap()
+                .pending_confirmations
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn confirmed_retention_reports_a_changed_second_plan_and_untouched_targets() {
         let mut fx = Fixture::new();
         let first = import(
@@ -3561,6 +3747,7 @@ mod tests {
                 end: 1.0,
                 ranges: Vec::new(),
                 speaker_id: None,
+                speaker_track: None,
                 speaker_namespace: String::new(),
                 line: None,
             },
@@ -3632,6 +3819,7 @@ mod tests {
                 end: 1.0,
                 ranges: Vec::new(),
                 speaker_id: None,
+                speaker_track: None,
                 speaker_namespace: String::new(),
                 line: None,
             },
@@ -4026,14 +4214,14 @@ mod tests {
 
     /// Part 7 probe: every job kind that names the meeting, in every holder
     /// state. A job that may still read the recording (queued, running,
-    /// or finished under a lease a live process holds) keeps it in preview,
+    /// awaiting a confirmation retry, or still leased) keeps it in preview,
     /// explanation and deletion. Enrichment only counts while it has a
-    /// live holder, and template jobs never count.
+    /// live holder, and transcript-only jobs never count.
     #[test]
     fn every_job_kind_and_holder_state_decides_retention_one_way() {
         use broscribe_core::queue::{
             CONFIRM_KIND, ENRICH_KIND, IMPORT_KIND, MANIFEST_KIND, PLAYBACK_KIND, REPROCESS_KIND,
-            TEMPLATE_KIND,
+            TEMPLATE_KIND, VECTORS_KIND, request_vectors,
         };
 
         let mut fx = Fixture::new();
@@ -4057,9 +4245,8 @@ mod tests {
                 sha.clone(),
                 serde_json::json!({ "sha256": sha, "meeting_id": id }),
             ),
-            // VECTORS_KIND is only enqueued with an approved revision; it is
-            // treated like REPROCESS_KIND (keyed by the meeting).
             (REPROCESS_KIND, id.to_string(), meeting.clone()),
+            (VECTORS_KIND, id.to_string(), meeting.clone()),
             (
                 PLAYBACK_KIND,
                 broscribe_core::ops::playback_cache_key(&id, &sha),
@@ -4074,11 +4261,24 @@ mod tests {
             ),
         ];
         for (kind, key, input) in kinds {
-            let reads_audio = kind != ENRICH_KIND && kind != TEMPLATE_KIND;
-            for holder in ["queued", "running", "done_held", "done", "failed"] {
+            let reads_audio = !matches!(kind, ENRICH_KIND | TEMPLATE_KIND | VECTORS_KIND);
+            for holder in [
+                "queued",
+                "running",
+                "done_held",
+                "done",
+                "failed",
+                "terminal",
+            ] {
                 let job = fx
                     .lib
-                    .write(|tx| queue.enqueue(tx, kind, &key, input.clone()))
+                    .write(|tx| {
+                        if kind == VECTORS_KIND {
+                            request_vectors(tx, &id, None)
+                        } else {
+                            queue.enqueue(tx, kind, &key, input.clone())
+                        }
+                    })
                     .unwrap();
                 // Imports are listed when their meeting is saved.
                 list_job(&fx, &id, &job);
@@ -4089,16 +4289,18 @@ mod tests {
                         .commit(&fx.lib, JobState::Done, |_, _| Ok(()))
                         .unwrap(),
                     ("failed", Some(lease)) => lease.fail(&fx.lib, "synthetic").unwrap(),
+                    ("terminal", Some(lease)) => lease.fail_terminal(&fx.lib, "synthetic").unwrap(),
                     _ => {}
                 }
                 let lease = match (holder, lease) {
-                    ("done" | "failed", Some(lease)) => {
+                    ("done" | "failed" | "terminal", Some(lease)) => {
                         lease.release(&fx.lib).unwrap();
                         None
                     }
                     (_, lease) => lease,
                 };
                 let live = (reads_audio && matches!(holder, "queued" | "running" | "done_held"))
+                    || (kind == CONFIRM_KIND && holder == "failed")
                     || (kind == ENRICH_KIND && matches!(holder, "running" | "done_held"));
                 let case = format!("{kind} {holder}");
                 let preview = run(&fx, None, true);
@@ -4225,6 +4427,7 @@ mod tests {
                 end: 1.0,
                 ranges: Vec::new(),
                 speaker_id: None,
+                speaker_track: None,
                 speaker_namespace: String::new(),
                 line: None,
             },
@@ -4951,6 +5154,7 @@ mod tests {
                 include_str!("worker.rs"),
                 &[
                     "pub fn confirm_stale_reason(",
+                    "fn confirmation_meeting(",
                     "fn line_confirmation_meeting(",
                 ][..],
             ),
@@ -5344,6 +5548,50 @@ mod tests {
         assert!(matches!(retry_recording(&fx, &id), RetryOutcome::Deleted));
         assert!(!wav.exists());
         assert!(Index::health(fx.lib.root()).unwrap().is_current());
+    }
+
+    #[test]
+    fn retry_dispatches_a_pending_confirmation_and_keeps_its_audio() {
+        use broscribe_core::{publication::TranscriptRevision, queue::ConfirmationRequest};
+
+        let mut fx = Fixture::new();
+        let id = import(&fx, "held.wav", 0, Handling::Copy, None);
+        fx.config.retention = Retention::DeleteImmediately {
+            wait_until_named: false,
+        };
+        let blocker = fx.lib.root().join(".index/pending.json");
+        fs::create_dir(&blocker).unwrap();
+        assert_eq!(trigger(&fx, &id).pending.len(), 1);
+        fs::remove_dir(&blocker).unwrap();
+        fx.lib
+            .write(|tx| {
+                let mut meeting = tx.load_meeting(&id)?;
+                meeting.pending_confirmations.push(ConfirmationRequest::new(
+                    tx,
+                    format!("{id}/centroids/deferred"),
+                    serde_json::json!({"meeting_id": id}),
+                    TranscriptRevision::capture(&meeting)?,
+                ));
+                tx.save_meeting(&meeting)
+            })
+            .unwrap();
+        assert!(matches!(retry_recording(&fx, &id), RetryOutcome::InUse));
+        assert!(
+            fx.lib
+                .load_meeting(&id)
+                .unwrap()
+                .pending_confirmations
+                .is_empty()
+        );
+        assert!(audio(&fx, &id).is_file());
+        assert_eq!(
+            Queue::open(fx.lib.root())
+                .unwrap()
+                .list(broscribe_core::queue::CONFIRM_KIND)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]

@@ -1160,6 +1160,907 @@ mod tests {
         ));
     }
 
+    fn merge_captioned(fx: &Fixture, id: &MeetingId, model: &str) -> ops::ReviewEdit {
+        ops::with_index(&fx.lib, |tx, idx| {
+            let m = tx.load_meeting(id)?;
+            let spec = ops::plan_line_merge(&m, &[m.segments[0].id], ops::MergeKeep::First)?;
+            ops::record_review_edit(tx, idx, model, |tx, idx| {
+                ops::merge_transcript_lines(tx, idx, id, &spec, model, &fx.config.live)
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap()
+    }
+
+    fn with_captioned_turns(fx: &Fixture, turns: &[(Option<usize>, f64)]) -> MeetingId {
+        use crate::caption_replay::tests::{caption_embeddings, import_captioned_turns};
+        use broscribe_core::config::UiSpeakerNaming;
+
+        let id = import_captioned_turns(fx, "Niko Example", turns);
+        let embeddings = caption_embeddings(fx, &id);
+        ops::with_index(&fx.lib, |tx, idx| {
+            crate::caption_replay::realign(tx, idx, &id, &embeddings, &[], UiSpeakerNaming::Auto)
+        })
+        .unwrap();
+        id
+    }
+
+    #[test]
+    fn undo_sample_removal_after_moving_captioned_speech() {
+        check_captioned_sample_removal(VoiceprintKind::Captions, Promotion::Manual);
+        check_captioned_sample_removal(VoiceprintKind::Captions, Promotion::None);
+        check_captioned_sample_removal(VoiceprintKind::Auto, Promotion::Manual);
+    }
+
+    #[test]
+    fn undo_sample_removal_after_captions_agree_across_meetings() {
+        check_captioned_sample_removal(VoiceprintKind::Captions, Promotion::Agreement);
+    }
+
+    enum Promotion {
+        None,
+        Manual,
+        Agreement,
+    }
+
+    fn check_captioned_sample_removal(kind: VoiceprintKind, promotion: Promotion) {
+        use broscribe_core::schema::Strength;
+
+        let fx = Fixture::new();
+        let id = caption_named_meeting(&fx);
+        let person = niko(&fx).id;
+        let second = second_voice(&fx, &id).id;
+        let model = caption_models().embedder.model_id().to_owned();
+        if matches!(promotion, Promotion::Manual) {
+            ops::with_index(&fx.lib, |tx, idx| {
+                ops::name_speaker(tx, idx, &id, second, person.as_str(), vec![], &model)
+            })
+            .unwrap();
+        } else if matches!(promotion, Promotion::Agreement) {
+            // The first voice supplies the comparison for agreement between
+            // the two meetings' captioned turns of the second voice.
+            let first = first_voice(&fx, &id);
+            ops::with_index(&fx.lib, |tx, idx| {
+                ops::name_speaker(tx, idx, &id, first, "Synthetic Bo", vec![], &model)
+            })
+            .unwrap();
+            let other = with_captioned_turns(&fx, &[(Some(0), 3.0), (None, 2.0), (Some(1), 4.0)]);
+            for meeting in [&id, &other] {
+                assert_eq!(second_voice(&fx, meeting).assignment, Assignment::Auto);
+            }
+        }
+        let samples = || fx.lib.load_voiceprints(&person).unwrap();
+        let sample = samples()
+            .embeddings
+            .into_iter()
+            .find(|s| s.source.kind == kind && s.source.meeting_id.as_ref() == Some(&id))
+            .unwrap();
+        assert_eq!(
+            sample.strength == Strength::Weak,
+            matches!(promotion, Promotion::None)
+        );
+        let mut removal = ops::with_index(&fx.lib, |tx, idx| {
+            ops::record_review_edit(tx, idx, &model, |tx, _| {
+                ops::remove_voice_sample(tx, &person, &sample.id)
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap();
+        removal.replay(&fx.lib, false).unwrap();
+        assert!(samples().embeddings.contains(&sample));
+        removal.replay(&fx.lib, true).unwrap();
+        // A separate command moves the audio without touching this history.
+        ops::with_index(&fx.lib, |tx, idx| {
+            let m = tx.load_meeting(&id)?;
+            let spec = ops::plan_line_merge(&m, &[m.segments[0].id], ops::MergeKeep::First)?;
+            ops::merge_transcript_lines(tx, idx, &id, &spec, &model, &fx.config.live)
+        })
+        .unwrap();
+        let after = samples();
+        if kind == VoiceprintKind::Captions {
+            assert!(after.explicitly_removed(&sample));
+        }
+        let undo = removal.replay(&fx.lib, false);
+        assert!(
+            !samples().embeddings.contains(&sample),
+            "restored a {kind:?} sample after a transfer"
+        );
+        assert_eq!(undo.unwrap_err().code(), "identity_edit_changed");
+        assert_eq!(samples(), after);
+    }
+
+    #[test]
+    fn undo_merge_after_an_unlinked_caption_moves_to_a_corrected_speaker() {
+        check_unlinked_caption(false);
+    }
+
+    #[test]
+    fn undo_merge_after_competing_unlinked_captions_clear_the_conflict() {
+        check_unlinked_caption(true);
+    }
+
+    fn check_unlinked_caption(competing: bool) {
+        use crate::caption_replay::tests::{saved_caption, write_saved_captions};
+        let fx = Fixture::new();
+        let id = crate::caption_replay::tests::import_captioned(&fx, "Synthetic Kit");
+        if competing {
+            write_saved_captions(
+                &fx,
+                &id,
+                saved_caption("Synthetic Sam", 0.5) + &saved_caption("Synthetic Kit", 5.5),
+            );
+        }
+        let model = caption_models().embedder.model_id().to_owned();
+        let load = || fx.lib.load_meeting(&id).unwrap();
+        let first = first_voice(&fx, &id);
+        let lines = load()
+            .segments
+            .iter()
+            .map(ops::segment_fingerprint)
+            .collect::<Vec<_>>();
+        ops::with_index(&fx.lib, |tx, idx| {
+            ops::set_utterance_people(tx, idx, &id, &lines, Some("Synthetic Bo"), &model)
+        })
+        .unwrap();
+        re_resolve(&fx.lib, &model, Some(&strict())).unwrap();
+        let before = load();
+        let mut merge = merge_captioned(&fx, &id, &model);
+        re_resolve(&fx.lib, &model, Some(&strict())).unwrap();
+        let refreshed = load();
+        let caption = |m: &broscribe_core::schema::Meeting| {
+            m.speaker(first)
+                .unwrap()
+                .identity_conflict
+                .as_ref()
+                .and_then(|c| c.unlinked_caption.clone())
+        };
+        assert_eq!(
+            caption(&before).as_deref(),
+            competing.then_some("Synthetic Sam")
+        );
+        assert_eq!(
+            caption(&refreshed).as_deref(),
+            (!competing).then_some("Synthetic Kit")
+        );
+        merge.replay(&fx.lib, false).unwrap();
+        assert_eq!(load().speakers, before.speakers);
+        assert_eq!(load().utterance_people, before.utterance_people);
+        merge.replay(&fx.lib, true).unwrap();
+        re_resolve(&fx.lib, &model, Some(&strict())).unwrap();
+        assert_eq!(load().speakers, refreshed.speakers);
+    }
+
+    #[test]
+    fn merge_withdraws_promoted_activity_after_the_name_becomes_a_suggestion() {
+        check_promoted_reader_transfer(VoiceprintKind::UiActivity);
+    }
+
+    #[test]
+    fn merge_withdraws_promoted_captions_after_competing_names() {
+        check_promoted_reader_transfer(VoiceprintKind::Captions);
+    }
+
+    fn promoted_reader_meetings(
+        kind: VoiceprintKind,
+        middle_turn: bool,
+    ) -> (Fixture, MeetingId, MeetingId) {
+        use crate::caption_replay::tests::{
+            caption_embeddings, import_captioned_turns, saved_caption, write_saved_captions,
+        };
+        use broscribe_core::config::UiSpeakerNaming;
+        use broscribe_readers::{ActivitySignal, ReaderEvent, SpeakerActivityEvent};
+        let fx = Fixture::new();
+        let model = caption_models().embedder.model_id().to_owned();
+        let activity_meeting = |duration, middle: bool| {
+            let mut turns = vec![(Some(0), 4.0), (None, 1.0)];
+            if middle {
+                turns.extend([(Some(2), 4.0), (None, 1.0)]);
+            }
+            let start_s = turns.iter().map(|(_, length)| length).sum::<f64>();
+            turns.push((Some(1), duration));
+            let id = import_captioned_turns(&fx, "Niko Example", &turns);
+            let event = ReaderEvent::SpeakerActivity(SpeakerActivityEvent {
+                participant_key: "niko".into(),
+                display_name: "Niko Example".into(),
+                is_self: false,
+                signal: ActivitySignal::Speaking,
+                start_s,
+                end_s: start_s + duration,
+            });
+            write_saved_captions(&fx, &id, serde_json::to_string(&event).unwrap() + "\n");
+            id
+        };
+        let realign = |id: &MeetingId| {
+            let embeddings = caption_embeddings(&fx, id);
+            ops::with_index(&fx.lib, |tx, idx| {
+                crate::caption_replay::realign(tx, idx, id, &embeddings, &[], UiSpeakerNaming::Auto)
+            })
+            .unwrap();
+        };
+        let captions = kind == VoiceprintKind::Captions;
+        let id = if captions {
+            let id = import_captioned_turns(
+                &fx,
+                "Niko Example",
+                &[
+                    (Some(0), 4.0),
+                    (None, 1.0),
+                    (Some(1), 4.0),
+                    (None, 1.0),
+                    (Some(2), 4.0),
+                ],
+            );
+            write_saved_captions(
+                &fx,
+                &id,
+                saved_caption("Niko Example", 5.5) + &saved_caption("Synthetic Kit", 10.5),
+            );
+            id
+        } else {
+            activity_meeting(10.0, middle_turn)
+        };
+        realign(&id);
+        let first = first_voice(&fx, &id);
+        ops::with_index(&fx.lib, |tx, idx| {
+            ops::name_speaker(tx, idx, &id, first, "Synthetic Bo", vec![], &model)
+        })
+        .unwrap();
+        let other = if captions {
+            crate::caption_replay::tests::import_captioned(&fx, "Niko Example")
+        } else {
+            activity_meeting(11.0, false)
+        };
+        realign(&other);
+        (fx, id, other)
+    }
+
+    #[test]
+    fn grouped_reader_removal_checks_the_group_name_for_an_automatic_member() {
+        check_grouped_reader_removal(
+            VoiceprintKind::Captions,
+            ReaderWithdrawal::Remove,
+            GroupChange::Rename,
+        );
+    }
+
+    #[test]
+    fn grouped_reader_removal_checks_the_group_name_for_a_suggested_member() {
+        check_grouped_reader_removal(
+            VoiceprintKind::UiActivity,
+            ReaderWithdrawal::Remove,
+            GroupChange::Rename,
+        );
+    }
+
+    #[test]
+    fn undo_merge_checks_the_group_with_the_caption_sample_it_would_restore() {
+        check_grouped_reader_removal(
+            VoiceprintKind::Captions,
+            ReaderWithdrawal::MergeLastTurn,
+            GroupChange::Rename,
+        );
+    }
+
+    #[test]
+    fn undo_merge_checks_the_group_for_a_suggested_member_with_promoted_activity() {
+        check_grouped_reader_removal(
+            VoiceprintKind::UiActivity,
+            ReaderWithdrawal::MergeLastTurn,
+            GroupChange::Rename,
+        );
+    }
+
+    #[test]
+    fn grouped_reader_removal_after_the_renamed_group_is_unconfirmed() {
+        check_grouped_reader_removal(
+            VoiceprintKind::Captions,
+            ReaderWithdrawal::Remove,
+            GroupChange::Unconfirm,
+        );
+    }
+
+    #[test]
+    fn grouped_reader_removal_after_the_renamed_person_is_forgotten() {
+        check_grouped_reader_removal(
+            VoiceprintKind::Captions,
+            ReaderWithdrawal::Remove,
+            GroupChange::Forget,
+        );
+    }
+
+    #[test]
+    fn undo_merge_after_the_group_is_renamed_and_unconfirmed() {
+        check_grouped_reader_removal(
+            VoiceprintKind::Captions,
+            ReaderWithdrawal::MergeLastTurn,
+            GroupChange::Unconfirm,
+        );
+    }
+
+    #[test]
+    fn undo_merge_with_an_earlier_group_name_conflict_leaves_the_sample_out() {
+        check_grouped_reader_removal(
+            VoiceprintKind::UiActivity,
+            ReaderWithdrawal::MergeLastTurn,
+            GroupChange::NamedBeforeMerge,
+        );
+    }
+
+    #[test]
+    fn undo_merge_with_an_earlier_member_name_conflict_leaves_the_sample_out() {
+        check_grouped_reader_removal(
+            VoiceprintKind::UiActivity,
+            ReaderWithdrawal::MergeLastTurn,
+            GroupChange::MemberMatchedBeforeMerge,
+        );
+    }
+
+    enum GroupChange {
+        NamedBeforeMerge,
+        MemberMatchedBeforeMerge,
+        Rename,
+        Unconfirm,
+        Forget,
+    }
+
+    enum ReaderWithdrawal {
+        Remove,
+        MergeLastTurn,
+    }
+
+    fn check_grouped_reader_removal(
+        kind: VoiceprintKind,
+        withdrawal: ReaderWithdrawal,
+        change: GroupChange,
+    ) {
+        use broscribe_core::{
+            config::UiSpeakerNaming,
+            schema::{GroupOrigin, Strength},
+        };
+
+        let (fx, id, other) =
+            promoted_reader_meetings(kind, matches!(withdrawal, ReaderWithdrawal::MergeLastTurn));
+        let model = caption_models().embedder.model_id().to_owned();
+        let load = || fx.lib.load_meeting(&id).unwrap();
+        let first = first_voice(&fx, &id);
+        let bo = load()
+            .speaker(first)
+            .unwrap()
+            .named_person()
+            .unwrap()
+            .clone();
+        // The middle turn separates the group's two lines. Merging the
+        // last turn into it leaves the first speaker's own speech intact.
+        let (member, person) = match withdrawal {
+            ReaderWithdrawal::Remove => (second_voice(&fx, &id).id, niko(&fx).id),
+            ReaderWithdrawal::MergeLastTurn => {
+                let m = load();
+                let last = m.segments.last().unwrap().speaker.unwrap();
+                let person = m
+                    .speaker(last)
+                    .unwrap()
+                    .named_person()
+                    .cloned()
+                    .unwrap_or_else(|| niko(&fx).id);
+                (last, person)
+            }
+        };
+        let mut expected = Assignment::Auto;
+        if kind == VoiceprintKind::UiActivity {
+            let mut thresholds = strict();
+            if matches!(change, GroupChange::MemberMatchedBeforeMerge) {
+                // Correct the other meeting. Its second voice now matches
+                // Kit, while Niko still holds the first meeting's sample.
+                let niko_speaker = first_voice(&fx, &other);
+                let kit_speaker = second_voice(&fx, &other).id;
+                ops::with_index(&fx.lib, |tx, idx| {
+                    ops::name_speaker(
+                        tx,
+                        idx,
+                        &other,
+                        kit_speaker,
+                        "Synthetic Kit",
+                        vec![],
+                        &model,
+                    )?;
+                    ops::name_speaker(
+                        tx,
+                        idx,
+                        &other,
+                        niko_speaker,
+                        person.as_str(),
+                        vec![],
+                        &model,
+                    )
+                })
+                .unwrap();
+                thresholds.margin = Some(0.1);
+            } else {
+                thresholds.auto_name = None;
+                expected = Assignment::Suggested;
+            }
+            super::re_resolve_with_live(
+                &fx.lib,
+                &model,
+                Some(&thresholds),
+                &fx.config.live,
+                UiSpeakerNaming::Off,
+            )
+            .unwrap();
+        }
+        let name = |who: &str| {
+            ops::with_index(&fx.lib, |tx, idx| {
+                ops::name_speaker(tx, idx, &id, first, who, vec![], &model)
+            })
+            .unwrap()
+        };
+        let group_name = if matches!(change, GroupChange::NamedBeforeMerge) {
+            &bo
+        } else {
+            &person
+        };
+        name(group_name.as_str());
+        let fence = ops::SpeakerFence::of(&load());
+        ops::with_index(&fx.lib, |tx, idx| {
+            ops::group_speakers(
+                tx,
+                idx,
+                &id,
+                first,
+                &[member],
+                GroupOrigin::User,
+                &fence,
+                &model,
+                None,
+            )
+        })
+        .unwrap();
+        // Confirm the group before removal so a later rename leaves the
+        // member's recording-time override unchanged.
+        name(group_name.as_str());
+        let grouped = load();
+        assert_eq!(
+            grouped.speaker(first).unwrap().named_person(),
+            Some(group_name)
+        );
+        assert_eq!(ops::effective_speaker(&grouped, member), first);
+        assert_eq!(grouped.speaker(member).unwrap().assignment, expected);
+        if matches!(change, GroupChange::MemberMatchedBeforeMerge) {
+            let frozen = grouped.speaker(member).unwrap();
+            assert_eq!(
+                frozen.auto_source,
+                Some(broscribe_core::schema::AutoNameSource::Voice)
+            );
+            assert_ne!(frozen.named_person().unwrap(), &person);
+            assert_eq!(group_name, &person);
+        }
+        let samples = || fx.lib.load_voiceprints(&person).unwrap();
+        let sample = samples()
+            .embeddings
+            .into_iter()
+            .find(|p| p.source.kind == kind && p.source.meeting_id.as_ref() == Some(&id))
+            .unwrap();
+        assert_eq!(sample.source.speaker_id, Some(member));
+        if matches!(withdrawal, ReaderWithdrawal::Remove) || kind == VoiceprintKind::UiActivity {
+            assert_eq!(sample.strength, Strength::Confirmed);
+        }
+        let mut removal = ops::with_index(&fx.lib, |tx, idx| {
+            ops::record_review_edit(tx, idx, &model, |tx, idx| {
+                match withdrawal {
+                    ReaderWithdrawal::Remove => {
+                        ops::remove_voice_sample(tx, &person, &sample.id)?;
+                    }
+                    ReaderWithdrawal::MergeLastTurn => {
+                        let spec = ops::plan_line_merge(
+                            &grouped,
+                            &[grouped.segments[1].id],
+                            ops::MergeKeep::First,
+                        )?;
+                        ops::merge_transcript_lines(tx, idx, &id, &spec, &model, &fx.config.live)?;
+                    }
+                }
+                Ok(())
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap();
+        let sample_absent = || !samples().embeddings.iter().any(|p| p.id == sample.id);
+        assert!(sample_absent());
+        let withdrawn = load();
+        removal.replay(&fx.lib, false).unwrap();
+        if matches!(
+            change,
+            GroupChange::NamedBeforeMerge | GroupChange::MemberMatchedBeforeMerge
+        ) {
+            assert_ne!(person, bo);
+            assert!(grouped.utterance_people.is_empty());
+            assert_eq!(load().segments, grouped.segments);
+            assert_eq!(load().speakers, grouped.speakers);
+            assert!(sample_absent());
+            removal.replay(&fx.lib, true).unwrap();
+            assert_eq!(load().segments, withdrawn.segments);
+            assert!(sample_absent());
+            return;
+        }
+        assert!(samples().embeddings.contains(&sample));
+        removal.replay(&fx.lib, true).unwrap();
+        let before_rename = load();
+        name(bo.as_str());
+        assert_eq!(load().speaker(first).unwrap().named_person(), Some(&bo));
+        match change {
+            GroupChange::NamedBeforeMerge
+            | GroupChange::MemberMatchedBeforeMerge
+            | GroupChange::Rename => {}
+            GroupChange::Unconfirm => {
+                ops::with_index(&fx.lib, |tx, idx| {
+                    ops::unconfirm_speaker(tx, idx, &id, first, Some(bo.as_str()), &model, None)
+                })
+                .unwrap();
+            }
+            GroupChange::Forget => {
+                ops::with_index(&fx.lib, |tx, idx| ops::forget_person(tx, idx, bo.as_str()))
+                    .unwrap();
+            }
+        }
+        let after = load();
+        assert_eq!(ops::effective_speaker(&after, member), first);
+        if !matches!(change, GroupChange::Rename) {
+            assert!(after.speaker(first).unwrap().named_person().is_none());
+        }
+        assert_eq!(after.speaker(member), before_rename.speaker(member));
+        let removed = samples();
+        let undo = removal.replay(&fx.lib, false);
+        let current = load();
+        ops::check_overlay(
+            &current,
+            Some(&ops::caption_proven(&fx.lib, &current).unwrap()),
+        )
+        .unwrap();
+        assert_eq!(undo.unwrap_err().code(), "identity_edit_changed");
+        assert_eq!(samples(), removed);
+        assert_eq!(load(), after);
+    }
+
+    #[test]
+    fn repaired_reader_profile_cannot_teach_speech_moved_while_unreadable() {
+        let (fx, id, other) = promoted_reader_meetings(VoiceprintKind::UiActivity, false);
+        let model = caption_models().embedder.model_id().to_owned();
+        let person = niko(&fx).id;
+        let second = second_voice(&fx, &id).id;
+        // A later voice check no longer matches anyone. The cross-meeting
+        // promotion survives even though the speaker no longer names Niko.
+        fx.lib
+            .write(|tx| {
+                let mut meeting = tx.load_meeting(&id)?;
+                ops::apply_resolution(
+                    meeting.speaker_mut(second).unwrap(),
+                    &broscribe_core::identity::Resolution {
+                        assignment: Assignment::None,
+                        person_id: None,
+                        score: None,
+                        runner_up_score: None,
+                    },
+                );
+                tx.save_meeting(&meeting)
+            })
+            .unwrap();
+        let evidence = |exclude: &MeetingId| {
+            ops::load_person_samples(&fx.lib, &model)
+                .unwrap()
+                .for_benchmark(exclude)
+                .all()
+                .iter()
+                .find(|p| p.person_id == person)
+                .map_or(0, |p| p.confirmed.len())
+        };
+        assert_eq!(evidence(&other), 1);
+        let path = fx
+            .lib
+            .person_dir(&person)
+            .join(broscribe_core::paths::VOICEPRINTS_JSON);
+        let original = std::fs::read(&path).unwrap();
+        std::fs::write(&path, b"{").unwrap();
+        let mut merge = merge_captioned(&fx, &id, &model);
+        std::fs::write(&path, &original).unwrap();
+        assert_eq!(evidence(&other), 0);
+        assert_eq!(evidence(&id), 1);
+        merge.replay(&fx.lib, false).unwrap();
+        assert_eq!(evidence(&other), 1);
+        merge.replay(&fx.lib, true).unwrap();
+        assert_eq!(evidence(&other), 0);
+    }
+
+    fn check_promoted_reader_transfer(kind: VoiceprintKind) {
+        use broscribe_core::{config::UiSpeakerNaming, schema::Strength};
+
+        let (fx, id, other) = promoted_reader_meetings(kind, false);
+        let model = caption_models().embedder.model_id().to_owned();
+        let person = niko(&fx).id;
+        let samples = || {
+            fx.lib
+                .load_voiceprints(&person)
+                .unwrap()
+                .embeddings
+                .into_iter()
+                .filter(|s| s.source.kind == kind && s.strength == Strength::Confirmed)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(samples().len(), 2);
+        if kind == VoiceprintKind::Captions {
+            // Neither caption wins the combined turn after re-identification.
+            ops::with_index(&fx.lib, |tx, idx| {
+                let m = tx.load_meeting(&id)?;
+                let spec = ops::plan_line_merge(&m, &[m.segments[1].id], ops::MergeKeep::First)?;
+                ops::merge_transcript_lines(tx, idx, &id, &spec, &model, &fx.config.live)
+            })
+            .unwrap();
+        }
+        let thresholds = Thresholds {
+            auto_name: None,
+            ..strict()
+        };
+        let recheck = || {
+            super::re_resolve_with_live(
+                &fx.lib,
+                &model,
+                Some(&thresholds),
+                &fx.config.live,
+                UiSpeakerNaming::Off,
+            )
+            .unwrap()
+        };
+        recheck();
+        let second = second_voice(&fx, &id);
+        assert_eq!(second.assignment, Assignment::Suggested);
+        let before = samples();
+        assert_eq!(before.len(), 2);
+        let sample = before
+            .iter()
+            .find(|p| p.source.meeting_id.as_ref() == Some(&id))
+            .unwrap();
+        let mut removal = ops::with_index(&fx.lib, |tx, idx| {
+            ops::record_review_edit(tx, idx, &model, |tx, _| {
+                ops::remove_voice_sample(tx, &person, &sample.id)
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap();
+        removal.replay(&fx.lib, false).unwrap();
+        assert_eq!(samples(), before);
+        removal.replay(&fx.lib, true).unwrap();
+        recheck();
+        assert_eq!(samples().len(), 1);
+        removal.replay(&fx.lib, false).unwrap();
+        assert_eq!(samples(), before);
+        let mut merge = merge_captioned(&fx, &id, &model);
+        assert!(
+            fx.lib
+                .load_meeting(&id)
+                .unwrap()
+                .speaker(second.id)
+                .is_none()
+        );
+        assert_eq!(samples().len(), 1);
+        assert_eq!(samples()[0].source.meeting_id.as_ref(), Some(&other));
+        merge.replay(&fx.lib, false).unwrap();
+        assert_eq!(samples(), before);
+        merge.replay(&fx.lib, true).unwrap();
+        assert_eq!(samples().len(), 1);
+        merge.replay(&fx.lib, false).unwrap();
+        removal.replay(&fx.lib, true).unwrap();
+        ops::with_index(&fx.lib, |tx, idx| {
+            ops::reject_suggestion(
+                tx,
+                idx,
+                &id,
+                second.id,
+                Some(person.as_str()),
+                &model,
+                Some(&thresholds),
+            )
+        })
+        .unwrap();
+        let rejected = fx.lib.load_voiceprints(&person).unwrap();
+        assert_eq!(
+            removal.replay(&fx.lib, false).unwrap_err().code(),
+            "identity_edit_changed"
+        );
+        assert_eq!(fx.lib.load_voiceprints(&person).unwrap(), rejected);
+    }
+
+    #[test]
+    fn undo_merge_after_competing_captions_clear_the_kept_name() {
+        use crate::caption_replay::tests::{
+            caption_embeddings, import_captioned, saved_caption, write_saved_captions,
+        };
+        use broscribe_core::config::UiSpeakerNaming;
+
+        let fx = Fixture::new();
+        let id = import_captioned(&fx, "Niko Example");
+        write_saved_captions(
+            &fx,
+            &id,
+            saved_caption("Synthetic Kit", 0.5) + &saved_caption("Niko Example", 5.5),
+        );
+        let embeddings = caption_embeddings(&fx, &id);
+        let realign = || {
+            ops::with_index(&fx.lib, |tx, idx| {
+                crate::caption_replay::realign(
+                    tx,
+                    idx,
+                    &id,
+                    &embeddings,
+                    &[],
+                    UiSpeakerNaming::Auto,
+                )
+            })
+            .unwrap()
+        };
+        realign();
+        let model = caption_models().embedder.model_id().to_owned();
+        let load = || fx.lib.load_meeting(&id).unwrap();
+        let first = first_voice(&fx, &id);
+        let proven = || ops::caption_proven(&fx.lib, &load()).unwrap();
+        let before = proven();
+        assert_eq!(before.len(), 2);
+        let samples = || fx.lib.load_voiceprints(&before[&first]).unwrap().embeddings;
+        let original = samples();
+        let mut merge = merge_captioned(&fx, &id, &model);
+        assert_eq!(samples(), original);
+        re_resolve(&fx.lib, &model, Some(&strict())).unwrap();
+        assert_eq!(load().speaker(first).unwrap().assignment, Assignment::None);
+        assert!(samples().is_empty());
+        merge.replay(&fx.lib, false).unwrap();
+        assert_eq!(proven(), before);
+        assert_eq!(samples(), original);
+
+        // Removing the caption sample in People is independent of the merge.
+        merge.replay(&fx.lib, true).unwrap();
+        let caption = original
+            .iter()
+            .find(|p| p.source.kind == VoiceprintKind::Captions)
+            .unwrap();
+        ops::with_index(&fx.lib, |tx, _| {
+            ops::remove_voice_sample(tx, &before[&first], &caption.id)
+        })
+        .unwrap();
+        re_resolve(&fx.lib, &model, Some(&strict())).unwrap();
+        merge.replay(&fx.lib, false).unwrap();
+        assert!(!proven().contains_key(&first));
+        assert!(samples().iter().all(|p| p.id != caption.id));
+        realign();
+        assert!(!proven().contains_key(&first));
+    }
+
+    #[test]
+    fn undo_merge_after_previously_rejected_caption_is_replayed() {
+        check_rejected_caption(false);
+        check_rejected_caption(true);
+    }
+
+    fn check_rejected_caption(grouped: bool) {
+        let fx = Fixture::new();
+        let id = if grouped {
+            with_captioned_turns(
+                &fx,
+                &[
+                    (Some(0), 4.0),
+                    (None, 1.0),
+                    (Some(1), 4.0),
+                    (None, 1.0),
+                    (Some(2), 2.5),
+                ],
+            )
+        } else {
+            caption_named_meeting(&fx)
+        };
+        let person = niko(&fx).id;
+        let first = first_voice(&fx, &id);
+        let model = caption_models().embedder.model_id().to_owned();
+        let load = || fx.lib.load_meeting(&id).unwrap();
+        let target = if grouped {
+            load().segments.last().unwrap().speaker.unwrap()
+        } else {
+            first
+        };
+        ops::with_index(&fx.lib, |tx, idx| {
+            ops::reject_suggestion(tx, idx, &id, target, Some(person.as_str()), &model, None)
+        })
+        .unwrap();
+        if grouped {
+            let fence = ops::SpeakerFence::of(&load());
+            ops::with_index(&fx.lib, |tx, idx| {
+                ops::group_speakers(
+                    tx,
+                    idx,
+                    &id,
+                    first,
+                    &[target],
+                    broscribe_core::schema::GroupOrigin::User,
+                    &fence,
+                    &model,
+                    None,
+                )
+            })
+            .unwrap();
+            assert_eq!(ops::effective_speaker(&load(), target), first);
+        }
+        let before = load();
+        let mut merge = merge_captioned(&fx, &id, &model);
+        re_resolve(&fx.lib, &model, Some(&strict())).unwrap();
+        let refreshed = load();
+        let conflict = refreshed
+            .speaker(first)
+            .unwrap()
+            .identity_conflict
+            .as_ref()
+            .unwrap();
+        assert!(conflict.rejected);
+        assert_eq!(conflict.candidate, Some(person));
+        merge.replay(&fx.lib, false).unwrap();
+        assert_eq!(load().speakers, before.speakers);
+    }
+
+    #[test]
+    fn undo_merge_after_saved_captions_name_the_kept_speaker() {
+        use broscribe_core::schema::AutoNameSource;
+
+        let fx = Fixture::new();
+        let id = caption_named_meeting(&fx);
+        let person = niko(&fx).id;
+        let first = first_voice(&fx, &id);
+        let load = || fx.lib.load_meeting(&id).unwrap();
+        let samples = || fx.lib.load_voiceprints(&person).unwrap().embeddings;
+        let before = load();
+        let original = samples();
+        assert_eq!(before.speaker(first).unwrap().assignment, Assignment::None);
+        assert!(
+            original
+                .iter()
+                .any(|s| s.source.kind == VoiceprintKind::Captions)
+        );
+        let model = caption_models().embedder.model_id().to_owned();
+        let mut merge = merge_captioned(&fx, &id, &model);
+        let merged = load();
+        assert!(samples().is_empty());
+        let refresh = || {
+            re_resolve(&fx.lib, &model, Some(&strict())).unwrap();
+            let m = load();
+            let kept = m.speaker(first).unwrap();
+            assert_eq!(kept.auto_source, Some(AutoNameSource::Captions));
+            assert_eq!(kept.named_person(), Some(&person));
+            assert!(samples().iter().any(|s| {
+                s.source.kind == VoiceprintKind::Auto && s.source.speaker_id == Some(first)
+            }));
+        };
+        refresh();
+        merge.replay(&fx.lib, false).unwrap();
+        assert_eq!(load().speakers, before.speakers);
+        assert_eq!(samples(), original);
+        re_resolve(&fx.lib, &model, Some(&strict())).unwrap();
+        merge.replay(&fx.lib, true).unwrap();
+        assert_eq!(load().speakers, merged.speakers);
+        assert!(samples().is_empty());
+
+        refresh();
+        ops::with_index(&fx.lib, |tx, idx| {
+            ops::reject_suggestion(tx, idx, &id, first, Some(person.as_str()), &model, None)
+        })
+        .unwrap();
+        let rejected = load();
+        let prints = fx.lib.load_voiceprints(&person).unwrap();
+        assert_eq!(
+            merge.replay(&fx.lib, false).unwrap_err().code(),
+            "identity_edit_changed"
+        );
+        assert_eq!(load(), rejected);
+        assert_eq!(fx.lib.load_voiceprints(&person).unwrap(), prints);
+    }
+
     #[test]
     fn reresolve_keeps_caption_names_and_caption_samples_after_recalibration() {
         let fx = Fixture::new();

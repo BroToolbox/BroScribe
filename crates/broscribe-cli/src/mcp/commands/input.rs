@@ -179,7 +179,6 @@ pub(super) struct Fingerprint {
     pub(super) track: String,
     pub(super) start: f64,
     pub(super) end: f64,
-    /// Lowercase hex SHA-256 of segment text.
     pub(super) text_sha256: String,
 }
 
@@ -358,7 +357,7 @@ pub(super) struct IntegrationFilter {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct SessionInput {
-    /// Target session ID from get_recording_status (active) or get_daemon_status.state.stopped[].session_id (stopped).
+    /// From get_recording_status or get_daemon_status.state.stopped[].session_id.
     pub(super) session_id: String,
 }
 
@@ -450,7 +449,7 @@ pub(super) struct StartRecordingInput {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct BookmarkRecordingInput {
-    /// Exact active session ID from recording/daemon status.
+    /// Active ID from get_recording_status.
     pub(super) session_id: String,
     pub(super) label: Option<String>,
 }
@@ -458,7 +457,7 @@ pub(super) struct BookmarkRecordingInput {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct NoteRecordingInput {
-    /// Exact active session ID from recording/daemon status.
+    /// Active ID from get_recording_status.
     pub(super) session_id: String,
     pub(super) text: String,
 }
@@ -466,7 +465,7 @@ pub(super) struct NoteRecordingInput {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct LangRecordingInput {
-    /// Exact active session ID from recording/daemon status.
+    /// Active ID from get_recording_status.
     pub(super) session_id: String,
     /// BCP 47 tag.
     pub(super) language: String,
@@ -475,7 +474,7 @@ pub(super) struct LangRecordingInput {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct TagRecordingInput {
-    /// Exact active session ID from recording/daemon status.
+    /// Active ID from get_recording_status.
     pub(super) session_id: String,
     /// `+tag`/`tag` adds, `-tag` removes.
     #[serde(default)]
@@ -485,7 +484,7 @@ pub(super) struct TagRecordingInput {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ParticipantRecordingInput {
-    /// Exact active session ID from recording/daemon status.
+    /// Active ID from get_recording_status.
     pub(super) session_id: String,
     pub(super) action: ParticipantArg,
     /// Person ID/email/name.
@@ -495,7 +494,7 @@ pub(super) struct ParticipantRecordingInput {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct TitleRecordingInput {
-    /// Target session ID from get_recording_status (active) or get_daemon_status.state.stopped[].session_id (stopped).
+    /// From get_recording_status or get_daemon_status.state.stopped[].session_id.
     pub(super) session_id: String,
     /// Single non-empty line.
     pub(super) title: String,
@@ -504,7 +503,7 @@ pub(super) struct TitleRecordingInput {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct AutoStopRecordingInput {
-    /// Exact active session ID from recording/daemon status.
+    /// Active ID from get_recording_status.
     pub(super) session_id: String,
     pub(super) enabled: bool,
     /// Detected app ID (requires `enabled: true`).
@@ -522,7 +521,7 @@ pub(super) struct RecordingPromptInput {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct LiveAttributeInput {
-    /// Exact active session ID from recording/daemon status.
+    /// Active ID from get_recording_status.
     pub(super) session_id: String,
     /// Turn ID from get_live_preview.
     pub(super) turn_id: String,
@@ -588,6 +587,20 @@ pub(super) struct SplitTranscriptLineInput {
     pub(super) split_at_s: Option<f64>,
     /// Existing speaker ID (`S2`); omit for new voice.
     pub(super) speaker_id: Option<String>,
+    pub(super) fence: Option<TranscriptFence>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct MergeTranscriptLinesInput {
+    pub(super) meeting_id: String,
+    pub(super) into: Vec<Fingerprint>,
+    pub(super) from: Vec<Fingerprint>,
+    pub(super) into_person: Option<String>,
+    pub(super) from_person: Option<String>,
+    /// Expected speaker revisions by ID (e.g. S1).
+    #[serde(default)]
+    pub(super) speaker_revisions: std::collections::BTreeMap<String, String>,
     pub(super) fence: Option<TranscriptFence>,
 }
 

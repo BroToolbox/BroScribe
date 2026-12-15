@@ -51,7 +51,7 @@
 //!   `source_id` in `meeting.json`), not only by queue keys: the queue may have
 //!   been cleaned or deleted while the meetings remain.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::io::ErrorKind;
@@ -324,6 +324,9 @@ impl Lease {
 pub enum Next {
     /// The job is complete (`done`).
     Done,
+    /// Complete and release in the same write. The holder must have
+    /// finished all access to the job folder.
+    DoneAndRelease,
     /// Record a failure under the same writer lock that checked the job input.
     Fail { error: String, terminal: bool },
     /// More work remains: `queued` again at the end of the queue, not to be
@@ -404,6 +407,10 @@ pub struct Job {
 }
 
 impl Job {
+    pub(crate) fn uses_transcript_only(&self) -> bool {
+        matches!(self.kind.as_str(), TEMPLATE_KIND | VECTORS_KIND)
+    }
+
     /// The journal named by a record job whose key and input agree.
     pub fn recording_journal(&self, session: &str) -> Option<&Path> {
         recording_journal(&self.kind, &self.key, &self.input, session)
@@ -934,7 +941,8 @@ impl Queue {
 
     /// Adds a job for `(kind, key)`, restarting failed work with fresh input
     /// and attempts. A playback request means the caller needs a usable cache,
-    /// so completed playback work can also be queued again.
+    /// so completed playback work can also be queued again. Repeating an
+    /// explicit name likewise requests fresh samples after a completed job.
     pub fn enqueue(
         &self,
         tx: &mut WriteTx<'_>,
@@ -950,7 +958,13 @@ impl Queue {
         let _q = self.lock(QueueLock::DEFAULT_WAIT)?;
         match self.existing(&id, kind, key)? {
             Some(mut job) => {
-                let rebuild = kind == PLAYBACK_KIND && job.state == JobState::Done;
+                let rebuild = job.state == JobState::Done
+                    && (kind == PLAYBACK_KIND
+                        || (kind == CONFIRM_KIND
+                            && input.get("live_promotion_at").is_none()
+                            && (input.get("naming_revision").is_some()
+                                || (input.get("lines").is_some()
+                                    && input["preserve_existing_samples"] == false))));
                 if job.state != JobState::Done || rebuild {
                     require_job_profile(tx.library(), &job)?;
                 }
@@ -973,13 +987,81 @@ impl Queue {
         mut input: serde_json::Value,
         revision: &crate::publication::TranscriptRevision,
     ) -> Result<JobId> {
-        input["publication_revision"] = serde_json::to_value(revision).map_err(|error| {
-            Error::Internal(format!("serialising confirmation revision: {error}"))
-        })?;
+        bind_confirmation_revision(&mut input, revision)?;
+        // Only a new naming or line confirmation can renew a removal that
+        // already existed when it was requested. A later removal wins, even
+        // when the same audio was confirmed and removed several times.
+        if input["preserve_existing_samples"] != true
+            && input.get("live_promotion_at").is_none()
+            && let Some(person) = input["person_id"].as_str()
+        {
+            let person = crate::PersonId::parse(person)?;
+            // Never authorize renewal from a caller-supplied or unreadable stamp.
+            if let Some(fields) = input.as_object_mut() {
+                fields.remove("removal_stamps");
+            }
+            match tx.library().load_voiceprints(&person) {
+                Ok(prints)
+                    if prints.person_id == person && !prints.removed_confirmations.is_empty() =>
+                {
+                    input["removal_stamps"] = serde_json::json!(
+                        prints
+                            .removed_confirmations
+                            .values()
+                            .flat_map(|r| r.stamps(None))
+                            .collect::<Vec<_>>()
+                    );
+                }
+                Ok(_) => {}
+                Err(error) => tracing::warn!(
+                    code = error.code(),
+                    "could not check sample removals; confirmation cannot renew them"
+                ),
+            }
+        }
+        // Immediate speaker confirmations (including splits) must keep the
+        // authorization from enqueue time even if reanalysis restores a centroid.
+        if input.get("speaker_id").is_some()
+            && input.get("forget_fence").is_none()
+            && let Some(person) = input["person_id"].as_str()
+        {
+            let person = crate::PersonId::parse(person)?;
+            input["forget_fence"] =
+                crate::live_identity::forget_fence(tx.library(), person.as_str())?.into();
+        }
         if let Some(approval) = &tx.learning_search_confirmation {
             input["search_confirmation"] = approval.clone().into();
         }
-        self.enqueue(tx, CONFIRM_KIND, key, input)
+        // A repeated explicit name can authorize learning again after Forget
+        // or a sample removal. Deduplicate only identical stamped requests.
+        let explicit =
+            input.get("live_promotion_at").is_none() && input["preserve_existing_samples"] != true;
+        let key = if explicit && input.get("speaker_id").is_some() {
+            let speaker =
+                crate::SpeakerId::parse(input["speaker_id"].as_str().unwrap_or_default())?;
+            let meeting = tx.load_meeting(revision.meeting())?;
+            let (grant, conflicts) = naming_scope(&meeting, speaker, None)?;
+            input["naming_revision"] = grant.into();
+            input["naming_conflicts"] = serde_json::json!(conflicts);
+            let digest = sha256_hex(input.to_string().as_bytes());
+            format!("{key}/explicit/{digest}")
+        } else {
+            key.to_owned()
+        };
+        // Redo of a speaker or line name must reuse the original removal
+        // stamps. A removal made while undone takes precedence.
+        if explicit && (input.get("speaker_id").is_some() || input.get("lines").is_some()) {
+            let profile = tx.library().job_profile().map(str::to_owned);
+            if let Some(edit) = &mut tx.review_edit {
+                edit.manual_confirmations.push(ConfirmationRequest {
+                    key: key.clone(),
+                    input: input.clone(),
+                    revision: revision.clone(),
+                    profile,
+                });
+            }
+        }
+        self.enqueue(tx, CONFIRM_KIND, &key, input)
     }
 
     /// Enqueues an explicit request for `(kind, key)` with `input`, under the
@@ -3284,6 +3366,681 @@ fn reject_generic_vectors(kind: &str) -> Result<()> {
     Ok(())
 }
 
+fn bind_confirmation_revision(
+    input: &mut serde_json::Value,
+    revision: &crate::publication::TranscriptRevision,
+) -> Result<()> {
+    input["publication_revision"] = serde_json::to_value(revision)
+        .map_err(|error| Error::Internal(format!("serialising confirmation revision: {error}")))?;
+    Ok(())
+}
+
+/// A confirmation that can be dispatched again after a crash or queue outage.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ConfirmationRequest {
+    pub key: String,
+    pub input: serde_json::Value,
+    pub revision: crate::publication::TranscriptRevision,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) profile: Option<String>,
+}
+
+impl ConfirmationRequest {
+    pub fn new(
+        tx: &WriteTx<'_>,
+        key: String,
+        mut input: serde_json::Value,
+        revision: crate::publication::TranscriptRevision,
+    ) -> Self {
+        if let Some(approval) = &tx.learning_search_confirmation {
+            input["search_confirmation"] = approval.clone().into();
+        }
+        Self {
+            key,
+            input,
+            revision,
+            profile: tx.library().job_profile().map(str::to_owned),
+        }
+    }
+
+    /// Bind split or merge learning to the speakers whose audio it may use.
+    /// These edits only fill free slots and cannot renew a removed sample.
+    pub fn bind_speakers(
+        self,
+        meeting: &crate::schema::Meeting,
+        speakers: impl IntoIterator<Item = crate::SpeakerId>,
+    ) -> Result<Self> {
+        let centroids = self.input.get("speakers").is_some();
+        self.bind_voice(
+            MergeVoiceFence::capture(meeting, speakers, centroids)?,
+            true,
+        )
+    }
+
+    /// A manual attribution belongs to the audio segment. Two corrected
+    /// lines can join under one speaker without changing either decision.
+    pub(crate) fn bind_lines(
+        self,
+        meeting: &crate::schema::Meeting,
+        lines: &[crate::schema::UtterancePerson],
+        preserve_samples: bool,
+    ) -> Result<Self> {
+        let mut fence = MergeVoiceFence::capture(meeting, [], false)?;
+        fence.lines = lines
+            .iter()
+            .filter_map(|line| MergeVoiceFence::line_target(meeting, line))
+            .collect();
+        self.bind_voice(fence, preserve_samples)
+    }
+
+    fn bind_voice(mut self, fence: MergeVoiceFence, preserve_samples: bool) -> Result<Self> {
+        self.input["preserve_existing_samples"] = preserve_samples.into();
+        self.input["merge_voice_fence"] = serde_json::to_value(fence)
+            .map_err(|error| Error::Internal(format!("serialising merge voice fence: {error}")))?;
+        Ok(self)
+    }
+
+    pub(crate) fn still_pending(
+        &self,
+        queue: &Queue,
+        meeting: &crate::schema::Meeting,
+    ) -> Result<bool> {
+        if meeting.pending_confirmations.contains(self) {
+            return Ok(true);
+        }
+        match queue.get(&JobId::for_key(CONFIRM_KIND, &self.key)) {
+            Ok(job) => {
+                Ok(job.claimable_state() && job.profile == self.profile && job.input == self.input)
+            }
+            Err(Error::NotFound(_)) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub(crate) fn is_current(&self, meeting: &crate::schema::Meeting) -> Result<bool> {
+        if let Some(revision) = self.input["naming_revision"].as_str() {
+            let id =
+                crate::SpeakerId::parse(self.input["speaker_id"].as_str().unwrap_or_default())?;
+            return Ok(meeting.speaker(id).is_some_and(|s| {
+                s.assignment == crate::schema::Assignment::Confirmed
+                    && s.named_person()
+                        .is_some_and(|p| self.input["person_id"] == p.as_str())
+            }) && matches_naming_revision(
+                meeting,
+                id,
+                Some(revision),
+                naming_conflicts(&self.input)?.as_ref(),
+            )?);
+        }
+        let Some(value) = self.input.get("merge_voice_fence") else {
+            return self.revision.matches(meeting);
+        };
+        let fence: MergeVoiceFence = serde_json::from_value(value.clone())
+            .map_err(|error| Error::Internal(format!("reading merge voice fence: {error}")))?;
+        if !fence.lines.is_empty() {
+            let input: crate::ops::LineConfirmationInput =
+                serde_json::from_value(self.input.clone()).map_err(|error| {
+                    Error::Internal(format!("reading line confirmation: {error}"))
+                })?;
+            for line in &input.lines {
+                if let Some(current) = fence.current_line(meeting, line)?
+                    && !input.clean_ranges(meeting, current).is_empty()
+                {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+        for &speaker in fence.speakers.keys() {
+            if fence.matches(meeting, speaker)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+/// Audio and attribution fences for reversible transcript-merge learning.
+/// Search and retention still require the full publication revision.
+#[derive(Serialize, Deserialize)]
+pub struct MergeVoiceFence {
+    recording: String,
+    speakers: BTreeMap<crate::SpeakerId, String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    unnamed_centroids: BTreeSet<crate::SpeakerId>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    lines: BTreeSet<u32>,
+}
+
+impl MergeVoiceFence {
+    fn capture(
+        meeting: &crate::schema::Meeting,
+        speakers: impl IntoIterator<Item = crate::SpeakerId>,
+        centroids: bool,
+    ) -> Result<Self> {
+        let mut fence = Self {
+            recording: Self::recording_revision(meeting)?,
+            speakers: BTreeMap::new(),
+            unnamed_centroids: BTreeSet::new(),
+            lines: BTreeSet::new(),
+        };
+        for id in speakers {
+            if centroids
+                && meeting
+                    .speaker(id)
+                    .is_some_and(|s| s.named_person().is_none())
+            {
+                fence.unnamed_centroids.insert(id);
+            }
+            fence
+                .speakers
+                .insert(id, fence.speaker_revision(meeting, id)?);
+        }
+        Ok(fence)
+    }
+
+    pub fn matches(
+        &self,
+        meeting: &crate::schema::Meeting,
+        speaker: crate::SpeakerId,
+    ) -> Result<bool> {
+        let Some(expected) = self.speakers.get(&speaker) else {
+            return Ok(false);
+        };
+        Ok(meeting.speaker(speaker).is_some()
+            && self.recording == Self::recording_revision(meeting)?
+            && *expected == self.speaker_revision(meeting, speaker)?)
+    }
+
+    pub fn current_line<'a>(
+        &self,
+        meeting: &'a crate::schema::Meeting,
+        line: &crate::schema::UtterancePerson,
+    ) -> Result<Option<&'a crate::schema::UtterancePerson>> {
+        let Some(current) = line.matching_attribution(&meeting.utterance_people) else {
+            return Ok(None);
+        };
+        let Some(id) = Self::line_target(meeting, current) else {
+            return Ok(None);
+        };
+        Ok(
+            (self.lines.contains(&id) && self.recording == Self::recording_revision(meeting)?)
+                .then_some(current),
+        )
+    }
+
+    fn line_target(
+        meeting: &crate::schema::Meeting,
+        line: &crate::schema::UtterancePerson,
+    ) -> Option<u32> {
+        let fingerprint = crate::schema::SegmentFingerprint::from(line);
+        meeting
+            .segments
+            .iter()
+            .find(|segment| {
+                segment.track == line.track
+                    && segment.start.to_bits() == line.start.to_bits()
+                    && segment.end.to_bits() == line.end.to_bits()
+                    && crate::ops::segment_fingerprint(segment) == fingerprint
+            })
+            .map(|segment| segment.id)
+    }
+
+    pub(crate) fn recording_revision(meeting: &crate::schema::Meeting) -> Result<String> {
+        let recording = meeting
+            .recording
+            .as_ref()
+            .map(|r| (r.state, &r.path, &r.sha256, &r.sources));
+        crate::config::ProviderConsent::fingerprint(&(
+            &meeting.id,
+            &meeting.speaker_namespace,
+            meeting.processing.status,
+            &meeting.tracks,
+            recording,
+        ))
+    }
+
+    fn speaker_revision(
+        &self,
+        meeting: &crate::schema::Meeting,
+        id: crate::SpeakerId,
+    ) -> Result<String> {
+        // A newly split voice may be named before the worker runs. An unnamed
+        // centroid has no person to reconfirm. Bind its raw turns, and let the
+        // worker recheck usable audio and forget fences at sampling and commit.
+        let audio_only = self.unnamed_centroids.contains(&id);
+        let belongs = |speaker| {
+            if audio_only {
+                speaker
+            } else {
+                crate::ops::effective_speaker(meeting, speaker)
+            }
+        };
+        let shown = belongs(id);
+        let mut segments: Vec<_> = meeting
+            .segments
+            .iter()
+            .zip(crate::ops::effective_attribution(meeting))
+            .collect();
+        segments.sort_by(|(a, _), (b, _)| {
+            a.track
+                .cmp(&b.track)
+                .then(a.start.total_cmp(&b.start))
+                .then(a.id.cmp(&b.id))
+        });
+        let mut previous: Option<&crate::schema::Segment> = None;
+        let mut relevant = Vec::new();
+        for (segment, attribution) in segments {
+            if segment.speaker.is_some_and(|raw| belongs(raw) == shown) {
+                let joins_previous = previous.is_some_and(|p| {
+                    p.track == segment.track
+                        && p.speaker == segment.speaker
+                        && p.speech_overlap.is_empty()
+                });
+                // Spelling and word alignment can change without moving any audio.
+                relevant.push((
+                    &segment.track,
+                    segment.speaker,
+                    segment.start.to_bits(),
+                    segment.end.to_bits(),
+                    &segment.speech_overlap,
+                    (!audio_only).then_some(attribution),
+                    joins_previous,
+                ));
+            }
+            previous = Some(segment);
+        }
+        if audio_only {
+            return crate::config::ProviderConsent::fingerprint(&relevant);
+        }
+        // A centroid refresh can finish before another learning request for
+        // the same audio. It does not change the evidence for that request.
+        let identity_and_turns = |id| {
+            meeting.speaker(id).cloned().map(|mut speaker| {
+                speaker.centroid = None;
+                speaker
+            })
+        };
+        // A regrouping elsewhere in the meeting cannot change this voice.
+        let group = crate::ops::group_of(meeting, id);
+        let related_pairs: Vec<_> = meeting
+            .not_same
+            .iter()
+            .filter(|pair| {
+                pair.iter()
+                    .any(|&speaker| speaker == id || group.is_some_and(|g| g.contains(speaker)))
+            })
+            .collect();
+        crate::config::ProviderConsent::fingerprint(&(
+            group,
+            related_pairs,
+            meeting.speaker_forget_revisions.get(&id),
+            identity_and_turns(id),
+            (shown != id).then(|| identity_and_turns(shown)),
+            relevant,
+        ))
+    }
+}
+
+/// Forgetting a different person on the same speaker does not change the
+/// named person's forget fence. Bind session and live names to both scopes.
+pub(crate) fn naming_revision(
+    meeting: &crate::schema::Meeting,
+    speaker: crate::SpeakerId,
+) -> Result<String> {
+    Ok(naming_scope(meeting, speaker, None)?.0)
+}
+
+fn naming_conflicts(input: &serde_json::Value) -> Result<Option<BTreeSet<usize>>> {
+    serde_json::from_value(input["naming_conflicts"].clone()).map_err(|error| {
+        Error::InvalidInput(format!("invalid speaker confirmation exclusions: {error}"))
+    })
+}
+
+// Keep the original exclusions in the fingerprint. A new conflict narrows
+// the grant at sampling and commit, without invalidating unrelated turns.
+// Clearing an original conflict changes the fingerprint and requires a new
+// decision. Live and older requests without an exclusion set match exactly.
+fn naming_scope(
+    meeting: &crate::schema::Meeting,
+    speaker: crate::SpeakerId,
+    original: Option<&BTreeSet<usize>>,
+) -> Result<(String, BTreeSet<usize>)> {
+    // A later split or merge supplies its own refresh. The explicit request
+    // must not renew removals or evict samples for a different set of turns.
+    let shown = crate::ops::effective_speaker(meeting, speaker);
+    // Positions refer only to this speaker's ordered, fingerprinted turns.
+    let mut conflicts = BTreeSet::new();
+    let person = meeting.speaker(shown).and_then(|sp| sp.named_person());
+    let turns: Vec<_> = meeting
+        .segments
+        .iter()
+        .zip(crate::ops::effective_attribution(meeting))
+        .filter(|(s, _)| {
+            s.speaker
+                .is_some_and(|id| crate::ops::effective_speaker(meeting, id) == shown)
+        })
+        .enumerate()
+        .map(|(i, (s, attribution))| {
+            let conflict = attribution.line_person().is_some_and(|p| Some(p) != person);
+            if conflict {
+                conflicts.insert(i);
+            }
+            (
+                &s.track,
+                s.speaker,
+                s.start.to_bits(),
+                s.end.to_bits(),
+                &s.speech_overlap,
+                conflict && original.is_none_or(|set| set.contains(&i)),
+            )
+        })
+        .collect();
+    let revision = crate::config::ProviderConsent::fingerprint(&(
+        MergeVoiceFence::recording_revision(meeting)?,
+        speaker,
+        meeting.speaker_forget_revisions.get(&speaker),
+        meeting
+            .speaker(speaker)
+            .and_then(|s| s.live_promotion.as_ref())
+            .map(|p| p.at),
+        shown,
+        turns,
+    ))?;
+    Ok((revision, conflicts))
+}
+
+/// A legacy name cannot establish renewed consent after a local forget.
+pub fn matches_naming_revision(
+    meeting: &crate::schema::Meeting,
+    speaker: crate::SpeakerId,
+    revision: Option<&str>,
+    conflicts: Option<&BTreeSet<usize>>,
+) -> Result<bool> {
+    match revision {
+        Some(value) => Ok(value == naming_scope(meeting, speaker, conflicts)?.0),
+        None => Ok(!meeting.speaker_forget_revisions.contains_key(&speaker)),
+    }
+}
+
+/// A pending refresh can carry a renewed confirmation through consecutive
+/// edits only while its original speaker, audio and forget checks still hold.
+pub(crate) fn pending_reconfirmation(
+    lib: &Library,
+    meeting: &crate::schema::Meeting,
+    speaker: crate::SpeakerId,
+    person: &crate::PersonId,
+    forget: &str,
+    model: &str,
+) -> Result<bool> {
+    let matches = |input: &serde_json::Value| -> Result<bool> {
+        if input["meeting_id"] != meeting.id.as_str() || input["model"] != model {
+            return Ok(false);
+        }
+        if input.get("speakers").is_some() {
+            let Ok(refresh) =
+                serde_json::from_value::<crate::ops::SpeakerCentroidsInput>(input.clone())
+            else {
+                return Ok(false);
+            };
+            if refresh.speaker_namespace != meeting.speaker_namespace
+                || !refresh.speakers.contains(&speaker)
+                || refresh.speaker_forget_revisions.get(&speaker)
+                    != meeting.speaker_forget_revisions.get(&speaker)
+                || !refresh
+                    .reconfirm_speakers
+                    .get(&speaker)
+                    .is_some_and(|(pid, stamp)| pid == person && stamp == forget)
+            {
+                return Ok(false);
+            }
+        } else if input.get("lines").is_some()
+            || input["speaker_id"] != speaker.to_string()
+            || input["person_id"] != person.as_str()
+            || input["forget_fence"] != forget
+        {
+            return Ok(false);
+        } else if input.get("merge_voice_fence").is_none() {
+            // Use the same evidence as the worker for a pending first sample.
+            // A spelling edit changes the publication, but not the voice.
+            let Some(sp) = meeting.speaker(speaker) else {
+                return Ok(false);
+            };
+            if sp.assignment != crate::schema::Assignment::Confirmed
+                || sp.named_person() != Some(person)
+                || match &sp.live_promotion {
+                    Some(p) => {
+                        input["live_promotion_at"] != serde_json::json!(p.at)
+                            || input["live_speaker_namespace"] != meeting.speaker_namespace
+                    }
+                    None => input.get("live_promotion_at").is_some(),
+                }
+            {
+                return Ok(false);
+            }
+            let naming = input["naming_revision"].as_str();
+            let conflicts = naming_conflicts(input)?;
+            if !matches_naming_revision(meeting, speaker, naming, conflicts.as_ref())? {
+                return Ok(false);
+            }
+            if naming.is_some() {
+                // A manual name that excluded speech can still learn its
+                // eligible turns, but cannot grant a speaker-wide refresh
+                // after a merge or split has changed those exclusions.
+                return Ok(conflicts.is_none_or(|excluded| excluded.is_empty()));
+            }
+            // Older splits copied the current forget stamp without checking
+            // for renewed consent. Their child cannot authorize itself or a merge.
+            if forget != crate::live_identity::NEVER_FORGOTTEN {
+                return Ok(false);
+            }
+            // Older requests have no independent recording and turn proof.
+            let Ok(revision) = serde_json::from_value::<crate::publication::TranscriptRevision>(
+                input["publication_revision"].clone(),
+            ) else {
+                return Ok(false);
+            };
+            return revision
+                .retention_target()
+                .map_or(Ok(false), |target| target.matches(meeting));
+        }
+        // Once a centroid is saved its child confirmation carries the same
+        // authority until the recording, speaker, promotion or turns change.
+        let Ok(fence) =
+            serde_json::from_value::<MergeVoiceFence>(input["merge_voice_fence"].clone())
+        else {
+            return Ok(false);
+        };
+        fence.matches(meeting, speaker)
+    };
+    visit_pending_confirmations(lib, meeting, |_, input| matches(input))
+}
+
+/// Keep the original key, publication and removal stamps for Undo. Changing
+/// the speaker's turns alone can invalidate a pending explicit name.
+pub(crate) fn displaced_manual_names(
+    lib: &Library,
+    before: &crate::schema::Meeting,
+    after: &crate::schema::Meeting,
+    model: &str,
+) -> Result<Vec<ConfirmationRequest>> {
+    let mut pending = Vec::new();
+    visit_pending_confirmations(lib, before, |key, input| {
+        if input["meeting_id"] == before.id.as_str()
+            && input["model"] == model
+            && input["naming_revision"].is_string()
+            && input.get("live_promotion_at").is_none()
+            && let Some(speaker) = input["speaker_id"]
+                .as_str()
+                .and_then(|id| crate::SpeakerId::parse(id).ok())
+            && let Some(sp) = before.speaker(speaker)
+            && sp.live_promotion.is_none()
+            && let Some(person) = sp.named_person()
+            && let Some(request) = pending_request(lib, before, key, input)
+            && request.is_current(before)?
+            // Even a narrowing can suppress part of a pending name.
+            // Undo must be able to resume that part after the worker finishes.
+            && (!request.is_current(after)? || naming_revision(before, speaker)? != naming_revision(after, speaker)?)
+            && input["forget_fence"] == crate::live_identity::forget_fence(lib, person.as_str())?
+            && !pending.contains(&request)
+        {
+            pending.push(request);
+        }
+        Ok(false)
+    })?;
+    Ok(pending)
+}
+
+fn pending_request(
+    lib: &Library,
+    meeting: &crate::schema::Meeting,
+    key: &str,
+    input: &serde_json::Value,
+) -> Option<ConfirmationRequest> {
+    let revision: crate::publication::TranscriptRevision =
+        serde_json::from_value(input["publication_revision"].clone()).ok()?;
+    (revision.meeting() == &meeting.id).then(|| ConfirmationRequest {
+        key: key.to_owned(),
+        input: input.clone(),
+        revision,
+        profile: lib.job_profile().map(str::to_owned),
+    })
+}
+
+/// Only resume the displaced line of an explicit batch, with its original
+/// authorization. A subset needs its own key while the batch is still queued.
+pub(crate) fn pending_line_request(
+    lib: &Library,
+    meeting: &crate::schema::Meeting,
+    key: &str,
+    input: &serde_json::Value,
+    line: &crate::schema::UtterancePerson,
+) -> Option<ConfirmationRequest> {
+    if input["preserve_existing_samples"] != false {
+        return None;
+    }
+    let mut request = pending_request(lib, meeting, key, input)?;
+    if input["lines"].as_array()?.len() > 1 {
+        request.key = format!("{}/line/{:032x}", meeting.id, rand::random::<u128>());
+        request.input["lines"] = serde_json::json!([line]);
+    }
+    Some(request)
+}
+
+/// Visit durable and queued work for this profile until the callback returns true.
+fn visit_pending_confirmations(
+    lib: &Library,
+    meeting: &crate::schema::Meeting,
+    mut matches: impl FnMut(&str, &serde_json::Value) -> Result<bool>,
+) -> Result<bool> {
+    for request in &meeting.pending_confirmations {
+        if request.profile.as_deref() == lib.job_profile() && matches(&request.key, &request.input)?
+        {
+            return Ok(true);
+        }
+    }
+    if let Some(queue) = Queue::open_existing(lib.root())? {
+        for job in queue.list(CONFIRM_KIND)? {
+            if job.input["meeting_id"] == meeting.id.as_str()
+                && job.claimable_state()
+                && lib.can_run_job(&job)
+                && matches(&job.key, &job.input)?
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Only carry pending permission for the exact lines the worker could still
+/// learn. A renewal on one line cannot authorize another old attribution.
+pub(crate) fn pending_line_confirmations(
+    lib: &Library,
+    meeting: &crate::schema::Meeting,
+    model: &str,
+) -> Result<Vec<crate::schema::UtterancePerson>> {
+    let mut pending = Vec::new();
+    visit_pending_lines(lib, meeting, model, |line, _, _| pending.push(line.clone()))?;
+    Ok(pending)
+}
+
+pub(crate) fn visit_pending_lines(
+    lib: &Library,
+    meeting: &crate::schema::Meeting,
+    model: &str,
+    mut visit: impl FnMut(&crate::schema::UtterancePerson, &str, &serde_json::Value),
+) -> Result<()> {
+    visit_pending_confirmations(lib, meeting, |key, input| {
+        if input.get("lines").is_none() {
+            return Ok(false);
+        }
+        let Ok(fence) =
+            serde_json::from_value::<MergeVoiceFence>(input["merge_voice_fence"].clone())
+        else {
+            return Ok(false);
+        };
+        let Ok(request) =
+            serde_json::from_value::<crate::ops::LineConfirmationInput>(input.clone())
+        else {
+            return Ok(false);
+        };
+        if request.meeting_id != meeting.id
+            || request.model != model
+            || request.speaker_namespace != meeting.speaker_namespace
+            || request.forget_fence
+                != crate::live_identity::forget_fence(lib, request.person_id.as_str())?
+        {
+            return Ok(false);
+        }
+        for line in &request.lines {
+            if let Some(current) = fence.current_line(meeting, line)?
+                && !request.clean_ranges(meeting, current).is_empty()
+            {
+                visit(current, key, input);
+            }
+        }
+        Ok(false)
+    })?;
+    Ok(())
+}
+
+/// The meeting is the durable source until every matching request has reached the queue.
+pub fn dispatch_confirmations(
+    tx: &mut WriteTx<'_>,
+    meeting: &mut crate::schema::Meeting,
+) -> Result<()> {
+    if meeting.pending_confirmations.is_empty() {
+        return Ok(());
+    }
+    let mut remaining = Vec::new();
+    let mut first_error = None;
+    let queue = Queue::open(tx.root())?;
+    for request in &meeting.pending_confirmations {
+        if !request.is_current(meeting)? {
+            continue;
+        }
+        if request.profile.as_deref() != tx.library().job_profile() {
+            remaining.push(request.clone());
+            continue;
+        }
+        let mut input = request.input.clone();
+        bind_confirmation_revision(&mut input, &request.revision)?;
+        if let Err(error) = queue.enqueue(tx, CONFIRM_KIND, &request.key, input) {
+            remaining.push(request.clone());
+            first_error.get_or_insert(error);
+        }
+    }
+    if remaining != meeting.pending_confirmations {
+        let pending = std::mem::replace(&mut meeting.pending_confirmations, remaining);
+        if let Err(error) = tx.save_confirmation_queue(meeting) {
+            meeting.pending_confirmations = pending;
+            return Err(error);
+        }
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
 /// Keep the narrower Search authorization when requests share a meeting.
 pub fn request_vectors(
     tx: &mut WriteTx<'_>,
@@ -3882,7 +4639,8 @@ impl LeaseHandle {
     /// [`Next::Done`] completes the job, [`Next::Fail`] counts a failure
     /// (exhausting attempts for a terminal failure), and [`Next::Requeue`]
     /// puts it back at the end of the queue, not to be claimed before
-    /// `not_before`. The lease stays held; release it afterwards.
+    /// `not_before`. Only [`Next::DoneAndRelease`] ends the lease immediately.
+    /// Otherwise the caller releases it afterwards.
     pub fn update_in<T>(
         &self,
         _tx: &mut WriteTx<'_>,
@@ -3898,7 +4656,12 @@ impl LeaseHandle {
         let at = now();
         match next {
             None => {}
-            Some(Next::Done) => {
+            Some(Next::Done | Next::DoneAndRelease) => {
+                if next == Some(Next::DoneAndRelease)
+                    && !crate::cleanup::release_owned_lease(&mut job.lease, &self.token)
+                {
+                    return Err(self.lost_error());
+                }
                 job.state = JobState::Done;
                 job.error = None;
                 job.not_before = None;

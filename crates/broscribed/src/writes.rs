@@ -351,7 +351,10 @@ mod tests {
             .list(broscribe_core::queue::CONFIRM_KIND)
             .unwrap();
         assert_eq!(jobs.len(), 1);
-        assert_eq!(jobs[0].key, format!("{}/{kept}/{person}/{model}", m.id));
+        assert_eq!(
+            jobs[0].key.split_once("/explicit/").unwrap().0,
+            format!("{}/{kept}/{person}/{model}", m.id)
+        );
         assert_eq!(jobs[0].input["speaker_id"], json!(kept.to_string()));
         assert_eq!(out.value["confirm_job_id"], json!(jobs[0].id));
         let refreshes = || {

@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 
 use super::{meeting_id, speaker_id};
 use crate::args::split_tag_changes;
-use crate::cli::{ForgetArgs, PeopleEditArgs, SpeakersCmd};
+use crate::cli::{ForgetArgs, KeepLine, PeopleEditArgs, SpeakersCmd};
 use crate::{Ctx, to_value};
 
 /// `people forget` / `people forget-voice`. Neither has an Undo.
@@ -598,7 +598,7 @@ pub(super) fn split_transcript(
         None => ops::SplitSpeakerTarget::NewSpeaker,
     };
 
-    let (outcome, publication) = ops::with_index_checked(
+    let (mut outcome, publication) = ops::with_index_checked(
         &lib,
         || ctx.check_request_cancelled(),
         |tx, index| {
@@ -656,8 +656,17 @@ pub(super) fn split_transcript(
         },
     )?;
 
-    super::after_identity(ctx, &lib, &config, std::slice::from_ref(&publication));
-    let needs_worker = outcome.reembed_queued || outcome.voiceprints_withdrawn > 0;
+    transcript_followups(
+        ctx,
+        &lib,
+        &config,
+        &publication,
+        "split",
+        &mut outcome.followup_warnings,
+    );
+    let needs_worker = outcome.reembed_queued
+        || outcome.voiceprints_withdrawn > 0
+        || outcome.followup_warnings.contains(&"voice_refresh_pending");
     let agent_notified = needs_worker && matches!(super::kick_agent(ctx), Ok(true));
     let mut value = to_value(&outcome)?;
     value["agent_notified"] = json!(agent_notified);
@@ -673,6 +682,147 @@ pub(super) fn split_transcript(
             "{id}: split at {} -> {} (segment(s) {right_ids})",
             format_hms(outcome.split_at_s),
             outcome.new_speaker
+        )
+    })
+}
+
+fn transcript_followups(
+    ctx: &mut Ctx<'_>,
+    lib: &broscribe_core::Library,
+    config: &broscribe_core::config::Config,
+    publication: &TranscriptRevision,
+    action: &str,
+    warnings: &mut Vec<&'static str>,
+) {
+    if !super::after_identity(ctx, lib, config, std::slice::from_ref(publication)) {
+        warnings.push("search_refresh_failed");
+    }
+    for warning in warnings.iter() {
+        let detail = match *warning {
+            "voice_refresh_pending" => {
+                "Voice confirmation will retry during recording maintenance."
+            }
+            "search_refresh_failed" => "Search may be out of date.",
+            "meeting_save_incomplete" => {
+                "The meeting was updated, but the save did not finish. Check the library before closing."
+            }
+            _ => "The library index could not be refreshed.",
+        };
+        ctx.note(format!("Transcript {action} saved. {detail}"));
+    }
+}
+
+/// `transcript merge --spec-stdin`: the core spec, or one line moved `from`
+/// into the speaker of the adjacent line `into`.
+#[derive(Clone, serde::Deserialize)]
+#[serde(untagged)]
+pub(super) enum MergeStdin {
+    Spec(ops::MergeLinesSpec),
+    Into(IntoLine),
+}
+
+#[derive(Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct IntoLine {
+    pub into: Vec<ops::SegmentFingerprint>,
+    pub from: Vec<ops::SegmentFingerprint>,
+    #[serde(default)]
+    pub into_person: Option<PersonId>,
+    #[serde(default)]
+    pub from_person: Option<PersonId>,
+    #[serde(default)]
+    pub speaker_revisions: std::collections::BTreeMap<SpeakerId, String>,
+    #[serde(default)]
+    pub fence: Option<ops::SpeakerFence>,
+}
+
+impl MergeStdin {
+    pub(super) fn into_spec(
+        self,
+        meeting: &broscribe_core::schema::Meeting,
+    ) -> ops::MergeLinesSpec {
+        match self {
+            Self::Spec(spec) => spec,
+            Self::Into(line) => ops::MergeLinesSpec::joining_in(
+                meeting,
+                line.into,
+                line.from,
+                line.into_person,
+                line.from_person,
+                line.speaker_revisions,
+                line.fence,
+            ),
+        }
+    }
+}
+
+/// `transcript merge <meeting> (--segment <id> [--keep first|second] | --spec-stdin)`:
+/// merge a displayed line with the one after it, reassigning the moved line's
+/// segments to the kept line's speaker and line correction.
+pub(super) fn merge_transcript(
+    ctx: &mut Ctx<'_>,
+    meeting: &str,
+    segment: Option<u32>,
+    keep: KeepLine,
+    spec_stdin: bool,
+) -> Result<()> {
+    let config = ctx.config()?;
+    let lib = ctx.library_existing(&config)?;
+    let id = meeting_id(meeting)?;
+    let model = config.profile.speaker_embedding.clone();
+    let keep = match keep {
+        KeepLine::First => ops::MergeKeep::First,
+        KeepLine::Second => ops::MergeKeep::Second,
+    };
+    let given_stdin: Option<MergeStdin> = if spec_stdin {
+        Some(ctx.input_json::<MergeStdin>("transcript merge")?)
+    } else {
+        None
+    };
+    let mut outcome = ops::with_index_checked(
+        &lib,
+        || ctx.check_request_cancelled(),
+        |tx, index| {
+            let meeting = tx.load_meeting(&id)?;
+            let spec = match &given_stdin {
+                Some(given) => given.clone().into_spec(&meeting),
+                None => {
+                    let segment = segment.ok_or_else(|| {
+                        Error::InvalidInput("give --segment, or --spec-stdin".into())
+                    })?;
+                    ops::plan_line_merge(&meeting, &[segment], keep)?
+                }
+            };
+            ops::merge_transcript_lines(tx, index, &id, &spec, &model, &config.live)
+        },
+    )?;
+
+    transcript_followups(
+        ctx,
+        &lib,
+        &config,
+        &outcome.publication,
+        "merge",
+        &mut outcome.followup_warnings,
+    );
+    let needs_worker = outcome.reembed_queued
+        || outcome.voiceprints_withdrawn > 0
+        || outcome.learning_requested
+        || outcome.followup_warnings.contains(&"voice_refresh_pending");
+    let agent_notified = needs_worker && matches!(super::kick_agent(ctx), Ok(true));
+    let mut value = to_value(&outcome)?;
+    value["agent_notified"] = json!(agent_notified);
+    ctx.emit(value, |out| {
+        writeln!(
+            out,
+            "{id}: merged lines into {} (segment(s) {})",
+            outcome.speaker,
+            outcome
+                .moved_segment_ids
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
         )
     })
 }

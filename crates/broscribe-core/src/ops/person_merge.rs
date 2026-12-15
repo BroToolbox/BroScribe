@@ -811,7 +811,13 @@ fn append_unique(target: &mut Vec<String>, incoming: impl IntoIterator<Item = St
 }
 
 fn merge_voiceprints(keep: &mut Voiceprints, source: Voiceprints) {
+    // A profile merge is not a new confirmation. Keep the survivor's
+    // decisions on overlap and transfer the other removals with the audio.
+    keep.inherit_removals(source.removed_confirmations);
     for mut print in source.embeddings {
+        if keep.explicitly_removed(&print) {
+            continue;
+        }
         if let Some(origin) = VoiceprintOrigin::of_source(&print.source) {
             print.id = print.source.id_for(&keep.person_id, &print.model, origin);
         }
@@ -971,6 +977,14 @@ fn remap_meeting(
         let mut touched = speaker.person_id.as_mut().is_some_and(&replace);
         if let Some(promotion) = &mut speaker.live_promotion {
             touched |= replace(&mut promotion.person_id);
+        }
+        // Older meetings rely on the source person's tombstone. Once the
+        // name points elsewhere, keep that decision with the original speech.
+        if touched && source_fence != live_identity::NEVER_FORGOTTEN {
+            meeting
+                .speaker_forget_revisions
+                .entry(speaker.id)
+                .or_insert_with(|| format!("{:032x}", rand::random::<u128>()));
         }
         let mut remapped_evidence = false;
         if let Some(conflict) = &mut speaker.identity_conflict {

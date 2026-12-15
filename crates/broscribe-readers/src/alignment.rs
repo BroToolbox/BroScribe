@@ -407,6 +407,7 @@ pub fn caption_voiceprint(
             end,
             ranges,
             speaker_id: Some(speaker.id),
+            speaker_track: None,
             speaker_namespace: speaker_namespace.to_owned(),
             line: None,
         },

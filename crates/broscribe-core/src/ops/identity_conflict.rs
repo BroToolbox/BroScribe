@@ -302,11 +302,27 @@ impl UserSpeakerEvidence {
         if matches!(kind, VoiceprintKind::Hint | VoiceprintKind::Enrollment) {
             return true;
         }
+        let reader = matches!(kind, VoiceprintKind::Captions | VoiceprintKind::UiActivity);
+        let mut owns_audio = !reader;
         let speakers = meeting
             .speakers
             .iter()
             .filter(|s| super::sample_of_speaker(print, meeting, s.id, None));
         for speaker in speakers {
+            if reader && super::sample_matches_speech(meeting, speaker, print) {
+                owns_audio = true;
+            }
+            // A member's own name is frozen. Even a suggested member can
+            // hold a reader sample promoted by agreement across meetings.
+            if reader
+                && is_grouped_member(meeting, speaker.id)
+                && meeting
+                    .speaker(effective_speaker(meeting, speaker.id))
+                    .and_then(Speaker::named_person)
+                    .is_some_and(|shown| shown != person)
+            {
+                return false;
+            }
             if matches!(
                 kind,
                 VoiceprintKind::Auto
@@ -318,14 +334,17 @@ impl UserSpeakerEvidence {
             {
                 return false;
             }
-            if !print
-                .source
-                .audio_ranges()
-                .all(|[a, b]| self.allows_sample(speaker.id, person, f64::from(a), f64::from(b)))
-            {
+            // A reader sample on the kept speaker may include a member's
+            // turns, even after the user confirms the group name.
+            if !super::sample_speakers(meeting, speaker.id, kind).all(|id| {
+                print
+                    .source
+                    .audio_ranges()
+                    .all(|[a, b]| self.allows_sample(id, person, f64::from(a), f64::from(b)))
+            }) {
                 return false;
             }
         }
-        true
+        owns_audio
     }
 }

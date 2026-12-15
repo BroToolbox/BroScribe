@@ -3065,7 +3065,7 @@ pub fn recheck_delete_preview(
     id: &MeetingId,
     check: impl FnOnce() -> Result<()>,
 ) -> Result<DeleteReport> {
-    lib.write_checked(check, |tx| {
+    lib.write_for_meeting_cleanup(id, check, |tx| {
         cleanup::fenced(tx.root(), || {
             let lib = tx.library();
             let mut report = delete_plan(lib, probe, opts, id)?;
@@ -3473,7 +3473,8 @@ fn delete_meeting_admitted(
     expected: Option<&str>,
     check: impl FnOnce() -> Result<()>,
 ) -> Result<DeleteReport> {
-    ops::with_index_checked(lib, check, |tx, index| {
+    lib.write_for_meeting_cleanup(id, check, |tx| {
+        let mut index = Index::open(tx.root())?;
         let root = tx.root().to_owned();
         cleanup::fenced(&root, || {
             check_recording_removal(tx.library(), id)?;
@@ -3492,9 +3493,12 @@ fn delete_meeting_admitted(
             }
             let removed = cleanup::remove(tx, removal, |tx| {
                 record_retained_audio(tx.root(), &report)?;
-                record_meeting_gone(tx, index, id)
+                record_meeting_gone(tx, &mut index, id)
             })?;
             report.settle(removed);
+            if report.state == DeleteState::Deleted {
+                tx.finish_deleted_merge(id)?;
+            }
             Ok(report)
         })
     })

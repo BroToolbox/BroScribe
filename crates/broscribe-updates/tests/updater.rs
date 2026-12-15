@@ -1499,6 +1499,24 @@ fn an_installed_update_can_be_rolled_back_until_confirmed() {
         updater.recover(&*lease).unwrap(),
         RecoveryOutcome::AwaitingConfirmation { .. }
     ));
+    let folder = tempfile::tempdir().unwrap();
+    let library = broscribe_core::Library::open(folder.path()).unwrap();
+    updater.protect_paths([library.root().to_owned()]).unwrap();
+    let receipt = library.root().join(".pending-line-merge.json");
+    std::fs::write(&receipt, b"interrupted").unwrap();
+    assert_eq!(
+        updater
+            .rollback(&expect(&staged), &*lease)
+            .unwrap_err()
+            .code(),
+        "transcript_merge_pending"
+    );
+    assert_eq!(world.installed(), identity("1.1.0", 11));
+    assert!(matches!(
+        updater.status().unwrap(),
+        UpdateStatus::AwaitingConfirmation { .. }
+    ));
+    std::fs::remove_file(receipt).unwrap();
     assert_eq!(
         updater.rollback(&expect(&staged), &*lease).unwrap(),
         identity("1.0.0", 10)

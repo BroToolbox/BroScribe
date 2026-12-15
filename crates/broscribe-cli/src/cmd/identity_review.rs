@@ -168,6 +168,18 @@ enum SessionCommand {
         target: Option<ops::SplitSpeakerTarget>,
         fence: Option<ops::SpeakerFence>,
     },
+    MergeTranscriptLines {
+        meeting: broscribe_core::MeetingId,
+        into: Vec<ops::SegmentFingerprint>,
+        from: Vec<ops::SegmentFingerprint>,
+        #[serde(default)]
+        into_person: Option<broscribe_core::PersonId>,
+        #[serde(default)]
+        from_person: Option<broscribe_core::PersonId>,
+        #[serde(default)]
+        speaker_revisions: std::collections::BTreeMap<broscribe_core::SpeakerId, String>,
+        fence: Option<ops::SpeakerFence>,
+    },
     ActionStatus {
         meeting: broscribe_core::MeetingId,
         id: String,
@@ -320,21 +332,24 @@ fn apply_session_command(
     undo_limit: usize,
 ) -> Result<serde_json::Value> {
     ctx.check_request_cancelled()?;
-    let (result, publication) = session_command(
+    let (result, publication, warning) = session_command(
         lib,
         config,
         command,
         &mut history.undo,
         &mut history.redo,
         undo_limit,
+        || ctx.check_request_cancelled(),
     )?;
     super::retain_publications(ctx, lib, publication.as_slice());
     if let Err(e) = super::kick_agent(ctx) {
         ctx.note(format!("note: the agent could not be notified: {e}"));
     }
-    Ok(
-        json!({ "result": result, "can_undo": !history.undo.is_empty(), "can_redo": !history.redo.is_empty() }),
-    )
+    let mut reply = json!({ "result": result, "can_undo": !history.undo.is_empty(), "can_redo": !history.redo.is_empty() });
+    if let Some(code) = warning {
+        reply["followup_warnings"] = json!([code]);
+    }
+    Ok(reply)
 }
 
 fn session_command(
@@ -344,18 +359,23 @@ fn session_command(
     undo: &mut Vec<ops::ReviewEdit>,
     redo: &mut Vec<ops::ReviewEdit>,
     undo_limit: usize,
-) -> Result<(serde_json::Value, Option<TranscriptRevision>)> {
+    check: impl FnOnce() -> Result<()>,
+) -> Result<(
+    serde_json::Value,
+    Option<TranscriptRevision>,
+    Option<&'static str>,
+)> {
     if matches!(command, SessionCommand::Undo | SessionCommand::Redo) {
         let redoing = matches!(command, SessionCommand::Redo);
         let (from, to) = if redoing { (redo, undo) } else { (undo, redo) };
         let mut edit = from
             .pop()
             .ok_or_else(|| Error::NotFound("identity edit".into()))?;
-        match edit.replay(lib, redoing) {
-            Ok(()) => {
+        match edit.replay_checked(lib, redoing, check) {
+            Ok(warning) => {
                 to.push(edit);
                 let result = if redoing { "redone" } else { "undone" };
-                return Ok((json!(result), None));
+                return Ok((json!(result), None, warning.map(|(code, _)| code)));
             }
             Err(e) => {
                 if e.code() != "identity_edit_changed" {
@@ -367,15 +387,11 @@ fn session_command(
     }
     let model = &config.profile.speaker_embedding;
     let thresholds = config.thresholds(model);
-    let (result, edit) = ops::with_index(lib, |tx, index| {
+    let (result, edit) = ops::with_index_checked(lib, check, |tx, index| {
         ops::record_review_edit(tx, index, model, |tx, index| {
             use broscribe_core::queue::Queue;
             use broscribe_core::schema::GroupOrigin;
 
-            let vectors = |tx: &mut broscribe_core::WriteTx<'_>,
-                           meeting: &broscribe_core::MeetingId| {
-                broscribe_core::queue::request_vectors(tx, meeting, None)
-            };
             let current_fence =
                 |tx: &broscribe_core::WriteTx<'_>, meeting: &broscribe_core::MeetingId, fence| {
                     match fence {
@@ -386,7 +402,8 @@ fn session_command(
                     }
                 };
             let mut publication = None;
-            let value = match command {
+            let mut refresh = None;
+            let mut value = match command {
                 SessionCommand::Rename { meeting, title } => {
                     let before = tx.load_meeting(&meeting)?;
                     if before.processing.status != broscribe_core::schema::ProcessingStatus::Done {
@@ -415,7 +432,7 @@ fn session_command(
                         person.as_deref(),
                         model,
                     )?;
-                    vectors(tx, &meeting)?;
+                    refresh = Some(meeting.clone());
                     json!({ "meeting_id": meeting, "lines": fingerprints.len() })
                 }
                 SessionCommand::EditTranscriptText {
@@ -434,7 +451,7 @@ fn session_command(
                         Some(model),
                     )?;
                     if outcome.changed {
-                        vectors(tx, &meeting)?;
+                        refresh = Some(meeting);
                     }
                     json!(outcome)
                 }
@@ -474,7 +491,38 @@ fn session_command(
                     let resolved = super::write::resolve_split_stdin(&before, &spec)?;
                     let outcome =
                         ops::split_transcript_line(tx, index, &meeting, &resolved, model)?;
-                    vectors(tx, &meeting)?;
+                    refresh = Some(meeting);
+                    json!(outcome)
+                }
+                SessionCommand::MergeTranscriptLines {
+                    meeting,
+                    into,
+                    from,
+                    into_person,
+                    from_person,
+                    speaker_revisions,
+                    fence,
+                } => {
+                    let loaded = tx.load_meeting(&meeting)?;
+                    let spec = ops::MergeLinesSpec::joining_in(
+                        &loaded,
+                        into,
+                        from,
+                        into_person,
+                        from_person,
+                        speaker_revisions,
+                        fence,
+                    );
+                    let outcome = ops::merge_transcript_lines(
+                        tx,
+                        index,
+                        &meeting,
+                        &spec,
+                        model,
+                        &config.live,
+                    )?;
+                    publication = Some(outcome.publication.clone());
+                    refresh = Some(meeting);
                     json!(outcome)
                 }
                 SessionCommand::ActionStatus {
@@ -553,7 +601,7 @@ fn session_command(
                         &revision,
                     )?;
                     if !outcome.separated.is_empty() {
-                        vectors(tx, &meeting)?;
+                        refresh = Some(meeting);
                     }
                     publication = outcome
                         .retention
@@ -580,7 +628,7 @@ fn session_command(
                         thresholds.as_ref(),
                     )?;
                     if !outcome.separated.is_empty() {
-                        vectors(tx, &meeting)?;
+                        refresh = Some(meeting);
                     }
                     publication = outcome
                         .retention
@@ -654,7 +702,7 @@ fn session_command(
                         thresholds.as_ref(),
                     )?;
                     if outcome.changed {
-                        vectors(tx, &meeting)?;
+                        refresh = Some(meeting);
                     }
                     json!(outcome)
                 }
@@ -665,7 +713,7 @@ fn session_command(
                 } => {
                     let fence = current_fence(tx, &meeting, fence)?;
                     let outcome = ops::ungroup_speakers(tx, index, &meeting, &group, &fence)?;
-                    vectors(tx, &meeting)?;
+                    refresh = Some(meeting);
                     json!(outcome)
                 }
                 SessionCommand::DifferentSpeakers {
@@ -681,6 +729,22 @@ fn session_command(
                     unreachable!("handled before the write")
                 }
             };
+            // The edit is already saved. A busy Search queue must not
+            // discard its Undo entry or invite the caller to repeat it.
+            if let Some(meeting) = refresh
+                && let Err(error) = broscribe_core::queue::request_vectors(tx, &meeting, None)
+            {
+                tracing::warn!(
+                    code = error.code(),
+                    "session edit saved; search refresh could not be queued"
+                );
+                let warning = "search_refresh_failed";
+                if let Some(warnings) = value["followup_warnings"].as_array_mut() {
+                    warnings.push(json!(warning));
+                } else {
+                    value["followup_warnings"] = json!([warning]);
+                }
+            }
             Ok((value, publication))
         })
     })?;
@@ -691,7 +755,7 @@ fn session_command(
         undo.push(edit);
         redo.clear();
     }
-    Ok(result)
+    Ok((result.0, result.1, None))
 }
 
 #[cfg(test)]
@@ -733,6 +797,7 @@ mod tests {
                 &mut undo,
                 &mut redo,
                 limit,
+                || Ok(()),
             )
             .unwrap();
             undo.resize(limit, undo[0].clone());
@@ -743,6 +808,7 @@ mod tests {
                 &mut undo,
                 &mut redo,
                 limit,
+                || Ok(()),
             )
             .unwrap();
             assert_eq!(undo.len(), limit);
@@ -753,11 +819,90 @@ mod tests {
                 &mut undo,
                 &mut redo,
                 limit,
+                || Ok(()),
             )
             .unwrap();
             assert_eq!(
                 lib.load_meeting(&id).unwrap().title.as_deref(),
                 Some("First edit")
+            );
+        }
+    }
+
+    #[test]
+    fn deleted_merge_target_does_not_block_another_meetings_history() {
+        for redo in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let lib = Library::open(dir.path()).unwrap();
+            let config = Config::default();
+            let now = broscribe_core::schema::now();
+            let mut a = Meeting::new(MeetingId::parse("m-0000a1").unwrap(), Source::Import, now);
+            a.processing.status = ProcessingStatus::Done;
+            let mut b = a.clone();
+            b.id = MeetingId::parse("m-0000b1").unwrap();
+            b.duration_s = 5.0;
+            for n in [1, 2] {
+                let speaker = SpeakerId::new(n).unwrap();
+                b.speakers.push(Speaker::new(speaker, "t0"));
+                b.segments.push(
+                    serde_json::from_value(json!({
+                        "id": n, "track": "t0", "speaker": speaker,
+                        "start": n, "end": n + 1, "text": "Synthetic line."
+                    }))
+                    .unwrap(),
+                );
+            }
+            lib.write(|tx| {
+                for meeting in [&a, &b] {
+                    tx.create_meeting_dir(meeting)?;
+                    tx.save_meeting(meeting)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+            let (mut undo, mut redos) = (Vec::new(), Vec::new());
+            let mut apply = |request| {
+                session_command(
+                    &lib,
+                    &config,
+                    serde_json::from_value(request).unwrap(),
+                    &mut undo,
+                    &mut redos,
+                    CLI_UNDO_LIMIT,
+                    || Ok(()),
+                )
+            };
+            let rename = json!({"action":"rename", "meeting":a.id, "title":"Updated"});
+            let merge = json!({"action":"merge_transcript_lines", "meeting":b.id,
+                "into":[ops::segment_fingerprint(&b.segments[0])],
+                "from":[ops::segment_fingerprint(&b.segments[1])]});
+            if redo {
+                apply(merge).unwrap();
+                apply(rename).unwrap();
+                apply(json!({"action":"undo"})).unwrap();
+                apply(json!({"action":"undo"})).unwrap();
+            } else {
+                apply(rename).unwrap();
+                apply(merge).unwrap();
+            }
+
+            let step = json!({"action": if redo { "redo" } else { "undo" }});
+            let path = lib.meeting_dir(&b.id).unwrap();
+            // An unreadable record is retryable. A deleted one is obsolete.
+            std::fs::write(path.join("meeting.json"), b"{").unwrap();
+            assert_ne!(
+                apply(step.clone()).unwrap_err().code(),
+                "identity_edit_changed"
+            );
+            std::fs::remove_dir_all(path).unwrap();
+            assert_eq!(
+                apply(step.clone()).unwrap_err().code(),
+                "identity_edit_changed"
+            );
+            apply(step).unwrap();
+            assert_eq!(
+                lib.load_meeting(&a.id).unwrap().title.as_deref(),
+                redo.then_some("Updated")
             );
         }
     }
@@ -797,6 +942,7 @@ mod tests {
                 &mut undo,
                 &mut redo,
                 CLI_UNDO_LIMIT,
+                || Ok(()),
             )
             .unwrap();
             assert_eq!(lib.load_meeting(&id).unwrap().speaker_groups.len(), groups);
@@ -854,6 +1000,7 @@ mod tests {
                 &mut undo,
                 &mut redo,
                 CLI_UNDO_LIMIT,
+                || Ok(()),
             )
             .unwrap()
         };
@@ -965,6 +1112,7 @@ mod tests {
                         end: 4.0,
                         ranges: Vec::new(),
                         speaker_id: None,
+                        speaker_track: None,
                         speaker_namespace: String::new(),
                         line: None,
                     },
@@ -986,6 +1134,7 @@ mod tests {
                 &mut undo,
                 &mut redo,
                 CLI_UNDO_LIMIT,
+                || Ok(()),
             )
             .unwrap()
         };

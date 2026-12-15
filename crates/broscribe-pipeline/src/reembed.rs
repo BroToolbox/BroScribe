@@ -226,6 +226,8 @@ fn reembed_in(
                 .map(|(s, _)| s.track.as_str());
             let selected = if let Some(line) = &vp.source.line {
                 audio.get(&line.track)
+            } else if let Some(track) = &vp.source.speaker_track {
+                audio.get(track)
             } else {
                 track
                     .and_then(|track| audio.get(track))
@@ -325,6 +327,7 @@ fn reembed_in(
                     .iter()
                     .filter(|(old, new)| {
                         !known.contains(&new.id)
+                            && !vps.explicitly_removed(new)
                             && vps.embeddings.iter().any(|e| e == old)
                             && user.allows_voiceprint(&meeting, old, person)
                     })
@@ -477,6 +480,7 @@ mod tests {
                 end: 3.5,
                 ranges: Vec::new(),
                 speaker_id: None,
+                speaker_track: None,
                 speaker_namespace: String::new(),
                 line: None,
             },
@@ -592,6 +596,7 @@ mod tests {
                 end: 3.5,
                 ranges: Vec::new(),
                 speaker_id: None,
+                speaker_track: None,
                 speaker_namespace: String::new(),
                 line: None,
             },
@@ -655,6 +660,7 @@ mod tests {
                 end: 3.5,
                 ranges: Vec::new(),
                 speaker_id: None,
+                speaker_track: None,
                 speaker_namespace: String::new(),
                 line: None,
             },
@@ -724,6 +730,7 @@ mod tests {
                 end: 3.0,
                 ranges: Vec::new(),
                 speaker_id: None,
+                speaker_track: None,
                 speaker_namespace: String::new(),
                 line: None,
             },
@@ -783,6 +790,7 @@ mod tests {
                 end: 12.0,
                 ranges: vec![[0.0, 2.0], [10.0, 12.0]],
                 speaker_id: None,
+                speaker_track: None,
                 speaker_namespace: String::new(),
                 line: None,
             },

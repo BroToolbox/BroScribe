@@ -623,7 +623,7 @@ fn plan_job(
     let (job, only_copy) = match queue.get(&id) {
         Ok(job) => {
             let settled = matches!(job.state, JobState::Done | JobState::Failed);
-            if ((!no_staged_copies || job.kind != crate::queue::TEMPLATE_KIND)
+            if ((!no_staged_copies || !job.uses_transcript_only())
                 && queue.holder_now(&job, probe).may_write())
                 || (scope == Scope::Recording && !no_staged_copies && !settled)
             {

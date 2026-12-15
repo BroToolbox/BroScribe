@@ -690,22 +690,22 @@ pub(crate) mod tests {
         )
         .unwrap()
         .meeting_id;
+        write_saved_captions(fx, &id, saved_caption(speaker_name, 5.5));
+        id
+    }
+
+    pub(crate) fn saved_caption(speaker_name: &str, start_s: f64) -> String {
         let event = broscribe_readers::ReaderEvent::Caption(broscribe_readers::CaptionEvent {
-            caption_id: "synthetic-caption".into(),
+            caption_id: format!("synthetic-caption-{start_s}"),
             revision: 1,
             speaker_name: speaker_name.into(),
             is_self: false,
             text: WORDS.join(" "),
-            observed_s: 8.5,
-            start_s: 5.5,
-            end_s: 8.5,
+            observed_s: start_s + 3.0,
+            start_s,
+            end_s: start_s + 3.0,
         });
-        write_saved_captions(
-            fx,
-            &id,
-            format!("{}\n", serde_json::to_string(&event).unwrap()),
-        );
-        id
+        format!("{}\n", serde_json::to_string(&event).unwrap())
     }
 
     pub(crate) fn write_saved_captions(fx: &Fixture, id: &MeetingId, captions: String) {
@@ -1100,6 +1100,7 @@ pub(crate) mod tests {
                 end: 8.5,
                 ranges: vec![[5.5, 8.5]],
                 speaker_id: Some(s1),
+                speaker_track: None,
                 speaker_namespace: meeting.speaker_namespace.clone(),
                 line: None,
             },
@@ -1886,6 +1887,44 @@ pub(crate) mod tests {
             ranges.iter().any(|r| r[1] <= 9.5) && ranges.iter().any(|r| r[0] >= 9.5),
             "both captioned turns: {ranges:?}"
         );
+        let mut removal = ops::with_index(&fx.lib, |tx, idx| {
+            ops::record_review_edit(tx, idx, &samples[0].model, |tx, _| {
+                ops::remove_voice_sample(tx, &person.id, &samples[0].id)
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap();
+        let removed = fx.lib.load_voiceprints(&person.id).unwrap();
+        assert!(removed.explicitly_removed(&samples[0]));
+        removal.replay(&fx.lib, false).unwrap();
+        assert!(
+            fx.lib
+                .load_voiceprints(&person.id)
+                .unwrap()
+                .embeddings
+                .contains(&samples[0])
+        );
+        removal.replay(&fx.lib, true).unwrap();
+        let redone = fx.lib.load_voiceprints(&person.id).unwrap();
+        // Redo retains the decision, but activates it with a new stamp.
+        assert_eq!(redone.embeddings, removed.embeddings);
+        assert!(redone.explicitly_removed(&samples[0]));
+        assert_ne!(
+            redone.removal_stamp(&samples[0]),
+            removed.removal_stamp(&samples[0])
+        );
+        let group = ops::group_of(&meeting, speaker.id).unwrap();
+        ops::with_index(&fx.lib, |tx, idx| {
+            ops::ungroup_speakers(tx, idx, &id, &group.id, &ops::SpeakerFence::of(&meeting))
+        })
+        .unwrap();
+        let after = fx.lib.load_voiceprints(&person.id).unwrap();
+        assert_eq!(
+            removal.replay(&fx.lib, false).unwrap_err().code(),
+            "identity_edit_changed"
+        );
+        assert_eq!(fx.lib.load_voiceprints(&person.id).unwrap(), after);
     }
 }
 

@@ -318,6 +318,7 @@ mod tests {
                 end: 5.0,
                 ranges: Vec::new(),
                 speaker_id: None,
+                speaker_track: None,
                 speaker_namespace: String::new(),
                 line: None,
             },

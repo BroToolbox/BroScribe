@@ -1,7 +1,7 @@
 //! `broscribe mcp`: the MCP server on stdio (design §11, rmcp 3.9.0).
 //!
 //! The read tools are `search_meetings`, `search_utterances`, `get_meeting`, `generation_status`, `get_transcript`, `list_people`, `get_person`, `list_action_items`, `list_decisions`, `list_speaker_reviews`, `preview_short_speaker_reviews`, `people_review`, `speaker_voice_matches`, `recheck_identifications`, `speaker_duplicates`, `list_templates`, `get_template_result`, `search_templates`, `export_meeting`, `get_live_preview`, `get_diagnostics`, `get_recording_status`, `get_daemon_status`, `list_recording_prompts`, `get_queue_status`, `list_activity`, `get_identity_status`, `list_live_speaker_reviews`, `get_speaker_samples`, `list_person_samples`, `get_library_filters`, `get_library_disk_usage`, `check_library`, `get_meeting_timeline`, `list_meeting_review_notes`, `show_meeting_record`, `find_transcript`, `get_about`, `get_version`, `get_maintenance_status`, `get_app_permissions`, `get_detection_status`, `dump_reader_structure`, `list_audio_devices`, `get_microphone_pin`, `get_audio_check_status`, `list_models`, `check_models`, `get_setup_model_check`, `get_voice_enrollment_status`, `get_setup_status`, `get_voice_passage`, `get_setup_diagnostics`, `list_providers`, `list_provider_models`, `get_summary_instructions`, `get_template_definition`, `get_calendar_status`, `list_upcoming_calendar_events`, `list_calendar_accounts`, `list_calendars`, `get_calendar_login_attempt`, `search_directory`, `get_agent_tools_status`, `get_mcp_status`, `get_app_setting`, `get_app_language`, `get_text_size`, `get_theme`, `get_speaker_grouping`, `get_speaker_naming`, `get_library_folder`, `get_default_language`, `get_preferred_languages`, `get_word_list`, `get_window_settings`, `get_import_handling`, `get_consent_reminder`, `get_automatic_summaries`, `get_notification_settings`, `get_calendar_settings`, `preview_import`, `preview_index_repair`, `search_people`, `list_library_meetings`, `poll_daemon_events`, `preview_identity_reresolution`.
-//! The write tools are `edit_person`, `keep_identification`, `keep_sample_outlier`, `reopen_identification`, `remove_voice_sample`, `add_person`, `check_review_note`, `edit_action`, `cancel_generation`, `restore_generation`, `forget_person`, `forget_voice`, `reject_speaker`, `unconfirm_speaker`, `dismiss_speaker_review`, `restore_speaker_review`, `name_speaker`, `undo_live_speaker_name`, `tag_meeting`, `set_meeting_title`, `update_action_status`, `start_recording`, `pause_recording`, `resume_recording`, `stop_recording`, `process_recording_now`, `bookmark_recording`, `note_recording`, `set_recording_language`, `tag_recording`, `set_recording_participant`, `set_recording_title`, `set_recording_auto_stop`, `retry_recording`, `answer_recording_prompt`, `attribute_live_turn`, `dismiss_live_speaker_review`, `attribute_transcript_lines`, `edit_transcript_text`, `split_transcript_line`, `queue_reprocess_meeting`, `import_recording`, `repair_library_index`, `check_recording_file`, `prepare_meeting_audio`, `export_meeting_clip`, `export_person_clip`, `undo_person_edit`, `start_daemon`, `install_daemon`, `show_app`, `request_app_permission`, `set_app_setting`, `set_app_language`, `set_text_size`, `set_theme`, `set_speaker_grouping`, `set_speaker_naming`, `set_default_language`, `set_preferred_languages`, `add_words`, `replace_words`, `remove_word`, `set_import_handling`, `enable_consent_reminder`, `set_automatic_summaries`, `set_notification_settings`, `set_calendar_invitee_suggestions`, `set_microphone_pin`, `pull_model`, `use_model`, `configure_model_profile`, `import_contacts`, `set_self_person`, `enroll_voice`, `check_microphone`, `try_setup_transcription`, `set_setup_deferred`, `setup_recording_access`, `run_audio_check`, `complete_setup_step`, `create_template`, `edit_template`, `set_template_automatic`, `set_summary_instructions`, `clear_summary_instructions`, `configure_provider`, `disable_provider`, `test_provider`, `prefer_provider`, `cache_person_photo`, `configure_google_calendar`, `select_system_calendars`, `select_calendars`, `remove_selected_calendar`, `sync_calendars`, `sync_calendar_account`, `cancel_calendar_login`, `apply_directory_email`, `connect_system_calendar`, `answer_agent_notice`, `stop_daemon`, `export_meeting_file`, `edit_meeting_session`, `dismiss_failed_job`.
+//! The write tools are `edit_person`, `keep_identification`, `keep_sample_outlier`, `reopen_identification`, `remove_voice_sample`, `add_person`, `check_review_note`, `edit_action`, `cancel_generation`, `restore_generation`, `forget_person`, `forget_voice`, `reject_speaker`, `unconfirm_speaker`, `dismiss_speaker_review`, `restore_speaker_review`, `name_speaker`, `undo_live_speaker_name`, `tag_meeting`, `set_meeting_title`, `update_action_status`, `start_recording`, `pause_recording`, `resume_recording`, `stop_recording`, `process_recording_now`, `bookmark_recording`, `note_recording`, `set_recording_language`, `tag_recording`, `set_recording_participant`, `set_recording_title`, `set_recording_auto_stop`, `retry_recording`, `answer_recording_prompt`, `attribute_live_turn`, `dismiss_live_speaker_review`, `attribute_transcript_lines`, `edit_transcript_text`, `split_transcript_line`, `merge_transcript_lines`, `queue_reprocess_meeting`, `import_recording`, `repair_library_index`, `check_recording_file`, `prepare_meeting_audio`, `export_meeting_clip`, `export_person_clip`, `undo_person_edit`, `start_daemon`, `install_daemon`, `show_app`, `request_app_permission`, `set_app_setting`, `set_app_language`, `set_text_size`, `set_theme`, `set_speaker_grouping`, `set_speaker_naming`, `set_default_language`, `set_preferred_languages`, `add_words`, `replace_words`, `remove_word`, `set_import_handling`, `enable_consent_reminder`, `set_automatic_summaries`, `set_notification_settings`, `set_calendar_invitee_suggestions`, `set_microphone_pin`, `pull_model`, `use_model`, `configure_model_profile`, `import_contacts`, `set_self_person`, `enroll_voice`, `check_microphone`, `try_setup_transcription`, `set_setup_deferred`, `setup_recording_access`, `run_audio_check`, `complete_setup_step`, `create_template`, `edit_template`, `set_template_automatic`, `set_summary_instructions`, `clear_summary_instructions`, `configure_provider`, `disable_provider`, `test_provider`, `prefer_provider`, `cache_person_photo`, `configure_google_calendar`, `select_system_calendars`, `select_calendars`, `remove_selected_calendar`, `sync_calendars`, `sync_calendar_account`, `cancel_calendar_login`, `apply_directory_email`, `connect_system_calendar`, `answer_agent_notice`, `stop_daemon`, `export_meeting_file`, `edit_meeting_session`, `dismiss_failed_job`.
 //!
 //! The resource template `meeting://<id>/transcript.md` returns the rendered
 //! `meeting.md`. See design §11 for the scope of these tools.
@@ -1141,7 +1141,7 @@ impl Server {
 #[tool_router(router = library_reads)]
 impl Server {
     #[tool(
-        description = "Find meetings by title, tags, participants or dates. Supports cursor paging via page_size.",
+        description = "Find meetings by title, tags, participants or dates. Page via page_size.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn search_meetings(
@@ -1182,7 +1182,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Search utterances via keyword, semantic or hybrid ranking (falls back to keyword in default auto mode when vectors are unavailable). Supports cursor paging via page_size.",
+        description = "Search utterances by keyword, semantic or hybrid ranking. Auto uses keywords if vectors are unavailable. Page via page_size.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn search_utterances(
@@ -1281,7 +1281,7 @@ impl Server {
     }
 
     #[tool(
-        description = "List action items filtered by owner, status, meeting, date or query. Supports cursor paging via page_size.",
+        description = "List action items filtered by owner, status, meeting, date or query. Page via page_size.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn list_action_items(
@@ -1612,7 +1612,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Counts-only technical diagnostics (versions, library/queue/journal counts, agent health, platform capabilities); never includes private text, names or paths.",
+        description = "Versions, library/queue/journal counts, agent health and platform capabilities. Excludes private text, names and paths.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn get_diagnostics(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
@@ -3476,9 +3476,8 @@ fn transcript(lib: &Library, p: &TranscriptParams) -> Result<Value> {
     Ok(out)
 }
 
-/// Strips schemars metadata that bloats `tools/list` without affecting
-/// validation or MCP client compatibility: root `$schema`, null defaults,
-/// redundant numeric `format` hints, pure-string `oneOf` enum wrappers, and
+/// Keep `tools/list` compact without changing validation. Drop redundant
+/// schema metadata and empty property maps, fold string enums and inline
 /// single-use `$defs` (preserving `SessionEdit`).
 fn compact_router<S>(mut router: ToolRouter<S>) -> ToolRouter<S> {
     for route in router.map.values_mut() {
@@ -3489,6 +3488,13 @@ fn compact_router<S>(mut router: ToolRouter<S>) -> ToolRouter<S> {
 
 fn compact_input_schema(root: &mut rmcp::model::JsonObject) {
     root.remove("$schema");
+    if root
+        .get("properties")
+        .and_then(Value::as_object)
+        .is_some_and(|p| p.is_empty())
+    {
+        root.remove("properties");
+    }
     compact_schema_node(root);
     inline_single_use_defs(root);
 }
@@ -3511,7 +3517,10 @@ fn collect_string_enum_branches(branches: &[Value]) -> Option<Vec<Value>> {
     let mut values = Vec::new();
     for branch in branches {
         let obj = branch.as_object()?;
-        if obj.get("type").and_then(Value::as_str) != Some("string") {
+        if obj
+            .get("type")
+            .is_some_and(|ty| ty.as_str() != Some("string"))
+        {
             return None;
         }
         if !obj
@@ -3534,7 +3543,10 @@ fn collect_string_enum_branches(branches: &[Value]) -> Option<Vec<Value>> {
 }
 
 fn compact_schema_node(obj: &mut serde_json::Map<String, Value>) {
-    if obj.get("default") == Some(&Value::Null) {
+    if obj
+        .get("default")
+        .is_some_and(|value| value.is_null() || value.as_array().is_some_and(Vec::is_empty))
+    {
         obj.remove("default");
     }
     if obj.get("type").is_some_and(is_numeric_schema_type)
@@ -3593,8 +3605,16 @@ fn compact_schema_node(obj: &mut serde_json::Map<String, Value>) {
             .and_then(|branches| collect_string_enum_branches(branches))
     {
         obj.remove("oneOf");
-        obj.insert("type".into(), Value::String("string".into()));
         obj.insert("enum".into(), Value::Array(values));
+    }
+    if obj.get("type").and_then(Value::as_str) == Some("string")
+        && (obj.get("const").is_some_and(Value::is_string)
+            || obj
+                .get("enum")
+                .and_then(Value::as_array)
+                .is_some_and(|values| values.iter().all(Value::is_string)))
+    {
+        obj.remove("type");
     }
 }
 
@@ -4562,6 +4582,9 @@ mod tests {
             "additionalProperties": false,
             "properties": {
                 "outer": { "$ref": "#/$defs/Outer" },
+                "mode": { "oneOf": [{ "type": "string", "const": "local" }, { "type": "string", "const": "remote" }] },
+                "items": { "type": "array", "default": [], "items": { "type": "number" } },
+                "confirm": { "type": "boolean", "default": false },
                 "shared_direct": { "$ref": "#/$defs/Shared" },
                 "tuple": {
                     "type": "array",
@@ -4595,11 +4618,17 @@ mod tests {
         compact_input_schema(&mut schema);
 
         assert!(schema.get("$schema").is_none());
+        assert_eq!(
+            schema["properties"]["mode"],
+            json!({ "enum": ["local", "remote"] })
+        );
+        assert!(schema["properties"]["items"].get("default").is_none());
+        assert_eq!(schema["properties"]["confirm"]["default"], json!(false));
         assert_eq!(schema.get("additionalProperties"), Some(&json!(false)));
         // 2-level single-use chain (`root -> Outer -> Inner`) inlined completely with zero dangling `$ref`.
         assert_eq!(
             schema["properties"]["outer"]["properties"]["inner"],
-            json!({ "type": "string", "enum": ["alpha", "beta"] })
+            json!({ "enum": ["alpha", "beta"] })
         );
         assert_eq!(
             schema["properties"]["outer"]["additionalProperties"],

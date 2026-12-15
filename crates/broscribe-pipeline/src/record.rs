@@ -1810,6 +1810,9 @@ fn carry_review(
     meeting
         .speaker_namespace
         .clone_from(&earlier.speaker_namespace);
+    meeting
+        .speaker_forget_revisions
+        .clone_from(&earlier.speaker_forget_revisions);
     let published: Vec<_> = earlier.speakers.iter().map(|s| s.id).collect();
     ops::migrate_sample_speakers(tx, meeting, &published, |old| {
         let mut new = carried.iter().filter(|(o, _)| *o == old).map(|l| l.1);
@@ -2573,6 +2576,9 @@ pub(crate) fn write_caption_names(
     for (person, print) in &writes.prints {
         let model = print.model.clone();
         let mut prints = tx.library().load_voiceprints(person)?;
+        if prints.explicitly_removed(print) {
+            continue;
+        }
         prints.upsert(vec![print.clone()]);
         let mut between = Vec::new();
         for other in people.iter().filter(|p| p.id != *person) {
@@ -3082,6 +3088,7 @@ mod tests {
                         end: 3.0,
                         ranges: Vec::new(),
                         speaker_id: None,
+                        speaker_track: None,
                         speaker_namespace: String::new(),
                         line: None,
                     },
@@ -3285,6 +3292,7 @@ mod tests {
                 end: start + 4.0,
                 ranges: Vec::new(),
                 speaker_id: Some(sid(speaker)),
+                speaker_track: None,
                 speaker_namespace: earlier.speaker_namespace.clone(),
                 line: None,
             },
@@ -4604,6 +4612,7 @@ mod tests {
                 end: 3.0,
                 ranges: Vec::new(),
                 speaker_id: None,
+                speaker_track: None,
                 speaker_namespace: String::new(),
                 line: None,
             },
@@ -4693,6 +4702,7 @@ mod tests {
                         end: 2.0,
                         ranges: Vec::new(),
                         speaker_id: None,
+                        speaker_track: None,
                         speaker_namespace: String::new(),
                         line: None,
                     },
@@ -5726,6 +5736,7 @@ mod tests {
                 end: turn.end,
                 ranges: Vec::new(),
                 speaker_id: Some(named),
+                speaker_track: None,
                 speaker_namespace: earlier.speaker_namespace.clone(),
                 line: None,
             },

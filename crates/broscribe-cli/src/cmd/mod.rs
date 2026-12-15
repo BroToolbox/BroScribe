@@ -227,6 +227,12 @@ pub(crate) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<()> {
                 speaker.as_deref(),
                 spec_stdin,
             ),
+            Some(TranscriptCmd::Merge {
+                meeting,
+                segment,
+                keep,
+                spec_stdin,
+            }) => write::merge_transcript(ctx, &meeting, segment, keep, spec_stdin),
         },
         Command::People { action } => match action {
             None => read::people(ctx, None),
@@ -656,18 +662,20 @@ pub(crate) fn after_identity(
     lib: &Library,
     config: &Config,
     publications: &[vectors::SearchPublication],
-) {
-    if let Err(e) = refresh_vectors(
+) -> bool {
+    let refresh = refresh_vectors(
         lib,
         config,
         ctx.data_dir(),
         ctx.deps.secrets.as_ref(),
         &ctx.deps.execution,
         publications,
-    ) {
+    );
+    if let Err(e) = &refresh {
         ctx.note(format!("note: search vectors not updated: {e}"));
     }
     retain_publications(ctx, lib, publications);
+    refresh.is_ok()
 }
 
 /// No credentials, model loads, index writes or network calls.

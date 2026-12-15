@@ -113,12 +113,12 @@ use recording::reference_sample;
 pub use recording::{
     Clip, ClipFiles, ClipSource, ENROLLMENT_DIR, PlaybackCache, RecordingKeepCheck,
     RecordingKeepEdit, RecordingKeepOutcome, StopKeepingEffect, clip_of, clip_of_sample,
-    clip_of_sample_in_meeting, enqueue_playback_cache, is_readable_playback_cache_name,
-    legacy_playback_cache_sha, listed_jobs, locate_clip, open_ready_playback_cache,
-    playback_cache_candidate, playback_cache_job_id, playback_cache_key, playback_cache_path,
-    ready_playback_cache, recording_available_for_keep, recording_in_use, recording_job_in_use,
-    recording_retention, reference_clip, sample_reads_meeting, set_recording_keep,
-    set_recording_keep_checked,
+    clip_of_sample_in_meeting, confirmations_hold_recording, enqueue_playback_cache,
+    is_readable_playback_cache_name, legacy_playback_cache_sha, listed_jobs, locate_clip,
+    open_ready_playback_cache, playback_cache_candidate, playback_cache_job_id, playback_cache_key,
+    playback_cache_path, ready_playback_cache, recording_available_for_keep, recording_in_use,
+    recording_job_in_use, recording_retention, reference_clip, sample_reads_meeting,
+    set_recording_keep, set_recording_keep_checked,
 };
 pub use review::{
     DismissOutcome, DismissedRow, MAX_SAMPLE_S, MAX_SAMPLES, SampleClip, dismiss_review,
@@ -133,11 +133,13 @@ pub use short_review::{
     preview_short_reviews,
 };
 pub use transcript_edits::{
-    EditTextOutcome, LineWordSlot, MAX_SEGMENT_TEXT_BYTES, SegmentSplitPoint, SegmentTextEdit,
-    SpeakerCentroidsInput, SplitOutcome, SplitSegmentSpec, SplitSpeakerTarget,
-    apply_transcript_text_edits, edit_transcript_text, line_restore_fingerprints, line_word_slots,
+    EditTextOutcome, LineWordSlot, MAX_SEGMENT_TEXT_BYTES, MergeKeep, MergeLinesOutcome,
+    MergeLinesSpec, SegmentSplitPoint, SegmentTextEdit, SpeakerCentroidsInput, SplitOutcome,
+    SplitSegmentSpec, SplitSpeakerTarget, apply_transcript_text_edits, edit_transcript_text,
+    line_restore_fingerprints, line_word_slots, merge_transcript_lines, plan_line_merge,
     plan_line_split, plan_line_text_edits, realign_words, reconfirm_job_key,
-    restore_transcript_text, split_transcript_line, validate_transcript_text,
+    restore_transcript_text, speaker_voice_is_forgotten, split_transcript_line,
+    validate_transcript_text,
 };
 
 /// File a manifest-import job keeps hint embeddings in, inside its queue folder.
@@ -726,6 +728,7 @@ pub(crate) fn validate_voiceprints_owner(person: &PersonId, prints: &Voiceprints
 /// of the library.
 pub fn load_person_samples(lib: &Library, model: &str) -> Result<PeopleSamples> {
     let mut out = PeopleSamples::default();
+    let sources = std::cell::LazyCell::new(|| lib.meeting_lookup_tolerant());
     for person in lib.list_people()? {
         let vps = lib.load_voiceprints(&person.id)?;
         if vps.person_id != person.id {
@@ -745,6 +748,25 @@ pub fn load_person_samples(lib: &Library, model: &str) -> Result<PeopleSamples> 
         let mut confirmed_origin = Vec::new();
         let mut weak_meeting = Vec::new();
         for vp in vps.embeddings.iter().filter(|v| v.model == model) {
+            // A profile may have been unreadable when a split, merge or
+            // replay moved the audio. Check its reader evidence against
+            // the published meeting even when the automatic name is gone.
+            if matches!(
+                vp.source.kind,
+                VoiceprintKind::Captions | VoiceprintKind::UiActivity
+            ) && let Some(id) = &vp.source.meeting_id
+            {
+                let Some(meeting) = sources
+                    .as_ref()
+                    .ok()
+                    .and_then(|lookup| lookup.load(id).ok())
+                else {
+                    continue;
+                };
+                if !UserSpeakerEvidence::of(&meeting).allows_voiceprint(&meeting, vp, &person.id) {
+                    continue;
+                }
+            }
             let Some(v) = identity::usable_vector(&vp.vector_b64, vp.dim)? else {
                 continue;
             };
@@ -861,9 +883,18 @@ fn apply_guarded_resolution(
 /// Clear an automatic assignment the user's lines contradict, including a
 /// mic assignment made by segment-level verification without a centroid.
 pub fn guard_automatic_names(meeting: &mut Meeting) -> Vec<SpeakerChange> {
+    guard_automatic_names_after(meeting, None)
+}
+
+/// During replay, limit the check to speakers whose line evidence changed.
+fn guard_automatic_names_after(
+    meeting: &mut Meeting,
+    previous: Option<&UserSpeakerEvidence>,
+) -> Vec<SpeakerChange> {
     let evidence = UserSpeakerEvidence::of(meeting);
     let decisions: Vec<_> = effective_speakers(meeting)
         .filter(|speaker| speaker.assignment != Assignment::Confirmed)
+        .filter(|sp| previous.is_none_or(|old| old.lines(sp.id) != evidence.lines(sp.id)))
         .map(|speaker| {
             let candidate = auto_person(speaker).or_else(|| {
                 speaker
@@ -1202,6 +1233,26 @@ pub fn weak_sample(
     Ok(Some(sample))
 }
 
+/// The temporary sample used when a manual name precedes turn extraction.
+/// The worker and Undo use the same source and ID to identify it.
+pub fn confirmation_centroid(
+    meeting: &Meeting,
+    speaker: SpeakerId,
+    person: &PersonId,
+) -> Result<Option<Voiceprint>> {
+    let Some(mut sample) = weak_sample(meeting, speaker, person)? else {
+        return Ok(None);
+    };
+    sample.source.kind = VoiceprintKind::Confirmation;
+    sample.strength = Strength::Confirmed;
+    sample.id = sample.source.id_for(
+        person,
+        &sample.model,
+        schema::VoiceprintOrigin::of_meeting(meeting),
+    );
+    Ok(Some(sample))
+}
+
 /// Applies the weak-sample side of `changes` on `meeting`: a speaker that
 /// became `auto` for a person adds its [`weak_sample`] to that person; one
 /// that stopped being `auto` for a person removes it (weak only). Keeps at
@@ -1402,8 +1453,8 @@ impl WeakEdits {
 /// (ID, e-mail or name; a new name creates the person).
 ///
 /// Adds confirmed voiceprints (kind `confirmation`) from `samples` computed
-/// with `embedder_model`; without samples the speaker's centroid is used, and
-/// without either no voiceprint is added. Clears the person from the
+/// with `embedder_model`. A centroid serves as a temporary fallback until
+/// this speaker has confirmed turn samples. Clears the person from the
 /// speaker's rejections and promotes only weak samples attributable to this
 /// speaker.
 ///
@@ -1455,6 +1506,20 @@ pub fn name_speaker(
         )));
     }
 
+    // A split or merge can move audio during extraction without changing
+    // the speaker namespace or group. Validate under the naming write lock.
+    if samples.iter().any(|s| s.namespace.is_some()) {
+        let runs = speaker_runs(&meeting, speaker_id, true);
+        if samples
+            .iter()
+            .any(|s| s.namespace.is_some() && !sample_in_runs(&runs, s.start, s.end))
+        {
+            return Err(Error::InvalidInput(format!(
+                "speaker {speaker_id}'s turns changed during sampling in meeting {meeting_id}. Retry naming the speaker."
+            )));
+        }
+    }
+
     let (mut person, created) = resolve_or_new_person(&lib, person_ref)?;
     if let Some(edit) = &mut tx.review_edit {
         edit.person(&lib, &person.id)?;
@@ -1500,23 +1565,44 @@ pub fn name_speaker(
                 print.source.ranges = vec![[s.start, s.end]];
             }
             print.source.set_speaker(&meeting, speaker_id);
+            print.id = print.source.id_for(
+                &pid,
+                embedder_model,
+                schema::VoiceprintOrigin::of_meeting(&meeting),
+            );
             prints.push(print);
         }
     } else if !conflicting_lines
-        && let Some(c) = speaker.centroid.as_ref()
-        && let Some(mut sample) = weak_sample(&meeting, speaker_id, &pid)?
+        && let Some(sample) = confirmation_centroid(&meeting, speaker_id, &pid)?
     {
-        sample.source.kind = VoiceprintKind::Confirmation;
-        sample.strength = Strength::Confirmed;
-        sample.id = schema::voiceprint_id(
-            &pid,
-            &c.model,
-            schema::VoiceprintOrigin::of_meeting(&meeting),
-            sample.source.start,
-            sample.source.end,
-            VoiceprintKind::Confirmation,
-        );
         prints.push(sample);
+    }
+
+    // A session can renew a removed turn even if the name and centroid
+    // stay the same. Undo must invalidate that particular learning request.
+    let can_sample = meeting
+        .recording
+        .as_ref()
+        .is_some_and(|r| r.state == RecordingState::Available)
+        && transcript_edits::has_eligible_turn(&meeting, speaker_id);
+    // A later transcript edit can build a centroid under this permission
+    // even though naming itself leaves the speaker's centroid untouched.
+    if speaker.centroid.is_none()
+        && let Some(edit) = &mut tx.review_edit
+        && speaker_voice_is_forgotten(&lib, &meeting, speaker, embedder_model)?
+    {
+        edit.forgotten_before_naming
+            .insert((meeting.id.clone(), speaker_id));
+    }
+    let renewed = speaker.assignment == Assignment::Confirmed
+        && speaker.named_person() == Some(&pid)
+        && ((tx.review_edit.is_some() && can_sample && speaker.live_promotion.is_none())
+            || ((!prints.is_empty() || can_sample)
+                && speaker_voice_is_forgotten(&lib, &meeting, speaker, embedder_model)?));
+    if renewed {
+        meeting
+            .speaker_forget_revisions
+            .insert(speaker_id, format!("{:032x}", rand::random::<u128>()));
     }
 
     let s = meeting
@@ -1528,7 +1614,7 @@ pub fn name_speaker(
     s.score = None;
     s.suggestion = None;
     s.live_suggestion_lines = None;
-    s.live_promotion = None;
+    let replaces_promotion = s.live_promotion.take().is_some_and(|p| p.person_id == pid);
     s.live_speaker_override = true;
     s.identity_conflict = None;
     s.rejected_person_ids.retain(|r| *r != pid);
@@ -1561,7 +1647,7 @@ pub fn name_speaker(
 
     if !regroup.separated.is_empty() {
         meeting.set_generated_stale();
-        live_speaker::line_evidence_changed(tx, &mut meeting)?;
+        let _ = live_speaker::line_evidence_changed(tx, &mut meeting)?;
         vps = lib.load_voiceprints(&pid)?;
         validate_voiceprints_owner(&pid, &vps)?;
     }
@@ -1577,6 +1663,26 @@ pub fn name_speaker(
 
     // Promote only samples attributable to the speaker being confirmed.
     let before = vps.clone();
+    if conflicting_lines {
+        // The worker skips an entire clean turn when any of its lines
+        // belongs to someone else. Keep that boundary after the job ends.
+        let excluded = speaker_runs(&meeting, speaker_id, true)
+            .into_iter()
+            .filter(|&(a, b)| !evidence.allows_sample(speaker_id, &pid, a, b));
+        let speaker = meeting
+            .speaker(speaker_id)
+            .ok_or_else(|| speaker_not_found(meeting_id, speaker_id))?;
+        vps.exclude_speaker_turns(&meeting, &speaker.track, excluded);
+    }
+    // Like Redo, replace the recording-time evidence even when the name
+    // stays the same. Undo can then restore exactly those original samples.
+    if replaces_promotion {
+        for model in live_speaker::withdraw_promotion_samples(&mut vps, &meeting, speaker_id) {
+            if model != embedder_model {
+                learning::request_for_publication(tx, &model, &revision)?;
+            }
+        }
+    }
     let mut promoted = 0;
     let auto_id = unique_weak_sample_id(&meeting, speaker_id, &pid)?;
     for e in &mut vps.embeddings {
@@ -1590,7 +1696,44 @@ pub fn name_speaker(
             promoted += 1;
         }
     }
+    // A repeat keeps the speaker's existing confirmations. Adding a
+    // combined fallback alongside them would let Redo restore audio
+    // removed in People under the individual turns' different keys.
+    let existing = samples.is_empty()
+        && prints.first().is_some_and(|fallback| {
+            before.embeddings.iter().any(|p| {
+                p.model == fallback.model
+                    && p.source.kind == VoiceprintKind::Confirmation
+                    && p.strength == Strength::Confirmed
+                    && sample_of_speaker(p, &meeting, speaker_id, None)
+            })
+        });
+    // Direct naming supplies the actual turns. A temporary centroid may
+    // renew its own removal only. Let extraction check the other turns.
+    prints.retain(|p| {
+        existing
+            || vps.renew_confirmation(p, |key, _| {
+                !samples.is_empty() || p.confirmation_key().as_deref() == Some(key)
+            })
+    });
+    // A model switch can replace the centroid before Undo. Remember the
+    // exact fallback provided to this edit, including an unchanged repeat.
+    if samples.is_empty()
+        && let Some(fallback) = prints.first()
+        && let Some(edit) = &mut tx.review_edit
+        && before
+            .embeddings
+            .iter()
+            .find(|p| p.id == fallback.id)
+            .is_none_or(|p| p.source == fallback.source && p.vector_b64 == fallback.vector_b64)
+    {
+        edit.fallbacks
+            .insert((meeting.id.clone(), speaker_id), fallback.id.clone());
+    }
     let voiceprint_added = !prints.is_empty();
+    if existing {
+        prints.clear();
+    }
     let models: BTreeSet<String> = vps
         .embeddings
         .iter()
@@ -1630,6 +1773,7 @@ pub fn name_speaker(
     index.upsert_meeting(tx, &meeting)?;
     let changed = created
         || review_cleared
+        || renewed
         || voiceprints_changed
         || meeting.speakers != before_speakers
         || !regroup.separated.is_empty();
@@ -1845,7 +1989,7 @@ pub fn reject_suggestion(
     }
     let retention = if changed {
         if !separated.is_empty() {
-            live_speaker::line_evidence_changed(tx, &mut meeting)?;
+            let _ = live_speaker::line_evidence_changed(tx, &mut meeting)?;
         }
         let revision = TranscriptRevision::capture(&meeting)?;
         learning::request_for_publication(tx, model, &revision)?;
@@ -4307,6 +4451,20 @@ fn forget_records(
     let mut kept_templates = Vec::new();
     for mut meeting in meetings {
         let before = meeting.clone();
+        // A refresh or Undo can predate the name itself. Invalidate those
+        // snapshots before stripping either a live or an ordinary assignment.
+        for speaker in &meeting.speakers {
+            if speaker.person_id.as_ref() == Some(id)
+                || speaker
+                    .live_promotion
+                    .as_ref()
+                    .is_some_and(|p| p.person_id == *id)
+            {
+                meeting
+                    .speaker_forget_revisions
+                    .insert(speaker.id, format!("{:032x}", rand::random::<u128>()));
+            }
+        }
         live_speaker::forget_live_promotion(&mut meeting, id);
         for s in &mut meeting.speakers {
             if s.person_id.as_ref() == Some(id) {
@@ -4999,6 +5157,7 @@ fn new_voiceprint(
             end,
             ranges: Vec::new(),
             speaker_id: None,
+            speaker_track: None,
             speaker_namespace: String::new(),
             line: None,
         },
@@ -5172,6 +5331,16 @@ pub fn migrate_sample_speakers(
     meeting.speaker_namespace = if published.iter().all(|&s| new_speaker(s) == Some(s)) {
         old.clone()
     } else {
+        // A forget belongs to the old voice, not to the next occupant of
+        // its number. The new namespace invalidates all older job snapshots.
+        let revisions = std::mem::take(&mut meeting.speaker_forget_revisions);
+        for (id, revision) in revisions {
+            if published.contains(&id)
+                && let Some(next) = new_speaker(id)
+            {
+                meeting.speaker_forget_revisions.insert(next, revision);
+            }
+        }
         successor_namespace(&old, published, &new_speaker)
     };
     let meeting = &*meeting;
@@ -5271,7 +5440,13 @@ fn sample_of_speaker(
     speaker: SpeakerId,
     auto_id: Option<&String>,
 ) -> bool {
-    if e.source.line.is_some() || e.source.meeting_id.as_ref() != Some(&meeting.id) {
+    if e.source.line.is_some()
+        || e.source.meeting_id.as_ref() != Some(&meeting.id)
+        || e.source
+            .speaker_track
+            .as_ref()
+            .is_some_and(|track| meeting.speaker(speaker).is_some_and(|s| &s.track != track))
+    {
         return false;
     }
     if let Some(recorded) = e.source.speaker_id
@@ -5300,7 +5475,7 @@ fn legacy_ranges_of_speaker(
     meeting: &Meeting,
     speaker: SpeakerId,
 ) -> bool {
-    let runs = speaker_runs(meeting, speaker);
+    let runs = speaker_runs(meeting, speaker, false);
     let overlap = |a: f64, b: f64, start: f64, end: f64| b.min(end) - a.max(start);
     let mut ranges = source
         .audio_ranges()
@@ -5312,15 +5487,63 @@ fn legacy_ranges_of_speaker(
                 overlap(a - LEGACY_RANGE_EPS_S, b + LEGACY_RANGE_EPS_S, start, end) > 0.0
             }) && !meeting.segments.iter().any(|s| {
                 s.speaker.is_some_and(|other| other != speaker)
+                    && source.speaker_track.as_ref().is_none_or(|t| t == &s.track)
                     && overlap(s.start, s.end, start, end) > LEGACY_RANGE_EPS_S
             })
         })
 }
 
+/// Caption and activity samples aligned on a folded group can include
+/// members' turns. Only its kept speaker can claim those ranges.
+fn sample_speakers(
+    meeting: &Meeting,
+    speaker: SpeakerId,
+    kind: VoiceprintKind,
+) -> impl Iterator<Item = SpeakerId> {
+    let group = group_of(meeting, speaker).filter(|g| {
+        g.kept == speaker && matches!(kind, VoiceprintKind::Captions | VoiceprintKind::UiActivity)
+    });
+    std::iter::once(speaker).chain(group.into_iter().flat_map(|g| g.members.iter().copied()))
+}
+
+/// A reader sample can cover a folded group. A speaker must still own
+/// every contributing range, including the parts outside recognized words.
+fn sample_matches_speech(meeting: &Meeting, sp: &Speaker, print: &Voiceprint) -> bool {
+    // A legacy centroid can have neither segments nor time bounds.
+    // Require the original centroid itself when we cannot verify ranges.
+    if print.source.ranges.is_empty() && print.source.start >= print.source.end {
+        return sp
+            .centroid
+            .as_ref()
+            .is_some_and(|c| c.model == print.model && c.vector_b64 == print.vector_b64);
+    }
+    // A confirmed centroid can include clean diarization intervals that
+    // extend beyond the words in the transcript.
+    let mut runs = Vec::new();
+    for id in sample_speakers(meeting, sp.id, print.source.kind) {
+        let Some(member) = meeting.speaker(id) else {
+            continue;
+        };
+        runs.extend(speaker_runs(meeting, id, false));
+        runs.extend(member.clean_speech.iter().map(|&[a, b]| (a, b)));
+    }
+    print
+        .source
+        .audio_ranges()
+        .all(|[start, end]| sample_in_runs(&runs, start, end))
+}
+
+fn sample_in_runs(runs: &[(f64, f64)], start: f32, end: f32) -> bool {
+    let rounding = crate::live_identity::ROUNDING_S;
+    runs.iter().any(|&(from, to)| {
+        f64::from(start.next_up()) >= from - rounding && f64::from(end.next_down()) <= to + rounding
+    })
+}
+
 /// `speaker`'s runs of consecutive segments on each track (time-ordered;
 /// another speaker's or an unassigned segment ends a run), as confirmation
 /// samples are cut.
-fn speaker_runs(meeting: &Meeting, speaker: SpeakerId) -> Vec<(f64, f64)> {
+fn speaker_runs(meeting: &Meeting, speaker: SpeakerId, clean_only: bool) -> Vec<(f64, f64)> {
     let mut segs: Vec<&Segment> = meeting.segments.iter().collect();
     segs.sort_by(|a, b| {
         a.track
@@ -5332,7 +5555,7 @@ fn speaker_runs(meeting: &Meeting, speaker: SpeakerId) -> Vec<(f64, f64)> {
     let mut open = false;
     let mut track: Option<&str> = None;
     for s in segs {
-        let mine = s.speaker == Some(speaker);
+        let mine = s.speaker == Some(speaker) && (!clean_only || s.speech_overlap.is_empty());
         let same_track = track == Some(s.track.as_str());
         match runs.last_mut() {
             Some(last) if mine && open && same_track => last.1 = last.1.max(s.end),

@@ -85,6 +85,7 @@ fn add_enrollment_sample(
         end: 10.0,
         ranges: vec![[0.0, 10.0]],
         speaker_id: None,
+        speaker_track: None,
         speaker_namespace: String::new(),
         line: None,
     };

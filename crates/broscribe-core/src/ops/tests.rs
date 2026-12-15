@@ -565,18 +565,18 @@ fn unconfirm_speaker_clears_confirmation_drops_samples_reresolves_and_replays() 
             })
             .collect();
         let m_ref = lib.load_meeting(&mid(MA))?;
-        for s in [sid(1), sid(2)] {
+        for turn in &m_ref.segments {
             let mut vp = new_voiceprint(
                 &ana,
                 MODEL,
                 &m_ref,
                 &basis(1),
-                f64::from(s.number()),
-                f64::from(s.number()) + 2.0,
+                turn.start,
+                turn.end,
                 VoiceprintKind::Confirmation,
                 Strength::Confirmed,
             );
-            vp.source.set_speaker(&m_ref, s);
+            vp.source.set_speaker(&m_ref, turn.speaker.unwrap());
             ana_prints.push(vp);
         }
         tx.upsert_voiceprints(&ana, ana_prints)?;
@@ -913,6 +913,7 @@ fn sample_outliers_catch_bad_enrollment_and_corrupted_clip_and_remove_with_undo(
             end: 5.0,
             ranges: Vec::new(),
             speaker_id: None,
+            speaker_track: None,
             speaker_namespace: String::new(),
             line: None,
         },
@@ -2215,7 +2216,8 @@ fn caption_only_people_surface_in_review_even_when_speaker_is_confirmed() {
 
 #[test]
 fn benchmark_pool_excludes_all_samples_from_held_out_meeting() {
-    let m = meeting(MA, 10, Vec::new());
+    let mut m = meeting(MA, 10, vec![spk(1, None)]);
+    m.segments[0].end = 10.0;
     let (_tmp, lib) = setup(
         vec![(Person::new(pid(ANA), "Ana Example"), vec![basis(1)])],
         vec![m.clone()],
@@ -3118,7 +3120,8 @@ fn correction_attributes_stale_and_legacy_speaker_ids_by_ranges() {
 
 #[test]
 fn remapping_moves_every_persons_meeting_samples_and_clears_unmapped_speakers() {
-    let m = interleaved();
+    let mut m = interleaved();
+    m.speaker_forget_revisions.insert(sid(1), "reset".into());
     let other = meeting(MB, 11, vec![spk(1, Some(basis(0)))]);
     let (_tmp, lib) = setup(
         vec![
@@ -3187,6 +3190,10 @@ fn remapping_moves_every_persons_meeting_samples_and_clears_unmapped_speakers() 
         })
         .unwrap();
     assert_eq!(changed, 4);
+    assert_eq!(
+        migrated.speaker_forget_revisions,
+        BTreeMap::from([(sid(2), "reset".into())])
+    );
     assert!(!migrated.speaker_namespace.is_empty());
     let migrated_namespace = migrated.speaker_namespace.clone();
     // Publication did not happen. Retrying from the still-published meeting
@@ -3206,6 +3213,10 @@ fn remapping_moves_every_persons_meeting_samples_and_clears_unmapped_speakers() 
         .unwrap();
     assert_eq!(changed_again, 0);
     assert_eq!(retry.speaker_namespace, migrated_namespace);
+    assert_eq!(
+        retry.speaker_forget_revisions,
+        migrated.speaker_forget_revisions
+    );
     for person in [ANA, BIA] {
         for vp in lib.load_voiceprints(&pid(person)).unwrap().embeddings {
             if vp.source.meeting_id.as_ref() == Some(&m.id)
@@ -4057,11 +4068,12 @@ fn a_line_only_correction_requests_no_reevaluation() {
 fn likely_and_resolution_follow_the_confirmed_evidence_gate() {
     let s = spk(1, Some(basis(0)));
     let m = meeting(MA, 10, vec![s.clone()]);
+    let mut other = meeting(MB, 11, vec![spk(1, None)]);
+    other.segments[0].end = 5.0;
     let (_tmp, lib) = setup(
         vec![(Person::new(pid(ANA), "Ana Example"), Vec::new())],
-        Vec::new(),
+        vec![other.clone()],
     );
-    let other = meeting(MB, 11, Vec::new());
     let weak: Vec<Voiceprint> = [0.0, 3.0]
         .into_iter()
         .map(|start| {
@@ -4299,6 +4311,7 @@ fn remove_voice_sample_rejects_embedded_person_id_mismatch_without_touching_file
             end: 3.0,
             ranges: Vec::new(),
             speaker_id: None,
+            speaker_track: None,
             speaker_namespace: String::new(),
             line: None,
         },
@@ -4353,6 +4366,7 @@ fn sample_outlier_keep_reopen_undo_and_auto_reopen_on_closer_person() {
             end: 3.0,
             ranges: Vec::new(),
             speaker_id: None,
+            speaker_track: None,
             speaker_namespace: String::new(),
             line: None,
         },
@@ -4539,6 +4553,7 @@ fn closer_person_strong_trigger_ignores_single_recording_shadow_candidate() {
             end: 3.0,
             ranges: Vec::new(),
             speaker_id: None,
+            speaker_track: None,
             speaker_namespace: String::new(),
             line: None,
         },
@@ -4798,6 +4813,7 @@ fn closer_person_threshold_boundaries_uncalibrated_and_calibrated() {
                 end: 3.0,
                 ranges: Vec::new(),
                 speaker_id: None,
+                speaker_track: None,
                 speaker_namespace: String::new(),
                 line: None,
             },
@@ -4992,6 +5008,7 @@ fn remove_voice_sample_learning_reports_removed_samples_model() {
             end: 3.0,
             ranges: Vec::new(),
             speaker_id: None,
+            speaker_track: None,
             speaker_namespace: String::new(),
             line: None,
         },
@@ -5148,6 +5165,7 @@ fn unconfirm_refuses_mismatched_candidate_owner_leaving_three_profiles_and_meeti
             end: 4.0,
             ranges: Vec::new(),
             speaker_id: None,
+            speaker_track: None,
             speaker_namespace: String::new(),
             line: None,
         },
@@ -5167,6 +5185,7 @@ fn unconfirm_refuses_mismatched_candidate_owner_leaving_three_profiles_and_meeti
     let tampered_bia = Voiceprints {
         schema_version: schema::VOICEPRINTS_SCHEMA_VERSION,
         person_id: cai.clone(),
+        removed_confirmations: Default::default(),
         embeddings: vec![Voiceprint {
             id: "vp-bia-tampered".into(),
             model: MODEL.into(),
@@ -5180,6 +5199,7 @@ fn unconfirm_refuses_mismatched_candidate_owner_leaving_three_profiles_and_meeti
                 end: 4.0,
                 ranges: Vec::new(),
                 speaker_id: None,
+                speaker_track: None,
                 speaker_namespace: String::new(),
                 line: None,
             },
@@ -5272,6 +5292,7 @@ fn load_person_samples_skips_mismatched_owner_and_still_ranks_other_people() {
             end: 4.0,
             ranges: Vec::new(),
             speaker_id: None,
+            speaker_track: None,
             speaker_namespace: String::new(),
             line: None,
         },
@@ -5292,6 +5313,7 @@ fn load_person_samples_skips_mismatched_owner_and_still_ranks_other_people() {
     let tampered_bia = Voiceprints {
         schema_version: schema::VOICEPRINTS_SCHEMA_VERSION,
         person_id: cai.clone(),
+        removed_confirmations: Default::default(),
         embeddings: vec![Voiceprint {
             id: "vp-bia-tampered".into(),
             model: MODEL.into(),
@@ -5305,6 +5327,7 @@ fn load_person_samples_skips_mismatched_owner_and_still_ranks_other_people() {
                 end: 4.0,
                 ranges: Vec::new(),
                 speaker_id: None,
+                speaker_track: None,
                 speaker_namespace: String::new(),
                 line: None,
             },
@@ -5790,6 +5813,7 @@ fn closer_thresholds_preserve_disabled_above_one_and_zero_margin() {
                 end: 4.0,
                 ranges: Vec::new(),
                 speaker_id: None,
+                speaker_track: None,
                 speaker_namespace: String::new(),
                 line: None,
             },
@@ -5992,6 +6016,7 @@ fn kept_check_stays_kept_when_closer_person_disappears_and_reopens_on_different_
                     end: 4.0,
                     ranges: Vec::new(),
                     speaker_id: None,
+                    speaker_track: None,
                     speaker_namespace: String::new(),
                     line: None,
                 },
@@ -6043,6 +6068,7 @@ fn kept_key_parsing_handles_model_ids_containing_slashes() {
             end: 4.0,
             ranges: Vec::new(),
             speaker_id: None,
+            speaker_track: None,
             speaker_namespace: String::new(),
             line: None,
         },
@@ -6345,6 +6371,7 @@ fn unconfirm_exact_fenced_retry_succeeds_with_separated_members_and_refuses_stal
             end: 4.0,
             ranges: Vec::new(),
             speaker_id: Some(sid(2)),
+            speaker_track: None,
             speaker_namespace: loaded.speaker_namespace.clone(),
             line: None,
         },
@@ -6859,6 +6886,7 @@ fn unconfirm_auto_drain_queues_vector_refresh_for_separated_members_and_isolates
             end: 4.0,
             ranges: Vec::new(),
             speaker_id: Some(sid(2)),
+            speaker_track: None,
             speaker_namespace: loaded_a.speaker_namespace.clone(),
             line: None,
         },
@@ -7041,6 +7069,7 @@ fn remove_voice_sample_recovers_and_captures_undo_after_failure_between_writes()
             end: 4.0,
             ranges: Vec::new(),
             speaker_id: None,
+            speaker_track: None,
             speaker_namespace: String::new(),
             line: None,
         },
@@ -7249,6 +7278,7 @@ fn remove_voice_sample_survives_post_rename_dir_sync_failure_with_undo() {
             end: 4.0,
             ranges: Vec::new(),
             speaker_id: None,
+            speaker_track: None,
             speaker_namespace: String::new(),
             line: None,
         },

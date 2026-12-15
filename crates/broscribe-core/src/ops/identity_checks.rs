@@ -271,12 +271,16 @@ pub(super) fn write_kept(tx: &WriteTx<'_>, person: &PersonId, kept: &Kept) -> Re
     if kept.is_empty() {
         forget_identity_checks(tx, person)
     } else {
-        fsutil::write_json_atomic(&kept_path(tx.library(), person), kept)
+        let path = kept_path(tx.library(), person);
+        let bytes = fsutil::json_bytes(&path, kept)?;
+        tx.before_merge_write(person, KEPT_FILE, Some(&bytes))?;
+        fsutil::write_atomic(&path, &bytes)
     }
 }
 
 pub(super) fn forget_identity_checks(tx: &WriteTx<'_>, person: &PersonId) -> Result<()> {
     let path = kept_path(tx.library(), person);
+    tx.before_merge_write(person, KEPT_FILE, None)?;
     match fs::remove_file(&path) {
         Ok(()) => fsutil::sync_dir(&tx.library().person_dir(person)),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
@@ -347,6 +351,17 @@ pub(super) fn rename_sample_kept_checks(
     let Some(mut kept) = read_kept_or_warn(&lib, person) else {
         return Ok(false);
     };
+    if !rename_kept_keys(&mut kept, renames) {
+        return Ok(false);
+    }
+    if let Some(edit) = &mut tx.review_edit {
+        edit.person(&lib, person)?;
+    }
+    write_kept(tx, person, &kept)?;
+    Ok(true)
+}
+
+pub(super) fn rename_kept_keys(kept: &mut Kept, renames: &[(String, String)]) -> bool {
     let mut updated = Vec::new();
     for (old_id, new_id) in renames {
         if old_id == new_id {
@@ -367,16 +382,10 @@ pub(super) fn rename_sample_kept_checks(
         }
     }
     if updated.is_empty() {
-        return Ok(false);
+        return false;
     }
-    for (k, v) in updated {
-        kept.insert(k, v);
-    }
-    if let Some(edit) = &mut tx.review_edit {
-        edit.person(&lib, person)?;
-    }
-    write_kept(tx, person, &kept)?;
-    Ok(true)
+    kept.extend(updated);
+    true
 }
 
 fn parse_sample_key(key: &str) -> Option<(&str, &str)> {
@@ -1250,6 +1259,7 @@ fn occurrence_sample(meeting: &Meeting, speaker: &Speaker) -> Option<VoiceprintS
                 end: clip.end,
                 ranges: Vec::new(),
                 speaker_id: Some(speaker.id),
+                speaker_track: None,
                 speaker_namespace: meeting.speaker_namespace.clone(),
                 line: None,
             })
@@ -2197,7 +2207,26 @@ pub fn remove_voice_sample(
 ) -> Result<RemoveSampleOutcome> {
     let lib = tx.library().clone();
     let (mut vps, pos) = preflight_remove_voice_sample(&lib, person_id, sample_id)?;
-    let removed = vps.embeddings.remove(pos);
+    let mut removed = vps.embeddings.remove(pos);
+    // Older confirmations lack track provenance. Use the original speaker
+    // only in its own namespace, or a recording's sole track. Otherwise
+    // leave the removal unscoped so no automatic refresh can bypass it.
+    let source = &mut removed.source;
+    if source.speaker_track.is_none()
+        && source.line.is_none()
+        && let Some(id) = &source.meeting_id
+        && let Ok(meeting) = lib.load_meeting(id)
+    {
+        source.speaker_track = match meeting.tracks.as_slice() {
+            [track] => Some(track.id.clone()),
+            _ if source.speaker_namespace == meeting.speaker_namespace => source
+                .speaker_id
+                .and_then(|id| meeting.speaker(id))
+                .map(|s| s.track.clone()),
+            _ => None,
+        };
+    }
+    vps.mark_removed(&removed);
     let sample_ids = BTreeSet::from([removed.id.clone()]);
     let updated_kept = read_kept_or_warn(&lib, person_id).and_then(|kept| {
         let mut next = kept.clone();

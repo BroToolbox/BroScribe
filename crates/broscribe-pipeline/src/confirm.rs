@@ -14,7 +14,7 @@ use broscribe_models::SpeakerEmbedder;
 use broscribe_platform::DecoderChain;
 use serde::Serialize;
 
-use crate::analyze::{MIN_CLEAN_S, embed_ranges, stored_clean_turns};
+use crate::analyze::{MIN_CLEAN_S, embed_ranges, segment_runs, speaker_ranges};
 use crate::audio::{TARGET_RATE, TrackSource, decode_16k, slice_s};
 use crate::ranges::Range;
 
@@ -335,45 +335,97 @@ pub fn confirmation_samples(
     meeting: &MeetingId,
     speaker: SpeakerId,
 ) -> Result<Vec<ConfirmationSample>> {
-    confirmation_samples_for(lib, decoders, embedder, meeting, speaker, None)
+    let meeting = lib.load_meeting(meeting)?;
+    confirmation_samples_in(lib, decoders, embedder, &meeting, speaker, None, &[])
 }
 
-pub(crate) fn confirmation_samples_for(
+fn eligible_turns(
+    meeting: &Meeting,
+    speaker: SpeakerId,
+    excluded: &[Range],
+    allowed: impl Fn(f64, f64) -> bool,
+) -> Vec<Range> {
+    let mut turns = speaker_ranges(&segment_runs(meeting), speaker);
+    if !excluded.is_empty() {
+        turns = crate::ranges::subtract(&turns, excluded);
+    }
+    // Subtraction can split a turn. Ineligible fragments must not
+    // displace shorter clean speech from the extraction budget.
+    turns.retain(|&(a, b)| allowed(a, b));
+    crate::ranges::longest(turns, MIN_CLEAN_S, crate::analyze::MAX_CLEAN_TURNS)
+}
+
+pub(crate) fn confirmation_turns(
+    meeting: &Meeting,
+    speaker: SpeakerId,
+    person: Option<&PersonId>,
+    excluded: &[Range],
+) -> Vec<Range> {
+    let owner = person.map(|p| (p, broscribe_core::ops::UserSpeakerEvidence::of(meeting)));
+    eligible_turns(meeting, speaker, excluded, |a, b| {
+        owner
+            .as_ref()
+            .is_none_or(|(p, evidence)| evidence.allows_sample(speaker, p, a, b))
+    })
+}
+
+pub(crate) fn speaker_centroid_turns(
+    lib: &Library,
+    meeting: &Meeting,
+    speaker: SpeakerId,
+) -> Result<Vec<Range>> {
+    if let Some(person) = meeting.speaker(speaker).and_then(|s| s.named_person()) {
+        let excluded = lib
+            .load_voiceprints(person)?
+            .removed_speaker_ranges(meeting, speaker);
+        return Ok(confirmation_turns(
+            meeting,
+            speaker,
+            Some(person),
+            &excluded,
+        ));
+    }
+    let evidence = broscribe_core::ops::UserSpeakerEvidence::of(meeting);
+    let named = evidence.raw_lines(speaker);
+    Ok(eligible_turns(meeting, speaker, &[], |a, b| {
+        named.iter().all(|line| b <= line.start || a >= line.end)
+    }))
+}
+
+pub(crate) fn confirmation_samples_in(
     lib: &Library,
     decoders: &DecoderChain,
     embedder: &dyn SpeakerEmbedder,
-    meeting: &MeetingId,
+    meeting: &Meeting,
     speaker: SpeakerId,
     person: Option<&PersonId>,
+    excluded: &[Range],
 ) -> Result<Vec<ConfirmationSample>> {
-    let m = lib.load_meeting(meeting)?;
-    if m.speaker(speaker).is_none() {
+    if meeting.speaker(speaker).is_none() {
         return Err(broscribe_core::Error::NotFound(format!(
-            "speaker {speaker} in meeting {meeting}"
+            "speaker {speaker} in meeting {}",
+            meeting.id
         )));
     }
-    let speaker = broscribe_core::ops::effective_speaker(&m, speaker);
-    let mut turns = stored_clean_turns(&m, speaker);
-    if let Some(person) = person {
-        let evidence = broscribe_core::ops::UserSpeakerEvidence::of(&m);
-        turns.retain(|&(a, b)| evidence.allows_sample(speaker, person, a, b));
-    }
+    let speaker = broscribe_core::ops::effective_speaker(meeting, speaker);
+    let turns = confirmation_turns(meeting, speaker, person, excluded);
     if turns.is_empty() {
         return Ok(Vec::new());
     }
-    let Some(source) = crate::audio::meeting_tracks(&m).into_iter().find(|s| {
-        m.speaker(speaker)
+    let Some(source) = crate::audio::meeting_tracks(meeting).into_iter().find(|s| {
+        meeting
+            .speaker(speaker)
             .is_some_and(|speaker| speaker.track == s.track)
     }) else {
         return Ok(Vec::new());
     };
-    let Some(audio) = decode_confirmation_track(lib, decoders, &m, &source)? else {
+    let Some(audio) = decode_confirmation_track(lib, decoders, meeting, &source)? else {
         return Ok(Vec::new());
     };
     let mut samples = embed_confirmation_turns(&audio, embedder, &turns, source.offset_s)?;
     for sample in &mut samples {
         // `ops::name_speaker` refuses them if the meeting is reanalysed.
-        sample.namespace = Some(m.speaker_namespace.clone());
+        sample.namespace = Some(meeting.speaker_namespace.clone());
     }
     Ok(samples)
 }
@@ -450,6 +502,67 @@ mod tests {
     use broscribe_core::schema::RecordingState;
 
     #[test]
+    fn confirmation_turns_apply_the_budget_only_to_eligible_fragments() {
+        use broscribe_core::schema::{self, Segment, UtterancePerson};
+        let mut m = Meeting::new(
+            MeetingId::parse("m-000011").unwrap(),
+            schema::Source::Recording,
+            schema::now(),
+        );
+        let speaker = SpeakerId::new(1).unwrap();
+        let other = PersonId::parse("p-00000b").unwrap();
+        for i in 0..=crate::analyze::MAX_CLEAN_TURNS {
+            let start = i as f64 * 10.;
+            let corrected = i < crate::analyze::MAX_CLEAN_TURNS;
+            let end = start + if corrected { 7. } else { 2. };
+            let text = format!("Synthetic {i}");
+            if corrected {
+                m.utterance_people.push(UtterancePerson {
+                    track: "t0".into(),
+                    start,
+                    end,
+                    text_sha256: schema::sha256_hex(text.as_bytes()),
+                    person_id: other.clone(),
+                    at: schema::now(),
+                    live_decision: None,
+                });
+            }
+            for (voice, a, b) in [(Some(speaker), start, end), (None, end, end + 1.)] {
+                m.segments.push(Segment {
+                    id: m.segments.len() as u32,
+                    track: "t0".into(),
+                    speaker: voice,
+                    start: a,
+                    end: b,
+                    text: text.clone(),
+                    original_text: None,
+                    words: Vec::new(),
+                    speech_overlap: Vec::new(),
+                });
+            }
+        }
+        let person = PersonId::parse("p-00000a").unwrap();
+        let last = crate::analyze::MAX_CLEAN_TURNS as f64 * 10.;
+        m.speakers.push(schema::Speaker::new(speaker, "t0"));
+        let fx = Fixture::new();
+        assert_eq!(
+            speaker_centroid_turns(&fx.lib, &m, speaker).unwrap(),
+            [(last, last + 2.)]
+        );
+        let sp = m.speaker_mut(speaker).unwrap();
+        sp.assignment = schema::Assignment::Confirmed;
+        sp.person_id = Some(person.clone());
+        assert_eq!(
+            speaker_centroid_turns(&fx.lib, &m, speaker).unwrap(),
+            [(last, last + 2.)]
+        );
+        assert_eq!(
+            confirmation_turns(&m, speaker, Some(&person), &[(3., 4.)]),
+            [(last, last + 2.)]
+        );
+    }
+
+    #[test]
     fn confirmation_turns_round_after_applying_track_offset() {
         let audio = crate::testutil::conversation(&[(Some(0), 2.0)]);
         let offset = 4096.256;
@@ -460,6 +573,56 @@ mod tests {
         assert_eq!(samples.len(), 1);
         assert_eq!(samples[0].start, offset as f32);
         assert_eq!(samples[0].end, end as f32);
+    }
+
+    #[test]
+    fn naming_refuses_audio_moved_while_sampling() {
+        use broscribe_core::ops;
+        let fx = Fixture::new();
+        let file = fx.wav(
+            "turns.wav",
+            &[
+                (Some(0), 4.0),
+                (None, 1.0),
+                (Some(1), 4.0),
+                (None, 1.0),
+                (Some(0), 4.0),
+            ],
+        );
+        let mut models = models();
+        let id = import_file(&fx.env(), &mut models, &file, &ImportOptions::default())
+            .unwrap()
+            .meeting_id;
+        let model = models.embedder.model_id();
+        let before = fx.lib.load_meeting(&id).unwrap();
+        let speaker = before.segments[0].speaker.unwrap();
+        let fence = ops::SpeakerFence::of(&before);
+        let samples =
+            confirmation_samples(&fx.lib, &fx.chain, models.embedder.as_ref(), &id, speaker)
+                .unwrap();
+        assert!(
+            samples
+                .iter()
+                .any(|s| f64::from(s.start) < before.segments[0].end)
+        );
+
+        // A second client transfers the first turn before the naming write.
+        let spec = ops::plan_line_merge(&before, &[before.segments[0].id], ops::MergeKeep::Second)
+            .unwrap();
+        ops::with_index(&fx.lib, |tx, idx| {
+            ops::merge_transcript_lines(tx, idx, &id, &spec, model, &fx.config.live)
+        })
+        .unwrap();
+        let merged = fx.lib.load_meeting(&id).unwrap();
+        assert_eq!(merged.segments.last().unwrap().speaker, Some(speaker));
+        ops::check_speaker_fence(&merged, &fence).unwrap();
+        let err = ops::with_index(&fx.lib, |tx, idx| {
+            ops::name_speaker(tx, idx, &id, speaker, "Synthetic Bo", samples, model)
+        })
+        .unwrap_err();
+        assert_eq!(err.code(), "invalid_input");
+        assert_eq!(fx.lib.load_meeting(&id).unwrap(), merged);
+        assert!(fx.lib.list_people().unwrap().is_empty());
     }
 
     #[test]
