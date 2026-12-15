@@ -1008,15 +1008,18 @@ impl ProfileChange {
     // The worker can replace a People removal with a confirmed sample.
     // Undo restores the original decision with a fresh activation stamp.
     fn learned(&mut self, print: Voiceprint) {
-        if let Some(key) = print.confirmation_key()
-            && let Some(removal) = self.known_removals.get(&key)
-        {
-            self.removed_confirmations
-                .entry(key)
+        for (key, removal) in print.removals(&self.known_removals) {
+            let change = self
+                .removed_confirmations
+                .entry(key.clone())
                 .or_insert_with(|| Change {
                     before: Some(removal.decision.clone()),
-                    after: None,
+                    after: Some(removal.decision.clone()),
                 });
+            change.after = change
+                .after
+                .as_ref()
+                .and_then(|d| d.remaining_after(&print));
         }
         self.prints.insert(
             print.id.clone(),
@@ -1117,10 +1120,11 @@ impl ProfileChange {
             }
             let matches = Self::request_samples(request, meeting)?;
             for sample in &current.embeddings {
+                let mut removals = sample.removals(&self.known_removals).peekable();
                 if matches(sample)
-                    && let Some(key) = sample.confirmation_key()
-                    && let Some(removal) = self.known_removals.get(&key)
-                    && stamps.iter().any(|stamp| stamp == &removal.stamp)
+                    && removals.peek().is_some()
+                    && removals
+                        .all(|(_, removal)| stamps.iter().any(|stamp| stamp == &removal.stamp))
                 {
                     self.known_prints.insert(sample.id.clone(), sample.clone());
                     kept = true;

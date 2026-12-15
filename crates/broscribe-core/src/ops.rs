@@ -1671,31 +1671,26 @@ pub fn name_speaker(
             promoted += 1;
         }
     }
-    // A direct confirmation can replace a removed centroid when its
-    // extracted turns cover all the speech that supplied that centroid.
-    if !samples.is_empty()
-        && !vps.removed_confirmations.is_empty()
-        && let Some(c) = confirmation_centroid(&meeting, speaker_id, &pid)?
-        && c.model == embedder_model
-        && vps.removal_stamp(&c).is_some()
-    {
-        let turns = review::merged(
-            samples
-                .iter()
-                .map(|s| (f64::from(s.start), f64::from(s.end)))
-                .collect(),
-        );
-        if c.source
-            .audio_ranges()
-            .all(|[a, b]| sample_in_runs(&turns, a, b))
-        {
-            vps.renew_confirmation(&c);
-        }
-    }
-    for print in &prints {
-        vps.renew_confirmation(print);
-    }
-    prints.retain(|p| !vps.overlaps_other_removal(p));
+    // A repeat keeps the speaker's existing confirmations. Adding a
+    // combined fallback alongside them would let Redo restore audio
+    // removed in People under the individual turns' different keys.
+    let existing = samples.is_empty()
+        && prints.first().is_some_and(|fallback| {
+            before.embeddings.iter().any(|p| {
+                p.model == fallback.model
+                    && p.source.kind == VoiceprintKind::Confirmation
+                    && p.strength == Strength::Confirmed
+                    && sample_of_speaker(p, &meeting, speaker_id, None)
+            })
+        });
+    // Direct naming supplies the actual turns. A temporary centroid may
+    // renew its own removal only. Let extraction check the other turns.
+    prints.retain(|p| {
+        existing
+            || vps.renew_confirmation(p, |key, _| {
+                !samples.is_empty() || p.confirmation_key().as_deref() == Some(key)
+            })
+    });
     // A model switch can replace the centroid before Undo. Remember the
     // exact fallback provided to this edit, including an unchanged repeat.
     if samples.is_empty()
@@ -1711,18 +1706,7 @@ pub fn name_speaker(
             .insert((meeting.id.clone(), speaker_id), fallback.id.clone());
     }
     let voiceprint_added = !prints.is_empty();
-    // A repeat keeps the speaker's existing confirmations. Adding a
-    // combined fallback alongside them would let Redo restore audio
-    // removed in People under the individual turns' different keys.
-    if samples.is_empty()
-        && let Some(fallback) = prints.first()
-        && before.embeddings.iter().any(|p| {
-            p.model == fallback.model
-                && p.source.kind == VoiceprintKind::Confirmation
-                && p.strength == Strength::Confirmed
-                && sample_of_speaker(p, &meeting, speaker_id, None)
-        })
-    {
+    if existing {
         prints.clear();
     }
     let models: BTreeSet<String> = vps

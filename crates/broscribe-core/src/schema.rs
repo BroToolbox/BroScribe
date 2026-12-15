@@ -1484,8 +1484,21 @@ pub(crate) struct RemovalDecision {
     speech: Option<RemovedSpeech>,
 }
 
+impl RemovalDecision {
+    // Keep the decision ID and stamp for any still-removed speech. History
+    // uses this same subtraction when attributing delayed work to an edit.
+    pub(crate) fn remaining_after(&self, print: &Voiceprint) -> Option<Self> {
+        let mut speech = self.speech.clone()?;
+        speech.exclude(&print.speaker_audio()?);
+        (!speech.ranges_ms.is_empty()).then(|| Self {
+            id: self.id.clone(),
+            speech: Some(speech),
+        })
+    }
+}
+
 // A centroid and its extracted turns have different sample keys. Keep only
-// an opaque recording/model key and relative offsets for speaker removals.
+// an opaque recording key and relative offsets for speaker removals.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct RemovedSpeech {
     origin: String,
@@ -1493,15 +1506,25 @@ struct RemovedSpeech {
 }
 
 impl RemovedSpeech {
-    fn origin(model: &str, recording: VoiceprintOrigin<'_>) -> String {
+    fn origin(recording: VoiceprintOrigin<'_>) -> String {
         voiceprint_key(
             "speaker-removal",
-            model,
+            "",
             recording,
             0.0,
             0.0,
             VoiceprintKind::Confirmation,
         )
+    }
+
+    // Two centroids can have the same endpoints but cover different turns.
+    fn key(&self) -> String {
+        let mut digest = Sha256::new();
+        digest.update(self.origin.as_bytes());
+        for offset in self.ranges_ms.iter().flatten() {
+            digest.update(offset.to_le_bytes());
+        }
+        hex(&digest.finalize()[..8])
     }
 
     fn overlaps(&self, other: &Self) -> bool {
@@ -1585,71 +1608,56 @@ impl Voiceprints {
         if removals.is_empty() {
             return;
         }
-        let present: std::collections::HashSet<_> = self
-            .embeddings
-            .iter()
-            .filter_map(Voiceprint::removal_key)
-            .collect();
         let kept: Vec<_> = self
             .embeddings
             .iter()
-            .filter_map(|p| {
-                Some((
-                    p.speaker_audio()?,
-                    &p.model,
-                    VoiceprintOrigin::of_source(&p.source)?,
-                ))
-            })
+            .filter_map(Voiceprint::speaker_audio)
             .collect();
-        for (key, mut removal) in removals {
-            if let Some(speech) = &mut removal.decision.speech
-                && let Some((_, model, origin)) = kept.iter().find(|(k, _, _)| speech.overlaps(k))
-            {
-                for (other, _, _) in &kept {
+        for (mut key, mut removal) in removals {
+            if let Some(speech) = &mut removal.decision.speech {
+                for other in &kept {
                     speech.exclude(other);
                 }
-                // Key each remaining interval as an ordinary speaker turn
-                // so a later confirmation of just that turn can renew it.
-                let audio = std::mem::take(&mut speech.origin);
-                for [a, b] in std::mem::take(&mut speech.ranges_ms) {
-                    let key = voiceprint_key(
-                        "removal",
-                        model,
-                        *origin,
-                        a as f64 / 1000.,
-                        b as f64 / 1000.,
-                        VoiceprintKind::Confirmation,
-                    );
-                    let mut part = removal.clone();
-                    part.decision.speech = Some(RemovedSpeech {
-                        origin: audio.clone(),
-                        ranges_ms: vec![[a, b]],
-                    });
-                    self.removed_confirmations.entry(key).or_insert(part);
+                // A surviving decision may itself have been partly renewed.
+                for other in self
+                    .removed_confirmations
+                    .values()
+                    .filter_map(|r| r.decision.speech.as_ref())
+                {
+                    speech.exclude(other);
                 }
-            } else if !present.contains(&key) {
-                self.removed_confirmations.entry(key).or_insert(removal);
+                if speech.ranges_ms.is_empty() {
+                    continue;
+                }
+                key = speech.key();
+            } else if self
+                .embeddings
+                .iter()
+                .any(|p| p.removal_key().as_ref() == Some(&key))
+            {
+                continue;
             }
+            self.removed_confirmations.entry(key).or_insert(removal);
         }
     }
 
+    /// The activation stamp of an exact removal, e.g. a caption sample.
     pub fn removal_stamp(&self, sample: &Voiceprint) -> Option<&str> {
-        if self.removed_confirmations.is_empty() {
-            return None;
-        }
-        let key = sample.removal_key()?;
         self.removed_confirmations
-            .get(&key)
+            .get(&sample.removal_key()?)
             .map(|r| r.stamp.as_str())
     }
 
     pub fn explicitly_removed(&self, sample: &Voiceprint) -> bool {
-        self.removal_stamp(sample).is_some() || self.overlaps_other_removal(sample)
+        sample
+            .removals(&self.removed_confirmations)
+            .next()
+            .is_some()
     }
 
     /// Ranges to exclude when an automatic refresh combines adjacent turns.
-    pub fn removed_speaker_ranges(&self, meeting: &Meeting, model: &str) -> Vec<(f64, f64)> {
-        let origin = RemovedSpeech::origin(model, VoiceprintOrigin::of_meeting(meeting));
+    pub fn removed_speaker_ranges(&self, meeting: &Meeting) -> Vec<(f64, f64)> {
+        let origin = RemovedSpeech::origin(VoiceprintOrigin::of_meeting(meeting));
         self.removed_confirmations
             .values()
             .filter_map(|r| r.decision.speech.as_ref())
@@ -1659,31 +1667,31 @@ impl Voiceprints {
             .collect()
     }
 
-    /// Renewing one exact sample cannot authorize differently bounded speech.
-    pub fn overlaps_other_removal(&self, sample: &Voiceprint) -> bool {
-        if self.removed_confirmations.is_empty() {
-            return false;
+    /// A single new turn can span several removals. Check every grant
+    /// before changing any of them, then release only the supplied speech.
+    pub fn renew_confirmation(
+        &mut self,
+        sample: &Voiceprint,
+        authorized: impl Fn(&str, &str) -> bool,
+    ) -> bool {
+        let mut updates = Vec::new();
+        for (key, removal) in sample.removals(&self.removed_confirmations) {
+            if !authorized(key, &removal.stamp) {
+                return false;
+            }
+            updates.push((key.clone(), removal.decision.remaining_after(sample)));
         }
-        let Some(audio) = sample.speaker_audio() else {
-            return false;
-        };
-        let key = sample.confirmation_key();
-        self.removed_confirmations.iter().any(|(id, r)| {
-            Some(id) != key.as_ref()
-                && r.decision
-                    .speech
-                    .as_ref()
-                    .is_some_and(|s| s.overlaps(&audio))
-        })
-    }
-
-    /// A fresh confirmation renews only the audio it actually supplied.
-    pub fn renew_confirmation(&mut self, sample: &Voiceprint) {
-        if !self.removed_confirmations.is_empty()
-            && let Some(key) = sample.confirmation_key()
-        {
-            self.removed_confirmations.remove(&key);
+        for (key, remaining) in updates {
+            if let Some(decision) = remaining {
+                self.removed_confirmations
+                    .get_mut(&key)
+                    .expect("matched removal")
+                    .decision = decision;
+            } else {
+                self.removed_confirmations.remove(&key);
+            }
         }
+        true
     }
 
     /// Inserts each voiceprint, replacing one with the same ID.
@@ -1724,12 +1732,35 @@ impl Voiceprint {
         {
             return None;
         }
-        let origin = RemovedSpeech::origin(&self.model, VoiceprintOrigin::of_source(source)?);
+        let origin = RemovedSpeech::origin(VoiceprintOrigin::of_source(source)?);
         let ranges_ms = source
             .audio_ranges()
             .map(|range| range.map(|t| (f64::from(t) * 1000.0).round() as i64))
             .collect();
         Some(RemovedSpeech { origin, ranges_ms })
+    }
+
+    // A different model can split the same recording at different times.
+    // Speaker removals follow actual audio. Line and reader decisions match
+    // their own exact source independent of the model used to encode it.
+    pub(crate) fn removals<'a>(
+        &self,
+        decisions: &'a BTreeMap<String, ConfirmationRemoval>,
+    ) -> impl Iterator<Item = (&'a String, &'a ConfirmationRemoval)> {
+        let audio = (!decisions.is_empty())
+            .then(|| self.speaker_audio())
+            .flatten();
+        let key = if audio.is_none() && !decisions.is_empty() {
+            self.removal_key()
+        } else {
+            None
+        };
+        decisions
+            .iter()
+            .filter(move |(id, r)| match &r.decision.speech {
+                Some(speech) => audio.as_ref().is_some_and(|a| speech.overlaps(a)),
+                None => key.as_ref() == Some(*id),
+            })
     }
 
     /// Captions and speaker activity are independently removable even on
@@ -1738,7 +1769,7 @@ impl Voiceprint {
         match self.source.kind {
             VoiceprintKind::Captions | VoiceprintKind::UiActivity => Some(self.source.sample_key(
                 "removal",
-                &self.model,
+                "",
                 VoiceprintOrigin::of_source(&self.source)?,
             )),
             _ => self.confirmation_key(),
@@ -1757,12 +1788,15 @@ impl Voiceprint {
         }
         // A speaker turn keeps one removal decision when a recording-time
         // name becomes manual or vice versa. Line samples stay independent.
+        if let Some(audio) = self.speaker_audio() {
+            return Some(audio.key());
+        }
         let mut stable = source.clone();
         stable.kind = VoiceprintKind::Confirmation;
         if let Some(line) = &mut stable.line {
             line.text_sha256.clear();
         }
-        Some(stable.sample_key("removal", &self.model, VoiceprintOrigin::of_source(source)?))
+        Some(stable.sample_key("removal", "", VoiceprintOrigin::of_source(source)?))
     }
 
     pub fn vector(&self) -> Result<Vec<f32>> {

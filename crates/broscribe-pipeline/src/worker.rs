@@ -1887,7 +1887,7 @@ fn confirm_job(
     let excluded = if publication.preserve_existing_samples {
         env.lib
             .load_voiceprints(&inp.person_id)?
-            .removed_speaker_ranges(&meeting, &inp.model)
+            .removed_speaker_ranges(&meeting)
     } else {
         Vec::new()
     };
@@ -2554,15 +2554,10 @@ fn save_confirmed_samples(
         if slots == 0 {
             break;
         }
-        if vps.overlaps_other_removal(&p) {
+        if !vps.renew_confirmation(&p, |_, stamp| {
+            !publication.preserve_existing_samples && publication.removal_stamps.contains(stamp)
+        }) {
             continue;
-        }
-        if let Some(stamp) = vps.removal_stamp(&p) {
-            if publication.preserve_existing_samples || !publication.removal_stamps.contains(stamp)
-            {
-                continue;
-            }
-            vps.renew_confirmation(&p);
         }
         if replacing_centroid {
             replacements.push(p.id.clone());
@@ -7913,7 +7908,7 @@ mod follow_up_tests {
         drain();
         assert_eq!(prints().embeddings, right_only);
         assert_eq!(
-            prints().removed_speaker_ranges(&fx.lib.load_meeting(&id).unwrap(), model),
+            prints().removed_speaker_ranges(&fx.lib.load_meeting(&id).unwrap()),
             [(0., 3.)]
         );
     }
@@ -7953,6 +7948,113 @@ mod follow_up_tests {
             let _fresh = merge_profiles(&fx, &keep.id, &source);
             assert_eq!(prints(), removed);
         }
+    }
+
+    #[test]
+    fn merge_refresh_keeps_removed_speech_out_after_switching_models() {
+        use broscribe_core::ops;
+        let (mut fx, id, person) = two_sample_speaker(false);
+        let speaker = SpeakerId::new(1).unwrap();
+        let drain = |fx: &Fixture| super::tests::run(fx, &fx._tmp.path().join("cache"));
+        let _name = confirm_in_session(&fx, &id, speaker, &person);
+        drain(&fx);
+        let prints = || fx.lib.load_voiceprints(&person).unwrap().embeddings;
+        let first = prints().into_iter().find(|p| p.source.start == 0.).unwrap();
+        assert_eq!(first.source.end, 3.);
+        fx.lib
+            .write(|tx| ops::remove_voice_sample(tx, &person, &first.id))
+            .unwrap();
+        let model = "wespeaker-resnet34-lm";
+        fx.config.profile.speaker_embedding = model.into();
+        fx.config.save(fx._tmp.path()).unwrap();
+        let next = broscribe_models::fakes::ToneEmbedder::new(model, 16);
+        crate::reembed::reembed(&fx.lib, &fx.chain, &next).unwrap();
+        assert!(
+            prints()
+                .iter()
+                .any(|p| p.model == model && p.source.start == 6.)
+        );
+        ops::with_index(&fx.lib, |tx, idx| {
+            let spec = ops::plan_line_merge(&tx.load_meeting(&id)?, &[0], ops::MergeKeep::First)?;
+            ops::merge_transcript_lines(tx, idx, &id, &spec, model, &fx.config.live)
+        })
+        .unwrap();
+        drain(&fx);
+        assert!(prints().iter().all(|p| p.source.start >= 3.));
+        assert!(
+            prints()
+                .iter()
+                .any(|p| p.model == model && (p.source.start, p.source.end) == (3., 9.))
+        );
+        let mut renewal = confirm_in_session(&fx, &id, speaker, &person);
+        drain(&fx);
+        assert!(
+            prints()
+                .iter()
+                .any(|p| p.model == model && p.source.start == 0.)
+        );
+        renewal.replay(&fx.lib, false).unwrap();
+        drain(&fx);
+        assert!(prints().iter().all(|p| p.source.start >= 3.));
+    }
+
+    #[test]
+    fn confirming_after_split_renews_only_the_supplied_speech() {
+        use broscribe_core::ops;
+        let (fx, id, person) = two_sample_speaker(true);
+        let model = &fx.config.profile.speaker_embedding;
+        let speaker = SpeakerId::new(1).unwrap();
+        let drain = || super::tests::run(&fx, &fx._tmp.path().join("cache"));
+        let _name = confirm_in_session(&fx, &id, speaker, &person);
+        drain();
+        let prints = || fx.lib.load_voiceprints(&person).unwrap();
+        let whole = prints().embeddings.remove(0);
+        assert_eq!((whole.source.start, whole.source.end), (0., 9.));
+        ops::with_index(&fx.lib, |tx, idx| {
+            ops::remove_voice_sample(tx, &person, &whole.id)?;
+            let spec = ops::plan_line_split(
+                &tx.load_meeting(&id)?,
+                &[0, 1, 2],
+                3,
+                ops::SplitSpeakerTarget::NewSpeaker,
+            )?;
+            ops::split_transcript_line(tx, idx, &id, &spec, model)
+        })
+        .unwrap();
+        drain();
+        let check = |renewed: bool| {
+            let saved = prints();
+            assert_eq!(saved.embeddings.len(), usize::from(renewed));
+            if renewed {
+                let s = &saved.embeddings[0].source;
+                assert_eq!((s.start, s.end), (0., 3.));
+            }
+            assert_eq!(
+                saved.removed_speaker_ranges(&fx.lib.load_meeting(&id).unwrap()),
+                if renewed {
+                    vec![(3.5, 9.)]
+                } else {
+                    vec![(0., 3.), (3.5, 9.)]
+                }
+            );
+        };
+        check(false);
+        let mut edit = confirm_in_session(&fx, &id, speaker, &person);
+        drain();
+        check(true);
+        for redo in [false, true, false] {
+            edit.replay(&fx.lib, redo).unwrap();
+            drain();
+            check(redo);
+        }
+        let embedder = SixSecondModel.load_embedder(model).unwrap();
+        let samples =
+            confirmation_samples(&fx.lib, &fx.chain, embedder.as_ref(), &id, speaker).unwrap();
+        ops::with_index(&fx.lib, |tx, idx| {
+            ops::name_speaker(tx, idx, &id, speaker, person.as_str(), samples, model)
+        })
+        .unwrap();
+        check(true);
     }
 
     #[test]
