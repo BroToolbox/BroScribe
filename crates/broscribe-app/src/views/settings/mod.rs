@@ -2183,6 +2183,7 @@ impl SettingsView {
 
     pub(crate) fn needs_quit_guard(&self, cx: &App) -> bool {
         self.uninstall.applying()
+            || self.instructions_saving
             || matches!(
                 self.library_switch,
                 LibrarySwitch::Opening | LibrarySwitch::Cancelling
@@ -2386,6 +2387,15 @@ impl SettingsView {
         self.your_voice_focus.focus(window, cx);
         self.your_voice_pending = true;
         cx.notify();
+    }
+
+    pub(crate) fn has_pending_focus_target(&self) -> bool {
+        self.your_voice_pending || self.first_control_pending
+    }
+
+    #[cfg(test)]
+    pub(crate) fn your_voice_focus_for_test(&self) -> gpui::FocusHandle {
+        self.your_voice_focus.clone()
     }
 
     #[cfg(test)]

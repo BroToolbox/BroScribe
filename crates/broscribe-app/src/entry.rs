@@ -241,7 +241,9 @@ impl Shell {
     fn show(&mut self, route: Option<Route>, cx: &mut App) {
         ui::show_main_window(&mut self.window, &self.state, &self.deps, cx);
         self.sync_taskbar(cx);
-        if let Some(route) = route {
+        if let Some(route) = route
+            && !ui::settings_window::navigate_route(route.clone(), cx)
+        {
             self.state.update(cx, |state, cx| state.navigate(route, cx));
         }
     }
@@ -2593,5 +2595,96 @@ mod tests {
         ] {
             assert_eq!(restorable_section(transient), ui_state::Section::Today);
         }
+    }
+
+    #[gpui::test]
+    fn notification_show_leaves_settings_when_underlying_route_already_matches(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let shell = shell_fixture(
+            cx,
+            dir.path(),
+            Arc::new(Agent::default()),
+            FakeNotifier::default(),
+        );
+        let seed = cx.update(|cx| {
+            let mut slot = shell.borrow_mut();
+            let shell = slot.as_mut().unwrap();
+            crate::views::person_picker::fixtures::seed(shell.state.read(cx).library())
+        });
+
+        let main = cx.update(|cx| {
+            let mut slot = shell.borrow_mut();
+            let shell = slot.as_mut().unwrap();
+            shell.show(Some(Route::Meetings), cx);
+            shell.window.unwrap()
+        });
+        let visual = gpui::VisualTestContext::from_window(main.into(), cx);
+        visual.run_until_parked();
+        cx.update(|cx| {
+            let mut slot = shell.borrow_mut();
+            let shell = slot.as_mut().unwrap();
+            ui::settings_window::show(
+                &shell.state,
+                &shell.deps,
+                Some(crate::state::SettingsPage::General),
+                cx,
+            )
+            .unwrap();
+        });
+        visual.run_until_parked();
+
+        // Notification opening Meetings while already on Meetings behind Settings must leave Settings.
+        cx.update(|cx| {
+            assert!(ui::settings_window::host_settings_open_for_test(cx));
+            let mut slot = shell.borrow_mut();
+            let shell = slot.as_mut().unwrap();
+            shell.show(Some(Route::Meetings), cx);
+        });
+        visual.run_until_parked();
+        cx.update(|cx| {
+            assert!(!ui::settings_window::host_settings_open_for_test(cx));
+            assert_eq!(
+                shell.borrow().as_ref().unwrap().state.read(cx).route(),
+                &Route::Meetings
+            );
+        });
+
+        // Same when opening a seeded meeting while Settings sits over that same meeting route.
+        cx.update(|cx| {
+            let mut slot = shell.borrow_mut();
+            let shell = slot.as_mut().unwrap();
+            shell.show(Some(Route::meeting(seed.meeting.clone())), cx);
+        });
+        visual.run_until_parked();
+        cx.update(|cx| {
+            let mut slot = shell.borrow_mut();
+            let shell = slot.as_mut().unwrap();
+            ui::settings_window::show(
+                &shell.state,
+                &shell.deps,
+                Some(crate::state::SettingsPage::General),
+                cx,
+            )
+            .unwrap();
+        });
+        visual.run_until_parked();
+        cx.update(|cx| {
+            assert!(ui::settings_window::host_settings_open_for_test(cx));
+            shell
+                .borrow_mut()
+                .as_mut()
+                .unwrap()
+                .show(Some(Route::meeting(seed.meeting.clone())), cx);
+        });
+        visual.run_until_parked();
+        cx.update(|cx| {
+            assert!(!ui::settings_window::host_settings_open_for_test(cx));
+            assert_eq!(
+                shell.borrow().as_ref().unwrap().state.read(cx).route(),
+                &Route::meeting(seed.meeting.clone())
+            );
+        });
     }
 }

@@ -864,7 +864,6 @@ impl MainWindow {
         self.settings.clone()
     }
 
-    #[cfg(test)]
     pub(crate) fn is_settings_open(&self) -> bool {
         self.settings_open
     }
@@ -872,6 +871,27 @@ impl MainWindow {
     #[cfg(test)]
     pub(crate) fn settings_list_focus(&self) -> &gpui::FocusHandle {
         &self.settings_list_focus
+    }
+
+    #[cfg(test)]
+    pub(crate) fn history_for_test(&self) -> (Vec<Route>, Vec<Route>) {
+        (
+            self.back.iter().map(|entry| entry.route.clone()).collect(),
+            self.forward
+                .iter()
+                .map(|entry| entry.route.clone())
+                .collect(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn navigate_history_for_test(
+        &mut self,
+        forward: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.navigate_history(forward, window, cx);
     }
 
     #[cfg(test)]
@@ -1246,9 +1266,10 @@ impl MainWindow {
         let previous = self.last_route.clone();
         if self.settings_open
             && let Some(prev) = previous.clone()
-            && !self.leave_settings_then(PendingLeaveAction::Route(route.clone()), window, cx)
         {
-            self.state.update(cx, |state, cx| state.navigate(prev, cx));
+            if !self.leave_settings_then(PendingLeaveAction::Route(route.clone()), window, cx) {
+                self.state.update(cx, |state, cx| state.navigate(prev, cx));
+            }
             return;
         }
         let target = self
@@ -1440,7 +1461,9 @@ impl MainWindow {
 
     fn focus_on_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.settings_open {
-            if let Some(settings) = &self.settings {
+            if let Some(settings) = &self.settings
+                && !settings.read(cx).has_pending_focus_target()
+            {
                 settings.update(cx, |view, cx| view.focus_first_control(window, cx));
             }
             return;
@@ -4203,7 +4226,9 @@ fn open_main_window_with_focus(
             let view = view.downgrade();
             window.on_next_frame(move |window, cx| {
                 let _ = view.update(cx, |view, cx| {
-                    view.focus_on_open(window, cx);
+                    if !view.settings_open {
+                        view.focus_on_open(window, cx);
+                    }
                     view.sync_import_dialog(window, cx);
                 });
             });
@@ -4277,6 +4302,27 @@ fn main_window_options(cx: &App) -> WindowOptions {
     }
 }
 
+fn activate_existing(existing: WindowHandle<Root>, cx: &mut App) -> bool {
+    if gpui::AnyWindowHandle::from(existing)
+        .update(cx, |_, window, _| window.activate_window())
+        .is_ok()
+    {
+        return true;
+    }
+    if cx
+        .windows()
+        .into_iter()
+        .any(|live| live.window_id() == existing.window_id())
+    {
+        cx.defer(move |cx| {
+            let _ = gpui::AnyWindowHandle::from(existing)
+                .update(cx, |_, window, _| window.activate_window());
+        });
+        return true;
+    }
+    false
+}
+
 /// Brings the main window forward, reopening it if the user closed it. A
 /// deliberate open: an accessory launch gets its Dock icon first (SHL-15).
 pub fn show_main_window(
@@ -4288,31 +4334,12 @@ pub fn show_main_window(
     windows::activate_for_regular_window(cx);
     if window.is_none()
         && let Some(existing) = settings_window::live_main_window(cx)
+        && activate_existing(existing, cx)
     {
-        if gpui::AnyWindowHandle::from(existing)
-            .update(cx, |_, window, _| window.activate_window())
-            .is_ok()
-        {
-            *window = Some(existing);
-            return;
-        }
-        if cx
-            .windows()
-            .into_iter()
-            .any(|live| live.window_id() == existing.window_id())
-        {
-            cx.defer(move |cx| {
-                let _ = gpui::AnyWindowHandle::from(existing)
-                    .update(cx, |_, window, _| window.activate_window());
-            });
-            *window = Some(existing);
-            return;
-        }
+        *window = Some(existing);
+        return;
     }
-    let reused = window.as_ref().is_some_and(|w| {
-        w.update(cx, |_, window, _| window.activate_window())
-            .is_ok()
-    });
+    let reused = window.as_ref().is_some_and(|w| activate_existing(*w, cx));
     if !reused {
         match open_main_window(state, deps, cx) {
             Ok(handle) => *window = Some(handle),

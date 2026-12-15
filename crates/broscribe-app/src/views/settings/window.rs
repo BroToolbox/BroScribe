@@ -40,6 +40,11 @@ fn host_settings_entity(cx: &App) -> Option<Entity<SettingsView>> {
     main.read(cx).settings_entity()
 }
 
+#[cfg(test)]
+pub(crate) fn host_settings_open_for_test(cx: &App) -> bool {
+    live_host(cx).is_some_and(|(_, main)| main.read(cx).is_settings_open())
+}
+
 pub(crate) fn finish_leave_settings(window: &mut Window, cx: &mut App) {
     let Some((_, main)) = live_host(cx) else {
         return;
@@ -65,6 +70,37 @@ pub(crate) fn leave_to_route(route: Route, window: &mut Window, cx: &mut App) ->
     true
 }
 
+pub(crate) fn navigate_route(route: Route, cx: &mut App) -> bool {
+    let Some((handle, main)) = live_host(cx) else {
+        return false;
+    };
+    if !main.read(cx).is_settings_open() {
+        return false;
+    }
+    let attempt = move |cx: &mut App, route: Route| {
+        AnyWindowHandle::from(handle).update(cx, |_, window, cx| {
+            main.update(cx, |main, cx| {
+                main.leave_settings_then(PendingLeaveAction::Route(route), window, cx);
+            });
+            window.activate_window();
+        })
+    };
+    if attempt(cx, route.clone()).is_ok() {
+        return true;
+    }
+    if cx
+        .windows()
+        .into_iter()
+        .any(|live| live.window_id() == handle.window_id())
+    {
+        cx.defer(move |cx| {
+            let _ = attempt(cx, route);
+        });
+        return true;
+    }
+    false
+}
+
 pub(crate) fn has_unsaved_edits(cx: &App) -> bool {
     host_settings_entity(cx).is_some_and(|view| view.read(cx).has_unsaved_edits(cx))
 }
@@ -79,7 +115,7 @@ pub fn prepare_to_quit(on_resolved: SettingsExit, cx: &mut App) -> bool {
     if !view.read(cx).needs_quit_guard(cx) {
         return true;
     }
-    let prompt_or_open = move |cx: &mut App| {
+    let prompt_or_open = move |cx: &mut App, continue_if_ready: bool| {
         AnyWindowHandle::from(handle).update(cx, |_, window, cx| {
             let ready = view.update(cx, |settings, cx| {
                 settings.prepare_to_quit(window, cx, on_resolved)
@@ -90,16 +126,25 @@ pub fn prepare_to_quit(on_resolved: SettingsExit, cx: &mut App) -> bool {
                 });
                 cx.activate(true);
                 window.activate_window();
+            } else if continue_if_ready {
+                on_resolved(window, cx);
             }
             ready
         })
     };
-    match prompt_or_open.clone()(cx) {
+    match prompt_or_open(cx, false) {
         Ok(ready) => ready,
         Err(_) => {
-            // Re-entrant update of MainWindow itself: defer the prompt and fail closed.
+            // Re-entrant update of MainWindow itself: defer only if the window is still open.
+            let still_live = cx
+                .windows()
+                .into_iter()
+                .any(|live| live.window_id() == handle.window_id());
+            if !still_live {
+                return true;
+            }
             cx.defer(move |cx| {
-                let _ = prompt_or_open(cx);
+                let _ = prompt_or_open(cx, true);
             });
             false
         }
@@ -973,5 +1018,227 @@ mod tests {
             assert!(!main.read(cx).is_settings_open());
             assert!(!view.read(cx).is_active_for_test());
         });
+    }
+
+    fn install_test_app(
+        cx: &mut TestAppContext,
+    ) -> (tempfile::TempDir, Entity<AppState>, SetupDeps) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, deps) = test_state_and_deps(dir.path(), cx);
+        let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
+        cx.update(|cx| {
+            crate::ui::theme::init(cx);
+            crate::ui_state::install(&data, cx);
+            cx.bind_keys(crate::menu::key_bindings(cx));
+        });
+        (dir, state, deps)
+    }
+
+    #[gpui::test]
+    fn navigate_route_leaves_settings_even_when_underlying_route_matches(cx: &mut TestAppContext) {
+        use gpui::Role;
+
+        let (_dir, state, deps) = install_test_app(cx);
+        crate::test_support::open_meetings(&state, cx);
+        let seed = {
+            let library = state.read_with(cx, |state, _| state.library().clone());
+            crate::views::person_picker::fixtures::seed(&library)
+        };
+
+        cx.update(|cx| show(&state, &deps, Some(SettingsPage::General), cx).unwrap());
+        let (handle, main, view) = cx.update(|cx| {
+            let (handle, main) = live_host(cx).unwrap();
+            let view = main.read(cx).settings_entity().unwrap();
+            (handle, main, view)
+        });
+        let vcx = &mut VisualTestContext::from_window(handle.into(), cx);
+        vcx.run_until_parked();
+
+        // Underlying route is already Route::Meetings; navigate_route must still leave Settings.
+        cx.update(|cx| {
+            assert_eq!(state.read(cx).route(), &Route::Meetings);
+            assert!(main.read(cx).is_settings_open());
+            assert!(navigate_route(Route::Meetings, cx));
+        });
+        vcx.run_until_parked();
+        cx.update(|cx| {
+            assert!(!main.read(cx).is_settings_open());
+            assert_eq!(state.read(cx).route(), &Route::Meetings);
+        });
+
+        // Same behavior for an already-selected meeting route.
+        cx.update(|cx| {
+            state.update(cx, |s, cx| s.open_meeting(seed.meeting.clone(), cx));
+        });
+        vcx.run_until_parked();
+        cx.update(|cx| show(&state, &deps, Some(SettingsPage::General), cx).unwrap());
+        vcx.run_until_parked();
+        cx.update(|cx| {
+            assert!(main.read(cx).is_settings_open());
+            assert!(navigate_route(Route::meeting(seed.meeting.clone()), cx));
+        });
+        vcx.run_until_parked();
+        cx.update(|cx| {
+            assert!(!main.read(cx).is_settings_open());
+            assert_eq!(
+                state.read(cx).route(),
+                &Route::meeting(seed.meeting.clone())
+            );
+        });
+
+        // With dirty instructions, matching route navigation goes through the discard guard.
+        cx.update(|cx| show(&state, &deps, Some(SettingsPage::SummariesAndAi), cx).unwrap());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            view.update(cx, |s, cx| {
+                s.set_summary_instructions_for_test("Unsaved route guard", window, cx);
+            });
+            assert!(navigate_route(Route::meeting(seed.meeting.clone()), cx));
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            use gpui::component::WindowExt as _;
+            assert!(window.has_active_dialog(cx));
+            assert!(main.read(cx).is_settings_open());
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            tree.find("summary-instructions-save-title");
+        });
+        crate::ui::kit::dialog_gate::click(vcx, "summary-close-cancel", Role::Button);
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            use gpui::component::WindowExt as _;
+            assert!(!window.has_active_dialog(cx));
+            assert!(main.read(cx).is_settings_open());
+            assert!(navigate_route(Route::Meetings, cx));
+        });
+        vcx.run_until_parked();
+        crate::ui::kit::dialog_gate::click(vcx, "summary-close-discard", Role::Button);
+        vcx.run_until_parked();
+        cx.update(|cx| {
+            assert!(!main.read(cx).is_settings_open());
+            assert_eq!(state.read(cx).route(), &Route::Meetings);
+        });
+    }
+
+    #[gpui::test]
+    fn cold_open_show_your_voice_keeps_focus_in_your_voice_after_settling(cx: &mut TestAppContext) {
+        let (_dir, state, deps) = install_test_app(cx);
+        cx.update(|cx| {
+            assert!(live_host(cx).is_none());
+            show_your_voice(&state, &deps, cx).unwrap();
+        });
+        let (handle, main, view) = cx.update(|cx| {
+            let (handle, main) = live_host(cx).unwrap();
+            let view = main.read(cx).settings_entity().unwrap();
+            (handle, main, view)
+        });
+        let vcx = &mut VisualTestContext::from_window(handle.into(), cx);
+        vcx.simulate_resize(windows::px_size((1250., 900.)));
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = crate::ui::a11y_tree::draw_and_read(window, cx);
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert!(main.read(cx).is_settings_open());
+            assert_eq!(
+                view.read(cx).current_page(),
+                SettingsPage::SpeechAndVoices
+            );
+            assert!(!view.read(cx).has_pending_focus_target());
+            let yv = view.read(cx).your_voice_focus_for_test();
+            assert!(
+                yv.is_focused(window) || yv.contains_focused(window, cx),
+                "cold open to Your voice should settle focus inside Your voice instead of clobbering it with first_control"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn sync_route_clean_leave_preserves_forward_history_without_double_sync(
+        cx: &mut TestAppContext,
+    ) {
+        let (_dir, state, deps) = install_test_app(cx);
+        crate::test_support::open_meetings(&state, cx);
+        let handle = cx.update(|cx| crate::ui::open_main_window(&state, &deps, cx).unwrap());
+        let main = cx.update(|cx| live_host(cx).unwrap().1);
+        let vcx = &mut VisualTestContext::from_window(handle.into(), cx);
+        vcx.run_until_parked();
+
+        // Build history: Meetings -> Today -> Review, then Go Back to Today (forward = [Review]).
+        cx.update(|cx| state.update(cx, |s, cx| s.navigate(Route::Today, cx)));
+        vcx.run_until_parked();
+        cx.update(|cx| state.update(cx, |s, cx| s.navigate(Route::Review, cx)));
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            main.update(cx, |m, cx| m.navigate_history_for_test(false, window, cx));
+        });
+        vcx.run_until_parked();
+        cx.update(|cx| {
+            assert_eq!(state.read(cx).route(), &Route::Today);
+            assert_eq!(
+                main.read(cx).history_for_test(),
+                (vec![Route::Meetings], vec![Route::Review])
+            );
+            show(&state, &deps, Some(SettingsPage::General), cx).unwrap();
+        });
+        vcx.run_until_parked();
+
+        // Navigating history back while Settings is open leaves cleanly once and preserves forward.
+        vcx.update(|window, cx| {
+            assert!(main.read(cx).is_settings_open());
+            main.update(cx, |m, cx| m.navigate_history_for_test(false, window, cx));
+        });
+        vcx.run_until_parked();
+        cx.update(|cx| {
+            assert!(!main.read(cx).is_settings_open());
+            assert_eq!(state.read(cx).route(), &Route::Meetings);
+            assert_eq!(
+                main.read(cx).history_for_test(),
+                (vec![], vec![Route::Review, Route::Today])
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn prepare_to_quit_respects_instructions_saving_and_defers_resolution(cx: &mut TestAppContext) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        static QUIT_RESOLVED: AtomicBool = AtomicBool::new(false);
+        fn mark_resolved(_: &mut Window, _: &mut App) {
+            QUIT_RESOLVED.store(true, Ordering::SeqCst);
+        }
+
+        QUIT_RESOLVED.store(false, Ordering::SeqCst);
+        let (_dir, state, deps) = install_test_app(cx);
+        cx.update(|cx| show(&state, &deps, Some(SettingsPage::SummariesAndAi), cx).unwrap());
+        let (handle, _, view) = cx.update(|cx| {
+            let (handle, main) = live_host(cx).unwrap();
+            let view = main.read(cx).settings_entity().unwrap();
+            (handle, main, view)
+        });
+        let vcx = &mut VisualTestContext::from_window(handle.into(), cx);
+        vcx.run_until_parked();
+
+        vcx.update(|_, cx| {
+            view.update(cx, |s, cx| s.set_instructions_saving_for_test(true, cx));
+            assert!(view.read(cx).needs_quit_guard(cx));
+            assert!(!prepare_to_quit(mark_resolved, cx));
+            assert!(!QUIT_RESOLVED.load(Ordering::SeqCst));
+        });
+
+        // Re-entrant call while instructions_saving is true fails closed and schedules deferral.
+        // If the in-flight save clears before the deferred tick runs, on_resolved completes quit.
+        let ready = cx.update(|cx| {
+            let ready = handle
+                .update(cx, |_, _, cx| prepare_to_quit(mark_resolved, cx))
+                .unwrap();
+            view.update(cx, |s, cx| s.set_instructions_saving_for_test(false, cx));
+            ready
+        });
+        assert!(!ready);
+        vcx.run_until_parked();
+        assert!(QUIT_RESOLVED.load(Ordering::SeqCst));
     }
 }
