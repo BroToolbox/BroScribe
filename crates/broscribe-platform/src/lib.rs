@@ -11,6 +11,7 @@ pub mod fakes;
 pub mod ffmpeg_decoder;
 pub mod ffmpeg_encoder;
 pub mod ffmpeg_player;
+pub mod follow_up;
 pub mod links;
 pub mod media;
 pub mod overlay;
@@ -48,6 +49,7 @@ pub use capture::{
 };
 pub use devices::{DeviceDetails, DeviceInfo, DeviceTransport};
 pub use encoder::{AudioEncoder, EncodeSettings, EncodedTrack, EncoderTrack, PcmSource};
+pub use follow_up::FollowUpLauncher;
 pub use links::{DirEntryKind, DirLink};
 pub use media::{DecoderChain, MediaDecoder, MediaInfo, PcmSink, TrackInfo};
 pub use paths::{AppPaths, ResolvedPaths, resolve_paths};
