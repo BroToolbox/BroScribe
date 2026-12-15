@@ -7832,6 +7832,93 @@ mod follow_up_tests {
     }
 
     #[test]
+    fn redo_removal_refuses_turns_learned_while_the_centroid_was_restored() {
+        use broscribe_core::ops;
+        let (fx, id, person) = two_sample_speaker(false);
+        let model = &fx.config.profile.speaker_embedding;
+        let _name = confirm_in_session(&fx, &id, SpeakerId::new(1).unwrap(), &person);
+        let prints = || fx.lib.load_voiceprints(&person).unwrap();
+        let fallback = prints().embeddings.remove(0);
+        let mut removal = ops::with_index(&fx.lib, |tx, idx| {
+            ops::record_review_edit(tx, idx, model, |tx, _| {
+                ops::remove_voice_sample(tx, &person, &fallback.id)
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap();
+        removal.replay(&fx.lib, false).unwrap();
+        let _ = super::tests::run(&fx, &fx._tmp.path().join("cache"));
+        let learned = prints();
+        assert_eq!(learned.embeddings.len(), 2);
+        assert!(!learned.embeddings.contains(&fallback));
+        assert_eq!(
+            removal.replay(&fx.lib, true).unwrap_err().code(),
+            "identity_edit_changed"
+        );
+        assert_eq!(prints(), learned);
+    }
+
+    #[test]
+    fn profile_merge_keeps_the_uncovered_part_of_a_speaker_removal() {
+        use broscribe_core::ops;
+        let (fx, id, source) = two_sample_speaker(true);
+        let model = &fx.config.profile.speaker_embedding;
+        let drain = || super::tests::run(&fx, &fx._tmp.path().join("cache"));
+        let _name = confirm_in_session(&fx, &id, SpeakerId::new(1).unwrap(), &source);
+        drain();
+        let sample = fx
+            .lib
+            .load_voiceprints(&source)
+            .unwrap()
+            .embeddings
+            .remove(0);
+        assert_eq!((sample.source.start, sample.source.end), (0., 9.));
+        let right = ops::with_index(&fx.lib, |tx, idx| {
+            ops::remove_voice_sample(tx, &source, &sample.id)?;
+            let spec = ops::plan_line_split(
+                &tx.load_meeting(&id)?,
+                &[0, 1, 2],
+                3,
+                ops::SplitSpeakerTarget::NewSpeaker,
+            )?;
+            ops::split_transcript_line(tx, idx, &id, &spec, model)
+        })
+        .unwrap()
+        .new_speaker;
+        let keep = schema::Person::new(fx.lib.new_person_id(), "Synthetic Kit");
+        fx.lib.write(|tx| tx.save_person(&keep)).unwrap();
+        let _right = confirm_in_session(&fx, &id, right, &keep.id);
+        drain();
+        let prints = || fx.lib.load_voiceprints(&keep.id).unwrap();
+        let right_only = prints().embeddings;
+        assert_eq!(right_only.len(), 1);
+        assert_eq!(
+            (right_only[0].source.start, right_only[0].source.end),
+            (3., 9.)
+        );
+        let mut merge = merge_profiles(&fx, &keep.id, &source);
+        merge.replay(&fx.lib, false).unwrap();
+        merge.replay(&fx.lib, true).unwrap();
+        let mut renewal = confirm_in_session(&fx, &id, SpeakerId::new(1).unwrap(), &keep.id);
+        drain();
+        assert!(prints().removed_confirmations.is_empty());
+        assert_eq!(prints().embeddings.len(), 2);
+        renewal.replay(&fx.lib, false).unwrap();
+        ops::with_index(&fx.lib, |tx, idx| {
+            let spec = ops::plan_line_merge(&tx.load_meeting(&id)?, &[0], ops::MergeKeep::Second)?;
+            ops::merge_transcript_lines(tx, idx, &id, &spec, model, &fx.config.live)
+        })
+        .unwrap();
+        drain();
+        assert_eq!(prints().embeddings, right_only);
+        assert_eq!(
+            prints().removed_speaker_ranges(&fx.lib.load_meeting(&id).unwrap(), model),
+            [(0., 3.)]
+        );
+    }
+
+    #[test]
     fn profile_merge_respects_removals_inside_a_pending_centroid() {
         use broscribe_core::ops;
         for split in [false, true] {

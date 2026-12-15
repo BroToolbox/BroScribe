@@ -1472,10 +1472,17 @@ impl ProfileChange {
         {
             return Err(changed());
         }
-        // Removing a single sample leaves independently stored turns alone.
-        // A profile merge can also transfer a removal to an existing sample.
+        // A removal leaves separately stored turns alone, but it cannot
+        // silently succeed if the worker has since replaced the removed
+        // centroid with new turns. A merge can affect either profile.
+        let restoring_removal = self
+            .removed_confirmations
+            .values()
+            .any(|change| change.sides(redo).1.is_some());
         if prints.embeddings.iter().any(|p| {
-            (edit.merge.is_some() || self.prints.contains_key(&p.id))
+            (edit.merge.is_some()
+                || self.prints.contains_key(&p.id)
+                || (restoring_removal && !self.known_prints.contains_key(&p.id)))
                 && prints.explicitly_removed(p)
         }) {
             return Err(changed());

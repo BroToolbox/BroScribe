@@ -813,29 +813,7 @@ fn append_unique(target: &mut Vec<String>, incoming: impl IntoIterator<Item = St
 fn merge_voiceprints(keep: &mut Voiceprints, source: Voiceprints) {
     // A profile merge is not a new confirmation. Keep the survivor's
     // decisions on overlap and transfer the other removals with the audio.
-    if !source.removed_confirmations.is_empty() {
-        let present: HashSet<_> = keep
-            .embeddings
-            .iter()
-            .filter_map(|p| p.removal_key())
-            .collect();
-        let kept_audio: Vec<_> = keep
-            .embeddings
-            .iter()
-            .filter_map(|p| p.speaker_audio())
-            .collect();
-        for (key, removal) in source.removed_confirmations {
-            if !present.contains(&key)
-                && !removal
-                    .decision
-                    .speech
-                    .as_ref()
-                    .is_some_and(|s| kept_audio.iter().any(|a| s.overlaps(a)))
-            {
-                keep.removed_confirmations.entry(key).or_insert(removal);
-            }
-        }
-    }
+    keep.inherit_removals(source.removed_confirmations);
     for mut print in source.embeddings {
         if keep.explicitly_removed(&print) {
             continue;

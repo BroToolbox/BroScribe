@@ -1481,13 +1481,13 @@ pub(crate) struct RemovalDecision {
     #[serde(rename = "decision")]
     id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) speech: Option<RemovedSpeech>,
+    speech: Option<RemovedSpeech>,
 }
 
 // A centroid and its extracted turns have different sample keys. Keep only
 // an opaque recording/model key and relative offsets for speaker removals.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub(crate) struct RemovedSpeech {
+struct RemovedSpeech {
     origin: String,
     ranges_ms: Vec<[i64; 2]>,
 }
@@ -1504,12 +1504,33 @@ impl RemovedSpeech {
         )
     }
 
-    pub(crate) fn overlaps(&self, other: &Self) -> bool {
+    fn overlaps(&self, other: &Self) -> bool {
         self.origin == other.origin
             && self
                 .ranges_ms
                 .iter()
                 .any(|[a, b]| other.ranges_ms.iter().any(|[c, d]| a < d && c < b))
+    }
+
+    // Keep the millisecond precision used for removal keys, even for
+    // fragments too short to supply a new voice sample on their own.
+    fn exclude(&mut self, kept: &Self) {
+        if !self.overlaps(kept) {
+            return;
+        }
+        for &[start, end] in &kept.ranges_ms {
+            self.ranges_ms = self
+                .ranges_ms
+                .iter()
+                .flat_map(|&[a, b]| {
+                    [
+                        (a < start).then_some([a, b.min(start)]),
+                        (end < b).then_some([end.max(a), b]),
+                    ]
+                })
+                .flatten()
+                .collect();
+        }
     }
 }
 
@@ -1556,6 +1577,60 @@ impl Voiceprints {
                 stamp: format!("{:032x}", rand::random::<u128>()),
             },
         );
+    }
+
+    /// The receiving profile keeps its own samples. A removed turn can
+    /// span more speech than those samples, even with the same outer bounds.
+    pub(crate) fn inherit_removals(&mut self, removals: BTreeMap<String, ConfirmationRemoval>) {
+        if removals.is_empty() {
+            return;
+        }
+        let present: std::collections::HashSet<_> = self
+            .embeddings
+            .iter()
+            .filter_map(Voiceprint::removal_key)
+            .collect();
+        let kept: Vec<_> = self
+            .embeddings
+            .iter()
+            .filter_map(|p| {
+                Some((
+                    p.speaker_audio()?,
+                    &p.model,
+                    VoiceprintOrigin::of_source(&p.source)?,
+                ))
+            })
+            .collect();
+        for (key, mut removal) in removals {
+            if let Some(speech) = &mut removal.decision.speech
+                && let Some((_, model, origin)) = kept.iter().find(|(k, _, _)| speech.overlaps(k))
+            {
+                for (other, _, _) in &kept {
+                    speech.exclude(other);
+                }
+                // Key each remaining interval as an ordinary speaker turn
+                // so a later confirmation of just that turn can renew it.
+                let audio = std::mem::take(&mut speech.origin);
+                for [a, b] in std::mem::take(&mut speech.ranges_ms) {
+                    let key = voiceprint_key(
+                        "removal",
+                        model,
+                        *origin,
+                        a as f64 / 1000.,
+                        b as f64 / 1000.,
+                        VoiceprintKind::Confirmation,
+                    );
+                    let mut part = removal.clone();
+                    part.decision.speech = Some(RemovedSpeech {
+                        origin: audio.clone(),
+                        ranges_ms: vec![[a, b]],
+                    });
+                    self.removed_confirmations.entry(key).or_insert(part);
+                }
+            } else if !present.contains(&key) {
+                self.removed_confirmations.entry(key).or_insert(removal);
+            }
+        }
     }
 
     pub fn removal_stamp(&self, sample: &Voiceprint) -> Option<&str> {
@@ -1639,7 +1714,7 @@ pub struct Voiceprint {
 impl Voiceprint {
     // Line decisions, captions and activity remain independent even when
     // their timestamps match a speaker confirmation.
-    pub(crate) fn speaker_audio(&self) -> Option<RemovedSpeech> {
+    fn speaker_audio(&self) -> Option<RemovedSpeech> {
         let source = &self.source;
         if source.line.is_some()
             || !matches!(
