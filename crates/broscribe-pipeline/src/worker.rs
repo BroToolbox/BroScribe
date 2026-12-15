@@ -1919,7 +1919,15 @@ fn line_confirmation_meeting(
     lib: &Library,
     data_dir: &Path,
     inp: &LineConfirmationInput,
+    publication: &ConfirmationPublication,
 ) -> Result<Option<Meeting>> {
+    // Older splits copied the forget stamp even for inherited attributions.
+    // After Forget, only a new request bound to the line can teach it again.
+    if publication.merge_voice_fence.is_none()
+        && inp.forget_fence != broscribe_core::live_identity::NEVER_FORGOTTEN
+    {
+        return Ok(None);
+    }
     let active = broscribe_core::config::Config::load_effective(data_dir)?
         .0
         .profile
@@ -1969,7 +1977,7 @@ fn confirm_lines_job(
     // attribution in one edit cannot make the worker observe an old line.
     let snapshot = env
         .lib
-        .write(|tx| line_confirmation_meeting(tx.library(), data_dir, &inp))?;
+        .write(|tx| line_confirmation_meeting(tx.library(), data_dir, &inp, publication))?;
     let Some((meeting, source)) = snapshot.as_ref().and_then(|meeting| {
         line_confirmation_source(meeting, &inp).map(|source| (meeting, source))
     }) else {
@@ -2364,7 +2372,7 @@ fn commit_line_confirmation(
     samples: &[(&UtterancePerson, ConfirmationSample)],
     publication: &ConfirmationPublication,
 ) -> Result<(String, Option<RetentionTarget>)> {
-    let Some(meeting) = line_confirmation_meeting(tx.library(), data_dir, inp)? else {
+    let Some(meeting) = line_confirmation_meeting(tx.library(), data_dir, inp, publication)? else {
         return Ok((
             "skipped: line confirmation is no longer current".into(),
             None,
@@ -7248,6 +7256,61 @@ mod follow_up_tests {
                 .embeddings
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn legacy_split_line_after_forget_cannot_teach_a_voice_or_authorize_a_merge() {
+        use broscribe_core::{live_identity, ops};
+        let (fx, id, person) = three_turns_with_confirmed_first();
+        let model = &fx.config.profile.speaker_embedding;
+        let cache = fx._tmp.path().join("cache");
+        let job = ops::with_index(&fx.lib, |tx, idx| {
+            let fp = ops::segment_fingerprint(&tx.load_meeting(&id)?.segments[1]);
+            ops::set_utterance_people(tx, idx, &id, &[fp], Some(person.as_str()), model)?;
+            ops::forget_voice(tx, idx, person.as_str())?;
+            let mut spec = ops::plan_line_split(
+                &tx.load_meeting(&id)?,
+                &[1],
+                1,
+                ops::SplitSpeakerTarget::NewSpeaker,
+            )?;
+            spec.split_segment.as_mut().unwrap().split_at_s = Some(5.0);
+            ops::split_transcript_line(tx, idx, &id, &spec, model)?;
+            let split = tx.load_meeting(&id)?;
+            // Older versions queued the retained half with the latest forget
+            // stamp, even when nobody had confirmed the line again.
+            let line = &split.utterance_people[0];
+            let input = LineConfirmationInput {
+                meeting_id: id.clone(),
+                person_id: person.clone(),
+                model: model.clone(),
+                speaker_namespace: split.speaker_namespace.clone(),
+                forget_fence: live_identity::forget_fence(tx.library(), person.as_str())?,
+                track: line.track.clone(),
+                lines: vec![line.clone()],
+            };
+            assert!(!input.clean_ranges(&split, line).is_empty());
+            Queue::open(tx.root())?.enqueue_confirmation(
+                tx,
+                &format!("{id}/line/legacy"),
+                serde_json::json!(input),
+                &TranscriptRevision::capture(&split)?,
+            )
+        })
+        .unwrap();
+        correct_segment(&fx, &id, model, 1);
+        let (summary, events) = run_job(&fx, &job);
+        assert_eq!(summary.done, 1);
+        let samples = || fx.lib.load_voiceprints(&person).unwrap().embeddings;
+        assert!(samples().is_empty());
+        assert!(!events.iter().any(|e| e.event == WorkerEventKind::Progress));
+        ops::with_index(&fx.lib, |tx, idx| {
+            let spec = ops::plan_line_merge(&tx.load_meeting(&id)?, &[1], ops::MergeKeep::First)?;
+            ops::merge_transcript_lines(tx, idx, &id, &spec, model, &fx.config.live)
+        })
+        .unwrap();
+        let _ = super::tests::run(&fx, &cache);
+        assert!(samples().is_empty());
     }
 
     #[test]
