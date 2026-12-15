@@ -7618,40 +7618,101 @@ mod follow_up_tests {
     }
 
     #[test]
+    fn undo_rename_resumes_the_previous_persons_pending_confirmation() {
+        let (fx, id, first) = three_turns_with_confirmed_first();
+        let speaker = SpeakerId::new(1).unwrap();
+        let other = schema::Person::new(fx.lib.new_person_id(), "Synthetic Kit");
+        broscribe_core::ops::with_index(&fx.lib, |tx, idx| {
+            tx.save_person(&other)?;
+            broscribe_core::ops::forget_voice(tx, idx, first.as_str())
+        })
+        .unwrap();
+        let _first = confirm_in_session(&fx, &id, speaker, &first);
+        let mut rename = confirm_in_session(&fx, &id, speaker, &other.id);
+        let drain = || {
+            let _ = super::tests::run(&fx, &fx._tmp.path().join("cache"));
+            [&first, &other.id].map(|p| fx.lib.load_voiceprints(p).unwrap().embeddings.len())
+        };
+        assert_eq!(drain(), [0, 1]);
+        for redo in [false, true, false] {
+            rename.replay(&fx.lib, redo).unwrap();
+            assert_eq!(drain(), if redo { [0, 1] } else { [1, 0] });
+        }
+    }
+
+    #[test]
+    fn undo_repeat_excludes_a_removed_part_of_a_model_split_turn() {
+        check_repeated_confirmation(1, true);
+    }
+
+    #[test]
     fn undo_repeated_confirmation_restores_the_first_pending_centroid() {
-        check_repeated_confirmation(0);
+        check_repeated_confirmation(0, false);
     }
 
     #[test]
     fn undo_repeated_confirmation_respects_turns_removed_in_people() {
-        check_repeated_confirmation(1);
-        check_repeated_confirmation(2);
+        check_repeated_confirmation(1, false);
+        check_repeated_confirmation(2, false);
     }
 
-    fn check_repeated_confirmation(removed: usize) {
+    // Keep the worker path intact, including its limit on the size of
+    // individual embeddings. Only the time scale differs from a long turn.
+    struct SixSecondModel;
+
+    impl ModelProvider for SixSecondModel {
+        fn load(&self, profile: &broscribe_core::config::Profile) -> Result<ModelSet> {
+            FakeModelProvider::default().load(profile)
+        }
+        fn load_vad(&self, model: &str) -> Result<Box<dyn broscribe_models::Vad + Send>> {
+            FakeModelProvider::default().load_vad(model)
+        }
+        fn load_asr(&self, model: &str) -> Result<Box<dyn broscribe_models::Asr + Send>> {
+            FakeModelProvider::default().load_asr(model)
+        }
+        fn load_embedder(
+            &self,
+            model: &str,
+        ) -> Result<Box<dyn broscribe_models::SpeakerEmbedder + Send>> {
+            let mut embedder = broscribe_models::fakes::ToneEmbedder::new(model, 16);
+            embedder.max_samples = Some(6 * 16_000);
+            Ok(Box::new(embedder))
+        }
+    }
+
+    fn check_repeated_confirmation(removed: usize, model_split: bool) {
         let (fx, id, person) = three_turns_with_confirmed_first();
         let first = SpeakerId::new(1).unwrap();
         fx.lib
             .write(|tx| {
                 let mut meeting = tx.load_meeting(&id)?;
                 let mut centroid = meeting.speaker(first).unwrap().centroid.clone().unwrap();
-                set_test_turns(&mut meeting, &[1, 2, 1]);
-                // Diarization can trim the ends of the transcript turns.
-                centroid.ranges = vec![[0.0, 2.9], [6.1, 9.0]];
+                if model_split {
+                    // One run split at 4.5s, inside the second diarization interval.
+                    set_test_turns(&mut meeting, &[1, 1, 1]);
+                    centroid.ranges = vec![[0.0, 3.0], [3.5, 9.0]];
+                } else {
+                    set_test_turns(&mut meeting, &[1, 2, 1]);
+                    centroid.ranges = vec![[0.0, 2.9], [6.1, 9.0]];
+                }
                 meeting.speaker_mut(first).unwrap().centroid = Some(centroid);
                 tx.save_meeting(&meeting)?;
                 tx.save_voiceprints(&Voiceprints::empty(person.clone()))
             })
             .unwrap();
+        let drain = || work_queue(&fx.env(), &SixSecondModel, &options(&fx), &mut |_| {}).unwrap();
         let mut original = confirm_in_session(&fx, &id, first, &person);
         let prints = || fx.lib.load_voiceprints(&person).unwrap();
         let pending = prints();
         assert_eq!(pending.embeddings.len(), 1);
         let mut repeat = confirm_in_session(&fx, &id, first, &person);
         assert_eq!(prints(), pending);
-        let _ = super::tests::run(&fx, &fx._tmp.path().join("cache"));
+        drain();
         let learned = prints();
         assert_eq!(learned.embeddings.len(), 2);
+        if model_split {
+            assert!(learned.embeddings.iter().any(|p| p.source.end == 4.5));
+        }
         if removed > 0 {
             for turn in learned.embeddings.iter().take(removed) {
                 fx.lib
@@ -7674,7 +7735,7 @@ mod follow_up_tests {
             for redo in [false, true, false] {
                 repeat.replay(&fx.lib, redo).unwrap();
                 check();
-                let _ = super::tests::run(&fx, &fx._tmp.path().join("cache"));
+                drain();
                 assert_eq!(check(), 2 - removed);
             }
             return;

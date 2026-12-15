@@ -1526,23 +1526,6 @@ impl Voiceprints {
         self.removal_stamp(sample).is_some()
     }
 
-    /// A combined speaker sample has a different key from each of its turns.
-    pub(crate) fn removed_speaker_turn(
-        &self,
-        model: &str,
-        origin: VoiceprintOrigin<'_>,
-        [start, end]: [f32; 2],
-    ) -> bool {
-        self.removed_confirmations.contains_key(&voiceprint_key(
-            "removal",
-            model,
-            origin,
-            start.into(),
-            end.into(),
-            VoiceprintKind::Confirmation,
-        ))
-    }
-
     /// A fresh confirmation renews only the audio it actually supplied.
     pub fn renew_confirmation(&mut self, sample: &Voiceprint) {
         if !self.removed_confirmations.is_empty()

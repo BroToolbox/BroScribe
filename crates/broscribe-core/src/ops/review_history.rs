@@ -1073,56 +1073,76 @@ impl ProfileChange {
         meeting: &Meeting,
         speaker: SpeakerId,
     ) -> bool {
-        if !self.print_order.before.contains(&saved.id)
-            || !current.embeddings.iter().any(|turn| {
-                turn.source.kind == VoiceprintKind::Confirmation
-                    && turn.strength == Strength::Confirmed
-                    && turn.model == saved.model
-                    && !self.known_prints.contains_key(&turn.id)
-                    && sample_of_speaker(turn, meeting, speaker, None)
-            })
-        {
+        if !self.print_order.before.contains(&saved.id) || current.explicitly_removed(saved) {
             return false;
         }
+        let mut replacements = current.embeddings.iter().filter(|turn| {
+            turn.source.kind == VoiceprintKind::Confirmation
+                && turn.strength == Strength::Confirmed
+                && turn.model == saved.model
+                && !self.known_prints.contains_key(&turn.id)
+                && sample_of_speaker(turn, meeting, speaker, None)
+        });
         if current.removed_confirmations.is_empty() {
-            return true;
+            return replacements.next().is_some();
         }
-        // The worker samples transcript runs. Diarization can give the
-        // centroid slightly different bounds, so check both sets of ranges.
-        let origin = schema::VoiceprintOrigin::of_meeting(meeting);
-        let removed = |range| current.removed_speaker_turn(&saved.model, origin, range);
-        !current.explicitly_removed(saved)
-            && !saved.source.audio_ranges().any(removed)
-            && !speaker_runs(meeting, speaker, true)
-                .into_iter()
-                .any(|(a, b)| {
-                    removed([a as f32, b as f32])
-                        && super::transcript_edits::sample_overlaps_merge_lines(saved, &[(a, b)])
-                })
+        // Model limits can split a turn at arbitrary positions. Removal
+        // keys are opaque, so require surviving samples to account for all
+        // the audio the combined fallback would bring back.
+        let covered = review::merged(
+            replacements
+                .flat_map(|turn| turn.source.audio_ranges())
+                .map(|[a, b]| (f64::from(a), f64::from(b)))
+                .collect(),
+        );
+        saved
+            .source
+            .audio_ranges()
+            .all(|[a, b]| a < b && sample_in_runs(&covered, a, b))
     }
 
-    // The first name may have learned its turns while the repeat was
-    // undone. They now belong to the first decision in both directions.
-    fn keep_resumed_samples(
+    // Work resumed by Undo belongs to the earlier name. Redo of a
+    // repeat keeps it, but a change of owner must withdraw it again.
+    fn reconcile_resumed_samples(
         &mut self,
         current: &ProfileState,
         request: &queue::ConfirmationRequest,
+        restored: &Meeting,
     ) {
         let input = &request.input;
         if input["person_id"] != current.prints.person_id.as_str() {
             return;
         }
+        let still_named = restored.speakers.iter().any(|sp| {
+            input["speaker_id"] == sp.id.to_string()
+                && sp.assignment == Assignment::Confirmed
+                && sp.named_person() == Some(&current.prints.person_id)
+        });
         self.print_order.before = current.print_order();
-        for print in &current.prints.embeddings {
-            if print.source.kind != VoiceprintKind::Confirmation
-                || print.source.line.is_some()
-                || print.source.meeting_id.as_ref() != Some(request.revision.meeting())
-                || !print
+        let matches = |print: &Voiceprint| {
+            print.source.kind == VoiceprintKind::Confirmation
+                && print.source.line.is_none()
+                && print.source.meeting_id.as_ref() == Some(request.revision.meeting())
+                && print
                     .source
                     .speaker_id
                     .is_some_and(|id| input["speaker_id"] == id.to_string())
-                || input["model"] != print.model
-            {
+                && input["model"] == print.model
+        };
+        if !still_named {
+            // The worker may have replaced a temporary centroid while undone.
+            self.prints
+                .retain(|_, c| c.after.is_some() || !c.before.as_ref().is_some_and(matches));
+        }
+        for print in current.prints.embeddings.iter().filter(|p| matches(p)) {
+            if !still_named {
+                self.prints.insert(
+                    print.id.clone(),
+                    Change {
+                        before: Some(print.clone()),
+                        after: None,
+                    },
+                );
                 continue;
             }
             if self.prints.get(&print.id).is_some_and(|change| {
@@ -1783,13 +1803,24 @@ impl ReviewCapture {
                     let Some(promotion) = &delta.before.live_promotion else {
                         let speaker = delta.before.id;
                         let revisions = &change.speaker_forget_revisions;
-                        if revisions.before.get(&speaker) != revisions.after.get(&speaker)
+                        if (revisions.before.get(&speaker) != revisions.after.get(&speaker)
+                            || delta.before.assignment != delta.after.assignment
+                            || delta.before.person_id != delta.after.person_id)
                             && delta.before.assignment == Assignment::Confirmed
                             && let Some(person) = delta.before.named_person()
                         {
-                            pending_names.extend(queue::pending_manual_names(
-                                lib, before, speaker, person, model,
-                            )?);
+                            let pending =
+                                queue::pending_manual_names(lib, before, speaker, person, model)?;
+                            // A pending name may have no samples to withdraw
+                            // yet, so the profile can be absent from the edit.
+                            if !pending.is_empty() && !people.contains_key(person) {
+                                let profile = ProfileState::load_capture(lib, person)?;
+                                people.insert(
+                                    person.clone(),
+                                    ProfileChange::between(profile.clone(), profile, false),
+                                );
+                            }
+                            pending_names.extend(pending);
                         }
                         continue;
                     };
@@ -2495,7 +2526,11 @@ impl ReviewEdit {
                 if redo {
                     for request in &self.manual_confirmations.before {
                         if request.is_current(&originals[request.revision.meeting()])? {
-                            change.keep_resumed_samples(&profile, request);
+                            change.reconcile_resumed_samples(
+                                &profile,
+                                request,
+                                &meetings[request.revision.meeting()],
+                            );
                         }
                     }
                 } else {

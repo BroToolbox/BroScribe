@@ -183,7 +183,7 @@ fn capped(segment: &Segment) -> (f64, f64) {
 }
 
 /// The union of the valid `ranges`, as disjoint intervals in order.
-fn merged(mut ranges: Vec<(f64, f64)>) -> Vec<(f64, f64)> {
+pub(super) fn merged(mut ranges: Vec<(f64, f64)>) -> Vec<(f64, f64)> {
     ranges.retain(|&(c, d)| c.is_finite() && d.is_finite() && d > c);
     ranges.sort_by(|x, y| x.0.total_cmp(&y.0));
     let mut union: Vec<(f64, f64)> = Vec::with_capacity(ranges.len());
