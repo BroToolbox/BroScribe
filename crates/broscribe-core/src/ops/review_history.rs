@@ -1190,7 +1190,7 @@ impl ProfileChange {
             if redo
                 && change.after.is_none()
                 && let Some(original) = &change.before
-                && let Some(key) = original.confirmation_key(&state.prints.person_id)
+                && let Some(key) = original.confirmation_key()
                 && (edited_meeting(original).is_some()
                     || self
                         .removed_confirmations
@@ -1201,9 +1201,11 @@ impl ProfileChange {
                     // An independent spelling change can move this sample to
                     // a different ID. It is still present, not pending work.
                     if self.removed_confirmations.contains_key(&key)
-                        && state.prints.embeddings.iter().any(|sample| {
-                            sample.confirmation_key(&state.prints.person_id).as_ref() == Some(&key)
-                        })
+                        && state
+                            .prints
+                            .embeddings
+                            .iter()
+                            .any(|sample| sample.confirmation_key().as_ref() == Some(&key))
                     {
                         return Err(changed());
                     }
@@ -1551,7 +1553,7 @@ impl ReviewCapture {
                             VoiceprintKind::Captions | VoiceprintKind::UiActivity
                         )
                         && (edited
-                            || print.removal_key(person).is_some_and(|key| {
+                            || print.removal_key().is_some_and(|key| {
                                 profile.removed_confirmations.contains_key(&key)
                             }));
                     if !edited || removed_reader {
@@ -1639,9 +1641,7 @@ impl ReviewCapture {
                     }
                 }
                 let Some(lines) = &change.lines else { continue };
-                if lines.before.iter().any(|line| {
-                    tombstones[&line.person_id].is_some() && !lines.after.contains(line)
-                }) {
+                if lines.before.iter().any(|line| !lines.after.contains(line)) {
                     let mut pending = queue::pending_line_confirmations(lib, before, model)?;
                     pending.retain(|line| !lines.after.contains(line));
                     change.pending_before = pending;
@@ -2548,10 +2548,9 @@ impl ReviewEdit {
                     } else {
                         change.pending_before.contains(line)
                     };
-                    let allow = fence == live_identity::NEVER_FORGOTTEN
-                        || (same_recording && renewed)
-                        || had_withdrawn_line_sample;
-                    if allow {
+                    // A correction may have changed profiles since Forget.
+                    // Only resume learning that the edit actually displaced.
+                    if (same_recording && renewed) || had_withdrawn_line_sample {
                         lines_to_confirm.push(line);
                     }
                 }

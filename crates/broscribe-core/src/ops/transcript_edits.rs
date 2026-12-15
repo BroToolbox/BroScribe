@@ -667,7 +667,7 @@ fn apply_transcript_text_edits_inner(
                             new_fp.clone(),
                         ));
                         // Editing text preserves the name, but cannot renew voice consent.
-                        if !line_voice_is_forgotten(
+                        if line_has_voice_sample(
                             &lib,
                             meeting_id,
                             std::slice::from_ref(&old_fp),
@@ -1937,20 +1937,17 @@ pub fn speaker_voice_is_forgotten(
     )?)
 }
 
-/// Whether `person`'s voice was forgotten and has not been renewed since on
-/// any of `source_fps` in the same meeting.
-fn line_voice_is_forgotten(
+/// A profile merge can move a correction onto a person who has never
+/// been forgotten. The name alone cannot authorize fresh learning.
+fn line_has_voice_sample(
     lib: &Library,
     meeting_id: &MeetingId,
     source_fps: &[SegmentFingerprint],
     person: &PersonId,
 ) -> Result<bool> {
-    if live_identity::forget_fence(lib, person.as_str())? == live_identity::NEVER_FORGOTTEN {
-        return Ok(false);
-    }
     let prints = lib.load_voiceprints(person)?;
     validate_voiceprints_owner(person, &prints)?;
-    Ok(!prints.embeddings.iter().any(|vp| {
+    Ok(prints.embeddings.iter().any(|vp| {
         vp.source.meeting_id.as_ref() == Some(meeting_id)
             && vp
                 .source
@@ -1969,7 +1966,7 @@ fn line_learning_authorized(
     source_fps: &[SegmentFingerprint],
     person: &PersonId,
 ) -> Result<bool> {
-    if !line_voice_is_forgotten(lib, &meeting.id, source_fps, person)? {
+    if line_has_voice_sample(lib, &meeting.id, source_fps, person)? {
         return Ok(true);
     }
     Ok(queue::pending_line_confirmations(lib, meeting, model)?

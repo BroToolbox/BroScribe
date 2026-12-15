@@ -7408,6 +7408,105 @@ mod follow_up_tests {
     }
 
     #[test]
+    fn profile_merge_keeps_a_forgotten_line_private_through_undo() {
+        check_profile_merge_line_consent(true);
+    }
+
+    #[test]
+    fn profile_merge_keeps_a_removed_line_sample_out_through_undo() {
+        check_profile_merge_line_consent(false);
+    }
+
+    fn check_profile_merge_line_consent(forget: bool) {
+        use broscribe_core::ops;
+        let (fx, id, keep) = three_turns_with_confirmed_first();
+        let model = &fx.config.profile.speaker_embedding;
+        let cache = fx._tmp.path().join("cache");
+        let confirm = |name: &str| {
+            let m = ops::with_index(&fx.lib, |tx, idx| {
+                let fp = ops::segment_fingerprint(&tx.load_meeting(&id)?.segments[1]);
+                ops::set_utterance_people(tx, idx, &id, &[fp], Some(name), model)
+            })
+            .unwrap();
+            let _ = super::tests::run(&fx, &cache);
+            m.utterance_people[0].person_id.clone()
+        };
+        let source = confirm("Synthetic Bo");
+        let sample = fx
+            .lib
+            .load_voiceprints(&source)
+            .unwrap()
+            .embeddings
+            .remove(0);
+        assert!(sample.source.line.is_some());
+        if forget {
+            ops::with_index(&fx.lib, |tx, idx| {
+                ops::forget_voice(tx, idx, source.as_str())
+            })
+            .unwrap();
+        } else {
+            fx.lib
+                .write(|tx| ops::remove_voice_sample(tx, &source, &sample.id))
+                .unwrap();
+        }
+        let pair = ops::PersonPair::new(keep.clone(), source.clone());
+        let request = ops::MergePeople {
+            revision: ops::preview_person_merge(&fx.lib, &pair, model)
+                .unwrap()
+                .revision,
+            keep: keep.clone(),
+            source,
+        };
+        let mut merge = ops::with_index(&fx.lib, |tx, idx| {
+            ops::record_review_edit(tx, idx, model, |tx, idx| {
+                ops::merge_people(tx, idx, &request, model, None)
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap();
+        let removed = |id| {
+            fx.lib
+                .load_voiceprints(id)
+                .unwrap()
+                .explicitly_removed(&sample)
+        };
+        assert_eq!(removed(&keep), !forget);
+        merge.replay(&fx.lib, false).unwrap();
+        assert!(!removed(&keep));
+        assert_eq!(removed(&request.source), !forget);
+        merge.replay(&fx.lib, true).unwrap();
+        assert_eq!(removed(&keep), !forget);
+        let mut edit = ops::with_index(&fx.lib, |tx, idx| {
+            let spec = ops::plan_line_merge(&tx.load_meeting(&id)?, &[1], ops::MergeKeep::Second)?;
+            ops::record_review_edit(tx, idx, model, |tx, idx| {
+                ops::merge_transcript_lines(tx, idx, &id, &spec, model, &fx.config.live)
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap();
+        edit.replay(&fx.lib, false).unwrap();
+        let _ = super::tests::run(&fx, &cache);
+        assert_eq!(
+            fx.lib.load_meeting(&id).unwrap().utterance_people[0].person_id,
+            keep
+        );
+        let learned = || {
+            fx.lib
+                .load_voiceprints(&keep)
+                .unwrap()
+                .embeddings
+                .iter()
+                .any(|vp| vp.source.line.is_some())
+        };
+        assert!(!learned());
+        confirm(keep.as_str());
+        assert!(learned());
+        assert!(!removed(&keep));
+    }
+
+    #[test]
     fn queued_line_confirmation_cannot_reverse_a_later_removal() {
         use broscribe_core::ops;
         let (fx, id, _) = three_turns_with_confirmed_first();

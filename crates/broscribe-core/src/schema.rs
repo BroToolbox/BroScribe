@@ -1516,7 +1516,7 @@ impl Voiceprints {
         if self.removed_confirmations.is_empty() {
             return None;
         }
-        let key = sample.removal_key(&self.person_id)?;
+        let key = sample.removal_key()?;
         self.removed_confirmations
             .get(&key)
             .map(|r| r.stamp.as_str())
@@ -1529,7 +1529,7 @@ impl Voiceprints {
     /// A fresh confirmation renews only the audio it actually supplied.
     pub fn renew_confirmation(&mut self, sample: &Voiceprint) {
         if !self.removed_confirmations.is_empty()
-            && let Some(key) = sample.confirmation_key(&self.person_id)
+            && let Some(key) = sample.confirmation_key()
         {
             self.removed_confirmations.remove(&key);
         }
@@ -1563,20 +1563,20 @@ pub struct Voiceprint {
 impl Voiceprint {
     /// Captions and speaker activity are independently removable even on
     /// the same audio. Replaying a name cannot renew either sample.
-    pub(crate) fn removal_key(&self, person: &PersonId) -> Option<String> {
+    pub(crate) fn removal_key(&self) -> Option<String> {
         match self.source.kind {
-            VoiceprintKind::Captions | VoiceprintKind::UiActivity => Some(self.source.id_for(
-                person,
+            VoiceprintKind::Captions | VoiceprintKind::UiActivity => Some(self.source.sample_key(
+                "removal",
                 &self.model,
                 VoiceprintOrigin::of_source(&self.source)?,
             )),
-            _ => self.confirmation_key(person),
+            _ => self.confirmation_key(),
         }
     }
 
     /// Bind an explicit removal to the audio, independent of spelling edits
     /// and speaker renumbering. No audio, names or embeddings are retained.
-    pub(crate) fn confirmation_key(&self, person: &PersonId) -> Option<String> {
+    pub(crate) fn confirmation_key(&self) -> Option<String> {
         let source = &self.source;
         if !matches!(
             source.kind,
@@ -1591,7 +1591,7 @@ impl Voiceprint {
         if let Some(line) = &mut stable.line {
             line.text_sha256.clear();
         }
-        Some(stable.id_for(person, &self.model, VoiceprintOrigin::of_source(source)?))
+        Some(stable.sample_key("removal", &self.model, VoiceprintOrigin::of_source(source)?))
     }
 
     pub fn vector(&self) -> Result<Vec<f32>> {
@@ -1628,7 +1628,13 @@ pub struct VoiceprintSource {
 impl VoiceprintSource {
     /// The ID for this source, including line provenance when present.
     pub fn id_for(&self, person: &PersonId, model: &str, origin: VoiceprintOrigin<'_>) -> String {
-        let mut id = voiceprint_id(person, model, origin, self.start, self.end, self.kind);
+        self.sample_key(person.as_str(), model, origin)
+    }
+
+    // Sample IDs belong to a person. Removal keys already live inside a
+    // profile and must survive consolidation without retaining the old ID.
+    fn sample_key(&self, scope: &str, model: &str, origin: VoiceprintOrigin<'_>) -> String {
+        let mut id = voiceprint_key(scope, model, origin, self.start, self.end, self.kind);
         if let Some(line) = &self.line {
             let key = format!(
                 "{id}\n{:?}\n{:?}\n{}\n{}\n{}",
@@ -1798,12 +1804,23 @@ pub fn voiceprint_id(
     end: f64,
     kind: VoiceprintKind,
 ) -> String {
+    voiceprint_key(person.as_str(), model, origin, start, end, kind)
+}
+
+fn voiceprint_key(
+    scope: &str,
+    model: &str,
+    origin: VoiceprintOrigin<'_>,
+    start: f64,
+    end: f64,
+    kind: VoiceprintKind,
+) -> String {
     let source: &dyn std::fmt::Display = match &origin {
         VoiceprintOrigin::Recording { sha256 } => sha256,
         VoiceprintOrigin::Meeting { id } => id,
     };
     let key = format!(
-        "{person}\n{model}\n{source}\n{}\n{}\n{}",
+        "{scope}\n{model}\n{source}\n{}\n{}\n{}",
         (start * 1000.0).round() as i64,
         (end * 1000.0).round() as i64,
         kind.as_str()
