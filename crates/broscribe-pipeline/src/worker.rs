@@ -8388,25 +8388,102 @@ mod follow_up_tests {
         check_pending_confirmation_scope(true);
     }
 
-    #[test]
-    fn completed_renewal_after_forget_keeps_excluded_speech_out_of_a_merge() {
+    fn restricted_speaker_renewal() -> (
+        Fixture,
+        MeetingId,
+        PersonId,
+        broscribe_core::ops::ReviewEdit,
+    ) {
         use broscribe_core::ops;
         let (fx, id, person) = confirmed_first_with_turns(&[1, 1, 2, 1]);
         let speaker = SpeakerId::new(1).unwrap();
         let model = &fx.config.profile.speaker_embedding;
-        let drain = || super::tests::run(&fx, &fx._tmp.path().join("cache"));
-        let samples = || fx.lib.load_voiceprints(&person).unwrap().embeddings;
         ops::with_index(&fx.lib, |tx, idx| {
             ops::forget_voice(tx, idx, person.as_str())?;
             let line = ops::segment_fingerprint(&tx.load_meeting(&id)?.segments[1]);
             ops::set_utterance_people(tx, idx, &id, &[line], Some("Synthetic Bo"), model)
         })
         .unwrap();
-        let mut restricted = confirm_in_session(&fx, &id, speaker, &person);
-        drain();
-        let allowed = samples();
+        let restricted = confirm_in_session(&fx, &id, speaker, &person);
+        super::tests::run(&fx, &fx._tmp.path().join("cache"));
+        let allowed = fx.lib.load_voiceprints(&person).unwrap().embeddings;
         assert_eq!(allowed.len(), 1);
         assert_eq!(allowed[0].source.start, 9.);
+        (fx, id, person, restricted)
+    }
+
+    #[test]
+    fn undo_partial_renewal_withdraws_a_centroid_that_used_excluded_speech() {
+        use broscribe_core::ops;
+        let (fx, id, person, _) = restricted_speaker_renewal();
+        let speaker = SpeakerId::new(1).unwrap();
+        let model = &fx.config.profile.speaker_embedding;
+        let drain = || super::tests::run(&fx, &fx._tmp.path().join("cache"));
+        let prints = || fx.lib.load_voiceprints(&person).unwrap();
+        let centroid = || {
+            fx.lib
+                .load_meeting(&id)
+                .unwrap()
+                .speaker(speaker)
+                .unwrap()
+                .centroid
+                .clone()
+        };
+        let allowed = prints().embeddings;
+        ops::with_index(&fx.lib, |tx, idx| {
+            let line = ops::segment_fingerprint(&tx.load_meeting(&id)?.segments[1]);
+            ops::set_utterance_people(tx, idx, &id, &[line], None, model)
+        })
+        .unwrap();
+        let mut renewal = confirm_in_session(&fx, &id, speaker, &person);
+        drain();
+        let renewed = prints()
+            .embeddings
+            .into_iter()
+            .find(|p| p.source.start == 0.)
+            .unwrap();
+        assert_eq!(renewed.source.end, 6.);
+        let mut merge = ops::with_index(&fx.lib, |tx, idx| {
+            let spec =
+                ops::plan_line_merge(&tx.load_meeting(&id)?, &[0, 1], ops::MergeKeep::First)?;
+            ops::record_review_edit(tx, idx, model, |tx, idx| {
+                ops::merge_transcript_lines(tx, idx, &id, &spec, model, &fx.config.live)
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap();
+        merge.replay(&fx.lib, false).unwrap();
+        drain();
+        assert_eq!(centroid().unwrap().ranges, [[0., 6.], [9., 12.]]);
+        let check = || {
+            let current = prints();
+            assert!(current.explicitly_removed(&renewed));
+            assert_eq!(current.embeddings, allowed);
+            assert!(centroid().is_none_or(|c| c.ranges == [[9., 12.]]));
+        };
+        for redo in [false, true, false] {
+            renewal.replay(&fx.lib, redo).unwrap();
+            if redo {
+                drain();
+                assert!(prints().embeddings.contains(&renewed));
+            } else {
+                check();
+                drain();
+                check();
+            }
+        }
+    }
+
+    #[test]
+    fn completed_renewal_after_forget_keeps_excluded_speech_out_of_a_merge() {
+        use broscribe_core::ops;
+        let (fx, id, person, mut restricted) = restricted_speaker_renewal();
+        let speaker = SpeakerId::new(1).unwrap();
+        let model = &fx.config.profile.speaker_embedding;
+        let drain = || super::tests::run(&fx, &fx._tmp.path().join("cache"));
+        let samples = || fx.lib.load_voiceprints(&person).unwrap().embeddings;
+        let allowed = samples();
         let mut merge = ops::with_index(&fx.lib, |tx, idx| {
             let spec = ops::plan_line_merge(&tx.load_meeting(&id)?, &[0], ops::MergeKeep::First)?;
             ops::record_review_edit(tx, idx, model, |tx, idx| {
@@ -8429,6 +8506,16 @@ mod follow_up_tests {
             merge.replay(&fx.lib, redo).unwrap();
             check();
         }
+        let centroid = || {
+            fx.lib
+                .load_meeting(&id)
+                .unwrap()
+                .speaker(speaker)
+                .unwrap()
+                .centroid
+                .clone()
+        };
+        let compatible = centroid().unwrap();
         let mut fresh = confirm_in_session(&fx, &id, speaker, &person);
         drain();
         assert!(
@@ -8438,28 +8525,20 @@ mod follow_up_tests {
         );
         fresh.replay(&fx.lib, false).unwrap();
         check();
+        assert_eq!(centroid(), Some(compatible));
         merge.replay(&fx.lib, false).unwrap();
         check();
         // Merge Undo rebuilt the centroid from the authorized turn. Undo
         // of the name itself must also withdraw that derived evidence.
-        let has_centroid = || {
-            fx.lib
-                .load_meeting(&id)
-                .unwrap()
-                .speaker(speaker)
-                .unwrap()
-                .centroid
-                .is_some()
-        };
-        assert!(has_centroid());
+        assert!(centroid().is_some());
         for redo in [false, true, false] {
             restricted.replay(&fx.lib, redo).unwrap();
             if redo {
                 check();
             } else {
-                assert!(samples().is_empty() && !has_centroid());
+                assert!(samples().is_empty() && centroid().is_none());
                 drain();
-                assert!(samples().is_empty() && !has_centroid());
+                assert!(samples().is_empty() && centroid().is_none());
             }
         }
     }

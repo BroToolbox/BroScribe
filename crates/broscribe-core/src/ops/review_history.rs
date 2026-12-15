@@ -595,6 +595,32 @@ impl MeetingChange {
         })
     }
 
+    // A refresh after naming can combine a newly authorized turn with
+    // earlier speech. Check the exclusions Undo will actually publish,
+    // including the remaining intervals of a partially renewed removal.
+    fn withdraw_excluded_centroids(
+        &self,
+        meeting: &mut Meeting,
+        person: &PersonId,
+        prints: &Voiceprints,
+    ) -> Result<()> {
+        for delta in &self.speakers {
+            let named = &delta.after;
+            if named.assignment != Assignment::Confirmed || named.named_person() != Some(person) {
+                continue;
+            }
+            let excluded = prints.removed_speaker_ranges(meeting, named.id);
+            let speaker = meeting.speaker_mut(named.id).ok_or_else(changed)?;
+            if super::transcript_edits::centroid_is_contaminated(
+                speaker.centroid.as_ref(),
+                &excluded,
+            ) {
+                speaker.centroid = None;
+            }
+        }
+        Ok(())
+    }
+
     fn affects_identity(&self) -> bool {
         !self.speakers.is_empty()
             || !self.speakers_added.is_empty()
@@ -1352,6 +1378,12 @@ impl ProfileChange {
         prints.embeddings.len() != count
     }
 
+    fn restores_removal(&self, redo: bool) -> bool {
+        self.removed_confirmations
+            .values()
+            .any(|change| change.sides(redo).1.is_some())
+    }
+
     fn apply(&self, state: &mut ProfileState, redo: bool, edit: &ReviewEdit) -> Result<()> {
         let retry = edit.retrying;
         let exists = state.details.is_some();
@@ -1523,10 +1555,7 @@ impl ProfileChange {
         // A removal leaves separately stored turns alone, but it cannot
         // silently succeed if the worker has since replaced the removed
         // centroid with new turns. A merge can affect either profile.
-        let restoring_removal = self
-            .removed_confirmations
-            .values()
-            .any(|change| change.sides(redo).1.is_some());
+        let restoring_removal = self.restores_removal(redo);
         if prints.embeddings.iter().any(|p| {
             (edit.merge.is_some()
                 || self.prints.contains_key(&p.id)
@@ -2729,7 +2758,14 @@ impl ReviewEdit {
             }
             change.apply(&mut profile, redo, self)?;
             if self.merge.is_none() {
-                for (meeting_id, restored) in &meetings {
+                for (meeting_id, restored) in &mut meetings {
+                    if !redo && change.restores_removal(redo) {
+                        self.meetings[meeting_id].withdraw_excluded_centroids(
+                            restored,
+                            id,
+                            &profile.prints,
+                        )?;
+                    }
                     if self.meetings[meeting_id].split_or_merge(self.line_merge)
                         && change.restore_lost_matches(
                             &originals[meeting_id],

@@ -2985,7 +2985,7 @@ fn utterance_matches_fp(up: &UtterancePerson, fp: &SegmentFingerprint) -> bool {
         && up.text_sha256 == fp.text_sha256
 }
 
-fn centroid_is_contaminated(
+pub(super) fn centroid_is_contaminated(
     centroid: Option<&schema::Centroid>,
     removed_spans: &[(f64, f64)],
 ) -> bool {
