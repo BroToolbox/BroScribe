@@ -28,7 +28,7 @@ use super::{
 use crate::index::Index;
 use crate::live_identity;
 use crate::publication::TranscriptRevision;
-use crate::queue::{self, Queue};
+use crate::queue;
 use crate::schema::{
     self, Assignment, AutoNameSource, Meeting, RecordingState, Segment, Speaker, UtterancePerson,
     Word, sha256_hex,
@@ -836,6 +836,9 @@ pub struct SplitOutcome {
     pub voiceprints_withdrawn: usize,
     /// Whether a background centroid/voice-learning refresh job was queued.
     pub reembed_queued: bool,
+    /// Problems with follow-up work after the split was published.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub followup_warnings: Vec<&'static str>,
 }
 
 /// Unique queue key for a post-split confirmation refresh so a still-running
@@ -1534,35 +1537,31 @@ pub fn split_transcript_line(
     speakers_to_reembed.retain(|id| !forgotten.contains(id));
     reconfirm_speakers.retain(|(id, _)| !forgotten.contains(id));
 
-    // Mark generated content stale and save meeting + SQLite index.
     meeting.set_generated_stale();
-    save_and_index(tx, index, &mut meeting)?;
-
-    // Enqueue background embedding / voice-learning follow-ups when audio is available.
-    let mut reembed_queued = false;
-    let audio_available = meeting
+    let mut requests = Vec::new();
+    if meeting
         .recording
         .as_ref()
-        .is_some_and(|r| r.state == RecordingState::Available);
-    if audio_available {
-        let queue = Queue::open(tx.root())?;
-        for request in speaker_refresh_requests(
+        .is_some_and(|r| r.state == RecordingState::Available)
+    {
+        requests = speaker_refresh_requests(
             tx,
             &meeting,
             model,
             &revision,
             speakers_to_reembed,
             reconfirm_speakers,
-        )? {
-            queue.enqueue_confirmation(tx, &request.key, request.input, &revision)?;
-            reembed_queued = true;
-        }
-        if let Some(left_up) = &left_attributed {
-            reembed_queued |=
-                queue_line_confirmations(tx, &meeting, model, std::iter::once(left_up), true)?;
-        }
+        )?;
+        requests.extend(super::attribution::line_confirmation_requests(
+            tx,
+            &meeting,
+            model,
+            left_attributed.iter(),
+            true,
+        )?);
     }
-
+    let (reembed_queued, followup_warnings) =
+        publish_with_confirmations(tx, index, &mut meeting, requests)?;
     Ok(SplitOutcome {
         meeting_id: meeting.id,
         left_segment_id,
@@ -1573,7 +1572,49 @@ pub fn split_transcript_line(
         split_at_s,
         voiceprints_withdrawn,
         reembed_queued,
+        followup_warnings,
     })
+}
+
+// The meeting rename commits the edit and its follow-ups together. Failures
+// after that point must still return a receipt to the session's Undo stack.
+fn publish_with_confirmations(
+    tx: &mut WriteTx<'_>,
+    index: &mut Index,
+    meeting: &mut Meeting,
+    requests: Vec<queue::ConfirmationRequest>,
+) -> Result<(bool, Vec<&'static str>)> {
+    let has_requests = !requests.is_empty();
+    meeting.pending_confirmations.extend(requests);
+    meeting.updated_at = schema::now();
+    let mut followup_warnings = Vec::new();
+    if let Some(error) = tx.publish_transcript_edit(meeting)? {
+        tracing::warn!(
+            code = error.code(),
+            "transcript edit published; meeting save incomplete"
+        );
+        followup_warnings.push("meeting_save_incomplete");
+    }
+    if let Err(error) = index.upsert_meeting(tx, meeting) {
+        tracing::warn!(
+            code = error.code(),
+            "transcript edit saved; index refresh failed"
+        );
+        followup_warnings.push("index_refresh_failed");
+    }
+    let reembed_queued = match queue::dispatch_confirmations(tx, meeting) {
+        Ok(()) => has_requests,
+        Err(error) => {
+            tracing::warn!(
+                code = error.code(),
+                "transcript edit saved; confirmation requests will retry"
+            );
+            followup_warnings.push("voice_refresh_pending");
+            false
+        }
+    };
+
+    Ok((reembed_queued, followup_warnings))
 }
 
 // ---- Merging adjacent lines ----
@@ -2699,39 +2740,11 @@ fn merge_lines_locked(
         }
     }
 
-    let has_requests = !requests.is_empty();
-    meeting.pending_confirmations.extend(requests);
-    meeting.updated_at = schema::now();
-    let mut followup_warnings = Vec::new();
-    if let Some(error) = tx.publish_transcript_edit(&meeting)? {
-        tracing::warn!(
-            code = error.code(),
-            "transcript merge published; meeting save incomplete"
-        );
-        followup_warnings.push("meeting_save_incomplete");
-    }
+    let (reembed_queued, followup_warnings) =
+        publish_with_confirmations(tx, index, &mut meeting, requests)?;
     if let Some(capture) = &mut tx.review_edit {
         capture.line_merge = true;
     }
-    if let Err(error) = index.upsert_meeting(tx, &meeting) {
-        tracing::warn!(
-            code = error.code(),
-            "transcript merge saved; index refresh failed"
-        );
-        followup_warnings.push("index_refresh_failed");
-    }
-    let reembed_queued = match queue::dispatch_confirmations(tx, &mut meeting) {
-        Ok(()) => has_requests,
-        Err(error) => {
-            tracing::warn!(
-                code = error.code(),
-                "transcript merge saved; confirmation requests will retry"
-            );
-            followup_warnings.push("voice_refresh_pending");
-            false
-        }
-    };
-
     Ok(MergeLinesOutcome {
         meeting_id: meeting.id,
         speaker: kept_shown,
@@ -3057,6 +3070,7 @@ fn merge_ranges(mut ranges: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::queue::Queue;
     use crate::render::PeopleLookup;
     use crate::schema::{
         Centroid, ProcessingStatus, Source, Strength, Voiceprint, VoiceprintKind, VoiceprintSource,
@@ -6071,6 +6085,49 @@ mod tests {
             !jobs
                 .iter()
                 .any(|job| job.input["speakers"] == serde_json::json!([sid(3)]))
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn saved_split_retries_confirmation_and_keeps_undo_after_queue_failure() {
+        use std::{fs, os::unix::fs::PermissionsExt as _};
+        let mut meeting = test_meeting();
+        meeting.recording = Some(available_recording());
+        meeting.speakers[0].centroid = None;
+        let (_tmp, lib) = merge_library(&meeting, &[]);
+        let queue = Queue::open(lib.root()).unwrap();
+        queue.check_meeting_idle(&meeting).unwrap();
+        let spec = plan_line_split(
+            &meeting,
+            &[0],
+            2,
+            SplitSpeakerTarget::Speaker { speaker_id: sid(2) },
+        )
+        .unwrap();
+        let before = fs::metadata(queue.dir()).unwrap().permissions();
+        fs::set_permissions(queue.dir(), fs::Permissions::from_mode(0o500)).unwrap();
+        let result = super::super::with_index(&lib, |tx, idx| {
+            super::super::record_review_edit(tx, idx, "test", |tx, idx| {
+                split_transcript_line(tx, idx, &meeting.id, &spec, "test")
+            })
+        });
+        fs::set_permissions(queue.dir(), before).unwrap();
+        let (outcome, edit) = result.unwrap();
+        assert_eq!(outcome.followup_warnings, ["voice_refresh_pending"]);
+        assert!(!outcome.reembed_queued);
+        lib.write(|tx| {
+            let mut split = tx.load_meeting(&meeting.id)?;
+            assert_eq!(split.pending_confirmations.len(), 1);
+            queue::dispatch_confirmations(tx, &mut split)?;
+            assert!(split.pending_confirmations.is_empty());
+            Ok(())
+        })
+        .unwrap();
+        edit.unwrap().replay(&lib, false).unwrap();
+        assert_eq!(
+            lib.load_meeting(&meeting.id).unwrap().segments,
+            meeting.segments
         );
     }
 

@@ -1935,16 +1935,15 @@ impl ReviewCapture {
                 }
                 let Some(lines) = &change.lines else { continue };
                 if lines.before.iter().any(|line| !lines.after.contains(line)) {
-                    let manual = change.segments.is_empty() && !self.line_merge;
                     queue::visit_pending_lines(lib, before, model, |line, key, input| {
                         if lines.after.contains(line) {
                             return;
                         }
-                        // A replacement or clear can supersede an explicit
-                        // renewal. An automatic refresh would lose its stamps.
-                        if manual
-                            && let Some(request) =
-                                queue::pending_line_request(lib, before, key, input, line)
+                        // Undo must resume the original explicit request even
+                        // when a merge or split displaced the line. An automatic
+                        // refresh cannot renew the removed sample.
+                        if let Some(request) =
+                            queue::pending_line_request(lib, before, key, input, line)
                         {
                             if !pending_names.contains(&request) {
                                 pending_names.push(request);

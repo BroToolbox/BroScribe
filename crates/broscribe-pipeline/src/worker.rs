@@ -8830,10 +8830,37 @@ mod follow_up_tests {
         assert!(removed.embeddings.is_empty());
 
         confirm();
+        // Displace the explicit renewal before extraction. Once the original
+        // job is stale, only Undo's captured request can renew the removal.
+        let mut edit = ops::with_index(&fx.lib, |tx, idx| {
+            let spec = ops::plan_line_merge(&tx.load_meeting(&id)?, &[1], ops::MergeKeep::Second)?;
+            ops::record_review_edit(tx, idx, model, |tx, idx| {
+                ops::merge_transcript_lines(tx, idx, &id, &spec, model, &fx.config.live)
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap();
+        let _ = super::tests::run(&fx, &cache);
+        assert!(
+            fx.lib
+                .load_voiceprints(&person)
+                .unwrap()
+                .explicitly_removed(&sample)
+        );
+        edit.replay(&fx.lib, false).unwrap();
         let _ = super::tests::run(&fx, &cache);
         let renewed = fx.lib.load_voiceprints(&person).unwrap();
         assert!(!renewed.explicitly_removed(&sample));
         assert_eq!(renewed.embeddings.len(), 1);
+        edit.replay(&fx.lib, true).unwrap();
+        assert!(
+            fx.lib
+                .load_voiceprints(&person)
+                .unwrap()
+                .embeddings
+                .is_empty()
+        );
     }
 
     #[test]

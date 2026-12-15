@@ -1111,7 +1111,16 @@ impl MeetingView {
                         .and_then(|d| d.speakers.iter().find(|r| r.id == outcome.new_speaker))
                         .map(|r| r.label.clone())
                         .unwrap_or_else(|| voice_label(outcome.new_speaker));
-                    let suffix = if outcome.reembed_queued {
+                    let suffix = if outcome
+                        .followup_warnings
+                        .contains(&"meeting_save_incomplete")
+                    {
+                        " Check the library before closing. The save did not finish."
+                    } else if outcome.followup_warnings.contains(&"index_refresh_failed") {
+                        " The library index could not be refreshed."
+                    } else if outcome.followup_warnings.contains(&"voice_refresh_pending") {
+                        " Voice updates will retry during recording maintenance."
+                    } else if outcome.reembed_queued {
                         " Updating voice data in the background."
                     } else {
                         ""

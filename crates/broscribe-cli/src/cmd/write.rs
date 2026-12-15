@@ -598,7 +598,7 @@ pub(super) fn split_transcript(
         None => ops::SplitSpeakerTarget::NewSpeaker,
     };
 
-    let (outcome, publication) = ops::with_index_checked(
+    let (mut outcome, publication) = ops::with_index_checked(
         &lib,
         || ctx.check_request_cancelled(),
         |tx, index| {
@@ -656,8 +656,17 @@ pub(super) fn split_transcript(
         },
     )?;
 
-    super::after_identity(ctx, &lib, &config, std::slice::from_ref(&publication));
-    let needs_worker = outcome.reembed_queued || outcome.voiceprints_withdrawn > 0;
+    transcript_followups(
+        ctx,
+        &lib,
+        &config,
+        &publication,
+        "split",
+        &mut outcome.followup_warnings,
+    );
+    let needs_worker = outcome.reembed_queued
+        || outcome.voiceprints_withdrawn > 0
+        || outcome.followup_warnings.contains(&"voice_refresh_pending");
     let agent_notified = needs_worker && matches!(super::kick_agent(ctx), Ok(true));
     let mut value = to_value(&outcome)?;
     value["agent_notified"] = json!(agent_notified);
@@ -675,6 +684,32 @@ pub(super) fn split_transcript(
             outcome.new_speaker
         )
     })
+}
+
+fn transcript_followups(
+    ctx: &mut Ctx<'_>,
+    lib: &broscribe_core::Library,
+    config: &broscribe_core::config::Config,
+    publication: &TranscriptRevision,
+    action: &str,
+    warnings: &mut Vec<&'static str>,
+) {
+    if !super::after_identity(ctx, lib, config, std::slice::from_ref(publication)) {
+        warnings.push("search_refresh_failed");
+    }
+    for warning in warnings.iter() {
+        let detail = match *warning {
+            "voice_refresh_pending" => {
+                "Voice confirmation will retry during recording maintenance."
+            }
+            "search_refresh_failed" => "Search may be out of date.",
+            "meeting_save_incomplete" => {
+                "The meeting was updated, but the save did not finish. Check the library before closing."
+            }
+            _ => "The library index could not be refreshed.",
+        };
+        ctx.note(format!("Transcript {action} saved. {detail}"));
+    }
 }
 
 /// `transcript merge --spec-stdin`: the core spec, or one line moved `from`
@@ -762,27 +797,14 @@ pub(super) fn merge_transcript(
         },
     )?;
 
-    if !super::after_identity(
+    transcript_followups(
         ctx,
         &lib,
         &config,
-        std::slice::from_ref(&outcome.publication),
-    ) {
-        outcome.followup_warnings.push("search_refresh_failed");
-    }
-    for warning in &outcome.followup_warnings {
-        let detail = match *warning {
-            "voice_refresh_pending" => {
-                "Voice confirmation will retry during recording maintenance."
-            }
-            "search_refresh_failed" => "Search may be out of date.",
-            "meeting_save_incomplete" => {
-                "The meeting was updated, but the save did not finish. Check the library before closing."
-            }
-            _ => "The library index could not be refreshed.",
-        };
-        ctx.note(format!("Transcript merge saved. {detail}"));
-    }
+        &outcome.publication,
+        "merge",
+        &mut outcome.followup_warnings,
+    );
     let needs_worker = outcome.reembed_queued
         || outcome.voiceprints_withdrawn > 0
         || outcome.learning_requested
