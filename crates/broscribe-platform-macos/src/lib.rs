@@ -9,6 +9,7 @@ mod browser;
 mod calendar;
 mod decoder;
 mod devices;
+mod dictation;
 mod display;
 mod encoder;
 mod keychain;
@@ -49,6 +50,7 @@ pub use calendar::{
 };
 pub use decoder::MacMediaDecoder;
 pub use devices::MacDeviceInfo;
+pub use dictation::{MacDictationOutput, MacGlobalHotkeyMonitor, MacSystemAudioMuter};
 pub use display::MacDisplayAccessibility;
 pub use encoder::MacAudioEncoder;
 pub use keychain::{KEYCHAIN_SERVICE, MacKeychain, profile_identity};

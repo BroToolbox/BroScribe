@@ -40,6 +40,9 @@ fn settings_url(pane: SettingsPane) -> Option<&'static str> {
         SettingsPane::Accessibility => {
             "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
         }
+        SettingsPane::InputMonitoring => {
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"
+        }
         SettingsPane::Notifications => {
             "x-apple.systempreferences:com.apple.Notifications-Settings.extension"
         }
@@ -112,6 +115,10 @@ mod tests {
         assert_eq!(
             settings_url(SettingsPane::LoginItems),
             Some("x-apple.systempreferences:com.apple.LoginItems-Settings.extension")
+        );
+        assert_eq!(
+            settings_url(SettingsPane::InputMonitoring),
+            Some("x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent")
         );
         assert!(!MacSystemSettings.supports(SettingsPane::Taskbar));
     }

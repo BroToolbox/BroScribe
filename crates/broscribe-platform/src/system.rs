@@ -57,6 +57,7 @@ pub enum SettingsPane {
     Microphone,
     SystemAudio,
     Accessibility,
+    InputMonitoring,
     Notifications,
     LoginItems,
     Taskbar,

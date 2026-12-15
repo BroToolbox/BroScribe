@@ -175,7 +175,9 @@ fn settings_url(pane: SettingsPane) -> Option<&'static str> {
         SettingsPane::Notifications => "ms-settings:notifications",
         SettingsPane::LoginItems => "ms-settings:startupapps",
         SettingsPane::Taskbar => "ms-settings:taskbar",
-        SettingsPane::SystemAudio | SettingsPane::Accessibility => return None,
+        SettingsPane::SystemAudio | SettingsPane::Accessibility | SettingsPane::InputMonitoring => {
+            return None;
+        }
     })
 }
 
@@ -1286,6 +1288,7 @@ mod tests {
         );
         assert!(!WinSystemSettings.supports(SettingsPane::Accessibility));
         assert!(!WinSystemSettings.supports(SettingsPane::SystemAudio));
+        assert!(!WinSystemSettings.supports(SettingsPane::InputMonitoring));
     }
 
     #[test]
