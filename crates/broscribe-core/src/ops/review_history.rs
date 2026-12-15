@@ -1048,10 +1048,10 @@ impl ProfileChange {
         );
     }
 
-    fn request_samples<'a>(
-        request: &'a queue::ConfirmationRequest,
+    fn request_lines(
+        request: &queue::ConfirmationRequest,
         meeting: &Meeting,
-    ) -> Result<impl Fn(&Voiceprint) -> bool + 'a> {
+    ) -> Result<Vec<SegmentFingerprint>> {
         let input = &request.input;
         let mut lines = Vec::new();
         if input.get("lines").is_some() {
@@ -1063,6 +1063,15 @@ impl ProfileChange {
                 }
             }
         }
+        Ok(lines)
+    }
+
+    fn request_samples<'a>(
+        request: &'a queue::ConfirmationRequest,
+        meeting: &Meeting,
+    ) -> Result<impl Fn(&Voiceprint) -> bool + 'a> {
+        let input = &request.input;
+        let lines = Self::request_lines(request, meeting)?;
         Ok(move |print: &Voiceprint| {
             print.source.kind == VoiceprintKind::Confirmation
                 && print.source.meeting_id.as_ref() == Some(request.revision.meeting())
@@ -1126,7 +1135,14 @@ impl ProfileChange {
             return Ok(false);
         }
         let mut shared = BTreeSet::new();
-        let mut earlier_grants = Vec::new();
+        let mut shared_keys = BTreeSet::new();
+        // Compare decisions even if the profile cap evicted the sample.
+        // Speaker grants release intervals. Line grants release individual
+        // removal keys belonging to a particular recording and line.
+        let mut released = speech.cloned();
+        if let Some(released) = &mut released {
+            current.exclude_removals(released);
+        }
         let speaker = speaker.map(|s| s.to_string());
         for (request, meeting, earlier) in requests
             .before
@@ -1148,33 +1164,47 @@ impl ProfileChange {
             {
                 continue;
             }
-            if earlier {
-                earlier_grants.push(stamps.as_slice());
-            } else if let Some(speech) = speech {
-                // A later profile cap can evict a renewed sample. Recover
-                // the released intervals from the decision itself, limited
-                // to this name's original turns and removal permissions.
-                let mut released = speech.clone();
-                current.exclude_removals(&mut released);
-                for (key, removal) in &self.known_removals {
-                    let authorized = |grant: &[Value]| {
-                        removal.stamps(None).all(|s| grant.iter().any(|v| v == s))
-                    };
-                    if !removal.decision.covers_speech_in(&released)
-                        || !authorized(stamps)
-                        || earlier_grants.iter().any(|grant| authorized(grant))
-                    {
+            let recording = meeting.recording.as_ref().map(|r| r.sha256.as_str());
+            let lines: BTreeSet<_> = Self::request_lines(request, meeting)?
+                .iter()
+                .map(|line| line.removal_scope(&meeting.id, recording))
+                .collect();
+            for (key, removal) in &self.known_removals {
+                if shared_keys.contains(key) {
+                    continue;
+                }
+                let decision = &removal.decision;
+                let remaining = if let Some(audio) = &released {
+                    if !decision.covers_speech_in(audio) {
                         continue;
                     }
-                    let remaining = removal.decision.remaining_after_speech(&released);
+                    decision.remaining_after_speech(audio)
+                } else if decision
+                    .line_scope
+                    .as_ref()
+                    .is_some_and(|s| lines.contains(s))
+                    && !current.removed_confirmations.contains_key(key)
+                {
+                    None
+                } else {
+                    continue;
+                };
+                if !removal.stamps(None).all(|s| stamps.iter().any(|v| v == s)) {
+                    continue;
+                }
+                if earlier {
+                    shared_keys.insert(key);
+                } else {
                     self.removed_confirmations
                         .entry(key.clone())
                         .or_insert_with(|| Change {
-                            before: Some(removal.decision.clone()),
+                            before: Some(decision.clone()),
                             after: None,
                         })
                         .after = remaining;
                 }
+            }
+            if !earlier && released.is_some() {
                 continue;
             }
             let matches = Self::request_samples(request, meeting)?;

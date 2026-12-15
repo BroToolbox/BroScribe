@@ -617,6 +617,20 @@ pub struct SegmentFingerprint {
     pub text_sha256: String,
 }
 
+impl SegmentFingerprint {
+    // One line can produce several model-sized samples. Identify their
+    // common source without retaining text or depending on its spelling.
+    pub(crate) fn removal_scope(&self, meeting: &MeetingId, recording: Option<&str>) -> String {
+        let scope = format!(
+            "{meeting}\n{recording:?}\n{:?}\n{}\n{}",
+            self.track,
+            self.start.to_bits(),
+            self.end.to_bits(),
+        );
+        sha256_hex(scope.as_bytes())
+    }
+}
+
 /// A user's attribution of one transcript segment to a person, overriding
 /// its speaker's person for that segment only. The segment is identified by
 /// its fingerprint: track, exact start and end, and the SHA-256 of its text.
@@ -1507,6 +1521,8 @@ pub(crate) struct RemovalDecision {
     id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     speech: Option<RemovedSpeech>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) line_scope: Option<String>,
 }
 
 impl RemovalDecision {
@@ -1535,6 +1551,7 @@ impl RemovalDecision {
         (!speech.is_empty()).then(|| Self {
             id: self.id.clone(),
             speech: Some(speech),
+            line_scope: None,
         })
     }
 }
@@ -1710,16 +1727,28 @@ impl Voiceprints {
 
     pub(crate) fn mark_removed(&mut self, sample: &Voiceprint) {
         if let Some(key) = sample.removal_key() {
-            self.record_removal(key, sample.speaker_audio());
+            let source = &sample.source;
+            let line_scope = source
+                .line
+                .as_ref()
+                .zip(source.meeting_id.as_ref())
+                .map(|(line, meeting)| line.removal_scope(meeting, source.sha256.as_deref()));
+            self.record_removal(key, sample.speaker_audio(), line_scope);
         }
     }
 
-    fn record_removal(&mut self, key: String, speech: Option<RemovedSpeech>) {
+    fn record_removal(
+        &mut self,
+        key: String,
+        speech: Option<RemovedSpeech>,
+        line_scope: Option<String>,
+    ) {
         self.restore_removal(
             key,
             RemovalDecision {
                 id: format!("{:032x}", rand::random::<u128>()),
                 speech,
+                line_scope,
             },
         );
     }
@@ -1735,7 +1764,7 @@ impl Voiceprints {
         if let Some(mut speech) = RemovedSpeech::from_turns(meeting, track, turns) {
             self.exclude_decided_speech(&mut speech, &self.confirmed_speech());
             if !speech.is_empty() {
-                self.record_removal(speech.key(), Some(speech));
+                self.record_removal(speech.key(), Some(speech), None);
             }
         }
     }

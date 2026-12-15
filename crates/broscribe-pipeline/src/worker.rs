@@ -8466,6 +8466,78 @@ mod follow_up_tests {
         (fx, id, person, restricted)
     }
 
+    fn evict_second_copy(fx: &Fixture, person: &PersonId, renewed: &Voiceprint) -> Vec<Voiceprint> {
+        let model = &fx.config.profile.speaker_embedding;
+        // Both turns have the same tone. Diverse samples from another
+        // meeting displace the second copy at the profile limit.
+        let mut profile = fx.lib.load_voiceprints(person).unwrap();
+        let other = full_voice_profile(person, model, renewed.dim);
+        for mut sample in other.embeddings.into_iter().skip(1) {
+            let mut vector = vec![0.; renewed.dim];
+            (vector[0], vector[1]) = (sample.source.start as f32 * 0.05).sin_cos();
+            sample.vector_b64 = schema::encode_vector(&vector);
+            profile.embeddings.push(sample);
+        }
+        broscribe_core::ops::cap_confirmed_voiceprints(&mut profile, model).unwrap();
+        assert_eq!(profile.embeddings.len(), identity::MAX_CONFIRMED);
+        assert!(!profile.embeddings.contains(renewed));
+        fx.lib.write(|tx| tx.save_voiceprints(&profile)).unwrap();
+        profile.embeddings
+    }
+
+    #[test]
+    fn undo_line_renewal_after_eviction_restores_only_the_line_removal() {
+        use broscribe_core::ops;
+        let (fx, id, person) = confirmed_first_with_turns(&[1, 2, 1]);
+        let model = &fx.config.profile.speaker_embedding;
+        let drain = || super::tests::run(&fx, &fx._tmp.path().join("cache"));
+        let prints = || fx.lib.load_voiceprints(&person).unwrap();
+        let confirm = || {
+            ops::with_index(&fx.lib, |tx, idx| {
+                ops::record_review_edit(tx, idx, model, |tx, idx| {
+                    let fp = ops::segment_fingerprint(&tx.load_meeting(&id)?.segments[0]);
+                    ops::set_utterance_people(tx, idx, &id, &[fp], Some(person.as_str()), model)
+                })
+            })
+            .unwrap()
+            .1
+            .unwrap()
+        };
+        let speaker = prints()
+            .embeddings
+            .into_iter()
+            .find(|p| p.source.start == 0.)
+            .unwrap();
+        remove_in_session(&fx, &person, &speaker.id);
+        confirm();
+        drain();
+        let line = prints()
+            .embeddings
+            .into_iter()
+            .find(|p| p.source.line.is_some())
+            .unwrap();
+        assert!(prints().explicitly_removed(&speaker));
+        remove_in_session(&fx, &person, &line.id);
+        let mut renewal = confirm();
+        drain();
+        assert!(prints().explicitly_removed(&speaker));
+        assert!(!prints().explicitly_removed(&line));
+        let renewed = prints()
+            .embeddings
+            .into_iter()
+            .find(|p| p.id == line.id)
+            .unwrap();
+        let expected = evict_second_copy(&fx, &person, &renewed);
+        for redo in [false, true, false] {
+            renewal.replay(&fx.lib, redo).unwrap();
+            drain();
+            let current = prints();
+            assert!(current.explicitly_removed(&speaker));
+            assert_eq!(current.explicitly_removed(&line), !redo);
+            assert_eq!(current.embeddings, expected);
+        }
+    }
+
     #[test]
     fn undo_partial_renewal_withdraws_a_centroid_that_used_excluded_speech() {
         check_undo_partial_renewal(false);
@@ -8519,24 +8591,11 @@ mod follow_up_tests {
         merge.replay(&fx.lib, false).unwrap();
         drain();
         assert_eq!(centroid().unwrap().ranges, [[0., 6.], [9., 12.]]);
-        let mut expected = allowed;
-        if evict {
-            // Both turns have the same tone. Diverse samples from another
-            // meeting displace the second copy at the profile limit.
-            let mut profile = prints();
-            let other = full_voice_profile(&person, model, renewed.dim);
-            for mut sample in other.embeddings.into_iter().skip(1) {
-                let mut vector = vec![0.; renewed.dim];
-                (vector[0], vector[1]) = (sample.source.start as f32 * 0.05).sin_cos();
-                sample.vector_b64 = schema::encode_vector(&vector);
-                profile.embeddings.push(sample);
-            }
-            ops::cap_confirmed_voiceprints(&mut profile, model).unwrap();
-            assert_eq!(profile.embeddings.len(), identity::MAX_CONFIRMED);
-            assert!(!profile.embeddings.contains(&renewed));
-            fx.lib.write(|tx| tx.save_voiceprints(&profile)).unwrap();
-            expected = profile.embeddings;
-        }
+        let expected = if evict {
+            evict_second_copy(&fx, &person, &renewed)
+        } else {
+            allowed
+        };
         let check = || {
             let current = prints();
             assert!(current.explicitly_removed(&renewed));
