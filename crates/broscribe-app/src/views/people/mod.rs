@@ -4681,6 +4681,7 @@ mod tests {
             end: 7.5,
             ranges: Vec::new(),
             speaker_id: None,
+            speaker_track: None,
             speaker_namespace: String::new(),
             line: None,
         };
@@ -4703,6 +4704,7 @@ mod tests {
             end: 4.0,
             ranges: Vec::new(),
             speaker_id: None,
+            speaker_track: None,
             speaker_namespace: String::new(),
             line: None,
         };
@@ -4715,6 +4717,7 @@ mod tests {
             end: 2.0,
             ranges: Vec::new(),
             speaker_id: None,
+            speaker_track: None,
             speaker_namespace: String::new(),
             line: None,
         };

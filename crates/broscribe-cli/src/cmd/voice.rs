@@ -1317,6 +1317,7 @@ fn enrollment_voiceprint(
             end,
             ranges: Vec::new(),
             speaker_id: None,
+            speaker_track: None,
             speaker_namespace: String::new(),
             line: None,
         },

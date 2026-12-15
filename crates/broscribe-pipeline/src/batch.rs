@@ -2539,6 +2539,7 @@ fn hint_voiceprint(person: &PersonId, model: &str, s: &PooledSample) -> Voicepri
             end: s.end,
             ranges: vec![[s.start as f32, s.end as f32]],
             speaker_id: None,
+            speaker_track: None,
             speaker_namespace: String::new(),
             line: None,
         },

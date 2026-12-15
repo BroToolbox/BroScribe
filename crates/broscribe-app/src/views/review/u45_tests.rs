@@ -1622,6 +1622,7 @@ fn to_double_check_supports_change_to_closer_unconfirm_keep_reopen_and_outlier_r
                         end: 4.0,
                         ranges: Vec::new(),
                         speaker_id: None,
+                        speaker_track: None,
                         speaker_namespace: String::new(),
                         line: None,
                     },

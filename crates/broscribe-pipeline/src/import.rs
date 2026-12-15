@@ -5843,6 +5843,7 @@ mod model_switch_tests {
                 end: 4.0,
                 ranges: Vec::new(),
                 speaker_id: None,
+                speaker_track: None,
                 speaker_namespace: String::new(),
                 line: None,
             },

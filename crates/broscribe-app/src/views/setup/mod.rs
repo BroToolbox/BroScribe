@@ -9685,6 +9685,7 @@ mod tests {
                 end: 12.0,
                 ranges: Vec::new(),
                 speaker_id: None,
+                speaker_track: None,
                 speaker_namespace: String::new(),
                 line: None,
             },

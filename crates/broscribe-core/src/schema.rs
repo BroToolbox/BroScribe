@@ -1536,6 +1536,8 @@ impl RemovalDecision {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct RemovedSpeech {
     origin: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    track: Option<String>,
     ranges_ms: Vec<[i64; 2]>,
 }
 
@@ -1568,6 +1570,9 @@ impl RemovedSpeech {
     fn key(&self) -> String {
         let mut digest = Sha256::new();
         digest.update(self.origin.as_bytes());
+        if let Some(track) = &self.track {
+            digest.update(track.as_bytes());
+        }
         for offset in self.ranges_ms.iter().flatten() {
             digest.update(offset.to_le_bytes());
         }
@@ -1576,16 +1581,23 @@ impl RemovedSpeech {
 
     fn overlaps(&self, other: &Self) -> bool {
         self.origin == other.origin
+            && self.matches_track(other.track.as_deref())
             && self
                 .ranges_ms
                 .iter()
                 .any(|[a, b]| other.ranges_ms.iter().any(|[c, d]| a < d && c < b))
     }
 
+    // Old samples without a proven track can block automatic learning,
+    // but cannot grant a renewal on a different or unknown track.
+    fn matches_track(&self, track: Option<&str>) -> bool {
+        self.track.is_none() || track.is_none() || self.track.as_deref() == track
+    }
+
     // Keep the millisecond precision used for removal keys, even for
     // fragments too short to supply a new voice sample on their own.
     fn exclude(&mut self, kept: &Self) {
-        if !self.overlaps(kept) {
+        if self.track != kept.track || !self.overlaps(kept) {
             return;
         }
         for &[start, end] in &kept.ranges_ms {
@@ -1753,12 +1765,15 @@ impl Voiceprints {
     }
 
     /// Ranges to exclude when an automatic refresh combines adjacent turns.
-    pub fn removed_speaker_ranges(&self, meeting: &Meeting) -> Vec<(f64, f64)> {
+    pub fn removed_speaker_ranges(&self, meeting: &Meeting, speaker: SpeakerId) -> Vec<(f64, f64)> {
+        let track = meeting
+            .speaker(speaker)
+            .map(|s| sha256_hex(s.track.as_bytes()));
         let origin = RemovedSpeech::origin(VoiceprintOrigin::of_meeting(meeting));
         self.removed_confirmations
             .values()
             .filter_map(|r| r.decision.speech.as_ref())
-            .filter(|s| s.origin == origin)
+            .filter(|s| s.origin == origin && s.matches_track(track.as_deref()))
             .flat_map(|s| &s.ranges_ms)
             .map(|&[a, b]| (a as f64 / 1000.0, b as f64 / 1000.0))
             .collect()
@@ -1773,7 +1788,11 @@ impl Voiceprints {
     ) -> bool {
         let mut updates = Vec::new();
         for (key, removal) in sample.removals(&self.removed_confirmations) {
-            if !removal
+            if removal.decision.speech.as_ref().is_some_and(|speech| {
+                sample
+                    .speaker_audio()
+                    .is_none_or(|audio| speech.track != audio.track)
+            }) || !removal
                 .stamps(Some(sample))
                 .all(|stamp| authorized(key, stamp))
             {
@@ -1841,7 +1860,15 @@ impl Voiceprint {
             .audio_ranges()
             .map(|range| range.map(|t| (f64::from(t) * 1000.0).round() as i64))
             .collect();
-        let mut audio = RemovedSpeech { origin, ranges_ms };
+        let track = source
+            .speaker_track
+            .as_ref()
+            .map(|t| sha256_hex(t.as_bytes()));
+        let mut audio = RemovedSpeech {
+            origin,
+            track,
+            ranges_ms,
+        };
         audio.normalize();
         (!audio.ranges_ms.is_empty()).then_some(audio)
     }
@@ -1928,6 +1955,10 @@ pub struct VoiceprintSource {
     /// meeting's; otherwise (and for older samples) attributed by range.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speaker_id: Option<SpeakerId>,
+    /// Recording track that supplied the voice, stable across speaker
+    /// renumbering and changes of embedding model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker_track: Option<String>,
     /// [`Meeting::speaker_namespace`] that `speaker_id` belongs to.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub speaker_namespace: String,
@@ -1957,6 +1988,16 @@ impl VoiceprintSource {
             );
             id = sha256_hex(key.as_bytes());
             id.truncate(16);
+        } else if matches!(
+            self.kind,
+            VoiceprintKind::Confirmation | VoiceprintKind::LiveConfirmation
+        ) && let Some(track) = &self.speaker_track
+            && track != "t0"
+        {
+            // Keep the original ID on the default single track, but don't
+            // coalesce simultaneous confirmations from different tracks.
+            id = sha256_hex(format!("{id}\n{track}").as_bytes());
+            id.truncate(16);
         }
         id
     }
@@ -1974,6 +2015,7 @@ impl VoiceprintSource {
     /// current analysis.
     pub fn set_speaker(&mut self, meeting: &Meeting, speaker: SpeakerId) {
         self.speaker_id = Some(speaker);
+        self.speaker_track = meeting.speaker(speaker).map(|s| s.track.clone());
         self.speaker_namespace
             .clone_from(&meeting.speaker_namespace);
     }
@@ -2604,6 +2646,7 @@ pub(crate) mod tests {
             end: 2.0,
             ranges: Vec::new(),
             speaker_id: None,
+            speaker_track: None,
             speaker_namespace: String::new(),
             line: None,
         };
@@ -2626,6 +2669,7 @@ pub(crate) mod tests {
                 end: 1.0,
                 ranges: Vec::new(),
                 speaker_id: None,
+                speaker_track: None,
                 speaker_namespace: String::new(),
                 line: None,
             },

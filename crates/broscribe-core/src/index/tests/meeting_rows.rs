@@ -107,6 +107,7 @@ fn scale_library(shape: &ScaleShape) -> (TempDir, Library) {
                         end: 5.0,
                         ranges: Vec::new(),
                         speaker_id: Some(SpeakerId::new(1).unwrap()),
+                        speaker_track: None,
                         speaker_namespace: String::new(),
                         line: None,
                     },

@@ -1100,6 +1100,7 @@ pub(crate) mod tests {
                 end: 8.5,
                 ranges: vec![[5.5, 8.5]],
                 speaker_id: Some(s1),
+                speaker_track: None,
                 speaker_namespace: meeting.speaker_namespace.clone(),
                 line: None,
             },

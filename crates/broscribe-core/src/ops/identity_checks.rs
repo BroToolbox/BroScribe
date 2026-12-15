@@ -1259,6 +1259,7 @@ fn occurrence_sample(meeting: &Meeting, speaker: &Speaker) -> Option<VoiceprintS
                 end: clip.end,
                 ranges: Vec::new(),
                 speaker_id: Some(speaker.id),
+                speaker_track: None,
                 speaker_namespace: meeting.speaker_namespace.clone(),
                 line: None,
             })
@@ -2206,7 +2207,25 @@ pub fn remove_voice_sample(
 ) -> Result<RemoveSampleOutcome> {
     let lib = tx.library().clone();
     let (mut vps, pos) = preflight_remove_voice_sample(&lib, person_id, sample_id)?;
-    let removed = vps.embeddings.remove(pos);
+    let mut removed = vps.embeddings.remove(pos);
+    // Older confirmations lack track provenance. Use the original speaker
+    // only in its own namespace, or a recording's sole track. Otherwise
+    // leave the removal unscoped so no automatic refresh can bypass it.
+    let source = &mut removed.source;
+    if source.speaker_track.is_none()
+        && source.line.is_none()
+        && let Some(id) = &source.meeting_id
+        && let Ok(meeting) = lib.load_meeting(id)
+    {
+        source.speaker_track = match meeting.tracks.as_slice() {
+            [track] => Some(track.id.clone()),
+            _ if source.speaker_namespace == meeting.speaker_namespace => source
+                .speaker_id
+                .and_then(|id| meeting.speaker(id))
+                .map(|s| s.track.clone()),
+            _ => None,
+        };
+    }
     vps.mark_removed(&removed);
     let sample_ids = BTreeSet::from([removed.id.clone()]);
     let updated_kept = read_kept_or_warn(&lib, person_id).and_then(|kept| {

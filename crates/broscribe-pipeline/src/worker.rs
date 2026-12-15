@@ -1887,7 +1887,7 @@ fn confirm_job(
     let excluded = if publication.preserve_existing_samples {
         env.lib
             .load_voiceprints(&inp.person_id)?
-            .removed_speaker_ranges(&meeting)
+            .removed_speaker_ranges(&meeting, inp.speaker_id)
     } else {
         Vec::new()
     };
@@ -2430,6 +2430,7 @@ fn commit_line_confirmation(
             end: f64::from(sample.end),
             ranges: vec![[sample.start, sample.end]],
             speaker_id: None,
+            speaker_track: None,
             speaker_namespace: String::new(),
             line: Some(SegmentFingerprint::from(line)),
         };
@@ -2633,6 +2634,7 @@ fn sample_voiceprint(
             Vec::new()
         },
         speaker_id: Some(speaker),
+        speaker_track: meeting.speaker(speaker).map(|s| s.track.clone()),
         speaker_namespace: namespace.to_owned(),
         line: None,
     };
@@ -5613,6 +5615,7 @@ mod follow_up_tests {
                             end: line.end,
                             ranges: Vec::new(),
                             speaker_id: Some(speaker.id),
+                            speaker_track: None,
                             speaker_namespace: source.speaker_namespace.clone(),
                             line: Some(line),
                         },
@@ -7775,6 +7778,50 @@ mod follow_up_tests {
     }
 
     #[test]
+    fn speaker_removals_follow_the_recording_track_across_overlapping_turns() {
+        let (fx, id, person) = three_turns_with_confirmed_first();
+        let mut meeting = fx.lib.load_meeting(&id).unwrap();
+        let a = SpeakerId::new(1).unwrap();
+        let b = SpeakerId::new(2).unwrap();
+        meeting.speaker_mut(b).unwrap().track = "t1".into();
+        let sample = |speaker, start, end| {
+            sample_voiceprint(
+                &person,
+                &fx.config.profile.speaker_embedding,
+                &meeting,
+                speaker,
+                &meeting.speaker_namespace,
+                &ConfirmationSample {
+                    start,
+                    end,
+                    vector: vec![0., 1.],
+                    namespace: None,
+                },
+                VoiceprintKind::Confirmation,
+            )
+        };
+        let original = sample(a, 0., 4.);
+        assert_ne!(original.id, sample(b, 0., 4.).id);
+        let mut prints = Voiceprints::empty(person.clone());
+        prints.upsert(vec![original.clone()]);
+        fx.lib
+            .write(|tx| {
+                tx.save_voiceprints(&prints)?;
+                broscribe_core::ops::remove_voice_sample(tx, &person, &original.id)?;
+                Ok(())
+            })
+            .unwrap();
+        let mut prints = fx.lib.load_voiceprints(&person).unwrap();
+        assert_eq!(prints.removed_speaker_ranges(&meeting, a), [(0., 4.)]);
+        assert!(prints.removed_speaker_ranges(&meeting, b).is_empty());
+        assert!(prints.renew_confirmation(&sample(b, 1., 5.), |_, _| true));
+        assert_eq!(prints.removed_speaker_ranges(&meeting, a), [(0., 4.)]);
+        assert!(!prints.renew_confirmation(&sample(a, 1., 5.), |_, _| false));
+        assert!(prints.renew_confirmation(&sample(a, 1., 5.), |_, _| true));
+        assert_eq!(prints.removed_speaker_ranges(&meeting, a), [(0., 1.)]);
+    }
+
+    #[test]
     fn removing_a_pending_centroid_blocks_its_queued_turns_until_confirmed_again() {
         for split in [false, true] {
             let (fx, id, person) = two_sample_speaker(split);
@@ -7949,7 +7996,10 @@ mod follow_up_tests {
         drain();
         assert_eq!(prints().embeddings, right_only);
         assert_eq!(
-            prints().removed_speaker_ranges(&fx.lib.load_meeting(&id).unwrap()),
+            prints().removed_speaker_ranges(
+                &fx.lib.load_meeting(&id).unwrap(),
+                SpeakerId::new(1).unwrap()
+            ),
             [(0., 3.)]
         );
     }
@@ -8228,7 +8278,10 @@ mod follow_up_tests {
         assert_eq!(left.embeddings.len(), 1);
         assert_eq!(left.embeddings[0].source.start, 0.);
         assert_eq!(
-            left.removed_speaker_ranges(&fx.lib.load_meeting(&id).unwrap()),
+            left.removed_speaker_ranges(
+                &fx.lib.load_meeting(&id).unwrap(),
+                SpeakerId::new(1).unwrap()
+            ),
             [(3.5, 9.)]
         );
         first.replay(&fx.lib, false).unwrap();
@@ -8256,7 +8309,10 @@ mod follow_up_tests {
                 assert_eq!((s.start, s.end), (0., 3.));
             }
             assert_eq!(
-                saved.removed_speaker_ranges(&fx.lib.load_meeting(&id).unwrap()),
+                saved.removed_speaker_ranges(
+                    &fx.lib.load_meeting(&id).unwrap(),
+                    SpeakerId::new(1).unwrap()
+                ),
                 if renewed {
                     vec![(3.5, 9.)]
                 } else {

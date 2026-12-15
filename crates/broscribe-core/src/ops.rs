@@ -1565,6 +1565,11 @@ pub fn name_speaker(
                 print.source.ranges = vec![[s.start, s.end]];
             }
             print.source.set_speaker(&meeting, speaker_id);
+            print.id = print.source.id_for(
+                &pid,
+                embedder_model,
+                schema::VoiceprintOrigin::of_meeting(&meeting),
+            );
             prints.push(print);
         }
     } else if !conflicting_lines
@@ -5132,6 +5137,7 @@ fn new_voiceprint(
             end,
             ranges: Vec::new(),
             speaker_id: None,
+            speaker_track: None,
             speaker_namespace: String::new(),
             line: None,
         },
@@ -5414,7 +5420,13 @@ fn sample_of_speaker(
     speaker: SpeakerId,
     auto_id: Option<&String>,
 ) -> bool {
-    if e.source.line.is_some() || e.source.meeting_id.as_ref() != Some(&meeting.id) {
+    if e.source.line.is_some()
+        || e.source.meeting_id.as_ref() != Some(&meeting.id)
+        || e.source
+            .speaker_track
+            .as_ref()
+            .is_some_and(|track| meeting.speaker(speaker).is_some_and(|s| &s.track != track))
+    {
         return false;
     }
     if let Some(recorded) = e.source.speaker_id
@@ -5455,6 +5467,7 @@ fn legacy_ranges_of_speaker(
                 overlap(a - LEGACY_RANGE_EPS_S, b + LEGACY_RANGE_EPS_S, start, end) > 0.0
             }) && !meeting.segments.iter().any(|s| {
                 s.speaker.is_some_and(|other| other != speaker)
+                    && source.speaker_track.as_ref().is_none_or(|t| t == &s.track)
                     && overlap(s.start, s.end, start, end) > LEGACY_RANGE_EPS_S
             })
         })
