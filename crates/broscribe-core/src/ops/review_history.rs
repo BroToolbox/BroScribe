@@ -1064,6 +1064,43 @@ impl ProfileChange {
         Ok(())
     }
 
+    // A missing centroid alone could also mean eviction. Only reverse a
+    // replacement if this Undo is taking back a newly learned turn.
+    fn can_restore_centroid(
+        &self,
+        current: &Voiceprints,
+        saved: &Voiceprint,
+        meeting: &Meeting,
+        speaker: SpeakerId,
+    ) -> bool {
+        if !self.print_order.before.contains(&saved.id)
+            || !current.embeddings.iter().any(|turn| {
+                turn.source.kind == VoiceprintKind::Confirmation
+                    && turn.strength == Strength::Confirmed
+                    && turn.model == saved.model
+                    && !self.known_prints.contains_key(&turn.id)
+                    && sample_of_speaker(turn, meeting, speaker, None)
+            })
+        {
+            return false;
+        }
+        if current.removed_confirmations.is_empty() {
+            return true;
+        }
+        // The worker samples transcript runs. Diarization can give the
+        // centroid slightly different bounds, so check both sets of ranges.
+        let origin = schema::VoiceprintOrigin::of_meeting(meeting);
+        let removed = |range| current.removed_speaker_turn(&saved.model, origin, range);
+        !current.explicitly_removed(saved)
+            && !saved.source.audio_ranges().any(removed)
+            && !speaker_runs(meeting, speaker, true)
+                .into_iter()
+                .any(|(a, b)| {
+                    removed([a as f32, b as f32])
+                        && super::transcript_edits::sample_overlaps_merge_lines(saved, &[(a, b)])
+                })
+    }
+
     // The first name may have learned its turns while the repeat was
     // undone. They now belong to the first decision in both directions.
     fn keep_resumed_samples(
@@ -2188,9 +2225,9 @@ impl ReviewEdit {
                         let Some(profile) = people.get_mut(person) else {
                             return Ok(());
                         };
-                        let current_embeddings = lib.load_voiceprints(person)?.embeddings;
+                        let current = lib.load_voiceprints(person)?;
                         let current_ids: BTreeSet<String> =
-                            current_embeddings.iter().map(|p| p.id.clone()).collect();
+                            current.embeddings.iter().map(|p| p.id.clone()).collect();
                         // The worker can replace a temporary centroid with
                         // separate turn samples. Replay the completed result.
                         if !check_evicted
@@ -2203,7 +2240,7 @@ impl ReviewEdit {
                             // A repeat may have kept the first confirmation's
                             // fallback unchanged. Only restore it if it was
                             // already there before this particular decision.
-                            if profile.print_order.before.contains(&centroid.id) {
+                            if profile.can_restore_centroid(&current, saved, meeting, sp_id) {
                                 profile
                                     .prints
                                     .entry(centroid.id)
@@ -2217,7 +2254,7 @@ impl ReviewEdit {
                             }
                         }
                         let mut added_replacement_sample = false;
-                        for print in current_embeddings {
+                        for print in current.embeddings {
                             if print.strength == Strength::Confirmed
                                 && matches!(
                                     print.source.kind,

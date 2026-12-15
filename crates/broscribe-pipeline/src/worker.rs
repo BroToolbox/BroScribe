@@ -7619,6 +7619,16 @@ mod follow_up_tests {
 
     #[test]
     fn undo_repeated_confirmation_restores_the_first_pending_centroid() {
+        check_repeated_confirmation(0);
+    }
+
+    #[test]
+    fn undo_repeated_confirmation_respects_turns_removed_in_people() {
+        check_repeated_confirmation(1);
+        check_repeated_confirmation(2);
+    }
+
+    fn check_repeated_confirmation(removed: usize) {
         let (fx, id, person) = three_turns_with_confirmed_first();
         let first = SpeakerId::new(1).unwrap();
         fx.lib
@@ -7626,7 +7636,8 @@ mod follow_up_tests {
                 let mut meeting = tx.load_meeting(&id)?;
                 let mut centroid = meeting.speaker(first).unwrap().centroid.clone().unwrap();
                 set_test_turns(&mut meeting, &[1, 2, 1]);
-                centroid.ranges = vec![[0.0, 3.0], [6.0, 9.0]];
+                // Diarization can trim the ends of the transcript turns.
+                centroid.ranges = vec![[0.0, 2.9], [6.1, 9.0]];
                 meeting.speaker_mut(first).unwrap().centroid = Some(centroid);
                 tx.save_meeting(&meeting)?;
                 tx.save_voiceprints(&Voiceprints::empty(person.clone()))
@@ -7641,6 +7652,33 @@ mod follow_up_tests {
         let _ = super::tests::run(&fx, &fx._tmp.path().join("cache"));
         let learned = prints();
         assert_eq!(learned.embeddings.len(), 2);
+        if removed > 0 {
+            for turn in learned.embeddings.iter().take(removed) {
+                fx.lib
+                    .write(|tx| broscribe_core::ops::remove_voice_sample(tx, &person, &turn.id))
+                    .unwrap();
+            }
+            let decisions = prints().removed_confirmations;
+            // Neither the combined fallback nor a later worker may
+            // bring back any part of the removed speech.
+            let check = || {
+                let current = prints();
+                assert_eq!(current.removed_confirmations, decisions);
+                assert!(current.embeddings.iter().all(|vp| {
+                    learned.embeddings[removed..]
+                        .iter()
+                        .any(|kept| kept.id == vp.id)
+                }));
+                current.embeddings.len()
+            };
+            for redo in [false, true, false] {
+                repeat.replay(&fx.lib, redo).unwrap();
+                check();
+                let _ = super::tests::run(&fx, &fx._tmp.path().join("cache"));
+                assert_eq!(check(), 2 - removed);
+            }
+            return;
+        }
         repeat.replay(&fx.lib, false).unwrap();
         assert_eq!(prints(), pending);
         repeat.replay(&fx.lib, true).unwrap();
