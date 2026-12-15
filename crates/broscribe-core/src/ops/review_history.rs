@@ -909,7 +909,7 @@ struct ProfileChange {
     prints: BTreeMap<String, Change<Option<Voiceprint>>>,
     print_order: Change<Vec<String>>,
     known_prints: BTreeMap<String, Voiceprint>,
-    known_removals: BTreeMap<String, String>,
+    known_removals: BTreeMap<String, schema::ConfirmationRemoval>,
     removed_readers: BTreeMap<String, ReaderOwner>,
     removed_confirmations: BTreeMap<String, Change<Option<String>>>,
     kept_checks: BTreeMap<String, Change<Option<identity_checks::KeptValue>>>,
@@ -919,10 +919,6 @@ impl ProfileChange {
     fn between(before: ProfileState, after: ProfileState, merge: bool) -> Self {
         let old_keys = &before.prints.removed_confirmations;
         let new_keys = &after.prints.removed_confirmations;
-        let known_removals = new_keys
-            .iter()
-            .map(|(key, r)| (key.clone(), r.decision.clone()))
-            .collect();
         let removed_confirmations = old_keys
             .keys()
             .chain(new_keys.keys())
@@ -1002,7 +998,7 @@ impl ProfileChange {
             prints,
             print_order,
             known_prints,
-            known_removals,
+            known_removals: after.prints.removed_confirmations,
             removed_readers: BTreeMap::new(),
             removed_confirmations,
             kept_checks,
@@ -1013,12 +1009,12 @@ impl ProfileChange {
     // Undo restores the original decision with a fresh activation stamp.
     fn learned(&mut self, print: Voiceprint) {
         if let Some(key) = print.confirmation_key()
-            && let Some(decision) = self.known_removals.get(&key)
+            && let Some(removal) = self.known_removals.get(&key)
         {
             self.removed_confirmations
                 .entry(key)
                 .or_insert_with(|| Change {
-                    before: Some(decision.clone()),
+                    before: Some(removal.decision.clone()),
                     after: None,
                 });
         }
@@ -1031,29 +1027,58 @@ impl ProfileChange {
         );
     }
 
+    fn request_samples<'a>(
+        request: &'a queue::ConfirmationRequest,
+        meeting: &Meeting,
+    ) -> Result<impl Fn(&Voiceprint) -> bool + 'a> {
+        let input = &request.input;
+        let mut lines = Vec::new();
+        if input.get("lines").is_some() {
+            let confirmation: super::LineConfirmationInput =
+                serde_json::from_value(input.clone()).map_err(|_| changed())?;
+            for line in confirmation.lines {
+                if let Some(current) = line.matching_attribution(&meeting.utterance_people) {
+                    lines.push(SegmentFingerprint::from(current));
+                }
+            }
+        }
+        Ok(move |print: &Voiceprint| {
+            print.source.kind == VoiceprintKind::Confirmation
+                && print.source.meeting_id.as_ref() == Some(request.revision.meeting())
+                && input["model"] == print.model
+                && match &print.source.line {
+                    Some(fp) => lines.contains(fp),
+                    None => print
+                        .source
+                        .speaker_id
+                        .is_some_and(|id| input["speaker_id"] == id.to_string()),
+                }
+        })
+    }
+
     // A repeated line name changes the decision time but keeps the
     // fingerprint. Ordinary withdrawal therefore leaves its samples alone.
     fn capture_line_samples(
         &mut self,
         current: &Voiceprints,
-        requests: &[queue::ConfirmationRequest],
+        requests: &Change<Vec<queue::ConfirmationRequest>>,
+        originals: &BTreeMap<MeetingId, Meeting>,
+        restored: &BTreeMap<MeetingId, Meeting>,
     ) -> Result<()> {
-        for request in requests {
+        for request in &requests.after {
             if request.input["person_id"] != current.person_id.as_str()
                 || request.input.get("lines").is_none()
             {
                 continue;
             }
-            let input: super::LineConfirmationInput =
-                serde_json::from_value(request.input.clone()).map_err(|_| changed())?;
+            let id = request.revision.meeting();
+            let Some(meeting) = restored.get(id) else {
+                continue;
+            };
+            self.keep_shared_renewals(current, meeting, None, &requests.before)?;
+            let matches = Self::request_samples(request, &originals[id])?;
             for print in &current.embeddings {
-                if print.source.meeting_id.as_ref() == Some(&input.meeting_id)
-                    && print.model == input.model
-                    && let Some(fp) = &print.source.line
-                    && input
-                        .lines
-                        .iter()
-                        .any(|line| SegmentFingerprint::from(line) == *fp)
+                if matches(print)
                     && !self.known_prints.contains_key(&print.id)
                     && !self.prints.contains_key(&print.id)
                 {
@@ -1062,6 +1087,47 @@ impl ProfileChange {
             }
         }
         Ok(())
+    }
+
+    // Two explicit names can authorize the same removal. If the second
+    // worker already renewed it, that turn also completes the first name.
+    // Reinstating the removal here would invalidate the first request.
+    fn keep_shared_renewals(
+        &mut self,
+        current: &Voiceprints,
+        meeting: &Meeting,
+        speaker: Option<SpeakerId>,
+        earlier: &[queue::ConfirmationRequest],
+    ) -> Result<bool> {
+        if self.known_removals.is_empty() {
+            return Ok(false);
+        }
+        let mut kept = false;
+        for request in earlier {
+            let input = &request.input;
+            let Some(stamps) = input["removal_stamps"].as_array() else {
+                continue;
+            };
+            if request.revision.meeting() != &meeting.id
+                || input["speaker_id"].as_str() != speaker.map(|s| s.to_string()).as_deref()
+                || input["person_id"] != current.person_id.as_str()
+                || !request.is_current(meeting)?
+            {
+                continue;
+            }
+            let matches = Self::request_samples(request, meeting)?;
+            for sample in &current.embeddings {
+                if matches(sample)
+                    && let Some(key) = sample.confirmation_key()
+                    && let Some(removal) = self.known_removals.get(&key)
+                    && stamps.iter().any(|stamp| stamp == &removal.stamp)
+                {
+                    self.known_prints.insert(sample.id.clone(), sample.clone());
+                    kept = true;
+                }
+            }
+        }
+        Ok(kept)
     }
 
     // A missing centroid alone could also mean eviction. Only reverse a
@@ -1107,35 +1173,33 @@ impl ProfileChange {
         &mut self,
         current: &ProfileState,
         request: &queue::ConfirmationRequest,
+        original: &Meeting,
         restored: &Meeting,
-    ) {
+    ) -> Result<()> {
         let input = &request.input;
         if input["person_id"] != current.prints.person_id.as_str() {
-            return;
+            return Ok(());
         }
-        let still_named = restored.speakers.iter().any(|sp| {
+        let matches = Self::request_samples(request, original)?;
+        let speaker_kept = restored.speakers.iter().any(|sp| {
             input["speaker_id"] == sp.id.to_string()
                 && sp.assignment == Assignment::Confirmed
                 && sp.named_person() == Some(&current.prints.person_id)
         });
         self.print_order.before = current.print_order();
-        let matches = |print: &Voiceprint| {
-            print.source.kind == VoiceprintKind::Confirmation
-                && print.source.line.is_none()
-                && print.source.meeting_id.as_ref() == Some(request.revision.meeting())
-                && print
-                    .source
-                    .speaker_id
-                    .is_some_and(|id| input["speaker_id"] == id.to_string())
-                && input["model"] == print.model
-        };
-        if !still_named {
+        if !speaker_kept && input.get("speaker_id").is_some() {
             // The worker may have replaced a temporary centroid while undone.
             self.prints
-                .retain(|_, c| c.after.is_some() || !c.before.as_ref().is_some_and(matches));
+                .retain(|_, c| c.after.is_some() || !c.before.as_ref().is_some_and(&matches));
         }
         for print in current.prints.embeddings.iter().filter(|p| matches(p)) {
-            if !still_named {
+            if !speaker_kept
+                && !super::attribution::line_sample_supported(
+                    restored,
+                    print,
+                    &current.prints.person_id,
+                )
+            {
                 self.prints.insert(
                     print.id.clone(),
                     Change {
@@ -1155,6 +1219,7 @@ impl ProfileChange {
             }
             self.known_prints.insert(print.id.clone(), print.clone());
         }
+        Ok(())
     }
 
     // A correction can withdraw a speaker's sample without changing that
@@ -1811,15 +1876,6 @@ impl ReviewCapture {
                         {
                             let pending =
                                 queue::pending_manual_names(lib, before, speaker, person, model)?;
-                            // A pending name may have no samples to withdraw
-                            // yet, so the profile can be absent from the edit.
-                            if !pending.is_empty() && !people.contains_key(person) {
-                                let profile = ProfileState::load_capture(lib, person)?;
-                                people.insert(
-                                    person.clone(),
-                                    ProfileChange::between(profile.clone(), profile, false),
-                                );
-                            }
                             pending_names.extend(pending);
                         }
                         continue;
@@ -1839,14 +1895,38 @@ impl ReviewCapture {
                 }
                 let Some(lines) = &change.lines else { continue };
                 if lines.before.iter().any(|line| !lines.after.contains(line)) {
-                    let mut pending = queue::pending_line_confirmations(lib, before, model)?;
-                    pending.retain(|line| !lines.after.contains(line));
-                    change.pending_before = pending;
+                    let manual = change.segments.is_empty() && !self.line_merge;
+                    queue::visit_pending_lines(lib, before, model, |line, key, input| {
+                        if lines.after.contains(line) {
+                            return;
+                        }
+                        // A replacement or clear can supersede an explicit
+                        // renewal. An automatic refresh would lose its stamps.
+                        if manual
+                            && let Some(request) =
+                                queue::pending_line_request(lib, before, key, input, line)
+                        {
+                            if !pending_names.contains(&request) {
+                                pending_names.push(request);
+                            }
+                        } else {
+                            change.pending_before.push(line.clone());
+                        }
+                    })?;
                 }
                 if !change.pending_before.is_empty() || !self.explicit_line_consent.is_empty() {
                     change.line_recording =
                         Some(queue::MergeVoiceFence::recording_revision(before)?);
                 }
+            }
+        }
+        // A pending speaker or line name may have no samples yet.
+        // Include its profile so Redo can withdraw work completed after Undo.
+        for request in &pending_names {
+            let person = PersonId::parse(request.input["person_id"].as_str().ok_or_else(changed)?)?;
+            if let std::collections::btree_map::Entry::Vacant(slot) = people.entry(person) {
+                let profile = ProfileState::load_capture(lib, slot.key())?;
+                slot.insert(ProfileChange::between(profile.clone(), profile, false));
             }
         }
         Ok(Some(ReviewEdit {
@@ -2259,6 +2339,13 @@ impl ReviewEdit {
                         let current = lib.load_voiceprints(person)?;
                         let current_ids: BTreeSet<String> =
                             current.embeddings.iter().map(|p| p.id.clone()).collect();
+                        let shared_renewal = !check_evicted
+                            && profile.keep_shared_renewals(
+                                &current,
+                                after_replay,
+                                Some(sp_id),
+                                &self.manual_confirmations.before,
+                            )?;
                         // The worker can replace a temporary centroid with
                         // separate turn samples. Replay the completed result.
                         if !check_evicted
@@ -2271,7 +2358,9 @@ impl ReviewEdit {
                             // A repeat may have kept the first confirmation's
                             // fallback unchanged. Only restore it if it was
                             // already there before this particular decision.
-                            if profile.can_restore_centroid(&current, saved, meeting, sp_id) {
+                            if !shared_renewal
+                                && profile.can_restore_centroid(&current, saved, meeting, sp_id)
+                            {
                                 profile
                                     .prints
                                     .entry(centroid.id)
@@ -2529,13 +2618,18 @@ impl ReviewEdit {
                             change.reconcile_resumed_samples(
                                 &profile,
                                 request,
+                                &originals[request.revision.meeting()],
                                 &meetings[request.revision.meeting()],
-                            );
+                            )?;
                         }
                     }
                 } else {
-                    change
-                        .capture_line_samples(&profile.prints, &self.manual_confirmations.after)?;
+                    change.capture_line_samples(
+                        &profile.prints,
+                        &self.manual_confirmations,
+                        &originals,
+                        &meetings,
+                    )?;
                 }
             }
             // Undo cannot move a name back to the source while leaving

@@ -7619,24 +7619,47 @@ mod follow_up_tests {
 
     #[test]
     fn undo_rename_resumes_the_previous_persons_pending_confirmation() {
+        check_displaced_name(false);
+    }
+
+    #[test]
+    fn undo_unconfirm_resumes_the_previous_persons_pending_confirmation() {
+        check_displaced_name(true);
+    }
+
+    fn check_displaced_name(unconfirm: bool) {
+        use broscribe_core::ops;
         let (fx, id, first) = three_turns_with_confirmed_first();
         let speaker = SpeakerId::new(1).unwrap();
         let other = schema::Person::new(fx.lib.new_person_id(), "Synthetic Kit");
-        broscribe_core::ops::with_index(&fx.lib, |tx, idx| {
+        ops::with_index(&fx.lib, |tx, idx| {
             tx.save_person(&other)?;
-            broscribe_core::ops::forget_voice(tx, idx, first.as_str())
+            ops::forget_voice(tx, idx, first.as_str())
         })
         .unwrap();
         let _first = confirm_in_session(&fx, &id, speaker, &first);
-        let mut rename = confirm_in_session(&fx, &id, speaker, &other.id);
+        let mut edit = if unconfirm {
+            let model = &fx.config.profile.speaker_embedding;
+            ops::with_index(&fx.lib, |tx, idx| {
+                ops::record_review_edit(tx, idx, model, |tx, idx| {
+                    ops::unconfirm_speaker(tx, idx, &id, speaker, Some(first.as_str()), model, None)
+                })
+            })
+            .unwrap()
+            .1
+            .unwrap()
+        } else {
+            confirm_in_session(&fx, &id, speaker, &other.id)
+        };
         let drain = || {
             let _ = super::tests::run(&fx, &fx._tmp.path().join("cache"));
             [&first, &other.id].map(|p| fx.lib.load_voiceprints(p).unwrap().embeddings.len())
         };
-        assert_eq!(drain(), [0, 1]);
+        let after = if unconfirm { [0, 0] } else { [0, 1] };
+        assert_eq!(drain(), after);
         for redo in [false, true, false] {
-            rename.replay(&fx.lib, redo).unwrap();
-            assert_eq!(drain(), if redo { [0, 1] } else { [1, 0] });
+            edit.replay(&fx.lib, redo).unwrap();
+            assert_eq!(drain(), if redo { after } else { [1, 0] });
         }
     }
 
@@ -7752,7 +7775,7 @@ mod follow_up_tests {
     #[test]
     fn undo_same_name_after_removing_a_turn_in_people() {
         use broscribe_core::ops;
-        for completed in [false, true] {
+        for (completed, repeated) in [(false, false), (true, false), (true, true)] {
             let (fx, id, person) = three_turns_with_confirmed_first();
             let first = SpeakerId::new(1).unwrap();
             let sample = fx
@@ -7781,12 +7804,24 @@ mod follow_up_tests {
             let run = || {
                 let _ = super::tests::run(&fx, &fx._tmp.path().join("cache"));
             };
-            let check = |removed| {
+            let check = |removed: bool| {
                 let vps = fx.lib.load_voiceprints(&person).unwrap();
                 assert_eq!(vps.explicitly_removed(&sample), removed);
                 assert_eq!(vps.embeddings.is_empty(), removed);
+                assert_eq!(vps.embeddings.iter().any(|vp| vp.id == sample.id), !removed);
             };
-            if completed {
+            if repeated {
+                let mut repeat = confirm_in_session(&fx, &id, first, &person);
+                run();
+                check(false);
+                // Both confirmations authorized the same removed turn.
+                // Undoing only the second must preserve the first renewal.
+                for redo in [false, true, false] {
+                    repeat.replay(&fx.lib, redo).unwrap();
+                    run();
+                    check(false);
+                }
+            } else if completed {
                 run();
                 check(false);
             }
@@ -8065,15 +8100,38 @@ mod follow_up_tests {
                 .any(|vp| vp.source.line.is_some())
         };
         assert!(!learned());
-        let mut renewal = ops::with_index(&fx.lib, |tx, idx| {
-            let fp = ops::segment_fingerprint(&tx.load_meeting(&id)?.segments[1]);
-            ops::record_review_edit(tx, idx, model, |tx, idx| {
-                ops::set_utterance_people(tx, idx, &id, &[fp], Some(keep.as_str()), model)
+        let attribute = |name| {
+            ops::with_index(&fx.lib, |tx, idx| {
+                let fp = ops::segment_fingerprint(&tx.load_meeting(&id)?.segments[1]);
+                ops::record_review_edit(tx, idx, model, |tx, idx| {
+                    ops::set_utterance_people(tx, idx, &id, &[fp], name, model)
+                })
             })
-        })
-        .unwrap()
-        .1
-        .expect("reconfirming a line needs its own Undo");
+            .unwrap()
+            .1
+            .expect("reconfirming a line needs its own Undo")
+        };
+        let mut renewal = attribute(Some(keep.as_str()));
+        if !forget {
+            let mut clear = attribute(None);
+            let _ = super::tests::run(&fx, &cache);
+            assert!(!learned());
+            clear.replay(&fx.lib, false).unwrap();
+            let mut repeat = attribute(Some(keep.as_str()));
+            let _ = super::tests::run(&fx, &cache);
+            assert!(learned());
+            for redo in [false, true, false] {
+                repeat.replay(&fx.lib, redo).unwrap();
+                let _ = super::tests::run(&fx, &cache);
+                assert!(learned());
+                assert!(!removed(&keep));
+            }
+            for redo in [true, false] {
+                clear.replay(&fx.lib, redo).unwrap();
+                let _ = super::tests::run(&fx, &cache);
+                assert_eq!(learned(), !redo);
+            }
+        }
         renewal.replay(&fx.lib, false).unwrap();
         let _ = super::tests::run(&fx, &cache);
         assert!(!learned());

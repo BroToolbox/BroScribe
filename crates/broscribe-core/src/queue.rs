@@ -3832,21 +3832,49 @@ pub(crate) fn pending_manual_names(
             && input["naming_revision"] == naming
             && input["forget_fence"] == forget
             && input.get("live_promotion_at").is_none()
-            && let Ok(revision) = serde_json::from_value::<crate::publication::TranscriptRevision>(
-                input["publication_revision"].clone(),
-            )
-            && revision.meeting() == &meeting.id
+            && let Some(request) = pending_request(lib, meeting, key, input)
         {
-            pending.push(ConfirmationRequest {
-                key: key.to_owned(),
-                input: input.clone(),
-                revision,
-                profile: lib.job_profile().map(str::to_owned),
-            });
+            pending.push(request);
         }
         Ok(false)
     })?;
     Ok(pending)
+}
+
+fn pending_request(
+    lib: &Library,
+    meeting: &crate::schema::Meeting,
+    key: &str,
+    input: &serde_json::Value,
+) -> Option<ConfirmationRequest> {
+    let revision: crate::publication::TranscriptRevision =
+        serde_json::from_value(input["publication_revision"].clone()).ok()?;
+    (revision.meeting() == &meeting.id).then(|| ConfirmationRequest {
+        key: key.to_owned(),
+        input: input.clone(),
+        revision,
+        profile: lib.job_profile().map(str::to_owned),
+    })
+}
+
+/// Only resume the displaced line of an explicit batch, with its original
+/// authorization. A subset needs its own key while the batch is still queued.
+pub(crate) fn pending_line_request(
+    lib: &Library,
+    meeting: &crate::schema::Meeting,
+    key: &str,
+    input: &serde_json::Value,
+    line: &crate::schema::UtterancePerson,
+) -> Option<ConfirmationRequest> {
+    if input["preserve_existing_samples"] != false {
+        return None;
+    }
+    let mut request = pending_request(lib, meeting, key, input)?;
+    if input["lines"].as_array()?.len() > 1 {
+        request.key = format!("{}/line/{:032x}", meeting.id, rand::random::<u128>());
+        request.input["lines"] = serde_json::json!([line]);
+    }
+    Some(request)
 }
 
 /// Visit durable and queued work for this profile until the callback returns true.
@@ -3883,7 +3911,17 @@ pub(crate) fn pending_line_confirmations(
     model: &str,
 ) -> Result<Vec<crate::schema::UtterancePerson>> {
     let mut pending = Vec::new();
-    visit_pending_confirmations(lib, meeting, |_, input| {
+    visit_pending_lines(lib, meeting, model, |line, _, _| pending.push(line.clone()))?;
+    Ok(pending)
+}
+
+pub(crate) fn visit_pending_lines(
+    lib: &Library,
+    meeting: &crate::schema::Meeting,
+    model: &str,
+    mut visit: impl FnMut(&crate::schema::UtterancePerson, &str, &serde_json::Value),
+) -> Result<()> {
+    visit_pending_confirmations(lib, meeting, |key, input| {
         if input.get("lines").is_none() {
             return Ok(false);
         }
@@ -3909,12 +3947,12 @@ pub(crate) fn pending_line_confirmations(
             if let Some(current) = fence.current_line(meeting, line)?
                 && !request.clean_ranges(meeting, current).is_empty()
             {
-                pending.push(current.clone());
+                visit(current, key, input);
             }
         }
         Ok(false)
     })?;
-    Ok(pending)
+    Ok(())
 }
 
 /// The meeting is the durable source until every matching request has reached the queue.
