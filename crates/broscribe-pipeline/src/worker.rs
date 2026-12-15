@@ -44,6 +44,7 @@
 //! removed right away, so enqueueing the same key later runs it again.
 
 use std::collections::{BTreeMap, HashSet};
+use std::ops::ControlFlow::{self, Break, Continue};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -1654,41 +1655,41 @@ pub fn confirm_stale_reason(
     inp: &ConfirmInput,
     active_model: &str,
 ) -> Result<Option<&'static str>> {
-    confirm_stale_reason_for(lib, inp, active_model, false)
+    Ok(confirmation_meeting(lib, inp, active_model, false)?.break_value())
 }
 
-fn confirm_stale_reason_for(
+fn confirmation_meeting(
     lib: &Library,
     inp: &ConfirmInput,
     active_model: &str,
     explicit_name: bool,
-) -> Result<Option<&'static str>> {
+) -> Result<ControlFlow<&'static str, Meeting>> {
     if inp.model != active_model {
-        return Ok(Some("the active speaker-embedding model changed"));
+        return Ok(Break("the active speaker-embedding model changed"));
     }
     // "Could not look" is an error (the job is retried), never "forgotten".
     if !broscribe_core::cleanup::is_file(&lib.person_dir(&inp.person_id).join(paths::PERSON_MD))? {
-        return Ok(Some("the person was forgotten"));
+        return Ok(Break("the person was forgotten"));
     }
     let meeting = match lib.load_meeting(&inp.meeting_id) {
         Ok(m) => m,
-        Err(Error::NotFound(_)) => return Ok(Some("the meeting was deleted")),
+        Err(Error::NotFound(_)) => return Ok(Break("the meeting was deleted")),
         Err(e) => return Err(e),
     };
     let Some(speaker) = meeting.speaker(inp.speaker_id) else {
-        return Ok(Some("the speaker no longer exists"));
+        return Ok(Break("the speaker no longer exists"));
     };
     if speaker.assignment != Assignment::Confirmed
         || speaker.person_id.as_ref() != Some(&inp.person_id)
     {
-        return Ok(Some("the speaker is no longer named as this person"));
+        return Ok(Break("the speaker is no longer named as this person"));
     }
     // A new explicit name can supply clean samples even if Forget removed
     // the old centroid. A stale name must still fail after another Forget.
     if !explicit_name && speaker.centroid.is_none() && speaker.live_promotion.is_none() {
-        return Ok(Some("the person's voice was forgotten"));
+        return Ok(Break("the person's voice was forgotten"));
     }
-    Ok(None)
+    Ok(Continue(meeting))
 }
 
 #[derive(Default, Deserialize)]
@@ -1836,6 +1837,43 @@ impl ConfirmationPublication {
     }
 }
 
+// Finish a stale request in the same write that observed it. Undo can
+// then restart its key immediately, even before this worker returns.
+fn confirmation_snapshot<T>(
+    lib: &Library,
+    lease: &LeaseHandle,
+    read: impl FnOnce(&Library) -> Result<ControlFlow<&'static str, T>>,
+) -> Result<ControlFlow<&'static str, T>> {
+    lib.write(|tx| {
+        let snapshot = read(tx.library())?;
+        if snapshot.is_break() {
+            lease.update_in(tx, Some(Next::DoneAndRelease), |_| Ok(()))?;
+        }
+        Ok(snapshot)
+    })
+}
+
+fn speaker_confirmation_snapshot(
+    lib: &Library,
+    lease: &LeaseHandle,
+    inp: &ConfirmInput,
+    active: &str,
+    publication: &ConfirmationPublication,
+) -> Result<ControlFlow<&'static str, Meeting>> {
+    confirmation_snapshot(lib, lease, |lib| {
+        let snapshot =
+            confirmation_meeting(lib, inp, active, publication.naming_revision.is_some())?;
+        if let Continue(meeting) = &snapshot
+            && publication
+                .speaker_sample_kind(lib, meeting, inp)?
+                .is_none()
+        {
+            return Ok(Break("the speaker or recording changed"));
+        }
+        Ok(snapshot)
+    })
+}
+
 fn confirm_job(
     env: &Env<'_>,
     provider: &dyn ModelProvider,
@@ -1857,25 +1895,11 @@ fn confirm_job(
         .0
         .profile
         .speaker_embedding;
-    if let Some(reason) = confirm_stale_reason_for(
-        env.lib,
-        &inp,
-        &active,
-        publication.naming_revision.is_some(),
-    )? {
-        lease.commit(env.lib, JobState::Done, |_, _| Ok(()))?;
-        return Ok((format!("skipped: {reason}"), None));
-    }
-    // The speaker IDs the samples are taken under; read before sampling, so
-    // a reanalysis that lands meanwhile shows as a different namespace.
-    let meeting = env.lib.load_meeting(&inp.meeting_id)?;
-    if publication
-        .speaker_sample_kind(env.lib, &meeting, &inp)?
-        .is_none()
+    let meeting = match speaker_confirmation_snapshot(env.lib, lease, &inp, &active, &publication)?
     {
-        lease.commit(env.lib, JobState::Done, |_, _| Ok(()))?;
-        return Ok(("skipped: the speaker or recording changed".into(), None));
-    }
+        Continue(meeting) => meeting,
+        Break(reason) => return Ok((format!("skipped: {reason}"), None)),
+    };
     emit(&WorkerEvent::job(
         WorkerEventKind::Progress,
         job,
@@ -1983,38 +2007,38 @@ fn confirm_lines_job(
     publication: &ConfirmationPublication,
 ) -> Result<(String, Option<RetentionTarget>)> {
     let inp: LineConfirmationInput = input(job)?;
-    // Take the read under the library lock so enqueueing and publishing the
-    // attribution in one edit cannot make the worker observe an old line.
-    let snapshot = env
-        .lib
-        .write(|tx| line_confirmation_meeting(tx.library(), data_dir, &inp, publication))?;
-    let Some((meeting, source)) = snapshot.as_ref().and_then(|meeting| {
-        line_confirmation_source(meeting, &inp).map(|source| (meeting, source))
-    }) else {
-        lease.commit(env.lib, JobState::Done, |_, _| Ok(()))?;
-        return Ok((
-            "skipped: line confirmation is no longer current or its recording is unavailable"
-                .into(),
-            None,
-        ));
-    };
-    let mut lines = Vec::new();
-    for line in &inp.lines {
-        let Some(line) = publication.current_line(meeting, line)? else {
-            continue;
+    let snapshot = confirmation_snapshot(env.lib, lease, |lib| {
+        let Some((meeting, source)) = line_confirmation_meeting(lib, data_dir, &inp, publication)?
+            .and_then(|meeting| {
+                line_confirmation_source(&meeting, &inp).map(|source| (meeting, source))
+            })
+        else {
+            return Ok(Break(
+                "skipped: line confirmation is no longer current or its recording is unavailable",
+            ));
         };
-        let turns = inp.clean_ranges(meeting, line);
-        if !turns.is_empty() {
-            lines.push((line, turns));
+        let mut lines = Vec::new();
+        for line in &inp.lines {
+            let Some(line) = publication.current_line(&meeting, line)? else {
+                continue;
+            };
+            let turns = inp.clean_ranges(&meeting, line);
+            if !turns.is_empty() {
+                lines.push((line.clone(), turns));
+            }
         }
-    }
+        if lines.is_empty() {
+            return Ok(Break("no eligible transcript lines to sample"));
+        }
+        Ok(Continue((meeting, source, lines)))
+    })?;
+    let (meeting, source, mut lines) = match snapshot {
+        Continue(snapshot) => snapshot,
+        Break(reason) => return Ok((reason.into(), None)),
+    };
     lines.sort_by(|(a, _), (b, _)| (b.end - b.start).total_cmp(&(a.end - a.start)));
     lines.truncate(crate::analyze::MAX_CLEAN_TURNS);
-    if lines.is_empty() {
-        lease.commit(env.lib, JobState::Done, |_, _| Ok(()))?;
-        return Ok(("no eligible transcript lines to sample".into(), None));
-    }
-    let Some(audio) = decode_confirmation_track(env.lib, env.decoders, meeting, &source)? else {
+    let Some(audio) = decode_confirmation_track(env.lib, env.decoders, &meeting, &source)? else {
         lease.commit(env.lib, JobState::Done, |_, _| Ok(()))?;
         return Ok(("recording unavailable for line confirmation".into(), None));
     };
@@ -2026,9 +2050,9 @@ fn confirm_lines_job(
     ));
     let embedder = provider.load_embedder(&inp.model)?;
     let mut samples = Vec::new();
-    for (line, turns) in lines {
+    for (line, turns) in &lines {
         samples.extend(
-            embed_confirmation_turns(&audio, embedder.as_ref(), &turns, source.offset_s)?
+            embed_confirmation_turns(&audio, embedder.as_ref(), turns, source.offset_s)?
                 .into_iter()
                 .map(|sample| (line, sample)),
         );
@@ -2455,15 +2479,15 @@ fn commit_confirmation(
     publication: &ConfirmationPublication,
 ) -> Result<(String, Option<RetentionTarget>)> {
     let lib = tx.library().clone();
-    if let Some(reason) = confirm_stale_reason_for(
+    let meeting = match confirmation_meeting(
         &lib,
         inp,
         active_model,
         publication.naming_revision.is_some(),
     )? {
-        return Ok((format!("skipped: {reason}"), None));
-    }
-    let meeting = lib.load_meeting(&inp.meeting_id)?;
+        Continue(meeting) => meeting,
+        Break(reason) => return Ok((format!("skipped: {reason}"), None)),
+    };
     if meeting.speaker_namespace != namespace {
         return Ok((
             "skipped: the meeting was reanalysed while its samples were taken".into(),
@@ -8229,7 +8253,49 @@ mod follow_up_tests {
     }
 
     #[test]
+    fn correction_only_merge_cannot_expand_a_pending_confirmation() {
+        use broscribe_core::ops;
+        let (fx, id, person) = two_sample_speaker(true);
+        let speaker = SpeakerId::new(1).unwrap();
+        let model = &fx.config.profile.speaker_embedding;
+        let drain = || super::tests::run(&fx, &fx._tmp.path().join("cache"));
+        let prints = || fx.lib.load_voiceprints(&person).unwrap();
+        let _name = confirm_in_session(&fx, &id, speaker, &person);
+        drain();
+        let original = prints().embeddings[0].clone();
+        assert_eq!((original.source.start, original.source.end), (0., 9.));
+        ops::with_index(&fx.lib, |tx, idx| {
+            ops::remove_voice_sample(tx, &person, &original.id)?;
+            let line = ops::segment_fingerprint(&tx.load_meeting(&id)?.segments[1]);
+            ops::set_utterance_people(tx, idx, &id, &[line], Some("Synthetic Bo"), model)
+        })
+        .unwrap();
+        let _renewal = confirm_in_session(&fx, &id, speaker, &person);
+        ops::with_index(&fx.lib, |tx, idx| {
+            let spec = ops::plan_line_merge(&tx.load_meeting(&id)?, &[0], ops::MergeKeep::First)?;
+            ops::merge_transcript_lines(tx, idx, &id, &spec, model, &fx.config.live)
+        })
+        .unwrap();
+        drain();
+        assert!(prints().explicitly_removed(&original));
+        assert!(prints().embeddings.is_empty());
+        let _fresh = confirm_in_session(&fx, &id, speaker, &person);
+        drain();
+        assert!(!prints().explicitly_removed(&original));
+        assert!(prints().embeddings.iter().any(|e| e.id == original.id));
+    }
+
+    #[test]
     fn undo_merge_resumes_a_displaced_explicit_speaker_renewal() {
+        check_displaced_speaker_renewal(false);
+    }
+
+    #[test]
+    fn undo_merge_while_a_stale_speaker_job_is_held() {
+        check_displaced_speaker_renewal(true);
+    }
+
+    fn check_displaced_speaker_renewal(held: bool) {
         use broscribe_core::ops;
         for keep in [ops::MergeKeep::First, ops::MergeKeep::Second] {
             let keeping_first = matches!(keep, ops::MergeKeep::First);
@@ -8258,9 +8324,37 @@ mod follow_up_tests {
             .unwrap()
             .1
             .unwrap();
-            drain();
-            assert!(prints().explicitly_removed(&first));
-            edit.replay(&fx.lib, false).unwrap();
+            if held {
+                // Undo as soon as the worker has decided to skip the merged
+                // speech, before the worker drops its original handle.
+                let queue = Queue::open(fx.lib.root()).unwrap();
+                let job = queue
+                    .list(CONFIRM_KIND)
+                    .unwrap()
+                    .into_iter()
+                    .find(|j| j.input["naming_revision"].is_string())
+                    .unwrap();
+                let lease = queue.claim(&fx.lib, &job.id, &fx.probe).unwrap().unwrap();
+                let snapshot = speaker_confirmation_snapshot(
+                    &fx.lib,
+                    &lease,
+                    &ConfirmInput::from_json(&job).unwrap(),
+                    model,
+                    &input(&job).unwrap(),
+                )
+                .unwrap();
+                assert!(snapshot.is_break());
+                let skipped = queue.get(&job.id).unwrap();
+                assert_eq!(skipped.state, JobState::Done);
+                assert!(skipped.lease.is_none());
+                edit.replay(&fx.lib, false).unwrap();
+                assert_eq!(queue.get(&job.id).unwrap().state, JobState::Queued);
+                lease.release(&fx.lib).unwrap();
+            } else {
+                drain();
+                assert!(prints().explicitly_removed(&first));
+                edit.replay(&fx.lib, false).unwrap();
+            }
             drain();
             let restored = prints();
             assert!(!restored.explicitly_removed(&first));

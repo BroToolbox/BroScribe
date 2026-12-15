@@ -324,6 +324,9 @@ impl Lease {
 pub enum Next {
     /// The job is complete (`done`).
     Done,
+    /// Complete and release in the same write. The holder must have
+    /// finished all access to the job folder.
+    DoneAndRelease,
     /// Record a failure under the same writer lock that checked the job input.
     Fail { error: String, terminal: bool },
     /// More work remains: `queued` again at the end of the queue, not to be
@@ -3681,20 +3684,25 @@ pub(crate) fn naming_revision(
     // A later split or merge supplies its own refresh. The explicit request
     // must not renew removals or evict samples for a different set of turns.
     let shown = crate::ops::effective_speaker(meeting, speaker);
+    // Clearing a conflicting line must not expand an earlier grant, even
+    // when the edit leaves every segment on the same speaker.
+    let person = meeting.speaker(shown).and_then(|sp| sp.named_person());
     let turns: Vec<_> = meeting
         .segments
         .iter()
-        .filter(|s| {
+        .zip(crate::ops::effective_attribution(meeting))
+        .filter(|(s, _)| {
             s.speaker
                 .is_some_and(|id| crate::ops::effective_speaker(meeting, id) == shown)
         })
-        .map(|s| {
+        .map(|(s, attribution)| {
             (
                 &s.track,
                 s.speaker,
                 s.start.to_bits(),
                 s.end.to_bits(),
                 &s.speech_overlap,
+                attribution.line_person().is_some_and(|p| Some(p) != person),
             )
         })
         .collect();
@@ -4593,7 +4601,8 @@ impl LeaseHandle {
     /// [`Next::Done`] completes the job, [`Next::Fail`] counts a failure
     /// (exhausting attempts for a terminal failure), and [`Next::Requeue`]
     /// puts it back at the end of the queue, not to be claimed before
-    /// `not_before`. The lease stays held; release it afterwards.
+    /// `not_before`. Only [`Next::DoneAndRelease`] ends the lease immediately.
+    /// Otherwise the caller releases it afterwards.
     pub fn update_in<T>(
         &self,
         _tx: &mut WriteTx<'_>,
@@ -4609,7 +4618,12 @@ impl LeaseHandle {
         let at = now();
         match next {
             None => {}
-            Some(Next::Done) => {
+            Some(Next::Done | Next::DoneAndRelease) => {
+                if next == Some(Next::DoneAndRelease)
+                    && !crate::cleanup::release_owned_lease(&mut job.lease, &self.token)
+                {
+                    return Err(self.lost_error());
+                }
                 job.state = JobState::Done;
                 job.error = None;
                 job.not_before = None;

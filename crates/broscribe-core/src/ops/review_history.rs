@@ -1745,6 +1745,7 @@ impl ReviewCapture {
             {
                 if self.merge.is_none()
                     && (change.split_or_merge(self.line_merge)
+                        || change.lines.is_some()
                         || !change.speakers.is_empty()
                         || change.groups.is_some())
                     && before.speakers.iter().any(|sp| {
