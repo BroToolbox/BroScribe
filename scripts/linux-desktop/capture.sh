@@ -363,27 +363,16 @@ click "$main_window" "Matched by exact words"
 absent_indicators
 capture search.png "$main_window"
 
-# Settings (Privacy) centered over Today inside the 1280x800 frame.
-click "$main_window" Today "list item"
-a11y find "Open $featured_title." --role button --timeout 20 > /dev/null
+# Settings (Privacy) inside the main window.
 click "$main_window" Settings button
-settings_window="$(wait_window Settings '^General - BroScribe$' "$main_window")"
-read -r main_x main_y < <(origin "$main_window")
-settings_w=920
-settings_h=660
-place "$settings_window" "$settings_w" "$settings_h" $((main_x + (width - settings_w) / 2)) $((main_y + 40))
-xdotool windowactivate --sync "$settings_window"
-xdotool windowraise "$settings_window"
-click "$settings_window" Privacy
+a11y find "Back to app" --role button --timeout 20 > /dev/null
+a11y find General --role heading --timeout 20 > /dev/null
+click "$main_window" Privacy
 a11y find "Stays on this computer" --role heading --timeout 20 > /dev/null
 a11y find "Leaves only when you turn it on" --role heading --timeout 20 > /dev/null
 a11y find "Remove BroScribe" --role heading --timeout 20 > /dev/null
 absent_indicators
-read -r settings_x settings_y < <(origin "$settings_window")
-((settings_x >= main_x && settings_y >= main_y &&
-  settings_x + settings_w <= main_x + width && settings_y + settings_h <= main_y + height)) ||
-  fail "settings at ${settings_x},${settings_y} (${settings_w}x${settings_h}) are not inside the shot at ${main_x},${main_y}"
-capture settings.png root "${width}x${height}+${main_x}+${main_y}"
+capture settings.png "$main_window"
 
 stop_app
 stop_agent

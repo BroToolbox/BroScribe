@@ -25,6 +25,6 @@ for scheme in light dark; do
   xdotool key ctrl+comma
   node find General --role heading
   snap settings
-  xdotool key ctrl+w
+  xdotool key Escape
   sleep .4
 done
