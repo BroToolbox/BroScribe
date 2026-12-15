@@ -1005,22 +1005,7 @@ impl ProfileChange {
         }
     }
 
-    // The worker can replace a People removal with a confirmed sample.
-    // Undo restores the original decision with a fresh activation stamp.
     fn learned(&mut self, print: Voiceprint) {
-        for (key, removal) in print.removals(&self.known_removals) {
-            let change = self
-                .removed_confirmations
-                .entry(key.clone())
-                .or_insert_with(|| Change {
-                    before: Some(removal.decision.clone()),
-                    after: Some(removal.decision.clone()),
-                });
-            change.after = change
-                .after
-                .as_ref()
-                .and_then(|d| d.remaining_after(&print));
-        }
         self.prints.insert(
             print.id.clone(),
             Change {
@@ -1078,7 +1063,7 @@ impl ProfileChange {
             let Some(meeting) = restored.get(id) else {
                 continue;
             };
-            self.keep_shared_renewals(current, meeting, None, &requests.before)?;
+            self.reconcile_renewals(current, &originals[id], meeting, None, requests)?;
             let matches = Self::request_samples(request, &originals[id])?;
             for print in &current.embeddings {
                 if matches(print)
@@ -1092,46 +1077,73 @@ impl ProfileChange {
         Ok(())
     }
 
-    // Two explicit names can authorize the same removal. If the second
-    // worker already renewed it, that turn also completes the first name.
-    // Reinstating the removal here would invalidate the first request.
-    fn keep_shared_renewals(
+    // A manual request can renew an earlier removal even if this model
+    // already has the sample. Record permission separately from insertion.
+    // If both requests authorized it, the earlier name keeps the renewal.
+    fn reconcile_renewals(
         &mut self,
         current: &Voiceprints,
-        meeting: &Meeting,
+        original: &Meeting,
+        restored: &Meeting,
         speaker: Option<SpeakerId>,
-        earlier: &[queue::ConfirmationRequest],
+        requests: &Change<Vec<queue::ConfirmationRequest>>,
     ) -> Result<bool> {
         if self.known_removals.is_empty() {
             return Ok(false);
         }
-        let mut kept = false;
-        for request in earlier {
+        let mut shared = BTreeSet::new();
+        let speaker = speaker.map(|s| s.to_string());
+        for (request, meeting, earlier) in requests
+            .before
+            .iter()
+            .map(|r| (r, restored, true))
+            .chain(requests.after.iter().map(|r| (r, original, false)))
+        {
             let input = &request.input;
             let Some(stamps) = input["removal_stamps"].as_array() else {
                 continue;
             };
             if request.revision.meeting() != &meeting.id
-                || input["speaker_id"].as_str() != speaker.map(|s| s.to_string()).as_deref()
+                || input["speaker_id"].as_str() != speaker.as_deref()
                 || input["person_id"] != current.person_id.as_str()
                 || !request.is_current(meeting)?
             {
                 continue;
             }
             let matches = Self::request_samples(request, meeting)?;
-            for sample in &current.embeddings {
-                let mut removals = sample.removals(&self.known_removals).peekable();
-                if matches(sample)
-                    && removals.peek().is_some()
-                    && removals
-                        .all(|(_, removal)| stamps.iter().any(|stamp| stamp == &removal.stamp))
+            for sample in current.embeddings.iter().filter(|p| matches(p)) {
+                if shared.contains(&sample.id) || current.explicitly_removed(sample) {
+                    continue;
+                }
+                let removals: Vec<_> = sample.removals(&self.known_removals).collect();
+                if removals.is_empty()
+                    || !removals
+                        .iter()
+                        .all(|(_, r)| stamps.iter().any(|stamp| stamp == &r.stamp))
                 {
+                    continue;
+                }
+                if earlier {
                     self.known_prints.insert(sample.id.clone(), sample.clone());
-                    kept = true;
+                    shared.insert(sample.id.clone());
+                    continue;
+                }
+                for (key, r) in removals {
+                    let change = self
+                        .removed_confirmations
+                        .entry(key.clone())
+                        .or_insert_with(|| Change {
+                            before: Some(r.decision.clone()),
+                            after: Some(r.decision.clone()),
+                        });
+                    change.after = change
+                        .after
+                        .as_ref()
+                        .and_then(|d| d.remaining_after(sample));
                 }
             }
         }
-        Ok(kept)
+        Ok(!shared.is_empty())
     }
 
     // A missing centroid alone could also mean eviction. Only reverse a
@@ -1484,8 +1496,18 @@ impl ProfileChange {
             .values()
             .any(|change| change.sides(redo).1.is_some());
         if prints.embeddings.iter().any(|p| {
-            (edit.merge.is_some()
-                || self.prints.contains_key(&p.id)
+            if edit.merge.is_some() {
+                // A removal can coexist with an older copy under a different
+                // model. Allow only overlaps already present on the recorded
+                // side. Changed entries passed the exact checks above.
+                return p.removals(&prints.removed_confirmations).any(|(key, r)| {
+                    (!self.prints.contains_key(&p.id) && self.known_prints.get(&p.id) != Some(p))
+                        || (!self.removed_confirmations.contains_key(key)
+                            && self.known_removals.get(key).map(|k| &k.decision)
+                                != Some(&r.decision))
+                });
+            }
+            (self.prints.contains_key(&p.id)
                 || (restoring_removal && !self.known_prints.contains_key(&p.id)))
                 && prints.explicitly_removed(p)
         }) {
@@ -2338,11 +2360,12 @@ impl ReviewEdit {
                         let current_ids: BTreeSet<String> =
                             current.embeddings.iter().map(|p| p.id.clone()).collect();
                         let shared_renewal = !check_evicted
-                            && profile.keep_shared_renewals(
+                            && profile.reconcile_renewals(
                                 &current,
+                                meeting,
                                 after_replay,
                                 Some(sp_id),
-                                &self.manual_confirmations.before,
+                                &self.manual_confirmations,
                             )?;
                         // The worker can replace a temporary centroid with
                         // separate turn samples. Replay the completed result.

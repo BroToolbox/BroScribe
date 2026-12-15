@@ -7950,6 +7950,75 @@ mod follow_up_tests {
         }
     }
 
+    fn switch_voice_model(fx: &mut Fixture, model: &str) {
+        fx.config.profile.speaker_embedding = model.into();
+        fx.config.save(fx._tmp.path()).unwrap();
+        let next = broscribe_models::fakes::ToneEmbedder::new(model, 16);
+        crate::reembed::reembed(&fx.lib, &fx.chain, &next).unwrap();
+    }
+
+    fn removed_in_second_model() -> (Fixture, MeetingId, PersonId) {
+        let (mut fx, id, person) = two_sample_speaker(false);
+        let original = fx.config.profile.speaker_embedding.clone();
+        let _name = confirm_in_session(&fx, &id, SpeakerId::new(1).unwrap(), &person);
+        let _ = super::tests::run(&fx, &fx._tmp.path().join("cache"));
+        let second = "wespeaker-resnet34-lm";
+        switch_voice_model(&mut fx, second);
+        let prints = fx.lib.load_voiceprints(&person).unwrap();
+        let removed = prints
+            .embeddings
+            .iter()
+            .find(|p| p.model == second && p.source.start == 0.)
+            .unwrap();
+        fx.lib
+            .write(|tx| broscribe_core::ops::remove_voice_sample(tx, &person, &removed.id))
+            .unwrap();
+        switch_voice_model(&mut fx, &original);
+        let prints = fx.lib.load_voiceprints(&person).unwrap();
+        assert_eq!(prints.removed_confirmations.len(), 1);
+        assert!(
+            prints
+                .embeddings
+                .iter()
+                .any(|p| p.model == original && prints.explicitly_removed(p))
+        );
+        (fx, id, person)
+    }
+
+    #[test]
+    fn undo_renewal_restores_removal_even_when_the_turn_already_exists() {
+        let (mut fx, id, person) = removed_in_second_model();
+        let before = fx.lib.load_voiceprints(&person).unwrap();
+        let mut edit = confirm_in_session(&fx, &id, SpeakerId::new(1).unwrap(), &person);
+        let _ = super::tests::run(&fx, &fx._tmp.path().join("cache"));
+        let prints = || fx.lib.load_voiceprints(&person).unwrap();
+        assert!(prints().removed_confirmations.is_empty());
+        for redo in [false, true, false] {
+            edit.replay(&fx.lib, redo).unwrap();
+            let current = prints();
+            assert_eq!(current.embeddings, before.embeddings);
+            assert_eq!(current.removed_confirmations.is_empty(), redo);
+        }
+        switch_voice_model(&mut fx, "wespeaker-resnet34-lm");
+        assert_eq!(
+            fx.lib.load_voiceprints(&person).unwrap().embeddings,
+            before.embeddings
+        );
+    }
+
+    #[test]
+    fn profile_merge_replay_preserves_an_existing_cross_model_removal() {
+        let (fx, _, keep) = removed_in_second_model();
+        let source = schema::Person::new(fx.lib.new_person_id(), "Synthetic Robin");
+        fx.lib.write(|tx| tx.save_person(&source)).unwrap();
+        let before = fx.lib.load_voiceprints(&keep).unwrap();
+        let mut merge = merge_profiles(&fx, &keep, &source.id);
+        for redo in [false, true] {
+            merge.replay(&fx.lib, redo).unwrap();
+            assert_eq!(fx.lib.load_voiceprints(&keep).unwrap(), before);
+        }
+    }
+
     #[test]
     fn merge_refresh_keeps_removed_speech_out_after_switching_models() {
         use broscribe_core::ops;
@@ -7958,17 +8027,21 @@ mod follow_up_tests {
         let drain = |fx: &Fixture| super::tests::run(fx, &fx._tmp.path().join("cache"));
         let _name = confirm_in_session(&fx, &id, speaker, &person);
         drain(&fx);
-        let prints = || fx.lib.load_voiceprints(&person).unwrap().embeddings;
-        let first = prints().into_iter().find(|p| p.source.start == 0.).unwrap();
+        let first = fx
+            .lib
+            .load_voiceprints(&person)
+            .unwrap()
+            .embeddings
+            .into_iter()
+            .find(|p| p.source.start == 0.)
+            .unwrap();
         assert_eq!(first.source.end, 3.);
         fx.lib
             .write(|tx| ops::remove_voice_sample(tx, &person, &first.id))
             .unwrap();
         let model = "wespeaker-resnet34-lm";
-        fx.config.profile.speaker_embedding = model.into();
-        fx.config.save(fx._tmp.path()).unwrap();
-        let next = broscribe_models::fakes::ToneEmbedder::new(model, 16);
-        crate::reembed::reembed(&fx.lib, &fx.chain, &next).unwrap();
+        switch_voice_model(&mut fx, model);
+        let prints = || fx.lib.load_voiceprints(&person).unwrap().embeddings;
         assert!(
             prints()
                 .iter()
