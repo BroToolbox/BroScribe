@@ -138,6 +138,8 @@ fn seed_n(lib_dir: &Path, count: usize) -> Vec<MeetingId> {
             line_people: Default::default(),
             summary: "{{S1}} and {{S2}} met.".into(),
             instructions: None,
+            template_id: None,
+            template_name: None,
             topics: if i % 3 == 0 {
                 vec!["pricing".into()]
             } else {

@@ -313,13 +313,14 @@ fn check_removal(data_dir: &Path, id: &str, expect: Option<&str>) -> Result<()> 
 
 /// Deletes a user template (built-ins are reset instead); results already
 /// generated stay in their meetings. The template also leaves
-/// `[templates] auto`, under the same config lock.
+/// `[templates] auto` and the default summary template, under the same
+/// config lock.
 fn delete(ctx: &mut Ctx<'_>, id: &str, expect: Option<&str>) -> Result<()> {
     let data_dir = ctx.data_dir();
     Config::update(data_dir, |c| {
         check_removal(data_dir, id, expect)?;
         templates::delete_user(data_dir, id)?;
-        c.templates.auto.retain(|a| a != id);
+        c.forget_template(id);
         Ok(())
     })?;
     ctx.emit(json!({ "deleted": id }), |out| {

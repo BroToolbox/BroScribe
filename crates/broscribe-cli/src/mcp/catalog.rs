@@ -164,6 +164,7 @@ const CATALOG: &[(&str, Group, Access)] = &[
     ("restore_generation", Summaries, Changes),
     ("search_templates", Summaries, Reads),
     ("set_automatic_summaries", Summaries, Changes),
+    ("set_default_summary_template", Summaries, Changes),
     ("set_summary_instructions", Summaries, Changes),
     ("set_template_automatic", Summaries, Changes),
     // Calendars

@@ -5211,6 +5211,8 @@ mod tests {
 
     fn test_enrichment(m: &Meeting, summary: &str) -> schema::Enrichment {
         schema::Enrichment {
+            template_id: None,
+            template_name: None,
             provider: "test".into(),
             model: None,
             requested_model: None,
