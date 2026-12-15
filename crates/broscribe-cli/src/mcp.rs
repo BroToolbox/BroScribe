@@ -1031,6 +1031,8 @@ struct Server {
     tool_router: ToolRouter<Self>,
     /// Set once this session's tool-list watcher runs.
     tools_watch: Arc<std::sync::atomic::AtomicBool>,
+    /// Last tool set served to this session or seen by its watcher.
+    last_served_tools: Arc<Mutex<Option<BTreeSet<&'static str>>>>,
     command_slots: Arc<tokio::sync::Semaphore>,
     write_slots: Arc<tokio::sync::Semaphore>,
     edit_history: Arc<Mutex<crate::cmd::identity_review::EditHistory>>,
@@ -1082,6 +1084,7 @@ impl Server {
             clock: deps.clock.clone(),
             tool_router: Self::read_tools() + Self::write_tools(),
             tools_watch: Arc::default(),
+            last_served_tools: Arc::default(),
             command_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             write_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             edit_history: Arc::default(),
@@ -1099,7 +1102,11 @@ impl Server {
             .tools_watch
             .swap(true, std::sync::atomic::Ordering::SeqCst)
         {
-            tokio::spawn(watch_served_tools(self.data_dir.clone(), peer.clone()));
+            tokio::spawn(watch_served_tools(
+                self.data_dir.clone(),
+                peer.clone(),
+                Arc::clone(&self.last_served_tools),
+            ));
         }
     }
 
@@ -2806,11 +2813,18 @@ impl ServerHandler for Server {
         _request: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> std::result::Result<rmcp::model::ListToolsResult, ErrorData> {
-        self.watch_tools(&context.peer);
         let data_dir = self.data_dir.clone();
         let served = blocking(move || served_tools(&data_dir))
             .await
             .map_err(|e| protocol_error(&e))?;
+        {
+            let mut guard = self
+                .last_served_tools
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *guard = Some(served.clone());
+        }
+        self.watch_tools(&context.peer);
         let supports_cache_hints = context
             .protocol_version()
             .is_some_and(|version| version >= rmcp::model::ProtocolVersion::V_2026_07_28);
@@ -2837,6 +2851,14 @@ impl ServerHandler for Server {
     }
 
     async fn on_initialized(&self, context: rmcp::service::NotificationContext<RoleServer>) {
+        let data_dir = self.data_dir.clone();
+        if let Ok(served) = blocking(move || served_tools(&data_dir)).await {
+            let mut guard = self
+                .last_served_tools
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.get_or_insert(served);
+        }
         self.watch_tools(&context.peer);
     }
 
@@ -3081,20 +3103,35 @@ fn served_tools(data_dir: &Path) -> Result<BTreeSet<&'static str>> {
 /// Re-reads `[mcp]` every [`TOOLS_POLL`] while the session's transport is
 /// open and sends `notifications/tools/list_changed` when the served set
 /// changes. An unreadable config keeps the last set it read.
-async fn watch_served_tools(data_dir: PathBuf, peer: Peer<RoleServer>) {
-    let read = |dir: PathBuf| async move { blocking(move || served_tools(&dir)).await.ok() };
-    let mut last = read(data_dir.clone()).await;
+async fn watch_served_tools(
+    data_dir: PathBuf,
+    peer: Peer<RoleServer>,
+    last: Arc<Mutex<Option<BTreeSet<&'static str>>>>,
+) {
     loop {
         tokio::time::sleep(TOOLS_POLL).await;
         if peer.is_transport_closed() {
             return;
         }
-        let now = read(data_dir.clone()).await;
-        if now.is_none() || now == last {
+        let dir = data_dir.clone();
+        let Some(now) = blocking(move || served_tools(&dir)).await.ok() else {
             continue;
-        }
-        last = now;
-        if peer.notify_tool_list_changed().await.is_err() {
+        };
+        let changed = {
+            let mut guard = last.lock().unwrap_or_else(|e| e.into_inner());
+            match guard.as_ref() {
+                None => {
+                    *guard = Some(now);
+                    false
+                }
+                Some(prev) if prev == &now => false,
+                Some(_) => {
+                    *guard = Some(now);
+                    true
+                }
+            }
+        };
+        if changed && peer.notify_tool_list_changed().await.is_err() {
             return;
         }
     }
@@ -4587,7 +4624,7 @@ mod tests {
         let id = seed(&lib_dir);
         let deps = deps(tmp.path());
         let lib = Library::open_existing(&lib_dir).unwrap();
-        // Enabled before tools were chosen: Basic.
+        // Seed Basic explicitly so `serve_script` does not default to `All`.
         Config::update(&data_dir, |config| {
             config.mcp.enabled = Some(true);
             config.mcp.tools = Some(McpToolsConfig::Preset(McpToolsPreset::Basic));
@@ -4708,12 +4745,11 @@ mod tests {
         .unwrap();
         let (server, requests) = Server::new(&deps, lib, data_dir.clone());
         serve_script(&deps, server, requests, move |mut c| async move {
-            // The watcher starts from notifications/initialized; a listing
-            // waits for it, so the change below happens after its first read.
+            // `list_tools` seeds the watcher's baseline before returning, so an
+            // immediate config change afterwards still emits `list_changed`.
             c.send(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
                 .await;
             c.answer(1).await;
-            tokio::time::sleep(TOOLS_POLL / 2).await;
             Config::update(&data_dir, |config| {
                 config.mcp.tools = Some(McpToolsConfig::Preset(McpToolsPreset::Read));
                 Ok(())

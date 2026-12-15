@@ -1093,9 +1093,13 @@ fn write_last(
         writeln!(out, "  no agent CLI was found")?;
     }
     for a in &last.agents {
+        let label = match a.action.as_deref() {
+            Some(act) => format!("{} ({act})", a.name),
+            None => a.name.clone(),
+        };
         match &a.error {
-            None => writeln!(out, "  {}: ok", a.name)?,
-            Some(e) => writeln!(out, "  {}: failed: {e}", a.name)?,
+            None => writeln!(out, "  {label}: ok")?,
+            Some(e) => writeln!(out, "  {label}: failed: {e}")?,
         }
     }
     Ok(())
@@ -1111,6 +1115,7 @@ pub(super) fn mcp_switch(ctx: &mut Ctx<'_>, enable: bool) -> Result<()> {
     if enable {
         check_location(&ctx.deps.agents)?;
     }
+    let _lock = AgentsLock::acquire(ctx.data_dir(), AgentsLock::WAIT)?;
     let (config, ()) = Config::update(ctx.data_dir(), |c| {
         c.mcp.enabled = Some(enable);
         // Turning MCP on saves the default Basic set, so only an install
@@ -1200,7 +1205,7 @@ pub(super) fn mcp_status(ctx: &mut Ctx<'_>) -> Result<()> {
     })
 }
 
-/// `Basic · 12 of 190 tools · about 2.1k tokens`.
+/// `Basic · 12 of 192 tools · about 2.1k tokens`.
 fn tools_line(summary: &Value) -> String {
     let preset = match summary["preset"].as_str().unwrap_or_default() {
         "basic" => "Basic",
@@ -1320,6 +1325,7 @@ pub(super) fn mcp_register(ctx: &mut Ctx<'_>, id: &str, register_it: bool) -> Re
         .into_iter()
         .find(|agent| agent.spec.id == spec.id)
         .ok_or_else(|| Error::NotFound(format!("{} was not found on this computer", spec.name)))?;
+    let _lock = AgentsLock::acquire(ctx.data_dir(), AgentsLock::WAIT)?;
     let outcome = if register_it {
         register(env, &deps.execution, &agent)
     } else {
@@ -1337,19 +1343,27 @@ pub(super) fn mcp_register(ctx: &mut Ctx<'_>, id: &str, register_it: bool) -> Re
         error: outcome.as_ref().err().cloned(),
         action: Some(action.to_owned()),
     };
-    let mut last =
-        load_last(ctx.data_dir(), &ctx.background_notes())?.unwrap_or(LastRegistration {
-            action: action.to_owned(),
-            at: at.clone(),
-            agents: Vec::new(),
-        });
-    last.at = at.clone();
-    last.agents.retain(|a| a.name != spec.id);
-    last.agents.push(result);
-    if let Err(e) = save_last(ctx.data_dir(), &last) {
-        ctx.note(format!(
-            "warning: the registration result was not saved: {e}"
-        ));
+    match load_last(ctx.data_dir(), &ctx.background_notes()) {
+        Ok(existing) => {
+            let mut last = existing.unwrap_or_else(|| LastRegistration {
+                action: action.to_owned(),
+                at: at.clone(),
+                agents: Vec::new(),
+            });
+            last.at = at.clone();
+            last.agents.retain(|a| a.name != spec.id);
+            last.agents.push(result);
+            if let Err(e) = save_last(ctx.data_dir(), &last) {
+                ctx.note(format!(
+                    "warning: the registration result was not saved: {e}"
+                ));
+            }
+        }
+        Err(e) => {
+            ctx.note(format!(
+                "warning: the registration result was not saved: {e}"
+            ));
+        }
     }
     if let Err(message) = outcome {
         return Err(Error::Service {

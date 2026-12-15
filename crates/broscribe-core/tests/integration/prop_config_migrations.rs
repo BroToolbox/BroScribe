@@ -23,10 +23,10 @@ use broscribe_core::{
     config::{
         AppConfig, AppLanguage, AppearanceConfig, AudioCheckChoice, AudioConfig,
         AudioSetupOverride, AutoEnrich, CONFIG_STALE, Config, DetectConfig, EnrichmentConfig,
-        ExportConfig, IdentityCheckConfig, LiveConfig, Locale, McpConfig, PanelConfig, Profile,
-        ProviderConfig, ReadingSize, Retention, SetupProgress, SpeakerGrouping,
-        SpeakerGroupingPreset, SpeakerNaming, SpeakerNamingPreset, TemplatesConfig, ThemeChoice,
-        Thresholds, UpdateSettings, valid_preferred_language_tag,
+        ExportConfig, IdentityCheckConfig, LiveConfig, Locale, McpConfig, McpToolsConfig,
+        McpToolsPreset, PanelConfig, Profile, ProviderConfig, ReadingSize, Retention,
+        SetupProgress, SpeakerGrouping, SpeakerGroupingPreset, SpeakerNaming, SpeakerNamingPreset,
+        TemplatesConfig, ThemeChoice, Thresholds, UpdateSettings, valid_preferred_language_tag,
     },
     maintenance::{ModeLease, PROFILE_MARKER, profile_id, profile_storage},
     schema::{Handling, Meeting, SCHEMA_VERSION, migrate_meeting},
@@ -173,6 +173,14 @@ fn valid_config_strategy() -> impl Strategy<Value = Config> {
             Just(AppLanguage::Fixed(Locale::FrFr)),
             Just(AppLanguage::Unknown("de-DE".into())),
         ],
+        prop_oneof![
+            Just(None),
+            Just(Some(McpToolsConfig::Preset(McpToolsPreset::Basic))),
+            Just(Some(McpToolsConfig::Preset(McpToolsPreset::Read))),
+            Just(Some(McpToolsConfig::Preset(McpToolsPreset::All))),
+            prop::collection::vec("[a-z][a-z0-9_]{1,24}", 0..=4)
+                .prop_map(|list| Some(McpToolsConfig::List(list))),
+        ],
     );
     (basic, extra).prop_map(
         |(
@@ -201,6 +209,7 @@ fn valid_config_strategy() -> impl Strategy<Value = Config> {
                 grouping_preset,
                 naming_preset,
                 app_language,
+                mcp_tools,
             ),
         )| {
             let mut cfg = Config::default();
@@ -265,7 +274,7 @@ fn valid_config_strategy() -> impl Strategy<Value = Config> {
             };
             cfg.mcp = McpConfig {
                 enabled: mcp_enabled,
-                tools: None,
+                tools: mcp_tools,
             };
             cfg.app = AppConfig {
                 open_at_login,

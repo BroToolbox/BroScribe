@@ -438,10 +438,11 @@ pub(crate) fn validate(spec: McpToolsConfig) -> Result<McpToolsConfig> {
         .filter(|name| entry(name).is_none())
         .collect();
     if !unknown.is_empty() {
+        let formatted: Vec<String> = unknown.iter().map(|name| format!("{name:?}")).collect();
         return Err(Error::InvalidInput(format!(
             "unknown MCP tool{} {}; `broscribe mcp tools` lists them",
             if unknown.len() == 1 { "" } else { "s" },
-            unknown.join(", ")
+            formatted.join(", ")
         )));
     }
     let names: BTreeSet<String> = names.iter().map(|n| n.trim().to_owned()).collect();

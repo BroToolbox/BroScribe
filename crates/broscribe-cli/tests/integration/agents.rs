@@ -9,7 +9,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use broscribe_cli::{AgentEnv, Deps, run_isolated as run};
+use broscribe_cli::{AgentEnv, Deps, run_isolated as run, run_with_input};
 use broscribe_models::fakes::FakeModelProvider;
 use broscribe_models::llm::SearchPaths;
 use broscribe_platform::DecoderChain;
@@ -186,6 +186,27 @@ impl Fixture {
         let v: Value = serde_json::from_slice(&out).unwrap_or(Value::Null);
         assert_eq!(code, 1, "{args:?}: {v} {}", String::from_utf8_lossy(&err));
         v
+    }
+
+    fn text(&self, args: &[&str]) -> String {
+        let mut argv: Vec<OsString> = vec!["broscribe".into()];
+        argv.extend(args.iter().map(OsString::from));
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(argv, &self.deps, &mut out, &mut err);
+        let s = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{args:?}: {s} {}", String::from_utf8_lossy(&err));
+        s
+    }
+
+    fn stdin_json(&self, args: &[&str], input: &str) -> (i32, Value) {
+        let mut argv: Vec<OsString> = vec!["broscribe".into(), "--json".into()];
+        argv.extend(args.iter().map(OsString::from));
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_with_input(argv, &self.deps, Some(input.to_owned()), &mut out, &mut err);
+        let v: Value = serde_json::from_slice(&out).unwrap_or(Value::Null);
+        (code, v)
     }
 }
 
@@ -1085,4 +1106,90 @@ fn mcp_register_and_unregister_one_agent() {
     );
     let missing = f.fails(&["mcp", "register", "gemini"]);
     assert_eq!(missing["error"]["code"], "not_found");
+
+    // Agent in the registry without an automatic MCP registration command.
+    let manual = f.fails(&["mcp", "register", "cursor"]);
+    assert_eq!(manual["error"]["code"], "invalid_input");
+
+    // Translocated location refuses registration before spawning an agent.
+    let mut moved = Fixture::new(&[("codex", STATEFUL)]);
+    moved.deps.agents.about = about(vec![LocationNote::Translocated]);
+    let refused = moved.fails(&["mcp", "register", "codex"]);
+    assert_eq!(refused["error"]["code"], "unsupported");
+    assert!(moved.log("codex").is_empty());
+}
+
+#[test]
+fn mcp_enable_then_unregister_preserves_siblings_and_renders_per_agent_actions() {
+    let f = Fixture::new(&[("claude", STATEFUL), ("codex", STATEFUL)]);
+    f.json(&["mcp", "enable"]);
+    f.json(&["mcp", "unregister", "claude"]);
+
+    let status = f.json(&["mcp", "status"]);
+    let agents = status["last"]["agents"].as_array().unwrap();
+    assert_eq!(agents.len(), 2);
+    let codex = agents.iter().find(|a| a["name"] == "codex").unwrap();
+    let claude = agents.iter().find(|a| a["name"] == "claude").unwrap();
+    assert_eq!(codex["ok"], true);
+    assert!(codex["action"].is_null());
+    assert_eq!(claude["ok"], true);
+    assert_eq!(claude["action"], "unregister");
+
+    let text = f.text(&["mcp", "status"]);
+    assert!(text.contains("  codex: ok\n"), "{text}");
+    assert!(text.contains("  claude (unregister): ok\n"), "{text}");
+
+    // Vendor failure returns `agent_command_failed` and persists the failed row.
+    let fail = Fixture::new(&[("codex", "echo 'synthetic vendor failure' >&2; exit 2")]);
+    let err = fail.fails(&["mcp", "register", "codex"]);
+    assert_eq!(err["error"]["code"], "agent_command_failed");
+    let last = fail.json(&["mcp", "status"])["last"].clone();
+    assert_eq!(last["agents"].as_array().unwrap().len(), 1);
+    assert_eq!(last["agents"][0]["name"], "codex");
+    assert_eq!(last["agents"][0]["ok"], false);
+    assert_eq!(last["agents"][0]["action"], "register");
+    assert!(
+        last["agents"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("synthetic vendor failure"),
+        "{last}"
+    );
+}
+
+#[test]
+fn mcp_tools_set_accepts_spec_stdin_and_quotes_empty_tool_error() {
+    let f = Fixture::new(&[]);
+
+    let (code, preset) = f.stdin_json(&["mcp", "tools", "set", "--spec-stdin"], "\"read\"");
+    assert_eq!(code, 0, "{preset}");
+    assert_eq!(preset["preset"], "read");
+
+    let (code, list) = f.stdin_json(
+        &["mcp", "tools", "set", "--spec-stdin"],
+        r#"["get_meeting", "search_meetings"]"#,
+    );
+    assert_eq!(code, 0, "{list}");
+    assert_eq!(list["preset"], "custom");
+    assert_eq!(list["enabled_count"], 2);
+
+    let (code, empty) = f.stdin_json(&["mcp", "tools", "set", "--spec-stdin"], "[]");
+    assert_eq!(code, 0, "{empty}");
+    assert_eq!(empty["preset"], "custom");
+    assert_eq!(empty["enabled_count"], 0);
+    assert_eq!(empty["enabled_tools"], json!([]));
+
+    let (code, bad_json) = f.stdin_json(&["mcp", "tools", "set", "--spec-stdin"], "{not json");
+    assert_eq!(code, 1, "{bad_json}");
+    assert_eq!(bad_json["error"]["code"], "invalid_input");
+
+    let empty_name = f.fails(&["mcp", "tools", "set", "--tools", ""]);
+    assert_eq!(empty_name["error"]["code"], "invalid_input");
+    assert!(
+        empty_name["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("\"\""),
+        "{empty_name}"
+    );
 }
