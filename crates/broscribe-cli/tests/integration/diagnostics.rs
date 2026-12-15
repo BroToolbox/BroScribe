@@ -389,6 +389,13 @@ fn counts_are_real_identical_over_cli_and_mcp_and_carry_no_private_data() {
     );
     Config::update(&data_dir, |config| {
         config.mcp.enabled = Some(true);
+        // Tests reach every tool; the default set is Basic.
+        config
+            .mcp
+            .tools
+            .get_or_insert(broscribe_core::config::McpToolsConfig::Preset(
+                broscribe_core::config::McpToolsPreset::All,
+            ));
         Ok(())
     })
     .unwrap();
@@ -533,6 +540,13 @@ fn r43_bound_profile_reports_a_bad_claims_registry() {
     Library::open(&library).unwrap();
     Config::update(&data, |config| {
         config.mcp.enabled = Some(true);
+        // Tests reach every tool; the default set is Basic.
+        config
+            .mcp
+            .tools
+            .get_or_insert(broscribe_core::config::McpToolsConfig::Preset(
+                broscribe_core::config::McpToolsPreset::All,
+            ));
         Ok(())
     })
     .unwrap();

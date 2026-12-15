@@ -429,6 +429,9 @@ pub(crate) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<()> {
             Some(McpCmd::Enable) => agents::mcp_switch(ctx, true),
             Some(McpCmd::Disable) => agents::mcp_switch(ctx, false),
             Some(McpCmd::Status) => agents::mcp_status(ctx),
+            Some(McpCmd::Tools { action }) => agents::mcp_tools(ctx, action),
+            Some(McpCmd::Register { agent }) => agents::mcp_register(ctx, &agent, true),
+            Some(McpCmd::Unregister { agent }) => agents::mcp_register(ctx, &agent, false),
         },
         Command::Agents { action } => match action {
             AgentsCmd::Status => agents::status(ctx),

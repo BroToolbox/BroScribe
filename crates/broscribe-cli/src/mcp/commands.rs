@@ -100,10 +100,18 @@ fn check_command(command: &Command) -> Result<()> {
                 action: MaintenanceCmd::Enable | MaintenanceCmd::Disable
             }
             | Command::Mcp {
-                action: Some(McpCmd::Enable | McpCmd::Disable) | None
+                action: Some(
+                    McpCmd::Enable
+                        | McpCmd::Disable
+                        | McpCmd::Register { .. }
+                        | McpCmd::Unregister { .. }
+                        | McpCmd::Tools {
+                            action: Some(McpToolsCmd::Set { .. })
+                        }
+                ) | None
             }
             | Command::Agents {
-                action: AgentsCmd::Uninstall
+                action: AgentsCmd::Install | AgentsCmd::Uninstall | AgentsCmd::Refresh
             }
             | Command::Daemon {
                 action: DaemonCmd::Uninstall { .. }
@@ -338,10 +346,18 @@ mod tests {
             &["providers", "enable", "synthetic", "--accept"],
             &["providers", "set-key", "synthetic"],
             &["providers", "delete-key", "synthetic"],
+            &["agents", "install"],
             &["agents", "uninstall"],
+            &["agents", "refresh"],
             &["daemon", "uninstall"],
+            &["mcp"],
             &["mcp", "enable"],
             &["mcp", "disable"],
+            &["mcp", "register", "claude"],
+            &["mcp", "unregister", "claude"],
+            &["mcp", "tools", "set", "--preset", "all"],
+            &["mcp", "tools", "set", "--tools", "get_meeting"],
+            &["mcp", "tools", "set", "--spec-stdin"],
             &["maintenance", "enable"],
             &["maintenance", "disable"],
             &["update", "install", "--yes"],
@@ -431,6 +447,9 @@ mod tests {
             &["identity", "re-resolve", "--dry-run"],
             &["library", "repair", "--only", "index", "--yes"],
             &["mcp", "status"],
+            &["mcp", "tools"],
+            &["mcp", "tools", "show"],
+            &["agents", "status"],
         ] {
             let crate::cli::Parsed::Run(cli) = crate::cli::parse(
                 ["broscribe"]

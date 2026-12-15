@@ -378,6 +378,13 @@ impl Fixture {
     fn mcp_results(&self, calls: Vec<(&'static str, Value)>) -> Vec<(bool, Value)> {
         Config::update(&self.data_dir(), |config| {
             config.mcp.enabled = Some(true);
+            // Tests reach every tool; the default set is Basic.
+            config
+                .mcp
+                .tools
+                .get_or_insert(broscribe_core::config::McpToolsConfig::Preset(
+                    broscribe_core::config::McpToolsPreset::All,
+                ));
             Ok(())
         })
         .unwrap();

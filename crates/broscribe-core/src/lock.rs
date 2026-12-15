@@ -161,9 +161,11 @@ impl DaemonStartupLock {
 }
 
 /// Serializes installing and removing the BroScribe agent skill and link
-/// (`agents install|uninstall` and the app's automatic refresh) on
-/// `<data_dir>/agents.lock`, so a refresh rechecks `[agents]
-/// skill_enabled` after any opt-out that was saved meanwhile.
+/// (`agents install|uninstall` and the app's automatic refresh), plus
+/// `mcp enable|disable|register|unregister` and `mcp-registrations.json`
+/// updates on `<data_dir>/agents.lock`, so a refresh rechecks `[agents]
+/// skill_enabled` after any opt-out saved meanwhile and concurrent
+/// registrations cannot overwrite each other.
 pub struct AgentsLock;
 
 impl AgentsLock {

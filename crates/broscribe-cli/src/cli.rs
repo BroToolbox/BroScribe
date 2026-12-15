@@ -1100,8 +1100,55 @@ pub(crate) enum McpCmd {
     Enable,
     /// Refuse MCP access and remove the registrations from detected agent CLIs.
     Disable,
-    /// Whether MCP access is allowed, and the detected agent CLIs.
+    /// Whether MCP access is allowed, the tools agents see, and the detected
+    /// agent CLIs.
     Status,
+    /// The tools agents see over MCP, by subject, with their token weight;
+    /// works while MCP is off.
+    Tools {
+        #[command(subcommand)]
+        action: Option<McpToolsCmd>,
+    },
+    /// Register BroScribe's MCP server with one agent CLI (an id from
+    /// `agents status`, such as `claude`).
+    Register {
+        /// The agent's id.
+        agent: String,
+    },
+    /// Remove BroScribe's MCP registration from one agent CLI.
+    Unregister {
+        /// The agent's id.
+        agent: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum McpToolsCmd {
+    /// Print the selection and every tool (the default).
+    Show,
+    /// Save the tools agents see; a running server tells its client within
+    /// two seconds.
+    #[command(group(ArgGroup::new("tools_source").required(true).args(["preset", "tools", "spec_stdin"])))]
+    Set {
+        /// A named set: `basic` (12 everyday reads), `read` (every read) or
+        /// `all`.
+        #[arg(long, value_enum)]
+        preset: Option<McpToolsPresetArg>,
+        /// An explicit list of tool names, comma-separated.
+        #[arg(long, value_delimiter = ',', value_name = "NAMES")]
+        tools: Option<Vec<String>>,
+        /// Read the selection from stdin as JSON: a preset name or an array
+        /// of tool names.
+        #[arg(long)]
+        spec_stdin: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub(crate) enum McpToolsPresetArg {
+    Basic,
+    Read,
+    All,
 }
 
 #[derive(Debug, Subcommand)]

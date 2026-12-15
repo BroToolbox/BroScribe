@@ -24,7 +24,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use broscribe_core::config::Config;
+use broscribe_core::config::{Config, McpToolsConfig, McpToolsPreset};
 use broscribe_core::lock::AgentsLock;
 use broscribe_core::{Error, Result};
 use broscribe_models::ExecutionContext;
@@ -35,6 +35,8 @@ use broscribe_platform::links::{FILE_LINKS, set_unix_mode, symlink_file};
 use broscribe_platform::{DirEntryKind, DirLink};
 use serde_json::{Value, json};
 
+use crate::cli::{McpToolsCmd, McpToolsPresetArg};
+use crate::mcp::catalog;
 use crate::{AgentEnv, Ctx};
 
 /// The line that marks a `SKILL.md` as written by BroScribe.
@@ -684,6 +686,7 @@ fn status_value(ctx: &Ctx<'_>) -> Result<Value> {
         "skill_enabled": config.agents.skill_enabled(),
         "mcp": {
             "enabled": config.mcp_enabled(),
+            "tools": catalog::summary_json(&config),
             "last": load_last(ctx.data_dir(), &ctx.background_notes())?,
         },
     }))
@@ -1024,12 +1027,12 @@ fn unregister(
 /// enable|disable`.
 const LAST_FILE: &str = "mcp-registrations.json";
 
-/// The result of the last `mcp enable|disable` (`last` in `mcp status` and
-/// `agents status`): what each vendor command answered then, not what each
-/// agent's own config holds now. Holds no transcript text.
+/// The result of the last `mcp enable|disable|register|unregister` (`last` in
+/// `mcp status` and `agents status`): what each vendor command answered then,
+/// not what each agent's own config holds now. Holds no transcript text.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct LastRegistration {
-    /// `enable` or `disable`.
+    /// `enable`, `disable`, `register`, or `unregister`.
     action: String,
     /// RFC 3339, UTC.
     at: String,
@@ -1041,6 +1044,10 @@ struct RegistrationResult {
     name: String,
     ok: bool,
     error: Option<String>,
+    /// `register` or `unregister` when `mcp register|unregister` changed
+    /// only this agent after the record's `action`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    action: Option<String>,
 }
 
 /// The saved last result; `None` before the first `mcp enable|disable`. An
@@ -1077,18 +1084,30 @@ fn write_last(
     let Some(last) = last else {
         return Ok(());
     };
-    writeln!(
-        out,
-        "Last registration result ({}, {}):",
-        last.action, last.at
-    )?;
+    let mixed = last
+        .agents
+        .iter()
+        .any(|a| a.action.as_deref().is_some_and(|act| act != last.action));
+    if mixed {
+        writeln!(out, "Last registration result ({}):", last.at)?;
+    } else {
+        writeln!(
+            out,
+            "Last registration result ({}, {}):",
+            last.action, last.at
+        )?;
+    }
     if last.agents.is_empty() {
         writeln!(out, "  no agent CLI was found")?;
     }
     for a in &last.agents {
+        let label = match a.action.as_deref() {
+            Some(act) => format!("{} ({act})", a.name),
+            None => a.name.clone(),
+        };
         match &a.error {
-            None => writeln!(out, "  {}: ok", a.name)?,
-            Some(e) => writeln!(out, "  {}: failed: {e}", a.name)?,
+            None => writeln!(out, "  {label}: ok")?,
+            Some(e) => writeln!(out, "  {label}: failed: {e}")?,
         }
     }
     Ok(())
@@ -1104,8 +1123,14 @@ pub(super) fn mcp_switch(ctx: &mut Ctx<'_>, enable: bool) -> Result<()> {
     if enable {
         check_location(&ctx.deps.agents)?;
     }
+    let _lock = AgentsLock::acquire(ctx.data_dir(), AgentsLock::WAIT)?;
     let (config, ()) = Config::update(ctx.data_dir(), |c| {
         c.mcp.enabled = Some(enable);
+        // Turning MCP on saves the default Basic set, so only an install
+        // that was on before tools could be chosen reports it as defaulted.
+        if enable && c.mcp.tools.is_none() {
+            c.mcp.tools = Some(McpToolsConfig::Preset(McpToolsPreset::Basic));
+        }
         Ok(())
     })?;
     let enabled = config.mcp_enabled();
@@ -1123,6 +1148,7 @@ pub(super) fn mcp_switch(ctx: &mut Ctx<'_>, enable: bool) -> Result<()> {
                 name: agent.spec.id.clone(),
                 ok: r.is_ok(),
                 error: r.err(),
+                action: None,
             }
         })
         .collect();
@@ -1162,20 +1188,214 @@ pub(super) fn mcp_switch(ctx: &mut Ctx<'_>, enable: bool) -> Result<()> {
 /// `mcp status`: the flag, the detected agent CLIs and the last registration
 /// result. Registration in each agent's own config is not read back.
 pub(super) fn mcp_status(ctx: &mut Ctx<'_>) -> Result<()> {
-    let enabled = ctx.config()?.mcp_enabled();
+    let config = ctx.config()?;
+    let enabled = config.mcp_enabled();
+    let tools = catalog::summary_json(&config);
     let agents = mcp_agents(&ctx.deps.agents);
     let last = load_last(ctx.data_dir(), &ctx.background_notes())?;
-    let value = json!({ "enabled": enabled, "agents": agents_json(&agents), "last": last });
+    let value = json!({
+        "enabled": enabled,
+        "tools": tools,
+        "agents": agents_json(&agents),
+        "last": last,
+    });
     ctx.emit(value, |out| {
         writeln!(
             out,
             "MCP access: {}",
             if enabled { "allowed" } else { "off" }
         )?;
+        writeln!(out, "Tools: {}", tools_line(&tools))?;
         for a in &agents {
             writeln!(out, "Agent {}: {}", a.spec.id, a.path.display())?;
         }
         write_last(out, last.as_ref())
+    })
+}
+
+/// `Basic · 12 of 192 tools · about 2.1k tokens`.
+fn tools_line(summary: &Value) -> String {
+    let preset = match summary["preset"].as_str().unwrap_or_default() {
+        "basic" => "Basic",
+        "read" => "Read only",
+        "all" => "All",
+        _ => "Custom",
+    };
+    let tokens = summary["tokens"].as_u64().unwrap_or_default();
+    let tokens = if tokens >= 1000 {
+        format!("{:.1}k", tokens as f64 / 1000.0)
+    } else {
+        tokens.to_string()
+    };
+    format!(
+        "{preset} · {} of {} tools · about {tokens} tokens",
+        summary["enabled_count"], summary["total_count"]
+    )
+}
+
+/// `mcp tools [show|set]`: the tools agents see. Reads and saves
+/// `[mcp] tools` whether or not MCP is on, so they can be chosen first.
+pub(super) fn mcp_tools(ctx: &mut Ctx<'_>, action: Option<McpToolsCmd>) -> Result<()> {
+    let config = match action.unwrap_or(McpToolsCmd::Show) {
+        McpToolsCmd::Show => ctx.config()?,
+        McpToolsCmd::Set {
+            preset,
+            tools,
+            spec_stdin,
+        } => {
+            let spec = match (preset, tools, spec_stdin) {
+                (Some(preset), None, false) => McpToolsConfig::Preset(match preset {
+                    McpToolsPresetArg::Basic => McpToolsPreset::Basic,
+                    McpToolsPresetArg::Read => McpToolsPreset::Read,
+                    McpToolsPresetArg::All => McpToolsPreset::All,
+                }),
+                (None, Some(tools), false) => McpToolsConfig::List(tools),
+                (None, None, true) => ctx.input_json("mcp tools set")?,
+                _ => {
+                    return Err(Error::InvalidInput(
+                        "give one of --preset, --tools or --spec-stdin".into(),
+                    ));
+                }
+            };
+            let spec = catalog::validate(spec)?;
+            Config::update(ctx.data_dir(), |c| {
+                c.mcp.tools = Some(spec);
+                Ok(())
+            })?
+            .0
+        }
+    };
+    let report = catalog::report_json(&config);
+    ctx.emit(report.clone(), |out| {
+        writeln!(out, "Tools: {}", tools_line(&report))?;
+        if report["defaulted_from_upgrade"] == true {
+            writeln!(
+                out,
+                "MCP was on before tools could be chosen: agents see Basic until you choose."
+            )?;
+        }
+        for warning in report["warnings"].as_array().into_iter().flatten() {
+            match warning.as_str() {
+                Some("more_than_40_tools") => {
+                    writeln!(out, "Warning: some apps use only the first 40 tools.")?
+                }
+                Some("more_than_128_tools") => writeln!(
+                    out,
+                    "Warning: some models reject requests with more than 128 tools."
+                )?,
+                _ => writeln!(
+                    out,
+                    "Warning: ignoring unknown saved tools: {}",
+                    report["unknown_tools"]
+                )?,
+            }
+        }
+        for group in report["groups"].as_array().into_iter().flatten() {
+            writeln!(out, "{}:", group["name"].as_str().unwrap_or_default())?;
+            for tool in group["tools"].as_array().into_iter().flatten() {
+                writeln!(
+                    out,
+                    "  [{}] {} ({}, {} tokens)",
+                    if tool["enabled"] == true { "x" } else { " " },
+                    tool["name"].as_str().unwrap_or_default(),
+                    tool["access"].as_str().unwrap_or_default(),
+                    tool["tokens"],
+                )?;
+            }
+        }
+        Ok(())
+    })
+}
+
+/// `mcp register|unregister <AGENT>`: one agent CLI's `mcp add` or `mcp
+/// remove`, recorded in the last registration result under that agent.
+/// The `[mcp] enabled` flag is not changed.
+pub(super) fn mcp_register(ctx: &mut Ctx<'_>, id: &str, register_it: bool) -> Result<()> {
+    let Some(spec) = registry().iter().find(|spec| spec.id == id) else {
+        let known: Vec<&str> = registry().iter().map(|s| s.id.as_str()).collect();
+        return Err(Error::InvalidInput(format!(
+            "unknown agent {id:?}; known agents: {}",
+            known.join(", ")
+        )));
+    };
+    if spec.mcp_add.is_none() {
+        return Err(Error::InvalidInput(format!(
+            "{} has no MCP registration command; connect it by hand (see `broscribe mcp`)",
+            spec.name
+        )));
+    }
+    let deps = ctx.deps;
+    let env = &deps.agents;
+    if register_it {
+        check_location(env)?;
+    }
+    let agent = mcp_agents(env)
+        .into_iter()
+        .find(|agent| agent.spec.id == spec.id)
+        .ok_or_else(|| Error::NotFound(format!("{} was not found on this computer", spec.name)))?;
+    let _lock = AgentsLock::acquire(ctx.data_dir(), AgentsLock::WAIT)?;
+    let enabled = ctx.config()?.mcp_enabled();
+    let outcome = if register_it {
+        register(env, &deps.execution, &agent)
+    } else {
+        unregister(env, &deps.execution, &agent)
+    };
+    let action = if register_it {
+        "register"
+    } else {
+        "unregister"
+    };
+    let at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let result = RegistrationResult {
+        name: spec.id.clone(),
+        ok: outcome.is_ok(),
+        error: outcome.as_ref().err().cloned(),
+        action: Some(action.to_owned()),
+    };
+    match load_last(ctx.data_dir(), &ctx.background_notes()) {
+        Ok(existing) => {
+            let mut last = existing.unwrap_or_else(|| LastRegistration {
+                action: action.to_owned(),
+                at: at.clone(),
+                agents: Vec::new(),
+            });
+            last.at = at.clone();
+            last.agents.retain(|a| a.name != spec.id);
+            last.agents.push(result);
+            if let Err(e) = save_last(ctx.data_dir(), &last) {
+                ctx.note(format!(
+                    "warning: the registration result was not saved: {e}"
+                ));
+            }
+        }
+        Err(e) => {
+            ctx.note(format!(
+                "warning: the registration result was not saved: {e}"
+            ));
+        }
+    }
+    if let Err(message) = outcome {
+        return Err(Error::Service {
+            code: "agent_command_failed",
+            message: format!("{}: {message}", spec.name),
+        });
+    }
+    let value = json!({
+        "agent": spec.id,
+        "action": action,
+        "ok": true,
+        "at": at,
+        "enabled": enabled,
+    });
+    ctx.emit(value, |out| {
+        writeln!(out, "{}: {action}ed", spec.name)?;
+        if !enabled {
+            writeln!(
+                out,
+                "MCP access is off; `broscribe mcp enable` lets the agent connect."
+            )?;
+        }
+        Ok(())
     })
 }
 
@@ -1403,6 +1623,7 @@ mod tests {
                 name: "codex".into(),
                 ok: false,
                 error: Some("synthetic failure".into()),
+                action: None,
             }],
         };
         save_last(&data, &last).unwrap();

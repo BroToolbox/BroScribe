@@ -274,18 +274,54 @@ impl AudioConfig {
     }
 }
 
-/// `[mcp]`: whether `broscribe mcp` serves agents.
+/// `[mcp]`: whether `broscribe mcp` serves agents, and which tools it lists.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct McpConfig {
     /// Unset means off. Connecting AI tools requires explicit opt-in.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
+    /// The tools agents see (design §11). Unset means Basic; an install
+    /// that turned MCP on before this setting existed reports that default
+    /// as `defaulted_from_upgrade` until a selection is saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<McpToolsConfig>,
 }
 
 impl McpConfig {
     fn is_unset(&self) -> bool {
-        self.enabled.is_none()
+        self.enabled.is_none() && self.tools.is_none()
+    }
+}
+
+/// `[mcp] tools`: a preset name or an explicit list of tool names. The
+/// names are checked against the server's catalog by `broscribe-cli`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum McpToolsConfig {
+    Preset(McpToolsPreset),
+    List(Vec<String>),
+}
+
+/// The named tool sets of `[mcp] tools`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum McpToolsPreset {
+    /// The 12 everyday read tools; the default.
+    Basic,
+    /// Every tool that only reads.
+    Read,
+    /// Every tool.
+    All,
+}
+
+impl McpToolsPreset {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Basic => "basic",
+            Self::Read => "read",
+            Self::All => "all",
+        }
     }
 }
 
@@ -2476,6 +2512,43 @@ mod tests {
         let explicit = Config::load(dir.path()).unwrap();
         assert_eq!(explicit.mcp.enabled, Some(true));
         assert_eq!(explicit.app.open_at_login, Some(true));
+    }
+
+    #[test]
+    fn mcp_tools_accept_presets_and_lists_and_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        for (text, expected) in [
+            (
+                "[mcp]\ntools = \"basic\"\n",
+                McpToolsConfig::Preset(McpToolsPreset::Basic),
+            ),
+            (
+                "[mcp]\ntools = \"read\"\n",
+                McpToolsConfig::Preset(McpToolsPreset::Read),
+            ),
+            (
+                "[mcp]\ntools = \"all\"\n",
+                McpToolsConfig::Preset(McpToolsPreset::All),
+            ),
+            (
+                "[mcp]\ntools = [\"get_meeting\", \"list_people\"]\n",
+                McpToolsConfig::List(vec!["get_meeting".into(), "list_people".into()]),
+            ),
+        ] {
+            std::fs::write(Config::path(dir.path()), text).unwrap();
+            let mut config = Config::load(dir.path()).unwrap();
+            assert_eq!(config.mcp.tools.as_ref(), Some(&expected), "{text}");
+            assert!(!config.mcp_enabled(), "tools alone never turn MCP on");
+            config.save(dir.path()).unwrap();
+            let saved = std::fs::read_to_string(Config::path(dir.path())).unwrap();
+            assert!(
+                saved.contains("[mcp]") && saved.contains("tools"),
+                "{saved}"
+            );
+            assert_eq!(Config::load(dir.path()).unwrap(), config);
+        }
+        std::fs::write(Config::path(dir.path()), "[mcp]\ntools = \"most\"\n").unwrap();
+        assert!(Config::load(dir.path()).is_err());
     }
 
     #[test]

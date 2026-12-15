@@ -65,15 +65,16 @@ pub struct AgentsStatus {
     pub agents: Vec<DetectedAgent>,
     pub skills: Vec<SkillTarget>,
     pub mcp_enabled: bool,
-    /// The saved result of the last `mcp enable|disable` (`mcp.last`): what
-    /// the vendor commands answered then, not live registration state.
+    /// The saved result of the last `mcp enable|disable|register|unregister`
+    /// (`mcp.last`): what the vendor commands answered then, not live
+    /// registration state.
     pub last_registration: Option<LastRegistration>,
 }
 
 /// `mcp.last` of `agents status`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LastRegistration {
-    /// `enable` or `disable`.
+    /// `enable`, `disable`, `register`, or `unregister`.
     pub action: String,
     /// RFC 3339.
     pub at: String,
@@ -93,11 +94,12 @@ pub struct ItemResult {
     pub skipped: Option<String>,
 }
 
-/// One agent's `mcp enable|disable` outcome.
+/// One agent's `mcp enable|disable|register|unregister` outcome.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AgentResult {
     pub name: String,
     pub error: Option<String>,
+    pub action: Option<String>,
 }
 
 /// The last `mcp enable|disable` answer.
@@ -191,7 +193,7 @@ fn parse_last(v: &Value) -> Option<LastRegistration> {
     })
 }
 
-/// `[{name, ok, error}]` rows; rows without a name are skipped.
+/// `[{name, ok, error, action?}]` rows; rows without a name are skipped.
 fn agent_results(v: &Value) -> Vec<AgentResult> {
     v.as_array()
         .map(|rows| {
@@ -200,6 +202,7 @@ fn agent_results(v: &Value) -> Vec<AgentResult> {
                     Some(AgentResult {
                         name: r["name"].as_str()?.to_owned(),
                         error: error_of(r),
+                        action: r["action"].as_str().map(str::to_owned),
                     })
                 })
                 .collect()
@@ -758,32 +761,40 @@ impl AgentsView {
         else {
             return Vec::new();
         };
-        let enabled = last.action == "enable";
-        let head = if enabled {
-            "Last change (turned on)"
-        } else {
-            "Last change (turned off)"
+        let record_head = match last.action.as_str() {
+            "enable" => "Last change (turned on)",
+            "disable" => "Last change (turned off)",
+            _ => "Last change",
         };
         if last.agents.is_empty() {
-            return vec![(false, format!("{head}: BroScribe found no AI tools."))];
+            return vec![(
+                false,
+                format!("{record_head}: BroScribe found no AI tools."),
+            )];
         }
         last.agents
             .iter()
             .map(|a| {
                 let name = tool_name(&a.name);
+                let row_head = if a.action.is_some() {
+                    "Last change"
+                } else {
+                    record_head
+                };
+                let row_action = a.action.as_deref().unwrap_or(last.action.as_str());
                 match &a.error {
                     None => {
-                        let verb = if enabled {
-                            "registered"
-                        } else {
-                            "registration removed"
+                        let verb = match row_action {
+                            "enable" | "register" => "registered",
+                            "disable" | "unregister" => "registration removed",
+                            _ => "updated",
                         };
-                        (false, format!("{head}: {name} {verb}"))
+                        (false, format!("{row_head}: {name} {verb}"))
                     }
                     Some(cause) => (
                         true,
                         failure_text(
-                            &format!("{head}: {name} didn't finish."),
+                            &format!("{row_head}: {name} didn't finish."),
                             &sentence(cause),
                             "",
                         ),
@@ -1224,7 +1235,8 @@ pub(crate) mod tests {
             last.agents,
             [AgentResult {
                 name: "gemini".into(),
-                error: Some("x".into())
+                error: Some("x".into()),
+                action: None,
             }]
         );
         let (items, status) = parse_items(&serde_json::json!({"results": [
@@ -1710,6 +1722,102 @@ pub(crate) mod tests {
             );
             assert!(!line.contains("synthetic-secret"), "{line}");
             assert!(!line.contains("TOML parse error"), "{line}");
+        });
+    }
+
+    #[gpui::test]
+    fn parse_status_and_render_respect_per_agent_registration_actions(cx: &mut TestAppContext) {
+        let s = parse_status(&serde_json::json!({
+            "cli": {"path": "/x/broscribe", "link": {"path": "/l", "state": "ours"}},
+            "mcp": {"enabled": true, "last": {
+                "action": "enable",
+                "at": "2026-11-15T12:00:00Z",
+                "agents": [
+                    {"name": "codex", "ok": true, "error": null},
+                    {"name": "claude", "ok": true, "error": null, "action": "unregister"},
+                    {"name": "gemini", "ok": false, "error": "x", "action": "register"}
+                ]
+            }}
+        }))
+        .unwrap();
+        let last = s.last_registration.unwrap();
+        assert_eq!(last.agents[0].action, None);
+        assert_eq!(last.agents[1].action.as_deref(), Some("unregister"));
+        assert_eq!(last.agents[2].action.as_deref(), Some("register"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let (view, cx) = agents_window(cx, dir.path());
+
+        // First-ever `mcp register codex` with no prior global enable/disable record.
+        std::fs::write(
+            dir.path().join("status.json"),
+            serde_json::json!({
+                "cli": {"path": "/x/broscribe", "link": {"path": "/l", "state": "ours"}},
+                "agents": [],
+                "skills": [],
+                "mcp": {"enabled": false, "last": {
+                    "action": "register",
+                    "at": "2026-11-15T12:01:00Z",
+                    "agents": [{"name": "codex", "ok": true, "error": null, "action": "register"}]
+                }}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        view.update(cx, |this, cx| this.reload(cx));
+        cx.run_until_parked();
+        view.read_with(cx, |this, _| {
+            let lines = this.last_registration_lines();
+            assert_eq!(lines, [(false, "Last change: Codex registered".to_owned())]);
+        });
+
+        // `mcp enable` followed by `mcp unregister claude` and a failed `mcp register gemini`.
+        std::fs::write(
+            dir.path().join("status.json"),
+            serde_json::json!({
+                "cli": {"path": "/x/broscribe", "link": {"path": "/l", "state": "ours"}},
+                "agents": [],
+                "skills": [],
+                "mcp": {"enabled": true, "last": {
+                    "action": "enable",
+                    "at": "2026-11-15T12:02:00Z",
+                    "agents": [
+                        {"name": "codex", "ok": true, "error": null},
+                        {"name": "claude", "ok": true, "error": null, "action": "unregister"},
+                        {"name": "gemini", "ok": false, "error": "timed out", "action": "register"}
+                    ]
+                }}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        view.update(cx, |this, cx| this.reload(cx));
+        cx.run_until_parked();
+        view.read_with(cx, |this, _| {
+            let lines = this.last_registration_lines();
+            assert_eq!(
+                lines[0],
+                (
+                    false,
+                    "Last change (turned on): Codex registered".to_owned()
+                )
+            );
+            assert_eq!(
+                lines[1],
+                (
+                    false,
+                    "Last change: Claude Code registration removed".to_owned()
+                )
+            );
+            assert!(lines[2].0, "{:?}", lines[2]);
+            assert!(
+                lines[2]
+                    .1
+                    .starts_with("Last change: Gemini CLI didn't finish."),
+                "{:?}",
+                lines[2]
+            );
+            assert!(lines[2].1.contains("Timed out."), "{:?}", lines[2]);
         });
     }
 }
