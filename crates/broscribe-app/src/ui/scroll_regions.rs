@@ -109,7 +109,6 @@ const REGIONS: &[(&str, &str, &str, Cover)] = &[
     ("views/settings/integrations.rs", "open_catalog", "calendar-chooser-dialog-body", Tab("r13_calendar_dialogs_tab_reveal_every_control")),
     ("views/settings/integrations.rs", "open_delegated", "calendar-delegated-body", Tab("r13_calendar_dialogs_tab_reveal_every_control")),
     ("views/settings/providers.rs", "open_http_form", "provider-setup-body", Tab("r13_provider_setup_dialog_tab_reveals_every_field")),
-    ("views/settings/render.rs", "render_sidebar", "settings-pages", Tab("r13_uninstall_dialog_and_pane_list_tab_reveal_their_controls")),
     ("views/settings/render.rs", "render_window_page", "settings-page-content", Tab("settings_tab_reveals_controls_in_every_pane_at_both_sizes")),
     ("views/settings/render_maintenance.rs", "maintenance_feedback", "settings-retention-result", TextOnly("r93_storage_two_result_receipt_reaches_start_and_both_rows_at_largest", "Retention result")),
     ("views/settings/templates.rs", "mount_editor", "template-editor-body", Tab("r13_template_editor_tab_reveals_every_control_and_leaves_the_instructions")),

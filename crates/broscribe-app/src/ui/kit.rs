@@ -503,7 +503,7 @@ fn choice_radio(
         .child(indicator)
         .child(
             div()
-                .flex_1()
+                .flex_auto()
                 .min_w_0()
                 .flex()
                 .flex_col()

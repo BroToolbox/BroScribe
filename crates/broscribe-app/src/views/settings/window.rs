@@ -3,9 +3,9 @@
 use gpui::component::Root;
 use gpui::{AnyWindowHandle, App, Entity, Global, WeakEntity, Window, WindowHandle};
 
-use crate::state::{AppState, SettingsPage, SummarySettingsSection};
-use crate::ui::MainWindow;
-use crate::views::settings::{SettingsExit, SettingsView};
+use crate::state::{AppState, Route, SettingsPage, SummarySettingsSection};
+use crate::ui::{MainWindow, PendingLeaveAction};
+use crate::views::settings::{SettingsExit, SettingsPageFollowUp, SettingsView};
 use crate::views::setup::SetupDeps;
 
 use super::windows;
@@ -31,6 +31,10 @@ fn live_host(cx: &App) -> Option<(WindowHandle<Root>, Entity<MainWindow>)> {
     Some((host.window, view))
 }
 
+pub(crate) fn live_main_window(cx: &App) -> Option<WindowHandle<Root>> {
+    live_host(cx).map(|(window, _)| window)
+}
+
 fn host_settings_entity(cx: &App) -> Option<Entity<SettingsView>> {
     let (_, main) = live_host(cx)?;
     main.read(cx).settings_entity()
@@ -40,7 +44,25 @@ pub(crate) fn finish_leave_settings(window: &mut Window, cx: &mut App) {
     let Some((_, main)) = live_host(cx) else {
         return;
     };
-    main.update(cx, |main, cx| main.complete_leave_settings(window, cx));
+    main.update(cx, |main, cx| {
+        main.leave_settings(window, cx);
+    });
+}
+
+pub(crate) fn clear_pending_leave(cx: &mut App) {
+    if let Some((_, main)) = live_host(cx) {
+        main.update(cx, |main, _| main.clear_pending_leave());
+    }
+}
+
+pub(crate) fn leave_to_route(route: Route, window: &mut Window, cx: &mut App) -> bool {
+    let Some((_, main)) = live_host(cx) else {
+        return false;
+    };
+    main.update(cx, |main, cx| {
+        main.leave_settings_then(PendingLeaveAction::Route(route), window, cx);
+    });
+    true
 }
 
 pub(crate) fn has_unsaved_edits(cx: &App) -> bool {
@@ -54,21 +76,34 @@ pub fn prepare_to_quit(on_resolved: SettingsExit, cx: &mut App) -> bool {
     let Some(view) = main.read(cx).settings_entity() else {
         return true;
     };
-    AnyWindowHandle::from(handle)
-        .update(cx, |_, window, cx| {
+    if !view.read(cx).needs_quit_guard(cx) {
+        return true;
+    }
+    let prompt_or_open = move |cx: &mut App| {
+        AnyWindowHandle::from(handle).update(cx, |_, window, cx| {
             let ready = view.update(cx, |settings, cx| {
                 settings.prepare_to_quit(window, cx, on_resolved)
             });
             if !ready {
                 main.update(cx, |main, cx| {
-                    main.open_settings(None, false, window, cx);
+                    main.open_settings_after_guard(window, cx);
                 });
                 cx.activate(true);
                 window.activate_window();
             }
             ready
         })
-        .unwrap_or(true)
+    };
+    match prompt_or_open.clone()(cx) {
+        Ok(ready) => ready,
+        Err(_) => {
+            // Re-entrant update of MainWindow itself: defer the prompt and fail closed.
+            cx.defer(move |cx| {
+                let _ = prompt_or_open(cx);
+            });
+            false
+        }
+    }
 }
 
 pub struct LibrarySwitchQuit(Entity<SettingsView>);
@@ -95,11 +130,13 @@ pub fn show_calendar(
     provider: &str,
     cx: &mut App,
 ) -> gpui::Result<()> {
-    show(state, deps, Some(SettingsPage::Calendars), cx)?;
-    if let Some(view) = host_settings_entity(cx) {
-        view.update(cx, |view, cx| view.set_calendar_target(provider, cx));
-    }
-    Ok(())
+    show_with_follow_up(
+        state,
+        deps,
+        Some(SettingsPage::Calendars),
+        SettingsPageFollowUp::CalendarProvider(provider.to_owned()),
+        cx,
+    )
 }
 
 pub fn show_summary_section(
@@ -108,22 +145,13 @@ pub fn show_summary_section(
     section: SummarySettingsSection,
     cx: &mut App,
 ) -> gpui::Result<()> {
-    show(
+    show_with_follow_up(
         state,
         deps,
         Some(SettingsView::page_for_summary_section(section)),
+        SettingsPageFollowUp::SummarySection(section),
         cx,
-    )?;
-    if let Some((handle, main)) = live_host(cx)
-        && let Some(view) = main.read(cx).settings_entity()
-    {
-        handle.update(cx, |_, window, cx| {
-            view.update(cx, |view, cx| {
-                view.focus_summary_section(section, window, cx)
-            });
-        })?;
-    }
-    Ok(())
+    )
 }
 
 pub fn show_word_list(
@@ -131,15 +159,13 @@ pub fn show_word_list(
     deps: &SetupDeps,
     cx: &mut App,
 ) -> gpui::Result<()> {
-    show(state, deps, Some(SettingsPage::SpeechAndVoices), cx)?;
-    if let Some((handle, main)) = live_host(cx)
-        && let Some(view) = main.read(cx).settings_entity()
-    {
-        handle.update(cx, |_, window, cx| {
-            view.update(cx, |view, cx| view.focus_word_list(window, cx));
-        })?;
-    }
-    Ok(())
+    show_with_follow_up(
+        state,
+        deps,
+        Some(SettingsPage::SpeechAndVoices),
+        SettingsPageFollowUp::WordList,
+        cx,
+    )
 }
 
 pub(crate) fn show_your_voice(
@@ -147,15 +173,13 @@ pub(crate) fn show_your_voice(
     deps: &SetupDeps,
     cx: &mut App,
 ) -> gpui::Result<()> {
-    show(state, deps, Some(SettingsPage::SpeechAndVoices), cx)?;
-    if let Some((handle, main)) = live_host(cx)
-        && let Some(view) = main.read(cx).settings_entity()
-    {
-        handle.update(cx, |_, window, cx| {
-            view.update(cx, |view, cx| view.focus_your_voice(window, cx));
-        })?;
-    }
-    Ok(())
+    show_with_follow_up(
+        state,
+        deps,
+        Some(SettingsPage::SpeechAndVoices),
+        SettingsPageFollowUp::YourVoice,
+        cx,
+    )
 }
 
 pub fn show_updates(state: &Entity<AppState>, deps: &SetupDeps, cx: &mut App) -> gpui::Result<()> {
@@ -166,11 +190,12 @@ pub fn show_updates(state: &Entity<AppState>, deps: &SetupDeps, cx: &mut App) ->
     let check = !recording
         && crate::views::update::UpdateNotices::current(cx)
             .is_none_or(|notices| notices.menu_state(false) == crate::menu::UpdateMenu::Check);
-    show(state, deps, Some(SettingsPage::Updates), cx)?;
-    if check && let Some(view) = host_settings_entity(cx) {
-        view.update(cx, |view, cx| view.check_for_updates_from_menu(cx));
-    }
-    Ok(())
+    let follow_up = if check {
+        SettingsPageFollowUp::CheckUpdates
+    } else {
+        SettingsPageFollowUp::None
+    };
+    show_with_follow_up(state, deps, Some(SettingsPage::Updates), follow_up, cx)
 }
 
 pub fn show(
@@ -179,16 +204,39 @@ pub fn show(
     page: Option<SettingsPage>,
     cx: &mut App,
 ) -> gpui::Result<()> {
+    show_with_follow_up(state, deps, page, SettingsPageFollowUp::None, cx)
+}
+
+fn show_with_follow_up(
+    state: &Entity<AppState>,
+    deps: &SetupDeps,
+    page: Option<SettingsPage>,
+    follow_up: SettingsPageFollowUp,
+    cx: &mut App,
+) -> gpui::Result<()> {
     windows::activate_for_regular_window(cx);
-    if let Some((handle, main)) = live_host(cx)
-        && handle
-            .update(cx, |_, window, cx| {
-                main.update(cx, |main, cx| main.open_settings(page, true, window, cx));
+    if let Some((handle, main)) = live_host(cx) {
+        let open = move |cx: &mut App, follow_up: SettingsPageFollowUp| {
+            AnyWindowHandle::from(handle).update(cx, |_, window, cx| {
+                main.update(cx, |main, cx| {
+                    main.open_settings_with_follow_up(page, true, follow_up, window, cx)
+                });
                 window.activate_window();
             })
-            .is_ok()
-    {
-        return Ok(());
+        };
+        if open(cx, follow_up.clone()).is_ok() {
+            return Ok(());
+        }
+        if cx
+            .windows()
+            .into_iter()
+            .any(|live| live.window_id() == handle.window_id())
+        {
+            cx.defer(move |cx| {
+                let _ = open(cx, follow_up);
+            });
+            return Ok(());
+        }
     }
     let handle = match crate::ui::open_main_window(state, deps, cx) {
         Ok(handle) => handle,
@@ -197,12 +245,18 @@ pub fn show(
             return Err(error);
         }
     };
-    handle.update(cx, |root, window, cx| {
-        if let Ok(main) = root.view().clone().downcast::<MainWindow>() {
-            main.update(cx, |main, cx| main.open_settings(page, true, window, cx));
-        }
-        window.activate_window();
-    })?;
+    if let Some((registered, main)) = live_host(cx)
+        && registered == handle
+    {
+        AnyWindowHandle::from(handle).update(cx, |_, window, cx| {
+            main.update(cx, |main, cx| {
+                main.open_settings_with_follow_up(page, true, follow_up, window, cx)
+            });
+            window.activate_window();
+        })?;
+    } else {
+        let _ = AnyWindowHandle::from(handle).update(cx, |_, window, _| window.activate_window());
+    }
     Ok(())
 }
 
@@ -367,7 +421,7 @@ mod tests {
         };
         let in_pane = |vcx: &mut VisualTestContext| {
             vcx.update(|window, cx| {
-                let (pane, _, _) = view.read(cx).page_focus_for_test();
+                let (pane, _) = view.read(cx).page_focus_for_test();
                 let list = main.read(cx).settings_list_focus();
                 assert!(!pane.is_focused(window), "moved past the anchor");
                 assert!(pane.contains_focused(window, cx), "inside the page");
@@ -419,7 +473,7 @@ mod tests {
         vcx.simulate_keystrokes("end");
         settle(vcx);
         vcx.update(|window, cx| {
-            let (_, _, page) = view.read(cx).page_focus_for_test();
+            let (_, page) = view.read(cx).page_focus_for_test();
             assert_eq!(page, Some(SettingsPage::About));
             assert!(main.read(cx).settings_list_focus().is_focused(window));
         });
@@ -460,7 +514,7 @@ mod tests {
         vcx.simulate_keystrokes("down");
         settle(vcx);
         vcx.update(|window, cx| {
-            let (_, _, page) = view.read(cx).page_focus_for_test();
+            let (_, page) = view.read(cx).page_focus_for_test();
             assert_ne!(page, Some(SettingsPage::Storage));
             assert!(main.read(cx).settings_list_focus().is_focused(window));
         });
@@ -613,5 +667,311 @@ mod tests {
             "pending library switch blocks window close"
         );
         vcx.update(|_, cx| assert!(main.read(cx).is_settings_open()));
+    }
+
+    #[gpui::test]
+    fn setup_show_adopts_single_main_window_and_protects_dirty_drafts(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, deps) = test_state_and_deps(dir.path(), cx);
+        let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
+        cx.update(|cx| {
+            crate::ui::theme::init(cx);
+            crate::ui_state::install(&data, cx);
+            cx.bind_keys(crate::menu::key_bindings(cx));
+        });
+
+        // Setup opens Settings directly while Shell's window slot starts as None.
+        let mut shell_window = None;
+        cx.update(|cx| show(&state, &deps, Some(SettingsPage::SummariesAndAi), cx).unwrap());
+        let (handle, main, view) = cx.update(|cx| {
+            let (handle, main) = live_host(cx).unwrap();
+            let view = main.read(cx).settings_entity().unwrap();
+            (handle, main, view)
+        });
+        let vcx = &mut VisualTestContext::from_window(handle.into(), cx);
+        vcx.update(|window, cx| {
+            view.update(cx, |s, cx| {
+                s.set_summary_instructions_for_test("Draft from setup link", window, cx);
+            });
+        });
+
+        // Opening Main via Shell adopts the live host handle instead of creating a second window.
+        cx.update(|cx| {
+            crate::ui::show_main_window(&mut shell_window, &state, &deps, cx);
+        });
+        assert_eq!(shell_window, Some(handle));
+        vcx.update(|_, cx| {
+            let (current_handle, current_main) = live_host(cx).unwrap();
+            assert_eq!(current_handle, handle);
+            assert_eq!(current_main, main);
+            assert!(!prepare_to_quit(|_, _| {}, cx));
+        });
+        vcx.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            tree.find("summary-instructions-save-title");
+        });
+    }
+
+    #[gpui::test]
+    fn prepare_to_quit_fails_closed_when_called_reentrantly_from_main_window(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, deps) = test_state_and_deps(dir.path(), cx);
+        let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
+        cx.update(|cx| {
+            crate::ui::theme::init(cx);
+            crate::ui_state::install(&data, cx);
+            cx.bind_keys(crate::menu::key_bindings(cx));
+        });
+
+        cx.update(|cx| show(&state, &deps, Some(SettingsPage::SummariesAndAi), cx).unwrap());
+        let (handle, main, view) = cx.update(|cx| {
+            let (handle, main) = live_host(cx).unwrap();
+            let view = main.read(cx).settings_entity().unwrap();
+            (handle, main, view)
+        });
+        let vcx = &mut VisualTestContext::from_window(handle.into(), cx);
+        vcx.update(|window, cx| {
+            view.update(cx, |s, cx| {
+                s.set_summary_instructions_for_test("Unsaved on quit", window, cx);
+            });
+        });
+
+        // Invoking prepare_to_quit while MainWindow is already updating cannot acquire the window
+        // handle synchronously; it must fail closed (false) and defer opening the guard prompt.
+        let ready = cx.update(|cx| {
+            handle
+                .update(cx, |_, _, cx| prepare_to_quit(|_, _| {}, cx))
+                .unwrap()
+        });
+        assert!(!ready);
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            use gpui::component::WindowExt as _;
+            assert!(window.has_active_dialog(cx));
+            assert!(main.read(cx).is_settings_open());
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            tree.find("summary-instructions-save-title");
+        });
+    }
+
+    #[gpui::test]
+    fn hidden_meeting_and_rename_shortcuts_are_blocked_behind_settings(cx: &mut TestAppContext) {
+        use broscribe_core::MeetingId;
+        use gpui::Role;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (state, deps) = test_state_and_deps(dir.path(), cx);
+        let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
+        let seed = {
+            let library = state.read_with(cx, |state, _| state.library().clone());
+            crate::views::person_picker::fixtures::seed(&library)
+        };
+        let _meeting_id: MeetingId = seed.meeting.clone();
+        cx.update(|cx| {
+            crate::ui::theme::init(cx);
+            crate::ui_state::install(&data, cx);
+            cx.bind_keys(crate::menu::key_bindings(cx));
+            state.update(cx, |state, cx| {
+                state.open_meeting(seed.meeting.clone(), cx);
+            });
+        });
+
+        let handle = cx.update(|cx| crate::ui::open_main_window(&state, &deps, cx).unwrap());
+        let vcx = &mut VisualTestContext::from_window(handle.into(), cx);
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+
+        cx.update(|cx| show(&state, &deps, Some(SettingsPage::About), cx).unwrap());
+        vcx.run_until_parked();
+
+        // Dispatch DeleteMeeting and RenameMeeting while Settings is open over the Meeting route.
+        cx.dispatch_action(handle.into(), crate::menu::DeleteMeeting);
+        cx.dispatch_action(handle.into(), crate::menu::RenameMeeting);
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            use gpui::component::WindowExt as _;
+            let main = live_host(cx).unwrap().1;
+            assert!(main.read(cx).is_settings_open());
+            assert!(
+                !window.has_active_dialog(cx),
+                "hidden meeting delete dialog must not open while Settings is shown"
+            );
+            let focused_id = {
+                window.activate_a11y_for_tests();
+                window.draw(cx).clear(cx);
+                let tree: serde_json::Value =
+                    serde_json::from_str(&window.debug_a11y_tree_json().unwrap()).unwrap();
+                tree["gpui_focus"]
+                    .as_str()
+                    .and_then(|node| tree["nodes"][node]["element_id"].as_str())
+                    .unwrap_or_default()
+                    .to_owned()
+            };
+            assert!(
+                !focused_id.contains("rename"),
+                "hidden meeting rename must not steal focus inside Settings: {focused_id}"
+            );
+        });
+
+        // After leaving Settings back to the meeting, DeleteMeeting works normally.
+        crate::ui::kit::dialog_gate::click(vcx, "settings-back-to-app", Role::Button);
+        vcx.run_until_parked();
+        cx.dispatch_action(handle.into(), crate::menu::DeleteMeeting);
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            use gpui::component::WindowExt as _;
+            assert!(
+                window.has_active_dialog(cx),
+                "DeleteMeeting must work once Settings is closed"
+            );
+            window.close_dialog(cx);
+        });
+    }
+
+    #[gpui::test]
+    fn guarded_deep_link_app_section_navigation_and_in_flight_save(cx: &mut TestAppContext) {
+        use broscribe_core::config::Locale;
+        use gpui::Role;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (state, deps) = test_state_and_deps(dir.path(), cx);
+        crate::test_support::open_meetings(&state, cx);
+        let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
+        cx.update(|cx| {
+            crate::ui::theme::init(cx);
+            crate::ui_state::install(&data, cx);
+            cx.bind_keys(crate::menu::key_bindings(cx));
+        });
+
+        // 1. Deep-link show_calendar while instructions are dirty defers target until guard resolves.
+        cx.update(|cx| show(&state, &deps, Some(SettingsPage::SummariesAndAi), cx).unwrap());
+        let (handle, main, view) = cx.update(|cx| {
+            let (handle, main) = live_host(cx).unwrap();
+            let view = main.read(cx).settings_entity().unwrap();
+            (handle, main, view)
+        });
+        let vcx = &mut VisualTestContext::from_window(handle.into(), cx);
+        vcx.update(|window, cx| {
+            view.update(cx, |s, cx| {
+                s.set_summary_instructions_for_test("Unsaved instructions", window, cx);
+            });
+        });
+        cx.update(|cx| show_calendar(&state, &deps, "google", cx).unwrap());
+        vcx.update(|window, cx| {
+            assert_eq!(view.read(cx).current_page(), SettingsPage::SummariesAndAi);
+            assert_eq!(view.read(cx).calendar_target_for_test(cx), None);
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            tree.find("summary-instructions-save-title");
+        });
+        crate::ui::kit::dialog_gate::click(vcx, "summary-close-discard", Role::Button);
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            assert_eq!(view.read(cx).current_page(), SettingsPage::Calendars);
+            assert_eq!(
+                view.read(cx).calendar_target_for_test(cx).as_deref(),
+                Some("google")
+            );
+        });
+
+        // 2. Privacy -> Open People with dirty instructions: Cancel keeps original route; Don't save navigates.
+        vcx.update(|window, cx| {
+            main.update(cx, |m, cx| {
+                assert!(m.select_settings_page(SettingsPage::Privacy, false, window, cx));
+            });
+            view.update(cx, |s, cx| {
+                s.set_summary_instructions_for_test("Keep People blocked", window, cx);
+            });
+            leave_to_route(crate::state::Route::People { person: None }, window, cx);
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            tree.find("summary-instructions-save-title");
+            assert_eq!(state.read(cx).route(), &crate::state::Route::Meetings);
+        });
+        crate::ui::kit::dialog_gate::click(vcx, "summary-close-cancel", Role::Button);
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            assert!(main.read(cx).is_settings_open());
+            assert_eq!(state.read(cx).route(), &crate::state::Route::Meetings);
+            assert!(!SettingsView::has_pending_page_for_test(cx));
+            leave_to_route(crate::state::Route::People { person: None }, window, cx);
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            tree.find("summary-instructions-save-title");
+        });
+        crate::ui::kit::dialog_gate::click(vcx, "summary-close-discard", Role::Button);
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            assert!(!main.read(cx).is_settings_open());
+            assert_eq!(
+                state.read(cx).route(),
+                &crate::state::Route::People { person: None }
+            );
+        });
+
+        // 3. Competing Back to app while instructions_saving is true does not erase PendingPageSwitch.
+        cx.update(|cx| show(&state, &deps, Some(SettingsPage::SummariesAndAi), cx).unwrap());
+        vcx.update(|window, cx| {
+            view.update(cx, |s, cx| {
+                s.set_summary_instructions_for_test("Saving in flight", window, cx);
+            });
+            main.update(cx, |m, cx| {
+                assert!(!m.select_settings_page(SettingsPage::Updates, false, window, cx));
+            });
+            assert!(SettingsView::has_pending_page_for_test(cx));
+            view.update(cx, |s, cx| s.set_instructions_saving_for_test(true, cx));
+            assert!(!main.update(cx, |m, cx| m.leave_settings(window, cx)));
+            assert!(
+                SettingsView::has_pending_page_for_test(cx),
+                "blocked leave must preserve PendingPageSwitch while save is in flight"
+            );
+            view.update(cx, |s, cx| s.set_instructions_saving_for_test(false, cx));
+            let _ = Locale::EnUs;
+        });
+    }
+
+    #[gpui::test]
+    fn settings_f6_advances_to_content_and_leave_deactivates_observer(cx: &mut TestAppContext) {
+        use gpui::Role;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (state, deps) = test_state_and_deps(dir.path(), cx);
+        crate::test_support::open_meetings(&state, cx);
+        let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
+        cx.update(|cx| {
+            crate::ui::theme::init(cx);
+            crate::ui_state::install(&data, cx);
+            cx.bind_keys(crate::menu::key_bindings(cx));
+        });
+
+        cx.update(|cx| show(&state, &deps, Some(SettingsPage::General), cx).unwrap());
+        let (handle, main, view) = cx.update(|cx| {
+            let (handle, main) = live_host(cx).unwrap();
+            let view = main.read(cx).settings_entity().unwrap();
+            (handle, main, view)
+        });
+        let vcx = &mut VisualTestContext::from_window(handle.into(), cx);
+        vcx.update(|_, cx| assert!(view.read(cx).is_active_for_test()));
+
+        // Focus Back to app inside the Settings sidebar, press F6 -> focus moves into content (area 2).
+        assert!(crate::ui::kit::tab_to(vcx, "Back to app"));
+        cx.dispatch_action(handle.into(), crate::menu::FocusNextArea);
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let (pane, _) = view.read(cx).page_focus_for_test();
+            assert!(
+                pane.is_focused(window) || pane.contains_focused(window, cx),
+                "F6 from settings-back-to-app should advance to Settings content"
+            );
+        });
+
+        // Leaving Settings marks the embedded SettingsView inactive so background activation sleeps.
+        crate::ui::kit::dialog_gate::click(vcx, "settings-back-to-app", Role::Button);
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            assert!(!main.read(cx).is_settings_open());
+            assert!(!view.read(cx).is_active_for_test());
+        });
     }
 }

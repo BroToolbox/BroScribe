@@ -763,8 +763,7 @@ impl SettingsView {
                             .label(i18n::t(Key::SpeechModelsChangeLanguages, cx))
                             .accessibility_label(i18n::t(Key::SpeechModelsChangeLanguagesAria, cx))
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.set_page(SettingsPage::General, window, cx);
-                                this.focus_first_control(window, cx);
+                                this.request_page(SettingsPage::General, true, window, cx);
                             })),
                     ),
             )
@@ -2935,7 +2934,7 @@ mod tests {
         vcx.update(|window, cx| {
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
             assert!(!tree.all("settings-your-languages").is_empty());
-            let (pane_focus, _, page) = view.read(cx).page_focus_for_test();
+            let (pane_focus, page) = view.read(cx).page_focus_for_test();
             assert_eq!(page, Some(SettingsPage::General));
             assert!(
                 pane_focus.contains_focused(window, cx),

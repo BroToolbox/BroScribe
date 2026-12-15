@@ -852,10 +852,7 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
             "switch_setting",
             "pane_intro_in",
             "settings_landmark_in",
-            "SettingsView::render_sidebar",
             "SettingsView::render_page_header",
-            "SettingsView::render_narrow_back_button",
-            "SettingsView::settings_frame_title",
         ],
     ),
     LocalizedScope::Items(
@@ -947,11 +944,7 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
     ),
     LocalizedScope::Items(
         "views/settings/mod.rs",
-        &[
-            "SettingsView::setting_notice",
-            "SettingsView::refresh_window_title",
-            "SettingsView::set_page",
-        ],
+        &["SettingsView::setting_notice", "SettingsView::set_page"],
     ),
     LocalizedScope::Items(
         "views/settings/update.rs",

@@ -297,6 +297,20 @@ impl RetryConfirmationScope {
     }
 }
 
+#[derive(Clone)]
+pub(crate) enum PendingLeaveAction {
+    Section {
+        index: usize,
+        arrow: bool,
+        focus_place: Option<SidebarPlace>,
+    },
+    Route(Route),
+    Search,
+    Import {
+        folder: bool,
+    },
+}
+
 pub struct MainWindow {
     state: Entity<AppState>,
     deps: SetupDeps,
@@ -323,6 +337,8 @@ pub struct MainWindow {
     settings_open: bool,
     settings_list_focus: gpui::FocusHandle,
     settings_list_scroll: gpui::ScrollHandle,
+    pending_leave: Option<PendingLeaveAction>,
+    settings_return_focus: Option<gpui::FocusHandle>,
     last_route: Option<Route>,
     back: VecDeque<HistoryEntry>,
     forward: VecDeque<HistoryEntry>,
@@ -745,6 +761,8 @@ impl MainWindow {
             settings_open: false,
             settings_list_focus: cx.focus_handle(),
             settings_list_scroll: gpui::ScrollHandle::new(),
+            pending_leave: None,
+            settings_return_focus: None,
             last_route: None,
             back: VecDeque::new(),
             forward: VecDeque::new(),
@@ -793,6 +811,22 @@ impl MainWindow {
                     cx.notify();
                 }
             }));
+        let settings_list_focus = this.settings_list_focus.clone();
+        this._subscriptions.push(kit::on_keyboard_focus(
+            &settings_list_focus,
+            window,
+            cx,
+            |this: &mut Self, window, cx| {
+                if this.settings_open
+                    && let Some(settings) = &this.settings
+                {
+                    let page = settings.read(cx).current_page();
+                    let scroll = this.settings_list_scroll.clone();
+                    let child = sidebar::settings_sidebar_child_index(page);
+                    window.on_next_frame(move |_, _| scroll.scroll_to_item(child));
+                }
+            },
+        ));
         this.sync_sidebar_targets(cx);
         this.sync_route(window, cx);
         this
@@ -841,6 +875,17 @@ impl MainWindow {
     }
 
     #[cfg(test)]
+    pub(crate) fn scroll_settings_sidebar_to(&self, page: SettingsPage) {
+        self.settings_list_scroll
+            .scroll_to_item(sidebar::settings_sidebar_child_index(page));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn host_for_test(&self) -> HostPlatform {
+        self.host
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_host_for_test(&mut self, host: HostPlatform, cx: &mut Context<Self>) {
         self.host = host;
         cx.notify();
@@ -871,44 +916,61 @@ impl MainWindow {
             .push(cx.observe_in(&settings, window, |this, _, window, cx| {
                 if this.settings_open {
                     this.update_window_title(window, cx);
+                    cx.notify();
                 }
-                cx.notify();
             }));
         self.settings = Some(settings.clone());
         settings
     }
 
-    pub(crate) fn open_settings(
+    pub(crate) fn open_settings_with_follow_up(
         &mut self,
         page: Option<SettingsPage>,
         focus_content: bool,
+        follow_up: crate::views::settings::SettingsPageFollowUp,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let already_open = self.settings_open;
+        if !already_open && self.settings_return_focus.is_none() {
+            self.settings_return_focus = (self.main_menu.is_none() && !self.sidebar_open_narrow)
+                .then(|| window.focused(cx))
+                .flatten();
+        }
         self.close_main_menu(window, cx);
         self.close_sidebar_overlay(window, cx);
-        let already_open = self.settings_open;
         let settings = self.ensure_settings(page, window, cx);
         if already_open {
-            if let Some(page) = page {
-                let changed = settings.update(cx, |view, cx| {
-                    view.request_page(page, focus_content, window, cx)
-                });
-                if !changed {
-                    return;
-                }
-            } else if focus_content {
-                settings.update(cx, |view, cx| view.focus_first_control(window, cx));
+            let target = page.unwrap_or_else(|| settings.read(cx).current_page());
+            let changed = settings.update(cx, |view, cx| {
+                view.request_page_with_follow_up(target, focus_content, follow_up, window, cx)
+            });
+            if !changed {
+                return;
             }
         } else {
-            if let Some(page) = page {
-                settings.update(cx, |view, cx| view.set_page(page, window, cx));
-            }
             self.settings_open = true;
-            if focus_content {
-                settings.update(cx, |view, cx| view.focus_first_control(window, cx));
-            }
+            settings.update(cx, |view, cx| {
+                view.on_enter_embedded(page, follow_up, focus_content, window, cx)
+            });
         }
+        self.sync_sidebar_targets(cx);
+        self.update_window_title(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn open_settings_after_guard(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(settings) = &self.settings {
+            settings.update(cx, |view, _| view.set_embedded_active(true));
+        }
+        if self.settings_open {
+            return;
+        }
+        self.settings_open = true;
         self.sync_sidebar_targets(cx);
         self.update_window_title(window, cx);
         cx.notify();
@@ -921,20 +983,46 @@ impl MainWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.sidebar_open_narrow && focus_content {
-            self.close_sidebar_overlay(window, cx);
-        }
         let Some(settings) = self.settings.clone() else {
             return false;
         };
         let switched = settings.update(cx, |view, cx| {
             view.request_page(page, focus_content, window, cx)
         });
+        let has_dialog = window.root::<Root>().flatten().is_some() && window.has_active_dialog(cx);
+        if self.sidebar_open_narrow && ((focus_content && switched) || (!switched && has_dialog)) {
+            self.close_sidebar_overlay(window, cx);
+        }
         if switched {
             self.update_window_title(window, cx);
             cx.notify();
         }
         switched
+    }
+
+    pub(crate) fn clear_pending_leave(&mut self) {
+        self.pending_leave = None;
+    }
+
+    pub(crate) fn leave_settings_then(
+        &mut self,
+        action: PendingLeaveAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.settings_open {
+            self.run_pending_leave_action(action, window, cx);
+            return true;
+        }
+        if let Some(settings) = self.settings.clone()
+            && settings.update(cx, |view, cx| {
+                view.has_blocking_guard_or_dialog(window, cx) || view.library_switch_blocks_leave()
+            })
+        {
+            return false;
+        }
+        self.pending_leave = Some(action);
+        self.leave_settings(window, cx)
     }
 
     pub(crate) fn leave_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -958,12 +1046,113 @@ impl MainWindow {
         if !self.settings_open {
             return;
         }
+        if let Some(settings) = &self.settings {
+            settings.update(cx, |view, cx| view.on_leave_embedded(cx));
+        }
         self.settings_open = false;
         self.sidebar_open_narrow = false;
+        let pending = self.pending_leave.take();
+        let prior_focus = self.settings_return_focus.take();
         self.sync_sidebar_targets(cx);
         self.update_window_title(window, cx);
-        self.focus_on_open(window, cx);
         cx.notify();
+        if let Some(action) = pending {
+            self.run_pending_leave_action(action, window, cx);
+            return;
+        }
+        if let Some(focus) = prior_focus {
+            focus.focus(window, cx);
+            let shell = cx.weak_entity();
+            window.on_next_frame(move |window, cx| {
+                let _ = shell.update(cx, |this, cx| {
+                    let has_dialog =
+                        window.root::<Root>().flatten().is_some() && window.has_active_dialog(cx);
+                    if !this.settings_open && !has_dialog && window.focused(cx).is_none() {
+                        this.focus_on_open(window, cx);
+                    }
+                });
+            });
+        } else {
+            self.focus_on_open(window, cx);
+        }
+    }
+
+    fn run_pending_leave_action(
+        &mut self,
+        action: PendingLeaveAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            PendingLeaveAction::Section {
+                index,
+                arrow,
+                focus_place,
+            } => {
+                self.choose_section(index, arrow, window, cx);
+                if let Some(place) = focus_place {
+                    self.sync_route(window, cx);
+                    self.schedule_command_place_focus(place, window, cx);
+                }
+            }
+            PendingLeaveAction::Route(route) => {
+                self.go(route, cx);
+                self.sync_sidebar_targets(cx);
+                self.sync_route(window, cx);
+                self.focus_on_open(window, cx);
+            }
+            PendingLeaveAction::Search => self.focus_toolbar_search(window, cx),
+            PendingLeaveAction::Import { folder } => {
+                self.library.update(cx, |library, cx| {
+                    if folder {
+                        library.choose_folder(cx);
+                    } else {
+                        library.choose_recordings(cx);
+                    }
+                });
+            }
+        }
+    }
+
+    fn schedule_command_place_focus(
+        &mut self,
+        place: SidebarPlace,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.command_focus_gen = self.command_focus_gen.wrapping_add(1);
+        let focus_gen = self.command_focus_gen;
+        let view = cx.weak_entity();
+        window.on_next_frame(move |window, cx| {
+            let _ = view.update(cx, |this, cx| {
+                let dialog_open =
+                    window.root::<Root>().flatten().is_some() && window.has_active_dialog(cx);
+                if this.settings_open
+                    || this.command_focus_gen != focus_gen
+                    || SidebarPlace::for_route(this.state.read(cx).route()) != Some(place as usize)
+                    || dialog_open
+                {
+                    return;
+                }
+                match place {
+                    SidebarPlace::Meetings => this.focus_on_open(window, cx),
+                    SidebarPlace::Review => {
+                        if let Some(review) = &this.review {
+                            review.focus_handle(cx).focus(window, cx);
+                        }
+                    }
+                    SidebarPlace::People => {
+                        if let Some(people) = &this.people {
+                            people.focus_handle(cx).focus(window, cx);
+                        }
+                    }
+                    SidebarPlace::Today | SidebarPlace::Actions => {
+                        this.content_focus.focus(window, cx);
+                    }
+                    _ => {}
+                }
+            });
+        });
     }
 
     pub(crate) fn should_close_settings(
@@ -977,11 +1166,8 @@ impl MainWindow {
         let ready = settings.update(cx, |view, cx| {
             view.should_close(window, cx, windows::close_window_checked)
         });
-        if !ready && !self.settings_open {
-            self.settings_open = true;
-            self.sync_sidebar_targets(cx);
-            self.update_window_title(window, cx);
-            cx.notify();
+        if !ready {
+            self.open_settings_after_guard(window, cx);
         }
         ready
     }
@@ -1058,8 +1244,12 @@ impl MainWindow {
         }
         self.identify_navigation = false;
         let previous = self.last_route.clone();
-        if self.settings_open && previous.is_some() {
-            self.leave_settings(window, cx);
+        if self.settings_open
+            && let Some(prev) = previous.clone()
+            && !self.leave_settings_then(PendingLeaveAction::Route(route.clone()), window, cx)
+        {
+            self.state.update(cx, |state, cx| state.navigate(prev, cx));
+            return;
         }
         let target = self
             .history_target
@@ -1121,7 +1311,7 @@ impl MainWindow {
         self.today.sync(&route, window, cx);
         match route {
             Route::Meeting { id } => {
-                if !selecting && !keep_sidebar_focus && previous.is_some() {
+                if !selecting && !keep_sidebar_focus && previous.is_some() && !self.settings_open {
                     self.focus_detail_next_frame(window, cx);
                 }
                 if self.meeting.is_none() {
@@ -1235,6 +1425,11 @@ impl MainWindow {
         let shell = cx.weak_entity();
         window.defer(cx, move |window, cx| {
             let _ = shell.update(cx, |this, cx| {
+                let has_dialog =
+                    window.root::<Root>().flatten().is_some() && window.has_active_dialog(cx);
+                if this.settings_open || has_dialog {
+                    return;
+                }
                 if let Some((_, meeting)) = &this.meeting {
                     let focus = meeting.read(cx).detail_focus().clone();
                     focus.focus(window, cx);
@@ -1596,7 +1791,8 @@ impl MainWindow {
         run: impl Fn(&mut MeetingView, &mut Window, &mut Context<MeetingView>) + 'static,
     ) -> impl Fn(&A, &mut Window, &mut App) + 'static {
         cx.listener(move |this, _: &A, window, cx| {
-            if let Some((_, meeting)) = &this.meeting
+            if !this.settings_open
+                && let Some((_, meeting)) = &this.meeting
                 && meeting.read(cx).on_current_meeting(cx)
                 && !(window.root::<Root>().flatten().is_some() && window.has_active_dialog(cx))
             {
@@ -1733,7 +1929,16 @@ impl MainWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.settings_open && !self.leave_settings(window, cx) {
+        if self.settings_open {
+            self.leave_settings_then(
+                PendingLeaveAction::Section {
+                    index,
+                    arrow,
+                    focus_place: None,
+                },
+                window,
+                cx,
+            );
             return;
         }
         let route = SidebarPlace::ALL[index].route();
@@ -1806,7 +2011,7 @@ impl MainWindow {
             if self.settings_open {
                 areas.push((
                     1,
-                    self.settings_list_focus.clone(),
+                    self.sidebar_focus.clone(),
                     Some(self.settings_list_focus.clone()),
                 ));
             } else {
@@ -1958,6 +2163,7 @@ impl MainWindow {
                 overlay,
                 host: self.host,
                 selected,
+                sidebar_focus: &self.sidebar_focus,
                 sidebar_toggle_focus: &self.sidebar_toggle_focus,
                 list_focus: &self.settings_list_focus,
                 list_scroll: &self.settings_list_scroll,
@@ -3288,7 +3494,8 @@ impl Render for MainWindow {
             )
             .on_action(
                 cx.listener(|this, _: &gpui::component::input::Undo, window, cx| {
-                    if matches!(this.shown.route, Route::Actions)
+                    if !this.settings_open
+                        && matches!(this.shown.route, Route::Actions)
                         && let Some(generation) = this.actions.undo_generation(cx)
                         && !window.has_focused_input(cx)
                     {
@@ -3379,7 +3586,10 @@ impl Render for MainWindow {
                     window.prevent_default();
                     return;
                 }
+                let has_dialog =
+                    window.root::<Root>().flatten().is_some() && window.has_active_dialog(cx);
                 if event.keystroke.key == "escape"
+                    && !has_dialog
                     && this.main_menu.is_none()
                     && this.shows_navigation()
                     && this.sidebar_open_narrow
@@ -4076,6 +4286,29 @@ pub fn show_main_window(
     cx: &mut App,
 ) {
     windows::activate_for_regular_window(cx);
+    if window.is_none()
+        && let Some(existing) = settings_window::live_main_window(cx)
+    {
+        if gpui::AnyWindowHandle::from(existing)
+            .update(cx, |_, window, _| window.activate_window())
+            .is_ok()
+        {
+            *window = Some(existing);
+            return;
+        }
+        if cx
+            .windows()
+            .into_iter()
+            .any(|live| live.window_id() == existing.window_id())
+        {
+            cx.defer(move |cx| {
+                let _ = gpui::AnyWindowHandle::from(existing)
+                    .update(cx, |_, window, _| window.activate_window());
+            });
+            *window = Some(existing);
+            return;
+        }
+    }
     let reused = window.as_ref().is_some_and(|w| {
         w.update(cx, |_, window, _| window.activate_window())
             .is_ok()
@@ -4120,16 +4353,10 @@ pub fn main_window_command(
             };
             view.update(cx, |this, cx| match command {
                 AppCommand::Search => {
-                    this.focus_toolbar_search(window, cx);
+                    this.leave_settings_then(PendingLeaveAction::Search, window, cx);
                 }
                 AppCommand::Import { folder } => {
-                    this.library.update(cx, |library, cx| {
-                        if folder {
-                            library.choose_folder(cx);
-                        } else {
-                            library.choose_recordings(cx);
-                        }
-                    });
+                    this.leave_settings_then(PendingLeaveAction::Import { folder }, window, cx);
                 }
                 AppCommand::Today
                 | AppCommand::Library
@@ -4143,41 +4370,21 @@ pub fn main_window_command(
                         AppCommand::ActionItems => SidebarPlace::Actions,
                         _ => SidebarPlace::People,
                     };
+                    if this.settings_open {
+                        this.leave_settings_then(
+                            PendingLeaveAction::Section {
+                                index: place as usize,
+                                arrow: false,
+                                focus_place: Some(place),
+                            },
+                            window,
+                            cx,
+                        );
+                        return;
+                    }
                     this.choose_section(place as usize, false, window, cx);
                     this.sync_route(window, cx);
-                    this.command_focus_gen = this.command_focus_gen.wrapping_add(1);
-                    let focus_gen = this.command_focus_gen;
-                    let view = cx.weak_entity();
-                    window.on_next_frame(move |window, cx| {
-                        let _ = view.update(cx, |this, cx| {
-                            let dialog_open = window.root::<Root>().flatten().is_some()
-                                && window.has_active_dialog(cx);
-                            if this.command_focus_gen != focus_gen
-                                || SidebarPlace::for_route(this.state.read(cx).route())
-                                    != Some(place as usize)
-                                || dialog_open
-                            {
-                                return;
-                            }
-                            match place {
-                                SidebarPlace::Meetings => this.focus_on_open(window, cx),
-                                SidebarPlace::Review => {
-                                    if let Some(review) = &this.review {
-                                        review.focus_handle(cx).focus(window, cx);
-                                    }
-                                }
-                                SidebarPlace::People => {
-                                    if let Some(people) = &this.people {
-                                        people.focus_handle(cx).focus(window, cx);
-                                    }
-                                }
-                                SidebarPlace::Today | SidebarPlace::Actions => {
-                                    this.content_focus.focus(window, cx);
-                                }
-                                _ => {}
-                            }
-                        });
-                    });
+                    this.schedule_command_place_focus(place, window, cx);
                 }
                 _ => {}
             });

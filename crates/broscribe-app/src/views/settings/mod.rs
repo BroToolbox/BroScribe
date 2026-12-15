@@ -1382,8 +1382,25 @@ enum LibrarySwitch {
 
 pub(crate) type SettingsExit = fn(&mut Window, &mut App);
 
+#[derive(Clone)]
+pub(crate) enum SettingsPageFollowUp {
+    None,
+    CalendarProvider(String),
+    SummarySection(SummarySettingsSection),
+    WordList,
+    YourVoice,
+    CheckUpdates,
+}
+
 #[derive(Default)]
-struct PendingPageSwitch(Option<(gpui::WeakEntity<SettingsView>, SettingsPage, bool)>);
+struct PendingPageSwitch(
+    Option<(
+        gpui::WeakEntity<SettingsView>,
+        SettingsPage,
+        bool,
+        SettingsPageFollowUp,
+    )>,
+);
 
 impl gpui::Global for PendingPageSwitch {}
 
@@ -1393,23 +1410,27 @@ fn clear_pending_page(cx: &mut App) {
     }
 }
 
+pub(super) fn clear_pending_transitions(cx: &mut App) {
+    clear_pending_page(cx);
+    crate::ui::settings_window::clear_pending_leave(cx);
+}
+
 fn complete_pending_page(window: &mut Window, cx: &mut App) {
     if !cx.has_global::<PendingPageSwitch>() {
         return;
     }
-    let Some((view, page, focus_content)) = cx.global_mut::<PendingPageSwitch>().0.take() else {
+    let Some((view, page, focus_content, follow_up)) =
+        cx.global_mut::<PendingPageSwitch>().0.take()
+    else {
         return;
     };
     let _ = view.update(cx, |this, cx| {
-        this.set_page(page, window, cx);
-        if focus_content {
-            this.focus_first_control(window, cx);
-        }
+        this.request_page_with_follow_up(page, focus_content, follow_up, window, cx);
     });
 }
 
 pub struct SettingsView {
-    embedded: bool,
+    active: bool,
     state: Entity<AppState>,
     /// The import sheet's runs; a library switch waits for them too.
     imports: Entity<ImportRuns>,
@@ -1432,9 +1453,6 @@ pub struct SettingsView {
     page_scroll: gpui::ScrollHandle,
     retention_result_scroll: gpui::ScrollHandle,
     retention_receipt_anchor: gpui::ScrollAnchor,
-    page_list_focus: FocusHandle,
-    page_list_scroll: gpui::ScrollHandle,
-    narrow_page_cursor: Option<SettingsPage>,
     maintenance: maintenance::Maintenance,
     /// Not a tab stop: the start of the page's content, so the next tab stop
     /// after it is the page's first control (ACC-07).
@@ -1498,6 +1516,18 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let mut this = Self::new_inner(state, deps, true, window, cx);
+        this.entered_settings(cx);
+        this
+    }
+
+    fn new_inner(
+        state: Entity<AppState>,
+        deps: SetupDeps,
+        active: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let config = state.read(cx).config().clone();
         let seen_profile_fingerprint = config.profile.speech_profile_fingerprint();
         let seen_text_embedding = config.profile.text_embedding.clone();
@@ -1542,29 +1572,15 @@ impl SettingsView {
             });
         });
         let page_scroll = gpui::ScrollHandle::new();
-        let page_list_focus = cx.focus_handle();
         let activity = state.read(cx).activity().clone();
         let mut subscriptions = vec![
             assistant_closed,
-            kit::on_keyboard_focus(
-                &page_list_focus,
-                window,
-                cx,
-                |this: &mut Self, window, _| {
-                    if let Some(page) = this.narrow_page_cursor.or(this.window_page)
-                        && let Some(index) = SettingsPage::ALL.iter().position(|item| *item == page)
-                    {
-                        let scroll = this.page_list_scroll.clone();
-                        window.on_next_frame(move |_, _| scroll.scroll_to_item(index));
-                    }
-                },
-            ),
             cx.observe(&summary_instructions, |this, _, cx| {
                 this.maybe_switch_library(cx);
                 cx.notify();
             }),
             cx.observe_window_activation(window, |this, window, cx| {
-                if window.is_window_active() {
+                if this.active && window.is_window_active() {
                     this.maybe_switch_library(cx);
                     reload_config(&this.state, cx).detach();
                     if this.window_page == Some(SettingsPage::General) {
@@ -1619,10 +1635,8 @@ impl SettingsView {
                 }
                 if text_embedding != this.models.seen_text_embedding {
                     this.models.seen_text_embedding = text_embedding.clone();
-                    if matches!(
-                        this.window_page,
-                        Some(SettingsPage::SpeechAndVoices | SettingsPage::SpeechModels)
-                    ) && !broscribe_core::config::is_text_embedding_off(&text_embedding)
+                    if this.window_page == Some(SettingsPage::SpeechModels)
+                        && !broscribe_core::config::is_text_embedding_off(&text_embedding)
                     {
                         this.search_providers.update(cx, |view, cx| view.reload(cx));
                     }
@@ -1707,7 +1721,7 @@ impl SettingsView {
         let mut retention = RetentionGuard::new(cx);
         retention.bind_days_input(&retention_days, cx);
         let mut this = Self {
-            embedded: false,
+            active,
             state: state.clone(),
             imports,
             deps,
@@ -1727,9 +1741,6 @@ impl SettingsView {
             retention_receipt_anchor: gpui::ScrollAnchor::for_handle(page_scroll.clone()),
             retention_result_scroll: gpui::ScrollHandle::new(),
             page_scroll,
-            page_list_focus,
-            page_list_scroll: gpui::ScrollHandle::new(),
-            narrow_page_cursor: None,
             maintenance: maintenance::Maintenance::new(cx),
             pane_focus: cx.focus_handle().tab_stop(false),
             first_control_pending: false,
@@ -1942,8 +1953,7 @@ impl SettingsView {
         }
         this._subscriptions
             .push(
-                cx.observe_global_in::<crate::i18n::ActiveLocale>(window, |this, window, cx| {
-                    this.refresh_window_title(window, cx);
+                cx.observe_global_in::<crate::i18n::ActiveLocale>(window, |_, _, cx| {
                     cx.notify();
                 }),
             );
@@ -1953,7 +1963,6 @@ impl SettingsView {
             .clone()
             .update(cx, |c, cx| c.ensure_loaded(cx));
         this.load_enrollment(cx);
-        this.entered_settings(cx);
         this
     }
 
@@ -2098,14 +2107,10 @@ impl SettingsView {
         .detach();
     }
 
-    /// The page anchor and the page list's focus, and the page shown.
+    /// The page anchor and the page shown.
     #[cfg(test)]
-    pub(crate) fn page_focus_for_test(&self) -> (FocusHandle, FocusHandle, Option<SettingsPage>) {
-        (
-            self.pane_focus.clone(),
-            self.page_list_focus.clone(),
-            self.window_page,
-        )
+    pub(crate) fn page_focus_for_test(&self) -> (FocusHandle, Option<SettingsPage>) {
+        (self.pane_focus.clone(), self.window_page)
     }
 
     pub(crate) fn new_embedded(
@@ -2115,9 +2120,8 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let mut this = Self::new(state, deps, window, cx);
-        this.embedded = true;
-        this.set_page(page, window, cx);
+        let mut this = Self::new_inner(state, deps, false, window, cx);
+        this.window_page = Some(page);
         this
     }
 
@@ -2127,6 +2131,15 @@ impl SettingsView {
 
     pub(crate) fn pane_focus(&self) -> &FocusHandle {
         &self.pane_focus
+    }
+
+    pub(crate) fn set_embedded_active(&mut self, active: bool) {
+        self.active = active;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_active_for_test(&self) -> bool {
+        self.active
     }
 
     pub(crate) const fn page_for_summary_section(section: SummarySettingsSection) -> SettingsPage {
@@ -2147,71 +2160,65 @@ impl SettingsView {
         cx.notify();
     }
 
-    pub(super) fn refresh_window_title(&self, window: &mut Window, cx: &App) {
-        if self.embedded {
-            return;
-        }
-        let Some(page) = self.window_page else {
-            return;
+    pub(crate) fn has_blocking_guard_or_dialog(&self, window: &mut Window, cx: &mut App) -> bool {
+        use gpui::component::WindowExt as _;
+        let (has_discard, has_editor_modal) = {
+            let templates = self.templates.read(cx);
+            (templates.has_discard_prompt(), templates.has_editor_modal())
         };
-        let locale = crate::i18n::locale(cx);
-        let location = if self.show_narrow_list(window) {
-            crate::i18n::t_in(locale, crate::i18n::Key::SettingsTitle)
-        } else {
-            page.title_in(locale)
-        };
-        window.set_window_title(&crate::ui::windows::title_in(locale, location));
+        let has_dialog = window.root::<gpui::component::Root>().flatten().is_some()
+            && window.has_active_dialog(cx);
+        self.uninstall.applying()
+            || self.instructions_saving
+            || has_discard
+            || (has_dialog && !has_editor_modal)
     }
 
-    pub(crate) fn request_page(
+    pub(crate) fn library_switch_blocks_leave(&self) -> bool {
+        matches!(
+            self.library_switch,
+            LibrarySwitch::Opening | LibrarySwitch::Cancelling
+        )
+    }
+
+    pub(crate) fn needs_quit_guard(&self, cx: &App) -> bool {
+        self.uninstall.applying()
+            || matches!(
+                self.library_switch,
+                LibrarySwitch::Opening | LibrarySwitch::Cancelling
+            )
+            || self.has_unsaved_edits(cx)
+            || self.templates.read(cx).has_discard_prompt()
+    }
+
+    pub(crate) fn on_enter_embedded(
         &mut self,
-        page: SettingsPage,
+        page: Option<SettingsPage>,
+        follow_up: SettingsPageFollowUp,
         focus_content: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> bool {
-        if self.window_page == Some(page) {
-            if focus_content {
-                self.focus_first_control(window, cx);
-            }
-            return true;
+    ) {
+        self.active = true;
+        self.entered_settings(cx);
+        let target = page.unwrap_or_else(|| self.current_page());
+        if self.window_page == Some(target) {
+            self.refresh_page_data(target, cx);
+            crate::ui_state::remember_settings_page(target, cx);
+            cx.notify();
+        } else {
+            self.set_page(target, window, cx);
         }
-        if self.uninstall.applying() || self.instructions_saving {
-            return false;
-        }
-        let weak = cx.weak_entity();
-        cx.set_global(PendingPageSwitch(Some((weak, page, focus_content))));
-        let ready = self.templates.update(cx, |templates, cx| {
-            templates.close_editor(window, cx, Some(complete_pending_page))
-        }) && self.resolve_exit_draft(window, cx, complete_pending_page);
-        if ready {
-            clear_pending_page(cx);
-            self.set_page(page, window, cx);
-            if focus_content {
-                self.focus_first_control(window, cx);
-            }
-        }
-        ready
+        self.apply_page_follow_up(follow_up, focus_content, window, cx);
     }
 
-    pub(crate) fn set_page(
-        &mut self,
-        page: SettingsPage,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let locale = crate::i18n::locale(cx);
-        if self.narrow_page_cursor.take().is_some() {
-            if !self.embedded {
-                window
-                    .set_window_title(&crate::ui::windows::title_in(locale, page.title_in(locale)));
-            }
-            cx.notify();
-        }
-        if self.window_page == Some(page) {
-            return;
-        }
-        match self.window_page {
+    pub(crate) fn on_leave_embedded(&mut self, cx: &mut Context<Self>) {
+        self.active = false;
+        self.reset_page_transient_state(self.window_page, cx);
+    }
+
+    fn reset_page_transient_state(&mut self, page: Option<SettingsPage>, cx: &mut Context<Self>) {
+        match page {
             Some(SettingsPage::SummariesAndAi) => {
                 self.providers.update(cx, |view, cx| view.reset_drafts(cx))
             }
@@ -2224,6 +2231,9 @@ impl SettingsView {
             Some(SettingsPage::Storage) => self.retention.invalidate(),
             _ => {}
         }
+    }
+
+    fn refresh_page_data(&mut self, page: SettingsPage, cx: &mut Context<Self>) {
         match page {
             SettingsPage::General => self.reload_agent_status(cx),
             SettingsPage::Recording => {
@@ -2242,12 +2252,6 @@ impl SettingsView {
                         .is_empty()
                 {
                     self.load_models(cx);
-                }
-            }
-            SettingsPage::SpeechAndVoices => {
-                let active_search = self.state.read(cx).config().profile.text_embedding.clone();
-                if !broscribe_core::config::is_text_embedding_off(&active_search) {
-                    self.search_providers.update(cx, |view, cx| view.reload(cx));
                 }
             }
             SettingsPage::SpeechModels => {
@@ -2271,11 +2275,108 @@ impl SettingsView {
             }
             _ => {}
         }
+    }
+
+    fn apply_page_follow_up(
+        &mut self,
+        follow_up: SettingsPageFollowUp,
+        focus_content: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match follow_up {
+            SettingsPageFollowUp::None => {
+                if focus_content {
+                    self.focus_first_control(window, cx);
+                }
+            }
+            SettingsPageFollowUp::CalendarProvider(provider) => {
+                self.set_calendar_target(&provider, cx);
+                if focus_content {
+                    self.focus_first_control(window, cx);
+                }
+            }
+            SettingsPageFollowUp::SummarySection(section) => {
+                self.focus_summary_section(section, window, cx);
+            }
+            SettingsPageFollowUp::WordList => {
+                self.focus_word_list(window, cx);
+            }
+            SettingsPageFollowUp::YourVoice => {
+                self.focus_your_voice(window, cx);
+            }
+            SettingsPageFollowUp::CheckUpdates => {
+                if focus_content {
+                    self.focus_first_control(window, cx);
+                }
+                self.check_for_updates_from_menu(cx);
+            }
+        }
+    }
+
+    pub(crate) fn request_page(
+        &mut self,
+        page: SettingsPage,
+        focus_content: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.request_page_with_follow_up(
+            page,
+            focus_content,
+            SettingsPageFollowUp::None,
+            window,
+            cx,
+        )
+    }
+
+    pub(crate) fn request_page_with_follow_up(
+        &mut self,
+        page: SettingsPage,
+        focus_content: bool,
+        follow_up: SettingsPageFollowUp,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.has_blocking_guard_or_dialog(window, cx) {
+            return false;
+        }
+        if self.window_page == Some(page) {
+            clear_pending_page(cx);
+            self.apply_page_follow_up(follow_up, focus_content, window, cx);
+            return true;
+        }
+        let weak = cx.weak_entity();
+        cx.set_global(PendingPageSwitch(Some((
+            weak,
+            page,
+            focus_content,
+            follow_up.clone(),
+        ))));
+        let ready = self.templates.update(cx, |templates, cx| {
+            templates.close_editor(window, cx, Some(complete_pending_page))
+        }) && self.resolve_exit_draft(window, cx, complete_pending_page);
+        if ready {
+            clear_pending_page(cx);
+            self.set_page(page, window, cx);
+            self.apply_page_follow_up(follow_up, focus_content, window, cx);
+        }
+        ready
+    }
+
+    pub(crate) fn set_page(
+        &mut self,
+        page: SettingsPage,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.window_page == Some(page) {
+            return;
+        }
+        self.reset_page_transient_state(self.window_page, cx);
+        self.refresh_page_data(page, cx);
         self.window_page = Some(page);
         self.page_scroll.set_offset(gpui::point(px(0.), px(0.)));
-        if !self.embedded {
-            window.set_window_title(&crate::ui::windows::title_in(locale, page.title_in(locale)));
-        }
         crate::ui_state::remember_settings_page(page, cx);
         cx.notify();
     }
@@ -2308,6 +2409,30 @@ impl SettingsView {
     ) {
         self.library_switch = LibrarySwitch::Waiting(path);
         cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn calendar_target_for_test(&self, cx: &App) -> Option<String> {
+        self.integrations
+            .read(cx)
+            .window_target_for_test()
+            .map(str::to_owned)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_instructions_saving_for_test(
+        &mut self,
+        saving: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.instructions_saving = saving;
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_pending_page_for_test(cx: &App) -> bool {
+        cx.try_global::<PendingPageSwitch>()
+            .is_some_and(|pending| pending.0.is_some())
     }
 
     pub(crate) fn focus_summary_section(
@@ -3027,13 +3152,14 @@ impl SettingsView {
         cx: &mut Context<Self>,
         on_resolved: SettingsExit,
     ) -> bool {
-        clear_pending_page(cx);
         if matches!(
             self.library_switch,
             LibrarySwitch::Opening | LibrarySwitch::Cancelling
-        ) {
+        ) || self.has_blocking_guard_or_dialog(window, cx)
+        {
             return false;
         }
+        clear_pending_page(cx);
         self.templates.update(cx, |templates, cx| {
             templates.close_editor(window, cx, Some(on_resolved))
         }) && self.resolve_exit_draft(window, cx, on_resolved)
@@ -3055,12 +3181,15 @@ impl SettingsView {
         cx: &mut Context<Self>,
         on_resolved: SettingsExit,
     ) -> bool {
+        if self.library_switch != LibrarySwitch::Idle
+            || self.has_blocking_guard_or_dialog(window, cx)
+        {
+            return false;
+        }
         clear_pending_page(cx);
-        self.library_switch == LibrarySwitch::Idle
-            && self.templates.update(cx, |templates, cx| {
-                templates.close_editor(window, cx, Some(on_resolved))
-            })
-            && self.resolve_exit_draft(window, cx, on_resolved)
+        self.templates.update(cx, |templates, cx| {
+            templates.close_editor(window, cx, Some(on_resolved))
+        }) && self.resolve_exit_draft(window, cx, on_resolved)
     }
 
     fn resolve_exit_draft(
@@ -3102,6 +3231,10 @@ impl SettingsView {
                 .width(window.rem_size() * 27.5)
                 .entrance(gpui::component::dialog::DialogEntrance::None)
                 .on_ok(|_, _, _| false)
+                .on_cancel(|_, _, cx| {
+                    clear_pending_transitions(cx);
+                    true
+                })
                 .footer(
                     div()
                         .flex()
@@ -3124,7 +3257,10 @@ impl SettingsView {
                                 .label("Cancel")
                                 .outline()
                                 .track_focus(&cancel_focus)
-                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                                .on_click(|_, window, cx| {
+                                    clear_pending_transitions(cx);
+                                    window.close_dialog(cx);
+                                }),
                             Button::new("summary-close-save")
                                 .label("Save")
                                 .map(|button| kit::primary(button, invalid, cx))
@@ -3152,7 +3288,9 @@ impl SettingsView {
         }
         let text = self.summary_instructions.read(cx).value().to_string();
         if broscribe_core::config::validate_instructions(&text).is_err() {
-            self.exit_on_summary_save = None;
+            if self.exit_on_summary_save.take().is_some() {
+                clear_pending_transitions(cx);
+            }
             return;
         }
         let (command, stdin) = save_instructions_command(&text);
@@ -3176,7 +3314,11 @@ impl SettingsView {
             let reload = this
                 .update(cx, |this, cx| {
                     this.instructions_saving = false;
+                    let had_exit = this.exit_on_summary_save.is_some();
                     let exit = this.exit_on_summary_save.take().filter(|_| result.is_ok());
+                    if result.is_err() && had_exit {
+                        clear_pending_transitions(cx);
+                    }
                     this.instructions_notice = Some(match &result {
                         Ok(_) if text.trim().is_empty() => {
                             ("Summaries use no extra instructions.".to_owned(), false)
@@ -4622,7 +4764,7 @@ fn summary_section_target(section: SummarySettingsSection) -> (usize, usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::render::{settings_landmark, settings_title};
+    use super::render::settings_landmark;
     use super::*;
     use gpui::component::WindowExt as _;
     use std::cell::{Cell, RefCell};
@@ -5106,17 +5248,14 @@ mod tests {
         use crate::ui::a11y_name;
         let (landmark_id, landmark_role, landmark) =
             a11y_name(&settings_landmark()).expect("the landmark is a node");
-        let (title_id, title_role, title) =
-            a11y_name(&settings_title()).expect("the title is a node");
+        let page_title =
+            crate::i18n::t_in(crate::i18n::Locale::EnUs, crate::i18n::Key::SettingsTitle);
         assert_eq!(
             (landmark_id.as_str(), landmark_role, landmark.as_str()),
             ("settings", Role::Main, "BroScribe settings")
         );
-        assert_eq!(
-            (title_id.as_str(), title_role, title.as_str()),
-            ("settings-title", Role::Heading, "Settings")
-        );
-        assert_ne!(landmark.to_lowercase(), title.to_lowercase());
+        assert_eq!(page_title, "Settings");
+        assert_ne!(landmark.to_lowercase(), page_title.to_lowercase());
     }
 
     #[gpui::test]
@@ -5520,11 +5659,14 @@ mod tests {
     #[gpui::test]
     fn settings_panes_have_one_title_and_named_subsections(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
-        let (_, window) = settings_window(cx, dir.path(), Arc::new(FakeMicCapture::new(16_000)));
+        let (_, main, view, vcx) =
+            settings_host_window_with(cx, dir.path(), Config::default(), synthetic_cli(dir.path()));
         for page in SettingsPage::ALL {
-            window
-                .update(cx, |view, window, cx| {
-                    view.set_page(page, window, cx);
+            vcx.update(|window, cx| {
+                main.update(cx, |main, cx| {
+                    assert!(main.select_settings_page(page, false, window, cx));
+                });
+                view.update(cx, |view, cx| {
                     if page == SettingsPage::SpeechModels {
                         view.models.advanced = true;
                         let list = parse_models_list(&serde_json::json!({
@@ -5541,12 +5683,10 @@ mod tests {
                             .clone()
                             .update(cx, |c, cx| c.set_list_for_tests(list, cx));
                     }
-                })
-                .unwrap();
-            cx.update_window(window.into(), |_, window, cx| {
+                });
                 let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
                 let expected: Vec<_> = SettingsPage::ALL.iter().map(|p| p.title()).collect();
-                let pane_list = &tree.nodes[tree.find("settings-pages")];
+                let pane_list = &tree.nodes[tree.find("settings-sidebar-owner")];
                 let names: Vec<_> = pane_list
                     .children
                     .iter()
@@ -5556,11 +5696,16 @@ mod tests {
                 assert_eq!(pane_list.role, "ListBox");
                 assert_eq!(pane_list.name, "Settings panes");
                 assert!(pane_list.children.iter().all(|index| tree.nodes[*index].role == "ListBoxOption"));
-                tree.assert_title(match page {
-                    SettingsPage::Calendars => "calendars-heading",
-                    SettingsPage::Updates => "updates-title",
-                    _ => "settings-page-title",
-                });
+                tree.assert_title("toolbar-title");
+                assert_eq!(tree.read(tree.find("toolbar-title")), ("Heading", page.title()));
+                tree.assert_heading(
+                    match page {
+                        SettingsPage::Calendars => "calendars-heading",
+                        SettingsPage::Updates => "updates-title",
+                        _ => "settings-page-title",
+                    },
+                    2,
+                );
                 if page == SettingsPage::General {
                     tree.assert_heading("settings-reading-size-title", 3);
                     assert_eq!(
@@ -5609,8 +5754,7 @@ mod tests {
                     assert!(tree.nodes.iter().any(|node| node.name == "Show details for Synthetic model"));
                     assert!(!tree.nodes.iter().any(|node| node.name == "synthetic-model-id"));
                 }
-            })
-            .unwrap();
+            });
         }
     }
 
@@ -7132,7 +7276,7 @@ mod tests {
                 &speaker_model,
                 broscribe_core::config::SpeakerGrouping::custom(Some(0.5), Some(0.8)).unwrap(),
             );
-            let (_, view, visual) = settings_root_window_with(
+            let (_, main, _view, visual) = settings_host_window_with(
                 cx,
                 dir.path(),
                 config,
@@ -7146,7 +7290,10 @@ mod tests {
                 window.refresh();
             });
             for page in SettingsPage::ALL {
-                view.update_in(visual, |view, window, cx| view.set_page(page, window, cx));
+                let switched = main.update_in(visual, |main, window, cx| {
+                    main.select_settings_page(page, false, window, cx)
+                });
+                assert!(switched, "switching to {page:?} should succeed cleanly");
                 visual.run_until_parked();
                 crate::ui::kit::dialog_gate::draw(visual);
                 visual.update(|window, cx| {
@@ -7174,7 +7321,7 @@ mod tests {
                 let required: &[&str] = match page {
                     SettingsPage::General => &["Refresh status"],
                     SettingsPage::SpeechAndVoices => {
-                        &["Manage models…", "Save thresholds", "Cancel edits"]
+                        &["Manage models", "Save thresholds", "Cancel edits"]
                     }
                     SettingsPage::SpeechModels => &["All models"],
                     SettingsPage::SummariesAndAi => &["Preview summaries"],
@@ -7355,18 +7502,6 @@ mod tests {
         });
         let cli = TestCli::fake(move |_, _| Ok(preview.clone()));
         let (_, view, vcx) = settings_root_window_with(cx, dir.path(), Config::default(), cli);
-        // Keep both panes mounted at Largest so Tab must leave the sidebar.
-        // The short window still makes the pane list and Uninstall body scroll.
-        crate::ui::kit::resize(vcx, 2048., 480.);
-        view.update_in(vcx, |view, window, cx| {
-            view.set_page(SettingsPage::General, window, cx)
-        });
-        crate::ui::kit::assert_tab_region_at_both_sizes(
-            vcx,
-            "Settings panes",
-            "settings-pages",
-            &["Settings panes"],
-        );
         vcx.update(|window, cx| {
             view.update(cx, |this, cx| {
                 this.set_page(SettingsPage::Privacy, window, cx);
@@ -7435,9 +7570,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut config = Config::default();
         config.appearance.reading_size = ReadingSize::Largest;
-        let (_, view, visual) =
-            settings_root_window_with(cx, dir.path(), config, dir.path().join("synthetic-cli"));
-        let [width, height] = [1440., 1100.].map(gpui::Pixels::from);
+        let (_, main, view, visual) =
+            settings_host_window_with(cx, dir.path(), config, dir.path().join("synthetic-cli"));
+        let [width, height] = [2200., 1400.].map(gpui::Pixels::from);
         visual.simulate_resize(gpui::size(width, height));
         let last_pages = [
             ("settings-page-11", SettingsPage::Privacy),
@@ -7448,12 +7583,15 @@ mod tests {
             crate::ui::apply_reading_size(ReadingSize::Largest, cx);
             window.set_rem_size(cx.theme().font_size);
             view.update(cx, |view, cx| {
-                view.set_page(SettingsPage::Recording, window, cx)
+                view.set_page(SettingsPage::About, window, cx)
+            });
+            main.update(cx, |main, _| {
+                main.scroll_settings_sidebar_to(SettingsPage::About)
             });
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
             assert_eq!(window.viewport_size(), gpui::size(width, height));
             assert_eq!(window.rem_size(), gpui::Pixels::from(32.));
-            let list = &tree.nodes[tree.find("settings-pages")];
+            let list = &tree.nodes[tree.find("settings-sidebar-owner")];
             assert!(
                 list.description
                     .starts_with("Switches and choices apply at once.")
@@ -7465,7 +7603,7 @@ mod tests {
                 );
             }
         });
-        let viewport = visual.debug_bounds("settings-pages").unwrap();
+        let viewport = visual.debug_bounds("settings-sidebar-pages").unwrap();
         for (selector, page) in last_pages {
             let row = visual.debug_bounds(selector).unwrap();
             assert!(
@@ -9036,6 +9174,67 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
         cx.run_until_parked();
         let log = std::fs::read_to_string(dir.path().join("args.log")).unwrap();
         assert!(log.contains(" enrich instructions clear\n"), "{log}");
+    }
+
+    /// Opens `MainWindow` with embedded Settings mounted in a
+    /// `gpui::component::Root` window so sidebar and chrome match the app.
+    pub(super) fn settings_host_window_with<'a>(
+        cx: &'a mut TestAppContext,
+        dir: &Path,
+        mut initial: Config,
+        cli: impl Into<TestCli>,
+    ) -> (
+        Entity<AppState>,
+        Entity<crate::ui::MainWindow>,
+        Entity<SettingsView>,
+        &'a mut gpui::VisualTestContext,
+    ) {
+        let cli = cli.into();
+        let paths = resolve_paths(&FakePaths::new(dir)).unwrap();
+        let library = initial
+            .library
+            .clone()
+            .unwrap_or_else(|| FakePaths::new(dir).default_library_dir());
+        initial.save(&paths.data_dir).unwrap();
+        let data = paths.data_dir.clone();
+        let state = cx.new(|cx| {
+            AppState::new(
+                cli.into_init(paths, initial, Library::open(library).unwrap()),
+                cx,
+            )
+        });
+        let deps = SetupDeps {
+            mic: Arc::new(FakeMicCapture::new(16_000)),
+            system: Arc::new(FakeSystemInfo::default()),
+        };
+        cx.update(|cx| {
+            crate::ui::theme::init(cx);
+            crate::ui_state::install(&data, cx);
+            cx.bind_keys(crate::menu::key_bindings(cx));
+        });
+        let main_slot: Rc<RefCell<Option<Entity<crate::ui::MainWindow>>>> = Rc::default();
+        let slot = main_slot.clone();
+        let state_for_win = state.clone();
+        let (_, vcx) = cx.add_window_view(move |window, cx| {
+            let main = cx.new(|cx| crate::ui::MainWindow::new(state_for_win, deps, window, cx));
+            main.update(cx, |main, cx| {
+                main.open_settings_with_follow_up(
+                    Some(SettingsPage::General),
+                    false,
+                    SettingsPageFollowUp::None,
+                    window,
+                    cx,
+                )
+            });
+            *slot.borrow_mut() = Some(main.clone());
+            gpui::component::Root::new(main, window, cx)
+        });
+        vcx.simulate_resize(gpui::size(px(1280.), px(720.)));
+        vcx.run_until_parked();
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        let main = main_slot.borrow().clone().unwrap();
+        let view = main.read_with(vcx, |main, _| main.settings_entity().unwrap());
+        (state, main, view, vcx)
     }
 
     /// Opens `SettingsView` inside a `gpui::component::Root` window so modal

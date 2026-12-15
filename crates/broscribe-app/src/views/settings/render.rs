@@ -1,7 +1,6 @@
 //! Settings pane and control rendering.
 
 use super::*;
-use crate::ui::kit::{InSet as _, SetSize as _};
 
 fn saved_word_tooltip(word: String) -> gpui::component::tooltip::Tooltip {
     gpui::component::tooltip::Tooltip::new(word)
@@ -855,8 +854,7 @@ impl SettingsView {
                 .outline()
                 .self_start()
                 .on_click(cx.listener(|this, _, window, cx| {
-                    this.set_page(SettingsPage::SpeechModels, window, cx);
-                    this.focus_first_control(window, cx);
+                    this.request_page(SettingsPage::SpeechModels, true, window, cx);
                 })),
         )
     }
@@ -1863,6 +1861,7 @@ impl SettingsView {
                 SettingsPage::SpeechModels,
             ),
         ];
+        let locale = crate::i18n::locale(cx);
         kit::stack()
             .items_stretch()
             .gap(kit::SPACE_6)
@@ -1875,10 +1874,9 @@ impl SettingsView {
                     settings_list_row(index != 0, cx).child(kit::field_row(
                         format!("privacy-{id}"), label, Some((format!("privacy-{id}-note").into(), note.into())),
                         self.use_vertical_fields(cx),
-                        |_| Button::new(format!("privacy-open-{id}")).label(format!("Open {}", page.title())).ghost()
+                        |_| Button::new(format!("privacy-open-{id}")).label(crate::i18n::fmt_in(locale, crate::i18n::Key::SettingsOpenSection, &[("section", page.title_in(locale))])).ghost()
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.set_page(page, window, cx);
-                                this.focus_first_control(window, cx);
+                                this.request_page(page, true, window, cx);
                             })),
                         cx,
                     ))
@@ -1886,10 +1884,18 @@ impl SettingsView {
             .child(settings_group(cx).child(kit::field_row("privacy-forget", "Forget a person or a voice",
                 Some(("privacy-forget-note".into(), "Deletes their voice samples. Meetings keep their transcripts.".into())),
                 self.use_vertical_fields(cx), |_| Button::new("privacy-open-people").label("Open People")
-                    .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |state, cx| {
-                        state.navigate(crate::state::Route::People { person: None }, cx);
-                        cx.emit(crate::state::AppEvent::OpenMainWindow);
-                    }))), cx)))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if !crate::ui::settings_window::leave_to_route(
+                            crate::state::Route::People { person: None },
+                            window,
+                            cx,
+                        ) {
+                            this.state.update(cx, |state, cx| {
+                                state.navigate(crate::state::Route::People { person: None }, cx);
+                                cx.emit(crate::state::AppEvent::OpenMainWindow);
+                            });
+                        }
+                    })), cx)))
     }
 
     fn render_summaries(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2319,17 +2325,7 @@ pub(super) fn settings_list_row(divided: bool, cx: &App) -> Div {
         })
 }
 
-const PANE_BREAKPOINT: gpui::Rems = gpui::rems(40.);
-const SETTINGS_NAV_WIDTH: gpui::Rems = gpui::rems(13.);
 const SETTINGS_CONTENT_WIDTH: gpui::Rems = gpui::rems(42.);
-
-fn narrow_settings(window: &Window) -> bool {
-    window.viewport_size().width < PANE_BREAKPOINT.to_pixels(window.rem_size())
-}
-
-fn page_icon(page: SettingsPage) -> SharedString {
-    crate::ui::icons::settings_page_icon(page).path()
-}
 
 pub(super) fn pane_intro_in(locale: crate::i18n::Locale, page: SettingsPage) -> &'static str {
     use crate::i18n::Key;
@@ -2373,231 +2369,18 @@ pub(super) fn settings_landmark() -> Stateful<Div> {
     settings_landmark_in(crate::i18n::Locale::EnUs)
 }
 
-/// The Settings page title, a heading.
-#[cfg(test)]
-pub(super) fn settings_title() -> Stateful<Div> {
-    title("settings-title", "Settings")
-}
-
 impl SettingsView {
-    pub(super) fn show_narrow_list(&self, window: &Window) -> bool {
-        !self.embedded && narrow_settings(window) && self.narrow_page_cursor.is_some()
-    }
-
-    fn select_sidebar_page(
-        &mut self,
-        page: SettingsPage,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if narrow_settings(window) {
-            self.set_page(page, window, cx);
-            self.focus_first_control(window, cx);
-        } else {
-            self.page_list_focus.focus(window, cx);
-            self.set_page(page, window, cx);
-        }
-    }
-
-    fn render_sidebar(
-        &self,
-        page: SettingsPage,
-        window: &Window,
-        cx: &Context<Self>,
-    ) -> Stateful<Div> {
-        let locale = crate::i18n::locale(cx);
-        let saving_help = crate::i18n::t_in(locale, crate::i18n::Key::SettingsSavingHelp);
-        let narrow = narrow_settings(window);
-        let cursor = if narrow {
-            self.narrow_page_cursor.unwrap_or(page)
-        } else {
-            page
-        };
-        let pane_list_focused = self.page_list_focus.is_focused(window);
-        let list = kit::scroll_y("settings-pages")
-            .track_scroll(&self.page_list_scroll)
-            .debug_selector(|| "settings-pages".into())
-            .role(Role::ListBox)
-            .aria_label(crate::i18n::t_in(
-                locale,
-                crate::i18n::Key::SettingsPanesAria,
-            ))
-            .set_size(SettingsPage::ALL.len())
-            .aria_description(saving_help)
-            .track_focus(&self.page_list_focus.clone().tab_index(0).tab_stop(true))
-            .on_key_down(
-                cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
-                    if event.keystroke.modifiers.modified() {
-                        return;
-                    }
-                    let pages = &SettingsPage::ALL;
-                    let current = pages
-                        .iter()
-                        .position(|item| *item == cursor)
-                        .unwrap_or_default();
-                    let next = match event.keystroke.key.as_str() {
-                        "up" => (current + pages.len() - 1) % pages.len(),
-                        "down" => (current + 1) % pages.len(),
-                        "home" => 0,
-                        "end" => pages.len() - 1,
-                        "enter" | "space" => {
-                            this.select_sidebar_page(cursor, window, cx);
-                            cx.stop_propagation();
-                            return;
-                        }
-                        _ => return,
-                    };
-                    if narrow {
-                        this.narrow_page_cursor = Some(pages[next]);
-                        cx.notify();
-                    } else {
-                        this.set_page(pages[next], window, cx);
-                    }
-                    let scroll = this.page_list_scroll.clone();
-                    window.on_next_frame(move |_, _| scroll.scroll_to_item(next));
-                    cx.stop_propagation();
-                }),
-            )
-            .flex()
-            .flex_col()
-            .gap(kit::SPACE_HALF)
-            .min_h_0()
-            .flex_1()
-            .when(narrow, |list| {
-                list.p(kit::SPACE_1)
-                    .rounded(kit::RADIUS_CARD)
-                    .border_1()
-                    .border_color(cx.theme().border)
-            })
-            .children(
-                SettingsPage::ALL
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, item)| {
-                        let selected = item == page;
-                        let item_title = item.title_in(locale);
-                        let row = div()
-                            .id(("settings-page", index))
-                            .debug_selector(move || format!("settings-page-{index}"))
-                            .role(Role::ListBoxOption)
-                            .aria_label(item_title)
-                            .in_set(index, SettingsPage::ALL.len())
-                            .flex_none()
-                            .min_w_0()
-                            .min_h(kit::CONTROL_MD)
-                            .px(kit::SPACE_3)
-                            .py(kit::SPACE_HALF)
-                            .flex()
-                            .items_center()
-                            .gap(kit::SPACE_2)
-                            .text_role(TextRole::Label)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.select_sidebar_page(item, window, cx)
-                            }))
-                            .child(
-                                gpui::svg()
-                                    .path(page_icon(item))
-                                    .size(kit::SPACE_4)
-                                    .flex_none()
-                                    .text_color(kit::sidebar_icon_colour(selected, cx)),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .whitespace_normal()
-                                    .child(item_title),
-                            );
-                        kit::sidebar_item(row, selected, pane_list_focused && item == cursor, cx)
-                            .when(item == cursor, |row| row.aria_active_descendant())
-                    }),
-            )
-            .child(
-                // The listbox description reads this help without adding a non-option child.
-                div()
-                    .flex_none()
-                    .mt_auto()
-                    .pt(kit::SPACE_3)
-                    .pl(kit::SPACE_2)
-                    .pr(kit::SPACE_2)
-                    .text_role(TextRole::Caption)
-                    .text_color(cx.theme().muted_foreground)
-                    .child(saving_help),
-            );
-        div()
-            .id("settings-sidebar")
-            .flex_none()
-            .h_full()
-            .flex()
-            .flex_col()
-            .gap(kit::SPACE_3)
-            .p(kit::SPACE_2)
-            .when_else(
-                narrow,
-                |el| {
-                    el.w_full().p(kit::SPACE_4).child(title(
-                        "settings-list-title",
-                        crate::i18n::t_in(locale, crate::i18n::Key::SettingsTitle),
-                    ))
-                },
-                |el| {
-                    el.w(SETTINGS_NAV_WIDTH)
-                        .bg(cx.theme().sidebar)
-                        .border_r_1()
-                        .border_color(cx.theme().sidebar_border)
-                },
-            )
-            .child(list)
-    }
-
     fn render_page_header(&self, page: SettingsPage, cx: &App) -> Div {
         let locale = crate::i18n::locale(cx);
         kit::stack()
             .gap(kit::SPACE_1)
             .flex_none()
             .items_stretch()
-            .child(title("settings-page-title", page.title_in(locale)))
+            .child(title("settings-page-title", page.title_in(locale)).aria_level(2))
             .child(
                 muted("settings-page-description", pane_intro_in(locale, page), cx)
                     .text_role(TextRole::Body),
             )
-    }
-
-    fn render_narrow_back_button(&self, page: SettingsPage, cx: &Context<Self>) -> Button {
-        let locale = crate::i18n::locale(cx);
-        kit::design_button(
-            "settings-all-panes",
-            crate::i18n::t_in(locale, crate::i18n::Key::SettingsAllPanes),
-            kit::ActionStyle {
-                variant: kit::ActionVariant::Ghost,
-                before: Some(gpui::assets::IconName::ArrowLeft),
-                ..Default::default()
-            },
-            cx,
-            move |this, window, cx| {
-                this.narrow_page_cursor = Some(page);
-                let locale = crate::i18n::locale(cx);
-                window.set_window_title(&crate::ui::windows::title_in(
-                    locale,
-                    crate::i18n::t_in(locale, crate::i18n::Key::SettingsTitle),
-                ));
-                this.page_list_focus.focus(window, cx);
-                let scroll = this.page_list_scroll.clone();
-                if let Some(index) = SettingsPage::ALL.iter().position(|item| *item == page) {
-                    window.on_next_frame(move |_, _| scroll.scroll_to_item(index));
-                }
-                cx.notify();
-            },
-        )
-    }
-
-    fn settings_frame_title(list_only: bool, page: SettingsPage, cx: &App) -> &'static str {
-        let locale = crate::i18n::locale(cx);
-        if list_only {
-            crate::i18n::t_in(locale, crate::i18n::Key::SettingsTitle)
-        } else {
-            page.title_in(locale)
-        }
     }
 
     fn render_window_page(
@@ -2607,21 +2390,13 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let locale = crate::i18n::locale(cx);
-        let narrow = !self.embedded && narrow_settings(window);
-        let list_only = self.show_narrow_list(window);
-        let sidebar = (!self.embedded && (!narrow || list_only))
-            .then(|| self.render_sidebar(page, window, cx));
         let mut content = kit::scroll_y("settings-page-content")
             .track_scroll(&self.page_scroll)
             .track_focus(&self.pane_focus)
             .flex()
             .flex_col()
-            .gap(if narrow { kit::SPACE_4 } else { kit::SPACE_6 })
-            .p(if narrow {
-                kit::SPACE_4
-            } else {
-                kit::DESK_PADDING
-            })
+            .gap(kit::SPACE_6)
+            .p(kit::DESK_PADDING)
             .w_full()
             .max_w(SETTINGS_CONTENT_WIDTH)
             .flex_1()
@@ -2636,16 +2411,18 @@ impl SettingsView {
         // The pane is the desk; each settings group is a card on it.
         let group = settings_group;
         content = match page {
-            SettingsPage::General => self.append_general_pane(content, narrow, window, cx),
+            SettingsPage::General => self.append_general_pane(content, false, window, cx),
             SettingsPage::Recording => content
                 .child(group(cx).child(self.render_mic(cx)))
                 .child(group(cx).child(self.render_meeting_apps(cx)))
-                .child(group(cx)
-                    .child(heading("settings-while-recording", "While recording"))
-                    .child(self.render_consent_reminder(cx))
-                    .child(self.render_live_identity(cx))
-                    .child(self.render_speaker_activity(cx))
-                    .child(self.render_visual_fallback(cx)))
+                .child(
+                    group(cx)
+                        .child(heading("settings-while-recording", "While recording"))
+                        .child(self.render_consent_reminder(cx))
+                        .child(self.render_live_identity(cx))
+                        .child(self.render_speaker_activity(cx))
+                        .child(self.render_visual_fallback(cx)),
+                )
                 .child(group(cx).child(self.render_system_checks(cx))),
             SettingsPage::SpeechAndVoices => content
                 .children(SpeechAndVoicesCard::ORDER.map(|card| {
@@ -2665,7 +2442,13 @@ impl SettingsView {
                         }
                         SpeechAndVoicesCard::YourVoice => card_group
                             .track_focus(&self.your_voice_focus)
-                            .child(heading("settings-your-voice", "Your voice"))
+                            .child(heading(
+                                "settings-your-voice",
+                                crate::i18n::t_in(
+                                    locale,
+                                    crate::i18n::Key::SettingsSpeechYourVoiceHeading,
+                                ),
+                            ))
                             .child(self.render_your_voice(cx))
                             .child(self.render_uncalibrated_me(cx)),
                     }
@@ -2689,33 +2472,47 @@ impl SettingsView {
                 .child(group(cx).child(self.search_providers.clone()))
                 .child(
                     group(cx)
-                        .child(heading("settings-search-index-help", "Search index"))
+                        .child(heading(
+                            "settings-search-index-help",
+                            crate::i18n::t_in(
+                                locale,
+                                crate::i18n::Key::SettingsSpeechSearchIndexHeading,
+                            ),
+                        ))
                         .child(muted(
                             "settings-search-index-description",
-                            "If search misses meetings, check the library and rebuild the index in About.",
+                            crate::i18n::t_in(
+                                locale,
+                                crate::i18n::Key::SettingsSpeechSearchIndexDescription,
+                            ),
                             cx,
                         ))
                         .child(
                             kit::text_action(
                                 "settings-search-index-open",
-                                format!("Open {}", SettingsPage::About.title()),
+                                crate::i18n::fmt_in(
+                                    locale,
+                                    crate::i18n::Key::SettingsOpenSection,
+                                    &[("section", SettingsPage::About.title_in(locale))],
+                                ),
                                 cx,
                                 |this, window, cx| {
-                                    this.set_page(SettingsPage::About, window, cx);
-                                    this.focus_first_control(window, cx);
+                                    this.request_page(SettingsPage::About, true, window, cx);
                                 },
                             )
                             .self_start(),
                         ),
                 ),
-            SettingsPage::Dictation => content.child(group(cx).child(
-                muted(
-                    "settings-dictation-placeholder",
-                    crate::i18n::t_in(locale, crate::i18n::Key::SettingsDictationPlaceholder),
-                    cx,
-                )
-                .text_role(TextRole::Body),
-            )),
+            SettingsPage::Dictation => content.child(
+                group(cx).child(
+                    muted(
+                        "settings-dictation-placeholder",
+                        crate::i18n::t_in(locale, crate::i18n::Key::SettingsDictationPlaceholder),
+                        cx,
+                    )
+                    .text_role(TextRole::Body),
+                ),
+            ),
             SettingsPage::Storage => {
                 let config = self.state.read(cx).config().clone();
                 let handling_status = self.setting_notice("import-handling", cx);
@@ -2726,112 +2523,97 @@ impl SettingsView {
                             .child(self.render_library_setting(cx)),
                     )
                     .child(group(cx).child(self.render_disk_use(cx)))
-                    .child(group(cx).child(heading("settings-imports-group", "Imports")).child(storage_imports(
-                        config.import_handling, cx,
-                        |this: &mut Self, handling, cx| this.set_handling(handling, cx),
-                        handling_status,
-                    )))
-                    .child(group(cx).debug_selector(|| "settings-retention-card".into()).child(storage_retention(
-                        config.retention,
-                        &self.retention_days,
-                        &self.retention,
-                        cx,
-                        |this: &mut Self, rule, trigger, window, cx| {
-                            this.set_retention(rule, trigger, window, cx)
-                        },
-                    ))
-                    .children(self.setting_notice("retention-days", cx))
-                    .children(self.setting_notice("retention", cx))
-                    .child(self.render_apply_retention(cx)))
+                    .child(
+                        group(cx)
+                            .child(heading("settings-imports-group", "Imports"))
+                            .child(storage_imports(
+                                config.import_handling,
+                                cx,
+                                |this: &mut Self, handling, cx| this.set_handling(handling, cx),
+                                handling_status,
+                            )),
+                    )
+                    .child(
+                        group(cx)
+                            .debug_selector(|| "settings-retention-card".into())
+                            .child(storage_retention(
+                                config.retention,
+                                &self.retention_days,
+                                &self.retention,
+                                cx,
+                                |this: &mut Self, rule, trigger, window, cx| {
+                                    this.set_retention(rule, trigger, window, cx)
+                                },
+                            ))
+                            .children(self.setting_notice("retention-days", cx))
+                            .children(self.setting_notice("retention", cx))
+                            .child(self.render_apply_retention(cx)),
+                    )
             }
             SettingsPage::SummariesAndAi => content
-                .child(group(cx).id("summary-settings-providers")
-                    .track_focus(&self.summary_section_focus[0])
-                    .child(self.providers.clone()))
-                .child(group(cx).id("summary-settings-automatic")
-                    .track_focus(&self.summary_section_focus[1])
-                    .child(heading("settings-automatic-summaries", "Automatic summaries"))
-                    .child(self.render_summaries(cx)))
+                .child(
+                    group(cx)
+                        .id("summary-settings-providers")
+                        .track_focus(&self.summary_section_focus[0])
+                        .child(self.providers.clone()),
+                )
+                .child(
+                    group(cx)
+                        .id("summary-settings-automatic")
+                        .track_focus(&self.summary_section_focus[1])
+                        .child(heading(
+                            "settings-automatic-summaries",
+                            "Automatic summaries",
+                        ))
+                        .child(self.render_summaries(cx)),
+                )
                 .child(group(cx).child(self.render_summary_instructions(cx)))
                 .child(self.render_bulk_summary(cx)),
             SettingsPage::SummaryTemplates => content.child(
                 group(cx)
                     .id("summary-settings-templates")
                     .track_focus(&self.summary_section_focus[2])
-                    .child(heading("settings-templates-heading", "Templates"))
+                    .child(heading(
+                        "settings-templates-heading",
+                        crate::i18n::t_in(locale, crate::i18n::Key::SettingsTemplatesHeading),
+                    ))
                     .child(self.templates.clone()),
             ),
             SettingsPage::Calendars => content.child(self.integrations.clone()),
-            SettingsPage::Notifications => content.child(group(cx).child(
-                muted(
-                    "settings-notifications-placeholder",
-                    crate::i18n::t_in(locale, crate::i18n::Key::SettingsNotificationsPlaceholder),
-                    cx,
-                )
-                .text_role(TextRole::Body),
-            )),
+            SettingsPage::Notifications => content.child(
+                group(cx).child(
+                    muted(
+                        "settings-notifications-placeholder",
+                        crate::i18n::t_in(
+                            locale,
+                            crate::i18n::Key::SettingsNotificationsPlaceholder,
+                        ),
+                        cx,
+                    )
+                    .text_role(TextRole::Body),
+                ),
+            ),
             SettingsPage::AiTools => content.child(self.agents.clone()),
-            SettingsPage::Privacy => content
-                .child(self.render_privacy(cx))
-                .child(group(cx)
+            SettingsPage::Privacy => content.child(self.render_privacy(cx)).child(
+                group(cx)
                     .child(heading("settings-removal-heading", "Remove BroScribe"))
-                    .child(self.uninstall_button(cx))),
+                    .child(self.uninstall_button(cx)),
+            ),
             SettingsPage::Updates => content.children(self.updates.iter().cloned()),
             SettingsPage::About => content.children(self.render_help(cx)),
         };
-        if self.embedded {
-            return settings_landmark_in(locale)
-                .size_full()
-                .flex()
-                .flex_col()
-                .min_h_0()
-                .bg(cx.theme().background)
-                .children(
-                    self.library_switch_status(cx)
-                        .map(|status| status.flex_none().p(kit::SPACE_4)),
-                )
-                .child(content)
-                .into_any_element();
-        }
-        let pane = (!list_only).then(|| {
-            div()
-                .id("settings-desk")
-                .flex()
-                .flex_col()
-                .h_full()
-                .flex_1()
-                .min_w_0()
-                .bg(cx.theme().background)
-                .when(narrow, |el| {
-                    el.child(
-                        self.render_narrow_back_button(page, cx)
-                            .debug_selector(|| "settings-all-panes".into())
-                            .self_start()
-                            .m(kit::SPACE_2),
-                    )
-                })
-                .child(content)
-        });
-        crate::ui::chrome::framed(
-            Self::settings_frame_title(list_only, page, cx),
-            settings_landmark_in(locale)
-                .size_full()
-                .flex()
-                .flex_col()
-                .children(
-                    self.library_switch_status(cx)
-                        .map(|status| status.flex_none().p(kit::SPACE_4)),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_1()
-                        .min_h_0()
-                        .children(sidebar)
-                        .children(pane),
-                ),
-            window,
-        )
+        settings_landmark_in(locale)
+            .size_full()
+            .flex()
+            .flex_col()
+            .min_h_0()
+            .bg(cx.theme().background)
+            .children(
+                self.library_switch_status(cx)
+                    .map(|status| status.flex_none().p(kit::SPACE_4)),
+            )
+            .child(content)
+            .into_any_element()
     }
 }
 
@@ -2865,16 +2647,7 @@ impl Render for SettingsView {
             });
         }
         if let Some(page) = self.window_page {
-            if narrow_settings(window) {
-                if self.page_list_focus.is_focused(window) && self.narrow_page_cursor.is_none() {
-                    self.narrow_page_cursor = Some(page);
-                    self.refresh_window_title(window, cx);
-                }
-            } else if self.narrow_page_cursor.take().is_some() {
-                self.refresh_window_title(window, cx);
-            }
             if page == SettingsPage::Storage
-                && !self.show_narrow_list(window)
                 && std::mem::take(&mut self.maintenance.reveal_retention_receipt)
             {
                 self.retention_receipt_anchor.scroll_to(window, cx);
@@ -2911,11 +2684,19 @@ impl SettingsView {
             .gap_2()
             .flex_1()
             .p_4()
-            .child(row().child(settings_title()).child(
-                Button::new("open-setup").label("Setup assistant").on_click(
-                    cx.listener(|this, _: &ClickEvent, window, cx| this.open_setup(window, cx)),
-                ),
-            ))
+            .child(
+                row()
+                    .child(title(
+                        "settings-title",
+                        crate::i18n::t_in(
+                            crate::i18n::Locale::EnUs,
+                            crate::i18n::Key::SettingsTitle,
+                        ),
+                    ))
+                    .child(Button::new("open-setup").label("Setup assistant").on_click(
+                        cx.listener(|this, _: &ClickEvent, window, cx| this.open_setup(window, cx)),
+                    )),
+            )
             .children(self.setting_notice("retention", cx))
             .children(self.library_switch_status(cx))
             .child(self.render_general(cx))

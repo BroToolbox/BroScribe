@@ -76,7 +76,7 @@ pub(super) fn sidebar_hosts_inline(mode: SidebarMode, overlay: bool) -> bool {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum SidebarPlace {
+pub(crate) enum SidebarPlace {
     Today,
     Meetings,
     Review,
@@ -198,6 +198,7 @@ pub(super) struct SettingsSidebarProps<'a> {
     pub overlay: bool,
     pub host: HostPlatform,
     pub selected: SettingsPage,
+    pub sidebar_focus: &'a FocusHandle,
     pub sidebar_toggle_focus: &'a FocusHandle,
     pub list_focus: &'a FocusHandle,
     pub list_scroll: &'a ScrollHandle,
@@ -842,7 +843,7 @@ pub(super) fn render_sidebar(
         .child(scroll)
 }
 
-fn settings_sidebar_child_index(page: SettingsPage) -> usize {
+pub(super) fn settings_sidebar_child_index(page: SettingsPage) -> usize {
     let mut child_index = 0usize;
     for (group_index, group) in SettingsPage::GROUPS.iter().enumerate() {
         if group_index > 0 {
@@ -968,6 +969,7 @@ pub(super) fn render_settings_sidebar(
         .debug_selector(|| "settings-sidebar-owner".into())
         .role(Role::ListBox)
         .aria_label(i18n::t_in(locale, Key::SettingsPanesAria))
+        .aria_description(i18n::t_in(locale, Key::SettingsSavingHelp))
         .set_size(SettingsPage::ALL.len())
         .track_focus(&props.list_focus.clone().tab_index(0).tab_stop(true))
         .on_key_down(move |event: &gpui::KeyDownEvent, window, cx| {
@@ -980,8 +982,8 @@ pub(super) fn render_settings_sidebar(
                 .position(|item| *item == selected)
                 .unwrap_or_default();
             let (next, focus_content) = match event.keystroke.key.as_str() {
-                "up" => ((current + pages.len() - 1) % pages.len(), false),
-                "down" => ((current + 1) % pages.len(), false),
+                "up" => (current.saturating_sub(1), false),
+                "down" => ((current + 1).min(pages.len() - 1), false),
                 "home" => (0, false),
                 "end" => (pages.len() - 1, false),
                 "enter" | "space" => (current, true),
@@ -1043,6 +1045,9 @@ pub(super) fn render_settings_sidebar(
         .debug_selector(|| "settings-main-sidebar".into())
         .role(Role::Navigation)
         .aria_label(i18n::t_in(locale, Key::SettingsLandmarkAria))
+        .track_focus(props.sidebar_focus)
+        .tab_index(1)
+        .tab_group()
         .flex()
         .flex_col()
         .flex_1()
