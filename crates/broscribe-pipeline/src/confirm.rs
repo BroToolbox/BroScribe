@@ -14,7 +14,7 @@ use broscribe_models::SpeakerEmbedder;
 use broscribe_platform::DecoderChain;
 use serde::Serialize;
 
-use crate::analyze::{MIN_CLEAN_S, embed_ranges, stored_clean_turns};
+use crate::analyze::{MIN_CLEAN_S, embed_ranges, segment_runs, speaker_ranges};
 use crate::audio::{TARGET_RATE, TrackSource, decode_16k, slice_s};
 use crate::ranges::Range;
 
@@ -339,6 +339,25 @@ pub fn confirmation_samples(
     confirmation_samples_in(lib, decoders, embedder, &meeting, speaker, None, &[])
 }
 
+fn confirmation_turns(
+    meeting: &Meeting,
+    speaker: SpeakerId,
+    person: Option<&PersonId>,
+    excluded: &[Range],
+) -> Vec<Range> {
+    let mut turns = speaker_ranges(&segment_runs(meeting), speaker);
+    if !excluded.is_empty() {
+        turns = crate::ranges::subtract(&turns, excluded);
+    }
+    if let Some(person) = person {
+        let evidence = broscribe_core::ops::UserSpeakerEvidence::of(meeting);
+        turns.retain(|&(a, b)| evidence.allows_sample(speaker, person, a, b));
+    }
+    // Subtraction can split a turn. Ineligible fragments must not
+    // displace shorter clean speech from the extraction budget.
+    crate::ranges::longest(turns, MIN_CLEAN_S, crate::analyze::MAX_CLEAN_TURNS)
+}
+
 pub(crate) fn confirmation_samples_in(
     lib: &Library,
     decoders: &DecoderChain,
@@ -355,18 +374,7 @@ pub(crate) fn confirmation_samples_in(
         )));
     }
     let speaker = broscribe_core::ops::effective_speaker(meeting, speaker);
-    let mut turns = stored_clean_turns(meeting, speaker);
-    if !excluded.is_empty() {
-        turns = crate::ranges::longest(
-            crate::ranges::subtract(&turns, excluded),
-            MIN_CLEAN_S,
-            crate::analyze::MAX_CLEAN_TURNS,
-        );
-    }
-    if let Some(person) = person {
-        let evidence = broscribe_core::ops::UserSpeakerEvidence::of(meeting);
-        turns.retain(|&(a, b)| evidence.allows_sample(speaker, person, a, b));
-    }
+    let turns = confirmation_turns(meeting, speaker, person, excluded);
     if turns.is_empty() {
         return Ok(Vec::new());
     }
@@ -458,6 +466,54 @@ mod tests {
     use crate::import::{ImportOptions, import_file};
     use crate::testutil::{Fixture, models};
     use broscribe_core::schema::RecordingState;
+
+    #[test]
+    fn confirmation_turns_apply_the_budget_only_to_eligible_fragments() {
+        use broscribe_core::schema::{self, Segment, UtterancePerson};
+        let mut m = Meeting::new(
+            MeetingId::parse("m-000011").unwrap(),
+            schema::Source::Recording,
+            schema::now(),
+        );
+        let speaker = SpeakerId::new(1).unwrap();
+        let other = PersonId::parse("p-00000b").unwrap();
+        for i in 0..crate::analyze::MAX_CLEAN_TURNS {
+            let start = i as f64 * 10.;
+            let corrected = i + 1 < crate::analyze::MAX_CLEAN_TURNS;
+            let end = start + if corrected { 7. } else { 2. };
+            let text = format!("Synthetic {i}");
+            if corrected {
+                m.utterance_people.push(UtterancePerson {
+                    track: "t0".into(),
+                    start,
+                    end,
+                    text_sha256: schema::sha256_hex(text.as_bytes()),
+                    person_id: other.clone(),
+                    at: schema::now(),
+                    live_decision: None,
+                });
+            }
+            for (voice, a, b) in [(Some(speaker), start, end), (None, end, end + 1.)] {
+                m.segments.push(Segment {
+                    id: m.segments.len() as u32,
+                    track: "t0".into(),
+                    speaker: voice,
+                    start: a,
+                    end: b,
+                    text: text.clone(),
+                    original_text: None,
+                    words: Vec::new(),
+                    speech_overlap: Vec::new(),
+                });
+            }
+        }
+        let person = PersonId::parse("p-00000a").unwrap();
+        let last = (crate::analyze::MAX_CLEAN_TURNS - 1) as f64 * 10.;
+        assert_eq!(
+            confirmation_turns(&m, speaker, Some(&person), &[(3., 4.)]),
+            [(last, last + 2.)]
+        );
+    }
 
     #[test]
     fn confirmation_turns_round_after_applying_track_offset() {

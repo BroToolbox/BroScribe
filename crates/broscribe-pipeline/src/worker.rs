@@ -2270,12 +2270,35 @@ fn commit_speaker_centroids(
         }
     }
     let updated = updates.len();
+    // A previous attempt may already have saved the centroid. Its missing
+    // promotion proof still needs review after index/dispatch recovery.
+    let mut missing_live_proof = false;
+    for (&id, (pid, fence)) in &inp.reconfirm_speakers {
+        if !inp.reconfirm_live_promotions.contains_key(&id)
+            && inp.speakers.contains(&id)
+            && meeting.speaker(id).is_some_and(|sp| {
+                sp.live_promotion.is_some()
+                    && sp.assignment == Assignment::Confirmed
+                    && sp.named_person() == Some(pid)
+                    && (sp.centroid.is_some() || updates.iter().any(|&(s, _)| s == id))
+            })
+            && publication.matches_speech(&meeting, id)?
+            && !centroid_speaker_forgotten(publication, &lib, inp, &meeting, id)?
+            && broscribe_core::live_identity::forget_fence(&lib, pid.as_str())? == *fence
+        {
+            missing_live_proof = true;
+            break;
+        }
+    }
     if updated == 0 {
         // A previous attempt can publish the centroid but fail its upsert.
         if Index::pending_review_meetings(tx.root())?.contains(&meeting.id) {
             Index::repair_meeting(tx, &meeting, &tx.meeting_dir(&meeting.id)?)?;
         }
         broscribe_core::queue::dispatch_confirmations(tx, &mut meeting)?;
+        if missing_live_proof {
+            return Err(missing_promotion());
+        }
         // A pre-upgrade request cannot prove which turns it was given
         // after any transcript change. Repeating it cannot recover that
         // proof. Leave a visible failure only if work is still needed.
@@ -2308,7 +2331,6 @@ fn commit_speaker_centroids(
     if let Some(approval) = &publication.search_confirmation {
         tx.bind_learning_search(approval);
     }
-    let mut missing_live_proof = false;
     // Publish the clean centroid and its deferred confirmation together.
     if !inp.reconfirm_speakers.is_empty() {
         for &(sp_id, _) in &updates {
@@ -2340,7 +2362,6 @@ fn commit_speaker_centroids(
                 payload["live_promotion_at"] = serde_json::json!(promo_at);
                 payload["live_speaker_namespace"] = serde_json::json!(meeting.speaker_namespace);
             } else if sp.live_promotion.is_some() {
-                missing_live_proof = true;
                 continue;
             }
             let key = format!("{}/reconfirm/{parent}/{sp_id}", meeting.id);
@@ -7346,6 +7367,23 @@ mod follow_up_tests {
         assert!(meeting.speaker(speaker).unwrap().centroid.is_some());
         assert!(meeting.pending_confirmations.is_empty());
         assert_eq!(queue.list(CONFIRM_KIND).unwrap().len(), 1);
+        // Replay the same input after publication, as on a retry following
+        // failed indexing. No centroid needs extraction this time.
+        let retry = fx
+            .lib
+            .write(|tx| {
+                queue.enqueue(
+                    tx,
+                    CONFIRM_KIND,
+                    &format!("{id}/centroids/retry"),
+                    job.input,
+                )
+            })
+            .unwrap();
+        run_job(&fx, &retry);
+        let retry = queue.get(&retry).unwrap();
+        assert_eq!(retry.state, JobState::Failed);
+        assert!(!retry.claimable_state());
         assert_eq!(fx.lib.load_voiceprints(&person).unwrap(), before);
     }
 

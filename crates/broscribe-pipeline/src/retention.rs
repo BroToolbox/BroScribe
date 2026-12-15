@@ -766,7 +766,8 @@ fn apply_with(
                         return Ok(());
                     }
                     report.checked += 1;
-                    if !opts.dry_run && !meeting.pending_confirmations.is_empty() {
+                    let dispatch = !opts.dry_run && !meeting.pending_confirmations.is_empty();
+                    if dispatch {
                         meeting = writer.write(|tx| {
                             let mut latest = tx.load_meeting(&meeting.id)?;
                             if source.accepts(&latest)? {
@@ -777,16 +778,19 @@ fn apply_with(
                         if !source.accepts(&meeting)? {
                             return Ok(());
                         }
-                        // Dispatch may clear an already completed request. A
-                        // confirmed pass never gains new deletion targets.
-                        if matches!(source, PolicySource::Confirmed { .. })
-                            && !source.expects(&Target::Recording(meeting.id.clone()))
-                            && meeting.pending_confirmations.is_empty()
-                        {
-                            return Ok(());
-                        }
                     }
-                    Decision::Plan(Box::new(planner.plan_meeting(config, dir, *meeting, true)))
+                    // Dispatch can either transfer the hold to a queued job or
+                    // clear stale work. Report the former without expanding the
+                    // set of recordings approved for deletion in the latter.
+                    let unapproved = dispatch
+                        && matches!(source, PolicySource::Confirmed { .. })
+                        && !source.expects(&Target::Recording(meeting.id.clone()))
+                        && meeting.pending_confirmations.is_empty();
+                    let plan = planner.plan_meeting(config, dir, *meeting, true);
+                    if unapproved && !matches!(plan.action, Action::KeptForLiveJobs { .. }) {
+                        return Ok(());
+                    }
+                    Decision::Plan(Box::new(plan))
                 }
                 Candidate::Blocked(removal) => {
                     if !strict
@@ -1800,7 +1804,13 @@ impl Planner<'_> {
                 .into_iter()
                 .flat_map(Vec::into_iter)
                 .filter(|j| match self.purpose {
-                    PlanPurpose::StorageRule => is_live(j, queue, self.probe, now),
+                    PlanPurpose::StorageRule => {
+                        // A released lease during retry backoff still needs the audio.
+                        is_live(j, queue, self.probe, now)
+                            || (j.kind == broscribe_core::queue::CONFIRM_KIND
+                                && j.state == JobState::Failed
+                                && j.claimable_state())
+                    }
                     PlanPurpose::DeletePreview
                     | PlanPurpose::DeleteRequest
                     | PlanPurpose::DeleteRetry => {
@@ -2889,6 +2899,54 @@ mod tests {
         assert!(second_audio.is_file());
         assert_eq!(report.deleted.len(), 1);
         assert_eq!(report.deleted[0].meeting_id, first);
+    }
+
+    #[test]
+    fn confirmed_dispatch_counts_the_hold_through_retry_backoff_only() {
+        use broscribe_core::{
+            publication::TranscriptRevision,
+            queue::{CONFIRM_KIND, ConfirmationRequest},
+        };
+        let mut fx = Fixture::new();
+        let id = import(&fx, "held.wav", 0, Handling::Copy, None);
+        let data = fx.input.join("data");
+        fx.config.retention = Retention::DeleteImmediately {
+            wait_until_named: false,
+        };
+        fx.config.save(&data).unwrap();
+        let bytes = fx
+            .lib
+            .write(|tx| {
+                let mut meeting = tx.load_meeting(&id)?;
+                meeting.pending_confirmations.push(ConfirmationRequest::new(
+                    tx,
+                    format!("{id}/centroids/deferred"),
+                    serde_json::json!({"meeting_id": id}),
+                    TranscriptRevision::capture(&meeting)?,
+                ));
+                tx.save_meeting(&meeting)?;
+                Ok(meeting.recording.unwrap().bytes)
+            })
+            .unwrap();
+        let opts = RetentionOptions::default();
+        let preview = confirmation(&fx.lib, &fx.config, &fx.probe, &opts).unwrap();
+        let (_, report) =
+            apply_confirmed(&fx.lib, &data, None, &preview.token, &fx.probe, &opts).unwrap();
+        assert_eq!(
+            (report.kept_for_live_jobs, report.kept_for_live_jobs_bytes),
+            (1, bytes)
+        );
+        let queue = Queue::open(fx.lib.root()).unwrap();
+        let job = queue.list(CONFIRM_KIND).unwrap().pop().unwrap().id;
+        let lease = queue.claim(&fx.lib, &job, &fx.probe).unwrap().unwrap();
+        lease.fail(&fx.lib, "temporary").unwrap();
+        lease.release(&fx.lib).unwrap();
+        assert_eq!(run(&fx, None, false).kept_for_live_jobs, 1);
+        assert!(audio(&fx, &id).is_file());
+        let lease = queue.claim(&fx.lib, &job, &fx.probe).unwrap().unwrap();
+        lease.fail_terminal(&fx.lib, "needs review").unwrap();
+        lease.release(&fx.lib).unwrap();
+        assert_eq!(run(&fx, None, false).deleted.len(), 1);
     }
 
     #[test]
@@ -4154,7 +4212,7 @@ mod tests {
 
     /// Part 7 probe: every job kind that names the meeting, in every holder
     /// state. A job that may still read the recording (queued, running,
-    /// or finished under a lease a live process holds) keeps it in preview,
+    /// awaiting a confirmation retry, or still leased) keeps it in preview,
     /// explanation and deletion. Enrichment only counts while it has a
     /// live holder, and transcript-only jobs never count.
     #[test]
@@ -4202,7 +4260,14 @@ mod tests {
         ];
         for (kind, key, input) in kinds {
             let reads_audio = !matches!(kind, ENRICH_KIND | TEMPLATE_KIND | VECTORS_KIND);
-            for holder in ["queued", "running", "done_held", "done", "failed"] {
+            for holder in [
+                "queued",
+                "running",
+                "done_held",
+                "done",
+                "failed",
+                "terminal",
+            ] {
                 let job = fx
                     .lib
                     .write(|tx| {
@@ -4222,16 +4287,18 @@ mod tests {
                         .commit(&fx.lib, JobState::Done, |_, _| Ok(()))
                         .unwrap(),
                     ("failed", Some(lease)) => lease.fail(&fx.lib, "synthetic").unwrap(),
+                    ("terminal", Some(lease)) => lease.fail_terminal(&fx.lib, "synthetic").unwrap(),
                     _ => {}
                 }
                 let lease = match (holder, lease) {
-                    ("done" | "failed", Some(lease)) => {
+                    ("done" | "failed" | "terminal", Some(lease)) => {
                         lease.release(&fx.lib).unwrap();
                         None
                     }
                     (_, lease) => lease,
                 };
                 let live = (reads_audio && matches!(holder, "queued" | "running" | "done_held"))
+                    || (kind == CONFIRM_KIND && holder == "failed")
                     || (kind == ENRICH_KIND && matches!(holder, "running" | "done_held"));
                 let case = format!("{kind} {holder}");
                 let preview = run(&fx, None, true);
