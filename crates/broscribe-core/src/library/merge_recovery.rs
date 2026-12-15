@@ -6,6 +6,31 @@ use serde::{Deserialize, Serialize};
 
 const PENDING: &str = ".pending-line-merge.json";
 
+impl Library {
+    /// Keep a supported rollback from handing a half-published merge to a
+    /// binary that cannot interpret its receipt. Protected locations include
+    /// caches and dormant profiles, so don't create a library or open an index.
+    pub fn guard_rollback(root: &Path) -> Result<Option<LockGuard>> {
+        let marker = root.join(paths::INDEX_DIR);
+        let guard = if marker.try_exists().map_err(|e| Error::io_at(&marker, e))? {
+            Some(LibraryLock::acquire(root, Duration::ZERO)?)
+        } else {
+            None
+        };
+        let path = root.join(PENDING);
+        if path.try_exists().map_err(|e| Error::io_at(&path, e))? {
+            return Err(Error::Service {
+                code: "transcript_merge_pending",
+                message: format!(
+                    "Before restoring the previous version, finish transcript merge recovery in {} with the current version. The next library write retries recovery.",
+                    root.display()
+                ),
+            });
+        }
+        Ok(guard)
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 pub(super) struct Pending {
     meeting: MeetingId,
@@ -53,7 +78,7 @@ impl WriteTx<'_> {
             && !pending.writes.is_empty()
         {
             if let Err(operation) = &result {
-                if let Err(rollback) = recover(self) {
+                if let Err(rollback) = recover(self, None) {
                     return Err(Error::Service {
                         code: operation.code(),
                         message: format!(
@@ -109,7 +134,19 @@ fn remove_receipt(tx: &WriteTx<'_>) -> Result<()> {
     fsutil::sync_dir(tx.root())
 }
 
-pub(super) fn recover(tx: &WriteTx<'_>) -> Result<()> {
+impl WriteTx<'_> {
+    /// A proven deletion may deliberately leave unrelated files in the
+    /// folder. Retire only that meeting's receipt after cleanup commits.
+    pub(crate) fn finish_deleted_merge(&self, id: &MeetingId) -> Result<()> {
+        match fsutil::read_json::<Pending>(&self.root().join(PENDING)) {
+            Ok(pending) if pending.meeting == *id => remove_receipt(self),
+            Ok(_) | Err(Error::NotFound(_)) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+pub(super) fn recover(tx: &WriteTx<'_>, cleanup: Option<&MeetingId>) -> Result<()> {
     let pending: Pending = match fsutil::read_json(&tx.root().join(PENDING)) {
         Err(Error::NotFound(_)) => return Ok(()),
         result => result?,
@@ -120,6 +157,8 @@ pub(super) fn recover(tx: &WriteTx<'_>) -> Result<()> {
         Err(Error::NotFound(_)) if tx.lib.meeting_folder_absent(&pending.meeting)? => {
             return remove_receipt(tx);
         }
+        // Keep the receipt through preview, cancellation and pending cleanup.
+        Err(Error::NotFound(_)) if cleanup == Some(&pending.meeting) => return Ok(()),
         result => result?,
     };
     if current == pending.original {

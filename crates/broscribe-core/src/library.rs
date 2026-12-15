@@ -463,18 +463,31 @@ impl Library {
         f: impl FnOnce(&mut WriteTx<'_>, A) -> Result<T>,
     ) -> Result<T> {
         let guard = LibraryLock::acquire(&self.root, self.lock_wait)?;
-        self.write_locked(guard, check, f)
+        self.write_locked(guard, None, check, f)
     }
 
     /// Take a batch turn without passing ordinary writers queued at .lock.
     pub fn write_batch_turn<T>(&self, f: impl FnOnce(&mut WriteTx<'_>) -> Result<T>) -> Result<T> {
         let guard = LibraryLock::acquire_batch_turn(&self.root, self.lock_wait)?;
-        self.write_locked(guard, || Ok(()), |tx, ()| f(tx))
+        self.write_locked(guard, None, || Ok(()), |tx, ()| f(tx))
+    }
+
+    /// Only the deletion planner and executor for this exact meeting can
+    /// proceed when its missing meeting.json prevents merge recovery.
+    pub(crate) fn write_for_meeting_cleanup<T>(
+        &self,
+        id: &MeetingId,
+        check: impl FnOnce() -> Result<()>,
+        f: impl FnOnce(&mut WriteTx<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let guard = LibraryLock::acquire(&self.root, self.lock_wait)?;
+        self.write_locked(guard, Some(id), check, |tx, ()| f(tx))
     }
 
     fn write_locked<A, T>(
         &self,
         guard: LockGuard,
+        cleanup: Option<&MeetingId>,
         check: impl FnOnce() -> Result<A>,
         f: impl FnOnce(&mut WriteTx<'_>, A) -> Result<T>,
     ) -> Result<T> {
@@ -492,7 +505,7 @@ impl Library {
             review_edit: None,
             learning_search_confirmation: None,
         };
-        merge_recovery::recover(&tx)?;
+        merge_recovery::recover(&tx, cleanup)?;
         if let Err(error) = crate::ledger::migrate_library(&tx) {
             tracing::warn!(
                 code = error.code(),
@@ -2487,7 +2500,33 @@ mod tests {
         let receipt = lib.root().join(".pending-line-merge.json");
         assert!(lib.write(|_| Ok(())).is_err());
         assert!(receipt.is_file());
-        fs::remove_dir_all(dir).unwrap();
+        let opts = crate::lifecycle::DeleteOptions {
+            journal_root: tmp.path().join("journal"),
+            cache_dir: None,
+        };
+        let other = MeetingId::parse("m-000011").unwrap();
+        assert!(crate::lifecycle::delete_meeting(&lib, &Probe(1), &opts, &other).is_err());
+        let plan = crate::lifecycle::recheck_delete_preview(
+            &lib,
+            &Probe(1),
+            &opts,
+            &meeting.id,
+            || Ok(()),
+        )
+        .unwrap();
+        assert!(receipt.is_file());
+        assert!(dir.is_dir());
+        assert!(lib.write(|_| Ok(())).is_err());
+        let deleted = crate::lifecycle::confirm_delete_meeting(
+            &lib,
+            &Probe(1),
+            &opts,
+            &meeting.id,
+            plan.preview_confirmation.as_deref().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(deleted.state, crate::lifecycle::DeleteState::Deleted);
+        assert!(!receipt.exists());
         lib.write(|tx| tx.save_person(&person)).unwrap();
         assert!(!receipt.exists());
         assert!(
