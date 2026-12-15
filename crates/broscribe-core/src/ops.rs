@@ -1573,6 +1573,24 @@ pub fn name_speaker(
         prints.push(sample);
     }
 
+    // Reconfirming an unchanged name after Forget is a new decision even
+    // when the worker will supply the first sample. Undo must invalidate
+    // that request without having to change the displayed name.
+    let renewed = speaker.assignment == Assignment::Confirmed
+        && speaker.named_person() == Some(&pid)
+        && (!prints.is_empty()
+            || (meeting
+                .recording
+                .as_ref()
+                .is_some_and(|r| r.state == RecordingState::Available)
+                && transcript_edits::has_eligible_turn(&meeting, speaker_id)))
+        && speaker_voice_is_forgotten(&lib, &meeting, speaker, embedder_model)?;
+    if renewed {
+        meeting
+            .speaker_forget_revisions
+            .insert(speaker_id, format!("{:032x}", rand::random::<u128>()));
+    }
+
     let s = meeting
         .speaker_mut(speaker_id)
         .ok_or_else(|| speaker_not_found(meeting_id, speaker_id))?;
@@ -1694,6 +1712,7 @@ pub fn name_speaker(
     index.upsert_meeting(tx, &meeting)?;
     let changed = created
         || review_cleared
+        || renewed
         || voiceprints_changed
         || meeting.speakers != before_speakers
         || !regroup.separated.is_empty();

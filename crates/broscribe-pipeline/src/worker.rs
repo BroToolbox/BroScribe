@@ -7432,18 +7432,17 @@ mod follow_up_tests {
         .unwrap()
     }
 
-    #[test]
-    fn profile_merge_preserves_a_legacy_speaker_forget_until_explicit_renewal() {
+    fn forgotten_profiles(legacy: bool) -> (Fixture, MeetingId, PersonId, PersonId) {
         use broscribe_core::ops;
         let (fx, id, source) = three_turns_with_confirmed_first();
-        let first = SpeakerId::new(1).unwrap();
-        let model = &fx.config.profile.speaker_embedding;
         let keep = ops::with_index(&fx.lib, |tx, idx| {
             ops::forget_voice(tx, idx, source.as_str())?;
-            // Older libraries stored the decision only on the source profile.
-            let mut meeting = tx.load_meeting(&id)?;
-            meeting.speaker_forget_revisions.clear();
-            tx.save_meeting(&meeting)?;
+            if legacy {
+                // Older libraries stored the decision only on the source profile.
+                let mut meeting = tx.load_meeting(&id)?;
+                meeting.speaker_forget_revisions.clear();
+                tx.save_meeting(&meeting)?;
+            }
             ops::add_person(
                 tx,
                 idx,
@@ -7456,6 +7455,136 @@ mod follow_up_tests {
         })
         .unwrap()
         .id;
+        (fx, id, source, keep)
+    }
+
+    #[test]
+    fn undo_profile_merge_cannot_leave_later_confirmation_on_the_survivor() {
+        use broscribe_core::ops;
+        let (fx, id, source) = three_turns_with_confirmed_first();
+        let model = &fx.config.profile.speaker_embedding;
+        let speaker = SpeakerId::new(2).unwrap();
+        let keep = ops::with_index(&fx.lib, |tx, idx| {
+            ops::name_speaker(tx, idx, &id, speaker, source.as_str(), vec![], model)?;
+            ops::name_speaker(
+                tx,
+                idx,
+                &id,
+                SpeakerId::new(3).unwrap(),
+                "Synthetic Bo",
+                vec![],
+                model,
+            )
+        })
+        .unwrap()
+        .person_id;
+        let mut merge = merge_profiles(&fx, &keep, &source);
+        let samples = confirmation_samples(
+            &fx.lib,
+            &fx.chain,
+            crate::testutil::models().embedder.as_ref(),
+            &id,
+            speaker,
+        )
+        .unwrap();
+        ops::with_index(&fx.lib, |tx, idx| {
+            ops::name_speaker(tx, idx, &id, speaker, keep.as_str(), samples, model)
+        })
+        .unwrap();
+        let before = fx.lib.load_voiceprints(&keep).unwrap();
+        assert!(
+            before
+                .embeddings
+                .iter()
+                .any(|vp| vp.source.speaker_id == Some(speaker))
+        );
+        assert_eq!(
+            merge.replay(&fx.lib, false).unwrap_err().code(),
+            "identity_edit_changed"
+        );
+        assert_eq!(fx.lib.load_voiceprints(&keep).unwrap(), before);
+    }
+
+    #[test]
+    fn undo_same_name_renewal_before_and_after_learning() {
+        use broscribe_core::ops;
+        for completed in [false, true] {
+            let (fx, id, source, keep) = forgotten_profiles(false);
+            let first = SpeakerId::new(1).unwrap();
+            let model = &fx.config.profile.speaker_embedding;
+            let mut merge = merge_profiles(&fx, &keep, &source);
+            let mut renewal = ops::with_index(&fx.lib, |tx, idx| {
+                ops::record_review_edit(tx, idx, model, |tx, idx| {
+                    ops::name_speaker(tx, idx, &id, first, keep.as_str(), vec![], model)?;
+                    let input = ConfirmInput {
+                        meeting_id: id.clone(),
+                        speaker_id: first,
+                        person_id: keep.clone(),
+                        model: model.clone(),
+                    };
+                    let revision = TranscriptRevision::capture(&tx.load_meeting(&id)?)?;
+                    Queue::open(tx.root())?.enqueue_confirmation(
+                        tx,
+                        &input.key(),
+                        input.to_json(),
+                        &revision,
+                    )
+                })
+            })
+            .unwrap()
+            .1
+            .expect("a new learning decision needs its own Undo");
+            let run = || {
+                let _ = super::tests::run(&fx, &fx._tmp.path().join("cache"));
+            };
+            let learned = || {
+                !fx.lib
+                    .load_voiceprints(&keep)
+                    .unwrap()
+                    .embeddings
+                    .is_empty()
+            };
+            if completed {
+                run();
+            }
+            assert_eq!(learned(), completed);
+            // Another session cannot move this speech out from under the renewal.
+            assert_eq!(
+                merge.clone().replay(&fx.lib, false).unwrap_err().code(),
+                "identity_edit_changed"
+            );
+            renewal.replay(&fx.lib, false).unwrap();
+            run();
+            assert!(!learned());
+            let m = fx.lib.load_meeting(&id).unwrap();
+            let sp = m.speaker(first).unwrap();
+            assert_eq!(sp.named_person(), Some(&keep));
+            assert!(ops::speaker_voice_is_forgotten(&fx.lib, &m, sp, model).unwrap());
+            merge.replay(&fx.lib, false).unwrap();
+            assert_eq!(
+                fx.lib
+                    .load_meeting(&id)
+                    .unwrap()
+                    .speaker(first)
+                    .unwrap()
+                    .named_person(),
+                Some(&source)
+            );
+            merge.replay(&fx.lib, true).unwrap();
+            renewal.replay(&fx.lib, true).unwrap();
+            run();
+            assert!(learned());
+            renewal.replay(&fx.lib, false).unwrap();
+            assert!(!learned());
+        }
+    }
+
+    #[test]
+    fn profile_merge_preserves_a_legacy_speaker_forget_until_explicit_renewal() {
+        use broscribe_core::ops;
+        let (fx, id, source, keep) = forgotten_profiles(true);
+        let first = SpeakerId::new(1).unwrap();
+        let model = &fx.config.profile.speaker_embedding;
         let mut merge = merge_profiles(&fx, &keep, &source);
         let forgotten = || {
             let m = fx.lib.load_meeting(&id).unwrap();

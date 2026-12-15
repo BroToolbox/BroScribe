@@ -447,9 +447,15 @@ impl MeetingChange {
         for old in before.speakers {
             match after_speakers.remove(&old.id) {
                 Some(new) => {
-                    if let Some(c) = Change::between(speaker_identity(&old), speaker_identity(&new))
+                    let identity = Change {
+                        before: speaker_identity(&old),
+                        after: speaker_identity(&new),
+                    };
+                    if identity.before != identity.after
+                        || before.speaker_forget_revisions.get(&old.id)
+                            != after.speaker_forget_revisions.get(&old.id)
                     {
-                        speakers.push(c);
+                        speakers.push(identity);
                     }
                     let clean_changed =
                         if let Some(c) = Change::between(old.clean_speech, new.clean_speech) {
@@ -1982,9 +1988,9 @@ impl ReviewEdit {
                 ],
             )?;
             originals.insert(id.clone(), meeting.clone());
-            // A profile merge can move a legacy forget from the source
-            // person's tombstone to a speaker. Undo restores that person.
-            if self.merge.is_some() {
+            // Replay only the affected decisions, including an explicit
+            // renewal of the same name or a legacy forget moved by a merge.
+            if expected != restored {
                 for id in change.speakers.iter().map(|s| s.before.id) {
                     if let Some(revision) = restored.get(&id) {
                         meeting
@@ -2159,11 +2165,14 @@ impl ReviewEdit {
                         let Some(person) = sp_change.after.named_person() else {
                             continue;
                         };
-                        // Manual confirmation of a recording-time name starts a
-                        // new sampling job even when it names the same person.
+                        // Renewals and manual confirmations of recording-time
+                        // names can teach a voice without changing the name.
+                        let revisions = &change.speaker_forget_revisions;
+                        let speaker = &sp_change.after.id;
                         let newly_confirmed = sp_change.after.assignment == Assignment::Confirmed
                             && (sp_change.before.assignment != Assignment::Confirmed
                                 || sp_change.before.person_id != sp_change.after.person_id
+                                || revisions.before.get(speaker) != revisions.after.get(speaker)
                                 || (sp_change.before.live_promotion.is_some()
                                     && sp_change.after.live_promotion.is_none()));
                         let segment_confirmed = is_split
@@ -2331,6 +2340,29 @@ impl ReviewEdit {
         for (id, change) in &mut people {
             let mut profile =
                 ProfileState::load_for_replay(&lib, id, !change.kept_checks.is_empty())?;
+            // Undo cannot move a name back to the source while leaving
+            // independently learned speech on the surviving profile.
+            if !redo && self.merge.as_ref().is_some_and(|merge| &merge.keep == id) {
+                for print in &profile.prints.embeddings {
+                    if change.known_prints.contains_key(&print.id)
+                        || !requires_current_attribution(print)
+                    {
+                        continue;
+                    }
+                    let Some(mid) = &print.source.meeting_id else {
+                        continue;
+                    };
+                    let supports = |m: &Meeting| {
+                        change.allows_sample(m, &UserSpeakerEvidence::of(m), print, id)
+                    };
+                    if let Some(restored) = meetings.get(mid)
+                        && !supports(restored)
+                        && supports(&originals[mid])
+                    {
+                        return Err(changed());
+                    }
+                }
+            }
             if !redo && !self.retrying {
                 // Redo must also restore samples the confirmation worker added after the edit.
                 change.print_order.after = profile.print_order();
