@@ -111,6 +111,9 @@ pub const ENRICH_KIND: &str = "enrich";
 /// Queue kind of meeting-template jobs; the key is
 /// [`template_job_key`]`(meeting, template)`.
 pub const TEMPLATE_KIND: &str = "template";
+/// Queue kind of read-only transcript translation jobs; the key is
+/// [`translate_job_key`]`(meeting, lang)` with `lang` a normalized BCP-47 tag.
+pub const TRANSLATE_KIND: &str = "translate";
 /// Queue kind of the confirmation-samples job (the pipeline's worker runs
 /// it): it publishes a person's voiceprints and index row, never
 /// `meeting.json`.
@@ -148,7 +151,8 @@ pub const REVOKED: &str = "cancelled: its meeting or recording was deleted or di
 pub const GENERATION_CANCELLED: &str = "generation cancelled by the user";
 
 fn generation_run(kind: &str) -> Option<String> {
-    matches!(kind, ENRICH_KIND | TEMPLATE_KIND).then(|| format!("{:032x}", rand::random::<u128>()))
+    matches!(kind, ENRICH_KIND | TEMPLATE_KIND | TRANSLATE_KIND)
+        .then(|| format!("{:032x}", rand::random::<u128>()))
 }
 
 /// Lease token a revoked job keeps: matches no holder.
@@ -158,6 +162,13 @@ pub(crate) const REVOKED_TOKEN: &str = "revoked";
 /// reservation per meeting and template.
 pub fn template_job_key(meeting: &MeetingId, template_id: &str) -> String {
     format!("{meeting}/{template_id}")
+}
+
+/// The key of the translation job of `(meeting, lang)`: one reservation per
+/// meeting and normalized BCP-47 target language
+/// ([`crate::translation::normalize_lang`]).
+pub fn translate_job_key(meeting: &MeetingId, lang: &str) -> String {
+    format!("{meeting}/{lang}")
 }
 
 /// What a job does, for people: "Generating summary", "Running <template
@@ -177,6 +188,10 @@ pub fn kind_label(kind: &str, input: &serde_json::Value) -> String {
             text("template_name")
                 .or_else(|| text("template_id"))
                 .unwrap_or("template")
+        ),
+        TRANSLATE_KIND => format!(
+            "Translating to {}",
+            text("lang").unwrap_or("another language")
         ),
         IMPORT_KIND => "Importing and transcribing a recording".to_owned(),
         MANIFEST_KIND => "Importing meetings".to_owned(),
@@ -408,7 +423,29 @@ pub struct Job {
 
 impl Job {
     pub(crate) fn uses_transcript_only(&self) -> bool {
-        matches!(self.kind.as_str(), TEMPLATE_KIND | VECTORS_KIND)
+        matches!(
+            self.kind.as_str(),
+            TEMPLATE_KIND | TRANSLATE_KIND | VECTORS_KIND
+        )
+    }
+
+    /// Whether this exact generation wrote its result to the canonical meeting.
+    pub fn generation_published(&self, meeting: &crate::schema::Meeting) -> bool {
+        self.generation_run
+            .as_ref()
+            .is_some_and(|run| meeting.published_generation_runs.get(self.id.as_str()) == Some(run))
+    }
+
+    /// Reject a replaced generation even when its queue ID was reused.
+    pub fn require_generation_run(&self, expected: &str) -> Result<()> {
+        if self.generation_run.as_deref() == Some(expected) {
+            Ok(())
+        } else {
+            Err(Error::Service {
+                code: "generation_changed",
+                message: "This generation has changed. Reload and try again.".into(),
+            })
+        }
     }
 
     /// The journal named by a record job whose key and input agree.
@@ -1069,8 +1106,9 @@ impl Queue {
     /// lease not renewed within [`Self::stale_after`]) restarts with this
     /// input and zero attempts; a `queued` or live `running` one is
     /// `library_busy`; without one a job is created. Enrichment
-    /// ([`ENRICH_KIND`], keyed by meeting) and templates ([`TEMPLATE_KIND`],
-    /// [`template_job_key`]) reserve their work this way, interactive and
+    /// ([`ENRICH_KIND`], keyed by meeting), templates ([`TEMPLATE_KIND`],
+    /// [`template_job_key`]) and translations ([`TRANSLATE_KIND`],
+    /// [`translate_job_key`]) reserve their work this way, interactive and
     /// queued runs alike.
     pub fn restart_finished(
         &self,
@@ -1078,6 +1116,30 @@ impl Queue {
         kind: &str,
         key: &str,
         input: serde_json::Value,
+    ) -> Result<JobId> {
+        self.restart_finished_after(tx, kind, key, input, |_| Ok(()))
+    }
+
+    /// Reserves reprocessing only after fencing the meeting's unfinished
+    /// translations. Admission, cancellation and enqueue share the queue lock.
+    pub fn reserve_reprocess(
+        &self,
+        tx: &mut WriteTx<'_>,
+        meeting: &MeetingId,
+        input: serde_json::Value,
+    ) -> Result<JobId> {
+        self.restart_finished_after(tx, REPROCESS_KIND, meeting.as_str(), input, |tx| {
+            self.cancel_meeting_translations_locked(tx, meeting)
+        })
+    }
+
+    fn restart_finished_after(
+        &self,
+        tx: &mut WriteTx<'_>,
+        kind: &str,
+        key: &str,
+        input: serde_json::Value,
+        before_restart: impl FnOnce(&mut WriteTx<'_>) -> Result<()>,
     ) -> Result<JobId> {
         reject_generic_vectors(kind)?;
         if kind.is_empty() {
@@ -1092,11 +1154,15 @@ impl Queue {
                 if job.state != JobState::Done || job.lease.is_some() {
                     require_job_profile(tx.library(), &job)?;
                 }
+                before_restart(tx)?;
                 job.profile = tx.library().job_profile().map(str::to_owned);
                 self.restart_job(&mut job, input)?;
                 Ok(id)
             }
-            None => self.create_job(id, kind, key, input, tx.library()),
+            None => {
+                before_restart(tx)?;
+                self.create_job(id, kind, key, input, tx.library())
+            }
         }
     }
 
@@ -1300,6 +1366,10 @@ impl Queue {
         let at = now();
         match self.all_jobs()?.into_iter().find(|job| {
             !ignored.contains(&job.kind.as_str())
+                // A translation only reads the transcript and publishes
+                // against its enqueue-time fingerprint: an edit makes it
+                // fail as stale, so it never blocks one.
+                && job.kind != TRANSLATE_KIND
                 && job.is_active(at, stale_after)
                 && job_refers_to(job, meeting)
         }) {
@@ -1523,7 +1593,11 @@ impl Queue {
                 path.display(),
             )));
         }
-        if job.generation_run.is_none() && matches!(job.kind.as_str(), ENRICH_KIND | TEMPLATE_KIND)
+        if job.generation_run.is_none()
+            && matches!(
+                job.kind.as_str(),
+                ENRICH_KIND | TEMPLATE_KIND | TRANSLATE_KIND
+            )
         {
             // Jobs queued by previous versions have a stable creation time.
             // Every new request from this version replaces it with a token.
@@ -1563,7 +1637,18 @@ impl Queue {
         id: &JobId,
         probe: &dyn ProcessProbe,
     ) -> Result<Option<LeaseHandle>> {
-        self.claim_when_free(lib, id, probe, false)
+        self.claim_when_free(lib, id, probe, false, None)
+    }
+
+    /// Claims the reserved generation, refusing a replacement under the same ID.
+    pub fn claim_generation(
+        &self,
+        lib: &Library,
+        id: &JobId,
+        run: &str,
+        probe: &dyn ProcessProbe,
+    ) -> Result<Option<LeaseHandle>> {
+        self.claim_when_free(lib, id, probe, false, Some(run))
     }
 
     /// [`Self::claim`] for a cleanup that takes a job over to remove it
@@ -1579,7 +1664,7 @@ impl Queue {
         id: &JobId,
         probe: &dyn ProcessProbe,
     ) -> Result<Option<LeaseHandle>> {
-        self.claim_when_free(lib, id, probe, false)
+        self.claim_when_free(lib, id, probe, false, None)
     }
 
     /// Claims an interrupted import's durable move for filesystem recovery,
@@ -1591,7 +1676,7 @@ impl Queue {
         id: &JobId,
         probe: &dyn ProcessProbe,
     ) -> Result<Option<LeaseHandle>> {
-        self.claim_when_free(lib, id, probe, true)
+        self.claim_when_free(lib, id, probe, true, None)
     }
 
     /// A takeover that could still race the old holder's file writes waits,
@@ -1602,12 +1687,20 @@ impl Queue {
         id: &JobId,
         probe: &dyn ProcessProbe,
         move_recovery: bool,
+        expected_run: Option<&str>,
     ) -> Result<Option<LeaseHandle>> {
         let token = new_token();
         let pid = probe.current_pid();
+        let read = || -> Result<Job> {
+            let job = self.get(id)?;
+            if let Some(run) = expected_run {
+                job.require_generation_run(run)?;
+            }
+            Ok(job)
+        };
         // The record as this claim writes it, or `None` when it may not run.
         let claim = || -> Result<Option<Job>> {
-            let mut job = self.get(id)?;
+            let mut job = read()?;
             if !lib.can_run_job(&job) {
                 return Ok(None);
             }
@@ -1664,7 +1757,7 @@ impl Queue {
         let claimed = {
             let fence = crate::cleanup::claim_fence(&self.root)?;
             let q = self.lock(QueueLock::DEFAULT_WAIT)?;
-            let job = self.get(id)?;
+            let job = read()?;
             if !lib.can_run_job(&job) {
                 return Ok(None);
             }
@@ -2034,6 +2127,58 @@ impl Queue {
         self.restart_job(&mut job, input)
     }
 
+    /// Repairs the index for a published translation and completes its original
+    /// queue run. No provider settings or new generation are needed.
+    pub fn repair_translation(
+        &self,
+        tx: &WriteTx<'_>,
+        id: &JobId,
+        run: &str,
+        probe: &dyn ProcessProbe,
+    ) -> Result<()> {
+        let _q = self.lock(QueueLock::DEFAULT_WAIT)?;
+        let mut job = self.get(id)?;
+        let lib = tx.library();
+        require_job_profile(lib, &job)?;
+        job.require_generation_run(run)?;
+        if job.kind != TRANSLATE_KIND {
+            return Err(Error::InvalidInput("This job is not a translation.".into()));
+        }
+        let meeting_id = job
+            .meeting_id()
+            .ok_or_else(|| Error::NotFound("translation meeting".into()))?;
+        let meeting = tx.load_meeting(&meeting_id)?;
+        if !job.generation_published(&meeting) {
+            return Err(Error::InvalidInput(
+                "This translation has no matching publication to repair.".into(),
+            ));
+        }
+        // Reprocessing keeps publication receipts but removes translations.
+        let lang = job.input["lang"]
+            .as_str()
+            .ok_or_else(|| Error::InvalidInput("Missing translation language.".into()))?;
+        if !meeting.translations.contains_key(lang) {
+            return Err(crate::publication::stale_translation());
+        }
+        if job.state != JobState::Done
+            && !self
+                .holder(&job, probe, self.lease_now())
+                .clear_after_takeover(&mut job.lease)
+        {
+            return Err(busy_error(&job.kind, &job.key));
+        }
+        crate::index::Index::repair_meeting(tx, &meeting, &lib.meeting_dir(&meeting_id)?)?;
+        if job.state == JobState::Done {
+            return Ok(());
+        }
+        job.state = JobState::Done;
+        job.error = None;
+        job.dismissed_attempt = None;
+        job.not_before = None;
+        job.updated_at = now();
+        self.write_job(&job)
+    }
+
     /// Fails job `id` for good, keeping `kept` (see [`Job::keeps`]), unless a
     /// live process holds it: recovery of a kept file whose job a crash
     /// left unmarked. Returns whether it was recorded.
@@ -2333,15 +2478,26 @@ impl Queue {
         expected_run: &str,
     ) -> Result<()> {
         let _q = self.lock(QueueLock::DEFAULT_WAIT)?;
+        self.cancel_generation_locked(tx, id, expected_run)
+    }
+
+    fn cancel_generation_locked(
+        &self,
+        tx: &WriteTx<'_>,
+        id: &JobId,
+        expected_run: &str,
+    ) -> Result<()> {
         let mut job = self.get(id)?;
-        if !matches!(job.kind.as_str(), ENRICH_KIND | TEMPLATE_KIND)
-            || job.generation_run.as_deref() != Some(expected_run)
-        {
+        if !matches!(
+            job.kind.as_str(),
+            ENRICH_KIND | TEMPLATE_KIND | TRANSLATE_KIND
+        ) {
             return Err(Error::Service {
                 code: "generation_changed",
                 message: "This generation has changed. Reload and try again.".into(),
             });
         }
+        job.require_generation_run(expected_run)?;
         if job.error.as_deref() == Some(GENERATION_CANCELLED) {
             return Ok(());
         }
@@ -2354,19 +2510,41 @@ impl Queue {
         }
         if let Some(meeting_id) = job.meeting_id() {
             match tx.load_meeting(&meeting_id) {
-                Ok(meeting)
-                    if meeting
-                        .published_generation_runs
-                        .get(id.as_str())
-                        .is_some_and(|run| run == expected_run) =>
-                {
-                    return Err(finished());
-                }
+                Ok(meeting) if job.generation_published(&meeting) => return Err(finished()),
                 Ok(_) | Err(Error::NotFound(_)) => {}
                 Err(error) => return Err(error),
             }
         }
         self.revoke_job(&mut job, GENERATION_CANCELLED)?;
+        Ok(())
+    }
+
+    /// Cancels every translation job of `meeting` that has not finished
+    /// (queued, running or still retryable), as [`Self::cancel_generation`]
+    /// does for one: a holder's lease is fenced, so its publication finds the
+    /// lease lost. Used when reprocessing takes over the transcript. Jobs
+    /// that already published or finished are left as they are.
+    fn cancel_meeting_translations_locked(
+        &self,
+        tx: &WriteTx<'_>,
+        meeting: &MeetingId,
+    ) -> Result<()> {
+        for job in self.list(TRANSLATE_KIND)? {
+            if job.meeting_id().as_ref() != Some(meeting) {
+                continue;
+            }
+            let Some(run) = job.generation_run.as_deref() else {
+                continue;
+            };
+            match self.cancel_generation_locked(tx, &job.id, run) {
+                Ok(())
+                | Err(Error::Service {
+                    code: "generation_finished" | "generation_changed",
+                    ..
+                }) => {}
+                Err(error) => return Err(error),
+            }
+        }
         Ok(())
     }
 
@@ -4213,6 +4391,7 @@ fn busy_error(kind: &str, key: &str) -> Error {
     let what = match kind {
         ENRICH_KIND => "an enrichment of this meeting".to_owned(),
         TEMPLATE_KIND => "this template for this meeting".to_owned(),
+        TRANSLATE_KIND => "a translation of this meeting into this language".to_owned(),
         other => format!("a {other} job for it"),
     };
     Error::LibraryBusy(format!(

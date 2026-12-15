@@ -55,6 +55,7 @@ mod settings;
 mod setup;
 pub(crate) mod templates;
 mod timeline;
+mod translate;
 mod uninstall;
 pub(crate) mod update;
 mod voice;
@@ -215,6 +216,20 @@ pub(crate) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<()> {
                 restore,
                 spec_stdin,
             }) => write::edit_transcript(ctx, &meeting, segment, text_stdin, restore, spec_stdin),
+            Some(TranscriptCmd::Translate {
+                meeting,
+                to,
+                provider,
+                expect_providers,
+                queue,
+            }) => translate::run(
+                ctx,
+                &meeting,
+                &to,
+                provider.as_deref(),
+                expect_providers.as_deref(),
+                queue,
+            ),
             Some(TranscriptCmd::Split {
                 meeting,
                 segment,
@@ -479,6 +494,7 @@ pub(crate) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<()> {
             } => queue::work(ctx, json_progress, once),
             QueueCmd::Status => queue::status(ctx),
             QueueCmd::RetryPlayback { job } => queue::retry_playback(ctx, &job),
+            QueueCmd::RepairTranslation { job, run } => queue::repair_translation(ctx, &job, &run),
             QueueCmd::Cancel { job, run } => meeting_edits::cancel_generation(ctx, &job, run),
             QueueCmd::Dismiss { job, attempt } => queue::dismiss(ctx, &job, attempt.as_deref()),
             QueueCmd::DiscardSetup { session } => queue::discard_setup(ctx, session.as_deref()),

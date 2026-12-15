@@ -13100,6 +13100,33 @@ mod tests {
                 failed_job_text(state, &failed),
                 "Couldn't finish a background job. A model it needs isn't installed."
             );
+            let stale_translation = FailedJob {
+                job_id: "synthetic-translate-stale".into(),
+                kind: Some(broscribe_core::queue::TRANSLATE_KIND.into()),
+                meeting_id: Some(fixture.s.meeting.clone()),
+                message: Some({
+                    let error = broscribe_core::publication::stale_translation();
+                    format!("{error} ({})", error.code())
+                }),
+                ..failed.clone()
+            };
+            let stale_text = failed_job_text(state, &stale_translation);
+            assert!(
+                stale_text.ends_with("The transcript changed. Translate again."),
+                "{stale_text}"
+            );
+            let inference_translation = FailedJob {
+                job_id: "synthetic-translate-inference".into(),
+                kind: Some(broscribe_core::queue::TRANSLATE_KIND.into()),
+                meeting_id: Some(fixture.s.meeting.clone()),
+                message: Some("inference error: synthetic returned /private".into()),
+                ..failed.clone()
+            };
+            let inference_text = failed_job_text(state, &inference_translation);
+            assert!(
+                inference_text.ends_with(crate::generation::AI_UNUSABLE),
+                "{inference_text}"
+            );
         });
     }
 

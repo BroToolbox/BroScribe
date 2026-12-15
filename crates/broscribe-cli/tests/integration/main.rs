@@ -18,6 +18,7 @@ mod parity;
 mod recording_cli;
 mod search_stdin;
 mod templates_stdin;
+mod translation;
 
 /// Shared fake [`broscribe_cli::Deps`] rooted at `tmp` for in-process CLI tests.
 pub(crate) fn fake_deps(tmp: &std::path::Path) -> broscribe_cli::Deps {

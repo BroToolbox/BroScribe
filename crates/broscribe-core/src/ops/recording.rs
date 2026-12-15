@@ -192,7 +192,7 @@ pub fn set_recording_keep_checked(
 }
 
 /// A job may read the recording until it finishes and releases its lease.
-/// Enrichment blocks retention only while its lease is held. Template and
+/// Enrichment blocks retention only while its lease is held. Template, translation and
 /// Search jobs use the transcript alone. A final recording job holds its recording and
 /// capture journal until it reaches `Done` (including after exhausting
 /// retries) so Storage never removes a capture held for recovery.

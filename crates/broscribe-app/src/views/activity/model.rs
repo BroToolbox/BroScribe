@@ -24,7 +24,8 @@ use broscribe_core::activity::{
 };
 use broscribe_core::learning::REIDENTIFY_KIND;
 use broscribe_core::queue::{
-    ENRICH_KIND, JobId, RECORD_FINAL_KIND, RECORD_PROVISIONAL_KIND, TEMPLATE_KIND, kind_label,
+    ENRICH_KIND, JobId, RECORD_FINAL_KIND, RECORD_PROVISIONAL_KIND, TEMPLATE_KIND, TRANSLATE_KIND,
+    kind_label,
 };
 use broscribe_ipc::protocol::JournalIssue;
 use broscribe_ipc::recording_words;
@@ -303,9 +304,9 @@ pub(crate) fn failed_job_text(state: &AppState, failed: &FailedJob) -> String {
         _ => "Couldn't finish a background job.".to_owned(),
     };
     let cause = match failed.kind.as_deref() {
-        Some(ENRICH_KIND | TEMPLATE_KIND) => {
+        Some(kind @ (ENRICH_KIND | TEMPLATE_KIND | TRANSLATE_KIND)) => {
             let cause = generation_cause(failed.message.as_deref().unwrap_or_default());
-            generation_recovery(&cause, failed.kind.as_deref() == Some(TEMPLATE_KIND)).to_owned()
+            generation_recovery(&cause, ActivityKind::for_job(kind)).to_owned()
         }
         _ => failed
             .message
@@ -1818,9 +1819,12 @@ pub(super) fn rows_from(
                 && !item.holds_only_copy
                 && (item.progress.words.is_empty()
                     || item.progress.words == "Failed"
-                    || matches!(item.kind, ActivityKind::Summary | ActivityKind::Template))
+                    || matches!(
+                        item.kind,
+                        ActivityKind::Summary | ActivityKind::Template | ActivityKind::Translation
+                    ))
             {
-                item.progress.words.clone_from(&failure.text);
+                crate::jobs::activity::set_failure_words(&mut item, failure.text.clone());
             }
             // Capture pre-enrichment failure words so lazy ModelDisplayNames
             // resolution updates visible copy without re-announcing Role::Alert.

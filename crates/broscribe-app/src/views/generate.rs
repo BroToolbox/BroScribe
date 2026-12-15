@@ -461,10 +461,11 @@ pub fn refusal_text(e: &CliError, target: &GenerationTarget) -> String {
 /// notes. {Cause}.”: the run's failure, its cause as a sentence (left
 /// out when unknown).
 pub fn generation_failure(target: &GenerationTarget, cause: &str) -> String {
-    let cause = crate::generation::generation_recovery(
-        cause,
-        matches!(target, GenerationTarget::Template { .. }),
-    );
+    let kind = match target {
+        GenerationTarget::Summary => broscribe_core::activity::ActivityKind::Summary,
+        GenerationTarget::Template { .. } => broscribe_core::activity::ActivityKind::Template,
+    };
+    let cause = crate::generation::generation_recovery(cause, kind);
     let what = match target {
         GenerationTarget::Summary => "Couldn't generate the summary.".to_owned(),
         GenerationTarget::Template { name, .. } => format!("Couldn't run {name}."),

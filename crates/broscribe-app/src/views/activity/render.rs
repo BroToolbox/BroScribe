@@ -711,7 +711,9 @@ fn row_icon(item: &ActivityItem) -> gpui::assets::IconName {
     match item.kind {
         ActivityKind::Transcription | ActivityKind::PlaybackPreparation => icons::AUDIO_LINES,
         ActivityKind::Import => icons::IMPORT,
-        ActivityKind::Summary | ActivityKind::Template => icons::STICKY_NOTE,
+        ActivityKind::Summary | ActivityKind::Template | ActivityKind::Translation => {
+            icons::STICKY_NOTE
+        }
         ActivityKind::ModelDownload => icons::DOWNLOAD,
         ActivityKind::SpeakerRecheck | ActivityKind::VoiceLearning => icons::PEOPLE,
         ActivityKind::SearchRefresh => icons::SEARCH,

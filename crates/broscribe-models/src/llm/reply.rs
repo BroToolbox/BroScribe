@@ -374,6 +374,105 @@ pub fn check_template(value: &Value, ctx: &ReplyContext<'_>) -> Verdict<Template
     }
 }
 
+/// Longest translated text of one segment, in characters.
+pub const MAX_TRANSLATION_SEGMENT: usize = 20_000;
+/// Most segments of one translation reply.
+pub const MAX_TRANSLATION_SEGMENTS: usize = 500;
+
+/// One translated segment of a [`TranslationReply`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TranslatedSegmentReply {
+    pub id: u32,
+    pub text: String,
+}
+
+/// A translation reply: the segments of one request, each by the ID the
+/// prompt gave it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TranslationReply {
+    pub segments: Vec<TranslatedSegmentReply>,
+}
+
+/// JSON schema of [`TranslationReply`], strict-mode compatible.
+pub fn translation_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["segments"],
+        "properties": {
+            "segments": {
+                "type": "array",
+                "maxItems": MAX_TRANSLATION_SEGMENTS,
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["id", "text"],
+                    "properties": {
+                        "id": {"type": "integer", "minimum": 0},
+                        "text": {"type": "string", "maxLength": MAX_TRANSLATION_SEGMENT},
+                    }
+                }
+            }
+        }
+    })
+}
+
+/// A segment a translation request asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TranslationExpectation {
+    pub id: u32,
+    /// Whether the source text has content: its translation may not be empty.
+    pub source_nonempty: bool,
+}
+
+/// Checks a schema-valid translation reply against what was asked: every
+/// requested ID exactly once, none invented, and no blank translation of a
+/// non-blank source. Any other reply is rejected (retried, then the run
+/// fails) so a gap is never papered over. The kept reply lists the segments
+/// in the order requested, texts trimmed.
+pub fn check_translation(
+    value: &Value,
+    expected: &[TranslationExpectation],
+) -> Verdict<TranslationReply> {
+    let reply: TranslationReply = match serde_json::from_value(value.clone()) {
+        Ok(r) => r,
+        Err(e) => {
+            return Verdict::Reject(format!(
+                "reply does not match the translation shape (line {}, column {})",
+                e.line(),
+                e.column()
+            ));
+        }
+    };
+    let mut by_id = std::collections::HashMap::with_capacity(reply.segments.len());
+    for segment in reply.segments {
+        let id = segment.id;
+        if !expected.iter().any(|e| e.id == id) {
+            return Verdict::Reject(format!("segment {id}: not requested"));
+        }
+        if by_id.insert(id, segment.text).is_some() {
+            return Verdict::Reject(format!("segment {id}: duplicated"));
+        }
+    }
+    let mut segments = Vec::with_capacity(expected.len());
+    for e in expected {
+        let Some(text) = by_id.remove(&e.id) else {
+            return Verdict::Reject(format!("segment {}: missing", e.id));
+        };
+        let text = text.trim().to_owned();
+        if text.is_empty() && e.source_nonempty {
+            return Verdict::Reject(format!("segment {}: empty", e.id));
+        }
+        if text.chars().count() > MAX_TRANSLATION_SEGMENT {
+            return Verdict::Reject(format!("segment {}: too long", e.id));
+        }
+        segments.push(TranslatedSegmentReply { id: e.id, text });
+    }
+    Verdict::Accept(TranslationReply { segments })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -542,6 +641,72 @@ mod tests {
         assert!(matches!(
             check_template(&json!({"markdown": "   "}), &ctx),
             Verdict::Reject(_)
+        ));
+    }
+
+    #[test]
+    fn translation_replies_must_cover_exactly_the_requested_segments() {
+        let ask = |ids: &[u32]| -> Vec<TranslationExpectation> {
+            ids.iter()
+                .map(|&id| TranslationExpectation {
+                    id,
+                    source_nonempty: true,
+                })
+                .collect()
+        };
+        let expected = ask(&[4, 5]);
+        let schema = translation_schema();
+        let ok = json!({"segments": [{"id": 5, "text": " dos "}, {"id": 4, "text": "uno"}]});
+        check_schema(&ok, &schema).unwrap();
+        let Verdict::Accept(r) = check_translation(&ok, &expected) else {
+            panic!("expected accept");
+        };
+        assert_eq!(
+            r.segments,
+            vec![
+                TranslatedSegmentReply {
+                    id: 4,
+                    text: "uno".into()
+                },
+                TranslatedSegmentReply {
+                    id: 5,
+                    text: "dos".into()
+                },
+            ]
+        );
+        for (why, bad) in [
+            ("missing", json!({"segments": [{"id": 4, "text": "uno"}]})),
+            (
+                "duplicated",
+                json!({"segments": [{"id": 4, "text": "a"}, {"id": 4, "text": "b"}, {"id": 5, "text": "c"}]}),
+            ),
+            (
+                "not requested",
+                json!({"segments": [{"id": 4, "text": "a"}, {"id": 5, "text": "b"}, {"id": 6, "text": "c"}]}),
+            ),
+            (
+                "empty",
+                json!({"segments": [{"id": 4, "text": "a"}, {"id": 5, "text": "  "}]}),
+            ),
+        ] {
+            match check_translation(&bad, &expected) {
+                Verdict::Reject(message) => assert!(message.contains(why), "{why}: {message}"),
+                other => panic!("{why}: {other:?}"),
+            }
+        }
+        assert!(matches!(
+            check_translation(&json!({"segments": "x"}), &expected),
+            Verdict::Reject(_)
+        ));
+        assert!(check_schema(&json!({"segments": [], "extra": 1}), &schema).is_err());
+        // A blank source may stay blank.
+        let blank = [TranslationExpectation {
+            id: 1,
+            source_nonempty: false,
+        }];
+        assert!(matches!(
+            check_translation(&json!({"segments": [{"id": 1, "text": ""}]}), &blank),
+            Verdict::Accept(_)
         ));
     }
 }

@@ -1,7 +1,8 @@
 //! One process per job; sensitive material never travels in arguments.
 use broscribe_core::config::{Config, Profile};
 use broscribe_core::publication::TranscriptRevision;
-use broscribe_core::{Error, Library, Result, queue::JobId};
+use broscribe_core::queue::{JobId, Queue, TRANSLATE_KIND};
+use broscribe_core::{Error, Library, Result};
 use broscribe_ipc::live::SpeakersEvent;
 use broscribe_ipc::{LiveEvent, WorkerProblem};
 use broscribe_models::{ExecutionContext, Role, SherpaProvider};
@@ -117,8 +118,34 @@ fn run(args: Args) -> broscribe_core::Result<()> {
         broscribe_core::maintenance::profile_storage(&paths.data_dir, &paths.cache_dir);
     let _ = NativePlatform::process_priority()
         .set_current_process(broscribe_platform::PriorityClass::Utility);
-    let mut config = load_config(&args.command, &paths.data_dir, &mut std::io::stdout())?;
-    let root = paths.library(args.library.as_deref(), config.library.as_deref());
+    let read_config = || load_config(&args.command, &paths.data_dir, &mut std::io::stdout());
+    let explicit_library = args.library.is_some() || paths.library_from_env.is_some();
+    let config = if explicit_library && matches!(args.command, Command::RunOne { .. }) {
+        None
+    } else {
+        Some(read_config()?)
+    };
+    let root = paths.library(
+        args.library.as_deref(),
+        config.as_ref().and_then(|config| config.library.as_deref()),
+    );
+    let run_one_id = match &args.command {
+        Command::RunOne { job_id } => Some(JobId::parse(job_id)?),
+        _ => None,
+    };
+    let translation = run_one_id.as_ref().is_some_and(|id| {
+        Queue::open_existing(&root)
+            .ok()
+            .flatten()
+            .and_then(|queue| queue.get(id).ok())
+            .is_some_and(|job| job.kind == TRANSLATE_KIND)
+    });
+    let mut config = match config {
+        Some(config) => config,
+        // The translation runner reads its own settings after checking the receipt.
+        None if translation => Config::default(),
+        None => read_config()?,
+    };
     let lib = Library::open(root)?
         .with_cleanup_profile(&paths.data_dir)
         .with_playback_cache(&broscribe_platform::stable_path(&paths.cache_dir))
@@ -248,9 +275,14 @@ fn run(args: Args) -> broscribe_core::Result<()> {
                 &mut std::io::stdout().lock(),
             )
         }
-        Command::RunOne { job_id } => {
-            let provider = SherpaProvider::from_data_dir(&paths.data_dir)?;
-            provider.registry().migrate_profile(&mut config.profile);
+        Command::RunOne { .. } => {
+            let provider = if translation {
+                SherpaProvider::new(broscribe_models::Registry::builtin()?, &paths.data_dir)
+            } else {
+                let provider = SherpaProvider::from_data_dir(&paths.data_dir)?;
+                provider.registry().migrate_profile(&mut config.profile);
+                provider
+            };
             let decoders = NativePlatform::decoder_chain();
             let execution = ExecutionContext::new(
                 NativePlatform::process_tree_control(),
@@ -279,7 +311,7 @@ fn run(args: Args) -> broscribe_core::Result<()> {
                 &env,
                 &provider,
                 &opts,
-                &JobId::parse(&job_id)?,
+                &run_one_id.expect("run-one job ID"),
                 &mut |event| {
                     use std::io::Write;
                     let mut out = std::io::stdout().lock();

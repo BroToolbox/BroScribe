@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::io::Write;
 
 use broscribe_core::learning::{self, LearningStatus};
-use broscribe_core::queue::{Job, JobState, PruneKeep, PruneReport, Queue, kind_label};
+use broscribe_core::queue::{Job, JobId, JobState, PruneKeep, PruneReport, Queue, kind_label};
 use broscribe_core::{Error, Result};
 use broscribe_pipeline::Env;
 use broscribe_pipeline::import::{discard_abandoned_setup_imports, discard_session_imports};
@@ -27,6 +27,25 @@ pub(super) fn retry_playback(ctx: &mut Ctx<'_>, job: &broscribe_core::queue::Job
     ctx.emit(json!({"job_id": job}), |out| {
         writeln!(out, "Playback cache queued ({job}).")
     })
+}
+
+pub(super) fn repair_translation(ctx: &mut Ctx<'_>, job: &JobId, run: &str) -> Result<()> {
+    let config = if ctx.library_flag.is_some() || ctx.paths.library_from_env.is_some() {
+        broscribe_core::config::Config::default()
+    } else {
+        ctx.raw_config()?
+    };
+    let lib = ctx.library_existing(&config)?;
+    let queue = Queue::open_existing(lib.root())?
+        .ok_or_else(|| Error::NotFound("translation job".into()))?;
+    lib.write_checked(
+        || ctx.check_request_cancelled(),
+        |tx| queue.repair_translation(tx, job, run, ctx.deps.process.as_ref()),
+    )?;
+    ctx.emit(
+        json!({"job_id": job, "run": run, "repaired": true}),
+        |out| writeln!(out, "Repaired the local index for translation {job}."),
+    )
 }
 
 pub(super) fn dismiss(

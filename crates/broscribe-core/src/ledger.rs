@@ -116,7 +116,7 @@ pub fn owner_of_job(kind: &str, key: &str) -> Option<Owner> {
     }
     let meeting = match kind {
         ENRICH_KIND | REPROCESS_KIND | VECTORS_KIND => key,
-        TEMPLATE_KIND | CONFIRM_KIND | PLAYBACK_KIND => before('/'),
+        TEMPLATE_KIND | TRANSLATE_KIND | CONFIRM_KIND | PLAYBACK_KIND => before('/'),
         _ => return None,
     };
     MeetingId::parse(meeting).ok().map(Owner::Meeting)

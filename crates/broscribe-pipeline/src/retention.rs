@@ -4221,7 +4221,7 @@ mod tests {
     fn every_job_kind_and_holder_state_decides_retention_one_way() {
         use broscribe_core::queue::{
             CONFIRM_KIND, ENRICH_KIND, IMPORT_KIND, MANIFEST_KIND, PLAYBACK_KIND, REPROCESS_KIND,
-            TEMPLATE_KIND, VECTORS_KIND, request_vectors,
+            TEMPLATE_KIND, TRANSLATE_KIND, VECTORS_KIND, request_vectors,
         };
 
         let mut fx = Fixture::new();
@@ -4259,9 +4259,17 @@ mod tests {
                 broscribe_core::queue::template_job_key(&id, "synthetic"),
                 meeting.clone(),
             ),
+            (
+                TRANSLATE_KIND,
+                broscribe_core::queue::translate_job_key(&id, "pt-BR"),
+                meeting.clone(),
+            ),
         ];
         for (kind, key, input) in kinds {
-            let reads_audio = !matches!(kind, ENRICH_KIND | TEMPLATE_KIND | VECTORS_KIND);
+            let reads_audio = !matches!(
+                kind,
+                ENRICH_KIND | TEMPLATE_KIND | TRANSLATE_KIND | VECTORS_KIND
+            );
             for holder in [
                 "queued",
                 "running",

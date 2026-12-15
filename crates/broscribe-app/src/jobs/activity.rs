@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use broscribe_core::activity::{
     self, ActivityAction, ActivityCopyMeta, ActivityItem, ActivityKind, ActivityProgress,
-    ActivityState, ActivityVerb, CleanupDetails, JobFailureDetails, RecordingSessionLookup,
-    UNREADABLE_CLEANUP_LIST_ROW,
+    ActivitySnapshot, ActivityState, ActivityVerb, CleanupDetails, JobFailureDetails,
+    RecordingSessionLookup, UNREADABLE_CLEANUP_LIST_ROW,
 };
 use broscribe_core::cleanup::LeftItem;
 use broscribe_core::queue::{JobId, RECORD_FINAL_KIND};
@@ -1242,18 +1242,7 @@ impl ActivityFeed {
                 },
             )
             .map(|mut snapshot| {
-                for item in &mut snapshot.items {
-                    if let Some(error) = snapshot.generation_failures.get(&item.id) {
-                        let cause = crate::generation::generation_cause(error);
-                        let cause = crate::generation::generation_recovery(
-                            &cause,
-                            item.kind == ActivityKind::Template,
-                        );
-                        if !cause.is_empty() {
-                            item.progress.words = format!("{}. {cause}", item.label);
-                        }
-                    }
-                }
+                apply_generation_failures(&mut snapshot);
                 snapshot
             });
             (snapshot, sessions)
@@ -1750,6 +1739,33 @@ pub(crate) fn download_item(
         missing_model_id: None,
         copy_meta: None,
     }
+}
+
+fn apply_generation_failures(snapshot: &mut ActivitySnapshot) {
+    for item in &mut snapshot.items {
+        if let Some(error) = snapshot.generation_failures.get(&item.id) {
+            let cause = crate::generation::generation_cause(error);
+            let cause = crate::generation::generation_recovery(&cause, item.kind);
+            if !cause.is_empty() {
+                set_failure_words(item, format!("{}. {cause}", item.label));
+            }
+        }
+    }
+}
+
+pub(crate) fn set_failure_words(item: &mut ActivityItem, mut words: String) {
+    if let Some(explanation) = item
+        .copy_meta
+        .as_ref()
+        .and_then(|meta| meta.profile_explanation)
+    {
+        if !words.ends_with(['.', '!', '?']) {
+            words.push('.');
+        }
+        words.push(' ');
+        words.push_str(explanation);
+    }
+    item.progress.words = words;
 }
 
 #[cfg(test)]
@@ -2793,5 +2809,84 @@ mod tests {
                 "retire_untokened: false must keep untokened failure unretired in Branch 1"
             );
         });
+    }
+
+    #[test]
+    fn translation_generation_failures_use_translation_recovery_text() {
+        let stale_id = "translate-stale".to_owned();
+        let inference_id = "translate-inference".to_owned();
+        let foreign_id = "translate-foreign".to_owned();
+        let profile_explanation = "This job belongs to another or unconfirmed BroScribe profile.";
+        let item = |id: &str| ActivityItem {
+            id: id.into(),
+            kind: ActivityKind::Translation,
+            label: "Translation failed".into(),
+            meeting: None,
+            target: None,
+            state: ActivityState::Failed,
+            confirmation: None,
+            failure_attempt: None,
+            needs_model: false,
+            holds_only_copy: false,
+            started_at: now(),
+            progress: ActivityProgress {
+                fraction: None,
+                words: "Failed".into(),
+            },
+            actions: Vec::new(),
+            expires_at: None,
+            related_meetings: Vec::new(),
+            import_path: None,
+            session_id: None,
+            missing_model_id: None,
+            copy_meta: None,
+        };
+        let mut foreign = item(&foreign_id);
+        foreign.copy_meta = Some(ActivityCopyMeta {
+            profile_explanation: Some(profile_explanation),
+            ..Default::default()
+        });
+        let mut snapshot = ActivitySnapshot {
+            items: vec![item(&stale_id), item(&inference_id), foreign],
+            generation_failures: HashMap::from([
+                (
+                    stale_id,
+                    broscribe_core::publication::TRANSCRIPT_CHANGED.to_owned(),
+                ),
+                (
+                    inference_id,
+                    "inference error: synthetic returned /private/path".to_owned(),
+                ),
+                (
+                    foreign_id,
+                    broscribe_core::publication::TRANSLATION_TRANSCRIPT_CHANGED.to_owned(),
+                ),
+            ]),
+            ..ActivitySnapshot::default()
+        };
+        apply_generation_failures(&mut snapshot);
+        assert_eq!(
+            snapshot.items[0].progress.words,
+            "Translation failed. The transcript changed. Translate again."
+        );
+        assert_eq!(
+            snapshot.items[1].progress.words,
+            format!("Translation failed. {}", crate::generation::AI_UNUSABLE)
+        );
+        let foreign = &mut snapshot.items[2];
+        assert_eq!(
+            foreign.progress.words,
+            format!(
+                "Translation failed. The transcript changed. Translate again. {profile_explanation}"
+            )
+        );
+        let error = broscribe_core::publication::stale_translation();
+        let live_cause =
+            crate::generation::generation_cause(&format!("{error} ({})", error.code()));
+        set_failure_words(foreign, live_cause);
+        assert_eq!(
+            foreign.progress.words,
+            format!("The transcript changed. Translate again. {profile_explanation}")
+        );
     }
 }
