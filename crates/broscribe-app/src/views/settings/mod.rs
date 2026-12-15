@@ -2375,6 +2375,7 @@ impl SettingsView {
             return;
         }
         self.reset_page_transient_state(self.window_page, cx);
+        self.your_voice_pending = false;
         self.refresh_page_data(page, cx);
         self.window_page = Some(page);
         self.page_scroll.set_offset(gpui::point(px(0.), px(0.)));
@@ -3324,6 +3325,9 @@ impl SettingsView {
             let reload = this
                 .update(cx, |this, cx| {
                     this.instructions_saving = false;
+                    if result.is_ok() {
+                        this.seen_instructions = text.trim().to_owned();
+                    }
                     let had_exit = this.exit_on_summary_save.is_some();
                     let exit = this.exit_on_summary_save.take().filter(|_| result.is_ok());
                     if result.is_err() && had_exit {

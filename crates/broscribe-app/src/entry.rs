@@ -1325,8 +1325,12 @@ fn observe_shell_window_close(
         let Some(shell) = slot.as_mut() else {
             return;
         };
-        if shell.window.is_some_and(|window| window.window_id() == id) {
-            shell.window = None;
+        let matched_shell = shell.window.is_some_and(|window| window.window_id() == id);
+        let matched_host = ui::settings_window::take_closed_main_window(id, cx);
+        if matched_shell || matched_host {
+            if matched_shell {
+                shell.window = None;
+            }
             if !quitting.get() {
                 shell
                     .notifications
@@ -2237,6 +2241,59 @@ mod tests {
             } else {
                 assert!(notices.is_empty());
             }
+        }
+    }
+
+    #[gpui::test]
+    fn cold_settings_window_close_without_shell_adoption_posts_platform_notice(
+        cx: &mut TestAppContext,
+    ) {
+        use broscribe_platform::system::NotificationDelivery;
+
+        for (host, expected_body) in [
+            (
+                HostPlatform::Linux,
+                "Recording and processing continue. Open BroScribe from your app launcher.",
+            ),
+            (
+                HostPlatform::Windows,
+                "Recording and processing continue. Open BroScribe from the Start menu or from Show hidden icons (^) on the taskbar.",
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let notifier = FakeNotifier::default();
+            *notifier.delivery.lock().unwrap() = Some(NotificationDelivery::Delivered);
+            let shell = shell_fixture(cx, dir.path(), Arc::new(Agent::default()), notifier.clone());
+            cx.update(|cx| {
+                observe_shell_window_close(&shell, host, cx);
+                let slot = shell.borrow();
+                let s = slot.as_ref().unwrap();
+                assert!(s.window.is_none());
+                ui::settings_window::show(
+                    &s.state,
+                    &s.deps,
+                    Some(crate::state::SettingsPage::General),
+                    cx,
+                )
+                .unwrap();
+                assert!(s.window.is_none());
+            });
+            let handle = cx.update(|cx| ui::settings_window::live_main_window(cx).unwrap());
+            handle
+                .update(cx, |_, window, _| window.remove_window())
+                .unwrap();
+            cx.run_until_parked();
+            cx.update(|cx| {
+                assert!(ui::settings_window::live_main_window(cx).is_none());
+            });
+            let notices = notifier.actions.lock().unwrap();
+            let [notice] = notices.as_slice() else {
+                panic!("expected one notice, got {notices:?}");
+            };
+            assert_eq!(notice.id, "window-closed");
+            assert_eq!(notice.title, "BroScribe is still running");
+            assert_eq!(notice.body, expected_body);
+            shell.borrow_mut().take();
         }
     }
 

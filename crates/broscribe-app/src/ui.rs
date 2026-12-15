@@ -335,6 +335,7 @@ pub struct MainWindow {
     dictation_page: Entity<crate::views::interim::DictationView>,
     settings: Option<Entity<crate::views::settings::SettingsView>>,
     settings_open: bool,
+    last_settings_page: Option<SettingsPage>,
     settings_list_focus: gpui::FocusHandle,
     settings_list_scroll: gpui::ScrollHandle,
     pending_leave: Option<PendingLeaveAction>,
@@ -759,6 +760,7 @@ impl MainWindow {
             dictation_page: cx.new(crate::views::interim::DictationView::new),
             settings: None,
             settings_open: false,
+            last_settings_page: None,
             settings_list_focus: cx.focus_handle(),
             settings_list_scroll: gpui::ScrollHandle::new(),
             pending_leave: None,
@@ -932,15 +934,28 @@ impl MainWindow {
                 cx,
             )
         });
-        self._subscriptions
-            .push(cx.observe_in(&settings, window, |this, _, window, cx| {
+        self._subscriptions.push(
+            cx.observe_in(&settings, window, |this, settings, window, cx| {
                 if this.settings_open {
+                    let page = settings.read(cx).current_page();
+                    this.reveal_settings_page_if_changed(page, window);
                     this.update_window_title(window, cx);
                     cx.notify();
                 }
-            }));
+            }),
+        );
         self.settings = Some(settings.clone());
         settings
+    }
+
+    fn reveal_settings_page_if_changed(&mut self, page: SettingsPage, window: &mut Window) {
+        if self.last_settings_page == Some(page) {
+            return;
+        }
+        self.last_settings_page = Some(page);
+        let scroll = self.settings_list_scroll.clone();
+        let child = sidebar::settings_sidebar_child_index(page);
+        window.on_next_frame(move |_, _| scroll.scroll_to_item(child));
     }
 
     pub(crate) fn open_settings_with_follow_up(
@@ -974,6 +989,8 @@ impl MainWindow {
                 view.on_enter_embedded(page, follow_up, focus_content, window, cx)
             });
         }
+        let page = settings.read(cx).current_page();
+        self.reveal_settings_page_if_changed(page, window);
         self.sync_sidebar_targets(cx);
         self.update_window_title(window, cx);
         cx.notify();
@@ -991,6 +1008,9 @@ impl MainWindow {
             return;
         }
         self.settings_open = true;
+        if let Some(page) = self.settings.as_ref().map(|s| s.read(cx).current_page()) {
+            self.reveal_settings_page_if_changed(page, window);
+        }
         self.sync_sidebar_targets(cx);
         self.update_window_title(window, cx);
         cx.notify();
@@ -1070,6 +1090,7 @@ impl MainWindow {
             settings.update(cx, |view, cx| view.on_leave_embedded(cx));
         }
         self.settings_open = false;
+        self.last_settings_page = None;
         self.sidebar_open_narrow = false;
         let pending = self.pending_leave.take();
         let prior_focus = self.settings_return_focus.take();
@@ -1516,7 +1537,7 @@ impl MainWindow {
 
     fn sync_sidebar_targets(&mut self, cx: &mut Context<Self>) {
         let (mode, overlay) = self.resolved_sidebar_mode();
-        let hosts_inline = sidebar_hosts_inline(mode, overlay);
+        let hosts_inline = !self.settings_open && sidebar_hosts_inline(mode, overlay);
         let slot_style = match mode {
             SidebarMode::Full => record_control::SidebarSlotStyle::Full,
             SidebarMode::Rail => record_control::SidebarSlotStyle::Rail,
@@ -2852,7 +2873,7 @@ impl MainWindow {
         matches!(
             self.shown.worker_notice,
             Some(WorkerNotice::Unavailable { .. })
-        ) && !matches!(self.shown.route, Route::Activity)
+        ) && (self.settings_open || !matches!(self.shown.route, Route::Activity))
     }
 
     fn processing_notice(&self, cx: &Context<Self>) -> Option<AnyElement> {

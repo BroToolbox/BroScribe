@@ -35,6 +35,16 @@ pub(crate) fn live_main_window(cx: &App) -> Option<WindowHandle<Root>> {
     live_host(cx).map(|(window, _)| window)
 }
 
+pub(crate) fn take_closed_main_window(id: gpui::WindowId, cx: &mut App) -> bool {
+    let matches = cx
+        .try_global::<MainSettingsHost>()
+        .is_some_and(|host| host.window.window_id() == id);
+    if matches {
+        cx.remove_global::<MainSettingsHost>();
+    }
+    matches
+}
+
 fn host_settings_entity(cx: &App) -> Option<Entity<SettingsView>> {
     let (_, main) = live_host(cx)?;
     main.read(cx).settings_entity()
@@ -60,12 +70,16 @@ pub(crate) fn clear_pending_leave(cx: &mut App) {
     }
 }
 
-pub(crate) fn leave_to_route(route: Route, window: &mut Window, cx: &mut App) -> bool {
-    let Some((_, main)) = live_host(cx) else {
+pub(crate) fn leave_to_route(route: Route, _window: &mut Window, cx: &mut App) -> bool {
+    let Some((handle, main)) = live_host(cx) else {
         return false;
     };
-    main.update(cx, |main, cx| {
-        main.leave_settings_then(PendingLeaveAction::Route(route), window, cx);
+    cx.defer(move |cx| {
+        let _ = AnyWindowHandle::from(handle).update(cx, |_, window, cx| {
+            main.update(cx, |main, cx| {
+                main.leave_settings_then(PendingLeaveAction::Route(route), window, cx);
+            });
+        });
     });
     true
 }
@@ -922,26 +936,48 @@ mod tests {
             );
         });
 
-        // 2. Privacy -> Open People with dirty instructions: Cancel keeps original route; Don't save navigates.
+        // 2. Clicking Privacy -> Open People works cleanly and respects dirty instructions: Cancel keeps original route; Don't save navigates.
+        vcx.simulate_resize(windows::px_size((1280., 1800.)));
         vcx.update(|window, cx| {
             main.update(cx, |m, cx| {
                 assert!(m.select_settings_page(SettingsPage::Privacy, false, window, cx));
             });
+        });
+        vcx.run_until_parked();
+        crate::ui::kit::dialog_gate::click(vcx, "privacy-open-people", Role::Button);
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            assert!(!main.read(cx).is_settings_open());
+            assert_eq!(
+                state.read(cx).route(),
+                &crate::state::Route::People { person: None }
+            );
+            state.update(cx, |s, cx| s.navigate(crate::state::Route::Meetings, cx));
+            show(&state, &deps, Some(SettingsPage::Privacy), cx).unwrap();
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
             view.update(cx, |s, cx| {
                 s.set_summary_instructions_for_test("Keep People blocked", window, cx);
             });
-            leave_to_route(crate::state::Route::People { person: None }, window, cx);
+        });
+        crate::ui::kit::dialog_gate::click(vcx, "privacy-open-people", Role::Button);
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
             tree.find("summary-instructions-save-title");
             assert_eq!(state.read(cx).route(), &crate::state::Route::Meetings);
         });
         crate::ui::kit::dialog_gate::click(vcx, "summary-close-cancel", Role::Button);
         vcx.run_until_parked();
-        vcx.update(|window, cx| {
+        vcx.update(|_, cx| {
             assert!(main.read(cx).is_settings_open());
             assert_eq!(state.read(cx).route(), &crate::state::Route::Meetings);
             assert!(!SettingsView::has_pending_page_for_test(cx));
-            leave_to_route(crate::state::Route::People { person: None }, window, cx);
+        });
+        crate::ui::kit::dialog_gate::click(vcx, "privacy-open-people", Role::Button);
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
             tree.find("summary-instructions-save-title");
         });

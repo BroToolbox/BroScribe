@@ -1190,7 +1190,10 @@ impl SettingsView {
                         return;
                     }
                 };
-                if this.window_page != Some(request.owning_pane()) || window.has_active_dialog(cx) {
+                if !this.active
+                    || this.window_page != Some(request.owning_pane())
+                    || window.has_active_dialog(cx)
+                {
                     if approved.is_some() {
                         this.maintenance.feedback.insert(
                             operation,

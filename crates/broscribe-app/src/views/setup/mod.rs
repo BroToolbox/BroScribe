@@ -12845,8 +12845,8 @@ mod tests {
             assert!(
                 tree.nodes
                     .iter()
-                    .any(|n| n.name == "Open Transcription settings"),
-                "broken profile resolution on Step::Ready must link to Transcription settings"
+                    .any(|n| n.name == "Open Speech models settings"),
+                "broken profile resolution on Step::Ready must link to Speech models settings"
             );
         });
 
@@ -12980,13 +12980,13 @@ mod tests {
                 "top pt-BR choice must carry Best for you in accessibility label: {}",
                 rec_node.name
             );
-            // Custom unverified ASR option is disabled with Settings › Transcription guidance.
+            // Custom unverified ASR option is disabled with Settings › Speech models guidance.
             let unverified = &tree.nodes[tree.find("speech-model-custom-unverified")];
             assert!(
                 unverified
                     .name
-                    .contains("Unverified license · confirm in Settings › Transcription"),
-                "unverified custom ASR must explain Settings › Transcription: {}",
+                    .contains("Unverified license · confirm in Settings › Speech models"),
+                "unverified custom ASR must explain Settings › Speech models: {}",
                 unverified.name
             );
         });

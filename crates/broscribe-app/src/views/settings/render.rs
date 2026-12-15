@@ -884,7 +884,12 @@ impl SettingsView {
             })
             .map(|(_, kind, text)| (*kind, text.clone()));
         let all_ready = confirmed_ready && shown_batch_status.is_none() && !running;
-        let visible_asr_cards = self.visible_speech_card_ids(cx);
+        let on_models_page = self.window_page == Some(SettingsPage::SpeechModels);
+        let visible_asr_cards = if on_models_page {
+            self.visible_speech_card_ids(cx)
+        } else {
+            Vec::new()
+        };
         let active_pulls: Vec<(String, String, PullState)> = catalog
             .pulls()
             .iter()
@@ -893,7 +898,8 @@ impl SettingsView {
                     return None;
                 }
                 if m.batch.is_none() {
-                    if let Some((using_role, using_id)) = catalog.using()
+                    if on_models_page
+                        && let Some((using_role, using_id)) = catalog.using()
                         && using_id == id
                         && matches!(
                             using_role.as_str(),
@@ -2622,7 +2628,16 @@ impl Render for SettingsView {
         if std::mem::take(&mut self.your_voice_pending) {
             let anchor = self.your_voice_focus.clone();
             let scroll = self.page_scroll.clone();
+            let view = cx.weak_entity();
             window.on_next_frame(move |window, cx| {
+                let still_your_voice = view
+                    .read_with(cx, |this, _| {
+                        this.active && this.window_page == Some(SettingsPage::SpeechAndVoices)
+                    })
+                    .unwrap_or(false);
+                if !still_your_voice {
+                    return;
+                }
                 scroll.scroll_to_top_of_item(SpeechAndVoicesCard::YourVoice.scroll_index());
                 if anchor.is_focused(window) {
                     window.focus_next(cx);
