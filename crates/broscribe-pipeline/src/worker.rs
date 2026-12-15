@@ -7780,6 +7780,23 @@ mod follow_up_tests {
         }
     }
 
+    fn remove_in_session(
+        fx: &Fixture,
+        person: &PersonId,
+        sample: &str,
+    ) -> broscribe_core::ops::ReviewEdit {
+        use broscribe_core::ops;
+        let model = &fx.config.profile.speaker_embedding;
+        ops::with_index(&fx.lib, |tx, idx| {
+            ops::record_review_edit(tx, idx, model, |tx, _| {
+                ops::remove_voice_sample(tx, person, sample)
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap()
+    }
+
     #[test]
     fn undo_centroid_removal_refuses_a_later_turn_removal_and_keeps_its_review_cleared() {
         use broscribe_core::ops;
@@ -7792,14 +7809,7 @@ mod follow_up_tests {
         let kept = fx.lib.person_dir(&person).join("identity-checks.json");
         let entry = format!("sample/{}/{model}", fallback.id);
         fsutil::write_json_atomic(&kept, &serde_json::json!({entry: "kept"})).unwrap();
-        let mut removal = ops::with_index(&fx.lib, |tx, idx| {
-            ops::record_review_edit(tx, idx, model, |tx, _| {
-                ops::remove_voice_sample(tx, &person, &fallback.id)
-            })
-        })
-        .unwrap()
-        .1
-        .unwrap();
+        let mut removal = remove_in_session(&fx, &person, &fallback.id);
         assert!(!kept.exists());
         removal.replay(&fx.lib, false).unwrap();
         assert!(kept.exists());
@@ -7828,20 +7838,11 @@ mod follow_up_tests {
 
     #[test]
     fn redo_removal_refuses_turns_learned_while_the_centroid_was_restored() {
-        use broscribe_core::ops;
         let (fx, id, person) = two_sample_speaker(false);
-        let model = &fx.config.profile.speaker_embedding;
         let _name = confirm_in_session(&fx, &id, SpeakerId::new(1).unwrap(), &person);
         let prints = || fx.lib.load_voiceprints(&person).unwrap();
         let fallback = prints().embeddings.remove(0);
-        let mut removal = ops::with_index(&fx.lib, |tx, idx| {
-            ops::record_review_edit(tx, idx, model, |tx, _| {
-                ops::remove_voice_sample(tx, &person, &fallback.id)
-            })
-        })
-        .unwrap()
-        .1
-        .unwrap();
+        let mut removal = remove_in_session(&fx, &person, &fallback.id);
         removal.replay(&fx.lib, false).unwrap();
         let _ = super::tests::run(&fx, &fx._tmp.path().join("cache"));
         let learned = prints();
@@ -7983,6 +7984,41 @@ mod follow_up_tests {
                 .any(|p| p.model == original && prints.explicitly_removed(p))
         );
         (fx, id, person)
+    }
+
+    #[test]
+    fn undo_second_model_copy_removal_restores_only_that_copy() {
+        let (mut fx, _, person) = removed_in_second_model();
+        let prints = || fx.lib.load_voiceprints(&person).unwrap();
+        let before = prints();
+        let copy = before
+            .embeddings
+            .iter()
+            .find(|p| before.explicitly_removed(p))
+            .unwrap();
+        let mut removal = remove_in_session(&fx, &person, &copy.id);
+        let after = prints();
+        assert!(!after.embeddings.contains(copy));
+        for redo in [false, true, false] {
+            removal.replay(&fx.lib, redo).unwrap();
+            let current = prints();
+            let expected = if redo { &after } else { &before };
+            assert_eq!(current.embeddings, expected.embeddings);
+            assert!(current.explicitly_removed(copy));
+        }
+        switch_voice_model(&mut fx, "wespeaker-resnet34-lm");
+        assert_eq!(
+            fx.lib.load_voiceprints(&person).unwrap().embeddings,
+            before.embeddings
+        );
+        // A new decision for the same turn still invalidates the old edit.
+        let _later = remove_in_session(&fx, &person, &copy.id);
+        let latest = fx.lib.load_voiceprints(&person).unwrap();
+        assert_eq!(
+            removal.replay(&fx.lib, true).unwrap_err().code(),
+            "identity_edit_changed"
+        );
+        assert_eq!(fx.lib.load_voiceprints(&person).unwrap(), latest);
     }
 
     #[test]

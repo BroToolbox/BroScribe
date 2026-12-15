@@ -1384,6 +1384,24 @@ impl ProfileChange {
                 state.prints.removed_confirmations.remove(key);
             }
         }
+        // A removal can coexist with a copy saved under a different model.
+        // Allow that pair only on the side where both were recorded. Compare
+        // the decision, since replay issues fresh stamps for queued work.
+        let conflicts_with_removal = |sample: &Voiceprint| {
+            sample
+                .removals(&state.prints.removed_confirmations)
+                .any(|(key, removal)| {
+                    let saved = match self.prints.get(&sample.id) {
+                        Some(change) => change.sides(redo).1.as_ref(),
+                        None => self.known_prints.get(&sample.id),
+                    };
+                    let decision = match self.removed_confirmations.get(key) {
+                        Some(change) => change.sides(redo).1.as_ref(),
+                        None => self.known_removals.get(key).map(|r| &r.decision),
+                    };
+                    saved != Some(sample) || decision != Some(&removal.decision)
+                })
+        };
         let edited_meeting = |sample: &Voiceprint| {
             if edit.merge.is_some() {
                 return None;
@@ -1402,7 +1420,7 @@ impl ProfileChange {
             // Replaying the meeting edit must leave it absent in both directions.
             if value.is_none()
                 && change.before.iter().chain(&change.after).any(|sample| {
-                    edited_meeting(sample).is_some() && state.prints.explicitly_removed(sample)
+                    edited_meeting(sample).is_some() && conflicts_with_removal(sample)
                 })
             {
                 removed_samples.insert(id.clone());
@@ -1510,20 +1528,10 @@ impl ProfileChange {
             .values()
             .any(|change| change.sides(redo).1.is_some());
         if prints.embeddings.iter().any(|p| {
-            if edit.merge.is_some() {
-                // A removal can coexist with an older copy under a different
-                // model. Allow only overlaps already present on the recorded
-                // side. Changed entries passed the exact checks above.
-                return p.removals(&prints.removed_confirmations).any(|(key, r)| {
-                    (!self.prints.contains_key(&p.id) && self.known_prints.get(&p.id) != Some(p))
-                        || (!self.removed_confirmations.contains_key(key)
-                            && self.known_removals.get(key).map(|k| &k.decision)
-                                != Some(&r.decision))
-                });
-            }
-            (self.prints.contains_key(&p.id)
-                || (restoring_removal && !self.known_prints.contains_key(&p.id)))
-                && prints.explicitly_removed(p)
+            (edit.merge.is_some()
+                || self.prints.contains_key(&p.id)
+                || (restoring_removal && self.known_prints.get(&p.id) != Some(p)))
+                && conflicts_with_removal(p)
         }) {
             return Err(changed());
         }
