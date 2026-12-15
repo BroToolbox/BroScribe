@@ -909,6 +909,7 @@ struct ProfileChange {
     prints: BTreeMap<String, Change<Option<Voiceprint>>>,
     print_order: Change<Vec<String>>,
     known_prints: BTreeMap<String, Voiceprint>,
+    known_removals: BTreeMap<String, String>,
     removed_readers: BTreeMap<String, ReaderOwner>,
     removed_confirmations: BTreeMap<String, Change<Option<String>>>,
     kept_checks: BTreeMap<String, Change<Option<identity_checks::KeptValue>>>,
@@ -918,6 +919,10 @@ impl ProfileChange {
     fn between(before: ProfileState, after: ProfileState, merge: bool) -> Self {
         let old_keys = &before.prints.removed_confirmations;
         let new_keys = &after.prints.removed_confirmations;
+        let known_removals = new_keys
+            .iter()
+            .map(|(key, r)| (key.clone(), r.decision.clone()))
+            .collect();
         let removed_confirmations = old_keys
             .keys()
             .chain(new_keys.keys())
@@ -997,10 +1002,66 @@ impl ProfileChange {
             prints,
             print_order,
             known_prints,
+            known_removals,
             removed_readers: BTreeMap::new(),
             removed_confirmations,
             kept_checks,
         }
+    }
+
+    // The worker can replace a People removal with a confirmed sample.
+    // Undo restores the original decision with a fresh activation stamp.
+    fn learned(&mut self, print: Voiceprint) {
+        if let Some(key) = print.confirmation_key()
+            && let Some(decision) = self.known_removals.get(&key)
+        {
+            self.removed_confirmations
+                .entry(key)
+                .or_insert_with(|| Change {
+                    before: Some(decision.clone()),
+                    after: None,
+                });
+        }
+        self.prints.insert(
+            print.id.clone(),
+            Change {
+                before: None,
+                after: Some(print),
+            },
+        );
+    }
+
+    // A repeated line name changes the decision time but keeps the
+    // fingerprint. Ordinary withdrawal therefore leaves its samples alone.
+    fn capture_line_samples(
+        &mut self,
+        current: &Voiceprints,
+        requests: &[queue::ConfirmationRequest],
+    ) -> Result<()> {
+        for request in requests {
+            if request.input["person_id"] != current.person_id.as_str()
+                || request.input.get("lines").is_none()
+            {
+                continue;
+            }
+            let input: super::LineConfirmationInput =
+                serde_json::from_value(request.input.clone()).map_err(|_| changed())?;
+            for print in &current.embeddings {
+                if print.source.meeting_id.as_ref() == Some(&input.meeting_id)
+                    && print.model == input.model
+                    && let Some(fp) = &print.source.line
+                    && input
+                        .lines
+                        .iter()
+                        .any(|line| SegmentFingerprint::from(line) == *fp)
+                    && !self.known_prints.contains_key(&print.id)
+                    && !self.prints.contains_key(&print.id)
+                {
+                    self.learned(print.clone());
+                }
+            }
+        }
+        Ok(())
     }
 
     // A correction can withdraw a speaker's sample without changing that
@@ -2121,13 +2182,7 @@ impl ReviewEdit {
                                     sample.after = Some(print);
                                 } else if !profile.known_prints.contains_key(&print.id) {
                                     added_replacement_sample = true;
-                                    profile.prints.insert(
-                                        print.id.clone(),
-                                        Change {
-                                            before: None,
-                                            after: Some(print),
-                                        },
-                                    );
+                                    profile.learned(print);
                                 }
                             }
                         }
@@ -2340,6 +2395,9 @@ impl ReviewEdit {
         for (id, change) in &mut people {
             let mut profile =
                 ProfileState::load_for_replay(&lib, id, !change.kept_checks.is_empty())?;
+            if !redo && !self.retrying {
+                change.capture_line_samples(&profile.prints, &self.manual_confirmations)?;
+            }
             // Undo cannot move a name back to the source while leaving
             // independently learned speech on the surviving profile.
             if !redo && self.merge.as_ref().is_some_and(|merge| &merge.keep == id) {
@@ -2352,12 +2410,19 @@ impl ReviewEdit {
                     let Some(mid) = &print.source.meeting_id else {
                         continue;
                     };
-                    let supports = |m: &Meeting| {
-                        change.allows_sample(m, &UserSpeakerEvidence::of(m), print, id)
+                    // A correction can exclude a speaker's turn from new
+                    // learning without removing its existing confirmation.
+                    // Only line samples take their owner from the correction.
+                    let owns = |m: &Meeting| {
+                        if print.source.line.is_some() {
+                            super::attribution::line_sample_supported(m, print, id)
+                        } else {
+                            speaker_sample_supported(m, print, id, None)
+                        }
                     };
                     if let Some(restored) = meetings.get(mid)
-                        && !supports(restored)
-                        && supports(&originals[mid])
+                        && !owns(restored)
+                        && owns(&originals[mid])
                     {
                         return Err(changed());
                     }

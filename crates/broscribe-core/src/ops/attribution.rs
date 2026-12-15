@@ -296,9 +296,19 @@ pub fn set_utterance_people(
             overridden.insert(decision);
         }
         if person.as_ref() == Some(&e.person_id) && !unchanged.contains(&k) {
-            // Already attributed to this person: keep its original time.
+            // A repeated decision with eligible audio needs its own time
+            // so Undo invalidates the extraction without removing the name.
+            let renew = tx.review_edit.is_some()
+                && meeting
+                    .recording
+                    .as_ref()
+                    .is_some_and(|r| r.state == schema::RecordingState::Available)
+                && clean_line_ranges(&meeting, &SegmentFingerprint::from(e))
+                    .next()
+                    .is_some();
             unchanged.push(k);
             kept.push(UtterancePerson {
+                at: if renew { at } else { e.at },
                 live_decision: None,
                 ..e.clone()
             });
@@ -358,7 +368,7 @@ pub fn set_utterance_people(
     // feature, or retry an extraction whose audio was unavailable.
     if let Some(person) = &person {
         if let Some(capture) = &mut tx.review_edit {
-            capture.mark_explicit_line_consent(&lib, person)?;
+            capture.person(&lib, person)?;
         }
         let lines = meeting.utterance_people.iter().filter(|line| {
             &line.person_id == person

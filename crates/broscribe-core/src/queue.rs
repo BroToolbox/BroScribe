@@ -958,8 +958,10 @@ impl Queue {
                 let rebuild = job.state == JobState::Done
                     && (kind == PLAYBACK_KIND
                         || (kind == CONFIRM_KIND
-                            && input.get("naming_revision").is_some()
-                            && input.get("live_promotion_at").is_none()));
+                            && input.get("live_promotion_at").is_none()
+                            && (input.get("naming_revision").is_some()
+                                || (input.get("lines").is_some()
+                                    && input["preserve_existing_samples"] == false))));
                 if job.state != JobState::Done || rebuild {
                     require_job_profile(tx.library(), &job)?;
                 }
@@ -1029,20 +1031,23 @@ impl Queue {
         }
         // A repeated explicit name can authorize learning again after Forget
         // or a sample removal. Deduplicate only identical stamped requests.
-        if input.get("speaker_id").is_some()
-            && input.get("live_promotion_at").is_none()
-            && input["preserve_existing_samples"] != true
-        {
+        let explicit =
+            input.get("live_promotion_at").is_none() && input["preserve_existing_samples"] != true;
+        let key = if explicit && input.get("speaker_id").is_some() {
             let speaker =
                 crate::SpeakerId::parse(input["speaker_id"].as_str().unwrap_or_default())?;
             let meeting = tx.load_meeting(revision.meeting())?;
             input["naming_revision"] = naming_revision(&meeting, speaker)?.into();
             let digest = sha256_hex(input.to_string().as_bytes());
-            let key = format!("{key}/explicit/{digest}");
+            format!("{key}/explicit/{digest}")
+        } else {
+            key.to_owned()
+        };
+        // Redo of a speaker or line name must reuse the original removal
+        // stamps. A removal made while undone takes precedence.
+        if explicit && (input.get("speaker_id").is_some() || input.get("lines").is_some()) {
             let profile = tx.library().job_profile().map(str::to_owned);
             if let Some(edit) = &mut tx.review_edit {
-                // Redo must reuse the original authorization, including the
-                // removal stamps. It must not stamp consent a second time.
                 edit.manual_confirmations.push(ConfirmationRequest {
                     key: key.clone(),
                     input: input.clone(),
@@ -1050,9 +1055,8 @@ impl Queue {
                     profile,
                 });
             }
-            return self.enqueue(tx, CONFIRM_KIND, &key, input);
         }
-        self.enqueue(tx, CONFIRM_KIND, key, input)
+        self.enqueue(tx, CONFIRM_KIND, &key, input)
     }
 
     /// Enqueues an explicit request for `(kind, key)` with `input`, under the

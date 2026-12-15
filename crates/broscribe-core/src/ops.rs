@@ -1573,18 +1573,18 @@ pub fn name_speaker(
         prints.push(sample);
     }
 
-    // Reconfirming an unchanged name after Forget is a new decision even
-    // when the worker will supply the first sample. Undo must invalidate
-    // that request without having to change the displayed name.
+    // A session can renew a removed turn even if the name and centroid
+    // stay the same. Undo must invalidate that particular learning request.
+    let can_sample = meeting
+        .recording
+        .as_ref()
+        .is_some_and(|r| r.state == RecordingState::Available)
+        && transcript_edits::has_eligible_turn(&meeting, speaker_id);
     let renewed = speaker.assignment == Assignment::Confirmed
         && speaker.named_person() == Some(&pid)
-        && (!prints.is_empty()
-            || (meeting
-                .recording
-                .as_ref()
-                .is_some_and(|r| r.state == RecordingState::Available)
-                && transcript_edits::has_eligible_turn(&meeting, speaker_id)))
-        && speaker_voice_is_forgotten(&lib, &meeting, speaker, embedder_model)?;
+        && ((tx.review_edit.is_some() && can_sample && speaker.live_promotion.is_none())
+            || ((!prints.is_empty() || can_sample)
+                && speaker_voice_is_forgotten(&lib, &meeting, speaker, embedder_model)?));
     if renewed {
         meeting
             .speaker_forget_revisions
