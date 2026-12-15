@@ -1136,6 +1136,8 @@ fn mcp_enable_then_unregister_preserves_siblings_and_renders_per_agent_actions()
     assert_eq!(claude["action"], "unregister");
 
     let text = f.text(&["mcp", "status"]);
+    assert!(text.contains("Last registration result ("), "{text}");
+    assert!(!text.contains("(enable, "), "{text}");
     assert!(text.contains("  codex: ok\n"), "{text}");
     assert!(text.contains("  claude (unregister): ok\n"), "{text}");
 
@@ -1192,4 +1194,17 @@ fn mcp_tools_set_accepts_spec_stdin_and_quotes_empty_tool_error() {
             .contains("\"\""),
         "{empty_name}"
     );
+}
+
+#[test]
+fn mcp_register_refuses_malformed_config_before_running_vendor_command() {
+    let f = Fixture::new(&[("codex", STATEFUL)]);
+    let data = f.deps.paths.data_dir();
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("config.toml"), "[not valid toml").unwrap();
+
+    let err = f.fails(&["mcp", "register", "codex"]);
+    assert_eq!(err["error"]["code"], "invalid_input");
+    assert!(f.log("codex").is_empty(), "vendor CLI must not run");
+    assert!(!data.join("mcp-registrations.json").exists());
 }

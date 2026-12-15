@@ -1027,12 +1027,12 @@ fn unregister(
 /// enable|disable`.
 const LAST_FILE: &str = "mcp-registrations.json";
 
-/// The result of the last `mcp enable|disable` (`last` in `mcp status` and
-/// `agents status`): what each vendor command answered then, not what each
-/// agent's own config holds now. Holds no transcript text.
+/// The result of the last `mcp enable|disable|register|unregister` (`last` in
+/// `mcp status` and `agents status`): what each vendor command answered then,
+/// not what each agent's own config holds now. Holds no transcript text.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct LastRegistration {
-    /// `enable` or `disable`.
+    /// `enable`, `disable`, `register`, or `unregister`.
     action: String,
     /// RFC 3339, UTC.
     at: String,
@@ -1084,11 +1084,19 @@ fn write_last(
     let Some(last) = last else {
         return Ok(());
     };
-    writeln!(
-        out,
-        "Last registration result ({}, {}):",
-        last.action, last.at
-    )?;
+    let mixed = last
+        .agents
+        .iter()
+        .any(|a| a.action.as_deref().is_some_and(|act| act != last.action));
+    if mixed {
+        writeln!(out, "Last registration result ({}):", last.at)?;
+    } else {
+        writeln!(
+            out,
+            "Last registration result ({}, {}):",
+            last.action, last.at
+        )?;
+    }
     if last.agents.is_empty() {
         writeln!(out, "  no agent CLI was found")?;
     }
@@ -1326,6 +1334,7 @@ pub(super) fn mcp_register(ctx: &mut Ctx<'_>, id: &str, register_it: bool) -> Re
         .find(|agent| agent.spec.id == spec.id)
         .ok_or_else(|| Error::NotFound(format!("{} was not found on this computer", spec.name)))?;
     let _lock = AgentsLock::acquire(ctx.data_dir(), AgentsLock::WAIT)?;
+    let enabled = ctx.config()?.mcp_enabled();
     let outcome = if register_it {
         register(env, &deps.execution, &agent)
     } else {
@@ -1371,7 +1380,6 @@ pub(super) fn mcp_register(ctx: &mut Ctx<'_>, id: &str, register_it: bool) -> Re
             message: format!("{}: {message}", spec.name),
         });
     }
-    let enabled = ctx.config()?.mcp_enabled();
     let value = json!({
         "agent": spec.id,
         "action": action,
