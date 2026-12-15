@@ -7407,6 +7407,103 @@ mod follow_up_tests {
         );
     }
 
+    fn merge_profiles(
+        fx: &Fixture,
+        keep: &PersonId,
+        source: &PersonId,
+    ) -> broscribe_core::ops::ReviewEdit {
+        use broscribe_core::ops;
+        let model = &fx.config.profile.speaker_embedding;
+        let pair = ops::PersonPair::new(keep.clone(), source.clone());
+        let request = ops::MergePeople {
+            revision: ops::preview_person_merge(&fx.lib, &pair, model)
+                .unwrap()
+                .revision,
+            keep: keep.clone(),
+            source: source.clone(),
+        };
+        ops::with_index(&fx.lib, |tx, idx| {
+            ops::record_review_edit(tx, idx, model, |tx, idx| {
+                ops::merge_people(tx, idx, &request, model, None)
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap()
+    }
+
+    #[test]
+    fn redo_profile_merge_respects_a_new_removal_on_the_survivor() {
+        check_new_profile_removal(false);
+    }
+
+    #[test]
+    fn redo_profile_merge_preserves_a_new_removal_on_the_source() {
+        check_new_profile_removal(true);
+    }
+
+    fn check_new_profile_removal(on_source: bool) {
+        use broscribe_core::ops;
+        let (fx, id, keep) = three_turns_with_confirmed_first();
+        let model = &fx.config.profile.speaker_embedding;
+        let cache = fx._tmp.path().join("cache");
+        let attribute = |segment: usize, name: &str| {
+            let result = ops::with_index(&fx.lib, |tx, idx| {
+                let fp = ops::segment_fingerprint(&tx.load_meeting(&id)?.segments[segment]);
+                ops::record_review_edit(tx, idx, model, |tx, idx| {
+                    ops::set_utterance_people(tx, idx, &id, &[fp], Some(name), model)
+                })
+            })
+            .unwrap();
+            let _ = super::tests::run(&fx, &cache);
+            result
+        };
+        let source = attribute(1, "Synthetic Bo").0.utterance_people[0]
+            .person_id
+            .clone();
+        let mut merge = merge_profiles(&fx, &keep, &source);
+        merge.replay(&fx.lib, false).unwrap();
+
+        // A second session restores the transcript but leaves a People removal in place.
+        let (owner, segment) = if on_source { (&source, 2) } else { (&keep, 1) };
+        let (meeting, edit) = attribute(segment, owner.as_str());
+        let fp = ops::segment_fingerprint(&meeting.segments[segment]);
+        let sample = fx
+            .lib
+            .load_voiceprints(owner)
+            .unwrap()
+            .embeddings
+            .into_iter()
+            .find(|p| p.source.line.as_ref() == Some(&fp))
+            .unwrap();
+        fx.lib
+            .write(|tx| ops::remove_voice_sample(tx, owner, &sample.id))
+            .unwrap();
+        edit.unwrap().replay(&fx.lib, false).unwrap();
+        assert!(
+            fx.lib
+                .load_voiceprints(owner)
+                .unwrap()
+                .explicitly_removed(&sample)
+        );
+
+        let snapshot = || {
+            (
+                fx.lib.load_meeting(&id).unwrap(),
+                fx.lib.load_voiceprints(&keep).unwrap(),
+                fx.lib.load_voiceprints(&source).unwrap(),
+            )
+        };
+        let before = snapshot();
+        assert_eq!(before.0.utterance_people[0].person_id, source);
+        assert!(before.2.embeddings.iter().any(|p| p.source.line.is_some()));
+        assert_eq!(
+            merge.replay(&fx.lib, true).unwrap_err().code(),
+            "identity_edit_changed"
+        );
+        assert_eq!(snapshot(), before);
+    }
+
     #[test]
     fn profile_merge_keeps_a_forgotten_line_private_through_undo() {
         check_profile_merge_line_consent(true);
@@ -7449,22 +7546,7 @@ mod follow_up_tests {
                 .write(|tx| ops::remove_voice_sample(tx, &source, &sample.id))
                 .unwrap();
         }
-        let pair = ops::PersonPair::new(keep.clone(), source.clone());
-        let request = ops::MergePeople {
-            revision: ops::preview_person_merge(&fx.lib, &pair, model)
-                .unwrap()
-                .revision,
-            keep: keep.clone(),
-            source,
-        };
-        let mut merge = ops::with_index(&fx.lib, |tx, idx| {
-            ops::record_review_edit(tx, idx, model, |tx, idx| {
-                ops::merge_people(tx, idx, &request, model, None)
-            })
-        })
-        .unwrap()
-        .1
-        .unwrap();
+        let mut merge = merge_profiles(&fx, &keep, &source);
         let removed = |id| {
             fx.lib
                 .load_voiceprints(id)
@@ -7474,7 +7556,7 @@ mod follow_up_tests {
         assert_eq!(removed(&keep), !forget);
         merge.replay(&fx.lib, false).unwrap();
         assert!(!removed(&keep));
-        assert_eq!(removed(&request.source), !forget);
+        assert_eq!(removed(&source), !forget);
         merge.replay(&fx.lib, true).unwrap();
         assert_eq!(removed(&keep), !forget);
         let mut edit = ops::with_index(&fx.lib, |tx, idx| {

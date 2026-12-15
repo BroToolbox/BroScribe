@@ -1252,8 +1252,20 @@ impl ProfileChange {
                 }
             }
         }
-        // A merged-away profile must never lose samples learned since Undo.
-        if state.details.is_none() && !state.prints.embeddings.is_empty() {
+        // A profile merge must preserve independent decisions on both sides.
+        // Check the result after applying both the sample and removal deltas.
+        let prints = &state.prints;
+        if state.details.is_none()
+            && (!prints.embeddings.is_empty() || !prints.removed_confirmations.is_empty())
+        {
+            return Err(changed());
+        }
+        if edit.merge.is_some()
+            && prints
+                .embeddings
+                .iter()
+                .any(|p| prints.explicitly_removed(p))
+        {
             return Err(changed());
         }
         Ok(())
