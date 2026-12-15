@@ -446,11 +446,21 @@ pub enum Call {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         library: Option<std::path::PathBuf>,
     },
+    /// Legacy write: the saved choice can only lower the app rule.
     #[serde(rename = "calendar.policy")]
     CalendarPolicy {
         event_id: String,
         policy: broscribe_core::calendar::EventRecordingPolicy,
     },
+    /// Save a choice that replaces the app rule for this occurrence.
+    #[serde(rename = "calendar.policy.override")]
+    CalendarPolicyOverride {
+        event_id: String,
+        policy: broscribe_core::calendar::EventRecordingPolicy,
+    },
+    /// Return the occurrence to its app rule.
+    #[serde(rename = "calendar.policy.clear")]
+    CalendarPolicyClear { event_id: String },
     #[serde(rename = "audio_check")]
     AudioCheck { seconds: f64 },
     /// A bounded helper-owned setup capture; result is a private WAV path.
@@ -613,6 +623,8 @@ impl Call {
             Call::DetectReload => "detect.reload",
             Call::CalendarUpcoming { .. } => "calendar.upcoming",
             Call::CalendarPolicy { .. } => "calendar.policy",
+            Call::CalendarPolicyOverride { .. } => "calendar.policy.override",
+            Call::CalendarPolicyClear { .. } => "calendar.policy.clear",
             Call::AudioCheck { .. } => "audio_check",
             Call::CaptureSample { .. } => "capture_sample",
             Call::CaptureSampleStop { .. } => "capture_sample_stop",
@@ -2080,6 +2092,64 @@ mod extension_tests {
                 !matches!(request.call, Call::DetectStatus)
             );
         }
+    }
+
+    #[test]
+    fn calendar_policy_stays_v9_compatible_and_requires_explicit_clear() {
+        use broscribe_core::calendar::EventRecordingPolicy;
+        use serde_json::json;
+        let raw = |method: &str, params: Value| {
+            json!({"v": PROTOCOL_VERSION, "id": "r-1", "method": method, "params": params})
+                .to_string()
+        };
+        let parse =
+            |method: &str, params: Value| Request::parse(&raw(method, params)).unwrap().call;
+        // The legacy method only lowers, even if a caller sends the old flag.
+        let legacy = Call::CalendarPolicy {
+            event_id: "e".into(),
+            policy: EventRecordingPolicy::Auto,
+        };
+        assert_eq!(
+            parse(
+                "calendar.policy",
+                json!({"event_id": "e", "policy": "auto"})
+            ),
+            legacy
+        );
+        assert_eq!(
+            parse(
+                "calendar.policy",
+                json!({"event_id": "e", "policy": "auto", "explicit_override": true})
+            ),
+            legacy
+        );
+        // Omitting or sending null `policy` on `calendar.policy` must fail, never clear.
+        assert!(Request::parse(&raw("calendar.policy", json!({"event_id": "e"}))).is_err());
+        assert!(
+            Request::parse(&raw(
+                "calendar.policy",
+                json!({"event_id": "e", "policy": null})
+            ))
+            .is_err()
+        );
+        assert_eq!(
+            parse("calendar.policy.clear", json!({"event_id": "e"})),
+            Call::CalendarPolicyClear {
+                event_id: "e".into(),
+            }
+        );
+        assert!(
+            Request::parse(&raw("calendar.policy.override", json!({"event_id": "e"}))).is_err()
+        );
+        let explicit = Call::CalendarPolicyOverride {
+            event_id: "e".into(),
+            policy: EventRecordingPolicy::Never,
+        };
+        let wire = Request::new(explicit.clone()).to_line().unwrap();
+        let value: Value = serde_json::from_str(&wire).unwrap();
+        assert_eq!(value["method"], "calendar.policy.override");
+        assert_eq!(value["params"], json!({"event_id": "e", "policy": "never"}));
+        assert_eq!(Request::parse(&wire).unwrap().call, explicit);
     }
 
     #[test]

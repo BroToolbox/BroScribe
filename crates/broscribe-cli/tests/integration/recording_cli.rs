@@ -4690,6 +4690,68 @@ fn granted_status() -> Value {
 }
 
 #[test]
+fn calendar_policy_sends_explicit_choices_and_default_clears() {
+    use broscribe_core::calendar::EventRecordingPolicy as Choice;
+    use broscribe_ipc::Call;
+
+    let tmp = temp_home();
+    let deps = fixture(tmp.path());
+    let event = "a".repeat(64);
+    let call = |policy| Call::CalendarPolicyOverride {
+        event_id: event.clone(),
+        policy,
+    };
+    let saved = serde_json::json!({"event_id": event, "effective_policy": null});
+    let server = fake_agent(
+        &deps,
+        vec![
+            (call(Choice::Auto), Ok(saved.clone())),
+            (call(Choice::Ask), Ok(saved.clone())),
+            (call(Choice::Never), Ok(saved.clone())),
+            (
+                Call::CalendarPolicyClear {
+                    event_id: event.clone(),
+                },
+                Ok(saved.clone()),
+            ),
+        ],
+    );
+    for word in ["auto", "ask", "never", "default"] {
+        let (code, value) = command(&deps, &["calendar", "policy", &event, word]);
+        assert_eq!(code, 0, "{word}: {value}");
+        assert_eq!(value, saved);
+    }
+    server.join().unwrap();
+}
+
+#[test]
+fn calendar_policy_override_reports_an_older_agents_rejection() {
+    use broscribe_core::calendar::EventRecordingPolicy;
+    use broscribe_ipc::{Call, IpcError};
+
+    let tmp = temp_home();
+    let deps = fixture(tmp.path());
+    let event = "a".repeat(64);
+    let server = fake_agent(
+        &deps,
+        vec![(
+            Call::CalendarPolicyOverride {
+                event_id: event.clone(),
+                policy: EventRecordingPolicy::Never,
+            },
+            Err(IpcError::new(
+                IpcError::INVALID_REQUEST,
+                "unknown variant `calendar.policy.override`",
+            )),
+        )],
+    );
+    let (code, value) = command(&deps, &["calendar", "policy", &event, "never"]);
+    assert_ne!(code, 0, "{value}");
+    assert_eq!(value["error"]["code"], "invalid_input");
+    server.join().unwrap();
+}
+
+#[test]
 fn system_calendar_needs_no_oauth_client_and_never_runs_without_the_agent() {
     let tmp = temp_home();
     let deps = fixture(tmp.path());

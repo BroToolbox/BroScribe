@@ -120,8 +120,9 @@ pub struct GoogleCalendarStamp {
     pub selection_generation: u64,
 }
 
-/// A recording preference for one calendar occurrence. It can only restrict
-/// the meeting-app detection policy that would otherwise apply.
+/// A recording preference for one calendar occurrence. Explicit overrides
+/// replace the meeting-app policy in both directions; legacy preferences only
+/// restrict it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum EventRecordingPolicy {

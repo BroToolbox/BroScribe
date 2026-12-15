@@ -92,8 +92,8 @@ pub(crate) fn poll(
         };
         detector.set_watched(watched);
         let cache = OnceCell::new();
-        let polled = detector.poll_with_policy_cap(|app, at| {
-            crate::calendar::detection_cap(s, &cache, app, at.wall.into())
+        let polled = detector.poll_with_event_policy(|app, at| {
+            crate::calendar::detection_policy(s, &cache, app, at.wall.into())
         });
         *lock(&s.auto_stop_candidates) = detector
             .candidates()
@@ -209,8 +209,9 @@ pub(crate) fn reload(
         if let Some(rules) = settings.rules {
             detector.set_rules(rules);
         }
+        let config_unreadable = settings.overrides.is_none();
         let policies = broscribe_detect::Settings::policies(settings.overrides, detector.rules());
-        detector.set_policies(policies, recording)
+        detector.set_policies(policies, recording, config_unreadable)
     };
     Ok((status(shared)?, events))
 }

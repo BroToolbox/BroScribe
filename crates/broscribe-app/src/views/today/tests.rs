@@ -718,7 +718,11 @@ mod cases {
         fn call(&self, call: Call) -> Result<Value, IpcError> {
             let value = match &call {
                 Call::CalendarUpcoming { .. } => serde_json::to_value(&self.agenda).unwrap(),
-                Call::CalendarPolicy { .. } | Call::RecordRetry { .. } => json!({}),
+                // This hold is silent at save time. The next agenda can already differ.
+                Call::CalendarPolicyOverride { .. } => {
+                    json!({"policy_label": "Won’t record automatically"})
+                }
+                Call::RecordRetry { .. } => json!({}),
                 other => panic!("unexpected call {other:?}"),
             };
             self.calls.lock().unwrap().push(call);
@@ -976,6 +980,7 @@ mod cases {
                     policy: Some(super::super::EventRecordingPolicy::Auto),
                     app_policy: None,
                     policy_overridden: false,
+                    explicit_override: false,
                     policy_applies: false,
                     effective_policy: None,
                     policy_label: "Recording policy unconfirmed".into(),
@@ -1049,7 +1054,7 @@ mod cases {
                     .policy_feedback
                     .as_ref()
                     .map(|(_, _, words)| words.as_str()),
-                Some("Saved. Recording policy unconfirmed.")
+                Some("Recording preference saved.")
             );
         });
         let calls = agent.calls.lock().unwrap();
@@ -1057,7 +1062,7 @@ mod cases {
             matches!(
                 calls.as_slice(),
                 [Call::CalendarUpcoming { library: Some(_), limit: 4 },
-                 Call::CalendarPolicy { event_id: id, policy: super::super::EventRecordingPolicy::Ask },
+                 Call::CalendarPolicyOverride { event_id: id, policy: super::super::EventRecordingPolicy::Ask },
                  Call::CalendarUpcoming { .. }]
                  if id == &event_id
             ),
@@ -1088,7 +1093,7 @@ mod cases {
     }
 
     #[gpui::test]
-    fn r21_neon_today_shows_and_enforces_the_app_recording_cap(cx: &mut TestAppContext) {
+    fn r21_neon_today_shows_the_app_rule_and_lets_an_event_override_it(cx: &mut TestAppContext) {
         cx.update(crate::ui::theme::init);
         let dir = tempfile::tempdir().unwrap();
         let state = state(cx, dir.path());
@@ -1110,6 +1115,7 @@ mod cases {
                     policy: Some(super::super::EventRecordingPolicy::Auto),
                     app_policy: Some(super::super::EventRecordingPolicy::Ask),
                     policy_overridden: true,
+                    explicit_override: false,
                     policy_applies: true,
                     effective_policy: Some(super::super::EventRecordingPolicy::Ask),
                     policy_label: "Will ask before recording".into(),
@@ -1137,7 +1143,7 @@ mod cases {
         visual.update(|window, cx| {
             let tree = a11y_tree::draw_and_read(window, cx);
             let auto = &tree.nodes[tree.find("today-policy-option-auto")];
-            assert!(!auto.actions.iter().any(|action| action == "Click"));
+            assert!(auto.actions.iter().any(|action| action == "Click"));
             assert!(
                 tree.nodes
                     .iter()
@@ -1166,12 +1172,6 @@ mod cases {
                 }
             })
         });
-        crate::ui::kit::dialog_gate::click(
-            visual,
-            "today-policy-option-auto",
-            gpui::Role::RadioButton,
-        );
-        assert!(view.read_with(visual, |view, cx| view.policy_popover.is_open(cx)));
         crate::ui::kit::dialog_gate::click(visual, "today-recording-settings", gpui::Role::Button);
         assert_eq!(
             *settings.lock().unwrap(),
@@ -1183,8 +1183,30 @@ mod cases {
                 .lock()
                 .unwrap()
                 .iter()
-                .all(|call| !matches!(call, Call::CalendarPolicy { .. }))
+                .all(|call| !matches!(call, Call::CalendarPolicyOverride { .. }))
         );
+        // Choosing above the app rule is an explicit override of it.
+        visual.update(|window, cx| {
+            view.read(cx).policy_opener.clone().focus(window, cx);
+            a11y_tree::draw_and_read(window, cx);
+        });
+        press(visual, "enter");
+        visual.update(|window, cx| {
+            a11y_tree::draw_and_read(window, cx);
+        });
+        crate::ui::kit::dialog_gate::click(
+            visual,
+            "today-policy-option-auto",
+            gpui::Role::RadioButton,
+        );
+        visual.run_until_parked();
+        assert!(agent.calls.lock().unwrap().iter().any(|call| matches!(
+            call,
+            Call::CalendarPolicyOverride {
+                policy: super::super::EventRecordingPolicy::Auto,
+                ..
+            }
+        )));
     }
 
     #[gpui::test]

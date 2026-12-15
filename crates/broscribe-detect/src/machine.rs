@@ -75,7 +75,7 @@ pub enum DetectState {
     Asking,
     /// A meeting is detected (recording).
     Active,
-    /// Ignored by the user (or stopped manually) until the app releases the mic.
+    /// Silenced by Ignore, Stop or an event exclusion until the app releases the mic.
     Ignored,
     /// Just ended; no new detection for this app until the cooldown passes.
     Cooldown,
@@ -94,9 +94,25 @@ struct Pending {
     sample: Option<PolicySample>,
 }
 
+/// A policy change awaiting validation against the next qualifying sighting.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Rearm {
+    AppRule,
+    Occurrence(String),
+}
+
 #[derive(Clone, Debug)]
 enum AppState {
     Idle,
+    /// Only the app rule silenced this hold. A rule change can rearm it.
+    /// The calendar is sampled just once per hold. Reports `Idle` publicly.
+    OffHeld {
+        released_at: Option<Instant>,
+        sample: Option<PolicySample>,
+        // A pending occurrence takes priority without consuming a rule change.
+        rule_raised: bool,
+        rearm: Option<Rearm>,
+    },
     Asking {
         released_at: Option<Instant>,
         pending: Pending,
@@ -118,7 +134,7 @@ enum AppState {
 impl AppState {
     fn public(&self) -> DetectState {
         match self {
-            AppState::Idle => DetectState::Idle,
+            AppState::Idle | AppState::OffHeld { .. } => DetectState::Idle,
             AppState::Asking { .. } => DetectState::Asking,
             AppState::Active { .. } => DetectState::Active,
             AppState::Ignored { .. } => DetectState::Ignored,
@@ -142,10 +158,41 @@ fn released_for(
     Some(now.saturating_duration_since(since))
 }
 
-fn policy_for(rule: &AppRule, overrides: &PolicyOverrides, titles_unknown: bool) -> Policy {
-    let policy = overrides.get(&rule.id).copied().unwrap_or(rule.policy);
-    if rule.needs_title() && titles_unknown {
-        policy.min(rule.policy_without_titles.unwrap_or(policy))
+/// The per-app policies in force.
+#[derive(Clone, Copy)]
+struct Policies<'a> {
+    overrides: &'a PolicyOverrides,
+    /// `config.toml` does not load, so `overrides` is only a fail-safe cap.
+    config_unreadable: bool,
+}
+
+/// The policy an app may use now. A calendar choice sampled at detection
+/// either lowers the app's rule ([`PolicyChoice::Cap`]) or replaces it
+/// ([`PolicyChoice::Override`]). Unreadable window titles still cap the result
+/// at the rule's `policy_without_titles`, and an unreadable `config.toml`
+/// keeps even an explicit choice at `ask`.
+fn effective_policy(
+    rule: &AppRule,
+    policies: Policies<'_>,
+    titles_unknown: bool,
+    sample: Option<&PolicySample>,
+) -> Policy {
+    let configured = policies
+        .overrides
+        .get(&rule.id)
+        .copied()
+        .unwrap_or(rule.policy);
+    let policy = match sample.map(|s| s.choice) {
+        None => configured,
+        Some(PolicyChoice::Cap(cap)) => configured.min(cap),
+        Some(PolicyChoice::IncompleteCalendar) => configured.min(Policy::Ask),
+        Some(PolicyChoice::Override(choice)) if policies.config_unreadable => {
+            choice.min(Policy::Ask)
+        }
+        Some(PolicyChoice::Override(choice)) => choice,
+    };
+    if titles_unknown {
+        policy.min(rule.unreadable_title_cap().unwrap_or(policy))
     } else {
         policy
     }
@@ -161,10 +208,21 @@ pub struct OpenDetection {
     pub sample: Option<PolicySample>,
 }
 
-/// The occurrence association and its policy cap when the mic was detected.
+/// What a linked calendar occurrence says about the app's rule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PolicyChoice {
+    /// At most this policy: the app's rule decides below it.
+    Cap(Policy),
+    /// The calendar could hide an exclusion. Cap at Ask and defer rearm validation.
+    IncompleteCalendar,
+    /// The user's explicit choice for this occurrence, above or below the app's rule.
+    Override(Policy),
+}
+
+/// The occurrence association and its policy choice when the mic was detected.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PolicySample {
-    pub maximum: Policy,
+    pub choice: PolicyChoice,
     pub occurrence_id: Option<String>,
     pub detected_at: SystemTime,
 }
@@ -172,6 +230,8 @@ pub struct PolicySample {
 #[derive(Debug, Default)]
 pub struct DetectionMachine {
     states: HashMap<String, AppState>,
+    /// `config.toml` does not load, so the app policies are only a fail-safe cap.
+    config_unreadable: bool,
 }
 
 impl DetectionMachine {
@@ -179,11 +239,78 @@ impl DetectionMachine {
         Self::default()
     }
 
+    /// Whether the per-app policies come from the fail-safe cap because
+    /// `config.toml` does not load. Set before applying the policies.
+    pub fn set_config_unreadable(&mut self, unreadable: bool) {
+        self.config_unreadable = unreadable;
+    }
+
+    pub fn config_unreadable(&self) -> bool {
+        self.config_unreadable
+    }
+
     /// The state of one app (`Idle` for apps never seen).
     pub fn state(&self, app_id: &str) -> DetectState {
         self.states
             .get(app_id)
             .map_or(DetectState::Idle, AppState::public)
+    }
+
+    /// Whether `app_id` is currently latched quiet for an ongoing mic hold.
+    pub fn is_off_held(&self, app_id: &str) -> bool {
+        matches!(self.states.get(app_id), Some(AppState::OffHeld { .. }))
+    }
+
+    /// Why a quiet microphone hold may start recording on a later poll.
+    pub fn pending_rearm(&self, app_id: &str) -> Option<&Rearm> {
+        match self.states.get(app_id) {
+            Some(AppState::OffHeld { rearm, .. }) => rearm.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// Apply a saved policy to a uniquely matched, still-latched hold.
+    pub fn update_off_held(
+        &mut self,
+        app_id: &str,
+        occurrence: &str,
+        choice: Option<PolicyChoice>,
+    ) {
+        let Some(state) = self.states.get_mut(app_id) else {
+            return;
+        };
+        let AppState::OffHeld {
+            released_at,
+            sample,
+            rule_raised,
+            rearm,
+        } = state
+        else {
+            return;
+        };
+        // A later calendar window must not take over a call already associated
+        // with another occurrence. An early join can still have no ID.
+        if sample
+            .as_ref()
+            .and_then(|s| s.occurrence_id.as_deref())
+            .is_some_and(|id| id != occurrence)
+        {
+            return;
+        }
+        match choice {
+            Some(PolicyChoice::Cap(Policy::Off) | PolicyChoice::Override(Policy::Off)) => {
+                *state = AppState::Ignored {
+                    released_at: *released_at,
+                };
+            }
+            Some(PolicyChoice::Override(_)) => {
+                *rearm = Some(Rearm::Occurrence(occurrence.to_owned()))
+            }
+            _ if matches!(rearm, Some(Rearm::Occurrence(id)) if id == occurrence) => {
+                *rearm = rule_raised.then_some(Rearm::AppRule);
+            }
+            _ => {}
+        }
     }
 
     /// Whether any app is past `Idle`/`Cooldown` (the poller then keeps
@@ -230,18 +357,22 @@ impl DetectionMachine {
         overrides: &PolicyOverrides,
         sightings: &BTreeMap<String, Sighting>,
     ) -> Vec<DetectEvent> {
-        self.step_with_policy_cap(now, rules, overrides, sightings, |_| None)
+        self.step_with_event_policy(now, rules, overrides, sightings, |_| None)
     }
 
-    pub(crate) fn step_with_policy_cap(
+    pub(crate) fn step_with_event_policy(
         &mut self,
         now: Instant,
         rules: &DetectRules,
         overrides: &PolicyOverrides,
         sightings: &BTreeMap<String, Sighting>,
-        mut policy_cap: impl FnMut(&str) -> Option<PolicySample>,
+        mut event_policy: impl FnMut(&str) -> Option<PolicySample>,
     ) -> Vec<DetectEvent> {
         let timing = rules.timing();
+        let policies = Policies {
+            overrides,
+            config_unreadable: self.config_unreadable,
+        };
         let mut events = Vec::new();
         for rule in rules.apps() {
             let absent;
@@ -258,9 +389,9 @@ impl DetectionMachine {
                 now,
                 timing,
                 rule,
-                overrides,
+                policies,
                 sighting,
-                &mut policy_cap,
+                &mut event_policy,
             ) {
                 events.push(event);
             }
@@ -293,12 +424,31 @@ impl DetectionMachine {
             .cloned()
             .collect();
         ids.sort();
+        let config_unreadable = self.config_unreadable;
         let mut events = Vec::new();
         for app_id in ids {
             let (Some(rule), Some(state)) = (rules.app(&app_id), self.states.get_mut(&app_id))
             else {
                 continue;
             };
+            let policies = Policies {
+                overrides,
+                config_unreadable,
+            };
+            if let AppState::OffHeld {
+                sample,
+                rule_raised,
+                rearm,
+                ..
+            } = state
+            {
+                *rule_raised =
+                    effective_policy(rule, policies, false, sample.as_ref()) != Policy::Off;
+                if !matches!(rearm, Some(Rearm::Occurrence(_))) {
+                    *rearm = rule_raised.then_some(Rearm::AppRule);
+                }
+                continue;
+            }
             let asking = matches!(state, AppState::Asking { .. });
             let (AppState::Active {
                 released_at,
@@ -313,8 +463,12 @@ impl DetectionMachine {
             };
             let released_at = *released_at;
             let mut pending = pending.clone();
-            let policy = policy_for(rule, overrides, pending.titles_unknown)
-                .min(pending.sample.as_ref().map_or(Policy::Auto, |s| s.maximum));
+            let policy = effective_policy(
+                rule,
+                policies,
+                pending.titles_unknown,
+                pending.sample.as_ref(),
+            );
             *state = match (policy, asking, pending.policy) {
                 (Policy::Off, ..) => {
                     if asking {
@@ -395,11 +549,22 @@ impl DetectionMachine {
         }
     }
 
-    /// The user stopped a detected recording (or dismissed a prompt) by
-    /// hand: no events; the app stays quiet until it releases the mic.
+    /// Stop covers calls started from a reminder too, even if the app rule
+    /// had silenced detection. Stay quiet until the app releases the mic.
     pub fn dismiss(&mut self, app_id: &str) {
-        if let Some(state) = self.states.get_mut(app_id)
-            && matches!(state, AppState::Active { .. } | AppState::Asking { .. })
+        self.dismiss_with_mic(app_id, false);
+    }
+
+    pub(crate) fn dismiss_with_mic(&mut self, app_id: &str, mic_held: bool) {
+        let Some(state) = self.states.get_mut(app_id) else {
+            return;
+        };
+        // A reminder may also cover an idle app or one still cooling down.
+        if mic_held
+            || matches!(
+                state,
+                AppState::Active { .. } | AppState::Asking { .. } | AppState::OffHeld { .. }
+            )
         {
             *state = AppState::Ignored { released_at: None };
         }
@@ -411,9 +576,9 @@ fn advance(
     now: Instant,
     timing: Timing,
     rule: &AppRule,
-    overrides: &PolicyOverrides,
+    policies: Policies<'_>,
     sighting: &Sighting,
-    policy_cap: &mut impl FnMut(&str) -> Option<PolicySample>,
+    event_policy: &mut impl FnMut(&str) -> Option<PolicySample>,
 ) -> Option<DetectEvent> {
     if let AppState::Cooldown { until } = state {
         if now < *until {
@@ -429,17 +594,79 @@ fn advance(
     };
     match state {
         AppState::Cooldown { .. } => None,
-        AppState::Idle => {
-            if !sighting.should_start() {
+        AppState::Idle | AppState::OffHeld { .. } => {
+            if let AppState::OffHeld { released_at, .. } = state
+                && released_for(released_at, sighting.mic_held, now)
+                    .is_some_and(|elapsed| elapsed >= timing.mic_release_debounce)
+            {
+                *state = AppState::Idle;
                 return None;
             }
             let titles_unknown = sighting.title == TitleState::Unknown;
-            let policy = policy_for(rule, overrides, titles_unknown);
-            if policy == Policy::Off {
+            // Defer calendar sampling and stay `Idle` while a temporary
+            // unreadable-title cap independently prohibits detection, so a
+            // subsequent matching title can evaluate this call normally.
+            if !sighting.should_start()
+                || (titles_unknown && rule.unreadable_title_cap() == Some(Policy::Off))
+            {
                 return None;
             }
-            let sample = policy_cap(&rule.id);
-            let policy = policy.min(sample.as_ref().map_or(Policy::Auto, |s| s.maximum));
+            let sample = match state {
+                AppState::OffHeld {
+                    sample,
+                    rule_raised,
+                    rearm,
+                    ..
+                } => match rearm {
+                    Some(Rearm::Occurrence(expected)) => {
+                        let current = event_policy(&rule.id)?;
+                        if current.choice == PolicyChoice::IncompleteCalendar {
+                            return None;
+                        }
+                        let eligible = current.occurrence_id.as_deref() == Some(expected.as_str())
+                            && matches!(current.choice, PolicyChoice::Override(_));
+                        if !eligible {
+                            *rearm = rule_raised.then_some(Rearm::AppRule);
+                            return None;
+                        }
+                        Some(current)
+                    }
+                    Some(Rearm::AppRule) => {
+                        // Keep a sampled safety cap even after the occurrence
+                        // ended or a failed source recovered during this hold.
+                        match sample {
+                            Some(sample)
+                                if matches!(
+                                    sample.choice,
+                                    PolicyChoice::Cap(Policy::Ask)
+                                        | PolicyChoice::IncompleteCalendar
+                                ) =>
+                            {
+                                Some(sample.clone())
+                            }
+                            Some(original) if original.occurrence_id.is_some() => {
+                                // Apply the app rule to the existing call. A different
+                                // meeting's Auto must never lift this call above it.
+                                match event_policy(&rule.id) {
+                                    Some(current)
+                                        if current.occurrence_id == original.occurrence_id
+                                            || current.choice
+                                                == PolicyChoice::IncompleteCalendar =>
+                                    {
+                                        Some(current)
+                                    }
+                                    _ => Some(original.clone()),
+                                }
+                            }
+                            _ => event_policy(&rule.id),
+                        }
+                    }
+                    None => return None,
+                },
+                // An explicit choice can lift an app that is off or asks.
+                _ => event_policy(&rule.id),
+            };
+            let policy = effective_policy(rule, policies, titles_unknown, sample.as_ref());
             let pending = Pending {
                 app_name: rule.name.clone(),
                 bundle_id: sighting.bundle_id.clone(),
@@ -450,7 +677,19 @@ fn advance(
             };
             match policy {
                 Policy::Off => {
-                    *state = AppState::Ignored { released_at: None };
+                    // Only app-level Off can rearm on a settings change. An
+                    // event exclusion lasts for the entire microphone hold.
+                    *state = match pending.sample.as_ref().map(|sample| sample.choice) {
+                        Some(
+                            PolicyChoice::Override(Policy::Off) | PolicyChoice::Cap(Policy::Off),
+                        ) => AppState::Ignored { released_at: None },
+                        _ => AppState::OffHeld {
+                            released_at: None,
+                            sample: pending.sample,
+                            rule_raised: false,
+                            rearm: None,
+                        },
+                    };
                     None
                 }
                 Policy::Auto => {
@@ -926,18 +1165,19 @@ mod tests {
     }
 
     #[test]
-    fn dismiss_mutes_until_release() {
-        let mut tl = Timeline::new();
-        assert_eq!(
-            tl.at(0, "teams", Some(held(TitleState::NotRequired))).len(),
-            1
-        );
-        tl.machine.dismiss("teams");
-        assert_eq!(tl.machine.state("teams"), DetectState::Ignored);
-        assert!(
-            tl.run(1, 50, "teams", |_| Some(held(TitleState::NotRequired)))
-                .is_empty()
-        );
+    fn dismiss_mutes_until_release_even_after_a_rule_change() {
+        // A reminder can start a recording for an app that joined early
+        // and was still held silent by its app rule. Stop covers it too.
+        for rule in [Policy::Auto, Policy::Ask, Policy::Off] {
+            let (mut tl, _) = start_with("teams", rule, TitleState::NotRequired, None, false);
+            tl.machine.dismiss("teams");
+            assert!(reclassify(&mut tl, &[("teams", Policy::Auto)], None).is_empty());
+            assert!(
+                tl.run(1, 50, "teams", |_| Some(held(TitleState::NotRequired)))
+                    .is_empty()
+            );
+            assert_eq!(tl.machine.state("teams"), DetectState::Ignored);
+        }
     }
 
     #[test]
@@ -952,5 +1192,500 @@ mod tests {
             r#"{"event":"meeting_ended","app_id":"teams","reason":"confirmation_timeout"}"#
         );
         assert_eq!(serde_json::from_str::<DetectEvent>(&json).unwrap(), e);
+    }
+
+    /// One poll that samples `choice` from the calendar, as the daemon does.
+    fn start_with(
+        app: &str,
+        app_policy: Policy,
+        title: TitleState,
+        choice: Option<PolicyChoice>,
+        config_unreadable: bool,
+    ) -> (Timeline, Vec<DetectEvent>) {
+        let mut tl = Timeline::new();
+        tl.overrides.insert(app.into(), app_policy);
+        tl.machine.set_config_unreadable(config_unreadable);
+        let map = BTreeMap::from([(app.to_owned(), held(title))]);
+        let events =
+            tl.machine
+                .step_with_event_policy(tl.t0, &tl.rules, &tl.overrides, &map, |_| {
+                    choice.map(|choice| PolicySample {
+                        choice,
+                        occurrence_id: (choice != PolicyChoice::IncompleteCalendar)
+                            .then(|| "synthetic-occurrence".into()),
+                        detected_at: SystemTime::UNIX_EPOCH,
+                    })
+                });
+        (tl, events)
+    }
+
+    #[test]
+    fn explicit_override_replaces_the_app_rule_and_a_cap_only_lowers_it() {
+        use PolicyChoice::{Cap, Override};
+        for (app_policy, choice, expected) in [
+            // Explicit choices go both ways.
+            (Policy::Off, Override(Policy::Auto), DetectState::Active),
+            (Policy::Ask, Override(Policy::Auto), DetectState::Active),
+            (Policy::Off, Override(Policy::Ask), DetectState::Asking),
+            (Policy::Auto, Override(Policy::Ask), DetectState::Asking),
+            (Policy::Auto, Override(Policy::Off), DetectState::Ignored),
+            (Policy::Off, Override(Policy::Off), DetectState::Ignored),
+            // A legacy or fail-closed cap never lifts the app rule.
+            (Policy::Off, Cap(Policy::Auto), DetectState::Idle),
+            (Policy::Ask, Cap(Policy::Auto), DetectState::Asking),
+            (Policy::Auto, Cap(Policy::Ask), DetectState::Asking),
+            (Policy::Auto, Cap(Policy::Off), DetectState::Ignored),
+        ] {
+            let (tl, _) = start_with(
+                "zoom",
+                app_policy,
+                TitleState::NotRequired,
+                Some(choice),
+                false,
+            );
+            assert_eq!(
+                tl.machine.state("zoom"),
+                expected,
+                "app {app_policy:?}, calendar {choice:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rules_for_unreadable_titles_and_config_still_cap_an_explicit_auto() {
+        use PolicyChoice::Override;
+        // Meet without readable titles stays at its `policy_without_titles`.
+        for app_policy in [Policy::Off, Policy::Ask, Policy::Auto] {
+            let (tl, events) = start_with(
+                "meet",
+                app_policy,
+                TitleState::Unknown,
+                Some(Override(Policy::Auto)),
+                false,
+            );
+            assert_eq!(
+                tl.machine.state("meet"),
+                DetectState::Asking,
+                "{app_policy:?}"
+            );
+            assert!(matches!(&events[..], [DetectEvent::AskUser { .. }]));
+        }
+        let (tl, _) = start_with(
+            "meet",
+            Policy::Off,
+            TitleState::Matched("Meet - abc".into()),
+            Some(Override(Policy::Auto)),
+            false,
+        );
+        assert_eq!(tl.machine.state("meet"), DetectState::Active);
+        // An unreadable `config.toml` holds an explicit auto at ask.
+        let (tl, _) = start_with(
+            "zoom",
+            Policy::Ask,
+            TitleState::NotRequired,
+            Some(Override(Policy::Auto)),
+            true,
+        );
+        assert_eq!(tl.machine.state("zoom"), DetectState::Asking);
+        let (tl, _) = start_with(
+            "zoom",
+            Policy::Ask,
+            TitleState::NotRequired,
+            Some(Override(Policy::Off)),
+            true,
+        );
+        assert_eq!(tl.machine.state("zoom"), DetectState::Ignored);
+    }
+
+    #[test]
+    fn a_policy_reload_keeps_an_explicit_override_of_an_open_detection() {
+        use PolicyChoice::Override;
+        let (mut tl, _) = start_with(
+            "zoom",
+            Policy::Off,
+            TitleState::NotRequired,
+            Some(Override(Policy::Auto)),
+            false,
+        );
+        assert_eq!(tl.machine.state("zoom"), DetectState::Active);
+        // A policy reload keeps an explicit override above, then asks:
+        // the occurrence choice decides.
+        for app_policy in [Policy::Off, Policy::Ask] {
+            assert!(reclassify(&mut tl, &[("zoom", app_policy)], None).is_empty());
+            assert_eq!(tl.machine.state("zoom"), DetectState::Active);
+        }
+    }
+
+    #[test]
+    fn off_app_samples_calendar_once_per_hold_and_never_starts_at_window_edge() {
+        use std::cell::Cell;
+        let mut tl = Timeline::new();
+        tl.overrides.insert("teams".into(), Policy::Off);
+        let calls = Cell::new(0usize);
+        let poll =
+            |tl: &mut Timeline, secs: u64, mic: Option<Sighting>, choice: Option<PolicyChoice>| {
+                let map = mic
+                    .map(|s| BTreeMap::from([("teams".to_owned(), s)]))
+                    .unwrap_or_default();
+                tl.machine.step_with_event_policy(
+                    tl.t0 + S * secs as u32,
+                    &tl.rules,
+                    &tl.overrides,
+                    &map,
+                    |_| {
+                        calls.set(calls.get() + 1);
+                        choice.map(|choice| PolicySample {
+                            choice,
+                            occurrence_id: Some("synthetic-occ".into()),
+                            detected_at: SystemTime::UNIX_EPOCH,
+                        })
+                    },
+                )
+            };
+        // First poll samples once; polls 2..10 stay Idle without re-sampling even
+        // if an occurrence with explicit `Auto` enters its 5-min window mid-call.
+        for secs in 0..10 {
+            let choice = (secs >= 5).then_some(PolicyChoice::Override(Policy::Auto));
+            let events = poll(&mut tl, secs, Some(held(TitleState::NotRequired)), choice);
+            assert!(events.is_empty(), "sec {secs}: {events:?}");
+            assert_eq!(tl.machine.state("teams"), DetectState::Idle);
+        }
+        assert_eq!(calls.get(), 1);
+        assert!(!tl.machine.has_open_apps());
+
+        // Releasing past debounce resets back to Idle, so a new call samples fresh
+        // (and respects an explicit Override(Off) with one sample too).
+        for secs in 10..=35 {
+            assert!(poll(&mut tl, secs, None, None).is_empty());
+        }
+        let events = poll(
+            &mut tl,
+            36,
+            Some(held(TitleState::NotRequired)),
+            Some(PolicyChoice::Override(Policy::Off)),
+        );
+        assert!(events.is_empty());
+        assert_eq!(calls.get(), 2);
+        assert!(
+            poll(
+                &mut tl,
+                37,
+                Some(held(TitleState::NotRequired)),
+                Some(PolicyChoice::Override(Policy::Auto)),
+            )
+            .is_empty()
+        );
+        assert_eq!(calls.get(), 2);
+    }
+
+    #[test]
+    fn event_exclusion_outlives_app_reload_and_calendar_window() {
+        for choice in [
+            PolicyChoice::Override(Policy::Off),
+            PolicyChoice::Cap(Policy::Off),
+        ] {
+            let (mut tl, events) = start_with(
+                "zoom",
+                Policy::Off,
+                TitleState::NotRequired,
+                Some(choice),
+                false,
+            );
+            assert!(events.is_empty());
+            assert!(reclassify(&mut tl, &[("zoom", Policy::Auto)], None).is_empty());
+            // The occurrence has ended, but the same call still holds the mic.
+            assert!(
+                tl.at(3600, "zoom", Some(held(TitleState::NotRequired)))
+                    .is_empty()
+            );
+            assert_eq!(tl.machine.state("zoom"), DetectState::Ignored);
+        }
+    }
+
+    #[test]
+    fn off_held_app_rearms_when_app_rule_upgrades_to_auto() {
+        let (mut tl, initial) = start_with(
+            "teams",
+            Policy::Off,
+            TitleState::NotRequired,
+            Some(PolicyChoice::Cap(Policy::Auto)),
+            false,
+        );
+        assert!(initial.is_empty());
+        assert!(tl.machine.is_off_held("teams"));
+        let map = BTreeMap::from([("teams".to_owned(), held(TitleState::NotRequired))]);
+        assert!(reclassify(&mut tl, &[("teams", Policy::Auto)], Some("teams")).is_empty());
+        assert!(
+            tl.machine
+                .step_with_event_policy(tl.t0, &tl.rules, &tl.overrides, &map, |_| {
+                    panic!("settings leave the recording app's detection alone")
+                })
+                .is_empty()
+        );
+        // Upgrading the app rule lets the next qualifying poll detect it.
+        assert!(reclassify(&mut tl, &[("teams", Policy::Auto)], None).is_empty());
+        let events =
+            tl.machine
+                .step_with_event_policy(tl.t0 + S, &tl.rules, &tl.overrides, &map, |_| None);
+        assert!(matches!(&events[..], [DetectEvent::MeetingDetected { .. }]));
+    }
+
+    #[test]
+    fn off_held_cannot_borrow_a_later_occurrences_auto_override() {
+        let (mut tl, _) = start_with(
+            "teams",
+            Policy::Off,
+            TitleState::NotRequired,
+            Some(PolicyChoice::Cap(Policy::Auto)),
+            false,
+        );
+        tl.machine
+            .update_off_held("teams", "next", Some(PolicyChoice::Override(Policy::Auto)));
+        let sightings = BTreeMap::from([("teams".into(), held(TitleState::NotRequired))]);
+        let events = tl.machine.step_with_event_policy(
+            tl.t0 + S * 3600,
+            &tl.rules,
+            &tl.overrides,
+            &sightings,
+            |_| {
+                Some(PolicySample {
+                    choice: PolicyChoice::Override(Policy::Auto),
+                    occurrence_id: Some("next".into()),
+                    detected_at: SystemTime::UNIX_EPOCH + S * 3600,
+                })
+            },
+        );
+        assert!(events.is_empty());
+        assert!(tl.machine.is_off_held("teams"));
+    }
+
+    #[test]
+    fn off_held_clear_restores_a_pending_app_rule_in_either_order() {
+        for rule_first in [true, false] {
+            let (mut tl, _) = start_with(
+                "teams",
+                Policy::Off,
+                TitleState::NotRequired,
+                Some(PolicyChoice::Cap(Policy::Auto)),
+                false,
+            );
+            if rule_first {
+                assert!(reclassify(&mut tl, &[("teams", Policy::Ask)], None).is_empty());
+            }
+            tl.machine.update_off_held(
+                "teams",
+                "synthetic-occurrence",
+                Some(PolicyChoice::Override(Policy::Auto)),
+            );
+            if !rule_first {
+                assert!(reclassify(&mut tl, &[("teams", Policy::Ask)], None).is_empty());
+            }
+            tl.machine
+                .update_off_held("teams", "synthetic-occurrence", None);
+            assert_eq!(tl.machine.pending_rearm("teams"), Some(&Rearm::AppRule));
+            let sightings = BTreeMap::from([("teams".into(), held(TitleState::NotRequired))]);
+            let events = tl.machine.step_with_event_policy(
+                tl.t0 + S,
+                &tl.rules,
+                &tl.overrides,
+                &sightings,
+                |_| {
+                    Some(PolicySample {
+                        choice: PolicyChoice::Override(Policy::Auto),
+                        occurrence_id: Some("next".into()),
+                        detected_at: SystemTime::UNIX_EPOCH + S,
+                    })
+                },
+            );
+            assert!(matches!(&events[..], [DetectEvent::AskUser { .. }]));
+        }
+    }
+
+    #[test]
+    fn off_held_preserves_calendar_ask_caps_after_an_app_rule_upgrade() {
+        for choice in [
+            PolicyChoice::Cap(Policy::Ask),
+            PolicyChoice::IncompleteCalendar,
+        ] {
+            let (mut tl, events) = start_with(
+                "zoom",
+                Policy::Off,
+                TitleState::NotRequired,
+                Some(choice),
+                false,
+            );
+            assert!(events.is_empty());
+            assert!(tl.machine.is_off_held("zoom"));
+            assert!(reclassify(&mut tl, &[("zoom", Policy::Auto)], None).is_empty());
+
+            let map = BTreeMap::from([("zoom".into(), held(TitleState::NotRequired))]);
+            let events = tl.machine.step_with_event_policy(
+                tl.t0 + S * 3600,
+                &tl.rules,
+                &tl.overrides,
+                &map,
+                |_| panic!("a calendar Ask cap is already sampled for this hold"),
+            );
+            assert!(matches!(&events[..], [DetectEvent::AskUser { .. }]));
+            let open = tl.machine.open_detections();
+            assert_eq!(open[0].sample.as_ref().unwrap().choice, choice);
+        }
+    }
+
+    #[test]
+    fn stop_cancels_pending_occurrence_rearm() {
+        let (mut tl, _) = start_with("zoom", Policy::Off, TitleState::NotRequired, None, false);
+        tl.machine.update_off_held(
+            "zoom",
+            "synthetic-occurrence",
+            Some(PolicyChoice::Override(Policy::Auto)),
+        );
+        tl.machine.dismiss("zoom");
+        assert_eq!(tl.machine.state("zoom"), DetectState::Ignored);
+        assert_eq!(tl.machine.pending_rearm("zoom"), None);
+        let sightings = BTreeMap::from([("zoom".into(), held(TitleState::NotRequired))]);
+        let events = tl.machine.step_with_event_policy(
+            tl.t0 + S,
+            &tl.rules,
+            &tl.overrides,
+            &sightings,
+            |_| panic!("Stop must prevent sampling while the app holds the mic"),
+        );
+        assert!(events.is_empty());
+    }
+
+    #[test]
+    fn off_held_survives_nonmatching_title_while_mic_remains_held() {
+        use std::cell::Cell;
+        let mut tl = Timeline::new();
+        tl.overrides.insert("meet".into(), Policy::Off);
+        let calls = Cell::new(0usize);
+        let poll =
+            |tl: &mut Timeline, secs: u64, title: TitleState, choice: Option<PolicyChoice>| {
+                let map = BTreeMap::from([("meet".to_owned(), held(title))]);
+                tl.machine.step_with_event_policy(
+                    tl.t0 + S * secs as u32,
+                    &tl.rules,
+                    &tl.overrides,
+                    &map,
+                    |_| {
+                        calls.set(calls.get() + 1);
+                        choice.map(|choice| PolicySample {
+                            choice,
+                            occurrence_id: Some("synthetic-occ".into()),
+                            detected_at: SystemTime::UNIX_EPOCH,
+                        })
+                    },
+                )
+            };
+        assert!(poll(&mut tl, 0, TitleState::Matched("Meet - a".into()), None).is_empty());
+        assert!(tl.machine.is_off_held("meet"));
+        assert_eq!(calls.get(), 1);
+        // Switching tabs while holding the mic for past debounce (> 20 s) must NOT rearm OffHeld.
+        for secs in 1..=25 {
+            assert!(poll(&mut tl, secs, TitleState::NotMatched, None).is_empty());
+            assert!(tl.machine.is_off_held("meet"));
+        }
+        assert!(
+            poll(
+                &mut tl,
+                26,
+                TitleState::Matched("Meet - a".into()),
+                Some(PolicyChoice::Override(Policy::Auto)),
+            )
+            .is_empty()
+        );
+        assert_eq!(calls.get(), 1);
+        assert!(tl.machine.is_off_held("meet"));
+    }
+
+    #[test]
+    fn explicit_auto_respects_the_implicit_title_cap_until_a_match() {
+        for policy in ["ask", "off"] {
+            let mut tl = Timeline::new();
+            tl.rules
+                .apply_override(
+                    &format!(
+                        r#"
+[[apps]]
+id = "teams"
+name = "Teams"
+bundle_ids = ["synthetic.teams"]
+title_patterns = ["*sync*"]
+policy = "{policy}"
+"#
+                    ),
+                    "test",
+                )
+                .unwrap();
+            let mut poll = |at, title| {
+                let map = BTreeMap::from([("teams".to_owned(), held(title))]);
+                tl.machine
+                    .step_with_event_policy(at, &tl.rules, &tl.overrides, &map, |_| {
+                        Some(PolicySample {
+                            choice: PolicyChoice::Override(Policy::Auto),
+                            occurrence_id: Some("synthetic-occurrence".into()),
+                            detected_at: SystemTime::UNIX_EPOCH,
+                        })
+                    })
+            };
+            let events = poll(tl.t0, TitleState::Unknown);
+            if policy == "ask" {
+                assert!(matches!(&events[..], [DetectEvent::AskUser { .. }]));
+            } else {
+                assert!(events.is_empty());
+                let events = poll(tl.t0 + S, TitleState::Matched("Team sync".into()));
+                assert!(matches!(&events[..], [DetectEvent::MeetingDetected { .. }]));
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_title_with_policy_without_titles_off_evaluates_when_title_matches() {
+        use std::cell::Cell;
+        for app_policy in [Policy::Auto, Policy::Ask] {
+            let mut tl = Timeline::new();
+            tl.rules
+                .apply_override(
+                    r#"
+[[apps]]
+id = "slack"
+name = "Slack huddle"
+bundle_ids = ["com.tinyspeck.slackmacgap"]
+title_patterns = ["*huddle*"]
+policy = "auto"
+policy_without_titles = "off"
+"#,
+                    "test",
+                )
+                .unwrap();
+            tl.overrides.insert("slack".into(), app_policy);
+            let calls = Cell::new(0usize);
+            let poll = |tl: &mut Timeline, secs: u64, title: TitleState| {
+                let map = BTreeMap::from([("slack".to_owned(), held(title))]);
+                tl.machine.step_with_event_policy(
+                    tl.t0 + S * secs as u32,
+                    &tl.rules,
+                    &tl.overrides,
+                    &map,
+                    |_| {
+                        calls.set(calls.get() + 1);
+                        None
+                    },
+                )
+            };
+            // While titles are unknown, stay Idle without latching OffHeld or sampling calendar.
+            assert!(poll(&mut tl, 0, TitleState::Unknown).is_empty());
+            assert!(!tl.machine.is_off_held("slack"));
+            assert_eq!(calls.get(), 0);
+            // Once a matching title arrives in the same mic hold, evaluate normally.
+            let events = poll(&mut tl, 1, TitleState::Matched("Team huddle".into()));
+            assert_eq!(calls.get(), 1);
+            if app_policy == Policy::Auto {
+                assert!(matches!(&events[..], [DetectEvent::MeetingDetected { .. }]));
+            } else {
+                assert!(matches!(&events[..], [DetectEvent::AskUser { .. }]));
+            }
+        }
     }
 }
