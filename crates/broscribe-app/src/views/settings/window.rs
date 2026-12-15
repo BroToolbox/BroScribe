@@ -126,7 +126,7 @@ pub fn prepare_to_quit(on_resolved: SettingsExit, cx: &mut App) -> bool {
     let Some(view) = main.read(cx).settings_entity() else {
         return true;
     };
-    if !view.read(cx).needs_quit_guard(cx) {
+    if !main.read(cx).is_settings_open() && !view.read(cx).needs_quit_guard(cx) {
         return true;
     }
     let prompt_or_open = move |cx: &mut App, continue_if_ready: bool| {

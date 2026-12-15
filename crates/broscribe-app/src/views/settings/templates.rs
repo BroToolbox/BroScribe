@@ -479,7 +479,7 @@ impl TemplatesSettings {
         cx: &mut Context<Self>,
         on_resolved: Option<super::SettingsExit>,
     ) -> bool {
-        if self.discard_prompt {
+        if self.discard_prompt || self.busy {
             return false;
         }
         let Some(editor) = &self.editor else {
@@ -550,6 +550,10 @@ impl TemplatesSettings {
             },
         );
         false
+    }
+
+    pub(super) fn is_saving(&self) -> bool {
+        self.busy
     }
 
     pub(super) fn has_unsaved_edits(&self, cx: &gpui::App) -> bool {

@@ -2628,11 +2628,14 @@ impl Render for SettingsView {
         if std::mem::take(&mut self.your_voice_pending) {
             let anchor = self.your_voice_focus.clone();
             let scroll = self.page_scroll.clone();
+            let visit = self.your_voice_visit;
             let view = cx.weak_entity();
             window.on_next_frame(move |window, cx| {
                 let still_your_voice = view
                     .read_with(cx, |this, _| {
-                        this.active && this.window_page == Some(SettingsPage::SpeechAndVoices)
+                        this.active
+                            && this.window_page == Some(SettingsPage::SpeechAndVoices)
+                            && this.your_voice_visit == visit
                     })
                     .unwrap_or(false);
                 if !still_your_voice {

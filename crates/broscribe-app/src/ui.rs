@@ -1204,6 +1204,12 @@ impl MainWindow {
         let Some(settings) = self.settings.clone() else {
             return true;
         };
+        let app_dialog_open = !self.settings_open
+            && window.root::<Root>().flatten().is_some()
+            && window.has_active_dialog(cx);
+        if app_dialog_open {
+            return false;
+        }
         let ready = settings.update(cx, |view, cx| {
             view.should_close(window, cx, windows::close_window_checked)
         });

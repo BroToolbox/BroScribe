@@ -2162,17 +2162,21 @@ impl RecordingPanel {
         let Ok(id) = MeetingId::parse(meeting_id) else {
             return;
         };
-        self.state.update(cx, |state, cx| {
-            state.open_meeting(id, cx);
-            cx.emit(crate::state::AppEvent::OpenMainWindow);
-        });
+        if !crate::ui::settings_window::navigate_route(Route::meeting(id.clone()), cx) {
+            self.state.update(cx, |state, cx| {
+                state.open_meeting(id, cx);
+                cx.emit(crate::state::AppEvent::OpenMainWindow);
+            });
+        }
     }
 
     fn open_library(&self, cx: &mut Context<Self>) {
-        self.state.update(cx, |state, cx| {
-            state.navigate(Route::Meetings, cx);
-            cx.emit(AppEvent::OpenMainWindow);
-        });
+        if !crate::ui::settings_window::navigate_route(Route::Meetings, cx) {
+            self.state.update(cx, |state, cx| {
+                state.navigate(Route::Meetings, cx);
+                cx.emit(AppEvent::OpenMainWindow);
+            });
+        }
     }
 
     pub(super) fn show_recording_session(

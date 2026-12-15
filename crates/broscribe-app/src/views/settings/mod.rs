@@ -1462,6 +1462,7 @@ pub struct SettingsView {
     first_control_pending: bool,
     your_voice_focus: FocusHandle,
     your_voice_pending: bool,
+    your_voice_visit: u64,
     updates: Option<Entity<UpdateView>>,
     uninstall: uninstall::RemovalDialog,
     uninstall_focus: FocusHandle,
@@ -1501,6 +1502,8 @@ pub struct SettingsView {
     summary_instructions: Entity<TextareaState>,
     /// The saved text the field was last set from.
     seen_instructions: String,
+    /// The latest saved instructions observed from `AppState`.
+    last_observed_instructions: String,
     instructions_saving: bool,
     exit_on_summary_save: Option<(gpui::AnyWindowHandle, SettingsExit)>,
     instructions_notice: Option<(String, bool)>,
@@ -1548,6 +1551,7 @@ impl SettingsView {
         let people_revision = state.read(cx).people_revision();
         let imports = ImportRuns::global(cx);
         let seen_instructions = saved_instructions(&config).to_owned();
+        let last_observed_instructions = seen_instructions.clone();
         let summary_instructions = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .placeholder("Keep it short and focus on budget decisions")
@@ -1688,13 +1692,16 @@ impl SettingsView {
                 this.speaker_grouping
                     .sync(model.clone(), grouping, window, cx);
                 this.speaker_naming.sync(model, naming, window, cx);
-                if saved != this.seen_instructions {
-                    let current = this.summary_instructions.read(cx).value().to_string();
-                    if current.trim() == this.seen_instructions {
-                        this.summary_instructions
-                            .update(cx, |input, cx| input.set_value(saved.clone(), window, cx));
+                if saved != this.last_observed_instructions {
+                    this.last_observed_instructions = saved.clone();
+                    if saved != this.seen_instructions {
+                        let current = this.summary_instructions.read(cx).value().to_string();
+                        if current.trim() == this.seen_instructions {
+                            this.summary_instructions
+                                .update(cx, |input, cx| input.set_value(saved.clone(), window, cx));
+                        }
+                        this.seen_instructions = saved;
                     }
-                    this.seen_instructions = saved;
                 }
                 if language != this.seen_language {
                     let current = this.language.read(cx).value().to_string();
@@ -1746,6 +1753,7 @@ impl SettingsView {
             first_control_pending: false,
             your_voice_focus: cx.focus_handle().tab_stop(false),
             your_voice_pending: false,
+            your_voice_visit: 0,
             updates: None,
             uninstall: uninstall::RemovalDialog::default(),
             uninstall_focus: cx.focus_handle(),
@@ -1786,6 +1794,7 @@ impl SettingsView {
             people_revision,
             summary_instructions,
             seen_instructions,
+            last_observed_instructions,
             instructions_saving: false,
             exit_on_summary_save: None,
             instructions_notice: None,
@@ -2162,14 +2171,19 @@ impl SettingsView {
 
     pub(crate) fn has_blocking_guard_or_dialog(&self, window: &mut Window, cx: &mut App) -> bool {
         use gpui::component::WindowExt as _;
-        let (has_discard, has_editor_modal) = {
+        let (has_discard, has_editor_modal, template_saving) = {
             let templates = self.templates.read(cx);
-            (templates.has_discard_prompt(), templates.has_editor_modal())
+            (
+                templates.has_discard_prompt(),
+                templates.has_editor_modal(),
+                templates.is_saving(),
+            )
         };
         let has_dialog = window.root::<gpui::component::Root>().flatten().is_some()
             && window.has_active_dialog(cx);
         self.uninstall.applying()
             || self.instructions_saving
+            || template_saving
             || has_discard
             || (has_dialog && !has_editor_modal)
     }
@@ -2219,6 +2233,8 @@ impl SettingsView {
     }
 
     fn reset_page_transient_state(&mut self, page: Option<SettingsPage>, cx: &mut Context<Self>) {
+        self.your_voice_pending = false;
+        self.your_voice_visit = self.your_voice_visit.wrapping_add(1);
         match page {
             Some(SettingsPage::SummariesAndAi) => {
                 self.providers.update(cx, |view, cx| view.reset_drafts(cx))
@@ -2375,7 +2391,6 @@ impl SettingsView {
             return;
         }
         self.reset_page_transient_state(self.window_page, cx);
-        self.your_voice_pending = false;
         self.refresh_page_data(page, cx);
         self.window_page = Some(page);
         self.page_scroll.set_offset(gpui::point(px(0.), px(0.)));
