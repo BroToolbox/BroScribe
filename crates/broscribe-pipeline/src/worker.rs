@@ -2551,8 +2551,10 @@ fn save_confirmed_samples(
     let mut replacements = Vec::new();
     let mut n = 0;
     for p in prints {
-        if slots == 0 {
-            break;
+        // A later turn in the batch can renew an existing copy even at capacity.
+        let present = vps.embeddings.iter().any(|e| e.id == p.id);
+        if slots == 0 && !present {
+            continue;
         }
         if !vps.renew_confirmation(&p, |_, stamp| {
             !publication.preserve_existing_samples && publication.removal_stamps.contains(stamp)
@@ -2562,7 +2564,7 @@ fn save_confirmed_samples(
         if replacing_centroid {
             replacements.push(p.id.clone());
         }
-        if !vps.embeddings.iter().any(|e| e.id == p.id) {
+        if !present {
             vps.embeddings.push(p);
             slots -= 1;
             n += 1;
@@ -8024,7 +8026,19 @@ mod follow_up_tests {
     #[test]
     fn undo_renewal_restores_removal_even_when_the_turn_already_exists() {
         let (mut fx, id, person) = removed_in_second_model();
-        let before = fx.lib.load_voiceprints(&person).unwrap();
+        // Renewing an existing turn needs no free slot in the active model.
+        let model = &fx.config.profile.speaker_embedding;
+        let mut before = fx.lib.load_voiceprints(&person).unwrap();
+        let count = before
+            .embeddings
+            .iter()
+            .filter(|p| p.model == *model)
+            .count();
+        let full = full_voice_profile(&person, model, crate::testutil::models().embedder.dim());
+        before
+            .embeddings
+            .extend(full.embeddings.into_iter().skip(count));
+        fx.lib.write(|tx| tx.save_voiceprints(&before)).unwrap();
         let mut edit = confirm_in_session(&fx, &id, SpeakerId::new(1).unwrap(), &person);
         let _ = super::tests::run(&fx, &fx._tmp.path().join("cache"));
         let prints = || fx.lib.load_voiceprints(&person).unwrap();
