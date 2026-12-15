@@ -226,7 +226,7 @@ impl SetupAssistant {
                         cx,
                     ))
                     .child(self.settings_link(
-                        crate::state::SettingsPage::Transcription,
+                        crate::state::SettingsPage::SpeechModels,
                         i18n::t(Key::SpeechOpenSettings, cx),
                         cx,
                     )),

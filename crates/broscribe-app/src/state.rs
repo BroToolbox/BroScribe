@@ -144,49 +144,81 @@ impl Route {
 pub enum SettingsPage {
     General,
     Recording,
-    Transcription,
-    Voices,
-    #[serde(alias = "ai_providers", alias = "summaries", alias = "templates")]
-    SummariesAndTemplates,
-    Search,
-    Calendars,
+    #[serde(alias = "transcription", alias = "voices")]
+    SpeechAndVoices,
+    #[serde(alias = "search")]
+    SpeechModels,
+    Dictation,
     Storage,
+    #[serde(
+        alias = "summaries_and_templates",
+        alias = "ai_providers",
+        alias = "summaries"
+    )]
+    SummariesAndAi,
+    #[serde(alias = "templates")]
+    SummaryTemplates,
+    Calendars,
+    Notifications,
     AiTools,
     Privacy,
     Updates,
-    HelpAndDiagnostics,
+    #[serde(alias = "help_and_diagnostics")]
+    About,
 }
 
 impl SettingsPage {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 14] = [
         Self::General,
         Self::Recording,
-        Self::Transcription,
-        Self::Voices,
-        Self::SummariesAndTemplates,
-        Self::Search,
-        Self::Calendars,
+        Self::SpeechAndVoices,
+        Self::SpeechModels,
+        Self::Dictation,
         Self::Storage,
+        Self::SummariesAndAi,
+        Self::SummaryTemplates,
+        Self::Calendars,
+        Self::Notifications,
         Self::AiTools,
         Self::Privacy,
         Self::Updates,
-        Self::HelpAndDiagnostics,
+        Self::About,
+    ];
+
+    pub const GROUPS: [&'static [Self]; 3] = [
+        &[
+            Self::General,
+            Self::Recording,
+            Self::SpeechAndVoices,
+            Self::SpeechModels,
+            Self::Dictation,
+        ],
+        &[
+            Self::Storage,
+            Self::SummariesAndAi,
+            Self::SummaryTemplates,
+            Self::Calendars,
+            Self::Notifications,
+        ],
+        &[Self::AiTools, Self::Privacy, Self::Updates, Self::About],
     ];
 
     pub fn title_in(self, locale: crate::i18n::Locale) -> &'static str {
         let key = match self {
             Self::General => crate::i18n::Key::SettingsPageGeneralTitle,
             Self::Recording => crate::i18n::Key::SettingsPageRecordingTitle,
-            Self::Transcription => crate::i18n::Key::SettingsPageTranscriptionTitle,
-            Self::Voices => crate::i18n::Key::SettingsPageVoicesTitle,
-            Self::SummariesAndTemplates => crate::i18n::Key::SettingsPageSummariesAndTemplatesTitle,
-            Self::Search => crate::i18n::Key::SettingsPageSearchTitle,
-            Self::Calendars => crate::i18n::Key::SettingsPageCalendarsTitle,
+            Self::SpeechAndVoices => crate::i18n::Key::SettingsPageSpeechAndVoicesTitle,
+            Self::SpeechModels => crate::i18n::Key::SettingsPageSpeechModelsTitle,
+            Self::Dictation => crate::i18n::Key::SettingsPageDictationTitle,
             Self::Storage => crate::i18n::Key::SettingsPageStorageTitle,
+            Self::SummariesAndAi => crate::i18n::Key::SettingsPageSummariesAndAiTitle,
+            Self::SummaryTemplates => crate::i18n::Key::SettingsPageSummaryTemplatesTitle,
+            Self::Calendars => crate::i18n::Key::SettingsPageCalendarsTitle,
+            Self::Notifications => crate::i18n::Key::SettingsPageNotificationsTitle,
             Self::AiTools => crate::i18n::Key::SettingsPageAiToolsTitle,
             Self::Privacy => crate::i18n::Key::SettingsPagePrivacyTitle,
             Self::Updates => crate::i18n::Key::SettingsPageUpdatesTitle,
-            Self::HelpAndDiagnostics => crate::i18n::Key::SettingsPageHelpAndDiagnosticsTitle,
+            Self::About => crate::i18n::Key::SettingsPageAboutTitle,
         };
         crate::i18n::t_in(locale, key)
     }
@@ -199,18 +231,18 @@ impl SettingsPage {
         let key = match self {
             Self::General => crate::i18n::Key::SettingsPageGeneralDescription,
             Self::Recording => crate::i18n::Key::SettingsPageRecordingDescription,
-            Self::Transcription => crate::i18n::Key::SettingsPageTranscriptionDescription,
-            Self::Voices => crate::i18n::Key::SettingsPageVoicesDescription,
-            Self::SummariesAndTemplates => {
-                crate::i18n::Key::SettingsPageSummariesAndTemplatesDescription
-            }
-            Self::Search => crate::i18n::Key::SettingsPageSearchDescription,
-            Self::Calendars => crate::i18n::Key::SettingsPageCalendarsDescription,
+            Self::SpeechAndVoices => crate::i18n::Key::SettingsPageSpeechAndVoicesDescription,
+            Self::SpeechModels => crate::i18n::Key::SettingsPageSpeechModelsDescription,
+            Self::Dictation => crate::i18n::Key::SettingsPageDictationDescription,
             Self::Storage => crate::i18n::Key::SettingsPageStorageDescription,
+            Self::SummariesAndAi => crate::i18n::Key::SettingsPageSummariesAndAiDescription,
+            Self::SummaryTemplates => crate::i18n::Key::SettingsPageSummaryTemplatesDescription,
+            Self::Calendars => crate::i18n::Key::SettingsPageCalendarsDescription,
+            Self::Notifications => crate::i18n::Key::SettingsPageNotificationsDescription,
             Self::AiTools => crate::i18n::Key::SettingsPageAiToolsDescription,
             Self::Privacy => crate::i18n::Key::SettingsPagePrivacyDescription,
             Self::Updates => crate::i18n::Key::SettingsPageUpdatesDescription,
-            Self::HelpAndDiagnostics => crate::i18n::Key::SettingsPageHelpAndDiagnosticsDescription,
+            Self::About => crate::i18n::Key::SettingsPageAboutDescription,
         };
         crate::i18n::t_in(locale, key)
     }

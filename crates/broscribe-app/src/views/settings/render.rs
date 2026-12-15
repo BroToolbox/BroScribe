@@ -844,6 +844,23 @@ impl SettingsView {
             })
     }
 
+    fn render_speech_model_status_summary(&self, cx: &mut Context<Self>) -> Div {
+        let locale = crate::i18n::locale(cx);
+        self.render_speech_model_status(cx).child(
+            Button::new("settings-manage-models")
+                .label(crate::i18n::t_in(
+                    locale,
+                    crate::i18n::Key::SettingsSpeechManageModels,
+                ))
+                .outline()
+                .self_start()
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.set_page(SettingsPage::SpeechModels, window, cx);
+                    this.focus_first_control(window, cx);
+                })),
+        )
+    }
+
     fn render_speech_model_status(&self, cx: &mut Context<Self>) -> Div {
         let m = &self.models;
         let state = self.state.read(cx);
@@ -1818,13 +1835,13 @@ impl SettingsView {
                 "providers",
                 "AI providers",
                 "When you run a summary or template, BroScribe sends transcript text and related text context to the provider you enabled. Audio and voice data are never sent to AI providers.",
-                SettingsPage::SummariesAndTemplates,
+                SettingsPage::SummariesAndAi,
             ),
             (
                 "search",
                 "Search providers",
                 "A search provider receives transcript text to build the search index.",
-                SettingsPage::Search,
+                SettingsPage::SpeechModels,
             ),
             (
                 "tools",
@@ -1843,7 +1860,7 @@ impl SettingsView {
                 "downloads",
                 "Model downloads",
                 "Downloading a model contacts the host listed for it.",
-                SettingsPage::Transcription,
+                SettingsPage::SpeechModels,
             ),
         ];
         kit::stack()
@@ -2310,21 +2327,8 @@ fn narrow_settings(window: &Window) -> bool {
     window.viewport_size().width < PANE_BREAKPOINT.to_pixels(window.rem_size())
 }
 
-fn page_icon(page: SettingsPage) -> &'static str {
-    match page {
-        SettingsPage::General => "icons/settings.svg",
-        SettingsPage::Recording => "icons/mic.svg",
-        SettingsPage::Transcription => "icons/file-text.svg",
-        SettingsPage::Voices => "icons/audio-lines.svg",
-        SettingsPage::SummariesAndTemplates => "icons/list-checks.svg",
-        SettingsPage::Search => "icons/search.svg",
-        SettingsPage::Calendars => "icons/calendar.svg",
-        SettingsPage::Storage => "icons/hard-drive.svg",
-        SettingsPage::AiTools => "icons/terminal.svg",
-        SettingsPage::Privacy => "icons/shield.svg",
-        SettingsPage::Updates => "icons/download.svg",
-        SettingsPage::HelpAndDiagnostics => "icons/circle-question-mark.svg",
-    }
+fn page_icon(page: SettingsPage) -> SharedString {
+    crate::ui::icons::settings_page_icon(page).path()
 }
 
 pub(super) fn pane_intro_in(locale: crate::i18n::Locale, page: SettingsPage) -> &'static str {
@@ -2332,18 +2336,22 @@ pub(super) fn pane_intro_in(locale: crate::i18n::Locale, page: SettingsPage) -> 
     match page {
         SettingsPage::General => crate::i18n::t_in(locale, Key::SettingsPaneIntroGeneral),
         SettingsPage::Recording => crate::i18n::t_in(locale, Key::SettingsPaneIntroRecording),
-        SettingsPage::Transcription => {
-            crate::i18n::t_in(locale, Key::SettingsPaneIntroTranscription)
+        SettingsPage::SpeechAndVoices => {
+            crate::i18n::t_in(locale, Key::SettingsPaneIntroSpeechAndVoices)
         }
-        SettingsPage::Voices => crate::i18n::t_in(locale, Key::SettingsPaneIntroVoices),
-        SettingsPage::SummariesAndTemplates => {
-            crate::i18n::t_in(locale, Key::SettingsPaneIntroSummariesAndTemplates)
-        }
-        SettingsPage::Search => crate::i18n::t_in(locale, Key::SettingsPaneIntroSearch),
+        SettingsPage::SpeechModels => crate::i18n::t_in(locale, Key::SettingsPaneIntroSpeechModels),
+        SettingsPage::Dictation => crate::i18n::t_in(locale, Key::SettingsPaneIntroDictation),
         SettingsPage::Storage => crate::i18n::t_in(locale, Key::SettingsPaneIntroStorage),
-        SettingsPage::HelpAndDiagnostics => {
-            crate::i18n::t_in(locale, Key::SettingsPaneIntroHelpAndDiagnostics)
+        SettingsPage::SummariesAndAi => {
+            crate::i18n::t_in(locale, Key::SettingsPaneIntroSummariesAndAi)
         }
+        SettingsPage::SummaryTemplates => {
+            crate::i18n::t_in(locale, Key::SettingsPaneIntroSummaryTemplates)
+        }
+        SettingsPage::Notifications => {
+            crate::i18n::t_in(locale, Key::SettingsPaneIntroNotifications)
+        }
+        SettingsPage::About => crate::i18n::t_in(locale, Key::SettingsPaneIntroAbout),
         _ => page.description_in(locale),
     }
 }
@@ -2373,7 +2381,7 @@ pub(super) fn settings_title() -> Stateful<Div> {
 
 impl SettingsView {
     pub(super) fn show_narrow_list(&self, window: &Window) -> bool {
-        narrow_settings(window) && self.narrow_page_cursor.is_some()
+        !self.embedded && narrow_settings(window) && self.narrow_page_cursor.is_some()
     }
 
     fn select_sidebar_page(
@@ -2598,9 +2606,11 @@ impl SettingsView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let narrow = narrow_settings(window);
+        let locale = crate::i18n::locale(cx);
+        let narrow = !self.embedded && narrow_settings(window);
         let list_only = self.show_narrow_list(window);
-        let sidebar = (!narrow || list_only).then(|| self.render_sidebar(page, window, cx));
+        let sidebar = (!self.embedded && (!narrow || list_only))
+            .then(|| self.render_sidebar(page, window, cx));
         let mut content = kit::scroll_y("settings-page-content")
             .track_scroll(&self.page_scroll)
             .track_focus(&self.pane_focus)
@@ -2634,22 +2644,78 @@ impl SettingsView {
                     .child(heading("settings-while-recording", "While recording"))
                     .child(self.render_consent_reminder(cx))
                     .child(self.render_live_identity(cx))
-                .child(self.render_speaker_activity(cx))
-                .child(self.render_visual_fallback(cx)))
+                    .child(self.render_speaker_activity(cx))
+                    .child(self.render_visual_fallback(cx)))
                 .child(group(cx).child(self.render_system_checks(cx))),
-            SettingsPage::Transcription => content.children(TranscriptionCard::ORDER.map(|card| {
-                let card_group = group(cx);
-                match card {
-                    TranscriptionCard::ModelStatus => self.render_speech_model_status(cx),
-                    TranscriptionCard::SpeechModels => card_group.child(self.render_speech_models(cx)),
-                    TranscriptionCard::Language => card_group
-                        .child(heading("settings-language-group", "Language"))
-                        .child(self.render_default_language(cx)),
-                    TranscriptionCard::SpeakerGrouping => card_group.child(self.render_speaker_grouping(cx)),
-                    TranscriptionCard::WordList => card_group.child(self.render_word_list(cx)),
-                    TranscriptionCard::AdvancedModels => card_group.child(self.render_advanced_models(cx)),
-                }
-            })),
+            SettingsPage::SpeechAndVoices => content
+                .children(SpeechAndVoicesCard::ORDER.map(|card| {
+                    let card_group = group(cx);
+                    match card {
+                        SpeechAndVoicesCard::ModelStatus => {
+                            self.render_speech_model_status_summary(cx)
+                        }
+                        SpeechAndVoicesCard::Language => card_group
+                            .child(heading("settings-language-group", "Language"))
+                            .child(self.render_default_language(cx)),
+                        SpeechAndVoicesCard::WordList => {
+                            card_group.child(self.render_word_list(cx))
+                        }
+                        SpeechAndVoicesCard::SpeakerGrouping => {
+                            card_group.child(self.render_speaker_grouping(cx))
+                        }
+                        SpeechAndVoicesCard::YourVoice => card_group
+                            .track_focus(&self.your_voice_focus)
+                            .child(heading("settings-your-voice", "Your voice"))
+                            .child(self.render_your_voice(cx))
+                            .child(self.render_uncalibrated_me(cx)),
+                    }
+                }))
+                .child(group(cx).child(self.render_speaker_naming(cx)))
+                .child(self.render_recheck(cx)),
+            SettingsPage::SpeechModels => content
+                .children(SpeechModelsCard::ORDER.map(|card| {
+                    let card_group = group(cx);
+                    match card {
+                        SpeechModelsCard::ModelStatus => self.render_speech_model_status(cx),
+                        SpeechModelsCard::SpeechModels => {
+                            card_group.child(self.render_speech_models(cx))
+                        }
+                        SpeechModelsCard::AdvancedModels => {
+                            card_group.child(self.render_advanced_models(cx))
+                        }
+                    }
+                }))
+                .child(group(cx).child(self.render_search_model(cx)))
+                .child(group(cx).child(self.search_providers.clone()))
+                .child(
+                    group(cx)
+                        .child(heading("settings-search-index-help", "Search index"))
+                        .child(muted(
+                            "settings-search-index-description",
+                            "If search misses meetings, check the library and rebuild the index in About.",
+                            cx,
+                        ))
+                        .child(
+                            kit::text_action(
+                                "settings-search-index-open",
+                                format!("Open {}", SettingsPage::About.title()),
+                                cx,
+                                |this, window, cx| {
+                                    this.set_page(SettingsPage::About, window, cx);
+                                    this.focus_first_control(window, cx);
+                                },
+                            )
+                            .self_start(),
+                        ),
+                ),
+            SettingsPage::Dictation => content.child(group(cx).child(
+                muted(
+                    "settings-dictation-placeholder",
+                    crate::i18n::t_in(locale, crate::i18n::Key::SettingsDictationPlaceholder),
+                    cx,
+                )
+                .text_role(TextRole::Body),
+            )),
             SettingsPage::Storage => {
                 let config = self.state.read(cx).config().clone();
                 let handling_status = self.setting_notice("import-handling", cx);
@@ -2678,13 +2744,7 @@ impl SettingsView {
                     .children(self.setting_notice("retention", cx))
                     .child(self.render_apply_retention(cx)))
             }
-            SettingsPage::Voices => content
-                .child(group(cx).child(heading("settings-your-voice", "Your voice"))
-                    .child(self.render_your_voice(cx)))
-                .child(self.render_uncalibrated_me(cx))
-                .child(group(cx).child(self.render_speaker_naming(cx)))
-                .child(self.render_recheck(cx)),
-            SettingsPage::SummariesAndTemplates => content
+            SettingsPage::SummariesAndAi => content
                 .child(group(cx).id("summary-settings-providers")
                     .track_focus(&self.summary_section_focus[0])
                     .child(self.providers.clone()))
@@ -2693,32 +2753,46 @@ impl SettingsView {
                     .child(heading("settings-automatic-summaries", "Automatic summaries"))
                     .child(self.render_summaries(cx)))
                 .child(group(cx).child(self.render_summary_instructions(cx)))
-                .child(group(cx).id("summary-settings-templates")
+                .child(self.render_bulk_summary(cx)),
+            SettingsPage::SummaryTemplates => content.child(
+                group(cx)
+                    .id("summary-settings-templates")
                     .track_focus(&self.summary_section_focus[2])
                     .child(heading("settings-templates-heading", "Templates"))
-                    .child(self.templates.clone()))
-                .child(self.render_bulk_summary(cx)),
-            SettingsPage::Search => content
-                .child(group(cx).child(self.render_search_model(cx)))
-                .child(group(cx).child(self.search_providers.clone()))
-                .child(group(cx)
-                    .child(heading("settings-search-index-help", "Search index"))
-                    .child(muted("settings-search-index-description", "If search misses meetings, check the library and rebuild the index in Help and diagnostics.", cx))
-                    .child(kit::text_action("settings-search-index-open", "Open Help and diagnostics", cx,
-                        |this, window, cx| {
-                            this.set_page(SettingsPage::HelpAndDiagnostics, window, cx);
-                            this.focus_first_control(window, cx);
-                        }).self_start())),
+                    .child(self.templates.clone()),
+            ),
             SettingsPage::Calendars => content.child(self.integrations.clone()),
+            SettingsPage::Notifications => content.child(group(cx).child(
+                muted(
+                    "settings-notifications-placeholder",
+                    crate::i18n::t_in(locale, crate::i18n::Key::SettingsNotificationsPlaceholder),
+                    cx,
+                )
+                .text_role(TextRole::Body),
+            )),
             SettingsPage::AiTools => content.child(self.agents.clone()),
             SettingsPage::Privacy => content
                 .child(self.render_privacy(cx))
                 .child(group(cx)
                     .child(heading("settings-removal-heading", "Remove BroScribe"))
                     .child(self.uninstall_button(cx))),
-            SettingsPage::HelpAndDiagnostics => content.children(self.render_help(cx)),
             SettingsPage::Updates => content.children(self.updates.iter().cloned()),
+            SettingsPage::About => content.children(self.render_help(cx)),
         };
+        if self.embedded {
+            return settings_landmark_in(locale)
+                .size_full()
+                .flex()
+                .flex_col()
+                .min_h_0()
+                .bg(cx.theme().background)
+                .children(
+                    self.library_switch_status(cx)
+                        .map(|status| status.flex_none().p(kit::SPACE_4)),
+                )
+                .child(content)
+                .into_any_element();
+        }
         let pane = (!list_only).then(|| {
             div()
                 .id("settings-desk")
@@ -2738,7 +2812,6 @@ impl SettingsView {
                 })
                 .child(content)
         });
-        let locale = crate::i18n::locale(cx);
         crate::ui::chrome::framed(
             Self::settings_frame_title(list_only, page, cx),
             settings_landmark_in(locale)
@@ -2764,6 +2837,20 @@ impl SettingsView {
 
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.your_voice_pending) {
+            let anchor = self.your_voice_focus.clone();
+            let scroll = self.page_scroll.clone();
+            window.on_next_frame(move |window, cx| {
+                scroll.scroll_to_top_of_item(SpeechAndVoicesCard::YourVoice.scroll_index());
+                if anchor.is_focused(window) {
+                    window.focus_next(cx);
+                    if !anchor.contains_focused(window, cx) {
+                        anchor.focus(window, cx);
+                    }
+                }
+                window.refresh();
+            });
+        }
         if std::mem::take(&mut self.first_control_pending) {
             // This frame draws the page; the next one starts with focus on
             // its first control, unless something else took focus meanwhile.

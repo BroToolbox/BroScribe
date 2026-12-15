@@ -881,7 +881,7 @@ impl MeetingView {
                 "setup-words-tip",
                 "Names or terms transcribed wrong? Add them so the speech model listens for them.",
                 "Add words…",
-                SettingsPage::Transcription,
+                SettingsPage::SpeechAndVoices,
             )
         } else {
             (

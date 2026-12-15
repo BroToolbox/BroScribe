@@ -105,6 +105,8 @@ impl Shell {
             }
             AppCommand::UpdatesFromStatus if menu::update_waiting(cx) => self.show(None, cx),
             AppCommand::Updates | AppCommand::UpdatesFromStatus => {
+                ui::show_main_window(&mut self.window, &self.state, &self.deps, cx);
+                self.sync_taskbar(cx);
                 if let Err(error) = ui::settings_window::show_updates(&self.state, &self.deps, cx) {
                     tracing::error!(%error, "cannot open Updates");
                 }
@@ -244,7 +246,9 @@ impl Shell {
         }
     }
 
-    fn show_settings(&self, page: Option<crate::state::SettingsPage>, cx: &mut App) {
+    fn show_settings(&mut self, page: Option<crate::state::SettingsPage>, cx: &mut App) {
+        ui::show_main_window(&mut self.window, &self.state, &self.deps, cx);
+        self.sync_taskbar(cx);
         if let Err(error) = ui::settings_window::show(&self.state, &self.deps, page, cx) {
             tracing::error!(%error, "cannot open Settings");
         }
@@ -988,6 +992,7 @@ fn launched(
                     }
                     crate::state::AppEvent::OpenSettings(page) => shell.show_settings(*page, cx),
                     crate::state::AppEvent::OpenSummarySettings(section) => {
+                        shell.show(None, cx);
                         if let Err(error) = ui::settings_window::show_summary_section(
                             &shell.state,
                             &shell.deps,
@@ -998,6 +1003,7 @@ fn launched(
                         }
                     }
                     crate::state::AppEvent::OpenWordList => {
+                        shell.show(None, cx);
                         if let Err(error) =
                             ui::settings_window::show_word_list(&shell.state, &shell.deps, cx)
                         {
@@ -1169,6 +1175,7 @@ fn launched(
                     NotificationEvent::OpenMainWindow => shell.show(None, cx),
                     NotificationEvent::OpenUpdates => shell.app_command(AppCommand::Updates, cx),
                     NotificationEvent::OpenIntegrations(provider) => {
+                        shell.show(None, cx);
                         if let Err(error) = ui::settings_window::show_calendar(
                             &shell.state,
                             &shell.deps,
@@ -1563,8 +1570,8 @@ mod tests {
             FakeNotifier::default(),
         );
         cx.update(|cx| {
-            let slot = shell.borrow();
-            let current = slot.as_ref().unwrap();
+            let mut slot = shell.borrow_mut();
+            let current = slot.as_mut().unwrap();
             let commands = shell.clone();
             menu::install_app_menu(
                 Some(&current.state),
@@ -1577,7 +1584,7 @@ mod tests {
                 },
                 cx,
             );
-            current.show_settings(Some(crate::state::SettingsPage::SummariesAndTemplates), cx);
+            current.show_settings(Some(crate::state::SettingsPage::SummariesAndAi), cx);
         });
         let settings = cx.windows()[0];
         let mut visual = gpui::VisualTestContext::from_window(settings, cx);
@@ -2512,7 +2519,7 @@ mod tests {
         cx.update(|cx| cx.dispatch_action(&menu::OpenBroScribe));
         assert_eq!(shell.borrow().as_ref().unwrap().window, Some(reopened));
         cx.update(|cx| {
-            shell.borrow().as_ref().unwrap().show_settings(None, cx);
+            shell.borrow_mut().as_mut().unwrap().show_settings(None, cx);
             cx.dispatch_action(&menu::KeyboardShortcuts);
         });
         cx.run_until_parked();

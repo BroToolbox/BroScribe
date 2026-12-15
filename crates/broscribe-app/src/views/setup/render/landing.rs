@@ -127,7 +127,7 @@ impl SetupAssistant {
             ));
             if repair_link {
                 block = block.child(self.settings_link(
-                    crate::state::SettingsPage::Transcription,
+                    crate::state::SettingsPage::SpeechModels,
                     i18n::t(Key::SpeechOpenSettings, cx),
                     cx,
                 ));
@@ -325,7 +325,7 @@ impl SetupAssistant {
                     .child(
                         row().children(
                             [
-                                (Transcription, "Add words…"),
+                                (SpeechAndVoices, "Add words…"),
                                 (Storage, "Open Storage settings"),
                                 (Calendars, "Connect an account…"),
                                 (AiTools, "Open AI tools settings"),

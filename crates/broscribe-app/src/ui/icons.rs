@@ -32,6 +32,27 @@ pub(crate) const SETTINGS: IconName = IconName::SlidersHorizontal;
 pub(crate) const SIDEBAR: IconName = IconName::PanelLeft;
 pub(crate) const MAIN_MENU: IconName = IconName::Menu;
 
+use crate::state::SettingsPage;
+
+pub(crate) const fn settings_page_icon(page: SettingsPage) -> IconName {
+    match page {
+        SettingsPage::General => IconName::Settings,
+        SettingsPage::Recording => IconName::Mic,
+        SettingsPage::SpeechAndVoices => IconName::AudioLines,
+        SettingsPage::SpeechModels => IconName::FileText,
+        SettingsPage::Dictation => IconName::Type,
+        SettingsPage::Storage => IconName::HardDrive,
+        SettingsPage::SummariesAndAi => IconName::StickyNote,
+        SettingsPage::SummaryTemplates => IconName::ListChecks,
+        SettingsPage::Calendars => IconName::Calendar,
+        SettingsPage::Notifications => IconName::Bell,
+        SettingsPage::AiTools => IconName::Terminal,
+        SettingsPage::Privacy => IconName::Shield,
+        SettingsPage::Updates => IconName::Download,
+        SettingsPage::About => IconName::Info,
+    }
+}
+
 pub(crate) fn icon(name: IconName) -> Icon {
     Icon::new(name).size(rems(1.)).flex_none()
 }
@@ -70,7 +91,13 @@ fn every_action_icon_has_a_bundled_lucide_asset() {
         IconName::Redo,
         IconName::RotateCcw,
         IconName::Trash,
-    ] {
+        IconName::Globe,
+        IconName::TriangleAlert,
+        IconName::CircleCheck,
+    ]
+    .into_iter()
+    .chain(SettingsPage::ALL.into_iter().map(settings_page_icon))
+    {
         let path = name.path();
         assert!(
             super::assets::Assets.load(&path).unwrap().is_some(),

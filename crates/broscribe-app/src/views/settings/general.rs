@@ -862,7 +862,7 @@ mod tests {
             });
         });
 
-        const PAGE_SELECTORS: [&str; 12] = [
+        const PAGE_SELECTORS: [&str; 14] = [
             "settings-page-0",
             "settings-page-1",
             "settings-page-2",
@@ -875,6 +875,8 @@ mod tests {
             "settings-page-9",
             "settings-page-10",
             "settings-page-11",
+            "settings-page-12",
+            "settings-page-13",
         ];
 
         for locale in Locale::ALL {

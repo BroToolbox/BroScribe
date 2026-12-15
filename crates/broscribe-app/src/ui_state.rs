@@ -914,19 +914,52 @@ pub fn settings_page(cx: &App) -> Option<SettingsPage> {
 
 #[cfg(test)]
 #[test]
-fn legacy_summary_panes_serialize_to_the_combined_key() {
-    for key in ["ai_providers", "summaries", "templates"] {
-        let page: SettingsPage = serde_json::from_value(Value::String(key.into())).unwrap();
-        assert_eq!(page, SettingsPage::SummariesAndTemplates);
-        assert_eq!(
-            serde_json::to_value(page).unwrap(),
-            "summaries_and_templates"
-        );
+fn legacy_settings_panes_deserialize_to_split_sections() {
+    for (legacy, expected, canonical) in [
+        (
+            "transcription",
+            SettingsPage::SpeechAndVoices,
+            "speech_and_voices",
+        ),
+        ("voices", SettingsPage::SpeechAndVoices, "speech_and_voices"),
+        ("search", SettingsPage::SpeechModels, "speech_models"),
+        (
+            "ai_providers",
+            SettingsPage::SummariesAndAi,
+            "summaries_and_ai",
+        ),
+        (
+            "summaries",
+            SettingsPage::SummariesAndAi,
+            "summaries_and_ai",
+        ),
+        (
+            "summaries_and_templates",
+            SettingsPage::SummariesAndAi,
+            "summaries_and_ai",
+        ),
+        (
+            "templates",
+            SettingsPage::SummaryTemplates,
+            "summary_templates",
+        ),
+        ("help_and_diagnostics", SettingsPage::About, "about"),
+    ] {
+        let page: SettingsPage = serde_json::from_value(Value::String(legacy.into())).unwrap();
+        assert_eq!(page, expected, "legacy key {legacy}");
+        assert_eq!(serde_json::to_value(page).unwrap(), canonical);
     }
     for page in SettingsPage::ALL {
         let value = serde_json::to_value(page).unwrap();
         assert_eq!(serde_json::from_value::<SettingsPage>(value).unwrap(), page);
     }
+    assert_eq!(
+        SettingsPage::GROUPS
+            .iter()
+            .map(|group| group.len())
+            .sum::<usize>(),
+        SettingsPage::ALL.len()
+    );
 }
 
 pub fn remember_settings_page(page: SettingsPage, cx: &mut App) {
@@ -960,10 +993,6 @@ pub fn about_window_bounds(
     auxiliary_window_bounds(current(cx)?.about_window.as_ref()?, about_size, cx)
 }
 
-pub fn settings_window_bounds(size: (f32, f32), cx: &App) -> Option<(Bounds<Pixels>, DisplayId)> {
-    auxiliary_window_bounds(current(cx)?.settings_window.as_ref()?, size, cx)
-}
-
 fn auxiliary_window_bounds(
     saved: &SavedWindow,
     size: (f32, f32),
@@ -982,11 +1011,6 @@ pub fn remember_about_window(window: &Window, cx: &mut App) {
         ..saved_window(window, cx)
     };
     update(cx, |state| state.about_window = Some(saved));
-}
-
-pub fn remember_settings_window(window: &Window, cx: &mut App) {
-    let saved = saved_window(window, cx);
-    update(cx, |state| state.settings_window = Some(saved));
 }
 
 /// Where the recording controls open: their remembered frame for the

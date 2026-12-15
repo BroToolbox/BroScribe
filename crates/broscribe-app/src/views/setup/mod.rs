@@ -11894,7 +11894,7 @@ mod tests {
                 VisualTestContext::from_window(settings, cx)
                     .window_title()
                     .as_deref(),
-                Some(crate::ui::windows::title("Voices").as_str())
+                Some(crate::ui::windows::title("Speech and voices").as_str())
             );
         }
 

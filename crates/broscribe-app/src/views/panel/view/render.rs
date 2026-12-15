@@ -4683,7 +4683,7 @@ impl Render for RecordingPanel {
                     notice_controls = true;
                     notices = notices.child(self.settings_link(
                         "preview-settings",
-                        SettingsPage::Transcription,
+                        SettingsPage::SpeechModels,
                         cx,
                     ));
                 }
@@ -4727,11 +4727,17 @@ impl Render for RecordingPanel {
                     let settings = match model.identity.status {
                         LiveIdentityStatus::Disabled => Some(SettingsPage::Recording),
                         LiveIdentityStatus::Restarting {
-                            reason: WorkerProblem::ModelMissing | WorkerProblem::InvalidSettings,
+                            reason: WorkerProblem::ModelMissing,
                         }
                         | LiveIdentityStatus::Unavailable {
-                            reason: WorkerProblem::ModelMissing | WorkerProblem::InvalidSettings,
-                        } => Some(SettingsPage::Transcription),
+                            reason: WorkerProblem::ModelMissing,
+                        } => Some(SettingsPage::SpeechModels),
+                        LiveIdentityStatus::Restarting {
+                            reason: WorkerProblem::InvalidSettings,
+                        }
+                        | LiveIdentityStatus::Unavailable {
+                            reason: WorkerProblem::InvalidSettings,
+                        } => Some(SettingsPage::SpeechAndVoices),
                         _ => None,
                     };
                     notice_controls |= settings.is_some();

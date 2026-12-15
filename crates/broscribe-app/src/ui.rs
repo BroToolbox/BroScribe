@@ -46,8 +46,9 @@ pub mod settings_window;
 pub(crate) mod setup_window;
 mod sidebar;
 use sidebar::{
-    SIDEBAR_FULL_BREAKPOINT, SIDEBAR_FULL_WIDTH, SidebarActivity, SidebarMode, SidebarPlace,
-    SidebarProps, render_sidebar, sidebar_hosts_inline, sidebar_rail_width,
+    SIDEBAR_FULL_BREAKPOINT, SIDEBAR_FULL_WIDTH, SettingsSidebarProps, SidebarActivity,
+    SidebarMode, SidebarPlace, SidebarProps, render_settings_sidebar, render_sidebar,
+    sidebar_hosts_inline, sidebar_rail_width,
 };
 pub(crate) mod terms;
 pub mod type_scale;
@@ -97,7 +98,7 @@ use gpui::{
 use crate::jobs::FailedJob;
 use crate::jobs::WorkerState;
 use crate::launch::StartupFailure;
-use crate::state::{AppState, Route};
+use crate::state::{AppState, Route, SettingsPage};
 use crate::views::import_sheet::{ImportRuns, ImportSheet, accepts_drop, dropped_paths};
 use crate::views::library::{LibraryEvent, LibraryPlace, LibraryView};
 use crate::views::meeting::{MeetingView, MeetingWriteResult};
@@ -318,6 +319,10 @@ pub struct MainWindow {
     live_page: Entity<crate::views::interim::LiveView>,
     import_page: Entity<crate::views::interim::ImportView>,
     dictation_page: Entity<crate::views::interim::DictationView>,
+    settings: Option<Entity<crate::views::settings::SettingsView>>,
+    settings_open: bool,
+    settings_list_focus: gpui::FocusHandle,
+    settings_list_scroll: gpui::ScrollHandle,
     last_route: Option<Route>,
     back: VecDeque<HistoryEntry>,
     forward: VecDeque<HistoryEntry>,
@@ -608,6 +613,10 @@ impl MainWindow {
                     if matches!(event, crate::state::AppEvent::MeetingDeleted(_)) {
                         this.library.update(cx, |_, cx| cx.notify());
                     }
+                    if matches!(event, crate::state::AppEvent::OpenMainWindow) && this.settings_open
+                    {
+                        this.leave_settings(window, cx);
+                    }
                 },
             ),
             // Where it was left, for the next time it opens (SHL-39); kept
@@ -732,6 +741,10 @@ impl MainWindow {
             live_page: cx.new(|cx| crate::views::interim::LiveView::new(&recording_control, cx)),
             import_page: cx.new(|cx| crate::views::interim::ImportView::new(library.clone(), cx)),
             dictation_page: cx.new(crate::views::interim::DictationView::new),
+            settings: None,
+            settings_open: false,
+            settings_list_focus: cx.focus_handle(),
+            settings_list_scroll: gpui::ScrollHandle::new(),
             last_route: None,
             back: VecDeque::new(),
             forward: VecDeque::new(),
@@ -813,6 +826,166 @@ impl MainWindow {
         self.import.as_ref().and_then(|view| view.upgrade())
     }
 
+    pub(crate) fn settings_entity(&self) -> Option<Entity<crate::views::settings::SettingsView>> {
+        self.settings.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_settings_open(&self) -> bool {
+        self.settings_open
+    }
+
+    #[cfg(test)]
+    pub(crate) fn settings_list_focus(&self) -> &gpui::FocusHandle {
+        &self.settings_list_focus
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_host_for_test(&mut self, host: HostPlatform, cx: &mut Context<Self>) {
+        self.host = host;
+        cx.notify();
+    }
+
+    fn ensure_settings(
+        &mut self,
+        page: Option<SettingsPage>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<crate::views::settings::SettingsView> {
+        if let Some(settings) = &self.settings {
+            return settings.clone();
+        }
+        let initial = page
+            .or_else(|| crate::ui_state::settings_page(cx))
+            .unwrap_or(SettingsPage::General);
+        let settings = cx.new(|cx| {
+            crate::views::settings::SettingsView::new_embedded(
+                self.state.clone(),
+                self.deps.clone(),
+                initial,
+                window,
+                cx,
+            )
+        });
+        self._subscriptions
+            .push(cx.observe_in(&settings, window, |this, _, window, cx| {
+                if this.settings_open {
+                    this.update_window_title(window, cx);
+                }
+                cx.notify();
+            }));
+        self.settings = Some(settings.clone());
+        settings
+    }
+
+    pub(crate) fn open_settings(
+        &mut self,
+        page: Option<SettingsPage>,
+        focus_content: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_main_menu(window, cx);
+        self.close_sidebar_overlay(window, cx);
+        let already_open = self.settings_open;
+        let settings = self.ensure_settings(page, window, cx);
+        if already_open {
+            if let Some(page) = page {
+                let changed = settings.update(cx, |view, cx| {
+                    view.request_page(page, focus_content, window, cx)
+                });
+                if !changed {
+                    return;
+                }
+            } else if focus_content {
+                settings.update(cx, |view, cx| view.focus_first_control(window, cx));
+            }
+        } else {
+            if let Some(page) = page {
+                settings.update(cx, |view, cx| view.set_page(page, window, cx));
+            }
+            self.settings_open = true;
+            if focus_content {
+                settings.update(cx, |view, cx| view.focus_first_control(window, cx));
+            }
+        }
+        self.sync_sidebar_targets(cx);
+        self.update_window_title(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn select_settings_page(
+        &mut self,
+        page: SettingsPage,
+        focus_content: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.sidebar_open_narrow && focus_content {
+            self.close_sidebar_overlay(window, cx);
+        }
+        let Some(settings) = self.settings.clone() else {
+            return false;
+        };
+        let switched = settings.update(cx, |view, cx| {
+            view.request_page(page, focus_content, window, cx)
+        });
+        if switched {
+            self.update_window_title(window, cx);
+            cx.notify();
+        }
+        switched
+    }
+
+    pub(crate) fn leave_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.settings_open {
+            return true;
+        }
+        let ready = if let Some(settings) = self.settings.clone() {
+            settings.update(cx, |view, cx| {
+                view.prepare_to_leave(window, cx, settings_window::finish_leave_settings)
+            })
+        } else {
+            true
+        };
+        if ready {
+            self.complete_leave_settings(window, cx);
+        }
+        ready
+    }
+
+    pub(crate) fn complete_leave_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.settings_open {
+            return;
+        }
+        self.settings_open = false;
+        self.sidebar_open_narrow = false;
+        self.sync_sidebar_targets(cx);
+        self.update_window_title(window, cx);
+        self.focus_on_open(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn should_close_settings(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(settings) = self.settings.clone() else {
+            return true;
+        };
+        let ready = settings.update(cx, |view, cx| {
+            view.should_close(window, cx, windows::close_window_checked)
+        });
+        if !ready && !self.settings_open {
+            self.settings_open = true;
+            self.sync_sidebar_targets(cx);
+            self.update_window_title(window, cx);
+            cx.notify();
+        }
+        ready
+    }
+
     fn sync_import_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.imports.read(cx).has_dialog_request() || window.root::<Root>().flatten().is_none()
         {
@@ -885,6 +1058,9 @@ impl MainWindow {
         }
         self.identify_navigation = false;
         let previous = self.last_route.clone();
+        if self.settings_open && previous.is_some() {
+            self.leave_settings(window, cx);
+        }
         let target = self
             .history_target
             .take()
@@ -951,11 +1127,13 @@ impl MainWindow {
                 if self.meeting.is_none() {
                     let view =
                         cx.new(|cx| MeetingView::new(state, id.clone(), window, cx).embedded());
-                    window.set_window_title(&windows::title_for_in(
-                        i18n::locale(cx),
-                        self.host,
-                        &view.read(cx).window_title(),
-                    ));
+                    if !self.settings_open {
+                        window.set_window_title(&windows::title_for_in(
+                            i18n::locale(cx),
+                            self.host,
+                            &view.read(cx).window_title(),
+                        ));
+                    }
                     self.meeting_subscriptions = Some([
                         cx.observe_in(&view, window, |this, _, window, cx| {
                             this.update_window_title(window, cx);
@@ -1066,6 +1244,12 @@ impl MainWindow {
     }
 
     fn focus_on_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_open {
+            if let Some(settings) = &self.settings {
+                settings.update(cx, |view, cx| view.focus_first_control(window, cx));
+            }
+            return;
+        }
         match self.shown.route {
             Route::Meetings | Route::LibraryPerson { .. } => {
                 if self.library.read(cx).has_meetings()
@@ -1231,6 +1415,15 @@ impl MainWindow {
 
     fn window_title_text(&self, cx: &App) -> String {
         let locale = i18n::locale(cx);
+        if self.settings_open {
+            let page = self
+                .settings
+                .as_ref()
+                .map_or(SettingsPage::General, |settings| {
+                    settings.read(cx).current_page()
+                });
+            return windows::title_for_in(locale, self.host, page.title_in(locale));
+        }
         let route = self.last_route.as_ref().unwrap_or(&self.shown.route);
         let location = match &self.meeting {
             Some((_, view)) => view.read(cx).window_title(),
@@ -1273,6 +1466,15 @@ impl MainWindow {
         cx: &mut Context<Self>,
     ) -> crate::menu::MainMenuState {
         let dialog = window.root::<Root>().flatten().is_some() && window.has_active_dialog(cx);
+        if self.settings_open {
+            return crate::menu::MainMenuState {
+                sidebar: self.shows_navigation() && self.show_sidebar(self.sidebar_narrow),
+                fullscreen: window.is_fullscreen(),
+                target: Some(self.menu_target(window, cx)),
+                dialog,
+                ..Default::default()
+            };
+        }
         let view = self.meeting.as_ref().map(|(_, meeting)| meeting.read(cx));
         let dialog = dialog || view.is_some_and(MeetingView::dialog_open);
         let meeting = view.and_then(|view| view.menu_state_for_focus(window, cx));
@@ -1491,7 +1693,9 @@ impl MainWindow {
     }
 
     fn shows_navigation(&self) -> bool {
-        !matches!(self.shown.route, Route::Identify { .. }) || self.identify_navigation
+        self.settings_open
+            || !matches!(self.shown.route, Route::Identify { .. })
+            || self.identify_navigation
     }
 
     fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1501,14 +1705,21 @@ impl MainWindow {
         if narrow {
             self.sidebar_open_narrow = visible;
             if visible {
-                let focus = self.sidebar_rows[self.sidebar_cursor].clone();
+                let focus = if self.settings_open {
+                    self.settings_list_focus.clone()
+                } else {
+                    self.sidebar_rows[self.sidebar_cursor].clone()
+                };
                 window.on_next_frame(move |window, cx| focus.focus(window, cx));
             }
         } else {
             self.sidebar_visible = visible;
             crate::ui_state::remember_sidebar(visible, cx);
         }
-        if !visible && self.sidebar_focus.contains_focused(window, cx) {
+        if !visible
+            && (self.sidebar_focus.contains_focused(window, cx)
+                || (self.settings_open && self.settings_list_focus.contains_focused(window, cx)))
+        {
             self.sidebar_toggle_focus.focus(window, cx);
         }
         self.sync_sidebar_targets(cx);
@@ -1522,6 +1733,9 @@ impl MainWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.settings_open && !self.leave_settings(window, cx) {
+            return;
+        }
         let route = SidebarPlace::ALL[index].route();
         self.sidebar_cursor = index;
         let closing = self.sidebar_open_narrow && !arrow;
@@ -1589,83 +1803,101 @@ impl MainWindow {
             ));
         }
         if self.shows_navigation() && mode != SidebarMode::Hidden {
-            areas.push((
-                1,
-                self.sidebar_focus.clone(),
-                Some(self.sidebar_rows[self.sidebar_cursor].clone()),
-            ));
+            if self.settings_open {
+                areas.push((
+                    1,
+                    self.settings_list_focus.clone(),
+                    Some(self.settings_list_focus.clone()),
+                ));
+            } else {
+                areas.push((
+                    1,
+                    self.sidebar_focus.clone(),
+                    Some(self.sidebar_rows[self.sidebar_cursor].clone()),
+                ));
+            }
         }
-        match self.shown.route {
-            Route::Meetings | Route::LibraryPerson { .. } => {
-                let library = self.library.read(cx);
+        if self.settings_open {
+            if let Some(settings) = &self.settings {
                 areas.push((
                     2,
                     self.content_focus.clone(),
-                    library.has_meetings().then(|| library.focus_handle(cx)),
+                    Some(settings.read(cx).pane_focus().clone()),
                 ));
             }
-            Route::Search { .. } => {
-                areas.push((
-                    2,
-                    self.content_focus.clone(),
-                    Some(self.search.focus_handle(cx)),
-                ));
-            }
-            Route::Meeting { .. } => {
-                if let Some((_, meeting)) = &self.meeting {
+        } else {
+            match self.shown.route {
+                Route::Meetings | Route::LibraryPerson { .. } => {
+                    let library = self.library.read(cx);
                     areas.push((
-                        3,
+                        2,
                         self.content_focus.clone(),
-                        Some(meeting.read(cx).detail_focus().clone()),
+                        library.has_meetings().then(|| library.focus_handle(cx)),
                     ));
                 }
-            }
-            Route::People { .. } => {
-                if let Some(people) = &self.people {
-                    let people = people.read(cx);
-                    if people.list_is_visible(self.pane_layout) {
-                        areas.push((2, people.focus_handle(cx), None));
-                    }
-                    if people.detail_is_visible(self.pane_layout) {
-                        areas.push((3, people.detail_focus().clone(), None));
+                Route::Search { .. } => {
+                    areas.push((
+                        2,
+                        self.content_focus.clone(),
+                        Some(self.search.focus_handle(cx)),
+                    ));
+                }
+                Route::Meeting { .. } => {
+                    if let Some((_, meeting)) = &self.meeting {
+                        areas.push((
+                            3,
+                            self.content_focus.clone(),
+                            Some(meeting.read(cx).detail_focus().clone()),
+                        ));
                     }
                 }
-            }
-            Route::Review | Route::Identify { .. } => {
-                if let Some(review) = &self.review {
-                    areas.push((2, self.content_focus.clone(), Some(review.focus_handle(cx))));
+                Route::People { .. } => {
+                    if let Some(people) = &self.people {
+                        let people = people.read(cx);
+                        if people.list_is_visible(self.pane_layout) {
+                            areas.push((2, people.focus_handle(cx), None));
+                        }
+                        if people.detail_is_visible(self.pane_layout) {
+                            areas.push((3, people.detail_focus().clone(), None));
+                        }
+                    }
                 }
-            }
-            Route::Activity => {
-                areas.push((
-                    2,
-                    self.content_focus.clone(),
-                    Some(self.activity.page_focus(cx)),
-                ));
-            }
-            Route::Live => {
-                areas.push((
-                    2,
-                    self.content_focus.clone(),
-                    Some(self.live_page.focus_handle(cx)),
-                ));
-            }
-            Route::Import => {
-                areas.push((
-                    2,
-                    self.content_focus.clone(),
-                    Some(self.import_page.focus_handle(cx)),
-                ));
-            }
-            Route::Dictation => {
-                areas.push((
-                    2,
-                    self.content_focus.clone(),
-                    Some(self.dictation_page.focus_handle(cx)),
-                ));
-            }
-            Route::Today | Route::Actions => {
-                areas.push((2, self.content_focus.clone(), None));
+                Route::Review | Route::Identify { .. } => {
+                    if let Some(review) = &self.review {
+                        areas.push((2, self.content_focus.clone(), Some(review.focus_handle(cx))));
+                    }
+                }
+                Route::Activity => {
+                    areas.push((
+                        2,
+                        self.content_focus.clone(),
+                        Some(self.activity.page_focus(cx)),
+                    ));
+                }
+                Route::Live => {
+                    areas.push((
+                        2,
+                        self.content_focus.clone(),
+                        Some(self.live_page.focus_handle(cx)),
+                    ));
+                }
+                Route::Import => {
+                    areas.push((
+                        2,
+                        self.content_focus.clone(),
+                        Some(self.import_page.focus_handle(cx)),
+                    ));
+                }
+                Route::Dictation => {
+                    areas.push((
+                        2,
+                        self.content_focus.clone(),
+                        Some(self.dictation_page.focus_handle(cx)),
+                    ));
+                }
+                Route::Today | Route::Actions => {
+                    areas.push((2, self.content_focus.clone(), None));
+                }
             }
         }
         if areas.is_empty() {
@@ -1714,6 +1946,45 @@ impl MainWindow {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let shell = cx.weak_entity();
+        if self.settings_open {
+            let selected = self
+                .settings
+                .as_ref()
+                .map_or(SettingsPage::General, |settings| {
+                    settings.read(cx).current_page()
+                });
+            let props = SettingsSidebarProps {
+                mode,
+                overlay,
+                host: self.host,
+                selected,
+                sidebar_toggle_focus: &self.sidebar_toggle_focus,
+                list_focus: &self.settings_list_focus,
+                list_scroll: &self.settings_list_scroll,
+                on_toggle_sidebar: std::rc::Rc::new({
+                    let shell = shell.clone();
+                    move |window, cx| {
+                        let _ = shell.update(cx, |this, cx| this.toggle_sidebar(window, cx));
+                    }
+                }),
+                on_select_page: std::rc::Rc::new({
+                    let shell = shell.clone();
+                    move |page, focus_content, window, cx| {
+                        shell
+                            .update(cx, |this, cx| {
+                                this.select_settings_page(page, focus_content, window, cx)
+                            })
+                            .unwrap_or(false)
+                    }
+                }),
+                on_back_to_app: std::rc::Rc::new(move |window, cx| {
+                    let _ = shell.update(cx, |this, cx| {
+                        this.leave_settings(window, cx);
+                    });
+                }),
+            };
+            return render_settings_sidebar(props, window, cx).into_any_element();
+        }
         let props = SidebarProps {
             mode,
             overlay,
@@ -1824,6 +2095,15 @@ impl MainWindow {
 
     fn toolbar_title(&self, cx: &App) -> &'static str {
         let locale = i18n::locale(cx);
+        if self.settings_open {
+            return self
+                .settings
+                .as_ref()
+                .map_or(SettingsPage::General, |settings| {
+                    settings.read(cx).current_page()
+                })
+                .title_in(locale);
+        }
         match &self.shown.route {
             Route::Search { .. } => i18n::t_in(locale, Key::NavSearch),
             route if is_meeting_list(route) => i18n::t_in(locale, Key::NavMeetings),
@@ -1951,25 +2231,11 @@ impl MainWindow {
         &self,
         mode: SidebarMode,
         overlay: bool,
-        window: &Window,
+        window: &mut Window,
         cx: &Context<Self>,
     ) -> AnyElement {
         let locale = i18n::locale(cx);
         let theme = cx.theme();
-        let rem = window.rem_size();
-        let width = window.viewport_size().width / rem;
-        let sidebar_rems = self.docked_sidebar_rems(mode, overlay, window);
-        let main_width = (width - sidebar_rems).max(0.0);
-        let wrap = main_width < 32.0;
-        let compact_search = self.compact_toolbar_search(window, mode, overlay);
-        let search_focus = self.toolbar_search.read(cx).focus_handle(cx);
-        let show_search_row = compact_search
-            && (matches!(self.shown.route, Route::Search { .. })
-                || search_focus.is_focused(window)
-                || self
-                    .main_menu
-                    .as_ref()
-                    .is_some_and(|menu| menu.dispatches_from(&search_focus, cx)));
         let sidebar = (mode == SidebarMode::Hidden).then(|| {
             let sidebar_label = i18n::t_in(locale, Key::ShellSidebarShow);
             Button::new("toggle-sidebar")
@@ -1985,6 +2251,65 @@ impl MainWindow {
                 .on_click(cx.listener(move |this, _, window, cx| this.toggle_sidebar(window, cx)))
         });
         let label = self.toolbar_title(cx);
+        if self.settings_open {
+            let bar = div()
+                .flex()
+                .flex_wrap()
+                .flex_1()
+                .min_w_0()
+                .items_center()
+                .gap(kit::SPACE_HALF)
+                .children(sidebar)
+                .child(
+                    div().flex_1().flex().items_baseline().child(
+                        heading("toolbar-title", label)
+                            .debug_selector(|| "toolbar-title".into())
+                            .aria_level(1)
+                            .flex_none()
+                            .whitespace_nowrap()
+                            .tooltip(kit::title_tooltip(label)),
+                    ),
+                )
+                .children(self.main_menu_control(cx));
+            return div()
+                .id("main-toolbar")
+                .debug_selector(|| "main-toolbar".into())
+                .role(Role::Toolbar)
+                .aria_label(i18n::t_in(locale, Key::ShellToolbarAria))
+                .track_focus(&self.toolbar_focus)
+                .tab_index(0)
+                .tab_group()
+                .flex_none()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(kit::SPACE_1)
+                .bg(theme.background)
+                .px(kit::SPACE_4)
+                .py(kit::SPACE_1)
+                .border_b_1()
+                .border_color(theme.border)
+                .child(
+                    div()
+                        .debug_selector(|| "main-toolbar-navigation".into())
+                        .child(bar.into_any_element()),
+                )
+                .into_any_element();
+        }
+        let rem = window.rem_size();
+        let width = window.viewport_size().width / rem;
+        let sidebar_rems = self.docked_sidebar_rems(mode, overlay, window);
+        let main_width = (width - sidebar_rems).max(0.0);
+        let wrap = main_width < 32.0;
+        let compact_search = self.compact_toolbar_search(window, mode, overlay);
+        let search_focus = self.toolbar_search.read(cx).focus_handle(cx);
+        let show_search_row = compact_search
+            && (matches!(self.shown.route, Route::Search { .. })
+                || search_focus.is_focused(window)
+                || self
+                    .main_menu
+                    .as_ref()
+                    .is_some_and(|menu| menu.dispatches_from(&search_focus, cx)));
         let search_in_navigation = wrap && main_width >= 20.;
         let search_button = || {
             Button::new("toolbar-show-search")
@@ -2267,6 +2592,11 @@ impl MainWindow {
     }
 
     fn content(&self, cx: &Context<Self>) -> AnyElement {
+        if self.settings_open
+            && let Some(settings) = &self.settings
+        {
+            return settings.clone().into_any_element();
+        }
         use crate::views::{actions, library, meeting, people, review, search, today};
 
         match &self.shown.route {
@@ -2494,7 +2824,7 @@ impl Render for MainWindow {
         // Reading the modal state here schedules a redraw when it closes.
         // Wait to change routes as well, so the existing dialog can finish.
         let has_dialog = window.root::<Root>().flatten().is_some() && window.has_active_dialog(cx);
-        if !self.retry_confirmations.is_empty() && !has_dialog {
+        if !self.retry_confirmations.is_empty() && !has_dialog && !self.settings_open {
             let this = cx.weak_entity();
             window.defer(cx, move |window, cx| {
                 let _ = this.update(cx, |this, cx| {
@@ -2619,20 +2949,21 @@ impl Render for MainWindow {
                     .track_focus(&self.content_focus)
                     .tab_index(3)
                     .tab_group()
-                    .when(self.meeting.is_some(), |area| {
+                    .when(!self.settings_open && self.meeting.is_some(), |area| {
                         area.role(Role::Main)
                             .aria_label(i18n::t(Key::NavMeeting, cx))
                     })
                     .when(
-                        matches!(
-                            self.shown.route,
-                            Route::Today
-                                | Route::Actions
-                                | Route::Activity
-                                | Route::Live
-                                | Route::Import
-                                | Route::Dictation
-                        ),
+                        !self.settings_open
+                            && matches!(
+                                self.shown.route,
+                                Route::Today
+                                    | Route::Actions
+                                    | Route::Activity
+                                    | Route::Live
+                                    | Route::Import
+                                    | Route::Dictation
+                            ),
                         |area| {
                             area.role(Role::Main).aria_label(history_destination_in(
                                 &self.shown.route,
@@ -2905,18 +3236,27 @@ impl Render for MainWindow {
             ))
             .on_mouse_up(
                 gpui::MouseButton::Navigate(gpui::NavigationDirection::Back),
-                cx.listener(|this, _, window, cx| this.navigate_history(false, window, cx)),
+                cx.listener(|this, _, window, cx| {
+                    if !this.settings_open {
+                        this.navigate_history(false, window, cx);
+                    }
+                }),
             )
             .on_mouse_up(
                 gpui::MouseButton::Navigate(gpui::NavigationDirection::Forward),
-                cx.listener(|this, _, window, cx| this.navigate_history(true, window, cx)),
+                cx.listener(|this, _, window, cx| {
+                    if !this.settings_open {
+                        this.navigate_history(true, window, cx);
+                    }
+                }),
             )
             .on_action(
                 cx.listener(|this, _: &crate::menu::NavigateBack, window, cx| {
-                    if window
-                        .context_stack()
-                        .iter()
-                        .any(|context| context.contains("Input"))
+                    if this.settings_open
+                        || window
+                            .context_stack()
+                            .iter()
+                            .any(|context| context.contains("Input"))
                     {
                         cx.propagate();
                         return;
@@ -2927,6 +3267,9 @@ impl Render for MainWindow {
             )
             .on_action(
                 cx.listener(|this, _: &crate::menu::FindInView, window, cx| {
+                    if this.settings_open {
+                        return;
+                    }
                     if matches!(this.shown.route, Route::Actions) {
                         this.actions.focus_words(window, cx);
                     } else if matches!(this.shown.route, Route::People { .. })
@@ -2957,6 +3300,9 @@ impl Render for MainWindow {
             )
             .on_action(
                 cx.listener(|this, _: &crate::menu::SearchMeetings, window, cx| {
+                    if this.settings_open {
+                        return;
+                    }
                     this.focus_toolbar_search(window, cx);
                     cx.stop_propagation();
                 }),
@@ -2970,10 +3316,11 @@ impl Render for MainWindow {
             ))
             .on_action(
                 cx.listener(|this, _: &crate::menu::NavigateForward, window, cx| {
-                    if window
-                        .context_stack()
-                        .iter()
-                        .any(|context| context.contains("Input"))
+                    if this.settings_open
+                        || window
+                            .context_stack()
+                            .iter()
+                            .any(|context| context.contains("Input"))
                     {
                         cx.propagate();
                         return;
@@ -3038,6 +3385,21 @@ impl Render for MainWindow {
                     && this.sidebar_open_narrow
                 {
                     this.close_sidebar_overlay(window, cx);
+                    cx.stop_propagation();
+                    window.prevent_default();
+                }
+            }))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                let has_dialog =
+                    window.root::<Root>().flatten().is_some() && window.has_active_dialog(cx);
+                if this.settings_open
+                    && !event.keystroke.modifiers.modified()
+                    && event.keystroke.key == "escape"
+                    && !has_dialog
+                    && this.main_menu.is_none()
+                    && !this.sidebar_open_narrow
+                {
+                    this.leave_settings(window, cx);
                     cx.stop_propagation();
                     window.prevent_default();
                 }
@@ -3618,9 +3980,15 @@ fn open_main_window_with_focus(
     let mut options = main_window_options(cx);
     options.focus = focus;
     let handle = cx.open_window(options, |window, cx| {
-        windows::register_close_guard(window, cx, crate::views::people::prepare_to_close);
         theme::follow_appearance(window, cx);
         let view = cx.new(|cx| MainWindow::new(main_state, main_deps, window, cx));
+        let close_view = view.downgrade();
+        windows::register_close_guard(window, cx, move |window, cx| {
+            crate::views::people::prepare_to_close(window, cx)
+                && close_view
+                    .update(cx, |main, cx| main.should_close_settings(window, cx))
+                    .unwrap_or(true)
+        });
         if focus {
             let view = view.downgrade();
             window.on_next_frame(move |window, cx| {
@@ -3632,6 +4000,11 @@ fn open_main_window_with_focus(
         }
         cx.new(|cx| Root::new(view, window, cx))
     })?;
+    if let Ok(Some(view)) = handle.read_with(cx, |root, _| {
+        root.view().clone().downcast::<MainWindow>().ok()
+    }) {
+        settings_window::register_main_window(handle, view.downgrade(), cx);
+    }
     windows::track_regular_window(handle.window_id(), cx);
     let first_launch =
         crate::ui_state::current(cx).is_none() || crate::ui_state::claim_notice("first-launch", cx);

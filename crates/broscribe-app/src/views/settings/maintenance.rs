@@ -525,10 +525,10 @@ impl Request {
     fn owning_pane(&self) -> SettingsPage {
         match self.operation() {
             AgentStatus | AgentStart | AgentRestart | AgentStop => SettingsPage::General,
-            Recheck => SettingsPage::Voices,
-            Summarise => SettingsPage::SummariesAndTemplates,
+            Recheck => SettingsPage::SpeechAndVoices,
+            Summarise => SettingsPage::SummariesAndAi,
             Retention => SettingsPage::Storage,
-            _ => SettingsPage::HelpAndDiagnostics,
+            _ => SettingsPage::About,
         }
     }
 

@@ -1228,7 +1228,7 @@ impl GeneratePanel {
     pub fn open_provider_settings(&mut self, cx: &mut Context<Self>) {
         self.state.update(cx, |_, cx| {
             cx.emit(crate::state::AppEvent::OpenSettings(Some(
-                crate::state::SettingsPage::SummariesAndTemplates,
+                crate::state::SettingsPage::SummariesAndAi,
             )));
         });
     }
@@ -4687,7 +4687,7 @@ mod tests {
         f.panel.update(cx, |p, cx| p.open_provider_settings(cx));
         assert_eq!(
             requested.get(),
-            Some(crate::state::SettingsPage::SummariesAndTemplates)
+            Some(crate::state::SettingsPage::SummariesAndAi)
         );
     }
 

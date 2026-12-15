@@ -533,7 +533,7 @@ impl SetupAssistant {
                             cx,
                         ))
                         .child(self.settings_link(
-                            SettingsPage::Voices,
+                            SettingsPage::SpeechAndVoices,
                             "Open Voices settings",
                             cx,
                         ))

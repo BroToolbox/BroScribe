@@ -8,12 +8,12 @@ use gpui::component::button::ButtonVariants as _;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, Context, Div, Entity, FocusHandle, FontWeight, InteractiveElement as _,
-    IntoElement, ParentElement as _, Pixels, Rems, Render, Role, SharedString, Stateful,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px, rems,
+    IntoElement, ParentElement as _, Pixels, Rems, Render, Role, ScrollHandle, SharedString,
+    Stateful, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px, rems,
 };
 
 use crate::i18n::{self, Key, Locale, PluralKey};
-use crate::state::{AppState, Route};
+use crate::state::{AppState, Route, SettingsPage};
 use crate::ui::brand;
 use crate::ui::chrome;
 use crate::ui::icons;
@@ -190,6 +190,21 @@ impl SidebarPlace {
 
 type SidebarAction = Rc<dyn Fn(&mut Window, &mut App)>;
 type SidebarPlaceAction = Rc<dyn Fn(usize, &mut Window, &mut App)>;
+pub(super) type SettingsPageSelectAction =
+    Rc<dyn Fn(SettingsPage, bool, &mut Window, &mut App) -> bool>;
+
+pub(super) struct SettingsSidebarProps<'a> {
+    pub mode: SidebarMode,
+    pub overlay: bool,
+    pub host: HostPlatform,
+    pub selected: SettingsPage,
+    pub sidebar_toggle_focus: &'a FocusHandle,
+    pub list_focus: &'a FocusHandle,
+    pub list_scroll: &'a ScrollHandle,
+    pub on_toggle_sidebar: SidebarAction,
+    pub on_select_page: SettingsPageSelectAction,
+    pub on_back_to_app: SidebarAction,
+}
 
 /// K40-safe leaf view for the sidebar's System > Activity navigation row.
 /// Observes activity summary counts directly so job progress churn never
@@ -561,31 +576,36 @@ fn sidebar_drag_strip_height(window: &Window) -> Pixels {
     px(48.).max(rems(2.75).to_pixels(window.rem_size()))
 }
 
-pub(super) fn render_sidebar(
-    props: SidebarProps<'_>,
-    window: &mut Window,
-    cx: &mut Context<MainWindow>,
-) -> impl IntoElement {
-    let mac_sidebar_drag = props.host == HostPlatform::MacOs
-        && !window.is_fullscreen()
-        && props.mode != SidebarMode::Hidden;
-    let drag_strip = mac_sidebar_drag.then(|| {
+fn sidebar_drag_strip(
+    host: HostPlatform,
+    mode: SidebarMode,
+    window: &Window,
+) -> (bool, Option<AnyElement>) {
+    let mac_sidebar_drag =
+        host == HostPlatform::MacOs && !window.is_fullscreen() && mode != SidebarMode::Hidden;
+    let strip = mac_sidebar_drag.then(|| {
         chrome::window_drag_strip("sidebar-drag-strip", sidebar_drag_strip_height(window))
+            .into_any_element()
     });
-    let theme = cx.theme();
-    let locale = i18n::locale(cx);
-    let rail = props.mode == SidebarMode::Rail;
+    (mac_sidebar_drag, strip)
+}
+
+fn sidebar_toggle_button(
+    mode: SidebarMode,
+    toggle_focus: &FocusHandle,
+    on_toggle: SidebarAction,
+    locale: Locale,
+) -> Button {
     let toggle_label = i18n::t_in(
         locale,
-        if props.mode == SidebarMode::Full {
+        if mode == SidebarMode::Full {
             Key::ShellSidebarHide
         } else {
             Key::ShellSidebarShow
         },
     );
-    let on_toggle = props.on_toggle_sidebar.clone();
-    let toggle_button = Button::new("toggle-sidebar")
-        .track_focus(props.sidebar_toggle_focus)
+    Button::new("toggle-sidebar")
+        .track_focus(toggle_focus)
         .icon(icons::SIDEBAR)
         .accessibility_label(toggle_label)
         .tooltip_with_action(
@@ -594,9 +614,16 @@ pub(super) fn render_sidebar(
             Some("BroScribeMain"),
         )
         .ghost()
-        .on_click(move |_, window, cx| on_toggle(window, cx));
+        .on_click(move |_, window, cx| on_toggle(window, cx))
+}
 
-    let brand_header = if rail {
+fn sidebar_brand_header(
+    heading_el: AnyElement,
+    rail: bool,
+    toggle_button: Button,
+    cx: &App,
+) -> AnyElement {
+    if rail {
         div()
             .flex()
             .flex_col()
@@ -621,11 +648,34 @@ pub(super) fn render_sidebar(
                     .gap(kit::SPACE_2)
                     .min_w_0()
                     .child(kit::bro_logo(px(32.), cx))
-                    .child(heading("sidebar-brand", "BroScribe")),
+                    .child(heading_el),
             )
             .child(toggle_button)
             .into_any_element()
-    };
+    }
+}
+
+pub(super) fn render_sidebar(
+    props: SidebarProps<'_>,
+    window: &mut Window,
+    cx: &mut Context<MainWindow>,
+) -> impl IntoElement {
+    let (mac_sidebar_drag, drag_strip) = sidebar_drag_strip(props.host, props.mode, window);
+    let theme = cx.theme();
+    let locale = i18n::locale(cx);
+    let rail = props.mode == SidebarMode::Rail;
+    let toggle_button = sidebar_toggle_button(
+        props.mode,
+        props.sidebar_toggle_focus,
+        props.on_toggle_sidebar.clone(),
+        locale,
+    );
+    let brand_header = sidebar_brand_header(
+        heading("sidebar-brand", "BroScribe").into_any_element(),
+        rail,
+        toggle_button,
+        cx,
+    );
 
     let main_rows =
         (0..=SidebarPlace::People as usize).map(|index| nav_row(index, &props, rail, cx));
@@ -790,6 +840,235 @@ pub(super) fn render_sidebar(
         })
         .when_some(drag_strip, |el, strip| el.child(strip))
         .child(scroll)
+}
+
+fn settings_sidebar_child_index(page: SettingsPage) -> usize {
+    let mut child_index = 0usize;
+    for (group_index, group) in SettingsPage::GROUPS.iter().enumerate() {
+        if group_index > 0 {
+            child_index += 1;
+        }
+        for item in *group {
+            if *item == page {
+                return child_index;
+            }
+            child_index += 1;
+        }
+    }
+    0
+}
+
+pub(super) fn render_settings_sidebar(
+    props: SettingsSidebarProps<'_>,
+    window: &mut Window,
+    cx: &mut Context<MainWindow>,
+) -> impl IntoElement {
+    let (mac_sidebar_drag, drag_strip) = sidebar_drag_strip(props.host, props.mode, window);
+    let theme = cx.theme();
+    let locale = i18n::locale(cx);
+    let rail = props.mode == SidebarMode::Rail;
+    let toggle_button = sidebar_toggle_button(
+        props.mode,
+        props.sidebar_toggle_focus,
+        props.on_toggle_sidebar.clone(),
+        locale,
+    );
+    let settings_title = i18n::t_in(locale, Key::SettingsTitle);
+    let brand_header = sidebar_brand_header(
+        heading("settings-sidebar-brand", settings_title).into_any_element(),
+        rail,
+        toggle_button,
+        cx,
+    );
+    let list_focused = props.list_focus.is_focused(window);
+    let on_select_key = props.on_select_page.clone();
+    let list_scroll = props.list_scroll.clone();
+    let selected = props.selected;
+
+    let mut page_index = 0usize;
+    let mut rows: Vec<AnyElement> = Vec::with_capacity(SettingsPage::ALL.len() + 2);
+    for (group_index, group) in SettingsPage::GROUPS.iter().enumerate() {
+        if group_index > 0 {
+            rows.push(section_divider(
+                match group_index {
+                    1 => "settings-sidebar-group-1",
+                    _ => "settings-sidebar-group-2",
+                },
+                None,
+                cx,
+            ));
+        }
+        for &item in *group {
+            let index = page_index;
+            page_index += 1;
+            let is_selected = item == selected;
+            let item_title = item.title_in(locale);
+            let on_select = props.on_select_page.clone();
+            let row = div()
+                .id(("settings-page", index))
+                .debug_selector(move || format!("settings-page-{index}"))
+                .role(Role::ListBoxOption)
+                .aria_label(item_title)
+                .in_set(index, SettingsPage::ALL.len())
+                .aria_selected(is_selected)
+                .flex_none()
+                .w_full()
+                .min_w_0()
+                .min_h(kit::CONTROL_MD)
+                .py(kit::SPACE_1)
+                .flex()
+                .items_center()
+                .text_role(TextRole::Label)
+                .when(rail, |row| {
+                    row.px(kit::SPACE_1)
+                        .justify_center()
+                        .tooltip(kit::title_tooltip(item_title))
+                })
+                .when(!rail, |row| row.px(kit::SPACE_2).gap(kit::SPACE_2))
+                .on_click({
+                    let close_overlay = props.overlay;
+                    move |_, window, cx| {
+                        on_select(item, close_overlay, window, cx);
+                    }
+                })
+                .child(
+                    icons::icon(icons::settings_page_icon(item))
+                        .text_color(kit::sidebar_icon_colour(is_selected, cx)),
+                )
+                .when(!rail, |row| {
+                    row.child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .child(item_title),
+                    )
+                });
+            rows.push(
+                kit::sidebar_item(row, is_selected, list_focused && is_selected, cx)
+                    .when(is_selected, |row| row.aria_active_descendant())
+                    .into_any_element(),
+            );
+        }
+    }
+
+    let pages_scroll = kit::scroll_y("settings-sidebar-pages")
+        .track_scroll(props.list_scroll)
+        .debug_selector(|| "settings-sidebar-pages".into())
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .gap(kit::SPACE_HALF)
+        .children(rows);
+
+    let pages_owner = div()
+        .id("settings-sidebar-owner")
+        .debug_selector(|| "settings-sidebar-owner".into())
+        .role(Role::ListBox)
+        .aria_label(i18n::t_in(locale, Key::SettingsPanesAria))
+        .set_size(SettingsPage::ALL.len())
+        .track_focus(&props.list_focus.clone().tab_index(0).tab_stop(true))
+        .on_key_down(move |event: &gpui::KeyDownEvent, window, cx| {
+            if event.keystroke.modifiers.modified() {
+                return;
+            }
+            let pages = &SettingsPage::ALL;
+            let current = pages
+                .iter()
+                .position(|item| *item == selected)
+                .unwrap_or_default();
+            let (next, focus_content) = match event.keystroke.key.as_str() {
+                "up" => ((current + pages.len() - 1) % pages.len(), false),
+                "down" => ((current + 1) % pages.len(), false),
+                "home" => (0, false),
+                "end" => (pages.len() - 1, false),
+                "enter" | "space" => (current, true),
+                _ => return,
+            };
+            let target = pages[next];
+            if on_select_key(target, focus_content, window, cx) {
+                let scroll = list_scroll.clone();
+                let child = settings_sidebar_child_index(target);
+                window.on_next_frame(move |_, _| scroll.scroll_to_item(child));
+            }
+            cx.stop_propagation();
+        })
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .child(pages_scroll);
+
+    let back_label = i18n::t_in(locale, Key::SettingsBackToApp);
+    let back_shortcut = i18n::t_in(locale, Key::SettingsBackToAppShortcut);
+    let on_back = props.on_back_to_app.clone();
+    let back_button = Button::new("settings-back-to-app")
+        .tab_stop(true)
+        .flex_none()
+        .accessibility_label(back_label)
+        .ghost()
+        .when(rail, |btn| {
+            btn.justify_center().px(kit::SPACE_1).tooltip(back_label)
+        })
+        .when(!rail, |btn| btn.justify_start().px(kit::SPACE_2))
+        .child(
+            div()
+                .flex()
+                .w_full()
+                .items_center()
+                .when(rail, |row| row.justify_center())
+                .when(!rail, |row| row.gap(kit::SPACE_2))
+                .text_role(TextRole::Label)
+                .child(icons::icon(icons::MOVE_EARLIER).text_color(theme.muted_foreground))
+                .when(!rail, |row| {
+                    row.child(div().flex_1().min_w_0().child(back_label)).child(
+                        div()
+                            .px(kit::SPACE_1)
+                            .py(rems(0.125))
+                            .rounded(kit::RADIUS_CONTROL)
+                            .bg(theme.muted)
+                            .text_role(TextRole::Caption)
+                            .text_color(theme.muted_foreground)
+                            .child(back_shortcut),
+                    )
+                }),
+        )
+        .on_click(move |_, window, cx| on_back(window, cx));
+
+    let inner = div()
+        .id("settings-main-sidebar")
+        .debug_selector(|| "settings-main-sidebar".into())
+        .role(Role::Navigation)
+        .aria_label(i18n::t_in(locale, Key::SettingsLandmarkAria))
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .gap(kit::SPACE_2)
+        .px(kit::SPACE_2)
+        .pb(kit::SPACE_2)
+        .when(!mac_sidebar_drag, |el| el.pt(kit::SPACE_2))
+        .child(brand_header)
+        .child(pages_owner)
+        .child(section_divider("settings-sidebar-footer-divider", None, cx))
+        .child(back_button)
+        .child(div().flex_none().h(kit::SPACE_1));
+
+    div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .h_full()
+        .bg(theme.sidebar)
+        .when(props.overlay, |el| {
+            el.border_r_1().border_color(theme.sidebar_border)
+        })
+        .when_some(drag_strip, |el, strip| el.child(strip))
+        .child(inner)
 }
 
 #[cfg(test)]
