@@ -819,8 +819,19 @@ fn merge_voiceprints(keep: &mut Voiceprints, source: Voiceprints) {
             .iter()
             .filter_map(|p| p.removal_key())
             .collect();
+        let kept_audio: Vec<_> = keep
+            .embeddings
+            .iter()
+            .filter_map(|p| p.speaker_audio())
+            .collect();
         for (key, removal) in source.removed_confirmations {
-            if !present.contains(&key) {
+            if !present.contains(&key)
+                && !removal
+                    .decision
+                    .speech
+                    .as_ref()
+                    .is_some_and(|s| kept_audio.iter().any(|a| s.overlaps(a)))
+            {
                 keep.removed_confirmations.entry(key).or_insert(removal);
             }
         }

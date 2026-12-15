@@ -1671,6 +1671,45 @@ pub fn name_speaker(
             promoted += 1;
         }
     }
+    // A direct confirmation can replace a removed centroid when its
+    // extracted turns cover all the speech that supplied that centroid.
+    if !samples.is_empty()
+        && !vps.removed_confirmations.is_empty()
+        && let Some(c) = confirmation_centroid(&meeting, speaker_id, &pid)?
+        && c.model == embedder_model
+        && vps.removal_stamp(&c).is_some()
+    {
+        let turns = review::merged(
+            samples
+                .iter()
+                .map(|s| (f64::from(s.start), f64::from(s.end)))
+                .collect(),
+        );
+        if c.source
+            .audio_ranges()
+            .all(|[a, b]| sample_in_runs(&turns, a, b))
+        {
+            vps.renew_confirmation(&c);
+        }
+    }
+    for print in &prints {
+        vps.renew_confirmation(print);
+    }
+    prints.retain(|p| !vps.overlaps_other_removal(p));
+    // A model switch can replace the centroid before Undo. Remember the
+    // exact fallback provided to this edit, including an unchanged repeat.
+    if samples.is_empty()
+        && let Some(fallback) = prints.first()
+        && let Some(edit) = &mut tx.review_edit
+        && before
+            .embeddings
+            .iter()
+            .find(|p| p.id == fallback.id)
+            .is_none_or(|p| p.source == fallback.source && p.vector_b64 == fallback.vector_b64)
+    {
+        edit.fallbacks
+            .insert((meeting.id.clone(), speaker_id), fallback.id.clone());
+    }
     let voiceprint_added = !prints.is_empty();
     // A repeat keeps the speaker's existing confirmations. Adding a
     // combined fallback alongside them would let Redo restore audio
@@ -1693,7 +1732,6 @@ pub fn name_speaker(
         .map(|v| v.model.clone())
         .collect();
     for print in &mut prints {
-        vps.renew_confirmation(print);
         if let Some(existing) = before.embeddings.iter().find(|e| e.id == print.id) {
             print.created_at = existing.created_at;
         }

@@ -325,6 +325,7 @@ fn reembed_in(
                     .iter()
                     .filter(|(old, new)| {
                         !known.contains(&new.id)
+                            && !vps.explicitly_removed(new)
                             && vps.embeddings.iter().any(|e| e == old)
                             && user.allows_voiceprint(&meeting, old, person)
                     })

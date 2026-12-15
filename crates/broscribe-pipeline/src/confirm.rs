@@ -336,7 +336,7 @@ pub fn confirmation_samples(
     speaker: SpeakerId,
 ) -> Result<Vec<ConfirmationSample>> {
     let meeting = lib.load_meeting(meeting)?;
-    confirmation_samples_in(lib, decoders, embedder, &meeting, speaker, None)
+    confirmation_samples_in(lib, decoders, embedder, &meeting, speaker, None, &[])
 }
 
 pub(crate) fn confirmation_samples_in(
@@ -346,6 +346,7 @@ pub(crate) fn confirmation_samples_in(
     meeting: &Meeting,
     speaker: SpeakerId,
     person: Option<&PersonId>,
+    excluded: &[Range],
 ) -> Result<Vec<ConfirmationSample>> {
     if meeting.speaker(speaker).is_none() {
         return Err(broscribe_core::Error::NotFound(format!(
@@ -355,6 +356,13 @@ pub(crate) fn confirmation_samples_in(
     }
     let speaker = broscribe_core::ops::effective_speaker(meeting, speaker);
     let mut turns = stored_clean_turns(meeting, speaker);
+    if !excluded.is_empty() {
+        turns = crate::ranges::longest(
+            crate::ranges::subtract(&turns, excluded),
+            MIN_CLEAN_S,
+            crate::analyze::MAX_CLEAN_TURNS,
+        );
+    }
     if let Some(person) = person {
         let evidence = broscribe_core::ops::UserSpeakerEvidence::of(meeting);
         turns.retain(|&(a, b)| evidence.allows_sample(speaker, person, a, b));

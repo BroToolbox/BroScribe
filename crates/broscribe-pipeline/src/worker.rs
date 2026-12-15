@@ -1882,6 +1882,15 @@ fn confirm_job(
         Some("embedding the speaker's turns".into()),
     ));
     let embedder = provider.load_embedder(&inp.model)?;
+    // A merge may have joined removed speech to a new clean turn. Extract
+    // only the remaining speech and recheck removals under the commit lock.
+    let excluded = if publication.preserve_existing_samples {
+        env.lib
+            .load_voiceprints(&inp.person_id)?
+            .removed_speaker_ranges(&meeting, &inp.model)
+    } else {
+        Vec::new()
+    };
     let samples = confirmation_samples_in(
         env.lib,
         env.decoders,
@@ -1889,6 +1898,7 @@ fn confirm_job(
         &meeting,
         inp.speaker_id,
         Some(&inp.person_id),
+        &excluded,
     )?;
     emit(&WorkerEvent::job(
         WorkerEventKind::Progress,
@@ -2543,6 +2553,9 @@ fn save_confirmed_samples(
     for p in prints {
         if slots == 0 {
             break;
+        }
+        if vps.overlaps_other_removal(&p) {
+            continue;
         }
         if let Some(stamp) = vps.removal_stamp(&p) {
             if publication.preserve_existing_samples || !publication.removal_stamps.contains(stamp)
@@ -7727,6 +7740,135 @@ mod follow_up_tests {
     }
 
     #[test]
+    fn removing_a_pending_centroid_blocks_its_queued_turns_until_confirmed_again() {
+        for split in [false, true] {
+            let (fx, id, person) = two_sample_speaker(split);
+            let speaker = SpeakerId::new(1).unwrap();
+            let drain =
+                || work_queue(&fx.env(), &SixSecondModel, &options(&fx), &mut |_| {}).unwrap();
+            let prints = || fx.lib.load_voiceprints(&person).unwrap();
+            let _first = confirm_in_session(&fx, &id, speaker, &person);
+            let fallback = prints().embeddings.remove(0);
+            fx.lib
+                .write(|tx| broscribe_core::ops::remove_voice_sample(tx, &person, &fallback.id))
+                .unwrap();
+            let removed = prints();
+            assert!(removed.embeddings.is_empty());
+            drain();
+            assert_eq!(prints(), removed);
+            let mut renewal = confirm_in_session(&fx, &id, speaker, &person);
+            drain();
+            assert_eq!(prints().embeddings.len(), 2);
+            renewal.replay(&fx.lib, false).unwrap();
+            assert!(prints().explicitly_removed(&fallback));
+            assert!(prints().embeddings.is_empty());
+
+            // Direct naming supplies the extracted turns in the same write.
+            let model = &fx.config.profile.speaker_embedding;
+            let embedder = SixSecondModel.load_embedder(model).unwrap();
+            let turns =
+                confirmation_samples(&fx.lib, &fx.chain, embedder.as_ref(), &id, speaker).unwrap();
+            broscribe_core::ops::with_index(&fx.lib, |tx, idx| {
+                broscribe_core::ops::name_speaker(
+                    tx,
+                    idx,
+                    &id,
+                    speaker,
+                    person.as_str(),
+                    turns,
+                    model,
+                )
+            })
+            .unwrap();
+            assert_eq!(prints().embeddings.len(), 2);
+            assert!(prints().removed_confirmations.is_empty());
+        }
+    }
+
+    #[test]
+    fn undo_centroid_removal_refuses_a_later_turn_removal_and_keeps_its_review_cleared() {
+        use broscribe_core::ops;
+        let (fx, id, person) = two_sample_speaker(true);
+        let speaker = SpeakerId::new(1).unwrap();
+        let model = &fx.config.profile.speaker_embedding;
+        let prints = || fx.lib.load_voiceprints(&person).unwrap();
+        let _first = confirm_in_session(&fx, &id, speaker, &person);
+        let fallback = prints().embeddings.remove(0);
+        let kept = fx.lib.person_dir(&person).join("identity-checks.json");
+        let entry = format!("sample/{}/{model}", fallback.id);
+        fsutil::write_json_atomic(&kept, &serde_json::json!({entry: "kept"})).unwrap();
+        let mut removal = ops::with_index(&fx.lib, |tx, idx| {
+            ops::record_review_edit(tx, idx, model, |tx, _| {
+                ops::remove_voice_sample(tx, &person, &fallback.id)
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap();
+        assert!(!kept.exists());
+        removal.replay(&fx.lib, false).unwrap();
+        assert!(kept.exists());
+        removal.replay(&fx.lib, true).unwrap();
+        let mut other = confirm_in_session(&fx, &id, speaker, &person);
+        work_queue(&fx.env(), &SixSecondModel, &options(&fx), &mut |_| {}).unwrap();
+        let learned = prints();
+        assert_eq!(learned.embeddings.len(), 2);
+        fx.lib
+            .write(|tx| ops::remove_voice_sample(tx, &person, &learned.embeddings[0].id))
+            .unwrap();
+        other.replay(&fx.lib, false).unwrap();
+        let before = prints();
+        assert_eq!(before.removed_confirmations.len(), 2);
+        assert_eq!(
+            removal.replay(&fx.lib, false).unwrap_err().code(),
+            "identity_edit_changed"
+        );
+        assert_eq!(prints(), before);
+        assert!(!kept.exists());
+        let _fresh = confirm_in_session(&fx, &id, speaker, &person);
+        work_queue(&fx.env(), &SixSecondModel, &options(&fx), &mut |_| {}).unwrap();
+        assert_eq!(prints().embeddings.len(), 2);
+        assert!(prints().removed_confirmations.is_empty());
+    }
+
+    #[test]
+    fn profile_merge_respects_removals_inside_a_pending_centroid() {
+        use broscribe_core::ops;
+        for split in [false, true] {
+            let (fx, id, source) = two_sample_speaker(split);
+            let speaker = SpeakerId::new(1).unwrap();
+            let keep = schema::Person::new(fx.lib.new_person_id(), "Synthetic Kit");
+            fx.lib.write(|tx| tx.save_person(&keep)).unwrap();
+            let _pending = confirm_in_session(&fx, &id, speaker, &source);
+            let mut merge = merge_profiles(&fx, &keep.id, &source);
+            merge.replay(&fx.lib, false).unwrap();
+            let mut other = confirm_in_session(&fx, &id, speaker, &keep.id);
+            work_queue(&fx.env(), &SixSecondModel, &options(&fx), &mut |_| {}).unwrap();
+            let prints = || fx.lib.load_voiceprints(&keep.id).unwrap();
+            let learned = prints();
+            assert_eq!(learned.embeddings.len(), 2);
+            for turn in learned.embeddings.iter().take(if split { 1 } else { 2 }) {
+                fx.lib
+                    .write(|tx| ops::remove_voice_sample(tx, &keep.id, &turn.id))
+                    .unwrap();
+            }
+            other.replay(&fx.lib, false).unwrap();
+            let removed = prints();
+            assert!(removed.embeddings.is_empty());
+            let original = fx.lib.load_voiceprints(&source).unwrap();
+            assert_eq!(original.embeddings.len(), 1);
+            assert_eq!(
+                merge.replay(&fx.lib, true).unwrap_err().code(),
+                "identity_edit_changed"
+            );
+            assert_eq!(prints(), removed);
+            assert_eq!(fx.lib.load_voiceprints(&source).unwrap(), original);
+            let _fresh = merge_profiles(&fx, &keep.id, &source);
+            assert_eq!(prints(), removed);
+        }
+    }
+
+    #[test]
     fn redo_after_an_independent_renewal_and_removal() {
         check_redo_after_removal(false);
     }
@@ -8368,6 +8510,7 @@ mod follow_up_tests {
         for n in 1..identity::MAX_CONFIRMED {
             let mut unrelated = original.clone();
             unrelated.source.meeting_id = Some(fx.lib.new_meeting_id().unwrap());
+            unrelated.source.sha256 = None;
             unrelated.id = format!("unrelated-{n}");
             full.embeddings.push(unrelated);
         }
@@ -8386,6 +8529,17 @@ mod follow_up_tests {
         let _ = super::tests::run(&fx, &fx._tmp.path().join("cache"));
         let refilled = prints();
         assert_eq!(refilled.embeddings.len(), identity::MAX_CONFIRMED);
+        assert!(
+            full.embeddings[1..]
+                .iter()
+                .all(|p| refilled.embeddings.contains(p))
+        );
+        let new = refilled
+            .embeddings
+            .iter()
+            .find(|p| p.source.meeting_id.as_ref() == Some(&id))
+            .unwrap();
+        assert_eq!((new.source.start, new.source.end), (3.0, 6.0));
         assert_eq!(
             removal.replay(&fx.lib, false).unwrap_err().code(),
             "identity_edit_changed"

@@ -1471,8 +1471,46 @@ pub fn least_used_hue<'a>(people: impl IntoIterator<Item = &'a Person>) -> u8 {
 /// jobs must also match the particular time that decision took effect.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ConfirmationRemoval {
-    pub(crate) decision: String,
+    #[serde(flatten)]
+    pub(crate) decision: RemovalDecision,
     pub(crate) stamp: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct RemovalDecision {
+    #[serde(rename = "decision")]
+    id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) speech: Option<RemovedSpeech>,
+}
+
+// A centroid and its extracted turns have different sample keys. Keep only
+// an opaque recording/model key and relative offsets for speaker removals.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct RemovedSpeech {
+    origin: String,
+    ranges_ms: Vec<[i64; 2]>,
+}
+
+impl RemovedSpeech {
+    fn origin(model: &str, recording: VoiceprintOrigin<'_>) -> String {
+        voiceprint_key(
+            "speaker-removal",
+            model,
+            recording,
+            0.0,
+            0.0,
+            VoiceprintKind::Confirmation,
+        )
+    }
+
+    pub(crate) fn overlaps(&self, other: &Self) -> bool {
+        self.origin == other.origin
+            && self
+                .ranges_ms
+                .iter()
+                .any(|[a, b]| other.ranges_ms.iter().any(|[c, d]| a < d && c < b))
+    }
 }
 
 /// `people/<id>/voiceprints.json`.
@@ -1498,11 +1536,19 @@ impl Voiceprints {
         }
     }
 
-    pub(crate) fn mark_removed(&mut self, key: String) {
-        self.restore_removal(key, format!("{:032x}", rand::random::<u128>()));
+    pub(crate) fn mark_removed(&mut self, sample: &Voiceprint) {
+        if let Some(key) = sample.removal_key() {
+            self.restore_removal(
+                key,
+                RemovalDecision {
+                    id: format!("{:032x}", rand::random::<u128>()),
+                    speech: sample.speaker_audio(),
+                },
+            );
+        }
     }
 
-    pub(crate) fn restore_removal(&mut self, key: String, decision: String) {
+    pub(crate) fn restore_removal(&mut self, key: String, decision: RemovalDecision) {
         self.removed_confirmations.insert(
             key,
             ConfirmationRemoval {
@@ -1523,7 +1569,37 @@ impl Voiceprints {
     }
 
     pub fn explicitly_removed(&self, sample: &Voiceprint) -> bool {
-        self.removal_stamp(sample).is_some()
+        self.removal_stamp(sample).is_some() || self.overlaps_other_removal(sample)
+    }
+
+    /// Ranges to exclude when an automatic refresh combines adjacent turns.
+    pub fn removed_speaker_ranges(&self, meeting: &Meeting, model: &str) -> Vec<(f64, f64)> {
+        let origin = RemovedSpeech::origin(model, VoiceprintOrigin::of_meeting(meeting));
+        self.removed_confirmations
+            .values()
+            .filter_map(|r| r.decision.speech.as_ref())
+            .filter(|s| s.origin == origin)
+            .flat_map(|s| &s.ranges_ms)
+            .map(|&[a, b]| (a as f64 / 1000.0, b as f64 / 1000.0))
+            .collect()
+    }
+
+    /// Renewing one exact sample cannot authorize differently bounded speech.
+    pub fn overlaps_other_removal(&self, sample: &Voiceprint) -> bool {
+        if self.removed_confirmations.is_empty() {
+            return false;
+        }
+        let Some(audio) = sample.speaker_audio() else {
+            return false;
+        };
+        let key = sample.confirmation_key();
+        self.removed_confirmations.iter().any(|(id, r)| {
+            Some(id) != key.as_ref()
+                && r.decision
+                    .speech
+                    .as_ref()
+                    .is_some_and(|s| s.overlaps(&audio))
+        })
     }
 
     /// A fresh confirmation renews only the audio it actually supplied.
@@ -1561,6 +1637,26 @@ pub struct Voiceprint {
 }
 
 impl Voiceprint {
+    // Line decisions, captions and activity remain independent even when
+    // their timestamps match a speaker confirmation.
+    pub(crate) fn speaker_audio(&self) -> Option<RemovedSpeech> {
+        let source = &self.source;
+        if source.line.is_some()
+            || !matches!(
+                source.kind,
+                VoiceprintKind::Confirmation | VoiceprintKind::LiveConfirmation
+            )
+        {
+            return None;
+        }
+        let origin = RemovedSpeech::origin(&self.model, VoiceprintOrigin::of_source(source)?);
+        let ranges_ms = source
+            .audio_ranges()
+            .map(|range| range.map(|t| (f64::from(t) * 1000.0).round() as i64))
+            .collect();
+        Some(RemovedSpeech { origin, ranges_ms })
+    }
+
     /// Captions and speaker activity are independently removable even on
     /// the same audio. Replaying a name cannot renew either sample.
     pub(crate) fn removal_key(&self) -> Option<String> {
