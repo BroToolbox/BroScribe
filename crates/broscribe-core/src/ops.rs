@@ -1453,8 +1453,8 @@ impl WeakEdits {
 /// (ID, e-mail or name; a new name creates the person).
 ///
 /// Adds confirmed voiceprints (kind `confirmation`) from `samples` computed
-/// with `embedder_model`; without samples the speaker's centroid is used, and
-/// without either no voiceprint is added. Clears the person from the
+/// with `embedder_model`. A centroid serves as a temporary fallback until
+/// this speaker has confirmed turn samples. Clears the person from the
 /// speaker's rejections and promotes only weak samples attributable to this
 /// speaker.
 ///
@@ -1672,6 +1672,20 @@ pub fn name_speaker(
         }
     }
     let voiceprint_added = !prints.is_empty();
+    // A repeat keeps the speaker's existing confirmations. Adding a
+    // combined fallback alongside them would let Redo restore audio
+    // removed in People under the individual turns' different keys.
+    if samples.is_empty()
+        && let Some(fallback) = prints.first()
+        && before.embeddings.iter().any(|p| {
+            p.model == fallback.model
+                && p.source.kind == VoiceprintKind::Confirmation
+                && p.strength == Strength::Confirmed
+                && sample_of_speaker(p, &meeting, speaker_id, None)
+        })
+    {
+        prints.clear();
+    }
     let models: BTreeSet<String> = vps
         .embeddings
         .iter()

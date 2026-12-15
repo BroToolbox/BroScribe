@@ -1130,6 +1130,43 @@ impl ProfileChange {
         Ok(kept)
     }
 
+    // Opaque removal keys cannot tell us whether an independently removed
+    // turn contributed to a combined fallback. After a later removal leave
+    // the fallback out of replay and let the worker check each turn instead.
+    fn retire_stale_fallbacks(
+        &mut self,
+        current: &Voiceprints,
+        meetings: &BTreeMap<MeetingId, Meeting>,
+        redo: bool,
+    ) -> Result<()> {
+        if !current.removed_confirmations.iter().any(|(key, removal)| {
+            !self.removed_confirmations.contains_key(key)
+                && self.known_removals.get(key) != Some(removal)
+        }) {
+            return Ok(());
+        }
+        let mut retired = BTreeSet::new();
+        for (id, delta) in &self.prints {
+            if let (None, Some(sample)) = delta.sides(redo)
+                && sample.source.kind == VoiceprintKind::Confirmation
+                && let Some(speaker) = sample.source.speaker_id
+                && let Some(meeting) = sample
+                    .source
+                    .meeting_id
+                    .as_ref()
+                    .and_then(|id| meetings.get(id))
+                && let Some(fallback) = confirmation_centroid(meeting, speaker, &current.person_id)?
+                && fallback.id == *id
+                && fallback.source == sample.source
+                && fallback.vector_b64 == sample.vector_b64
+            {
+                retired.insert(id.clone());
+            }
+        }
+        self.retire_samples(retired);
+        Ok(())
+    }
+
     // A missing centroid alone could also mean eviction. Only reverse a
     // replacement if this Undo is taking back a newly learned turn.
     fn can_restore_centroid(
@@ -1262,6 +1299,10 @@ impl ProfileChange {
                 retired.insert(key.clone());
             }
         }
+        self.retire_samples(retired);
+    }
+
+    fn retire_samples(&mut self, retired: BTreeSet<String>) {
         if retired.is_empty() {
             return;
         }
@@ -2631,6 +2672,9 @@ impl ReviewEdit {
                         &meetings,
                     )?;
                 }
+            }
+            if !self.retrying && self.merge.is_none() {
+                change.retire_stale_fallbacks(&profile.prints, &meetings, redo)?;
             }
             // Undo cannot move a name back to the source while leaving
             // independently learned speech on the surviving profile.

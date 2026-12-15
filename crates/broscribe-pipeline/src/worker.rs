@@ -7703,7 +7703,7 @@ mod follow_up_tests {
         }
     }
 
-    fn check_repeated_confirmation(removed: usize, model_split: bool) {
+    fn two_sample_speaker(model_split: bool) -> (Fixture, MeetingId, PersonId) {
         let (fx, id, person) = three_turns_with_confirmed_first();
         let first = SpeakerId::new(1).unwrap();
         fx.lib
@@ -7723,6 +7723,72 @@ mod follow_up_tests {
                 tx.save_voiceprints(&Voiceprints::empty(person.clone()))
             })
             .unwrap();
+        (fx, id, person)
+    }
+
+    #[test]
+    fn redo_after_an_independent_renewal_and_removal() {
+        let (fx, id, person) = two_sample_speaker(false);
+        let speaker = SpeakerId::new(1).unwrap();
+        let drain = || work_queue(&fx.env(), &SixSecondModel, &options(&fx), &mut |_| {}).unwrap();
+        let prints = || fx.lib.load_voiceprints(&person).unwrap();
+        let mut original = confirm_in_session(&fx, &id, speaker, &person);
+        original.replay(&fx.lib, false).unwrap();
+        let mut other = confirm_in_session(&fx, &id, speaker, &person);
+        drain();
+        let learned = prints();
+        assert_eq!(learned.embeddings.len(), 2);
+        for turn in learned.embeddings {
+            fx.lib
+                .write(|tx| broscribe_core::ops::remove_voice_sample(tx, &person, &turn.id))
+                .unwrap();
+        }
+        other.replay(&fx.lib, false).unwrap();
+        let removed = prints();
+        assert!(removed.embeddings.is_empty());
+        assert_eq!(removed.removed_confirmations.len(), 2);
+        original.replay(&fx.lib, true).unwrap();
+        assert_eq!(prints(), removed);
+        drain();
+        assert_eq!(prints(), removed);
+    }
+
+    #[test]
+    fn redo_repeated_confirmation_cannot_restore_independently_removed_turns() {
+        for (model_split, count) in [(false, 2), (true, 1)] {
+            let (fx, id, person) = two_sample_speaker(model_split);
+            let speaker = SpeakerId::new(1).unwrap();
+            let drain =
+                || work_queue(&fx.env(), &SixSecondModel, &options(&fx), &mut |_| {}).unwrap();
+            let prints = || fx.lib.load_voiceprints(&person).unwrap();
+            let _original = confirm_in_session(&fx, &id, speaker, &person);
+            drain();
+            let learned = prints();
+            assert_eq!(learned.embeddings.len(), 2);
+
+            let mut repeat = confirm_in_session(&fx, &id, speaker, &person);
+            assert_eq!(prints(), learned);
+            repeat.replay(&fx.lib, false).unwrap();
+            assert_eq!(prints(), learned);
+            for turn in learned.embeddings.iter().take(count) {
+                fx.lib
+                    .write(|tx| broscribe_core::ops::remove_voice_sample(tx, &person, &turn.id))
+                    .unwrap();
+            }
+            let removed = prints();
+            assert_eq!(removed.embeddings.len(), 2 - count);
+            for redo in [true, false, true] {
+                repeat.replay(&fx.lib, redo).unwrap();
+                assert_eq!(prints(), removed);
+                drain();
+                assert_eq!(prints(), removed);
+            }
+        }
+    }
+
+    fn check_repeated_confirmation(removed: usize, model_split: bool) {
+        let (fx, id, person) = two_sample_speaker(model_split);
+        let first = SpeakerId::new(1).unwrap();
         let drain = || work_queue(&fx.env(), &SixSecondModel, &options(&fx), &mut |_| {}).unwrap();
         let mut original = confirm_in_session(&fx, &id, first, &person);
         let prints = || fx.lib.load_voiceprints(&person).unwrap();
