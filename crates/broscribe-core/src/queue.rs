@@ -3452,7 +3452,7 @@ impl ConfirmationRequest {
         }
     }
 
-    fn is_current(&self, meeting: &crate::schema::Meeting) -> Result<bool> {
+    pub(crate) fn is_current(&self, meeting: &crate::schema::Meeting) -> Result<bool> {
         if let Some(revision) = self.input["naming_revision"].as_str() {
             let id =
                 crate::SpeakerId::parse(self.input["speaker_id"].as_str().unwrap_or_default())?;
@@ -3809,17 +3809,55 @@ pub(crate) fn pending_reconfirmation(
         };
         fence.matches(meeting, speaker)
     };
-    visit_pending_confirmations(lib, meeting, matches)
+    visit_pending_confirmations(lib, meeting, |_, input| matches(input))
+}
+
+/// An explicit name can supersede an earlier request before it runs. Keep
+/// the original key, publication and removal stamps for Undo.
+pub(crate) fn pending_manual_names(
+    lib: &Library,
+    meeting: &crate::schema::Meeting,
+    speaker: crate::SpeakerId,
+    person: &crate::PersonId,
+    model: &str,
+) -> Result<Vec<ConfirmationRequest>> {
+    let mut pending = Vec::new();
+    let naming = naming_revision(meeting, speaker)?;
+    let forget = crate::live_identity::forget_fence(lib, person.as_str())?;
+    visit_pending_confirmations(lib, meeting, |key, input| {
+        if input["speaker_id"] == speaker.to_string()
+            && input["person_id"] == person.as_str()
+            && input["meeting_id"] == meeting.id.as_str()
+            && input["model"] == model
+            && input["naming_revision"] == naming
+            && input["forget_fence"] == forget
+            && input.get("live_promotion_at").is_none()
+            && let Ok(revision) = serde_json::from_value::<crate::publication::TranscriptRevision>(
+                input["publication_revision"].clone(),
+            )
+            && revision.meeting() == &meeting.id
+        {
+            pending.push(ConfirmationRequest {
+                key: key.to_owned(),
+                input: input.clone(),
+                revision,
+                profile: lib.job_profile().map(str::to_owned),
+            });
+        }
+        Ok(false)
+    })?;
+    Ok(pending)
 }
 
 /// Visit durable and queued work for this profile until the callback returns true.
 fn visit_pending_confirmations(
     lib: &Library,
     meeting: &crate::schema::Meeting,
-    mut matches: impl FnMut(&serde_json::Value) -> Result<bool>,
+    mut matches: impl FnMut(&str, &serde_json::Value) -> Result<bool>,
 ) -> Result<bool> {
     for request in &meeting.pending_confirmations {
-        if request.profile.as_deref() == lib.job_profile() && matches(&request.input)? {
+        if request.profile.as_deref() == lib.job_profile() && matches(&request.key, &request.input)?
+        {
             return Ok(true);
         }
     }
@@ -3828,7 +3866,7 @@ fn visit_pending_confirmations(
             if job.input["meeting_id"] == meeting.id.as_str()
                 && job.claimable_state()
                 && lib.can_run_job(&job)
-                && matches(&job.input)?
+                && matches(&job.key, &job.input)?
             {
                 return Ok(true);
             }
@@ -3845,7 +3883,7 @@ pub(crate) fn pending_line_confirmations(
     model: &str,
 ) -> Result<Vec<crate::schema::UtterancePerson>> {
     let mut pending = Vec::new();
-    visit_pending_confirmations(lib, meeting, |input| {
+    visit_pending_confirmations(lib, meeting, |_, input| {
         if input.get("lines").is_none() {
             return Ok(false);
         }

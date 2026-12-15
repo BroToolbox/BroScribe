@@ -1064,6 +1064,42 @@ impl ProfileChange {
         Ok(())
     }
 
+    // The first name may have learned its turns while the repeat was
+    // undone. They now belong to the first decision in both directions.
+    fn keep_resumed_samples(
+        &mut self,
+        current: &ProfileState,
+        request: &queue::ConfirmationRequest,
+    ) {
+        let input = &request.input;
+        if input["person_id"] != current.prints.person_id.as_str() {
+            return;
+        }
+        self.print_order.before = current.print_order();
+        for print in &current.prints.embeddings {
+            if print.source.kind != VoiceprintKind::Confirmation
+                || print.source.line.is_some()
+                || print.source.meeting_id.as_ref() != Some(request.revision.meeting())
+                || !print
+                    .source
+                    .speaker_id
+                    .is_some_and(|id| input["speaker_id"] == id.to_string())
+                || input["model"] != print.model
+            {
+                continue;
+            }
+            if self.prints.get(&print.id).is_some_and(|change| {
+                change.before.is_none()
+                    && change.after.as_ref().is_some_and(|p| {
+                        p.source == print.source && p.vector_b64 == print.vector_b64
+                    })
+            }) {
+                self.prints.remove(&print.id);
+            }
+            self.known_prints.insert(print.id.clone(), print.clone());
+        }
+    }
+
     // A correction can withdraw a speaker's sample without changing that
     // speaker in the receipt. Check the owner and audio in the meeting
     // being evaluated, even when it has no groups or line corrections.
@@ -1702,11 +1738,22 @@ impl ReviewCapture {
             .collect::<Result<_>>()?;
         // A removed attribution or speaker name can lose its queued
         // confirmation while the edit is active.
+        let mut pending_names = Vec::new();
         if self.merge.is_none() {
             for (id, change) in &mut meetings {
                 let before = &self.meetings[id];
                 for delta in &change.speakers {
                     let Some(promotion) = &delta.before.live_promotion else {
+                        let speaker = delta.before.id;
+                        let revisions = &change.speaker_forget_revisions;
+                        if revisions.before.get(&speaker) != revisions.after.get(&speaker)
+                            && delta.before.assignment == Assignment::Confirmed
+                            && let Some(person) = delta.before.named_person()
+                        {
+                            pending_names.extend(queue::pending_manual_names(
+                                lib, before, speaker, person, model,
+                            )?);
+                        }
                         continue;
                     };
                     if delta.after.live_promotion == delta.before.live_promotion {
@@ -1735,7 +1782,10 @@ impl ReviewCapture {
             }
         }
         Ok(Some(ReviewEdit {
-            manual_confirmations: self.manual_confirmations,
+            manual_confirmations: Change {
+                before: pending_names,
+                after: self.manual_confirmations,
+            },
             meetings,
             people,
             sidecars,
@@ -1800,7 +1850,7 @@ fn preserve_accepted_profiles(
 /// A completed decision that can be reversed under the library writer lock.
 #[derive(Clone)]
 pub struct ReviewEdit {
-    manual_confirmations: Vec<queue::ConfirmationRequest>,
+    manual_confirmations: Change<Vec<queue::ConfirmationRequest>>,
     meetings: BTreeMap<MeetingId, MeetingChange>,
     people: BTreeMap<PersonId, ProfileChange>,
     sidecars: BTreeMap<String, Change<LiveSidecar>>,
@@ -2404,8 +2454,17 @@ impl ReviewEdit {
         for (id, change) in &mut people {
             let mut profile =
                 ProfileState::load_for_replay(&lib, id, !change.kept_checks.is_empty())?;
-            if !redo && !self.retrying {
-                change.capture_line_samples(&profile.prints, &self.manual_confirmations)?;
+            if !self.retrying {
+                if redo {
+                    for request in &self.manual_confirmations.before {
+                        if request.is_current(&originals[request.revision.meeting()])? {
+                            change.keep_resumed_samples(&profile, request);
+                        }
+                    }
+                } else {
+                    change
+                        .capture_line_samples(&profile.prints, &self.manual_confirmations.after)?;
+                }
             }
             // Undo cannot move a name back to the source while leaving
             // independently learned speech on the surviving profile.
@@ -2565,17 +2624,23 @@ impl ReviewEdit {
         }
 
         // A completed confirmation is already represented by its samples.
-        // Only unfinished work can expire while the decision is undone.
-        if !redo && !self.retrying && !self.manual_confirmations.is_empty() {
+        // In either direction only resume work that was still pending
+        // when this side of the edit was superseded.
+        if !self.retrying {
+            let displaced = if redo {
+                &mut self.manual_confirmations.before
+            } else {
+                &mut self.manual_confirmations.after
+            };
             let mut pending = Vec::new();
-            for request in &self.manual_confirmations {
+            for request in displaced.iter() {
                 if let Some(meeting) = originals.get(request.revision.meeting())
                     && request.still_pending(&queue, meeting)?
                 {
                     pending.push(request.clone());
                 }
             }
-            self.manual_confirmations = pending;
+            *displaced = pending;
         }
         self.people = people;
         self.pending_sample_withdrawals = extra_sample_withdrawals;
@@ -2718,8 +2783,8 @@ impl ReviewEdit {
                 .recording
                 .as_ref()
                 .is_some_and(|r| r.state == RecordingState::Available);
-            if redo && audio_available {
-                for request in &self.manual_confirmations {
+            if audio_available {
+                for request in self.manual_confirmations.sides(redo).1 {
                     if request.revision.meeting() == &meeting.id {
                         if !meeting.pending_confirmations.contains(request) {
                             meeting.pending_confirmations.push(request.clone());

@@ -7552,6 +7552,72 @@ mod follow_up_tests {
     }
 
     #[test]
+    fn undo_repeated_confirmation_resumes_the_first_renewal_after_forget() {
+        use broscribe_core::ops;
+        for forget_again in [false, true] {
+            let (fx, id, person) = three_turns_with_confirmed_first();
+            let speaker = SpeakerId::new(1).unwrap();
+            let model = &fx.config.profile.speaker_embedding;
+            let forget = || {
+                ops::with_index(&fx.lib, |tx, idx| {
+                    ops::forget_voice(tx, idx, person.as_str())
+                })
+                .unwrap();
+            };
+            let drain = || {
+                let _ = super::tests::run(&fx, &fx._tmp.path().join("cache"));
+                fx.lib.load_voiceprints(&person).unwrap().embeddings.len()
+            };
+            forget();
+            let mut first = confirm_in_session(&fx, &id, speaker, &person);
+            let pending = || {
+                Queue::open(fx.lib.root())
+                    .unwrap()
+                    .list(CONFIRM_KIND)
+                    .unwrap()
+                    .into_iter()
+                    .filter(Job::claimable_state)
+                    .map(|job| (job.key, job.input))
+                    .collect::<Vec<_>>()
+            };
+            let original = pending();
+            assert_eq!(original.len(), 1);
+            let mut repeat = confirm_in_session(&fx, &id, speaker, &person);
+            assert_eq!(drain(), 1);
+            repeat.replay(&fx.lib, false).unwrap();
+            let meeting = fx.lib.load_meeting(&id).unwrap();
+            let sp = meeting.speaker(speaker).unwrap();
+            assert!(sp.centroid.is_none());
+            assert!(
+                fx.lib
+                    .load_voiceprints(&person)
+                    .unwrap()
+                    .embeddings
+                    .is_empty()
+            );
+            assert!(!ops::speaker_voice_is_forgotten(&fx.lib, &meeting, sp, model).unwrap());
+            assert_eq!(pending(), original);
+            if forget_again {
+                forget();
+                assert_eq!(drain(), 0);
+                assert_eq!(
+                    repeat.replay(&fx.lib, true).unwrap_err().code(),
+                    "identity_edit_changed"
+                );
+            } else {
+                first.replay(&fx.lib, false).unwrap();
+                assert_eq!(drain(), 0);
+                first.replay(&fx.lib, true).unwrap();
+                assert_eq!(drain(), 1);
+                repeat.replay(&fx.lib, true).unwrap();
+                repeat.replay(&fx.lib, false).unwrap();
+                assert!(pending().is_empty());
+                assert_eq!(drain(), 1);
+            }
+        }
+    }
+
+    #[test]
     fn undo_repeated_confirmation_restores_the_first_pending_centroid() {
         let (fx, id, person) = three_turns_with_confirmed_first();
         let first = SpeakerId::new(1).unwrap();
