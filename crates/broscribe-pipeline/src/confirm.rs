@@ -339,23 +339,45 @@ pub fn confirmation_samples(
     confirmation_samples_in(lib, decoders, embedder, &meeting, speaker, None, &[])
 }
 
+fn eligible_turns(
+    meeting: &Meeting,
+    speaker: SpeakerId,
+    excluded: &[Range],
+    allowed: impl Fn(f64, f64) -> bool,
+) -> Vec<Range> {
+    let mut turns = speaker_ranges(&segment_runs(meeting), speaker);
+    if !excluded.is_empty() {
+        turns = crate::ranges::subtract(&turns, excluded);
+    }
+    // Subtraction can split a turn. Ineligible fragments must not
+    // displace shorter clean speech from the extraction budget.
+    turns.retain(|&(a, b)| allowed(a, b));
+    crate::ranges::longest(turns, MIN_CLEAN_S, crate::analyze::MAX_CLEAN_TURNS)
+}
+
 fn confirmation_turns(
     meeting: &Meeting,
     speaker: SpeakerId,
     person: Option<&PersonId>,
     excluded: &[Range],
 ) -> Vec<Range> {
-    let mut turns = speaker_ranges(&segment_runs(meeting), speaker);
-    if !excluded.is_empty() {
-        turns = crate::ranges::subtract(&turns, excluded);
+    let owner = person.map(|p| (p, broscribe_core::ops::UserSpeakerEvidence::of(meeting)));
+    eligible_turns(meeting, speaker, excluded, |a, b| {
+        owner
+            .as_ref()
+            .is_none_or(|(p, evidence)| evidence.allows_sample(speaker, p, a, b))
+    })
+}
+
+pub(crate) fn speaker_centroid_turns(meeting: &Meeting, speaker: SpeakerId) -> Vec<Range> {
+    if let Some(person) = meeting.speaker(speaker).and_then(|s| s.named_person()) {
+        return confirmation_turns(meeting, speaker, Some(person), &[]);
     }
-    if let Some(person) = person {
-        let evidence = broscribe_core::ops::UserSpeakerEvidence::of(meeting);
-        turns.retain(|&(a, b)| evidence.allows_sample(speaker, person, a, b));
-    }
-    // Subtraction can split a turn. Ineligible fragments must not
-    // displace shorter clean speech from the extraction budget.
-    crate::ranges::longest(turns, MIN_CLEAN_S, crate::analyze::MAX_CLEAN_TURNS)
+    let evidence = broscribe_core::ops::UserSpeakerEvidence::of(meeting);
+    let named = evidence.raw_lines(speaker);
+    eligible_turns(meeting, speaker, &[], |a, b| {
+        named.iter().all(|line| b <= line.start || a >= line.end)
+    })
 }
 
 pub(crate) fn confirmation_samples_in(
@@ -477,9 +499,9 @@ mod tests {
         );
         let speaker = SpeakerId::new(1).unwrap();
         let other = PersonId::parse("p-00000b").unwrap();
-        for i in 0..crate::analyze::MAX_CLEAN_TURNS {
+        for i in 0..=crate::analyze::MAX_CLEAN_TURNS {
             let start = i as f64 * 10.;
-            let corrected = i + 1 < crate::analyze::MAX_CLEAN_TURNS;
+            let corrected = i < crate::analyze::MAX_CLEAN_TURNS;
             let end = start + if corrected { 7. } else { 2. };
             let text = format!("Synthetic {i}");
             if corrected {
@@ -508,7 +530,13 @@ mod tests {
             }
         }
         let person = PersonId::parse("p-00000a").unwrap();
-        let last = (crate::analyze::MAX_CLEAN_TURNS - 1) as f64 * 10.;
+        let last = crate::analyze::MAX_CLEAN_TURNS as f64 * 10.;
+        m.speakers.push(schema::Speaker::new(speaker, "t0"));
+        assert_eq!(speaker_centroid_turns(&m, speaker), [(last, last + 2.)]);
+        let sp = m.speaker_mut(speaker).unwrap();
+        sp.assignment = schema::Assignment::Confirmed;
+        sp.person_id = Some(person.clone());
+        assert_eq!(speaker_centroid_turns(&m, speaker), [(last, last + 2.)]);
         assert_eq!(
             confirmation_turns(&m, speaker, Some(&person), &[(3., 4.)]),
             [(last, last + 2.)]

@@ -3812,27 +3812,31 @@ pub(crate) fn pending_reconfirmation(
     visit_pending_confirmations(lib, meeting, |_, input| matches(input))
 }
 
-/// An explicit name can supersede an earlier request before it runs. Keep
-/// the original key, publication and removal stamps for Undo.
-pub(crate) fn pending_manual_names(
+/// Keep the original key, publication and removal stamps for Undo. Changing
+/// the speaker's turns alone can invalidate a pending explicit name.
+pub(crate) fn displaced_manual_names(
     lib: &Library,
-    meeting: &crate::schema::Meeting,
-    speaker: crate::SpeakerId,
-    person: &crate::PersonId,
+    before: &crate::schema::Meeting,
+    after: &crate::schema::Meeting,
     model: &str,
 ) -> Result<Vec<ConfirmationRequest>> {
     let mut pending = Vec::new();
-    let naming = naming_revision(meeting, speaker)?;
-    let forget = crate::live_identity::forget_fence(lib, person.as_str())?;
-    visit_pending_confirmations(lib, meeting, |key, input| {
-        if input["speaker_id"] == speaker.to_string()
-            && input["person_id"] == person.as_str()
-            && input["meeting_id"] == meeting.id.as_str()
+    visit_pending_confirmations(lib, before, |key, input| {
+        if input["meeting_id"] == before.id.as_str()
             && input["model"] == model
-            && input["naming_revision"] == naming
-            && input["forget_fence"] == forget
+            && input["naming_revision"].is_string()
             && input.get("live_promotion_at").is_none()
-            && let Some(request) = pending_request(lib, meeting, key, input)
+            && let Some(speaker) = input["speaker_id"]
+                .as_str()
+                .and_then(|id| crate::SpeakerId::parse(id).ok())
+            && let Some(sp) = before.speaker(speaker)
+            && sp.live_promotion.is_none()
+            && let Some(person) = sp.named_person()
+            && let Some(request) = pending_request(lib, before, key, input)
+            && request.is_current(before)?
+            && !request.is_current(after)?
+            && input["forget_fence"] == crate::live_identity::forget_fence(lib, person.as_str())?
+            && !pending.contains(&request)
         {
             pending.push(request);
         }

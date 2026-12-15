@@ -1736,12 +1736,24 @@ impl ReviewCapture {
         let mut people = BTreeMap::new();
         let mut affected = BTreeSet::new();
         let mut sidecars = BTreeMap::new();
+        let mut pending_names = Vec::new();
         let lookup = lib.meeting_lookup()?;
         for (id, before) in &self.meetings {
-            if let Some(mut change) = MeetingChange::between(
-                MeetingState::of(before),
-                MeetingState::of(&lookup.load(id)?),
-            ) {
+            let after = lookup.load(id)?;
+            if let Some(mut change) =
+                MeetingChange::between(MeetingState::of(before), MeetingState::of(&after))
+            {
+                if self.merge.is_none()
+                    && (change.split_or_merge(self.line_merge)
+                        || !change.speakers.is_empty()
+                        || change.groups.is_some())
+                    && before.speakers.iter().any(|sp| {
+                        sp.assignment == Assignment::Confirmed && sp.live_promotion.is_none()
+                    })
+                {
+                    pending_names
+                        .extend(queue::displaced_manual_names(lib, before, &after, model)?);
+                }
                 if change.split_or_merge(self.line_merge) {
                     if change.lines.is_none() {
                         change.unchanged_lines.clone_from(&before.utterance_people);
@@ -1889,35 +1901,11 @@ impl ReviewCapture {
         {
             return Ok(None);
         }
-        let tombstones: BTreeMap<_, _> = affected
-            .into_iter()
-            .map(|id| {
-                Ok((
-                    id.clone(),
-                    optional_bytes(&tombstone_path(lib.root(), id.as_str()))?,
-                ))
-            })
-            .collect::<Result<_>>()?;
-        // A removed attribution or speaker name can lose its queued
-        // confirmation while the edit is active.
-        let mut pending_names = Vec::new();
         if self.merge.is_none() {
             for (id, change) in &mut meetings {
                 let before = &self.meetings[id];
                 for delta in &change.speakers {
                     let Some(promotion) = &delta.before.live_promotion else {
-                        let speaker = delta.before.id;
-                        let revisions = &change.speaker_forget_revisions;
-                        if (revisions.before.get(&speaker) != revisions.after.get(&speaker)
-                            || delta.before.assignment != delta.after.assignment
-                            || delta.before.person_id != delta.after.person_id)
-                            && delta.before.assignment == Assignment::Confirmed
-                            && let Some(person) = delta.before.named_person()
-                        {
-                            let pending =
-                                queue::pending_manual_names(lib, before, speaker, person, model)?;
-                            pending_names.extend(pending);
-                        }
                         continue;
                     };
                     if delta.after.live_promotion == delta.before.live_promotion {
@@ -1963,11 +1951,21 @@ impl ReviewCapture {
         // Include its profile so Redo can withdraw work completed after Undo.
         for request in &pending_names {
             let person = PersonId::parse(request.input["person_id"].as_str().ok_or_else(changed)?)?;
+            affected.insert(person.clone());
             if let std::collections::btree_map::Entry::Vacant(slot) = people.entry(person) {
                 let profile = ProfileState::load_capture(lib, slot.key())?;
                 slot.insert(ProfileChange::between(profile.clone(), profile, false));
             }
         }
+        let tombstones: BTreeMap<_, _> = affected
+            .into_iter()
+            .map(|id| {
+                Ok((
+                    id.clone(),
+                    optional_bytes(&tombstone_path(lib.root(), id.as_str()))?,
+                ))
+            })
+            .collect::<Result<_>>()?;
         Ok(Some(ReviewEdit {
             fallbacks: self.fallbacks,
             manual_confirmations: Change {

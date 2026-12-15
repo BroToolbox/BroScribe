@@ -69,13 +69,14 @@ use broscribe_models::{ModelProvider, ModelSet};
 use serde::{Deserialize, Serialize};
 
 use crate::Env;
-use crate::analyze::{centroid_of, stored_clean_turns};
+use crate::analyze::centroid_of;
 use crate::audio::TARGET_RATE;
 use crate::batch::{BatchSummary, MeetingFailure, job_batch_active, resume_batches};
 #[cfg(test)]
 use crate::confirm::confirmation_samples;
 use crate::confirm::{
     confirmation_samples_in, decode_confirmation_track, embed_confirmation_turns,
+    speaker_centroid_turns,
 };
 use crate::enrich::{ENRICH_KIND, QueuedRun};
 use crate::import::{
@@ -2059,21 +2060,6 @@ fn centroids_meeting(
         Ok(_) | Err(Error::NotFound(_)) => Ok(None),
         Err(error) => Err(error),
     }
-}
-
-fn speaker_centroid_turns(meeting: &Meeting, speaker_id: SpeakerId) -> Vec<(f64, f64)> {
-    let mut turns = stored_clean_turns(meeting, speaker_id);
-    if let Some(person) = meeting.speaker(speaker_id).and_then(|s| s.named_person()) {
-        let evidence = broscribe_core::ops::UserSpeakerEvidence::of(meeting);
-        turns.retain(|&(a, b)| evidence.allows_sample(speaker_id, person, a, b));
-    } else if !meeting.utterance_people.is_empty() {
-        let evidence = broscribe_core::ops::UserSpeakerEvidence::of(meeting);
-        let named = evidence.raw_lines(speaker_id);
-        if !named.is_empty() {
-            turns.retain(|&(a, b)| named.iter().all(|line| b <= line.start || a >= line.end));
-        }
-    }
-    turns
 }
 
 fn centroid_speaker_forgotten(
@@ -8154,6 +8140,55 @@ mod follow_up_tests {
         for redo in [false, true] {
             merge.replay(&fx.lib, redo).unwrap();
             assert_eq!(fx.lib.load_voiceprints(&keep).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn undo_merge_resumes_a_displaced_explicit_speaker_renewal() {
+        use broscribe_core::ops;
+        for keep in [ops::MergeKeep::First, ops::MergeKeep::Second] {
+            let keeping_first = matches!(keep, ops::MergeKeep::First);
+            let (fx, id, person) = two_sample_speaker(false);
+            let speaker = SpeakerId::new(1).unwrap();
+            let model = &fx.config.profile.speaker_embedding;
+            let drain = || super::tests::run(&fx, &fx._tmp.path().join("cache"));
+            let _name = confirm_in_session(&fx, &id, speaker, &person);
+            drain();
+            let prints = || fx.lib.load_voiceprints(&person).unwrap();
+            let first = prints()
+                .embeddings
+                .into_iter()
+                .find(|p| p.source.start == 0.)
+                .unwrap();
+            fx.lib
+                .write(|tx| ops::remove_voice_sample(tx, &person, &first.id))
+                .unwrap();
+            let _renewal = confirm_in_session(&fx, &id, speaker, &person);
+            let mut edit = ops::with_index(&fx.lib, |tx, idx| {
+                let spec = ops::plan_line_merge(&tx.load_meeting(&id)?, &[0], keep)?;
+                ops::record_review_edit(tx, idx, model, |tx, idx| {
+                    ops::merge_transcript_lines(tx, idx, &id, &spec, model, &fx.config.live)
+                })
+            })
+            .unwrap()
+            .1
+            .unwrap();
+            drain();
+            assert!(prints().explicitly_removed(&first));
+            edit.replay(&fx.lib, false).unwrap();
+            drain();
+            let restored = prints();
+            assert!(!restored.explicitly_removed(&first));
+            assert!(restored.embeddings.iter().any(|e| e.id == first.id));
+            edit.replay(&fx.lib, true).unwrap();
+            drain();
+            assert_eq!(
+                prints().embeddings.iter().any(|e| e.id == first.id),
+                keeping_first
+            );
+            edit.replay(&fx.lib, false).unwrap();
+            drain();
+            assert!(prints().embeddings.iter().any(|e| e.id == first.id));
         }
     }
 
