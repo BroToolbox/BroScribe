@@ -1522,8 +1522,16 @@ impl RemovalDecision {
     // Keep the decision ID and stamp for any still-removed speech. History
     // uses this same subtraction when attributing delayed work to an edit.
     pub(crate) fn remaining_after(&self, print: &Voiceprint) -> Option<Self> {
+        self.remaining_after_speech(&print.speaker_audio()?)
+    }
+
+    pub(crate) fn covers_speech_in(&self, audio: &RemovedSpeech) -> bool {
+        self.speech.as_ref().is_some_and(|s| s.overlaps(audio))
+    }
+
+    pub(crate) fn remaining_after_speech(&self, audio: &RemovedSpeech) -> Option<Self> {
         let mut speech = self.speech.clone()?;
-        speech.exclude(&print.speaker_audio()?);
+        speech.exclude(audio);
         (!speech.is_empty()).then(|| Self {
             id: self.id.clone(),
             speech: Some(speech),
@@ -1536,7 +1544,7 @@ impl RemovalDecision {
 type SpeechRanges = Vec<[i64; 2]>;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-struct RemovedSpeech {
+pub(crate) struct RemovedSpeech {
     origin: String,
     // A legacy removal without a proven track applies to every track by
     // default. An explicit confirmation can release a range on just one.
@@ -1548,6 +1556,17 @@ struct RemovedSpeech {
 }
 
 impl RemovedSpeech {
+    pub(crate) fn from_turns(
+        meeting: &Meeting,
+        track: &str,
+        turns: impl Iterator<Item = (f64, f64)>,
+    ) -> Option<Self> {
+        let ranges = turns
+            .map(|(a, b)| [a, b].map(|t| (t * 1000.).round() as i64))
+            .collect();
+        Self::new(VoiceprintOrigin::of_meeting(meeting), Some(track), ranges)
+    }
+
     fn new(
         origin: VoiceprintOrigin<'_>,
         track: Option<&str>,
@@ -1713,12 +1732,7 @@ impl Voiceprints {
         track: &str,
         turns: impl Iterator<Item = (f64, f64)>,
     ) {
-        let ranges = turns
-            .map(|(a, b)| [a, b].map(|t| (t * 1000.).round() as i64))
-            .collect();
-        if let Some(mut speech) =
-            RemovedSpeech::new(VoiceprintOrigin::of_meeting(meeting), Some(track), ranges)
-        {
+        if let Some(mut speech) = RemovedSpeech::from_turns(meeting, track, turns) {
             self.exclude_decided_speech(&mut speech, &self.confirmed_speech());
             if !speech.is_empty() {
                 self.record_removal(speech.key(), Some(speech));
@@ -1800,6 +1814,10 @@ impl Voiceprints {
         for other in kept {
             speech.exclude(other);
         }
+        self.exclude_removals(speech);
+    }
+
+    pub(crate) fn exclude_removals(&self, speech: &mut RemovedSpeech) {
         // A surviving decision may itself have been partly renewed.
         for other in self
             .removed_confirmations

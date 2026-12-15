@@ -403,6 +403,7 @@ struct MeetingChange {
     line_recording: Option<String>,
     pending_before: Vec<UtterancePerson>,
     pending_promotions: BTreeMap<SpeakerId, String>,
+    renewal_speech: BTreeMap<SpeakerId, schema::RemovedSpeech>,
     live: Option<Change<Vec<LiveAttribution>>>,
     generated: Option<Change<LineMaps>>,
 }
@@ -535,6 +536,7 @@ impl MeetingChange {
             line_recording: None,
             pending_before: Vec::new(),
             pending_promotions: BTreeMap::new(),
+            renewal_speech: BTreeMap::new(),
             live: Change::between(before.live, after.live),
             generated: Change::between(before.generated, after.generated),
         };
@@ -1094,7 +1096,7 @@ impl ProfileChange {
             let Some(meeting) = restored.get(id) else {
                 continue;
             };
-            self.reconcile_renewals(current, &originals[id], meeting, None, requests)?;
+            self.reconcile_renewals(current, &originals[id], meeting, None, None, requests)?;
             let matches = Self::request_samples(request, &originals[id])?;
             for print in &current.embeddings {
                 if matches(print)
@@ -1117,12 +1119,14 @@ impl ProfileChange {
         original: &Meeting,
         restored: &Meeting,
         speaker: Option<SpeakerId>,
+        speech: Option<&schema::RemovedSpeech>,
         requests: &Change<Vec<queue::ConfirmationRequest>>,
     ) -> Result<bool> {
         if self.known_removals.is_empty() {
             return Ok(false);
         }
         let mut shared = BTreeSet::new();
+        let mut earlier_grants = Vec::new();
         let speaker = speaker.map(|s| s.to_string());
         for (request, meeting, earlier) in requests
             .before
@@ -1142,6 +1146,35 @@ impl ProfileChange {
                 || input["person_id"] != current.person_id.as_str()
                 || (earlier && !request.is_current(meeting)?)
             {
+                continue;
+            }
+            if earlier {
+                earlier_grants.push(stamps.as_slice());
+            } else if let Some(speech) = speech {
+                // A later profile cap can evict a renewed sample. Recover
+                // the released intervals from the decision itself, limited
+                // to this name's original turns and removal permissions.
+                let mut released = speech.clone();
+                current.exclude_removals(&mut released);
+                for (key, removal) in &self.known_removals {
+                    let authorized = |grant: &[Value]| {
+                        removal.stamps(None).all(|s| grant.iter().any(|v| v == s))
+                    };
+                    if !removal.decision.covers_speech_in(&released)
+                        || !authorized(stamps)
+                        || earlier_grants.iter().any(|grant| authorized(grant))
+                    {
+                        continue;
+                    }
+                    let remaining = removal.decision.remaining_after_speech(&released);
+                    self.removed_confirmations
+                        .entry(key.clone())
+                        .or_insert_with(|| Change {
+                            before: Some(removal.decision.clone()),
+                            after: None,
+                        })
+                        .after = remaining;
+                }
                 continue;
             }
             let matches = Self::request_samples(request, meeting)?;
@@ -1776,6 +1809,25 @@ impl ReviewCapture {
             if let Some(mut change) =
                 MeetingChange::between(MeetingState::of(before), MeetingState::of(&after))
             {
+                for request in &self.manual_confirmations {
+                    if request.revision.meeting() == id
+                        && request.input["removal_stamps"].is_array()
+                        && let Some(speaker) = request.input["speaker_id"].as_str()
+                        && let Some(named) = after.speaker(SpeakerId::parse(speaker)?)
+                        && let Some(person) = named.named_person()
+                    {
+                        let speaker = named.id;
+                        let evidence = UserSpeakerEvidence::of(&after);
+                        let turns = speaker_runs(&after, speaker, true)
+                            .into_iter()
+                            .filter(|&(a, b)| evidence.allows_sample(speaker, person, a, b));
+                        if let Some(speech) =
+                            schema::RemovedSpeech::from_turns(&after, &named.track, turns)
+                        {
+                            change.renewal_speech.insert(speaker, speech);
+                        }
+                    }
+                }
                 if self.merge.is_none()
                     && (change.split_or_merge(self.line_merge)
                         || change.lines.is_some()
@@ -2427,6 +2479,7 @@ impl ReviewEdit {
                                 meeting,
                                 after_replay,
                                 Some(sp_id),
+                                change.renewal_speech.get(&sp_id),
                                 &self.manual_confirmations,
                             )?;
                         // The worker can replace a temporary centroid with

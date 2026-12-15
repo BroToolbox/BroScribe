@@ -8468,6 +8468,15 @@ mod follow_up_tests {
 
     #[test]
     fn undo_partial_renewal_withdraws_a_centroid_that_used_excluded_speech() {
+        check_undo_partial_renewal(false);
+    }
+
+    #[test]
+    fn undo_renewal_after_eviction_restores_excluded_speech() {
+        check_undo_partial_renewal(true);
+    }
+
+    fn check_undo_partial_renewal(evict: bool) {
         use broscribe_core::ops;
         let (fx, id, person, _) = restricted_speaker_renewal();
         let speaker = SpeakerId::new(1).unwrap();
@@ -8510,17 +8519,36 @@ mod follow_up_tests {
         merge.replay(&fx.lib, false).unwrap();
         drain();
         assert_eq!(centroid().unwrap().ranges, [[0., 6.], [9., 12.]]);
+        let mut expected = allowed;
+        if evict {
+            // Both turns have the same tone. Diverse samples from another
+            // meeting displace the second copy at the profile limit.
+            let mut profile = prints();
+            let other = full_voice_profile(&person, model, renewed.dim);
+            for mut sample in other.embeddings.into_iter().skip(1) {
+                let mut vector = vec![0.; renewed.dim];
+                (vector[0], vector[1]) = (sample.source.start as f32 * 0.05).sin_cos();
+                sample.vector_b64 = schema::encode_vector(&vector);
+                profile.embeddings.push(sample);
+            }
+            ops::cap_confirmed_voiceprints(&mut profile, model).unwrap();
+            assert_eq!(profile.embeddings.len(), identity::MAX_CONFIRMED);
+            assert!(!profile.embeddings.contains(&renewed));
+            fx.lib.write(|tx| tx.save_voiceprints(&profile)).unwrap();
+            expected = profile.embeddings;
+        }
         let check = || {
             let current = prints();
             assert!(current.explicitly_removed(&renewed));
-            assert_eq!(current.embeddings, allowed);
+            assert_eq!(current.embeddings, expected);
             assert!(centroid().is_none_or(|c| c.ranges == [[9., 12.]]));
         };
         for redo in [false, true, false] {
             renewal.replay(&fx.lib, redo).unwrap();
             if redo {
                 drain();
-                assert!(prints().embeddings.contains(&renewed));
+                assert!(!prints().explicitly_removed(&renewed));
+                assert_eq!(prints().embeddings.contains(&renewed), !evict);
             } else {
                 check();
                 drain();
