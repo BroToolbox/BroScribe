@@ -7764,6 +7764,91 @@ mod follow_up_tests {
     }
 
     #[test]
+    fn legacy_removal_releases_only_explicitly_confirmed_track_and_range() {
+        check_legacy_track_removal(false);
+    }
+
+    #[test]
+    fn profile_merge_keeps_its_own_track_under_a_legacy_removal() {
+        check_legacy_track_removal(true);
+    }
+
+    fn check_legacy_track_removal(merge: bool) {
+        use broscribe_core::ops;
+        let (fx, id, person) = three_turns_with_confirmed_first();
+        let a = SpeakerId::new(1).unwrap();
+        let b = SpeakerId::new(2).unwrap();
+        let mut meeting = fx.lib.load_meeting(&id).unwrap();
+        meeting.tracks = ["t0", "t1"]
+            .map(|id| schema::Track {
+                id: id.into(),
+                role: schema::TrackRole::Participant,
+            })
+            .into();
+        meeting.speaker_mut(b).unwrap().track = "t1".into();
+        meeting.segments[1].track = "t1".into();
+        let original = fx.lib.load_voiceprints(&person).unwrap().embeddings[0].clone();
+        let source = schema::Person::new(fx.lib.new_person_id(), "Synthetic Robin");
+        let owner = if merge { &source.id } else { &person };
+        // This older sample predates reanalysis. Its speaker number no
+        // longer proves which of the simultaneous tracks it came from.
+        let mut old = original.clone();
+        old.source.speaker_track = None;
+        old.source.speaker_namespace = "previous".into();
+        // Exercise both a partial renewal and a whole-track exception
+        // that must survive a save and reload with an empty range list.
+        let end = if merge { 3. } else { 5. };
+        old.source.end = end;
+        old.source.ranges = vec![[0., end as f32]];
+        old.id = old
+            .source
+            .id_for(owner, &old.model, VoiceprintOrigin::of_meeting(&meeting));
+        fx.lib
+            .write(|tx| {
+                tx.save_meeting(&meeting)?;
+                if merge {
+                    tx.save_person(&source)?;
+                }
+                let mut prints = Voiceprints::empty(owner.clone());
+                prints.upsert(vec![old.clone()]);
+                tx.save_voiceprints(&prints)?;
+                ops::remove_voice_sample(tx, owner, &old.id)?;
+                Ok(())
+            })
+            .unwrap();
+        let mut removed = fx.lib.load_voiceprints(owner).unwrap();
+        assert_eq!(removed.removed_speaker_ranges(&meeting, a), [(0., end)]);
+        assert_eq!(removed.removed_speaker_ranges(&meeting, b), [(0., end)]);
+        assert!(!removed.renew_confirmation(&original, |_, _| false));
+        let mut edit = if merge {
+            merge_profiles(&fx, &person, owner)
+        } else {
+            let edit = confirm_in_session(&fx, &id, a, &person);
+            super::tests::run(&fx, &fx._tmp.path().join("cache"));
+            edit
+        };
+        let check = || {
+            let prints = fx.lib.load_voiceprints(&person).unwrap();
+            assert!(prints.embeddings.iter().any(|e| e.id == original.id));
+            assert!(!prints.explicitly_removed(&original));
+            let remaining = prints.removed_speaker_ranges(&meeting, a);
+            if merge {
+                assert!(remaining.is_empty());
+            } else {
+                assert_eq!(remaining, [(3., end)]);
+            }
+            assert_eq!(prints.removed_speaker_ranges(&meeting, b), [(0., end)]);
+        };
+        check();
+        edit.replay(&fx.lib, false).unwrap();
+        let undone = fx.lib.load_voiceprints(owner).unwrap();
+        assert_eq!(undone.removed_speaker_ranges(&meeting, a), [(0., end)]);
+        assert_eq!(undone.removed_speaker_ranges(&meeting, b), [(0., end)]);
+        edit.replay(&fx.lib, true).unwrap();
+        check();
+    }
+
+    #[test]
     fn speaker_removals_follow_the_recording_track_across_overlapping_turns() {
         let (fx, id, person) = three_turns_with_confirmed_first();
         let mut meeting = fx.lib.load_meeting(&id).unwrap();

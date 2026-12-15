@@ -1496,7 +1496,7 @@ impl ConfirmationRemoval {
     fn exclude(&mut self, audio: &RemovedSpeech) {
         self.reinstated.retain(|_, speech| {
             speech.exclude(audio);
-            !speech.ranges_ms.is_empty()
+            !speech.is_empty()
         });
     }
 }
@@ -1524,7 +1524,7 @@ impl RemovalDecision {
     pub(crate) fn remaining_after(&self, print: &Voiceprint) -> Option<Self> {
         let mut speech = self.speech.clone()?;
         speech.exclude(&print.speaker_audio()?);
-        (!speech.ranges_ms.is_empty()).then(|| Self {
+        (!speech.is_empty()).then(|| Self {
             id: self.id.clone(),
             speech: Some(speech),
         })
@@ -1532,27 +1532,41 @@ impl RemovalDecision {
 }
 
 // A centroid and its extracted turns have different sample keys. Keep only
-// an opaque recording key and relative offsets for speaker removals.
+// opaque recording/track keys and relative offsets for speaker removals.
+type SpeechRanges = Vec<[i64; 2]>;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct RemovedSpeech {
     origin: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    track: Option<String>,
-    ranges_ms: Vec<[i64; 2]>,
+    // A legacy removal without a proven track applies to every track by
+    // default. An explicit confirmation can release a range on just one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    ranges_ms: SpeechRanges,
+    // An empty override means this track has been fully renewed.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    tracks: BTreeMap<String, SpeechRanges>,
 }
 
 impl RemovedSpeech {
-    fn normalize(&mut self) {
-        self.ranges_ms.sort_unstable();
-        for [start, end] in std::mem::take(&mut self.ranges_ms) {
-            if let Some(last) = self.ranges_ms.last_mut()
+    fn normalize(ranges: &mut SpeechRanges) {
+        ranges.sort_unstable();
+        for [start, end] in std::mem::take(ranges) {
+            if let Some(last) = ranges.last_mut()
                 && start <= last[1]
             {
                 last[1] = last[1].max(end);
             } else if start < end {
-                self.ranges_ms.push([start, end]);
+                ranges.push([start, end]);
             }
         }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.ranges_ms.is_empty() && self.tracks.values().all(Vec::is_empty)
+    }
+
+    fn on_track(&self, track: &str) -> &[[i64; 2]] {
+        self.tracks.get(track).unwrap_or(&self.ranges_ms)
     }
 
     fn origin(recording: VoiceprintOrigin<'_>) -> String {
@@ -1570,49 +1584,65 @@ impl RemovedSpeech {
     fn key(&self) -> String {
         let mut digest = Sha256::new();
         digest.update(self.origin.as_bytes());
-        if let Some(track) = &self.track {
-            digest.update(track.as_bytes());
-        }
         for offset in self.ranges_ms.iter().flatten() {
             digest.update(offset.to_le_bytes());
+        }
+        for (track, ranges) in &self.tracks {
+            digest.update(track.as_bytes());
+            for offset in ranges.iter().flatten() {
+                digest.update(offset.to_le_bytes());
+            }
         }
         hex(&digest.finalize()[..8])
     }
 
     fn overlaps(&self, other: &Self) -> bool {
+        let overlaps = |left: &[[i64; 2]], right: &[[i64; 2]]| {
+            left.iter()
+                .any(|[a, b]| right.iter().any(|[c, d]| a < d && c < b))
+        };
         self.origin == other.origin
-            && self.matches_track(other.track.as_deref())
-            && self
-                .ranges_ms
-                .iter()
-                .any(|[a, b]| other.ranges_ms.iter().any(|[c, d]| a < d && c < b))
+            && (overlaps(&self.ranges_ms, &other.ranges_ms)
+                || self
+                    .tracks
+                    .keys()
+                    .chain(other.tracks.keys())
+                    .any(|track| overlaps(self.on_track(track), other.on_track(track))))
     }
 
-    // Old samples without a proven track can block automatic learning,
-    // but cannot grant a renewal on a different or unknown track.
-    fn matches_track(&self, track: Option<&str>) -> bool {
-        self.track.is_none() || track.is_none() || self.track.as_deref() == track
+    // Work on each track against its original default, then update the
+    // default. Undo uses the same operation with the two sets combined.
+    fn update_ranges(&mut self, other: &Self, update: impl Fn(&mut SpeechRanges, &[[i64; 2]])) {
+        for track in other.tracks.keys() {
+            self.tracks
+                .entry(track.clone())
+                .or_insert_with(|| self.ranges_ms.clone());
+        }
+        update(&mut self.ranges_ms, &other.ranges_ms);
+        self.tracks.retain(|track, ranges| {
+            update(ranges, other.on_track(track));
+            ranges != &self.ranges_ms
+        });
     }
 
-    // Keep the millisecond precision used for removal keys, even for
-    // fragments too short to supply a new voice sample on their own.
     fn exclude(&mut self, kept: &Self) {
-        if self.track != kept.track || !self.overlaps(kept) {
+        if !self.overlaps(kept) {
             return;
         }
-        for &[start, end] in &kept.ranges_ms {
-            self.ranges_ms = self
-                .ranges_ms
-                .iter()
-                .flat_map(|&[a, b]| {
-                    [
-                        (a < start).then_some([a, b.min(start)]),
-                        (end < b).then_some([end.max(a), b]),
-                    ]
-                })
-                .flatten()
-                .collect();
-        }
+        self.update_ranges(kept, |ranges, cut| {
+            for &[start, end] in cut {
+                *ranges = ranges
+                    .iter()
+                    .flat_map(|&[a, b]| {
+                        [
+                            (a < start).then_some([a, b.min(start)]),
+                            (end < b).then_some([end.max(a), b]),
+                        ]
+                    })
+                    .flatten()
+                    .collect();
+            }
+        });
     }
 }
 
@@ -1686,14 +1716,14 @@ impl Voiceprints {
         }
         let mut missing = delta.clone();
         missing.exclude(audio);
-        let covered = missing.ranges_ms.is_empty();
+        let covered = missing.is_empty();
         let disjoint = !audio.overlaps(&delta);
         if redo {
             if !covered {
                 return retry && disjoint;
             }
             audio.exclude(&delta);
-            if audio.ranges_ms.is_empty() {
+            if audio.is_empty() {
                 self.removed_confirmations.remove(key);
             } else {
                 current.exclude(&delta);
@@ -1702,8 +1732,10 @@ impl Voiceprints {
             if !disjoint {
                 return retry && covered;
             }
-            audio.ranges_ms.extend_from_slice(&delta.ranges_ms);
-            audio.normalize();
+            audio.update_ranges(&delta, |ranges, restored| {
+                ranges.extend_from_slice(restored);
+                RemovedSpeech::normalize(ranges);
+            });
             current
                 .reinstated
                 .insert(format!("{:032x}", rand::random::<u128>()), delta);
@@ -1720,6 +1752,7 @@ impl Voiceprints {
         let kept: Vec<_> = self
             .embeddings
             .iter()
+            .filter(|print| print.source.speaker_track.is_some())
             .filter_map(Voiceprint::speaker_audio)
             .collect();
         for (mut key, mut removal) in removals {
@@ -1735,7 +1768,7 @@ impl Voiceprints {
                 {
                     speech.exclude(other);
                 }
-                if speech.ranges_ms.is_empty() {
+                if speech.is_empty() {
                     continue;
                 }
                 key = speech.key();
@@ -1773,8 +1806,15 @@ impl Voiceprints {
         self.removed_confirmations
             .values()
             .filter_map(|r| r.decision.speech.as_ref())
-            .filter(|s| s.origin == origin && s.matches_track(track.as_deref()))
-            .flat_map(|s| &s.ranges_ms)
+            .filter(|s| s.origin == origin)
+            .flat_map(|s| {
+                let ranges = track
+                    .as_ref()
+                    .map_or(s.ranges_ms.as_slice(), |t| s.on_track(t));
+                ranges
+                    .iter()
+                    .chain(s.tracks.values().filter(|_| track.is_none()).flatten())
+            })
             .map(|&[a, b]| (a as f64 / 1000.0, b as f64 / 1000.0))
             .collect()
     }
@@ -1788,13 +1828,10 @@ impl Voiceprints {
     ) -> bool {
         let mut updates = Vec::new();
         for (key, removal) in sample.removals(&self.removed_confirmations) {
-            if removal.decision.speech.as_ref().is_some_and(|speech| {
-                sample
-                    .speaker_audio()
-                    .is_none_or(|audio| speech.track != audio.track)
-            }) || !removal
-                .stamps(Some(sample))
-                .all(|stamp| authorized(key, stamp))
+            if (removal.decision.speech.is_some() && sample.source.speaker_track.is_none())
+                || !removal
+                    .stamps(Some(sample))
+                    .all(|stamp| authorized(key, stamp))
             {
                 return false;
             }
@@ -1860,17 +1897,19 @@ impl Voiceprint {
             .audio_ranges()
             .map(|range| range.map(|t| (f64::from(t) * 1000.0).round() as i64))
             .collect();
-        let track = source
-            .speaker_track
-            .as_ref()
-            .map(|t| sha256_hex(t.as_bytes()));
         let mut audio = RemovedSpeech {
             origin,
-            track,
             ranges_ms,
+            tracks: BTreeMap::new(),
         };
-        audio.normalize();
-        (!audio.ranges_ms.is_empty()).then_some(audio)
+        RemovedSpeech::normalize(&mut audio.ranges_ms);
+        if let Some(track) = &source.speaker_track {
+            audio.tracks.insert(
+                sha256_hex(track.as_bytes()),
+                std::mem::take(&mut audio.ranges_ms),
+            );
+        }
+        (!audio.is_empty()).then_some(audio)
     }
 
     // A different model can split the same recording at different times.
