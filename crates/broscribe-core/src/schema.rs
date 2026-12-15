@@ -1548,6 +1548,26 @@ struct RemovedSpeech {
 }
 
 impl RemovedSpeech {
+    fn new(
+        origin: VoiceprintOrigin<'_>,
+        track: Option<&str>,
+        mut ranges_ms: SpeechRanges,
+    ) -> Option<Self> {
+        Self::normalize(&mut ranges_ms);
+        if ranges_ms.is_empty() {
+            return None;
+        }
+        let mut tracks = BTreeMap::new();
+        if let Some(track) = track {
+            tracks.insert(sha256_hex(track.as_bytes()), std::mem::take(&mut ranges_ms));
+        }
+        Some(Self {
+            origin: Self::origin(origin),
+            ranges_ms,
+            tracks,
+        })
+    }
+
     fn normalize(ranges: &mut SpeechRanges) {
         ranges.sort_unstable();
         for [start, end] in std::mem::take(ranges) {
@@ -1654,7 +1674,7 @@ pub struct Voiceprints {
     pub person_id: PersonId,
     #[serde(default)]
     pub embeddings: Vec<Voiceprint>,
-    /// Opaque sample keys for explicit removals in People.
+    /// Opaque keys for sample removals and speech excluded when naming.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub removed_confirmations: BTreeMap<String, ConfirmationRemoval>,
 }
@@ -1671,13 +1691,38 @@ impl Voiceprints {
 
     pub(crate) fn mark_removed(&mut self, sample: &Voiceprint) {
         if let Some(key) = sample.removal_key() {
-            self.restore_removal(
-                key,
-                RemovalDecision {
-                    id: format!("{:032x}", rand::random::<u128>()),
-                    speech: sample.speaker_audio(),
-                },
-            );
+            self.record_removal(key, sample.speaker_audio());
+        }
+    }
+
+    fn record_removal(&mut self, key: String, speech: Option<RemovedSpeech>) {
+        self.restore_removal(
+            key,
+            RemovalDecision {
+                id: format!("{:032x}", rand::random::<u128>()),
+                speech,
+            },
+        );
+    }
+
+    // A successful confirmation of another turn must not release this
+    // speech. Use the same recording, track and replay rules as a removal.
+    pub(crate) fn exclude_speaker_turns(
+        &mut self,
+        meeting: &Meeting,
+        track: &str,
+        turns: impl Iterator<Item = (f64, f64)>,
+    ) {
+        let ranges = turns
+            .map(|(a, b)| [a, b].map(|t| (t * 1000.).round() as i64))
+            .collect();
+        if let Some(mut speech) =
+            RemovedSpeech::new(VoiceprintOrigin::of_meeting(meeting), Some(track), ranges)
+        {
+            self.exclude_decided_speech(&mut speech, &self.confirmed_speech());
+            if !speech.is_empty() {
+                self.record_removal(speech.key(), Some(speech));
+            }
         }
     }
 
@@ -1743,31 +1788,38 @@ impl Voiceprints {
         true
     }
 
+    fn confirmed_speech(&self) -> Vec<RemovedSpeech> {
+        self.embeddings
+            .iter()
+            .filter(|print| print.source.speaker_track.is_some())
+            .filter_map(Voiceprint::speaker_audio)
+            .collect()
+    }
+
+    fn exclude_decided_speech(&self, speech: &mut RemovedSpeech, kept: &[RemovedSpeech]) {
+        for other in kept {
+            speech.exclude(other);
+        }
+        // A surviving decision may itself have been partly renewed.
+        for other in self
+            .removed_confirmations
+            .values()
+            .filter_map(|r| r.decision.speech.as_ref())
+        {
+            speech.exclude(other);
+        }
+    }
+
     /// The receiving profile keeps its own samples. A removed turn can
     /// span more speech than those samples, even with the same outer bounds.
     pub(crate) fn inherit_removals(&mut self, removals: BTreeMap<String, ConfirmationRemoval>) {
         if removals.is_empty() {
             return;
         }
-        let kept: Vec<_> = self
-            .embeddings
-            .iter()
-            .filter(|print| print.source.speaker_track.is_some())
-            .filter_map(Voiceprint::speaker_audio)
-            .collect();
+        let kept = self.confirmed_speech();
         for (mut key, mut removal) in removals {
             if let Some(speech) = &mut removal.decision.speech {
-                for other in &kept {
-                    speech.exclude(other);
-                }
-                // A surviving decision may itself have been partly renewed.
-                for other in self
-                    .removed_confirmations
-                    .values()
-                    .filter_map(|r| r.decision.speech.as_ref())
-                {
-                    speech.exclude(other);
-                }
+                self.exclude_decided_speech(speech, &kept);
                 if speech.is_empty() {
                     continue;
                 }
@@ -1892,24 +1944,12 @@ impl Voiceprint {
         {
             return None;
         }
-        let origin = RemovedSpeech::origin(VoiceprintOrigin::of_source(source)?);
+        let origin = VoiceprintOrigin::of_source(source)?;
         let ranges_ms = source
             .audio_ranges()
             .map(|range| range.map(|t| (f64::from(t) * 1000.0).round() as i64))
             .collect();
-        let mut audio = RemovedSpeech {
-            origin,
-            ranges_ms,
-            tracks: BTreeMap::new(),
-        };
-        RemovedSpeech::normalize(&mut audio.ranges_ms);
-        if let Some(track) = &source.speaker_track {
-            audio.tracks.insert(
-                sha256_hex(track.as_bytes()),
-                std::mem::take(&mut audio.ranges_ms),
-            );
-        }
-        (!audio.is_empty()).then_some(audio)
+        RemovedSpeech::new(origin, source.speaker_track.as_deref(), ranges_ms)
     }
 
     // A different model can split the same recording at different times.

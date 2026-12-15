@@ -2132,6 +2132,12 @@ fn centroid_speaker_forgotten(
     Ok(false)
 }
 
+struct CentroidTarget {
+    id: SpeakerId,
+    track: String,
+    turns: Vec<(f64, f64)>,
+}
+
 fn confirm_centroids_job(
     env: &Env<'_>,
     provider: &dyn ModelProvider,
@@ -2152,11 +2158,6 @@ fn confirm_centroids_job(
             None,
         ));
     };
-    struct CentroidTarget {
-        id: SpeakerId,
-        track: String,
-        turns: Vec<(f64, f64)>,
-    }
     let mut targets = Vec::new();
     for &id in &inp.speakers {
         let Some(sp) = snapshot.speaker(id) else {
@@ -2168,7 +2169,7 @@ fn confirm_centroids_job(
         {
             continue;
         }
-        let turns = speaker_centroid_turns(&snapshot, id);
+        let turns = speaker_centroid_turns(env.lib, &snapshot, id)?;
         if !turns.is_empty() {
             targets.push(CentroidTarget {
                 id,
@@ -2211,8 +2212,8 @@ fn confirm_centroids_job(
         Some("embedding split speakers".into()),
     ));
     let embedder = provider.load_embedder(&inp.model)?;
-    let mut centroids: Vec<(SpeakerId, schema::Centroid)> = Vec::new();
-    for target in &targets {
+    let mut centroids = Vec::new();
+    for target in targets {
         let Some((source, samples)) = decoded.get(&target.track) else {
             continue;
         };
@@ -2226,7 +2227,7 @@ fn confirm_centroids_job(
             for range in &mut c.ranges {
                 *range = range.map(|t| (f64::from(t) + source.offset_s) as f32);
             }
-            centroids.push((target.id, c));
+            centroids.push((target, c));
         }
     }
     emit(&WorkerEvent::job(
@@ -2264,7 +2265,7 @@ fn commit_speaker_centroids(
     parent: &JobId,
     inp: &SpeakerCentroidsInput,
     snapshot: &Meeting,
-    centroids: &[(SpeakerId, schema::Centroid)],
+    centroids: &[(CentroidTarget, schema::Centroid)],
     publication: &ConfirmationPublication,
 ) -> Result<(String, Option<RetentionTarget>)> {
     let Some(mut meeting) = centroids_meeting(tx.library(), data_dir, inp)? else {
@@ -2280,16 +2281,19 @@ fn commit_speaker_centroids(
     }
     let lib = tx.library().clone();
     let mut updates = Vec::new();
-    for (id, c) in centroids {
-        if !publication.matches_speech(&meeting, *id)?
-            || centroid_speaker_forgotten(publication, &lib, inp, &meeting, *id)?
+    for (sampled, c) in centroids {
+        let id = sampled.id;
+        if !publication.matches_speech(&meeting, id)?
+            || centroid_speaker_forgotten(publication, &lib, inp, &meeting, id)?
         {
             continue;
         }
-        let unchanged = meeting.speaker(*id).is_some_and(|s| s.centroid.is_none())
-            && speaker_centroid_turns(&meeting, *id) == speaker_centroid_turns(snapshot, *id);
+        // A profile exclusion can change during extraction without any
+        // change to the meeting. Compare against what was actually decoded.
+        let unchanged = meeting.speaker(id).is_some_and(|s| s.centroid.is_none())
+            && speaker_centroid_turns(&lib, &meeting, id)? == sampled.turns;
         if unchanged {
-            updates.push((*id, c));
+            updates.push((id, c));
         }
     }
     let updated = updates.len();
@@ -2330,7 +2334,7 @@ fn commit_speaker_centroids(
                 if meeting.speaker(id).is_some_and(|s| s.centroid.is_none())
                     && !publication.matches_speech(&meeting, id)?
                     && !centroid_speaker_forgotten(publication, &lib, inp, &meeting, id)?
-                    && !speaker_centroid_turns(&meeting, id).is_empty()
+                    && !speaker_centroid_turns(&lib, &meeting, id)?.is_empty()
                 {
                     return Err(Error::Service {
                         code: CENTROID_REVIEW_REQUIRED,
@@ -7155,15 +7159,20 @@ mod follow_up_tests {
     }
 
     fn three_turns_with_confirmed_first() -> (Fixture, MeetingId, PersonId) {
+        confirmed_first_with_turns(&[1, 2, 3])
+    }
+
+    fn confirmed_first_with_turns(labels: &[u32]) -> (Fixture, MeetingId, PersonId) {
         use crate::import::{ImportOptions, import_file};
         use broscribe_core::ops;
 
         let fx = Fixture::new();
         let model = fx.config.profile.speaker_embedding.clone();
-        let wav = fx.wav(
-            "redo-merge.wav",
-            &[(Some(0), 3.0), (Some(1), 3.0), (Some(2), 3.0)],
-        );
+        let tones: Vec<_> = labels
+            .iter()
+            .map(|&s| (Some(s as usize - 1), 3.0))
+            .collect();
+        let wav = fx.wav("redo-merge.wav", &tones);
         let mut models = crate::testutil::models();
         let out = import_file(&fx.env(), &mut models, &wav, &ImportOptions::default()).unwrap();
         let s1 = SpeakerId::new(1).unwrap();
@@ -7171,7 +7180,7 @@ mod follow_up_tests {
             .write(|tx| {
                 let mut meeting = tx.load_meeting(&out.meeting_id)?;
                 let centroid = meeting.speaker(s1).unwrap().centroid.clone().unwrap();
-                set_test_turns(&mut meeting, &[1, 2, 3]);
+                set_test_turns(&mut meeting, labels);
                 meeting.speaker_mut(s1).unwrap().centroid = Some(centroid);
                 tx.save_meeting(&meeting)
             })
@@ -8379,6 +8388,58 @@ mod follow_up_tests {
         check_pending_confirmation_scope(true);
     }
 
+    #[test]
+    fn completed_renewal_after_forget_keeps_excluded_speech_out_of_a_merge() {
+        use broscribe_core::ops;
+        let (fx, id, person) = confirmed_first_with_turns(&[1, 1, 2, 1]);
+        let speaker = SpeakerId::new(1).unwrap();
+        let model = &fx.config.profile.speaker_embedding;
+        let drain = || super::tests::run(&fx, &fx._tmp.path().join("cache"));
+        let samples = || fx.lib.load_voiceprints(&person).unwrap().embeddings;
+        ops::with_index(&fx.lib, |tx, idx| {
+            ops::forget_voice(tx, idx, person.as_str())?;
+            let line = ops::segment_fingerprint(&tx.load_meeting(&id)?.segments[1]);
+            ops::set_utterance_people(tx, idx, &id, &[line], Some("Synthetic Bo"), model)
+        })
+        .unwrap();
+        let _restricted = confirm_in_session(&fx, &id, speaker, &person);
+        drain();
+        let allowed = samples();
+        assert_eq!(allowed.len(), 1);
+        assert_eq!(allowed[0].source.start, 9.);
+        let mut merge = ops::with_index(&fx.lib, |tx, idx| {
+            let spec = ops::plan_line_merge(&tx.load_meeting(&id)?, &[0], ops::MergeKeep::First)?;
+            ops::record_review_edit(tx, idx, model, |tx, idx| {
+                ops::merge_transcript_lines(tx, idx, &id, &spec, model, &fx.config.live)
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap();
+        let check = || {
+            drain();
+            assert_eq!(samples(), allowed);
+            let m = fx.lib.load_meeting(&id).unwrap();
+            if let Some(c) = &m.speaker(speaker).unwrap().centroid {
+                assert!(c.ranges.iter().all(|r| r[0] >= 9.));
+            }
+        };
+        check();
+        for redo in [false, true] {
+            merge.replay(&fx.lib, redo).unwrap();
+            check();
+        }
+        let mut fresh = confirm_in_session(&fx, &id, speaker, &person);
+        drain();
+        assert!(
+            samples()
+                .iter()
+                .any(|p| p.source.start == 0. && p.source.end == 6.)
+        );
+        fresh.replay(&fx.lib, false).unwrap();
+        check();
+    }
+
     fn check_pending_confirmation_scope(forget: bool) {
         use broscribe_core::ops;
         let (fx, id, person) = two_sample_speaker(true);
@@ -8407,7 +8468,10 @@ mod follow_up_tests {
         })
         .unwrap();
         drain();
-        assert_eq!(prints().explicitly_removed(&original), !forget);
+        // Only People removed this exact sample. In both cases the
+        // restricted name leaves the excluded speech protected.
+        assert_eq!(prints().removal_stamp(&original).is_some(), !forget);
+        assert!(prints().explicitly_removed(&original));
         assert!(prints().embeddings.is_empty());
         let _fresh = confirm_in_session(&fx, &id, speaker, &person);
         drain();

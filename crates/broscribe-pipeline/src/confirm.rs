@@ -369,15 +369,27 @@ pub(crate) fn confirmation_turns(
     })
 }
 
-pub(crate) fn speaker_centroid_turns(meeting: &Meeting, speaker: SpeakerId) -> Vec<Range> {
+pub(crate) fn speaker_centroid_turns(
+    lib: &Library,
+    meeting: &Meeting,
+    speaker: SpeakerId,
+) -> Result<Vec<Range>> {
     if let Some(person) = meeting.speaker(speaker).and_then(|s| s.named_person()) {
-        return confirmation_turns(meeting, speaker, Some(person), &[]);
+        let excluded = lib
+            .load_voiceprints(person)?
+            .removed_speaker_ranges(meeting, speaker);
+        return Ok(confirmation_turns(
+            meeting,
+            speaker,
+            Some(person),
+            &excluded,
+        ));
     }
     let evidence = broscribe_core::ops::UserSpeakerEvidence::of(meeting);
     let named = evidence.raw_lines(speaker);
-    eligible_turns(meeting, speaker, &[], |a, b| {
+    Ok(eligible_turns(meeting, speaker, &[], |a, b| {
         named.iter().all(|line| b <= line.start || a >= line.end)
-    })
+    }))
 }
 
 pub(crate) fn confirmation_samples_in(
@@ -532,11 +544,18 @@ mod tests {
         let person = PersonId::parse("p-00000a").unwrap();
         let last = crate::analyze::MAX_CLEAN_TURNS as f64 * 10.;
         m.speakers.push(schema::Speaker::new(speaker, "t0"));
-        assert_eq!(speaker_centroid_turns(&m, speaker), [(last, last + 2.)]);
+        let fx = Fixture::new();
+        assert_eq!(
+            speaker_centroid_turns(&fx.lib, &m, speaker).unwrap(),
+            [(last, last + 2.)]
+        );
         let sp = m.speaker_mut(speaker).unwrap();
         sp.assignment = schema::Assignment::Confirmed;
         sp.person_id = Some(person.clone());
-        assert_eq!(speaker_centroid_turns(&m, speaker), [(last, last + 2.)]);
+        assert_eq!(
+            speaker_centroid_turns(&fx.lib, &m, speaker).unwrap(),
+            [(last, last + 2.)]
+        );
         assert_eq!(
             confirmation_turns(&m, speaker, Some(&person), &[(3., 4.)]),
             [(last, last + 2.)]

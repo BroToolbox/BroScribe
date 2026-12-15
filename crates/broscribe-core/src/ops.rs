@@ -1654,6 +1654,17 @@ pub fn name_speaker(
 
     // Promote only samples attributable to the speaker being confirmed.
     let before = vps.clone();
+    if conflicting_lines {
+        // The worker skips an entire clean turn when any of its lines
+        // belongs to someone else. Keep that boundary after the job ends.
+        let excluded = speaker_runs(&meeting, speaker_id, true)
+            .into_iter()
+            .filter(|&(a, b)| !evidence.allows_sample(speaker_id, &pid, a, b));
+        let speaker = meeting
+            .speaker(speaker_id)
+            .ok_or_else(|| speaker_not_found(meeting_id, speaker_id))?;
+        vps.exclude_speaker_turns(&meeting, &speaker.track, excluded);
+    }
     // Like Redo, replace the recording-time evidence even when the name
     // stays the same. Undo can then restore exactly those original samples.
     if replaces_promotion {
