@@ -8171,6 +8171,68 @@ mod follow_up_tests {
         crate::reembed::reembed(&fx.lib, &fx.chain, &next).unwrap();
     }
 
+    #[test]
+    fn undo_repeated_line_after_model_switch_respects_the_original_grant() {
+        use broscribe_core::ops;
+        for forget in [true, false] {
+            let (mut fx, id, _) = confirmed_first_with_turns(&[1, 2, 1]);
+            let original = fx.config.profile.speaker_embedding.clone();
+            let next = "wespeaker-resnet34-lm";
+            let drain = |fx: &Fixture| super::tests::run(fx, &fx._tmp.path().join("cache"));
+            let line = ops::segment_fingerprint(&fx.lib.load_meeting(&id).unwrap().segments[1]);
+            let lines = std::slice::from_ref(&line);
+            let person = ops::with_index(&fx.lib, |tx, idx| {
+                ops::set_utterance_people(tx, idx, &id, lines, Some("Synthetic Bo"), &original)
+            })
+            .unwrap()
+            .utterance_people[0]
+                .person_id
+                .clone();
+            drain(&fx);
+            assert_eq!(
+                fx.lib.load_voiceprints(&person).unwrap().embeddings.len(),
+                1
+            );
+            if forget {
+                ops::with_index(&fx.lib, |tx, idx| {
+                    ops::forget_voice(tx, idx, person.as_str())
+                })
+                .unwrap();
+            }
+            let mut renewal = ops::with_index(&fx.lib, |tx, idx| {
+                ops::record_review_edit(tx, idx, &original, |tx, idx| {
+                    ops::set_utterance_people(tx, idx, &id, lines, Some(person.as_str()), &original)
+                })
+            })
+            .unwrap()
+            .1
+            .unwrap();
+            drain(&fx);
+            switch_voice_model(&mut fx, next);
+            let prints = || fx.lib.load_voiceprints(&person).unwrap().embeddings;
+            let copies = prints();
+            assert_eq!(copies.len(), 2);
+            assert!(copies.iter().any(|vp| vp.model == next));
+            for redo in [false, true, false] {
+                renewal.replay(&fx.lib, redo).unwrap();
+                drain(&fx);
+                if forget && !redo {
+                    assert!(prints().is_empty());
+                } else {
+                    assert_eq!(prints(), copies);
+                }
+            }
+            ops::with_index(&fx.lib, |tx, idx| {
+                let spec =
+                    ops::plan_line_merge(&tx.load_meeting(&id)?, &[1], ops::MergeKeep::First)?;
+                ops::merge_transcript_lines(tx, idx, &id, &spec, next, &fx.config.live)
+            })
+            .unwrap();
+            drain(&fx);
+            assert_eq!(prints().iter().any(|p| p.source.start == 6.), !forget);
+        }
+    }
+
     fn removed_in_second_model() -> (Fixture, MeetingId, PersonId) {
         let (mut fx, id, person) = two_sample_speaker(false);
         let original = fx.config.profile.speaker_embedding.clone();

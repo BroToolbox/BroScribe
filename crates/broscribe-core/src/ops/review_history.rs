@@ -1075,13 +1075,16 @@ impl ProfileChange {
         Ok(move |print: &Voiceprint| {
             print.source.kind == VoiceprintKind::Confirmation
                 && print.source.meeting_id.as_ref() == Some(request.revision.meeting())
-                && input["model"] == print.model
                 && match &print.source.line {
+                    // Re-embedding a line copies its source into another model.
                     Some(fp) => lines.contains(fp),
-                    None => print
-                        .source
-                        .speaker_id
-                        .is_some_and(|id| input["speaker_id"] == id.to_string()),
+                    None => {
+                        input["model"] == print.model
+                            && print
+                                .source
+                                .speaker_id
+                                .is_some_and(|id| input["speaker_id"] == id.to_string())
+                    }
                 }
         })
     }
@@ -1108,12 +1111,24 @@ impl ProfileChange {
             self.reconcile_renewals(current, &originals[id], meeting, None, None, requests)?;
             let matches = Self::request_samples(request, &originals[id])?;
             for print in &current.embeddings {
-                if matches(print)
-                    && !self.known_prints.contains_key(&print.id)
-                    && !self.prints.contains_key(&print.id)
+                if !matches(print)
+                    || self.known_prints.contains_key(&print.id)
+                    || self.prints.contains_key(&print.id)
                 {
-                    self.learned(print.clone());
+                    continue;
                 }
+                // Ordinary withdrawal handles other models when the line
+                // changes owner. A repeat keeps the owner, so take back its
+                // copies too, unless the same audio was already authorized.
+                // Restoring a removal also requires withdrawing its copies.
+                if request.input["model"] != print.model
+                    && print.removals(&self.known_removals).next().is_none()
+                    && (!line_sample_supported(meeting, print, &current.person_id)
+                        || self.known_prints.values().any(|p| p.source == print.source))
+                {
+                    continue;
+                }
+                self.learned(print.clone());
             }
         }
         Ok(())
