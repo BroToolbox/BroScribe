@@ -7433,6 +7433,76 @@ mod follow_up_tests {
     }
 
     #[test]
+    fn profile_merge_preserves_a_legacy_speaker_forget_until_explicit_renewal() {
+        use broscribe_core::ops;
+        let (fx, id, source) = three_turns_with_confirmed_first();
+        let first = SpeakerId::new(1).unwrap();
+        let model = &fx.config.profile.speaker_embedding;
+        let keep = ops::with_index(&fx.lib, |tx, idx| {
+            ops::forget_voice(tx, idx, source.as_str())?;
+            // Older libraries stored the decision only on the source profile.
+            let mut meeting = tx.load_meeting(&id)?;
+            meeting.speaker_forget_revisions.clear();
+            tx.save_meeting(&meeting)?;
+            ops::add_person(
+                tx,
+                idx,
+                &ops::NewPersonSpec {
+                    name: "Synthetic Bo".into(),
+                    emails: vec![],
+                    notes: String::new(),
+                },
+            )
+        })
+        .unwrap()
+        .id;
+        let mut merge = merge_profiles(&fx, &keep, &source);
+        let forgotten = || {
+            let m = fx.lib.load_meeting(&id).unwrap();
+            ops::speaker_voice_is_forgotten(&fx.lib, &m, m.speaker(first).unwrap(), model).unwrap()
+        };
+        assert!(forgotten());
+        merge.replay(&fx.lib, false).unwrap();
+        assert!(forgotten());
+        merge.replay(&fx.lib, true).unwrap();
+        let mut lines = ops::with_index(&fx.lib, |tx, idx| {
+            let spec = ops::plan_line_merge(&tx.load_meeting(&id)?, &[0], ops::MergeKeep::First)?;
+            ops::record_review_edit(tx, idx, model, |tx, idx| {
+                ops::merge_transcript_lines(tx, idx, &id, &spec, model, &fx.config.live)
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap();
+        let prints = || fx.lib.load_voiceprints(&keep).unwrap().embeddings;
+        for redo in [None, Some(false), Some(true)] {
+            if let Some(redo) = redo {
+                lines.replay(&fx.lib, redo).unwrap();
+            }
+            let _ = super::tests::run(&fx, &fx._tmp.path().join("cache"));
+            let meeting = fx.lib.load_meeting(&id).unwrap();
+            let speaker = meeting.speaker(first).unwrap();
+            assert_eq!(speaker.named_person(), Some(&keep));
+            assert!(prints().is_empty(), "replay={redo:?}");
+            assert!(speaker.centroid.is_none());
+        }
+        let samples = confirmation_samples(
+            &fx.lib,
+            &fx.chain,
+            crate::testutil::models().embedder.as_ref(),
+            &id,
+            first,
+        )
+        .unwrap();
+        ops::with_index(&fx.lib, |tx, idx| {
+            ops::name_speaker(tx, idx, &id, first, keep.as_str(), samples, model)
+        })
+        .unwrap();
+        assert!(!prints().is_empty());
+        assert!(!forgotten());
+    }
+
+    #[test]
     fn redo_profile_merge_respects_a_new_removal_on_the_survivor() {
         check_new_profile_removal(false);
     }

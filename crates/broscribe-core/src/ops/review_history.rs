@@ -387,7 +387,7 @@ struct MeetingChange {
     actions: Vec<Change<schema::Action>>,
     actions_revision: Option<DateTime<FixedOffset>>,
     namespace: String,
-    speaker_forget_revisions: BTreeMap<SpeakerId, String>,
+    speaker_forget_revisions: Change<BTreeMap<SpeakerId, String>>,
     speakers: Vec<Change<Speaker>>,
     speakers_added: Vec<Speaker>,
     speakers_removed: Vec<Speaker>,
@@ -510,7 +510,10 @@ impl MeetingChange {
             actions,
             actions_revision,
             namespace: before.namespace,
-            speaker_forget_revisions: before.speaker_forget_revisions,
+            speaker_forget_revisions: Change {
+                before: before.speaker_forget_revisions,
+                after: after.speaker_forget_revisions,
+            },
             speakers,
             speakers_added,
             speakers_removed,
@@ -1946,6 +1949,7 @@ impl ReviewEdit {
         let mut meetings = BTreeMap::new();
         for (id, change) in &self.meetings {
             let mut meeting = lookup.load(id).map_err(missing_as_changed)?;
+            let (expected, restored) = change.speaker_forget_revisions.sides(redo);
             // An unnamed speaker can be named and then forgotten between the
             // edit and replay. No person tombstone was known at capture time.
             if change
@@ -1963,8 +1967,8 @@ impl ReviewEdit {
                 .chain(&self.refresh_centroids)
                 .chain(self.refresh_confirmations.keys())
                 .any(|id| {
-                    change.speaker_forget_revisions.get(id)
-                        != meeting.speaker_forget_revisions.get(id)
+                    let current = meeting.speaker_forget_revisions.get(id);
+                    current != expected.get(id) && !(self.retrying && current == restored.get(id))
                 })
             {
                 return Err(changed());
@@ -1978,6 +1982,19 @@ impl ReviewEdit {
                 ],
             )?;
             originals.insert(id.clone(), meeting.clone());
+            // A profile merge can move a legacy forget from the source
+            // person's tombstone to a speaker. Undo restores that person.
+            if self.merge.is_some() {
+                for id in change.speakers.iter().map(|s| s.before.id) {
+                    if let Some(revision) = restored.get(&id) {
+                        meeting
+                            .speaker_forget_revisions
+                            .insert(id, revision.clone());
+                    } else {
+                        meeting.speaker_forget_revisions.remove(&id);
+                    }
+                }
+            }
             change.apply(
                 &mut meeting,
                 redo,

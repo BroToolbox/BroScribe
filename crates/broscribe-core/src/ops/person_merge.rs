@@ -989,6 +989,14 @@ fn remap_meeting(
         if let Some(promotion) = &mut speaker.live_promotion {
             touched |= replace(&mut promotion.person_id);
         }
+        // Older meetings rely on the source person's tombstone. Once the
+        // name points elsewhere, keep that decision with the original speech.
+        if touched && source_fence != live_identity::NEVER_FORGOTTEN {
+            meeting
+                .speaker_forget_revisions
+                .entry(speaker.id)
+                .or_insert_with(|| format!("{:032x}", rand::random::<u128>()));
+        }
         let mut remapped_evidence = false;
         if let Some(conflict) = &mut speaker.identity_conflict {
             remapped_evidence |= conflict.candidate.as_mut().is_some_and(&replace);
