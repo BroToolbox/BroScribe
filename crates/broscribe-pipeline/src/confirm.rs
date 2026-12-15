@@ -355,7 +355,7 @@ fn eligible_turns(
     crate::ranges::longest(turns, MIN_CLEAN_S, crate::analyze::MAX_CLEAN_TURNS)
 }
 
-fn confirmation_turns(
+pub(crate) fn confirmation_turns(
     meeting: &Meeting,
     speaker: SpeakerId,
     person: Option<&PersonId>,

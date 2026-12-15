@@ -3819,16 +3819,15 @@ pub(crate) fn pending_reconfirmation(
                 return Ok(false);
             }
             let naming = input["naming_revision"].as_str();
-            if !matches_naming_revision(
-                meeting,
-                speaker,
-                naming,
-                naming_conflicts(input)?.as_ref(),
-            )? {
+            let conflicts = naming_conflicts(input)?;
+            if !matches_naming_revision(meeting, speaker, naming, conflicts.as_ref())? {
                 return Ok(false);
             }
             if naming.is_some() {
-                return Ok(true);
+                // A manual name that excluded speech can still learn its
+                // eligible turns, but cannot grant a speaker-wide refresh
+                // after a merge or split has changed those exclusions.
+                return Ok(conflicts.is_none_or(|excluded| excluded.is_empty()));
             }
             // Older splits copied the current forget stamp without checking
             // for renewed consent. Their child cannot authorize itself or a merge.

@@ -1950,19 +1950,15 @@ fn confirm_job(
     ));
     // The active model may have changed while the samples were embedded:
     // revalidate against the configuration as it is now, under the lock.
-    finish_confirmation(env.lib, lease, |tx| {
+    env.lib.write(|tx| {
+        lease.read_in(tx)?;
         let active = broscribe_core::config::Config::load_effective(data_dir)?
             .0
             .profile
             .speaker_embedding;
-        commit_confirmation(
-            tx,
-            &inp,
-            &active,
-            &meeting.speaker_namespace,
-            &samples,
-            &publication,
-        )
+        let (message, target, next) =
+            commit_confirmation(tx, &inp, &active, &meeting, &samples, &publication)?;
+        lease.update_in(tx, Some(next), |_| Ok((message, target)))
     })
 }
 
@@ -2484,18 +2480,18 @@ fn commit_line_confirmation(
 /// Inside the commit: revalidates, replaces the centroid voiceprint naming
 /// added for this meeting with one confirmed voiceprint per sample (the IDs
 /// `speakers name` gives them), caps the person's samples and updates the
-/// index. `namespace` is the meeting's speaker namespace the samples were
-/// taken under: they are stamped with it, and refused when the meeting has
-/// been reanalysed since (their speaker ID may name another speaker now).
+/// index. The snapshot identifies the speaker namespace and the turns
+/// eligible when extraction began.
 fn commit_confirmation(
     tx: &mut broscribe_core::WriteTx<'_>,
     inp: &ConfirmInput,
     active_model: &str,
-    namespace: &str,
+    snapshot: &Meeting,
     samples: &[ConfirmationSample],
     publication: &ConfirmationPublication,
-) -> Result<(String, Option<RetentionTarget>)> {
+) -> Result<(String, Option<RetentionTarget>, Next)> {
     let lib = tx.library().clone();
+    let done = |message| Ok((message, None, Next::DoneAndRelease));
     let meeting = match confirmation_meeting(
         &lib,
         inp,
@@ -2503,25 +2499,37 @@ fn commit_confirmation(
         publication.naming_revision.is_some(),
     )? {
         Continue(meeting) => meeting,
-        Break(reason) => return Ok((format!("skipped: {reason}"), None)),
+        Break(reason) => return done(format!("skipped: {reason}")),
     };
+    let namespace = snapshot.speaker_namespace.as_str();
     if meeting.speaker_namespace != namespace {
-        return Ok((
-            "skipped: the meeting was reanalysed while its samples were taken".into(),
-            None,
-        ));
+        return done("skipped: the meeting was reanalysed while its samples were taken".into());
     }
     let Some(kind) = publication.speaker_sample_kind(&lib, &meeting, inp)? else {
-        return Ok(("skipped: the speaker or recording changed".into(), None));
+        return done("skipped: the speaker or recording changed".into());
     };
+    // Undo can restore a turn while this same request is running. Enqueue
+    // deduplicates it, so repeat extraction under the original permission
+    // if the current selection includes a turn we could not have sampled.
+    let shown_speaker = broscribe_core::ops::effective_speaker(&meeting, inp.speaker_id);
+    if publication.naming_conflicts.is_some()
+        && snapshot.utterance_people != meeting.utterance_people
+    {
+        let turns =
+            |m| crate::confirm::confirmation_turns(m, shown_speaker, Some(&inp.person_id), &[]);
+        let sampled = turns(snapshot);
+        if turns(&meeting).iter().any(|turn| !sampled.contains(turn)) {
+            return Ok((
+                "speaker turns restored, retrying extraction".into(),
+                None,
+                Next::Requeue { not_before: None },
+            ));
+        }
+    }
     if samples.is_empty() {
-        return Ok((
-            "no audio to sample: the centroid voiceprint stays".into(),
-            None,
-        ));
+        return done("no audio to sample: the centroid voiceprint stays".into());
     }
     let user = broscribe_core::ops::UserSpeakerEvidence::of(&meeting);
-    let shown_speaker = broscribe_core::ops::effective_speaker(&meeting, inp.speaker_id);
     let current_runs =
         crate::analyze::speaker_ranges(&crate::analyze::segment_runs(&meeting), shown_speaker);
     let rounding = broscribe_core::live_identity::ROUNDING_S;
@@ -2554,7 +2562,7 @@ fn commit_confirmation(
         .collect();
     let n = prints.len();
     if n == 0 {
-        return Ok(("no eligible audio to sample".into(), None));
+        return done("no eligible audio to sample".into());
     }
     let mut vps = lib.load_voiceprints(&inp.person_id)?;
     let before = vps.clone();
@@ -2575,7 +2583,9 @@ fn commit_confirmation(
                 || p.vector_b64 != centroid.vector_b64
         });
     }
-    save_confirmed_samples(tx, &meeting, &inp.model, vps, &before, prints, publication)
+    let (message, target) =
+        save_confirmed_samples(tx, &meeting, &inp.model, vps, &before, prints, publication)?;
+    Ok((message, target, Next::DoneAndRelease))
 }
 
 fn save_confirmed_samples(
@@ -3572,11 +3582,7 @@ endpoint = "embeddings"
             person_id: named.person_id.clone(),
             model: model.clone(),
         };
-        let sampled_under = fx
-            .lib
-            .load_meeting(&out.meeting_id)
-            .unwrap()
-            .speaker_namespace;
+        let sampled_under = fx.lib.load_meeting(&out.meeting_id).unwrap();
         let samples =
             confirmation_samples(&fx.lib, &fx.chain, m.embedder.as_ref(), &out.meeting_id, s1)
                 .unwrap();
@@ -3599,7 +3605,7 @@ endpoint = "embeddings"
             ..Default::default()
         };
         let before = fx.lib.load_voiceprints(&named.person_id).unwrap();
-        let (message, target) = fx
+        let (message, target, _) = fx
             .lib
             .write(|tx| {
                 commit_confirmation(tx, &confirm, &model, &sampled_under, &samples, &publication)
@@ -3610,10 +3616,11 @@ endpoint = "embeddings"
         assert_eq!(fx.lib.load_voiceprints(&named.person_id).unwrap(), before);
 
         // Taken under the current analysis: stamped with its namespace.
-        let (message, target) = fx
+        let (message, target, _) = fx
             .lib
             .write(|tx| {
-                commit_confirmation(tx, &confirm, &model, reanalysed, &samples, &publication)
+                let current = tx.load_meeting(&out.meeting_id)?;
+                commit_confirmation(tx, &confirm, &model, &current, &samples, &publication)
             })
             .unwrap();
         assert!(message.ends_with("voice samples confirmed"), "{message}");
@@ -6830,11 +6837,6 @@ mod follow_up_tests {
             person_id: ana.person_id.clone(),
             model: model.clone(),
         };
-        let ns = fx
-            .lib
-            .load_meeting(&out.meeting_id)
-            .unwrap()
-            .speaker_namespace;
         // Temporarily restore a dummy centroid so confirm_stale_reason doesn't short-circuit first,
         // exercising the range-ownership filter directly.
         fx.lib
@@ -6852,7 +6854,7 @@ mod follow_up_tests {
                         tx,
                         &confirm,
                         &model,
-                        &ns,
+                        &before_split,
                         &pre_split_samples,
                         &ConfirmationPublication {
                             publication_revision,
@@ -8271,15 +8273,20 @@ mod follow_up_tests {
 
     #[test]
     fn correcting_one_line_preserves_pending_learning_after_sample_removal() {
-        check_narrowed_renewal(false);
+        check_narrowed_renewal(false, false);
     }
 
     #[test]
     fn correcting_one_line_preserves_pending_learning_after_forget() {
-        check_narrowed_renewal(true);
+        check_narrowed_renewal(true, false);
     }
 
-    fn check_narrowed_renewal(forget: bool) {
+    #[test]
+    fn undo_correction_during_narrowed_extraction_resumes_both_turns() {
+        check_narrowed_renewal(false, true);
+    }
+
+    fn check_narrowed_renewal(forget: bool, undo_during_extraction: bool) {
         use broscribe_core::ops;
         let (fx, id, person) = two_sample_speaker(false);
         let model = &fx.config.profile.speaker_embedding;
@@ -8312,17 +8319,48 @@ mod follow_up_tests {
         .unwrap()
         .1
         .unwrap();
-        drain();
-        let narrowed = prints();
-        for sample in &original.embeddings {
-            let corrected = sample.source.start > 0.;
-            assert_eq!(narrowed.explicitly_removed(sample), !forget && corrected);
-            assert_eq!(
-                narrowed.embeddings.iter().any(|e| e.id == sample.id),
-                !corrected
-            );
+        if undo_during_extraction {
+            let queue = Queue::open(fx.lib.root()).unwrap();
+            let job = queue
+                .list(CONFIRM_KIND)
+                .unwrap()
+                .into_iter()
+                .find(|j| j.state == JobState::Queued && j.input["naming_revision"].is_string())
+                .unwrap();
+            let lease = queue.claim(&fx.lib, &job.id, &fx.probe).unwrap().unwrap();
+            let mut undone = false;
+            confirm_job(
+                &fx.env(),
+                &FakeModelProvider::default(),
+                &lease,
+                lease.claimed_job(),
+                fx._tmp.path(),
+                &mut |event| {
+                    if event.fraction == Some(0.9) {
+                        correction.replay(&fx.lib, false).unwrap();
+                        undone = true;
+                    }
+                },
+            )
+            .unwrap();
+            assert!(undone);
+            lease.release(&fx.lib).unwrap();
+            let retry = queue.get(&job.id).unwrap();
+            assert!(runnable(&queue, &retry, &fx.probe));
+            assert_eq!(retry.input, job.input);
+        } else {
+            drain();
+            let narrowed = prints();
+            for sample in &original.embeddings {
+                let corrected = sample.source.start > 0.;
+                assert_eq!(narrowed.explicitly_removed(sample), !forget && corrected);
+                assert_eq!(
+                    narrowed.embeddings.iter().any(|e| e.id == sample.id),
+                    !corrected
+                );
+            }
+            correction.replay(&fx.lib, false).unwrap();
         }
-        correction.replay(&fx.lib, false).unwrap();
         drain();
         let restored = prints();
         for sample in &original.embeddings {
@@ -8333,6 +8371,15 @@ mod follow_up_tests {
 
     #[test]
     fn correction_only_merge_cannot_expand_a_pending_confirmation() {
+        check_pending_confirmation_scope(false);
+    }
+
+    #[test]
+    fn correction_only_merge_cannot_expand_a_forgotten_voice_renewal() {
+        check_pending_confirmation_scope(true);
+    }
+
+    fn check_pending_confirmation_scope(forget: bool) {
         use broscribe_core::ops;
         let (fx, id, person) = two_sample_speaker(true);
         let speaker = SpeakerId::new(1).unwrap();
@@ -8344,7 +8391,11 @@ mod follow_up_tests {
         let original = prints().embeddings[0].clone();
         assert_eq!((original.source.start, original.source.end), (0., 9.));
         ops::with_index(&fx.lib, |tx, idx| {
-            ops::remove_voice_sample(tx, &person, &original.id)?;
+            if forget {
+                ops::forget_voice(tx, idx, person.as_str())?;
+            } else {
+                ops::remove_voice_sample(tx, &person, &original.id)?;
+            }
             let line = ops::segment_fingerprint(&tx.load_meeting(&id)?.segments[1]);
             ops::set_utterance_people(tx, idx, &id, &[line], Some("Synthetic Bo"), model)
         })
@@ -8356,7 +8407,7 @@ mod follow_up_tests {
         })
         .unwrap();
         drain();
-        assert!(prints().explicitly_removed(&original));
+        assert_eq!(prints().explicitly_removed(&original), !forget);
         assert!(prints().embeddings.is_empty());
         let _fresh = confirm_in_session(&fx, &id, speaker, &person);
         drain();
