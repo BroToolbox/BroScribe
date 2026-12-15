@@ -2146,14 +2146,23 @@ impl ReviewEdit {
                         if !check_evicted
                             && let Some(centroid) = confirmation_centroid(meeting, sp_id, person)?
                             && !current_ids.contains(&centroid.id)
-                            && let Some(change) = profile.prints.get_mut(&centroid.id)
-                            && change
-                                .after
-                                .as_ref()
-                                .is_some_and(|p| p.source == centroid.source)
+                            && let Some(saved) = profile.known_prints.get(&centroid.id)
+                            && saved.source == centroid.source
+                            && saved.vector_b64 == centroid.vector_b64
                         {
-                            change.after = None;
-                            if change.before.is_none() {
+                            // A repeat may have kept the first confirmation's
+                            // fallback unchanged. Only restore it if it was
+                            // already there before this particular decision.
+                            if profile.print_order.before.contains(&centroid.id) {
+                                profile
+                                    .prints
+                                    .entry(centroid.id)
+                                    .and_modify(|change| change.after = None)
+                                    .or_insert_with(|| Change {
+                                        before: Some(saved.clone()),
+                                        after: None,
+                                    });
+                            } else {
                                 profile.prints.remove(&centroid.id);
                             }
                         }

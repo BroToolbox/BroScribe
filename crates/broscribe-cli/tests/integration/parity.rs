@@ -2962,17 +2962,16 @@ fn transcript_merge_cli_mcp_and_session_parity() {
     );
 }
 
-#[test]
-fn session_merge_keeps_undo_when_search_is_busy_and_applies_retention() {
-    use broscribe_core::config::Retention;
+fn meeting_with_busy_search(
+    fixture: &Fixture,
+) -> (Library, broscribe_core::maintenance::ModeLease) {
     use broscribe_core::ledger::{Kind, Owner, Store};
     use broscribe_core::maintenance::ModeLease;
     use broscribe_core::queue;
     use broscribe_core::schema::{Assignment, Handling, Person, Recording, RecordingState};
 
-    let fixture = Fixture::new_small();
     let foreign_data = fixture.root.join("foreign-data");
-    let _admission = ModeLease::acquire(&foreign_data, ModeLease::DEFAULT_WAIT).unwrap();
+    let admission = ModeLease::acquire(&foreign_data, ModeLease::DEFAULT_WAIT).unwrap();
     let lib = Library::open(fixture.lib())
         .unwrap()
         .with_cleanup_profile(&foreign_data);
@@ -3005,6 +3004,58 @@ fn session_merge_keeps_undo_when_search_is_busy_and_applies_retention() {
         Ok(())
     })
     .unwrap();
+    (lib, admission)
+}
+
+#[test]
+fn session_line_renewal_keeps_undo_when_search_is_busy() {
+    let fixture = Fixture::new_small();
+    let (lib, _admission) = meeting_with_busy_search(&fixture);
+    let id = &fixture.ids[0];
+    let mut before = lib.load_meeting(id).unwrap();
+    let person = before.speakers[0].person_id.clone().unwrap();
+    let fp = broscribe_core::ops::segment_fingerprint(&before.segments[0]);
+    before.speakers[0].clean_speech = vec![[fp.start, fp.end]];
+    before
+        .utterance_people
+        .push(broscribe_core::schema::UtterancePerson {
+            track: fp.track.clone(),
+            start: fp.start,
+            end: fp.end,
+            text_sha256: fp.text_sha256.clone(),
+            person_id: person.clone(),
+            at: before.started_at,
+            live_decision: None,
+        });
+    lib.write(|tx| tx.save_meeting(&before)).unwrap();
+    let replies = fixture.mcp(vec![
+        (
+            "edit_meeting_session",
+            json!({"edit": {
+                "action": "attribute_lines", "meeting": id, "fingerprints": [fp], "person": person
+            }}),
+        ),
+        ("edit_meeting_session", json!({"edit": {"action": "undo"}})),
+    ]);
+    assert_eq!(
+        replies[0]["result"]["followup_warnings"],
+        json!(["search_refresh_failed"])
+    );
+    assert_eq!(replies[0]["can_undo"], true);
+    assert_eq!(replies[1]["result"], "undone");
+    assert_eq!(
+        lib.load_meeting(id).unwrap().utterance_people,
+        before.utterance_people
+    );
+}
+
+#[test]
+fn session_merge_keeps_undo_when_search_is_busy_and_applies_retention() {
+    use broscribe_core::config::Retention;
+    let fixture = Fixture::new_small();
+    let (lib, _admission) = meeting_with_busy_search(&fixture);
+    let id = &fixture.ids[0];
+    let audio = lib.meeting_dir(id).unwrap().join("audio.wav");
     Config::update(&fixture.data_dir(), |config| {
         config.retention = Retention::DeleteImmediately {
             wait_until_named: true,

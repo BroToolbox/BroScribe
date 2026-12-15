@@ -7552,6 +7552,39 @@ mod follow_up_tests {
     }
 
     #[test]
+    fn undo_repeated_confirmation_restores_the_first_pending_centroid() {
+        let (fx, id, person) = three_turns_with_confirmed_first();
+        let first = SpeakerId::new(1).unwrap();
+        fx.lib
+            .write(|tx| {
+                let mut meeting = tx.load_meeting(&id)?;
+                let mut centroid = meeting.speaker(first).unwrap().centroid.clone().unwrap();
+                set_test_turns(&mut meeting, &[1, 2, 1]);
+                centroid.ranges = vec![[0.0, 3.0], [6.0, 9.0]];
+                meeting.speaker_mut(first).unwrap().centroid = Some(centroid);
+                tx.save_meeting(&meeting)?;
+                tx.save_voiceprints(&Voiceprints::empty(person.clone()))
+            })
+            .unwrap();
+        let mut original = confirm_in_session(&fx, &id, first, &person);
+        let prints = || fx.lib.load_voiceprints(&person).unwrap();
+        let pending = prints();
+        assert_eq!(pending.embeddings.len(), 1);
+        let mut repeat = confirm_in_session(&fx, &id, first, &person);
+        assert_eq!(prints(), pending);
+        let _ = super::tests::run(&fx, &fx._tmp.path().join("cache"));
+        let learned = prints();
+        assert_eq!(learned.embeddings.len(), 2);
+        repeat.replay(&fx.lib, false).unwrap();
+        assert_eq!(prints(), pending);
+        repeat.replay(&fx.lib, true).unwrap();
+        assert_eq!(prints(), learned);
+        repeat.replay(&fx.lib, false).unwrap();
+        original.replay(&fx.lib, false).unwrap();
+        assert!(prints().embeddings.is_empty());
+    }
+
+    #[test]
     fn undo_same_name_after_removing_a_turn_in_people() {
         use broscribe_core::ops;
         for completed in [false, true] {

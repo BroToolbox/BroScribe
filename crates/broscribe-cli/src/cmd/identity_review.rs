@@ -392,10 +392,6 @@ fn session_command(
             use broscribe_core::queue::Queue;
             use broscribe_core::schema::GroupOrigin;
 
-            let vectors = |tx: &mut broscribe_core::WriteTx<'_>,
-                           meeting: &broscribe_core::MeetingId| {
-                broscribe_core::queue::request_vectors(tx, meeting, None)
-            };
             let current_fence =
                 |tx: &broscribe_core::WriteTx<'_>, meeting: &broscribe_core::MeetingId, fence| {
                     match fence {
@@ -406,7 +402,8 @@ fn session_command(
                     }
                 };
             let mut publication = None;
-            let value = match command {
+            let mut refresh = None;
+            let mut value = match command {
                 SessionCommand::Rename { meeting, title } => {
                     let before = tx.load_meeting(&meeting)?;
                     if before.processing.status != broscribe_core::schema::ProcessingStatus::Done {
@@ -435,7 +432,7 @@ fn session_command(
                         person.as_deref(),
                         model,
                     )?;
-                    vectors(tx, &meeting)?;
+                    refresh = Some(meeting.clone());
                     json!({ "meeting_id": meeting, "lines": fingerprints.len() })
                 }
                 SessionCommand::EditTranscriptText {
@@ -454,7 +451,7 @@ fn session_command(
                         Some(model),
                     )?;
                     if outcome.changed {
-                        vectors(tx, &meeting)?;
+                        refresh = Some(meeting);
                     }
                     json!(outcome)
                 }
@@ -494,7 +491,7 @@ fn session_command(
                     let resolved = super::write::resolve_split_stdin(&before, &spec)?;
                     let outcome =
                         ops::split_transcript_line(tx, index, &meeting, &resolved, model)?;
-                    vectors(tx, &meeting)?;
+                    refresh = Some(meeting);
                     json!(outcome)
                 }
                 SessionCommand::MergeTranscriptLines {
@@ -516,7 +513,7 @@ fn session_command(
                         speaker_revisions,
                         fence,
                     );
-                    let mut outcome = ops::merge_transcript_lines(
+                    let outcome = ops::merge_transcript_lines(
                         tx,
                         index,
                         &meeting,
@@ -525,13 +522,7 @@ fn session_command(
                         &config.live,
                     )?;
                     publication = Some(outcome.publication.clone());
-                    if let Err(error) = vectors(tx, &meeting) {
-                        tracing::warn!(
-                            code = error.code(),
-                            "transcript merge saved; search refresh could not be queued"
-                        );
-                        outcome.followup_warnings.push("search_refresh_failed");
-                    }
+                    refresh = Some(meeting);
                     json!(outcome)
                 }
                 SessionCommand::ActionStatus {
@@ -610,7 +601,7 @@ fn session_command(
                         &revision,
                     )?;
                     if !outcome.separated.is_empty() {
-                        vectors(tx, &meeting)?;
+                        refresh = Some(meeting);
                     }
                     publication = outcome
                         .retention
@@ -637,7 +628,7 @@ fn session_command(
                         thresholds.as_ref(),
                     )?;
                     if !outcome.separated.is_empty() {
-                        vectors(tx, &meeting)?;
+                        refresh = Some(meeting);
                     }
                     publication = outcome
                         .retention
@@ -711,7 +702,7 @@ fn session_command(
                         thresholds.as_ref(),
                     )?;
                     if outcome.changed {
-                        vectors(tx, &meeting)?;
+                        refresh = Some(meeting);
                     }
                     json!(outcome)
                 }
@@ -722,7 +713,7 @@ fn session_command(
                 } => {
                     let fence = current_fence(tx, &meeting, fence)?;
                     let outcome = ops::ungroup_speakers(tx, index, &meeting, &group, &fence)?;
-                    vectors(tx, &meeting)?;
+                    refresh = Some(meeting);
                     json!(outcome)
                 }
                 SessionCommand::DifferentSpeakers {
@@ -738,6 +729,22 @@ fn session_command(
                     unreachable!("handled before the write")
                 }
             };
+            // The edit is already saved. A busy Search queue must not
+            // discard its Undo entry or invite the caller to repeat it.
+            if let Some(meeting) = refresh
+                && let Err(error) = broscribe_core::queue::request_vectors(tx, &meeting, None)
+            {
+                tracing::warn!(
+                    code = error.code(),
+                    "session edit saved; search refresh could not be queued"
+                );
+                let warning = "search_refresh_failed";
+                if let Some(warnings) = value["followup_warnings"].as_array_mut() {
+                    warnings.push(json!(warning));
+                } else {
+                    value["followup_warnings"] = json!([warning]);
+                }
+            }
             Ok((value, publication))
         })
     })?;
