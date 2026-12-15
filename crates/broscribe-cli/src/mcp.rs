@@ -963,6 +963,7 @@ enum ExportFormatParam {
     Md,
     Txt,
     Json,
+    Srt,
 }
 
 impl From<ExportFormatParam> for ExportFormat {
@@ -971,6 +972,7 @@ impl From<ExportFormatParam> for ExportFormat {
             ExportFormatParam::Md => Self::Markdown,
             ExportFormatParam::Txt => Self::Text,
             ExportFormatParam::Json => Self::Json,
+            ExportFormatParam::Srt => Self::Srt,
         }
     }
 }
@@ -979,9 +981,13 @@ impl From<ExportFormatParam> for ExportFormat {
 struct ExportParams {
     /// `m-xxxxxx`
     meeting_id: String,
-    /// `transcript`, `summary`, `decisions`, `actions`, `notes`, `template:<id>`; omit for all.
+    /// transcript, summary, decisions, actions, notes, template:<id>.
     #[serde(default)]
     include: Vec<String>,
+    /// Opt into Saved Notes with the notes section.
+    include_saved_notes: Option<bool>,
+    /// Include timed notes and bookmarks (default true).
+    include_timed_notes: Option<bool>,
     /// Output format (default `md`).
     #[serde(default)]
     format: ExportFormatParam,
@@ -1554,7 +1560,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Export a meeting as md, txt or json with current names and stale markers.",
+        description = "Export a meeting as md, txt, json or srt (transcript cues) with current names and stale markers.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn export_meeting(
@@ -1564,12 +1570,14 @@ impl Server {
     ) -> CallToolResult {
         reply(
             self.gated_local(&ctx, move |lib, _| {
-                let doc = query::export_doc(
+                let doc = query::export_doc_with_notes_options(
                     &lib,
                     &meeting_id(&p.meeting_id)?,
                     &p.include,
                     p.format.into(),
                     p.timestamps.unwrap_or(true),
+                    p.include_saved_notes.unwrap_or(false),
+                    p.include_timed_notes,
                 )?;
                 Ok(json!({
                     "content": doc.content,
@@ -3743,7 +3751,8 @@ fn inline_single_use_defs(root: &mut serde_json::Map<String, Value>) {
     }
 }
 
-/// The rendered `meeting.md` of a `meeting://<id>/transcript.md` URI.
+/// The rendered `meeting.md` of a `meeting://<id>/transcript.md` URI, omitting
+/// private Saved Notes (`notes_body`, which require an explicit read/export).
 fn read_transcript_resource(lib: &Library, uri: &str) -> Result<String> {
     let id = uri
         .strip_prefix(URI_PREFIX)
@@ -3753,7 +3762,8 @@ fn read_transcript_resource(lib: &Library, uri: &str) -> Result<String> {
                 "unknown resource {uri:?} (expected {URI_TEMPLATE})"
             ))
         })?;
-    let meeting = lib.load_meeting(&meeting_id(id)?)?;
+    let mut meeting = lib.load_meeting(&meeting_id(id)?)?;
+    meeting.notes_body = None;
     render::render_meeting_md(&meeting, &lib.people_lookup()?)
 }
 
@@ -4581,6 +4591,7 @@ mod tests {
             "type": "object",
             "additionalProperties": false,
             "properties": {
+                "action": { "type": "string", "const": "set_notes" },
                 "outer": { "$ref": "#/$defs/Outer" },
                 "mode": { "oneOf": [{ "type": "string", "const": "local" }, { "type": "string", "const": "remote" }] },
                 "items": { "type": "array", "default": [], "items": { "type": "number" } },
@@ -4624,6 +4635,10 @@ mod tests {
         );
         assert!(schema["properties"]["items"].get("default").is_none());
         assert_eq!(schema["properties"]["confirm"]["default"], json!(false));
+        assert_eq!(
+            schema["properties"]["action"],
+            json!({ "const": "set_notes" })
+        );
         assert_eq!(schema.get("additionalProperties"), Some(&json!(false)));
         // 2-level single-use chain (`root -> Outer -> Inner`) inlined completely with zero dangling `$ref`.
         assert_eq!(

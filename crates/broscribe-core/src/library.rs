@@ -1463,6 +1463,20 @@ impl WriteTx<'_> {
         )
     }
 
+    /// Checks the generated Markdown under the writer lock so a retried edit
+    /// can finish publishing a record without changing its edit timestamp.
+    pub(crate) fn meeting_markdown_is_current(&self, meeting: &Meeting) -> Result<bool> {
+        let path = self.meeting_dir(&meeting.id)?.join(paths::MEETING_MD);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() => {
+                let expected = render_meeting_md(meeting, &self.people_lookup()?)?;
+                Ok(meta.len() == expected.len() as u64
+                    && fs::read(&path).is_ok_and(|found| found == expected.as_bytes()))
+            }
+            _ => Ok(false),
+        }
+    }
+
     /// Collects conflicting template files into `kept` (or reports them in
     /// Activity when `kept` is `None`) and leaves their bytes in place.
     pub fn save_meeting_keeping_templates(

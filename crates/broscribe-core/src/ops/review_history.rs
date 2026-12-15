@@ -344,6 +344,7 @@ fn saved_tags(meeting: &Meeting) -> Tags {
 struct MeetingState {
     title: Title,
     tags: Tags,
+    notes_body: Option<String>,
     actions: Option<(DateTime<FixedOffset>, Vec<schema::Action>)>,
     namespace: String,
     speaker_forget_revisions: BTreeMap<SpeakerId, String>,
@@ -362,6 +363,7 @@ impl MeetingState {
         Self {
             title: saved_title(meeting),
             tags: saved_tags(meeting),
+            notes_body: meeting.notes_body.clone(),
             actions: meeting
                 .enrichment
                 .as_ref()
@@ -384,6 +386,7 @@ impl MeetingState {
 struct MeetingChange {
     title: Option<Change<Title>>,
     tags: Option<Change<Tags>>,
+    notes_body: Option<Change<Option<String>>>,
     actions: Vec<Change<schema::Action>>,
     actions_revision: Option<DateTime<FixedOffset>>,
     namespace: String,
@@ -514,6 +517,7 @@ impl MeetingChange {
         let change = Self {
             title: Change::between(before.title, after.title),
             tags: Change::between(before.tags, after.tags),
+            notes_body: Change::between(before.notes_body, after.notes_body),
             actions,
             actions_revision,
             namespace: before.namespace,
@@ -540,22 +544,17 @@ impl MeetingChange {
             live: Change::between(before.live, after.live),
             generated: Change::between(before.generated, after.generated),
         };
-        (change.title.is_some()
-            || change.tags.is_some()
-            || !change.actions.is_empty()
-            || !change.speakers.is_empty()
-            || !change.speakers_added.is_empty()
-            || !change.speakers_removed.is_empty()
-            || !change.speaker_clean_speech.is_empty()
-            || !change.speaker_centroids.is_empty()
-            || change.groups.is_some()
-            || change.separated.is_some()
-            || change.participants.is_some()
-            || !change.segments.is_empty()
-            || change.lines.is_some()
-            || change.live.is_some()
-            || change.generated.is_some())
-        .then_some(change)
+        (change.notes_body.is_some() || change.has_non_notes_changes()).then_some(change)
+    }
+
+    fn has_non_notes_changes(&self) -> bool {
+        self.affects_identity()
+            || self.title.is_some()
+            || self.tags.is_some()
+            || !self.actions.is_empty()
+            || !self.speaker_centroids.is_empty()
+            || !self.segments.is_empty()
+            || self.generated.is_some()
     }
 
     fn previous_spelling(
@@ -642,7 +641,7 @@ impl MeetingChange {
         retry: bool,
         speech_before: Option<&Meeting>,
     ) -> Result<()> {
-        if self.namespace != meeting.speaker_namespace {
+        if self.namespace != meeting.speaker_namespace && self.has_non_notes_changes() {
             return Err(changed());
         }
         if let Some(change) = &self.title {
@@ -655,6 +654,7 @@ impl MeetingChange {
             change.replace(&mut tags, redo, retry)?;
             (meeting.tags, meeting.tags_removed) = tags;
         }
+        replace(&self.notes_body, &mut meeting.notes_body, redo, retry)?;
         if let Some(revision) = self.actions_revision {
             let e = meeting
                 .enrichment

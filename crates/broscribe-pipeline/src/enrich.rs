@@ -2721,6 +2721,45 @@ mod tests {
     }
 
     #[test]
+    fn saved_notes_never_reach_the_provider_or_make_a_summary_stale() {
+        const TOKEN: &str = "LOCAL-ONLY-SAVED-NOTES-TOKEN";
+        let fx = Fixture::new();
+        let id = add_meeting(&fx);
+        ops::with_index(&fx.lib, |tx, index| {
+            ops::set_meeting_notes(tx, index, &id, Some(&format!("{TOKEN} one")), None)
+        })
+        .unwrap();
+        let before = fx.lib.load_meeting(&id).unwrap();
+        let (lines, _) = transcript_lines(&before);
+        assert!(lines.iter().all(|l| !l.text.contains(TOKEN)));
+
+        let llm = FakeLlm::new("fake");
+        llm.push_reply(reply(
+            "{{S2}} writes the release notes",
+            "S2",
+            &["planning"],
+        ));
+        enrich(&fx.env(), &[&llm], &id).unwrap();
+        assert!(!llm.prompts().is_empty());
+        assert!(llm.prompts().iter().all(|p| !p.contains(TOKEN)));
+
+        // Editing or clearing them later leaves the summary current.
+        let revision = broscribe_core::publication::TranscriptRevision::capture(
+            &fx.lib.load_meeting(&id).unwrap(),
+        )
+        .unwrap();
+        for body in [Some(format!("{TOKEN} two")), None] {
+            ops::with_index(&fx.lib, |tx, index| {
+                ops::set_meeting_notes(tx, index, &id, body.as_deref(), None)
+            })
+            .unwrap();
+            let after = fx.lib.load_meeting(&id).unwrap();
+            assert!(!ops::enrichment_is_stale(&after));
+            assert!(revision.matches(&after).unwrap());
+        }
+    }
+
+    #[test]
     fn oversized_notes_share_the_map_budget_without_losing_context() {
         let fx = Fixture::new();
         let id = add_meeting(&fx);

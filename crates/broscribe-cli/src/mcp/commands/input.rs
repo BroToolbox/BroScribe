@@ -1090,9 +1090,13 @@ pub(super) struct NoticeInput {
 pub(super) struct ExportFileInput {
     pub(super) meeting_id: String,
     pub(super) format: ExportFormatArg,
-    /// Sections; omit for all.
+    /// Sections; omit for all except Saved Notes.
     #[serde(default)]
     pub(super) include: Vec<String>,
+    /// Opt into Saved Notes with the notes section.
+    pub(super) include_saved_notes: Option<bool>,
+    /// Include timed notes and bookmarks (default true).
+    pub(super) include_timed_notes: Option<bool>,
     #[serde(default)]
     pub(super) no_timestamps: bool,
     /// New path outside library/data dir.

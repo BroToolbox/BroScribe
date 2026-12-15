@@ -1,4 +1,4 @@
-//! `export <meeting> [--include …] [--format md|txt|json] [--no-timestamps]
+//! `export <meeting> [--include …] [--format md|txt|json|srt] [--no-timestamps]
 //! [--out <file>|-]` (design §11): the transcript and generated content of
 //! one meeting as one document, names filled in and stale sections marked.
 //! Without `--out` (or with `-`) the document goes to stdout; a file is
@@ -14,13 +14,14 @@ use serde_json::json;
 use super::meeting_id;
 use crate::Ctx;
 use crate::cli::{ExportArgs, ExportFormatArg};
-use crate::query::export_doc;
+use crate::query::export_doc_with_notes_options;
 
 fn export_format(f: ExportFormatArg) -> ExportFormat {
     match f {
         ExportFormatArg::Md => ExportFormat::Markdown,
         ExportFormatArg::Txt => ExportFormat::Text,
         ExportFormatArg::Json => ExportFormat::Json,
+        ExportFormatArg::Srt => ExportFormat::Srt,
     }
 }
 
@@ -85,7 +86,15 @@ pub(super) fn run(ctx: &mut Ctx<'_>, a: ExportArgs) -> Result<()> {
     } else {
         None
     };
-    let doc = export_doc(&lib, &id, &a.include, format, !a.no_timestamps)?;
+    let doc = export_doc_with_notes_options(
+        &lib,
+        &id,
+        &a.include,
+        format,
+        !a.no_timestamps,
+        a.include_saved_notes,
+        a.include_timed_notes,
+    )?;
     for s in &doc.omitted {
         ctx.note(format!("note: {id} has no {s}; left out"));
     }
