@@ -8379,6 +8379,60 @@ mod follow_up_tests {
     }
 
     #[test]
+    fn undo_completed_renewal_after_clearing_a_conflict_restores_removals() {
+        use broscribe_core::ops;
+        let (fx, id, person) = confirmed_first_with_turns(&[1, 2, 1]);
+        let speaker = SpeakerId::new(1).unwrap();
+        let model = &fx.config.profile.speaker_embedding;
+        let drain = || super::tests::run(&fx, &fx._tmp.path().join("cache"));
+        let prints = || fx.lib.load_voiceprints(&person).unwrap();
+        let removed = prints().embeddings;
+        assert_eq!(removed.len(), 2);
+        for sample in &removed {
+            fx.lib
+                .write(|tx| ops::remove_voice_sample(tx, &person, &sample.id))
+                .unwrap();
+        }
+        let correct = |name| {
+            ops::with_index(&fx.lib, |tx, idx| {
+                let line = ops::segment_fingerprint(&tx.load_meeting(&id)?.segments[2]);
+                ops::set_utterance_people(tx, idx, &id, &[line], name, model)
+            })
+            .unwrap();
+        };
+        correct(Some("Synthetic Bo"));
+        let mut renewal = confirm_in_session(&fx, &id, speaker, &person);
+        drain();
+        let learned = prints().embeddings;
+        assert_eq!(learned.len(), 1);
+        assert_eq!((learned[0].source.start, learned[0].source.end), (0., 3.));
+
+        // Clearing the correction invalidates extraction, but the first
+        // turn has already been renewed by this decision.
+        correct(None);
+        renewal.replay(&fx.lib, false).unwrap();
+        let undone = prints();
+        ops::with_index(&fx.lib, |tx, idx| {
+            let spec = ops::plan_line_merge(&tx.load_meeting(&id)?, &[0], ops::MergeKeep::First)?;
+            ops::merge_transcript_lines(tx, idx, &id, &spec, model, &fx.config.live)
+        })
+        .unwrap();
+        drain();
+        let merged = prints();
+        let ranges: Vec<_> = merged
+            .embeddings
+            .iter()
+            .map(|p| (p.source.start, p.source.end))
+            .collect();
+        assert_eq!(ranges, [(3., 6.)]);
+        assert!(undone.embeddings.is_empty());
+        for sample in &removed {
+            assert!(undone.explicitly_removed(sample));
+            assert!(merged.explicitly_removed(sample));
+        }
+    }
+
+    #[test]
     fn correction_only_merge_cannot_expand_a_pending_confirmation() {
         check_pending_confirmation_scope(false);
     }

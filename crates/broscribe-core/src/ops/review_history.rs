@@ -1134,10 +1134,13 @@ impl ProfileChange {
             let Some(stamps) = input["removal_stamps"].as_array() else {
                 continue;
             };
+            // Only a still-valid earlier request can keep the renewal.
+            // Undo must account for samples this edit already renewed even
+            // when a later line correction would prevent a new extraction.
             if request.revision.meeting() != &meeting.id
                 || input["speaker_id"].as_str() != speaker.as_deref()
                 || input["person_id"] != current.person_id.as_str()
-                || !request.is_current(meeting)?
+                || (earlier && !request.is_current(meeting)?)
             {
                 continue;
             }
