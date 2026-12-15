@@ -7728,14 +7728,25 @@ mod follow_up_tests {
 
     #[test]
     fn redo_after_an_independent_renewal_and_removal() {
-        let (fx, id, person) = two_sample_speaker(false);
+        check_redo_after_removal(false);
+    }
+
+    #[test]
+    fn redo_after_removal_and_model_switch_keeps_the_old_fallback_out() {
+        check_redo_after_removal(true);
+    }
+
+    fn check_redo_after_removal(switch_model: bool) {
+        let (mut fx, id, person) = two_sample_speaker(false);
         let speaker = SpeakerId::new(1).unwrap();
-        let drain = || work_queue(&fx.env(), &SixSecondModel, &options(&fx), &mut |_| {}).unwrap();
+        let drain = |fx: &Fixture| {
+            work_queue(&fx.env(), &SixSecondModel, &options(fx), &mut |_| {}).unwrap()
+        };
         let prints = || fx.lib.load_voiceprints(&person).unwrap();
         let mut original = confirm_in_session(&fx, &id, speaker, &person);
         original.replay(&fx.lib, false).unwrap();
         let mut other = confirm_in_session(&fx, &id, speaker, &person);
-        drain();
+        drain(&fx);
         let learned = prints();
         assert_eq!(learned.embeddings.len(), 2);
         for turn in learned.embeddings {
@@ -7747,9 +7758,26 @@ mod follow_up_tests {
         let removed = prints();
         assert!(removed.embeddings.is_empty());
         assert_eq!(removed.removed_confirmations.len(), 2);
+        if switch_model {
+            let model = "wespeaker-resnet34-lm";
+            fx.config.profile.speaker_embedding = model.into();
+            let next = broscribe_models::fakes::ToneEmbedder::new(model, 8);
+            crate::reembed::reembed(&fx.lib, &fx.chain, &next).unwrap();
+            let meeting = fx.lib.load_meeting(&id).unwrap();
+            assert_eq!(
+                meeting
+                    .speaker(speaker)
+                    .unwrap()
+                    .centroid
+                    .as_ref()
+                    .unwrap()
+                    .model,
+                model
+            );
+        }
         original.replay(&fx.lib, true).unwrap();
         assert_eq!(prints(), removed);
-        drain();
+        drain(&fx);
         assert_eq!(prints(), removed);
     }
 

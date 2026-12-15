@@ -909,6 +909,7 @@ struct ProfileChange {
     prints: BTreeMap<String, Change<Option<Voiceprint>>>,
     print_order: Change<Vec<String>>,
     known_prints: BTreeMap<String, Voiceprint>,
+    fallbacks: BTreeMap<(MeetingId, SpeakerId), String>,
     known_removals: BTreeMap<String, schema::ConfirmationRemoval>,
     removed_readers: BTreeMap<String, ReaderOwner>,
     removed_confirmations: BTreeMap<String, Change<Option<String>>>,
@@ -998,6 +999,7 @@ impl ProfileChange {
             prints,
             print_order,
             known_prints,
+            fallbacks: BTreeMap::new(),
             known_removals: after.prints.removed_confirmations,
             removed_readers: BTreeMap::new(),
             removed_confirmations,
@@ -1130,41 +1132,65 @@ impl ProfileChange {
         Ok(kept)
     }
 
+    // A model switch replaces the meeting centroid without changing the
+    // speaker namespace. Identify the temporary sample while capturing the
+    // edit, including an unchanged fallback from a previous confirmation.
+    fn capture_fallbacks(
+        &mut self,
+        meetings: &BTreeMap<MeetingId, Meeting>,
+        person: &PersonId,
+    ) -> Result<()> {
+        let before = self.prints.values().filter_map(|d| d.before.as_ref());
+        let speakers = self
+            .known_prints
+            .values()
+            .chain(before)
+            .filter(|p| p.source.kind == VoiceprintKind::Confirmation && p.source.line.is_none())
+            .filter_map(|p| Some((p.source.meeting_id.as_ref()?, p.source.speaker_id?)))
+            .collect::<BTreeSet<_>>();
+        for (mid, speaker) in speakers {
+            let Some(meeting) = meetings.get(mid) else {
+                continue;
+            };
+            let Some(fallback) = confirmation_centroid(meeting, speaker, person)? else {
+                continue;
+            };
+            let before = self
+                .prints
+                .get(&fallback.id)
+                .and_then(|d| d.before.as_ref());
+            let after = self.known_prints.get(&fallback.id);
+            if before
+                .into_iter()
+                .chain(after)
+                .any(|p| p.source == fallback.source && p.vector_b64 == fallback.vector_b64)
+            {
+                self.fallbacks.insert((mid.clone(), speaker), fallback.id);
+            }
+        }
+        Ok(())
+    }
+
     // Opaque removal keys cannot tell us whether an independently removed
     // turn contributed to a combined fallback. After a later removal leave
     // the fallback out of replay and let the worker check each turn instead.
-    fn retire_stale_fallbacks(
-        &mut self,
-        current: &Voiceprints,
-        meetings: &BTreeMap<MeetingId, Meeting>,
-        redo: bool,
-    ) -> Result<()> {
-        if !current.removed_confirmations.iter().any(|(key, removal)| {
+    fn retire_stale_fallbacks(&mut self, current: &Voiceprints, redo: bool) {
+        if current.removed_confirmations.iter().any(|(key, removal)| {
             !self.removed_confirmations.contains_key(key)
                 && self.known_removals.get(key) != Some(removal)
         }) {
-            return Ok(());
+            let retired = self
+                .fallbacks
+                .values()
+                .filter(|id| {
+                    self.prints
+                        .get(*id)
+                        .is_some_and(|delta| matches!(delta.sides(redo), (None, Some(_))))
+                })
+                .cloned()
+                .collect();
+            self.retire_samples(retired);
         }
-        let mut retired = BTreeSet::new();
-        for (id, delta) in &self.prints {
-            if let (None, Some(sample)) = delta.sides(redo)
-                && sample.source.kind == VoiceprintKind::Confirmation
-                && let Some(speaker) = sample.source.speaker_id
-                && let Some(meeting) = sample
-                    .source
-                    .meeting_id
-                    .as_ref()
-                    .and_then(|id| meetings.get(id))
-                && let Some(fallback) = confirmation_centroid(meeting, speaker, &current.person_id)?
-                && fallback.id == *id
-                && fallback.source == sample.source
-                && fallback.vector_b64 == sample.vector_b64
-            {
-                retired.insert(id.clone());
-            }
-        }
-        self.retire_samples(retired);
-        Ok(())
     }
 
     // A missing centroid alone could also mean eviction. Only reverse a
@@ -1790,11 +1816,14 @@ impl ReviewCapture {
             }
         }
         for (id, before) in self.people {
-            let change = ProfileChange::between(
+            let mut change = ProfileChange::between(
                 before,
                 ProfileState::load_capture(lib, &id)?,
                 self.merge.is_some(),
             );
+            if self.merge.is_none() {
+                change.capture_fallbacks(&self.meetings, &id)?;
+            }
             affected.insert(id.clone());
             people.insert(id, change);
         }
@@ -2390,11 +2419,9 @@ impl ReviewEdit {
                         // The worker can replace a temporary centroid with
                         // separate turn samples. Replay the completed result.
                         if !check_evicted
-                            && let Some(centroid) = confirmation_centroid(meeting, sp_id, person)?
-                            && !current_ids.contains(&centroid.id)
-                            && let Some(saved) = profile.known_prints.get(&centroid.id)
-                            && saved.source == centroid.source
-                            && saved.vector_b64 == centroid.vector_b64
+                            && let Some(id) = profile.fallbacks.get(&(meeting.id.clone(), sp_id))
+                            && !current_ids.contains(id)
+                            && let Some(saved) = profile.known_prints.get(id)
                         {
                             // A repeat may have kept the first confirmation's
                             // fallback unchanged. Only restore it if it was
@@ -2404,14 +2431,14 @@ impl ReviewEdit {
                             {
                                 profile
                                     .prints
-                                    .entry(centroid.id)
+                                    .entry(id.clone())
                                     .and_modify(|change| change.after = None)
                                     .or_insert_with(|| Change {
                                         before: Some(saved.clone()),
                                         after: None,
                                     });
                             } else {
-                                profile.prints.remove(&centroid.id);
+                                profile.prints.remove(id);
                             }
                         }
                         let mut added_replacement_sample = false;
@@ -2674,7 +2701,7 @@ impl ReviewEdit {
                 }
             }
             if !self.retrying && self.merge.is_none() {
-                change.retire_stale_fallbacks(&profile.prints, &meetings, redo)?;
+                change.retire_stale_fallbacks(&profile.prints, redo);
             }
             // Undo cannot move a name back to the source while leaving
             // independently learned speech on the surviving profile.
