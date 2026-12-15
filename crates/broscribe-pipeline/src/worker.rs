@@ -8402,7 +8402,7 @@ mod follow_up_tests {
             ops::set_utterance_people(tx, idx, &id, &[line], Some("Synthetic Bo"), model)
         })
         .unwrap();
-        let _restricted = confirm_in_session(&fx, &id, speaker, &person);
+        let mut restricted = confirm_in_session(&fx, &id, speaker, &person);
         drain();
         let allowed = samples();
         assert_eq!(allowed.len(), 1);
@@ -8438,6 +8438,30 @@ mod follow_up_tests {
         );
         fresh.replay(&fx.lib, false).unwrap();
         check();
+        merge.replay(&fx.lib, false).unwrap();
+        check();
+        // Merge Undo rebuilt the centroid from the authorized turn. Undo
+        // of the name itself must also withdraw that derived evidence.
+        let has_centroid = || {
+            fx.lib
+                .load_meeting(&id)
+                .unwrap()
+                .speaker(speaker)
+                .unwrap()
+                .centroid
+                .is_some()
+        };
+        assert!(has_centroid());
+        for redo in [false, true, false] {
+            restricted.replay(&fx.lib, redo).unwrap();
+            if redo {
+                check();
+            } else {
+                assert!(samples().is_empty() && !has_centroid());
+                drain();
+                assert!(samples().is_empty() && !has_centroid());
+            }
+        }
     }
 
     fn check_pending_confirmation_scope(forget: bool) {

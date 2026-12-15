@@ -1585,6 +1585,15 @@ pub fn name_speaker(
         .as_ref()
         .is_some_and(|r| r.state == RecordingState::Available)
         && transcript_edits::has_eligible_turn(&meeting, speaker_id);
+    // A later transcript edit can build a centroid under this permission
+    // even though naming itself leaves the speaker's centroid untouched.
+    if speaker.centroid.is_none()
+        && let Some(edit) = &mut tx.review_edit
+        && speaker_voice_is_forgotten(&lib, &meeting, speaker, embedder_model)?
+    {
+        edit.forgotten_before_naming
+            .insert((meeting.id.clone(), speaker_id));
+    }
     let renewed = speaker.assignment == Assignment::Confirmed
         && speaker.named_person() == Some(&pid)
         && ((tx.review_edit.is_some() && can_sample && speaker.live_promotion.is_none())

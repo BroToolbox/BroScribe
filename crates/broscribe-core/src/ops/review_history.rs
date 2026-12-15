@@ -1647,6 +1647,7 @@ impl MergeFiles {
 pub(crate) struct ReviewCapture {
     pub(crate) manual_confirmations: Vec<queue::ConfirmationRequest>,
     pub(super) fallbacks: BTreeMap<(MeetingId, SpeakerId), String>,
+    pub(super) forgotten_before_naming: BTreeSet<(MeetingId, SpeakerId)>,
     pub(super) line_merge: bool,
     pub(super) refresh_centroids: BTreeSet<SpeakerId>,
     pub(super) refresh_confirmations:
@@ -1969,6 +1970,7 @@ impl ReviewCapture {
             .collect::<Result<_>>()?;
         Ok(Some(ReviewEdit {
             fallbacks: self.fallbacks,
+            forgotten_before_naming: self.forgotten_before_naming,
             manual_confirmations: Change {
                 before: pending_names,
                 after: self.manual_confirmations,
@@ -2038,6 +2040,7 @@ fn preserve_accepted_profiles(
 #[derive(Clone)]
 pub struct ReviewEdit {
     fallbacks: BTreeMap<(MeetingId, SpeakerId), String>,
+    forgotten_before_naming: BTreeSet<(MeetingId, SpeakerId)>,
     manual_confirmations: Change<Vec<queue::ConfirmationRequest>>,
     meetings: BTreeMap<MeetingId, MeetingChange>,
     people: BTreeMap<PersonId, ProfileChange>,
@@ -2308,6 +2311,13 @@ impl ReviewEdit {
                     .split_or_merge(self.line_merge)
                     .then(|| &originals[id]),
             )?;
+            if !redo {
+                for (mid, speaker) in &self.forgotten_before_naming {
+                    if mid == id {
+                        meeting.speaker_mut(*speaker).ok_or_else(changed)?.centroid = None;
+                    }
+                }
+            }
             check_overlay(&meeting, None).map_err(|_| changed())?;
             meetings.insert(id.clone(), meeting);
         }
