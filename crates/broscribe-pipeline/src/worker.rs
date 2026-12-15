@@ -1704,6 +1704,7 @@ struct ConfirmationPublication {
     removal_stamps: HashSet<String>,
     forget_fence: Option<String>,
     naming_revision: Option<String>,
+    naming_conflicts: Option<std::collections::BTreeSet<usize>>,
     merge_voice_fence: Option<MergeVoiceFence>,
 }
 
@@ -1779,6 +1780,7 @@ impl ConfirmationPublication {
             meeting,
             speaker,
             self.naming_revision.as_deref(),
+            self.naming_conflicts.as_ref(),
         )? {
             return Ok(false);
         }
@@ -1874,6 +1876,21 @@ fn speaker_confirmation_snapshot(
     })
 }
 
+// A merge may invalidate the request during extraction. Check ownership
+// before publishing, then finish and release even if publication skipped
+// the samples. No confirmation uses its job folder after this write.
+fn finish_confirmation<T>(
+    lib: &Library,
+    lease: &LeaseHandle,
+    publish: impl FnOnce(&mut broscribe_core::WriteTx<'_>) -> Result<T>,
+) -> Result<T> {
+    lib.write(|tx| {
+        lease.read_in(tx)?;
+        let result = publish(tx)?;
+        lease.update_in(tx, Some(Next::DoneAndRelease), |_| Ok(result))
+    })
+}
+
 fn confirm_job(
     env: &Env<'_>,
     provider: &dyn ModelProvider,
@@ -1933,7 +1950,7 @@ fn confirm_job(
     ));
     // The active model may have changed while the samples were embedded:
     // revalidate against the configuration as it is now, under the lock.
-    lease.commit(env.lib, JobState::Done, |tx, _| {
+    finish_confirmation(env.lib, lease, |tx| {
         let active = broscribe_core::config::Config::load_effective(data_dir)?
             .0
             .profile
@@ -2039,7 +2056,7 @@ fn confirm_lines_job(
     lines.sort_by(|(a, _), (b, _)| (b.end - b.start).total_cmp(&(a.end - a.start)));
     lines.truncate(crate::analyze::MAX_CLEAN_TURNS);
     let Some(audio) = decode_confirmation_track(env.lib, env.decoders, &meeting, &source)? else {
-        lease.commit(env.lib, JobState::Done, |_, _| Ok(()))?;
+        finish_confirmation(env.lib, lease, |_| Ok(()))?;
         return Ok(("recording unavailable for line confirmation".into(), None));
     };
     emit(&WorkerEvent::job(
@@ -2057,7 +2074,7 @@ fn confirm_lines_job(
                 .map(|sample| (line, sample)),
         );
     }
-    lease.commit(env.lib, JobState::Done, |tx, _| {
+    finish_confirmation(env.lib, lease, |tx| {
         commit_line_confirmation(tx, data_dir, &inp, &source, &samples, publication)
     })
 }
@@ -2133,7 +2150,7 @@ fn confirm_centroids_job(
         .lib
         .write(|tx| centroids_meeting(tx.library(), data_dir, &inp))?;
     let Some(snapshot) = snapshot else {
-        lease.commit(env.lib, JobState::Done, |_, _| Ok(()))?;
+        finish_confirmation(env.lib, lease, |_| Ok(()))?;
         return Ok((
             "skipped: speaker centroid refresh is no longer current".into(),
             None,
@@ -2165,7 +2182,7 @@ fn confirm_centroids_job(
         }
     }
     if targets.is_empty() {
-        return lease.commit(env.lib, JobState::Done, |tx, _| {
+        return finish_confirmation(env.lib, lease, |tx| {
             commit_speaker_centroids(tx, data_dir, &job.id, &inp, &snapshot, &[], publication)
         });
     }
@@ -2188,7 +2205,7 @@ fn confirm_centroids_job(
         }
     }
     if decoded.is_empty() {
-        lease.commit(env.lib, JobState::Done, |_, _| Ok(()))?;
+        finish_confirmation(env.lib, lease, |_| Ok(()))?;
         return Ok(("recording unavailable for centroid refresh".into(), None));
     }
     emit(&WorkerEvent::job(
@@ -2222,7 +2239,7 @@ fn confirm_centroids_job(
         Some(0.9),
         Some("saving updated speaker centroids".into()),
     ));
-    lease.commit(env.lib, JobState::Done, |tx, _| {
+    finish_confirmation(env.lib, lease, |tx| {
         commit_speaker_centroids(
             tx,
             data_dir,
@@ -8253,6 +8270,68 @@ mod follow_up_tests {
     }
 
     #[test]
+    fn correcting_one_line_preserves_pending_learning_after_sample_removal() {
+        check_narrowed_renewal(false);
+    }
+
+    #[test]
+    fn correcting_one_line_preserves_pending_learning_after_forget() {
+        check_narrowed_renewal(true);
+    }
+
+    fn check_narrowed_renewal(forget: bool) {
+        use broscribe_core::ops;
+        let (fx, id, person) = two_sample_speaker(false);
+        let model = &fx.config.profile.speaker_embedding;
+        let speaker = SpeakerId::new(1).unwrap();
+        let drain = || super::tests::run(&fx, &fx._tmp.path().join("cache"));
+        let _name = confirm_in_session(&fx, &id, speaker, &person);
+        drain();
+        let prints = || fx.lib.load_voiceprints(&person).unwrap();
+        let original = prints();
+        assert_eq!(original.embeddings.len(), 2);
+        if forget {
+            ops::with_index(&fx.lib, |tx, idx| {
+                ops::forget_voice(tx, idx, person.as_str())
+            })
+            .unwrap();
+        } else {
+            for sample in &original.embeddings {
+                fx.lib
+                    .write(|tx| ops::remove_voice_sample(tx, &person, &sample.id))
+                    .unwrap();
+            }
+        }
+        let _renewal = confirm_in_session(&fx, &id, speaker, &person);
+        let mut correction = ops::with_index(&fx.lib, |tx, idx| {
+            let line = ops::segment_fingerprint(&tx.load_meeting(&id)?.segments[2]);
+            ops::record_review_edit(tx, idx, model, |tx, idx| {
+                ops::set_utterance_people(tx, idx, &id, &[line], Some("Synthetic Bo"), model)
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap();
+        drain();
+        let narrowed = prints();
+        for sample in &original.embeddings {
+            let corrected = sample.source.start > 0.;
+            assert_eq!(narrowed.explicitly_removed(sample), !forget && corrected);
+            assert_eq!(
+                narrowed.embeddings.iter().any(|e| e.id == sample.id),
+                !corrected
+            );
+        }
+        correction.replay(&fx.lib, false).unwrap();
+        drain();
+        let restored = prints();
+        for sample in &original.embeddings {
+            assert!(restored.embeddings.iter().any(|e| e.id == sample.id));
+            assert!(!restored.explicitly_removed(sample));
+        }
+    }
+
+    #[test]
     fn correction_only_merge_cannot_expand_a_pending_confirmation() {
         use broscribe_core::ops;
         let (fx, id, person) = two_sample_speaker(true);
@@ -8285,17 +8364,90 @@ mod follow_up_tests {
         assert!(prints().embeddings.iter().any(|e| e.id == original.id));
     }
 
+    #[derive(Clone, Copy, PartialEq)]
+    enum MergeTiming {
+        BeforeClaim,
+        AfterClaim,
+        DuringExtraction,
+    }
+
+    fn undo_displaced_confirmation(
+        fx: &Fixture,
+        timing: MergeTiming,
+        removed: &Voiceprint,
+        person: &PersonId,
+        merge: impl Fn() -> broscribe_core::ops::ReviewEdit,
+    ) -> broscribe_core::ops::ReviewEdit {
+        let still_removed = || {
+            fx.lib
+                .load_voiceprints(person)
+                .unwrap()
+                .explicitly_removed(removed)
+        };
+        if timing == MergeTiming::BeforeClaim {
+            let mut edit = merge();
+            super::tests::run(fx, &fx._tmp.path().join("cache"));
+            assert!(still_removed());
+            edit.replay(&fx.lib, false).unwrap();
+            return edit;
+        }
+
+        let queue = Queue::open(fx.lib.root()).unwrap();
+        let job = queue
+            .list(CONFIRM_KIND)
+            .unwrap()
+            .into_iter()
+            .find(|j| j.state == JobState::Queued && j.input["removal_stamps"].is_array())
+            .unwrap();
+        let lease = queue.claim(&fx.lib, &job.id, &fx.probe).unwrap().unwrap();
+        let mut edit = (timing == MergeTiming::AfterClaim).then(&merge);
+        confirm_job(
+            &fx.env(),
+            &FakeModelProvider::default(),
+            &lease,
+            lease.claimed_job(),
+            fx._tmp.path(),
+            &mut |event| {
+                // Extraction has selected its source and released the library lock.
+                if event.event == WorkerEventKind::Progress && edit.is_none() {
+                    edit = Some(merge());
+                }
+            },
+        )
+        .unwrap();
+        let mut edit = edit.expect("worker did not begin extraction");
+        assert!(still_removed());
+        assert_eq!(queue.get(&job.id).unwrap().state, JobState::Done);
+        // Undo before leased_job drops its old handle. The next worker
+        // must be able to claim the renewed request immediately.
+        edit.replay(&fx.lib, false).unwrap();
+        let restarted = queue.get(&job.id).unwrap();
+        assert_eq!(restarted.state, JobState::Queued);
+        assert!(runnable(&queue, &restarted, &fx.probe));
+        let next = queue.claim(&fx.lib, &job.id, &fx.probe).unwrap().unwrap();
+        lease.release(&fx.lib).unwrap();
+        // The old handle must leave its successor's lease alone.
+        fx.lib.write(|tx| next.read_in(tx)).unwrap();
+        next.release(&fx.lib).unwrap();
+        edit
+    }
+
     #[test]
     fn undo_merge_resumes_a_displaced_explicit_speaker_renewal() {
-        check_displaced_speaker_renewal(false);
+        check_displaced_speaker_renewal(MergeTiming::BeforeClaim);
     }
 
     #[test]
     fn undo_merge_while_a_stale_speaker_job_is_held() {
-        check_displaced_speaker_renewal(true);
+        check_displaced_speaker_renewal(MergeTiming::AfterClaim);
     }
 
-    fn check_displaced_speaker_renewal(held: bool) {
+    #[test]
+    fn undo_merge_after_speaker_extraction() {
+        check_displaced_speaker_renewal(MergeTiming::DuringExtraction);
+    }
+
+    fn check_displaced_speaker_renewal(timing: MergeTiming) {
         use broscribe_core::ops;
         for keep in [ops::MergeKeep::First, ops::MergeKeep::Second] {
             let keeping_first = matches!(keep, ops::MergeKeep::First);
@@ -8315,46 +8467,17 @@ mod follow_up_tests {
                 .write(|tx| ops::remove_voice_sample(tx, &person, &first.id))
                 .unwrap();
             let _renewal = confirm_in_session(&fx, &id, speaker, &person);
-            let mut edit = ops::with_index(&fx.lib, |tx, idx| {
-                let spec = ops::plan_line_merge(&tx.load_meeting(&id)?, &[0], keep)?;
-                ops::record_review_edit(tx, idx, model, |tx, idx| {
-                    ops::merge_transcript_lines(tx, idx, &id, &spec, model, &fx.config.live)
+            let mut edit = undo_displaced_confirmation(&fx, timing, &first, &person, || {
+                ops::with_index(&fx.lib, |tx, idx| {
+                    let spec = ops::plan_line_merge(&tx.load_meeting(&id)?, &[0], keep)?;
+                    ops::record_review_edit(tx, idx, model, |tx, idx| {
+                        ops::merge_transcript_lines(tx, idx, &id, &spec, model, &fx.config.live)
+                    })
                 })
-            })
-            .unwrap()
-            .1
-            .unwrap();
-            if held {
-                // Undo as soon as the worker has decided to skip the merged
-                // speech, before the worker drops its original handle.
-                let queue = Queue::open(fx.lib.root()).unwrap();
-                let job = queue
-                    .list(CONFIRM_KIND)
-                    .unwrap()
-                    .into_iter()
-                    .find(|j| j.input["naming_revision"].is_string())
-                    .unwrap();
-                let lease = queue.claim(&fx.lib, &job.id, &fx.probe).unwrap().unwrap();
-                let snapshot = speaker_confirmation_snapshot(
-                    &fx.lib,
-                    &lease,
-                    &ConfirmInput::from_json(&job).unwrap(),
-                    model,
-                    &input(&job).unwrap(),
-                )
-                .unwrap();
-                assert!(snapshot.is_break());
-                let skipped = queue.get(&job.id).unwrap();
-                assert_eq!(skipped.state, JobState::Done);
-                assert!(skipped.lease.is_none());
-                edit.replay(&fx.lib, false).unwrap();
-                assert_eq!(queue.get(&job.id).unwrap().state, JobState::Queued);
-                lease.release(&fx.lib).unwrap();
-            } else {
-                drain();
-                assert!(prints().explicitly_removed(&first));
-                edit.replay(&fx.lib, false).unwrap();
-            }
+                .unwrap()
+                .1
+                .unwrap()
+            });
             drain();
             let restored = prints();
             assert!(!restored.explicitly_removed(&first));
@@ -9072,6 +9195,15 @@ mod follow_up_tests {
 
     #[test]
     fn queued_line_confirmation_cannot_reverse_a_later_removal() {
+        check_displaced_line_renewal(MergeTiming::BeforeClaim);
+    }
+
+    #[test]
+    fn undo_merge_after_line_extraction() {
+        check_displaced_line_renewal(MergeTiming::DuringExtraction);
+    }
+
+    fn check_displaced_line_renewal(timing: MergeTiming) {
         use broscribe_core::ops;
         let (fx, id, _) = three_turns_with_confirmed_first();
         let model = &fx.config.profile.speaker_embedding;
@@ -9100,25 +9232,18 @@ mod follow_up_tests {
         assert!(removed.embeddings.is_empty());
 
         confirm();
-        // Displace the explicit renewal before extraction. Once the original
-        // job is stale, only Undo's captured request can renew the removal.
-        let mut edit = ops::with_index(&fx.lib, |tx, idx| {
-            let spec = ops::plan_line_merge(&tx.load_meeting(&id)?, &[1], ops::MergeKeep::Second)?;
-            ops::record_review_edit(tx, idx, model, |tx, idx| {
-                ops::merge_transcript_lines(tx, idx, &id, &spec, model, &fx.config.live)
+        let mut edit = undo_displaced_confirmation(&fx, timing, &sample, &person, || {
+            ops::with_index(&fx.lib, |tx, idx| {
+                let spec =
+                    ops::plan_line_merge(&tx.load_meeting(&id)?, &[1], ops::MergeKeep::Second)?;
+                ops::record_review_edit(tx, idx, model, |tx, idx| {
+                    ops::merge_transcript_lines(tx, idx, &id, &spec, model, &fx.config.live)
+                })
             })
-        })
-        .unwrap()
-        .1
-        .unwrap();
-        let _ = super::tests::run(&fx, &cache);
-        assert!(
-            fx.lib
-                .load_voiceprints(&person)
-                .unwrap()
-                .explicitly_removed(&sample)
-        );
-        edit.replay(&fx.lib, false).unwrap();
+            .unwrap()
+            .1
+            .unwrap()
+        });
         let _ = super::tests::run(&fx, &cache);
         let renewed = fx.lib.load_voiceprints(&person).unwrap();
         assert!(!renewed.explicitly_removed(&sample));

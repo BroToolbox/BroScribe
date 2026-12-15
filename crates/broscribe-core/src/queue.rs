@@ -1040,7 +1040,9 @@ impl Queue {
             let speaker =
                 crate::SpeakerId::parse(input["speaker_id"].as_str().unwrap_or_default())?;
             let meeting = tx.load_meeting(revision.meeting())?;
-            input["naming_revision"] = naming_revision(&meeting, speaker)?.into();
+            let (grant, conflicts) = naming_scope(&meeting, speaker, None)?;
+            input["naming_revision"] = grant.into();
+            input["naming_conflicts"] = serde_json::json!(conflicts);
             let digest = sha256_hex(input.to_string().as_bytes());
             format!("{key}/explicit/{digest}")
         } else {
@@ -3463,7 +3465,12 @@ impl ConfirmationRequest {
                 s.assignment == crate::schema::Assignment::Confirmed
                     && s.named_person()
                         .is_some_and(|p| self.input["person_id"] == p.as_str())
-            }) && matches_naming_revision(meeting, id, Some(revision))?);
+            }) && matches_naming_revision(
+                meeting,
+                id,
+                Some(revision),
+                naming_conflicts(&self.input)?.as_ref(),
+            )?);
         }
         let Some(value) = self.input.get("merge_voice_fence") else {
             return self.revision.matches(meeting);
@@ -3681,11 +3688,29 @@ pub(crate) fn naming_revision(
     meeting: &crate::schema::Meeting,
     speaker: crate::SpeakerId,
 ) -> Result<String> {
+    Ok(naming_scope(meeting, speaker, None)?.0)
+}
+
+fn naming_conflicts(input: &serde_json::Value) -> Result<Option<BTreeSet<usize>>> {
+    serde_json::from_value(input["naming_conflicts"].clone()).map_err(|error| {
+        Error::InvalidInput(format!("invalid speaker confirmation exclusions: {error}"))
+    })
+}
+
+// Keep the original exclusions in the fingerprint. A new conflict narrows
+// the grant at sampling and commit, without invalidating unrelated turns.
+// Clearing an original conflict changes the fingerprint and requires a new
+// decision. Live and older requests without an exclusion set match exactly.
+fn naming_scope(
+    meeting: &crate::schema::Meeting,
+    speaker: crate::SpeakerId,
+    original: Option<&BTreeSet<usize>>,
+) -> Result<(String, BTreeSet<usize>)> {
     // A later split or merge supplies its own refresh. The explicit request
     // must not renew removals or evict samples for a different set of turns.
     let shown = crate::ops::effective_speaker(meeting, speaker);
-    // Clearing a conflicting line must not expand an earlier grant, even
-    // when the edit leaves every segment on the same speaker.
+    // Positions refer only to this speaker's ordered, fingerprinted turns.
+    let mut conflicts = BTreeSet::new();
     let person = meeting.speaker(shown).and_then(|sp| sp.named_person());
     let turns: Vec<_> = meeting
         .segments
@@ -3695,18 +3720,23 @@ pub(crate) fn naming_revision(
             s.speaker
                 .is_some_and(|id| crate::ops::effective_speaker(meeting, id) == shown)
         })
-        .map(|(s, attribution)| {
+        .enumerate()
+        .map(|(i, (s, attribution))| {
+            let conflict = attribution.line_person().is_some_and(|p| Some(p) != person);
+            if conflict {
+                conflicts.insert(i);
+            }
             (
                 &s.track,
                 s.speaker,
                 s.start.to_bits(),
                 s.end.to_bits(),
                 &s.speech_overlap,
-                attribution.line_person().is_some_and(|p| Some(p) != person),
+                conflict && original.is_none_or(|set| set.contains(&i)),
             )
         })
         .collect();
-    crate::config::ProviderConsent::fingerprint(&(
+    let revision = crate::config::ProviderConsent::fingerprint(&(
         MergeVoiceFence::recording_revision(meeting)?,
         speaker,
         meeting.speaker_forget_revisions.get(&speaker),
@@ -3716,7 +3746,8 @@ pub(crate) fn naming_revision(
             .map(|p| p.at),
         shown,
         turns,
-    ))
+    ))?;
+    Ok((revision, conflicts))
 }
 
 /// A legacy name cannot establish renewed consent after a local forget.
@@ -3724,9 +3755,10 @@ pub fn matches_naming_revision(
     meeting: &crate::schema::Meeting,
     speaker: crate::SpeakerId,
     revision: Option<&str>,
+    conflicts: Option<&BTreeSet<usize>>,
 ) -> Result<bool> {
     match revision {
-        Some(value) => Ok(value == naming_revision(meeting, speaker)?),
+        Some(value) => Ok(value == naming_scope(meeting, speaker, conflicts)?.0),
         None => Ok(!meeting.speaker_forget_revisions.contains_key(&speaker)),
     }
 }
@@ -3787,7 +3819,12 @@ pub(crate) fn pending_reconfirmation(
                 return Ok(false);
             }
             let naming = input["naming_revision"].as_str();
-            if !matches_naming_revision(meeting, speaker, naming)? {
+            if !matches_naming_revision(
+                meeting,
+                speaker,
+                naming,
+                naming_conflicts(input)?.as_ref(),
+            )? {
                 return Ok(false);
             }
             if naming.is_some() {
@@ -3842,7 +3879,9 @@ pub(crate) fn displaced_manual_names(
             && let Some(person) = sp.named_person()
             && let Some(request) = pending_request(lib, before, key, input)
             && request.is_current(before)?
-            && !request.is_current(after)?
+            // Even a narrowing can suppress part of a pending name.
+            // Undo must be able to resume that part after the worker finishes.
+            && (!request.is_current(after)? || naming_revision(before, speaker)? != naming_revision(after, speaker)?)
             && input["forget_fence"] == crate::live_identity::forget_fence(lib, person.as_str())?
             && !pending.contains(&request)
         {
