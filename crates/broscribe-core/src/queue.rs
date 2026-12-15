@@ -1004,8 +1004,8 @@ impl Queue {
                     input["removal_stamps"] = serde_json::json!(
                         prints
                             .removed_confirmations
-                            .into_values()
-                            .map(|r| r.stamp)
+                            .values()
+                            .flat_map(|r| r.stamps(None))
                             .collect::<Vec<_>>()
                     );
                 }

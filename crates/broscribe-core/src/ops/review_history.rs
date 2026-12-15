@@ -782,6 +782,11 @@ impl MeetingChange {
                     .identity_conflict
                     .clone_from(&expected.identity_conflict);
             }
+            // Learning another turn can rescore an unnamed speaker between
+            // Undo and Redo without changing an attribution or suggestion.
+            if identity.assignment == Assignment::None && expected.assignment == Assignment::None {
+                identity.score = expected.score;
+            }
             let identity_ok = identity == expected
                 || (retry && identity == desired)
                 || ((allow_reidentify || restoring_live.is_some())
@@ -1119,7 +1124,8 @@ impl ProfileChange {
                 if removals.is_empty()
                     || !removals
                         .iter()
-                        .all(|(_, r)| stamps.iter().any(|stamp| stamp == &r.stamp))
+                        .flat_map(|(_, r)| r.stamps(Some(sample)))
+                        .all(|stamp| stamps.iter().any(|s| s == stamp))
                 {
                     continue;
                 }
@@ -1355,6 +1361,14 @@ impl ProfileChange {
         }
         let (_, order) = self.print_order.sides(redo);
         for (key, change) in &self.removed_confirmations {
+            if let (Some(before), Some(after)) = (&change.before, &change.after)
+                && let Some(part) = before.renewed_part(after)
+            {
+                if !state.prints.replay_partial_renewal(key, part, redo, retry) {
+                    return Err(changed());
+                }
+                continue;
+            }
             let mut decision = state
                 .prints
                 .removed_confirmations

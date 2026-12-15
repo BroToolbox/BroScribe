@@ -1473,7 +1473,32 @@ pub fn least_used_hue<'a>(people: impl IntoIterator<Item = &'a Person>) -> u8 {
 pub struct ConfirmationRemoval {
     #[serde(flatten)]
     pub(crate) decision: RemovalDecision,
-    pub(crate) stamp: String,
+    stamp: String,
+    // Undo of one partial renewal must invalidate old jobs for just that
+    // speech. Jobs for the untouched intervals still have the base stamp.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    reinstated: BTreeMap<String, RemovedSpeech>,
+}
+
+impl ConfirmationRemoval {
+    pub(crate) fn stamps(&self, sample: Option<&Voiceprint>) -> impl Iterator<Item = &str> {
+        let audio = sample.and_then(Voiceprint::speaker_audio);
+        std::iter::once(self.stamp.as_str()).chain(self.reinstated.iter().filter_map(
+            move |(stamp, speech)| {
+                audio
+                    .as_ref()
+                    .is_none_or(|a| a.overlaps(speech))
+                    .then_some(stamp.as_str())
+            },
+        ))
+    }
+
+    fn exclude(&mut self, audio: &RemovedSpeech) {
+        self.reinstated.retain(|_, speech| {
+            speech.exclude(audio);
+            !speech.ranges_ms.is_empty()
+        });
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1485,6 +1510,15 @@ pub(crate) struct RemovalDecision {
 }
 
 impl RemovalDecision {
+    pub(crate) fn renewed_part(&self, after: &Self) -> Option<Self> {
+        if self.id != after.id {
+            return None;
+        }
+        let mut part = self.clone();
+        part.speech.as_mut()?.exclude(after.speech.as_ref()?);
+        Some(part)
+    }
+
     // Keep the decision ID and stamp for any still-removed speech. History
     // uses this same subtraction when attributing delayed work to an edit.
     pub(crate) fn remaining_after(&self, print: &Voiceprint) -> Option<Self> {
@@ -1506,6 +1540,19 @@ struct RemovedSpeech {
 }
 
 impl RemovedSpeech {
+    fn normalize(&mut self) {
+        self.ranges_ms.sort_unstable();
+        for [start, end] in std::mem::take(&mut self.ranges_ms) {
+            if let Some(last) = self.ranges_ms.last_mut()
+                && start <= last[1]
+            {
+                last[1] = last[1].max(end);
+            } else if start < end {
+                self.ranges_ms.push([start, end]);
+            }
+        }
+    }
+
     fn origin(recording: VoiceprintOrigin<'_>) -> String {
         voiceprint_key(
             "speaker-removal",
@@ -1598,8 +1645,58 @@ impl Voiceprints {
             ConfirmationRemoval {
                 decision,
                 stamp: format!("{:032x}", rand::random::<u128>()),
+                reinstated: BTreeMap::new(),
             },
         );
+    }
+
+    // Sibling confirmations can finish in either order. Replay only the
+    // interval this edit renewed, even if the other intervals are gone.
+    pub(crate) fn replay_partial_renewal(
+        &mut self,
+        key: &str,
+        part: RemovalDecision,
+        redo: bool,
+        retry: bool,
+    ) -> bool {
+        let Some(current) = self.removed_confirmations.get_mut(key) else {
+            if redo {
+                return retry;
+            }
+            self.restore_removal(key.to_owned(), part);
+            return true;
+        };
+        let (Some(audio), Some(delta)) = (&mut current.decision.speech, part.speech) else {
+            return false;
+        };
+        if current.decision.id != part.id || audio.origin != delta.origin {
+            return false;
+        }
+        let mut missing = delta.clone();
+        missing.exclude(audio);
+        let covered = missing.ranges_ms.is_empty();
+        let disjoint = !audio.overlaps(&delta);
+        if redo {
+            if !covered {
+                return retry && disjoint;
+            }
+            audio.exclude(&delta);
+            if audio.ranges_ms.is_empty() {
+                self.removed_confirmations.remove(key);
+            } else {
+                current.exclude(&delta);
+            }
+        } else {
+            if !disjoint {
+                return retry && covered;
+            }
+            audio.ranges_ms.extend_from_slice(&delta.ranges_ms);
+            audio.normalize();
+            current
+                .reinstated
+                .insert(format!("{:032x}", rand::random::<u128>()), delta);
+        }
+        true
     }
 
     /// The receiving profile keeps its own samples. A removed turn can
@@ -1676,17 +1773,24 @@ impl Voiceprints {
     ) -> bool {
         let mut updates = Vec::new();
         for (key, removal) in sample.removals(&self.removed_confirmations) {
-            if !authorized(key, &removal.stamp) {
+            if !removal
+                .stamps(Some(sample))
+                .all(|stamp| authorized(key, stamp))
+            {
                 return false;
             }
             updates.push((key.clone(), removal.decision.remaining_after(sample)));
         }
         for (key, remaining) in updates {
             if let Some(decision) = remaining {
-                self.removed_confirmations
+                let current = self
+                    .removed_confirmations
                     .get_mut(&key)
-                    .expect("matched removal")
-                    .decision = decision;
+                    .expect("matched removal");
+                if let Some(audio) = sample.speaker_audio() {
+                    current.exclude(&audio);
+                }
+                current.decision = decision;
             } else {
                 self.removed_confirmations.remove(&key);
             }
@@ -1737,7 +1841,9 @@ impl Voiceprint {
             .audio_ranges()
             .map(|range| range.map(|t| (f64::from(t) * 1000.0).round() as i64))
             .collect();
-        Some(RemovedSpeech { origin, ranges_ms })
+        let mut audio = RemovedSpeech { origin, ranges_ms };
+        audio.normalize();
+        (!audio.ranges_ms.is_empty()).then_some(audio)
     }
 
     // A different model can split the same recording at different times.

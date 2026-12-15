@@ -8071,8 +8071,7 @@ mod follow_up_tests {
         assert!(prints().iter().all(|p| p.source.start >= 3.));
     }
 
-    #[test]
-    fn confirming_after_split_renews_only_the_supplied_speech() {
+    fn split_removed_speech() -> (Fixture, MeetingId, PersonId, SpeakerId) {
         use broscribe_core::ops;
         let (fx, id, person) = two_sample_speaker(true);
         let model = &fx.config.profile.speaker_embedding;
@@ -8083,7 +8082,7 @@ mod follow_up_tests {
         let prints = || fx.lib.load_voiceprints(&person).unwrap();
         let whole = prints().embeddings.remove(0);
         assert_eq!((whole.source.start, whole.source.end), (0., 9.));
-        ops::with_index(&fx.lib, |tx, idx| {
+        let right = ops::with_index(&fx.lib, |tx, idx| {
             ops::remove_voice_sample(tx, &person, &whole.id)?;
             let spec = ops::plan_line_split(
                 &tx.load_meeting(&id)?,
@@ -8093,8 +8092,74 @@ mod follow_up_tests {
             )?;
             ops::split_transcript_line(tx, idx, &id, &spec, model)
         })
-        .unwrap();
+        .unwrap()
+        .new_speaker;
         drain();
+        (fx, id, person, right)
+    }
+
+    #[test]
+    fn undo_one_split_renewal_keeps_completed_sibling() {
+        check_split_renewals(false);
+    }
+
+    #[test]
+    fn undo_one_split_renewal_keeps_queued_sibling() {
+        check_split_renewals(true);
+    }
+
+    fn check_split_renewals(queued: bool) {
+        use broscribe_core::ops;
+        let (fx, id, person, right) = split_removed_speech();
+        let model = &fx.config.profile.speaker_embedding;
+        let drain = || super::tests::run(&fx, &fx._tmp.path().join("cache"));
+        let prints = || fx.lib.load_voiceprints(&person).unwrap();
+        let mut first = confirm_in_session(&fx, &id, SpeakerId::new(1).unwrap(), &person);
+        let mut second = if queued {
+            // Complete the second confirmation before the first job runs.
+            let embedder = SixSecondModel.load_embedder(model).unwrap();
+            let samples =
+                confirmation_samples(&fx.lib, &fx.chain, embedder.as_ref(), &id, right).unwrap();
+            ops::with_index(&fx.lib, |tx, idx| {
+                ops::record_review_edit(tx, idx, model, |tx, idx| {
+                    ops::name_speaker(tx, idx, &id, right, person.as_str(), samples, model)
+                })
+            })
+            .unwrap()
+            .1
+            .unwrap()
+        } else {
+            let edit = confirm_in_session(&fx, &id, right, &person);
+            drain();
+            edit
+        };
+        assert_eq!(prints().embeddings.len(), if queued { 1 } else { 2 });
+        second.replay(&fx.lib, false).unwrap();
+        drain();
+        let left = prints();
+        assert_eq!(left.embeddings.len(), 1);
+        assert_eq!(left.embeddings[0].source.start, 0.);
+        assert_eq!(
+            left.removed_speaker_ranges(&fx.lib.load_meeting(&id).unwrap()),
+            [(3.5, 9.)]
+        );
+        first.replay(&fx.lib, false).unwrap();
+        assert!(prints().embeddings.is_empty());
+        first.replay(&fx.lib, true).unwrap();
+        second.replay(&fx.lib, true).unwrap();
+        drain();
+        assert_eq!(prints().embeddings.len(), 2);
+        assert!(prints().removed_confirmations.is_empty());
+    }
+
+    #[test]
+    fn confirming_after_split_renews_only_the_supplied_speech() {
+        use broscribe_core::ops;
+        let (fx, id, person, _) = split_removed_speech();
+        let model = &fx.config.profile.speaker_embedding;
+        let speaker = SpeakerId::new(1).unwrap();
+        let drain = || super::tests::run(&fx, &fx._tmp.path().join("cache"));
+        let prints = || fx.lib.load_voiceprints(&person).unwrap();
         let check = |renewed: bool| {
             let saved = prints();
             assert_eq!(saved.embeddings.len(), usize::from(renewed));
