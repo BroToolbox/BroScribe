@@ -2003,9 +2003,14 @@ fn fact(
     // Test builds look the parts up by these; elsewhere they cost nothing.
     let selector = id.to_string();
     let value_selector = selector.clone();
+    let spoken = if crate::i18n::locale(cx) == crate::i18n::Locale::FrFr {
+        format!("{label}\u{00a0}: {shown}")
+    } else {
+        format!("{label}: {shown}")
+    };
     div()
         .id(id)
-        .spoken(Role::Label, format!("{label}: {shown}"))
+        .spoken(Role::Label, spoken)
         .flex()
         .flex_row()
         .flex_wrap()

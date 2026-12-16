@@ -95,6 +95,7 @@ pub(crate) use storage::{recording_file_choices, recording_file_consequence, sto
 /// Roles shown in the Models section, in this order; other roles a model
 /// declares are listed after them.
 pub(crate) const MODEL_ROLES: [&str; 4] = ["vad", "asr", "diarization", "speaker_embedding"];
+pub(super) const SPEAKER_GROUPING_CONTROL: &str = "speaker-grouping";
 
 fn ssd_caveat() -> String {
     ssd_caveat_for(NativePlatform::host_platform())
@@ -1494,6 +1495,8 @@ pub struct SettingsView {
     about_facts: Option<std::result::Result<broscribe_platform::about::AboutFacts, String>>,
     about_generation: u64,
     about_licence_counts_open: bool,
+    about_licences_focus: FocusHandle,
+    about_licences_anchor: gpui::ScrollAnchor,
     tray_place: broscribe_platform::StatusIconPlace,
     library_switch: LibrarySwitch,
     library_before_switch: Option<PathBuf>,
@@ -1540,6 +1543,8 @@ pub struct SettingsView {
     /// Settings → Templates.
     templates: Entity<TemplatesSettings>,
     _subscriptions: Vec<Subscription>,
+    daemon_entity_id: Option<gpui::EntityId>,
+    daemon_subscriptions: Vec<Subscription>,
 }
 
 impl SettingsView {
@@ -1743,6 +1748,7 @@ impl SettingsView {
             // Saved values changed (here, from a meeting's "Save as default"
             // or a terminal): an untouched field follows them, a draft stays.
             cx.observe_in(&state, window, |this, state, window, cx| {
+                this.ensure_daemon_subscriptions(cx);
                 let config = state.read(cx).config();
                 if let Some(minutes) = config.notifications.calendar_lead_minutes {
                     this.calendar_lead_last = minutes;
@@ -1810,6 +1816,7 @@ impl SettingsView {
             summary_section_focus: std::array::from_fn(|_| cx.focus_handle()),
             window_page: None,
             retention_receipt_anchor: gpui::ScrollAnchor::for_handle(page_scroll.clone()),
+            about_licences_anchor: gpui::ScrollAnchor::for_handle(page_scroll.clone()),
             retention_result_scroll: gpui::ScrollHandle::new(),
             page_scroll,
             maintenance: maintenance::Maintenance::new(cx),
@@ -1826,6 +1833,7 @@ impl SettingsView {
             about_facts: None,
             about_generation: 0,
             about_licence_counts_open: false,
+            about_licences_focus: cx.focus_handle().tab_stop(false),
             tray_place: crate::ui::status_icon_place(cx),
             library_switch: LibrarySwitch::Idle,
             library_before_switch: None,
@@ -1871,6 +1879,8 @@ impl SettingsView {
             instructions_notice: None,
             templates: cx.new(|cx| TemplatesSettings::new(state.clone(), cx)),
             _subscriptions: subscriptions,
+            daemon_entity_id: None,
+            daemon_subscriptions: Vec::new(),
         };
         let downloads = state.read(cx).model_downloads().clone();
         this._subscriptions
@@ -2022,24 +2032,7 @@ impl SettingsView {
                 this.maybe_switch_library(cx);
                 cx.notify();
             }));
-        if let Some(daemon) = state.read(cx).daemon().cloned() {
-            this._subscriptions.push(cx.observe(&daemon, |this, _, cx| {
-                if this.window_page == Some(SettingsPage::About) {
-                    cx.notify();
-                }
-            }));
-            this._subscriptions.push(cx.subscribe(
-                &daemon,
-                |view, _, event: &crate::daemon::DaemonEvent, cx| {
-                    if matches!(
-                        event,
-                        crate::daemon::DaemonEvent::Received(broscribe_ipc::Event::State(_))
-                    ) {
-                        view.maybe_switch_library(cx);
-                    }
-                },
-            ));
-        }
+        this.ensure_daemon_subscriptions(cx);
         this._subscriptions
             .push(
                 cx.observe_global_in::<crate::i18n::ActiveLocale>(window, |this, window, cx| {
@@ -2890,9 +2883,42 @@ impl SettingsView {
         .detach();
     }
 
+    fn ensure_daemon_subscriptions(&mut self, cx: &mut Context<Self>) {
+        let daemon = self.state.read(cx).daemon().cloned();
+        let next_id = daemon.as_ref().map(Entity::entity_id);
+        if self.daemon_entity_id == next_id {
+            return;
+        }
+        self.daemon_entity_id = next_id;
+        self.daemon_subscriptions.clear();
+        if let Some(daemon) = daemon {
+            self.daemon_subscriptions
+                .push(cx.observe(&daemon, |this, _, cx| {
+                    if this.window_page == Some(SettingsPage::About) {
+                        cx.notify();
+                    }
+                }));
+            self.daemon_subscriptions.push(cx.subscribe(
+                &daemon,
+                |view, _, event: &crate::daemon::DaemonEvent, cx| {
+                    if matches!(
+                        event,
+                        crate::daemon::DaemonEvent::Received(broscribe_ipc::Event::State(_))
+                    ) {
+                        view.maybe_switch_library(cx);
+                    }
+                },
+            ));
+        }
+    }
+
     pub(super) fn load_about_facts(&mut self, cx: &mut Context<Self>) {
         self.about_generation += 1;
         let generation = self.about_generation;
+        if matches!(&self.about_facts, Some(Err(_))) {
+            self.about_facts = None;
+            cx.notify();
+        }
         let reader = Arc::clone(&self.about_reader);
         let task = cx
             .background_executor()
@@ -12597,7 +12623,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
             assert!(tree.all("about-signing").is_empty());
             assert!(tree.all("about-notarization").is_empty());
             tree.find("about-mismatch-0");
-            tree.find("about-agent-protocol");
+            assert_eq!(tree.nodes[tree.find("about-agent-protocol")].role, "Alert");
             tree.find("about-licences");
             tree.find("about-licences-incomplete");
             assert!(tree.all("about-licence-0").is_empty());
@@ -12669,6 +12695,200 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
             }
         }
         visual.update(|_, cx| {
+            crate::i18n::apply_locale(crate::i18n::Locale::EnUs, cx);
+        });
+    }
+
+    #[gpui::test]
+    fn p4_6c_privacy_failed_refresh_replaces_stale_badges_with_unknown(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let fail_flag = dir.path().join("fail_refresh");
+        let fail_for_cli = fail_flag.clone();
+        let cli = TestCli::fake(move |req, _| {
+            let full = req.full_joined();
+            let failing = fail_for_cli.exists();
+            if full.contains("integrations status") {
+                if failing {
+                    return Err(crate::jobs::CliError::new("failed", "synthetic error"));
+                }
+                return Ok(serde_json::json!({
+                    "integrations": [{
+                        "integration": "google",
+                        "configured": true,
+                        "state": {"generation": 1, "selection_generation": 1, "status": "active", "native_calendar_ids": []}
+                    }]
+                }));
+            }
+            if full.contains("update status") {
+                if failing {
+                    return Err(crate::jobs::CliError::new("failed", "synthetic error"));
+                }
+                return Ok(serde_json::json!({
+                    "settings": {"enabled": true, "feed_configured": true, "trusted_keys": 1},
+                    "update": {"state": "idle"},
+                    "agent": {"running": true},
+                    "runner": null
+                }));
+            }
+            Ok(serde_json::json!({"providers": [], "models": [], "profiles": []}))
+        });
+
+        let (_state, view, visual) =
+            settings_root_window_with(cx, dir.path(), Config::default(), cli);
+        visual.simulate_resize(gpui::size(px(1200.), px(900.)));
+        visual.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.set_page(SettingsPage::Privacy, window, cx)
+            });
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("privacy-badge-calendars")).1,
+                "Calendars · Connected"
+            );
+            assert_eq!(
+                tree.read(tree.find("privacy-badge-updates")).1,
+                "Updates · Automatic"
+            );
+        });
+
+        std::fs::write(&fail_flag, b"1").unwrap();
+        visual.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.refresh_page_data(SettingsPage::Privacy, cx)
+            });
+            window.refresh();
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("privacy-badge-calendars")).1,
+                "Calendars · Unknown"
+            );
+            assert_eq!(
+                tree.read(tree.find("privacy-badge-updates")).1,
+                "Updates · Unknown"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn p4_6c_about_retry_shows_loading_and_hero_licences_scrolls_focuses_and_uses_fr_nbsp(
+        cx: &mut TestAppContext,
+    ) {
+        use broscribe_platform::about::{
+            FakeAboutReader, INVENTORY_FILE, InspectedInstallation, LICENCE_FILE, Packaging,
+            SealState, SignatureFacts, SignatureKind, collect_about,
+        };
+        use broscribe_platform::update::BUILD_INFO_FILE;
+
+        let dir = tempfile::tempdir().unwrap();
+        let install_dir = dir.path().join("install");
+        std::fs::create_dir_all(&install_dir).unwrap();
+        std::fs::write(
+            install_dir.join(BUILD_INFO_FILE),
+            serde_json::json!({
+                "schema": 1, "product": "BroScribe", "version": crate::views::about::APP_VERSION,
+                "build": 77, "target": "aarch64-apple-darwin"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(install_dir.join(LICENCE_FILE), "synthetic licence").unwrap();
+        std::fs::write(
+            install_dir.join(INVENTORY_FILE),
+            serde_json::json!({
+                "schema": 1, "target": "synthetic-target", "complete": true,
+                "unresolved": [],
+                "packages": [{ "name": "synthetic-a", "version": "1.0.0", "license": "MIT" }],
+                "native": []
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let facts = collect_about(
+            crate::views::about::APP_VERSION,
+            InspectedInstallation {
+                packaging: Packaging::InstallFolder,
+                resources: Some(install_dir),
+                location_notes: vec![],
+                bundle: None,
+                signature: SignatureFacts::without_notarization(
+                    SignatureKind::ManifestOnly,
+                    SealState::NotChecked,
+                ),
+                translated: Some(false),
+            },
+        );
+
+        let (state, view, visual) =
+            settings_root_window_with(cx, dir.path(), Config::default(), synthetic_cli(dir.path()));
+        let daemon =
+            visual.update(|_, cx| crate::daemon::DaemonClient::detached(Arc::new(SilentAgent), cx));
+        visual.simulate_resize(gpui::size(px(1000.), px(600.)));
+        visual.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.set_about_reader_for_test(
+                    Arc::new(FakeAboutReader::failing("synthetic failure")),
+                    cx,
+                );
+                this.set_page(SettingsPage::About, window, cx);
+            });
+        });
+        visual.run_until_parked();
+
+        // Late-attach daemon updates protocol alert on About; retry clears error to about-loading immediately.
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            tree.find("about-unavailable");
+            state.update(cx, |s, cx| s.attach_daemon(daemon.clone(), cx));
+            daemon.update(cx, |d, cx| {
+                d.incompatible_agent = Some(Some(1));
+                cx.notify();
+            });
+            view.update(cx, |this, _cx| {
+                this.about_reader = Arc::new(FakeAboutReader::new(facts.clone()));
+            });
+        });
+        click_button(visual, "about-unavailable-retry");
+        // Actually run load_about_facts cleanly before settling to observe about-loading right after reset.
+        visual.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.about_facts = Some(Err("synthetic failure".into()));
+                this.load_about_facts(cx);
+            });
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            tree.find("about-loading");
+            assert_eq!(tree.nodes[tree.find("about-agent-protocol")].role, "Alert");
+        });
+        visual.run_until_parked();
+
+        // Clicking Hero Third-party licenses without ThirdPartyNotices expands counts, scrolls, and focuses.
+        click_button(visual, "settings-licences");
+        for _ in 0..2 {
+            visual.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                window.simulate_next_frame(cx);
+            });
+            visual.run_until_parked();
+        }
+        visual.update(|window, cx| {
+            assert!(view.read(cx).about_licence_counts_open);
+            assert!(view.read(cx).about_licences_focus.is_focused(window));
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            tree.find("about-licence-0");
+
+            // Astra N3: French fact_row spoken label uses U+00A0 NBSP before ':'.
+            crate::i18n::apply_locale(crate::i18n::Locale::FrFr, cx);
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            let (_, build_spoken) = tree.read(tree.find("about-build"));
+            assert!(
+                build_spoken.contains("\u{00a0}: "),
+                "expected French NBSP colon in spoken fact_row: {build_spoken:?}"
+            );
             crate::i18n::apply_locale(crate::i18n::Locale::EnUs, cx);
         });
     }

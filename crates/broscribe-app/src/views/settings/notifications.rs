@@ -437,7 +437,7 @@ impl SettingsView {
         let open_key = match platform {
             HostPlatform::MacOs => Key::SettingsRecordingOpenSystemSettings,
             HostPlatform::Windows | HostPlatform::Linux => {
-                Key::SettingsRecordingOpenPrivacySettings
+                Key::SettingsNotificationsOpenNotificationSettings
             }
         };
         let system_title = system_notifications_title(locale, platform);

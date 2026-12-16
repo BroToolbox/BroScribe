@@ -642,6 +642,7 @@ pub struct IntegrationsModel {
     /// Reading status failed.
     pub status_error: Option<String>,
     status_loading: bool,
+    status_loaded: bool,
     pub instructions: BTreeMap<IntegrationId, String>,
     /// One draft per connected native source; they never share a selection.
     pub selection: BTreeMap<IntegrationId, NativeSelection>,
@@ -671,6 +672,7 @@ impl IntegrationsModel {
             return Err("There's no old sign-in to remove.".into());
         }
         self.legacy_discard = Some((id, status.state.generation));
+        self.status_loaded = true;
         Ok(())
     }
 
@@ -712,6 +714,7 @@ impl IntegrationsModel {
             return Err("Google is already signed out.".into());
         }
         self.google_revoke = true;
+        self.status_loaded = true;
         Ok(())
     }
 
@@ -827,6 +830,7 @@ impl IntegrationsModel {
         {
             self.google_revoke = false;
         }
+        self.status_loaded = true;
         Ok(())
     }
     /// Starts a status read; only the latest one's result is applied.
@@ -1444,11 +1448,11 @@ impl IntegrationsView {
     }
 
     pub(crate) fn privacy_summary(&self) -> CalendarsPrivacyState {
-        if self.model.status_loading && self.model.statuses.is_empty() {
-            return CalendarsPrivacyState::Loading;
-        }
-        if self.model.status_error.is_some() && self.model.statuses.is_empty() {
+        if self.model.status_error.is_some() {
             return CalendarsPrivacyState::Unknown;
+        }
+        if !self.model.status_loaded {
+            return CalendarsPrivacyState::Loading;
         }
         let cloud_connected = self.model.statuses.values().any(|status| {
             !status.integration.is_native_calendar()

@@ -770,6 +770,7 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
     LocalizedScope::WholeFile("views/settings/notifications.rs"),
     LocalizedScope::WholeFile("views/settings/privacy.rs"),
     LocalizedScope::WholeFile("views/settings/recording.rs"),
+    LocalizedScope::WholeFile("views/settings/speaker_grouping.rs"),
     LocalizedScope::WholeFile("views/settings/speech_and_voices.rs"),
     LocalizedScope::WholeFile("views/settings/speech_models.rs"),
     LocalizedScope::WholeFile("views/settings/storage.rs"),

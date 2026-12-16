@@ -302,12 +302,12 @@ pub(crate) fn is_cloud_destination(
     row: &ProviderRow,
     config: Option<&broscribe_core::config::ProviderConfig>,
 ) -> bool {
+    if let Some(url) = config.and_then(|p| p.base_url.as_deref())
+        && let Ok(addr) = broscribe_core::provider_address::parse_provider_address(url)
+    {
+        return !broscribe_core::provider_address::loopback_host(addr.host);
+    }
     if row.http {
-        if let Some(url) = config.and_then(|p| p.base_url.as_deref())
-            && let Ok(addr) = broscribe_core::provider_address::parse_provider_address(url)
-        {
-            return !broscribe_core::provider_address::loopback_host(addr.host);
-        }
         return matches!(row.location, ProviderLocation::Cloud);
     }
     !matches!(row.location, ProviderLocation::Local)
@@ -318,11 +318,19 @@ pub(crate) fn cloud_ai_privacy_state(
     summary_providers: &ProvidersView,
     search_providers: &ProvidersView,
 ) -> CloudAiPrivacyState {
-    let summary_cloud_on = summary_providers.rows().any(|row| {
-        row.purpose.as_deref() != Some("text_embedding")
-            && config.provider(&row.id).is_some_and(|p| p.is_consented())
-            && is_cloud_destination(row, config.provider(&row.id))
-    });
+    let summary_cloud_on = summary_providers
+        .visible_rows(config)
+        .into_iter()
+        .any(|row| {
+            row.purpose.as_deref() != Some("text_embedding")
+                && !search_providers
+                    .rows
+                    .iter()
+                    .any(|sr| sr.id == row.id && sr.purpose.as_deref() == Some("text_embedding"))
+                && config.provider(&row.id).is_some_and(|p| p.is_consented())
+                && (!row.http || http_configured(config.provider(&row.id)))
+                && is_cloud_destination(&row, config.provider(&row.id))
+        });
     let search_cloud_on =
         !broscribe_core::config::is_text_embedding_off(&config.profile.text_embedding)
             && search_providers.rows().any(|row| {
@@ -2972,6 +2980,67 @@ pub(crate) mod tests {
             assert_eq!(
                 cloud_ai_privacy_state(&cfg, summary.read(cx), search.read(cx)),
                 CloudAiPrivacyState::Unknown
+            );
+        });
+
+        // Astra M1 + Opus Minor #2: empty registry with config-only consented provider
+        // classifies by config base_url, and unconfigured HTTP summary rows stay Off.
+        cx.update(|cx| {
+            summary.update(cx, |v, _| {
+                v.loaded = true;
+                v.error = None;
+                v.rows = Vec::new();
+            });
+            search.update(cx, |v, _| {
+                v.loaded = true;
+                v.error = None;
+                v.rows = Vec::new();
+            });
+            let mut cfg = Config::default();
+            cfg.providers.insert(
+                "legacy-unlisted".into(),
+                ProviderConfig {
+                    enabled: true,
+                    consented_at,
+                    base_url: Some("https://api.example.com/v1".into()),
+                    model: None,
+                },
+            );
+            assert_eq!(
+                cloud_ai_privacy_state(&cfg, summary.read(cx), search.read(cx)),
+                CloudAiPrivacyState::On
+            );
+
+            // Config-only with loopback base_url -> Off.
+            cfg.providers.get_mut("legacy-unlisted").unwrap().base_url =
+                Some("http://127.0.0.1:11434/v1".into());
+            assert_eq!(
+                cloud_ai_privacy_state(&cfg, summary.read(cx), search.read(cx)),
+                CloudAiPrivacyState::Off
+            );
+
+            // Listed HTTP summary provider consented without base_url/model -> Off.
+            summary.update(cx, |v, _| {
+                v.rows = vec![synthetic_provider_row(
+                    "remote-unconfigured",
+                    Some("llm"),
+                    true,
+                    ProviderLocation::Cloud,
+                )];
+            });
+            let mut http_cfg = Config::default();
+            http_cfg.providers.insert(
+                "remote-unconfigured".into(),
+                ProviderConfig {
+                    enabled: true,
+                    consented_at,
+                    base_url: None,
+                    model: None,
+                },
+            );
+            assert_eq!(
+                cloud_ai_privacy_state(&http_cfg, summary.read(cx), search.read(cx)),
+                CloudAiPrivacyState::Off
             );
         });
     }

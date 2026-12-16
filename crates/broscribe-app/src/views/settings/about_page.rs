@@ -153,7 +153,7 @@ impl SettingsView {
                 let app_proto = broscribe_ipc::PROTOCOL_VERSION.to_string();
                 kit::status_line(
                     "about-agent-protocol",
-                    StatusKind::Attention,
+                    StatusKind::Failed,
                     i18n::fmt_in(
                         locale,
                         Key::SettingsAboutAgentProtocolMismatch,
@@ -200,7 +200,7 @@ impl SettingsView {
                         Button::new("settings-licences")
                             .label(i18n::t_in(locale, Key::SettingsAboutThirdPartyLicenses))
                             .outline()
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 if let Some(Ok(facts)) = &this.about_facts
                                     && let Some(doc) = facts.documents.iter().find(|doc| {
                                         doc.kind == AboutDocumentKind::ThirdPartyNotices
@@ -209,8 +209,25 @@ impl SettingsView {
                                     let path = doc.path().to_path_buf();
                                     cx.open_with_system(&path);
                                 } else {
-                                    this.about_licence_counts_open =
-                                        !this.about_licence_counts_open;
+                                    this.about_licence_counts_open = true;
+                                    this.about_licences_focus.focus(window, cx);
+                                    let anchor = this.about_licences_anchor.clone();
+                                    let focus = this.about_licences_focus.clone();
+                                    let view = cx.weak_entity();
+                                    window.on_next_frame(move |window, cx| {
+                                        let still_about = view
+                                            .read_with(cx, |this, _| {
+                                                this.active
+                                                    && this.window_page == Some(SettingsPage::About)
+                                            })
+                                            .unwrap_or(false);
+                                        if !still_about {
+                                            return;
+                                        }
+                                        anchor.scroll_to(window, cx);
+                                        focus.focus(window, cx);
+                                        window.refresh();
+                                    });
                                     cx.notify();
                                 }
                             })),
@@ -220,18 +237,30 @@ impl SettingsView {
 
     fn render_about_build_section(&self, locale: Locale, cx: &mut Context<Self>) -> Div {
         let body = match &self.about_facts {
-            None => settings_group(cx).child(kit::status_line(
-                "about-loading",
-                StatusKind::Pending,
-                i18n::t_in(locale, Key::SettingsAboutLoading),
-                cx,
-            )),
-            Some(Err(why)) => settings_group(cx).child(kit::retry_line(
-                "about-unavailable",
-                failure_text(i18n::t_in(locale, Key::SettingsAboutUnavailable), why, ""),
-                cx,
-                |this, _, cx| this.load_about_facts(cx),
-            )),
+            None => div().w_full().child(
+                settings_group(cx)
+                    .id("about-loading-group")
+                    .anchor_scroll(Some(self.about_licences_anchor.clone()))
+                    .track_focus(&self.about_licences_focus)
+                    .child(kit::status_line(
+                        "about-loading",
+                        StatusKind::Pending,
+                        i18n::t_in(locale, Key::SettingsAboutLoading),
+                        cx,
+                    )),
+            ),
+            Some(Err(why)) => div().w_full().child(
+                settings_group(cx)
+                    .id("about-unavailable-group")
+                    .anchor_scroll(Some(self.about_licences_anchor.clone()))
+                    .track_focus(&self.about_licences_focus)
+                    .child(kit::retry_line(
+                        "about-unavailable",
+                        failure_text(i18n::t_in(locale, Key::SettingsAboutUnavailable), why, ""),
+                        cx,
+                        |this, _, cx| this.load_about_facts(cx),
+                    )),
+            ),
             Some(Ok(facts)) => self.render_about_loaded_facts(locale, facts, cx),
         };
         settings_section(
@@ -293,7 +322,10 @@ impl SettingsView {
             )));
 
         let mismatches = facts.mismatches();
-        let mut licences_card = settings_group(cx).id("about-third-party-licences");
+        let mut licences_card = settings_group(cx)
+            .id("about-third-party-licences")
+            .anchor_scroll(Some(self.about_licences_anchor.clone()))
+            .track_focus(&self.about_licences_focus);
         match &facts.licences {
             LicenceInventoryState::Present(inventory) => {
                 licences_card = licences_card
