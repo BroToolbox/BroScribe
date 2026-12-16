@@ -131,9 +131,7 @@ fn check_library(
             value["person_ids"] = json!(health.people);
             value["unreadable_folders"] = json!(health.unreadable_folders);
         }
-        if health.backfill_pending() {
-            value["backfill_pending"] = json!(true);
-        }
+        index_flags(&mut value, &health);
         let ok = !health.needs_maintenance();
         if !ok {
             value["repair"] = format!("{cli} library repair --only index --yes").into();
@@ -299,6 +297,7 @@ fn library_summary(check: &LibraryCheck, cli: &str) -> String {
     };
     add("index rebuild needed", &v["index"]["rebuild"]);
     add("index backfill pending", &v["index"]["backfill_pending"]);
+    add("manual actions pending", &v["index"]["manual_actions"]);
     add("index meetings pending", &v["index"]["meetings"]);
     add("index people pending", &v["index"]["people"]);
     add("deletions pending", &v["lifecycle"]["pending_deletions"]);
@@ -934,6 +933,16 @@ fn repair_requests_rechecks(only: &[RepairScopeArg]) -> bool {
     only.contains(&RepairScopeArg::Identity)
 }
 
+fn index_flags(value: &mut Value, health: &IndexHealth) {
+    if health.backfill_pending() {
+        value["backfill_pending"] = json!(true);
+        value["profile_backfill"] = json!(health.needs_profile_backfill());
+    }
+    if health.needs_manual_actions() {
+        value["manual_actions"] = json!(true);
+    }
+}
+
 fn index_repair_report(
     health: &IndexHealth,
     repaired: Option<Value>,
@@ -944,8 +953,8 @@ fn index_repair_report(
         "meetings": health.meetings,
         "people": health.people,
     });
-    if health.backfill_pending() {
-        pending["backfill_pending"] = json!(true);
+    index_flags(&mut pending, health);
+    if health.needs_profile_backfill() {
         pending["backfill_people"] = json!(backfill_people);
     }
     json!({
@@ -1100,6 +1109,7 @@ pub(super) fn library_repair(
                         "meetings": report.meetings,
                         "people": report.people,
                         "removed": report.removed,
+                        "manual_actions": report.manual_actions,
                         "skipped": report.skipped.len(),
                     });
                     value["repaired"] = repaired;
@@ -1113,9 +1123,7 @@ pub(super) fn library_repair(
                         "meetings": health.meetings,
                         "people": health.people,
                     });
-                    if health.backfill_pending() {
-                        pending["backfill_pending"] = json!(true);
-                    }
+                    index_flags(&mut pending, &health);
                     value["pending"] = pending;
                 }
             }

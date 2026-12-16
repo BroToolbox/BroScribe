@@ -101,6 +101,9 @@ pub struct Config {
     pub setup: SetupProgress,
     /// What happens to recordings the library owns (design §7.2).
     pub retention: Retention,
+    /// What to do with manual actions linked to a deleted meeting.
+    #[serde(skip_serializing_if = "ActionsConfig::is_unset")]
+    pub actions: ActionsConfig,
     /// When enrichment runs on its own (plan §9.8).
     pub auto_enrich: AutoEnrich,
     /// The built-in summary's saved instructions (`[enrichment]`).
@@ -167,6 +170,27 @@ pub struct Config {
     /// whose `UpdateSettings` uses `deny_unknown_fields` ignore it on rollback.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub update_skips: BTreeMap<String, u64>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ActionsConfig {
+    pub on_meeting_delete: MeetingDeleteActions,
+}
+
+impl ActionsConfig {
+    fn is_unset(&self) -> bool {
+        self.on_meeting_delete == MeetingDeleteActions::Ask
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MeetingDeleteActions {
+    #[default]
+    Ask,
+    Keep,
+    Delete,
 }
 
 /// `[identity_checks]`: independent of the thresholds for suggesting names.

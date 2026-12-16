@@ -17,7 +17,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 use broscribe_core::calendar::CalendarTarget;
-use broscribe_core::config::ReadingSize;
+use broscribe_core::config::{MeetingDeleteActions, ReadingSize};
 use broscribe_core::index::MAX_PAGE_SIZE;
 use broscribe_core::queue::PruneCriteria;
 use clap::error::ErrorKind;
@@ -325,6 +325,9 @@ pub(crate) enum Command {
         /// Remember a damaged-ledger refusal, or clear a repaired preview refusal.
         #[arg(long, requires = "dry_run")]
         record_refusal: bool,
+        /// Keep (unlink) or delete this meeting's manual actions, overriding the saved choice.
+        #[arg(long, requires = "yes", value_parser = parse_delete_disposition, value_name = "keep|delete")]
+        manual_actions: Option<MeetingDeleteActions>,
         /// Delete (cannot be undone).
         #[arg(long)]
         yes: bool,
@@ -464,7 +467,7 @@ pub(crate) enum Command {
     /// Write a meeting's transcript and generated content as Markdown,
     /// plain text or JSON.
     Export(ExportArgs),
-    /// Action items of enriched meetings, or set one's status.
+    /// List or update action items, or create and delete manual ones.
     #[command(args_conflicts_with_subcommands = true)]
     Actions {
         #[command(subcommand)]
@@ -1061,18 +1064,37 @@ pub(crate) enum ActionStatusArg {
     Dropped,
 }
 
+#[derive(Clone, Copy, Debug, ValueEnum, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ActionSourceArg {
+    Manual,
+    Summary,
+}
+
+impl From<ActionSourceArg> for broscribe_core::index::ActionSource {
+    fn from(source: ActionSourceArg) -> Self {
+        match source {
+            ActionSourceArg::Manual => Self::Manual,
+            ActionSourceArg::Summary => Self::Summary,
+        }
+    }
+}
+
 #[derive(Debug, Args)]
 pub(crate) struct ActionsArgs {
+    /// Show only manually created actions or only actions from summaries.
+    #[arg(long, value_enum)]
+    pub source: Option<ActionSourceArg>,
     /// Only actions owned by `me` or by this person (ID, name, alias or e-mail).
     #[arg(long)]
     pub owner: Option<String>,
     /// Only actions with this status.
     #[arg(long, value_enum)]
     pub status: Option<ActionStatusArg>,
-    /// Meetings since: 30d, 12h, 2w, YYYY-MM-DD or RFC 3339.
+    /// Meeting start or standalone action creation since 30d, 12h, 2w, YYYY-MM-DD or RFC 3339.
     #[arg(long)]
     pub since: Option<String>,
-    /// Meetings before: same forms as --since (a date includes that day).
+    /// End of the same range as --since (a date includes that day).
     #[arg(long)]
     pub until: Option<String>,
     /// Maximum number of results.
@@ -1095,10 +1117,30 @@ pub(crate) struct ActionsArgs {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum ActionsCmd {
-    /// Correct an action's owner or due date.
+    /// Add a manual action, optionally linked to a meeting.
+    Add {
+        #[arg(long, required_unless_present = "spec_stdin")]
+        text: Option<String>,
+        /// Local person ID.
+        #[arg(long)]
+        owner: Option<broscribe_core::PersonId>,
+        /// Due date (YYYY-MM-DD).
+        #[arg(long)]
+        due: Option<chrono::NaiveDate>,
+        #[arg(long)]
+        meeting: Option<broscribe_core::MeetingId>,
+        /// Read text, owner, due and meeting_id as JSON from stdin.
+        #[arg(long, conflicts_with_all = ["text", "owner", "due", "meeting"])]
+        spec_stdin: bool,
+    },
+    /// Edit a manual action or correct a summary action's owner or due date.
     Set {
-        meeting: String,
-        action: String,
+        /// Manual action ID (ma-…) or meeting ID (m-…) for a summary action.
+        target: String,
+        /// Summary action ID, only when target is a meeting.
+        action: Option<String>,
+        #[arg(long)]
+        text: Option<String>,
         /// Local person ID.
         #[arg(long, conflicts_with = "clear_owner")]
         owner: Option<broscribe_core::PersonId>,
@@ -1109,15 +1151,43 @@ pub(crate) enum ActionsCmd {
         due: Option<chrono::NaiveDate>,
         #[arg(long)]
         clear_due: bool,
+        /// Link a manual action to this meeting.
+        #[arg(long, conflicts_with = "clear_meeting")]
+        meeting: Option<broscribe_core::MeetingId>,
+        #[arg(long)]
+        clear_meeting: bool,
+        /// Require this manual action revision.
+        #[arg(long)]
+        expected: Option<String>,
+        /// Read the edit as JSON from stdin, using meeting_id for a new link.
+        #[arg(long, conflicts_with_all = ["text", "owner", "clear_owner", "due", "clear_due", "meeting", "clear_meeting", "expected"])]
+        spec_stdin: bool,
     },
     /// Set an action item's status; re-enrichment keeps it.
+    #[command(allow_missing_positional = true)]
     SetStatus {
-        /// Meeting ID (m-…).
-        meeting: String,
-        /// Action ID (as `actions` lists it).
-        action: String,
+        /// Manual action ID (ma-…) or meeting ID (m-…) for a summary action.
+        target: String,
+        /// Summary action ID, only when target is a meeting.
+        action: Option<String>,
         #[arg(value_enum)]
         status: ActionStatusArg,
+        /// Require this manual action revision.
+        #[arg(long)]
+        expected: Option<String>,
+    },
+    /// Preview or permanently delete a manual action.
+    Delete {
+        action: String,
+        /// Show the action and its revision without changing it.
+        #[arg(long, conflicts_with = "yes")]
+        dry_run: bool,
+        /// Delete only if the preview revision still matches.
+        #[arg(long, requires = "expected")]
+        yes: bool,
+        /// Revision returned by --dry-run.
+        #[arg(long, requires = "yes")]
+        expected: Option<String>,
     },
 }
 
@@ -1515,8 +1585,28 @@ pub(crate) enum HandlingArg {
     Move,
 }
 
+fn parse_delete_disposition(value: &str) -> Result<MeetingDeleteActions, String> {
+    match value {
+        "keep" => Ok(MeetingDeleteActions::Keep),
+        "delete" => Ok(MeetingDeleteActions::Delete),
+        _ => Err("expected keep or delete".into()),
+    }
+}
+
+fn parse_delete_preference(value: &str) -> Result<MeetingDeleteActions, String> {
+    match value {
+        "ask" => Ok(MeetingDeleteActions::Ask),
+        _ => parse_delete_disposition(value).map_err(|_| "expected ask, keep or delete".into()),
+    }
+}
+
 #[derive(Debug, Subcommand)]
 pub(crate) enum SettingsCmd {
+    /// Report or set what happens to manual actions when deleting a meeting.
+    ManualActionsOnDelete {
+        #[arg(value_parser = parse_delete_preference, value_name = "ask|keep|delete")]
+        value: Option<MeetingDeleteActions>,
+    },
     /// Report or set the text size used by BroScribe windows.
     TextSize { value: Option<TextSizeArg> },
     /// Report or set whether BroScribe's windows are light, dark or follow the system (the default).

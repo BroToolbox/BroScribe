@@ -2997,6 +2997,7 @@ impl ReviewEdit {
         self.people = people;
         self.pending_sample_withdrawals = extra_sample_withdrawals;
         self.pending_weak_replacements = replaced_weak;
+        let refresh_actions = self.merge.is_some() && crate::manual_actions::before_merge(tx)?;
         self.retrying = true;
         for profile in profiles.values().filter(|p| p.details.is_some()) {
             let (person, notes) = profile.details.as_ref().expect("existing profile");
@@ -3331,6 +3332,9 @@ impl ReviewEdit {
                 Err(e) => return Err(e),
             }
             index.remove_person(tx, &id)?;
+        }
+        if refresh_actions {
+            index.refresh_manual_actions(tx)?;
         }
         if let Some(merge) = &self.merge
             && !redo

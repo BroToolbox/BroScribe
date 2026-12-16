@@ -2096,6 +2096,7 @@ impl AppState {
         title: &str,
         cleanup: u64,
         left: Option<crate::views::removal_result::LeftInPlace>,
+        preference_warning: Option<&str>,
         cx: &mut Context<Self>,
     ) {
         self.meeting_places.retain(|(meeting, _)| meeting != &id);
@@ -2121,7 +2122,16 @@ impl AppState {
             }
             None => (None, None),
         };
-        self.meeting_deletion = Some((text, cleanup > 0, details, folder));
+        if let Some(warning) = preference_warning {
+            text.push(' ');
+            text.push_str(warning);
+        }
+        self.meeting_deletion = Some((
+            text,
+            cleanup > 0 || preference_warning.is_some(),
+            details,
+            folder,
+        ));
         cx.emit(AppEvent::MeetingDeleted(id));
         cx.notify();
     }

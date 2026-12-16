@@ -482,6 +482,8 @@ pub(crate) struct IndexCounts {
     pub pending_people: usize,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub backfill_pending: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub manual_actions: bool,
 }
 
 fn index(lib: &Library) -> Result<IndexCounts> {
@@ -492,6 +494,7 @@ fn index(lib: &Library) -> Result<IndexCounts> {
         pending_meetings: health.meetings.len(),
         pending_people: health.people.len(),
         backfill_pending: health.backfill_pending(),
+        manual_actions: health.needs_manual_actions(),
     })
 }
 
@@ -1508,7 +1511,9 @@ fn human(out: &mut dyn Write, r: &DiagnosticsReport) -> std::io::Result<()> {
             }
             match &lib.index {
                 Part::Available(i) => {
-                    let backfill = if i.backfill_pending {
+                    let backfill = if i.manual_actions {
+                        " (manual actions need indexing)"
+                    } else if i.backfill_pending {
                         " (profile backfill pending)"
                     } else {
                         ""

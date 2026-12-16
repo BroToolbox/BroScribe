@@ -131,6 +131,7 @@ impl Library {
     pub fn open_existing(root: impl Into<PathBuf>) -> Result<Self> {
         let root = root.into();
         let exists = root.join(paths::PEOPLE_DIR).is_dir()
+            || root.join(paths::ACTIONS_JSON).is_file()
             || root.join(paths::INDEX_DIR).is_dir()
             || subdirs(&root)?.iter().any(|d| is_digits(d, 4))
             || has_library_ledgers(&root)?;

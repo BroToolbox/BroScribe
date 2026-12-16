@@ -9,8 +9,8 @@ use chrono::{DateTime, FixedOffset, Local, Utc};
 use broscribe_core::config::Config;
 use broscribe_core::export::{self, ExportDoc, ExportFormat, ExportSection};
 use broscribe_core::index::{
-    ActionQuery, CursorRequest, DecisionQuery, Index, MAX_PAGE_SIZE, Page, PageCursor, SearchQuery,
-    TemplateHit,
+    ActionQuery, ActionSource, CursorRequest, DecisionQuery, Index, MAX_PAGE_SIZE, Page,
+    PageCursor, SearchQuery, TemplateHit,
 };
 use broscribe_core::ops;
 use broscribe_core::render;
@@ -120,6 +120,7 @@ pub(crate) struct SearchFilters<'a> {
 /// Filters of an action-item listing, as given.
 #[derive(Debug, Default)]
 pub(crate) struct ActionFilters<'a> {
+    pub source: Option<ActionSource>,
     /// `me`, or a person ID, name, alias or e-mail.
     pub owner: Option<&'a str>,
     pub status: Option<ActionStatus>,
@@ -382,6 +383,7 @@ pub(crate) fn action_query(
     at: DateTime<Utc>,
 ) -> Result<ActionQuery> {
     Ok(ActionQuery {
+        source: f.source,
         owner: f
             .owner
             .map(|o| crate::cmd::actions::owner_id(lib, o))

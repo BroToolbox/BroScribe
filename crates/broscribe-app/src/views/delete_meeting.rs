@@ -14,10 +14,15 @@
 use std::ffi::OsString;
 
 use broscribe_core::MeetingId;
+use broscribe_core::config::MeetingDeleteActions;
 use gpui::component::WindowExt as _;
-use gpui::{AnyWindowHandle, App, Context, Entity, EventEmitter, FocusHandle, Window};
+use gpui::{
+    AnyWindowHandle, App, Context, Entity, EventEmitter, FocusHandle, IntoElement,
+    ParentElement as _, Render, Styled as _, Window,
+};
 use serde_json::Value;
 
+use crate::i18n::{self, Key, Locale, PluralKey};
 use crate::jobs::{ChildKind, CliError, failure_text};
 use crate::state::{AppEvent, AppState};
 use crate::ui::kit::{self, StatusKind};
@@ -71,53 +76,74 @@ pub struct DeletePlan {
     details: Option<String>,
     token: Option<String>,
     changed: bool,
+    manual: Option<LinkedActions>,
 }
 
-fn delete_plan(report: &Value) -> DeletePlan {
-    let mut goes = vec![
-        "Removes this meeting’s transcript, summary, decisions, action items, template results, bookmarks, notes and search entries."
-            .to_owned(),
-    ];
-    let audio = listed(report, "owned_audio") as u64;
-    let samples = count(report, "voice_samples");
-    let caches = count(report, "playback_caches");
-    for (n, one, many) in [
-        (audio, "stored recording file", "stored recording files"),
-        (
-            samples,
-            "voice sample learned from this meeting",
-            "voice samples learned from this meeting",
-        ),
-        (caches, "playback cache file", "playback cache files"),
-    ] {
-        if n > 0 {
-            goes.push(format!(
-                "Removes {}.",
-                crate::ui::format::count(n, one, many)
-            ));
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct LinkedActions {
+    count: u64,
+    ask: bool,
+    delete: bool,
+    remember: bool,
+}
+
+impl LinkedActions {
+    fn disposition(self) -> MeetingDeleteActions {
+        if self.delete {
+            MeetingDeleteActions::Delete
+        } else {
+            MeetingDeleteActions::Keep
         }
     }
 
-    let jobs = count(report, "jobs_cancelled");
-    if jobs > 0 {
-        goes.push(format!(
-            "Removes {} and {} files.",
-            crate::ui::format::count(jobs, "background job record", "background job records"),
-            if jobs == 1 { "its" } else { "their" },
-        ));
+    fn should_save(self, report: &Value) -> bool {
+        self.ask
+            && self.remember
+            && report["preview_changed"] != true
+            && (report["state"] == "deleted"
+                || (report["state"] == "cleanup_pending"
+                    && report["manual_actions_admitted"] == true))
     }
+}
+
+fn delete_plan_in(locale: Locale, report: &Value) -> DeletePlan {
+    let mut goes = vec![i18n::t_in(locale, Key::DeleteMeetingContent).to_owned()];
+    for (n, key) in [
+        (
+            listed(report, "owned_audio") as u64,
+            PluralKey::DeleteMeetingFiles,
+        ),
+        (
+            count(report, "voice_samples"),
+            PluralKey::DeleteMeetingSamples,
+        ),
+        (
+            count(report, "playback_caches"),
+            PluralKey::DeleteMeetingCaches,
+        ),
+        (
+            count(report, "jobs_cancelled"),
+            PluralKey::DeleteMeetingJobs,
+        ),
+    ] {
+        if n > 0 {
+            goes.push(i18n::plural_in(locale, key, n));
+        }
+    }
+
     let mut changes = Vec::new();
     let people = count(report, "people_affected");
     if people > 0 {
-        changes.push(format!(
-            "Rechecks the voices of {}.",
-            crate::ui::format::count(people, "person", "people")
+        changes.push(i18n::plural_in(
+            locale,
+            PluralKey::DeleteMeetingPeople,
+            people,
         ));
     }
 
     let mut stays = vec![
-        "The people and their other voice samples stay.".to_owned(),
-        "Files you exported stay where you saved them.".to_owned(),
+        i18n::t_in(locale, Key::DeleteMeetingKeepPeople).to_owned(),
+        i18n::t_in(locale, Key::DeleteMeetingKeepExports).to_owned(),
     ];
     let kept = listed(report, "referenced_originals_kept") as u64;
     let left = super::removal_result::LeftInPlace::preview(report);
@@ -126,22 +152,31 @@ fn delete_plan(report: &Value) -> DeletePlan {
     {
         stays.push(left.words.clone());
     } else if kept > 0 {
-        stays.push(format!(
-            "Keeps {} that BroScribe only referenced.",
-            crate::ui::format::count(kept, "original file", "original files")
+        stays.push(i18n::plural_in(
+            locale,
+            PluralKey::DeleteMeetingOriginals,
+            kept,
         ));
     }
 
+    let linked = count(report, "manual_actions");
+    let disposition = report["manual_actions_disposition"].as_str();
     DeletePlan {
         goes,
         changes,
         stays,
-        warning: (report["moved_original"] == true).then(|| {
-            "This recording is your only copy. It was moved into the library at import, so deleting the meeting deletes it for good.".to_owned()
-        }),
+        warning: (report["moved_original"] == true)
+            .then(|| i18n::t_in(locale, Key::DeleteMeetingOnlyCopy).to_owned()),
         details: left.map(|left| left.details),
         token: report["preview_confirmation"].as_str().map(str::to_owned),
         changed: report["preview_changed"] == true,
+        manual: (linked > 0).then_some(LinkedActions {
+            count: linked,
+            ask: report["manual_actions_admitted"] != true
+                && !matches!(disposition, Some("keep" | "delete")),
+            delete: disposition == Some("delete"),
+            remember: false,
+        }),
     }
 }
 
@@ -348,12 +383,21 @@ impl DeleteMeetingPrompt {
 
     fn run(&mut self, confirmed: bool, cx: &mut Context<Self>) {
         let dismissing = confirmed && matches!(self.phase, DeletePhase::DismissForeign { .. });
+        let mut linked = None;
         let args = match &self.phase {
             DeletePhase::DismissForeign { args, .. } if confirmed => args.clone(),
             DeletePhase::Planned(plan) if confirmed => {
                 let Some(token) = &plan.token else { return };
                 let mut args = delete_args(&self.meeting_id, true);
                 args.extend(["--expect-preview".into(), token.into()]);
+                linked = plan.manual;
+                if let Some(choice) = linked {
+                    // Send the displayed choice even when it came from a saved default.
+                    args.extend([
+                        "--manual-actions".into(),
+                        if choice.delete { "delete" } else { "keep" }.into(),
+                    ]);
+                }
                 args
             }
             _ => delete_args(&self.meeting_id, confirmed),
@@ -371,6 +415,7 @@ impl DeleteMeetingPrompt {
             DeletePhase::Planning
         };
         cx.notify();
+        let app_state = self.state.clone();
         let state = self.state.read(cx);
         let cli = state.cli().clone();
         let title_source = self
@@ -386,6 +431,21 @@ impl DeleteMeetingPrompt {
         });
         cx.spawn(async move |this, cx| {
             let (title, result) = task.await;
+            let save_failed = if let (Ok(report), Some(choice)) = (&result, linked)
+                && choice.should_save(report)
+            {
+                cx.update(|cx| {
+                    super::settings::update_config(
+                        &app_state,
+                        move |config| config.actions.on_meeting_delete = choice.disposition(),
+                        cx,
+                    )
+                })
+                .await
+                .is_err()
+            } else {
+                false
+            };
             this.update(cx, |this, cx| {
                 if this.generation != generation {
                     return;
@@ -398,6 +458,7 @@ impl DeleteMeetingPrompt {
                     this.title = Some(title);
                 }
                 this.interrupted |= result.as_ref().is_ok_and(deletion_started);
+                let save_warning = save_failed.then(|| i18n::t(Key::DeleteManualSaveFailed, cx));
                 match result {
                     Ok(report) if dismissing && report["state"] != "dismissed" => {
                         this.phase = DeletePhase::Failed(
@@ -421,7 +482,13 @@ impl DeleteMeetingPrompt {
                         };
                         this.state.update(cx, |state, cx| state.refresh_all(cx));
                     }
-                    Ok(report) if let Some(phase) = pending_phase(&report) => {
+                    Ok(report) if let Some(mut phase) = pending_phase(&report) => {
+                        if let (Some(warning), DeletePhase::Pending { words, .. }) =
+                            (save_warning, &mut phase)
+                        {
+                            words.push(' ');
+                            words.push_str(warning);
+                        }
                         this.can_recheck = matches!(phase, DeletePhase::Pending { .. });
                         this.duplicate_folder = report["duplicate_folder"].as_str().map(Into::into);
                         this.waiting_session = report["pending_recording_session"]
@@ -437,7 +504,11 @@ impl DeleteMeetingPrompt {
                             && (dismissing || report["state"] == "deleted")
                             && report["preview_changed"] != true =>
                     {
-                        let text = deleted_text(&report);
+                        let mut text = deleted_text(&report);
+                        if let Some(warning) = save_warning {
+                            text.push(' ');
+                            text.push_str(warning);
+                        }
                         if let Some((window, opener)) = this.dialog.take() {
                             let _ = window.update(cx, |_, window, cx| {
                                 window.close_dialog(cx);
@@ -459,6 +530,7 @@ impl DeleteMeetingPrompt {
                                 this.title.as_deref().unwrap_or("Untitled meeting"),
                                 cleanup,
                                 left,
+                                save_warning,
                                 cx,
                             );
                             state.refresh_all(cx);
@@ -471,7 +543,8 @@ impl DeleteMeetingPrompt {
                         });
                     }
                     Ok(report) => {
-                        this.phase = DeletePhase::Planned(delete_plan(&report));
+                        this.phase =
+                            DeletePhase::Planned(delete_plan_in(i18n::locale(cx), &report));
                     }
                     Err(e) => {
                         let step = if confirmed {
@@ -528,7 +601,12 @@ impl DeleteMeetingPrompt {
             move |cx| {
                 model.upgrade().map(|prompt| {
                     let value = prompt.read(cx);
-                    let mut spec = value.spec();
+                    let mut spec = value.spec(cx);
+                    if let DeletePhase::Planned(plan) = &value.phase
+                        && plan.manual.is_some_and(|manual| manual.ask)
+                    {
+                        spec.footer_controls = Some(prompt.clone().into());
+                    }
                     if value.can_recheck {
                         let prompt = model.clone();
                         spec.recovery.push((
@@ -617,20 +695,23 @@ impl DeleteMeetingPrompt {
             .unwrap_or(true)
     }
 
-    fn spec(&self) -> kit::ConfirmSpec {
+    fn spec(&self, cx: &App) -> kit::ConfirmSpec {
         use kit::confirm_line as line;
 
         let title = self.title.as_deref();
         let heading = title.map_or_else(
-            || "Delete meeting permanently?".to_owned(),
-            |title| format!("Delete “{title}” permanently?"),
+            || i18n::t(Key::DeleteMeetingTitle, cx).to_owned(),
+            |title| i18n::fmt(Key::DeleteMeetingNamed, &[("title", title)], cx),
         );
         let mut spec = kit::ConfirmSpec::new(
             line("delete-meeting-title", heading),
             "delete-meeting",
             "delete-meeting-footer",
             "delete-meeting-cancel",
-            line("delete-meeting-confirm", "Delete meeting"),
+            line(
+                "delete-meeting-confirm",
+                i18n::t(Key::ShortcutsLabelDeleteMeeting, cx),
+            ),
         );
         if self.interrupted {
             spec.title.1 = "The meeting isn’t fully deleted".into();
@@ -640,14 +721,14 @@ impl DeleteMeetingPrompt {
         match &self.phase {
             DeletePhase::Planning => {
                 spec.status = Some((
-                    line("delete-status", "Checking what deleting removes…"),
+                    line("delete-status", i18n::t(Key::DeleteMeetingChecking, cx)),
                     StatusKind::Pending,
                 ));
             }
             DeletePhase::Deleting => {
                 spec.cancel_enabled = false;
                 spec.status = Some((
-                    line("delete-status", "Deleting the meeting…"),
+                    line("delete-status", i18n::t(Key::DeleteMeetingDeleting, cx)),
                     StatusKind::Pending,
                 ));
             }
@@ -655,10 +736,7 @@ impl DeleteMeetingPrompt {
                 spec.action_enabled = plan.token.is_some();
                 if plan.changed {
                     spec.status = Some((
-                        line(
-                            "delete-status",
-                            "The deletion plan changed. Review it before confirming again.",
-                        ),
+                        line("delete-status", i18n::t(Key::DeleteMeetingChanged, cx)),
                         StatusKind::Pending,
                     ));
                 }
@@ -680,6 +758,17 @@ impl DeleteMeetingPrompt {
                 spec.goes = lines(&plan.goes);
                 spec.changes = lines(&plan.changes);
                 spec.stays = lines(&plan.stays);
+                if let Some(manual) = plan.manual {
+                    let (section, key) = if manual.delete {
+                        (&mut spec.goes, PluralKey::DeleteManualRemove)
+                    } else {
+                        (&mut spec.stays, PluralKey::DeleteManualRetain)
+                    };
+                    section.insert(
+                        0,
+                        line("delete-manual-result", i18n::plural(key, manual.count, cx)),
+                    );
+                }
                 spec.copy_details = plan.details.clone().map(Into::into);
             }
             DeletePhase::DismissForeign {
@@ -765,10 +854,183 @@ impl DeleteMeetingPrompt {
     }
 }
 
+impl Render for DeleteMeetingPrompt {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let body = kit::stack().gap(kit::SPACE_2);
+        let DeletePhase::Planned(plan) = &self.phase else {
+            return body;
+        };
+        let Some(manual) = plan.manual.filter(|choice| choice.ask) else {
+            return body;
+        };
+        let title = i18n::plural(PluralKey::DeleteManualLinked, manual.count, cx);
+        let mut choices = kit::ChoiceGroup::new(kit::choice_row(), "delete-manual", title.clone());
+        for (id, delete, key) in [
+            ("delete-manual-keep", false, Key::DeleteManualKeep),
+            ("delete-manual-delete", true, Key::DeleteManualDelete),
+        ] {
+            choices = choices.option(kit::radio_option(
+                id,
+                i18n::t(key, cx),
+                manual.delete == delete,
+                true,
+                cx,
+                move |this, _, cx| {
+                    if let DeletePhase::Planned(plan) = &mut this.phase
+                        && let Some(manual) = &mut plan.manual
+                    {
+                        manual.delete = delete;
+                        cx.notify();
+                    }
+                },
+            ));
+        }
+        body.child(crate::ui::subheading("delete-manual-heading", title))
+            .child(choices)
+            .child(
+                kit::Checkbox::new("delete-manual-remember")
+                    .label(i18n::t(Key::DeleteManualRemember, cx))
+                    .checked(manual.remember)
+                    .on_change(cx.listener(|this, checked, _, cx| {
+                        if let DeletePhase::Planned(plan) = &mut this.phase
+                            && let Some(manual) = &mut plan.manual
+                        {
+                            manual.remember = *checked;
+                            cx.notify();
+                        }
+                    })),
+            )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn delete_plan(report: &Value) -> DeletePlan {
+        delete_plan_in(Locale::EnUs, report)
+    }
+
+    #[test]
+    fn linked_actions_disclose_saved_choices_and_wait_for_admission() {
+        assert!(delete_plan(&json!({})).manual.is_none());
+        for (disposition, delete, admitted) in [("keep", false, false), ("delete", true, true)] {
+            let choice = delete_plan(&json!({
+                "manual_actions": 1, "manual_actions_disposition": disposition,
+                "manual_actions_admitted": admitted
+            }))
+            .manual
+            .unwrap();
+            assert!(!choice.ask && !choice.remember);
+            assert_eq!(choice.delete, delete);
+        }
+        let mut choice = delete_plan(&json!({"manual_actions": 1})).manual.unwrap();
+        let deleted = json!({"state": "deleted"});
+        assert!(!choice.should_save(&deleted));
+        choice.remember = true;
+        assert!(
+            !choice.should_save(
+                &json!({"state": "cleanup_pending", "manual_actions_admitted": false})
+            )
+        );
+        assert!(choice.should_save(&deleted));
+    }
+
+    #[gpui::test]
+    fn linked_actions_remember_only_the_confirmed_choice(cx: &mut gpui::TestAppContext) {
+        use crate::ui::kit::dialog_gate::{click, draw};
+        use broscribe_core::config::Config;
+        use gpui::{AppContext as _, Role};
+        use std::sync::{Arc, Mutex};
+
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let commands = Arc::new(Mutex::new(Vec::new()));
+        let runs = commands.clone();
+        let (state, _, seed) = crate::views::person_picker::fixtures::state_with_fake_cli(
+            cx,
+            dir.path(),
+            move |req, _| {
+                let mut preview = json!({
+                    "manual_actions": 2, "manual_actions_disposition": "ask",
+                    "preview_confirmation": "initial"
+                });
+                if req.args.iter().any(|arg| arg == "--yes") {
+                    let mut runs = runs.lock().unwrap();
+                    runs.push(req.joined());
+                    if runs.len() == 1 {
+                        preview["preview_changed"] = json!(true);
+                        preview["preview_confirmation"] = json!("changed");
+                    } else {
+                        return Ok(json!({
+                            "state": "cleanup_pending", "manual_actions_admitted": true,
+                            "pending_summary": "Cleanup pending.", "pending": {"untouched": false}
+                        }));
+                    }
+                }
+                Ok(preview)
+            },
+        );
+        let data_dir = state.read_with(cx, |state, _| state.paths().data_dir.clone());
+        let saved = || Config::load(&data_dir).unwrap().actions.on_meeting_delete;
+        let (_, visual) = kit::root_window(cx, 880., 760., |_, cx| cx.new(|_| gpui::Empty));
+        let open = |visual: &mut gpui::VisualTestContext| {
+            let prompt = visual.update(|window, cx| {
+                let prompt = cx.new(|cx| {
+                    DeleteMeetingPrompt::new(
+                        state.clone(),
+                        seed.meeting.clone(),
+                        "Team sync".into(),
+                        cx,
+                    )
+                });
+                DeleteMeetingPrompt::present(&prompt, cx.focus_handle(), window, cx);
+                prompt
+            });
+            visual.run_until_parked();
+            draw(visual);
+            prompt
+        };
+        let prompt = open(visual);
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("delete-manual-result")).1,
+                "Keeps 2 manual actions without the meeting link."
+            );
+            assert!(
+                gpui::base::test_support::snapshots(window)
+                    .iter()
+                    .any(|n| n.label() == Some("Cancel") && n.focused() == Some(true))
+            );
+        });
+        click(visual, "delete-manual-remember", Role::CheckBox);
+        click(visual, "delete-meeting-cancel", Role::Button);
+        assert!(commands.lock().unwrap().is_empty());
+        assert_eq!(saved(), MeetingDeleteActions::Ask);
+        drop(prompt);
+
+        let _prompt = open(visual);
+        click(visual, "delete-manual-remember", Role::CheckBox);
+        click(visual, "delete-meeting-confirm", Role::Button);
+        assert_eq!(saved(), MeetingDeleteActions::Ask);
+        click(visual, "delete-manual-delete", Role::RadioButton);
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("delete-manual-result")).1,
+                "Deletes 2 manual actions linked to this meeting."
+            );
+        });
+        click(visual, "delete-manual-remember", Role::CheckBox);
+        click(visual, "delete-meeting-confirm", Role::Button);
+        assert_eq!(saved(), MeetingDeleteActions::Delete);
+        let runs = commands.lock().unwrap();
+        assert_eq!(runs.len(), 2);
+        assert!(runs[0].ends_with("--expect-preview initial --manual-actions keep"));
+        assert!(runs[1].ends_with("--expect-preview changed --manual-actions delete"));
+    }
 
     #[test]
     fn r58_delete_words_match_primary_and_staged_audio_dispositions() {

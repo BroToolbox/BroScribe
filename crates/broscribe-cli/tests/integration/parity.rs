@@ -2160,6 +2160,10 @@ fn add_person_and_edit_actions_are_available_in_cli_and_mcp() {
     let id = f.ids[0].as_str();
     let meeting = lib.load_meeting(&f.ids[0]).unwrap();
     let action = meeting.enrichment.unwrap().actions[0].id.clone();
+    assert_eq!(
+        f.cli_error(&["actions", "set", id, &action, "--clear-meeting"]),
+        "invalid_input"
+    );
     let edited = f.cli_ok(&[
         "actions",
         "set",
@@ -2194,6 +2198,137 @@ fn add_person_and_edit_actions_are_available_in_cli_and_mcp() {
     assert_eq!(changed[0]["action"]["due"], Value::Null);
     assert_eq!(changed[0]["action"]["owner_name"], Value::Null);
     assert_eq!(changed[1]["action"]["status"], "done");
+}
+
+#[test]
+fn manual_actions_share_the_listing_and_require_a_current_deletion_preview() {
+    let f = Fixture::new_small();
+    let mid = f.ids[0].as_str();
+    let owner = f.cli_ok(&["people", "add", "--name", "Quinn Fiction"]);
+    let person = owner["person"]["id"].as_str().unwrap();
+    let standalone = f.cli_stdin_ok(
+        &["actions", "add", "--spec-stdin"],
+        r#"{"text":"Book the room"}"#,
+    );
+    let id = standalone["action"]["id"].as_str().unwrap();
+    let linked = f
+        .mcp(vec![(
+            "add_action_item",
+            json!({
+                "text": "Draft the agenda", "meeting_id": mid, "owner": person, "due": "2027-01-21"
+            }),
+        )])
+        .remove(0);
+    let other = linked["action"]["id"].as_str().unwrap();
+    assert_eq!(
+        f.mcp_error(
+            "edit_action",
+            json!({"meeting_id":mid, "action_id":other, "clear_owner":true})
+        ),
+        "invalid_input"
+    );
+    let all = f.cli_ok(&["actions"]);
+    let summary = f.cli_ok(&["actions", "--source", "summary"]);
+    let manual = f.cli_ok(&["actions", "--source", "manual"]);
+    let listed = f.mcp(vec![
+        ("list_action_items", json!({})),
+        ("list_action_items", json!({"source":"manual"})),
+        (
+            "list_action_items",
+            json!({"source":"manual", "owner":person, "meeting_id":mid, "query":"agenda"}),
+        ),
+    ]);
+    assert_eq!(all, listed[0]);
+    assert_eq!(rows(&all, "actions").len(), 4);
+    assert_eq!(rows(&summary, "actions").len(), 2);
+    assert_eq!(manual, listed[1]);
+    assert_eq!(rows(&manual, "actions").len(), 2);
+    assert_eq!(rows(&listed[2], "actions").len(), 1);
+    let owned = &listed[2]["actions"][0];
+    assert_eq!(owned["revision"], linked["revision"]);
+    assert_eq!(owned["owner"], "Quinn Fiction");
+    let stored = rows(&manual, "actions")
+        .iter()
+        .find(|r| r["action_id"] == id)
+        .unwrap();
+    assert_eq!(stored["meeting_id"], Value::Null);
+    assert_eq!(stored["source"], "manual");
+    assert!(
+        f.cli_text(&["actions", "--source", "manual"])
+            .contains("[manual]")
+    );
+
+    let summary_id = summary["actions"][0]["action_id"].as_str().unwrap();
+    assert_eq!(
+        f.mcp_error("delete_action_item", json!({"action_id":summary_id})),
+        "invalid_input"
+    );
+    let before = f.cli_ok(&["actions", "delete", id, "--dry-run"]);
+    assert_eq!(before["preview"], true);
+    assert_eq!(
+        before,
+        f.mcp(vec![("delete_action_item", json!({"action_id":id}))])[0]
+    );
+    assert_eq!(
+        f.mcp_error("delete_action_item", json!({"action_id":id,"confirm":true})),
+        "invalid_input"
+    );
+    let changed = f
+        .mcp(vec![(
+            "edit_action",
+            json!({
+                "action_id":id, "text":"Book the studio", "link_meeting_id":mid,
+                "owner":person, "expected":before["revision"]
+            }),
+        )])
+        .remove(0);
+    assert_eq!(changed["meeting_id"], mid);
+    let stale = before["revision"].as_str().unwrap();
+    assert_eq!(
+        f.cli_error(&["actions", "delete", id, "--yes", "--expected", stale]),
+        "action_changed"
+    );
+    let done = f.cli_ok(&[
+        "actions",
+        "set-status",
+        id,
+        "done",
+        "--expected",
+        changed["revision"].as_str().unwrap(),
+    ]);
+    assert_eq!(done["action"]["status"], "done");
+    assert_eq!(
+        f.mcp_error(
+            "update_action_status",
+            json!({
+                "action_id":id, "status":"open", "expected":changed["revision"]
+            })
+        ),
+        "action_changed"
+    );
+    let cleared = f.cli_stdin_ok(
+        &["actions", "set", other, "--spec-stdin"],
+        r#"{"clear_owner":true,"clear_meeting":true,"clear_due":true}"#,
+    );
+    for field in ["owner_person_id", "meeting_id", "due"] {
+        assert_eq!(cleared["action"][field], Value::Null);
+    }
+    let deleted = f.mcp(vec![(
+        "delete_action_item",
+        json!({
+            "action_id":id, "confirm":true, "expected":done["revision"]
+        }),
+    )]);
+    assert_eq!(deleted[0]["preview"], false);
+    f.cli_ok(&[
+        "actions",
+        "delete",
+        other,
+        "--yes",
+        "--expected",
+        cleared["revision"].as_str().unwrap(),
+    ]);
+    assert_eq!(f.cli_ok(&["actions"]), summary);
 }
 
 #[test]

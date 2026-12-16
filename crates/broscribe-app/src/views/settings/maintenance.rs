@@ -983,7 +983,9 @@ fn preview_spec_in(
                                 .as_array()
                                 .ok_or_else(missing_answer)?
                                 .len() as u64;
-                            if pending["backfill_pending"] == true {
+                            if pending["backfill_pending"] == true
+                                && pending["profile_backfill"] != false
+                            {
                                 // The preview already includes pending profiles in this count.
                                 let profiles = pending["backfill_people"]
                                     .as_u64()
@@ -998,6 +1000,11 @@ fn preview_spec_in(
                                     Key::SettingsRepairProfileIndex,
                                     &[("profiles", &profiles), ("meetings", &meetings)],
                                 )
+                            } else if meetings == 0
+                                && people == 0
+                                && pending["manual_actions"] == true
+                            {
+                                String::new()
                             } else {
                                 format!(
                                     "Check pending index entries for {} and {}. Entries whose files are gone are removed. If a rebuild becomes necessary, it replaces the index and prunes unused search vectors.",
@@ -1006,7 +1013,15 @@ fn preview_spec_in(
                                 )
                             }
                         };
-                        spec.changes.push(line("settings-repair-index", words));
+                        if !words.is_empty() {
+                            spec.changes.push(line("settings-repair-index", words));
+                        }
+                        if !rebuild && pending["manual_actions"] == true {
+                            spec.changes.push(line(
+                                "settings-repair-manual-actions",
+                                t_in(locale, Key::SettingsRepairManualActions).to_owned(),
+                            ));
+                        }
                         if let Some(skipped) = pending["skipped_meetings"].as_array() {
                             let words = match skipped.len() {
                                 0 => None,
@@ -1930,11 +1945,21 @@ fn library_feedback(value: &Value, locale: crate::i18n::Locale) -> Option<Feedba
             StatusKind::Attention,
             "The search index needs a rebuild.".into(),
         ));
-    } else if value["index"]["backfill_pending"] == true {
-        lines.push((
-            StatusKind::Attention,
-            crate::i18n::t_in(locale, crate::i18n::Key::SettingsRepairProfilesPending).into(),
-        ));
+    } else {
+        use crate::i18n::{Key, t_in};
+        let index = &value["index"];
+        if index["backfill_pending"] == true && index["profile_backfill"] != false {
+            lines.push((
+                StatusKind::Attention,
+                t_in(locale, Key::SettingsRepairProfilesPending).into(),
+            ));
+        }
+        if index["manual_actions"] == true {
+            lines.push((
+                StatusKind::Attention,
+                t_in(locale, Key::SettingsRepairManualActions).into(),
+            ));
+        }
     }
     if value["queue"]["error"].is_string() {
         lines.push((
@@ -2308,8 +2333,33 @@ mod tests {
             let text = &spec.changes[0].1;
             assert!(text.contains(profiles) && text.contains(meetings), "{text}");
         }
+        let pending = &mut answer["scopes"]["index"]["pending"];
+        pending["manual_actions"] = json!(true);
+        let both = preview_spec(&request, &answer).unwrap();
+        assert!(
+            both.changes
+                .iter()
+                .any(|(id, _)| id.to_string() == "settings-repair-manual-actions")
+        );
+        assert!(
+            both.changes
+                .iter()
+                .any(|(id, _)| id.to_string() == "settings-repair-index")
+        );
         answer["scopes"]["index"]["pending"]["backfill_people"] = Value::Null;
         assert!(preview_spec(&request, &answer).is_err());
+        answer["scopes"]["index"]["pending"] = json!({
+            "rebuild": false, "meetings": [], "people": [], "backfill_pending": true,
+            "profile_backfill": false, "manual_actions": true
+        });
+        let spec = preview_spec_in(&request, &answer, Locale::FrFr).unwrap();
+        assert!(spec.changes[0].1.contains("actions manuelles"));
+        assert!(
+            !spec
+                .changes
+                .iter()
+                .any(|(id, _)| id.to_string() == "settings-repair-index")
+        );
     }
 
     #[test]

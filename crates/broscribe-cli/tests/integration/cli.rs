@@ -703,6 +703,87 @@ fn r39_manifest_job_folders_belong_to_individual_entries() {
 }
 
 #[test]
+fn meeting_delete_binds_manual_actions_and_the_saved_choice_to_the_preview() {
+    use broscribe_core::{manual_actions, ops};
+
+    for keep in [true, false] {
+        let f = Fixture::new();
+        let id = copied_meeting(&f);
+        let lib = f.library();
+        let action = ops::with_index(&lib, |tx, index| {
+            manual_actions::create(
+                tx,
+                index,
+                manual_actions::Create {
+                    text: "Send the sample".into(),
+                    meeting_id: Some(id.clone()),
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap();
+        let preview = f.json(&["delete", id.as_str(), "--dry-run"]);
+        assert_eq!(preview["manual_actions"], 1);
+        assert_eq!(preview["manual_actions_disposition"], "ask");
+        let token = preview["preview_confirmation"].as_str().unwrap();
+        let (_, refusal) = json_fail(&f, &["delete", id.as_str(), "--yes"]);
+        assert_eq!(refusal["error"]["code"], "invalid_input");
+        assert!(!broscribe_core::lifecycle::deletion_pending(&lib, &id).unwrap());
+
+        ops::with_index(&lib, |tx, index| {
+            manual_actions::edit(
+                tx,
+                index,
+                &action.id,
+                manual_actions::Edit {
+                    text: Some("Send the revised sample".into()),
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap();
+        let changed = f.json(&[
+            "delete",
+            id.as_str(),
+            "--yes",
+            "--expect-preview",
+            token,
+            "--manual-actions",
+            "delete",
+        ]);
+        assert_eq!(changed["preview_changed"], true);
+        let token = changed["preview_confirmation"].as_str().unwrap();
+        f.json(&["settings", "manual-actions-on-delete", "delete"]);
+        assert_eq!(
+            f.json(&["settings", "manual-actions-on-delete"])["on_meeting_delete"],
+            "delete"
+        );
+        let changed = f.json(&["delete", id.as_str(), "--yes", "--expect-preview", token]);
+        assert_eq!(changed["preview_changed"], true);
+        assert_eq!(changed["manual_actions_disposition"], "delete");
+        assert!(lib.meeting_exists(&id).unwrap());
+        let token = changed["preview_confirmation"].as_str().unwrap();
+        let mut args = vec!["delete", id.as_str(), "--yes", "--expect-preview", token];
+        if keep {
+            args.extend(["--manual-actions", "keep"]);
+        }
+        let deleted = f.json(&args);
+        assert_eq!(deleted["state"], "deleted", "{deleted}");
+        assert_eq!(deleted["manual_actions_admitted"], true);
+        let saved = manual_actions::load(&lib).unwrap();
+        assert_eq!(saved.len(), usize::from(keep));
+        if keep {
+            assert_eq!(saved[0].id, action.id);
+            assert!(saved[0].meeting_id.is_none());
+        }
+        assert_eq!(
+            f.json(&["actions"])["actions"].as_array().unwrap().len(),
+            saved.len()
+        );
+    }
+}
+
+#[test]
 fn r39_delete_confirmation_rejects_a_changed_plan() {
     let f = Fixture::new();
     let id = copied_meeting(&f).to_string();

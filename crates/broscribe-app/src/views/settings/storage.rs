@@ -1,6 +1,7 @@
 //! Settings › Storage pane: library location, multi-root disk usage breakdown,
 //! imported recording handling, and retention policy.
 
+use broscribe_core::config::MeetingDeleteActions;
 use broscribe_platform::HostPlatform;
 use gpui::{FontWeight, Hsla, rems};
 
@@ -225,7 +226,54 @@ impl SettingsView {
                 |this: &mut Self, handling, cx| this.set_handling(handling, cx),
                 handling_status,
             ))
+            .child(self.manual_actions_setting(config.actions.on_meeting_delete, cx))
             .child(retention_section)
+    }
+
+    fn manual_actions_setting(&self, selected: MeetingDeleteActions, cx: &Context<Self>) -> Div {
+        let title = i18n::t(Key::SettingsStorageManualActions, cx);
+        let mut choices = ChoiceGroup::new(
+            div().flex().flex_col().items_stretch(),
+            "manual-actions-on-delete",
+            title,
+        )
+        .divided_rows()
+        .fit_options();
+        let options = [
+            (MeetingDeleteActions::Ask, Key::SettingsStorageManualAsk),
+            (MeetingDeleteActions::Keep, Key::SettingsStorageManualKeep),
+            (
+                MeetingDeleteActions::Delete,
+                Key::SettingsStorageManualDelete,
+            ),
+        ];
+        for (index, (value, key)) in options.into_iter().enumerate() {
+            choices = choices.option(kit::radio_option(
+                ("manual-action-option", index),
+                i18n::t(key, cx),
+                selected == value,
+                !self.saving.contains("manual-actions-on-delete"),
+                cx,
+                move |view, _, cx| {
+                    view.apply_setting(
+                        "manual-actions-on-delete",
+                        move |config| config.actions.on_meeting_delete = value,
+                        cx,
+                    );
+                },
+            ));
+        }
+        settings_section(
+            "manual-actions-heading",
+            title,
+            Some((
+                "manual-actions-explanation",
+                i18n::t(Key::SettingsStorageManualNote, cx).into(),
+            )),
+            settings_card(cx).child(choices),
+            cx,
+        )
+        .children(self.setting_notice("manual-actions-on-delete", cx))
     }
 
     pub(super) fn render_library_setting(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -956,6 +1004,34 @@ mod tests {
     use super::*;
     use crate::views::settings::tests::{draw_twice, settings_root_window_with};
     use gpui::{Render, TestAppContext};
+
+    #[gpui::test]
+    fn storage_can_reset_the_remembered_manual_action_choice(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut initial = Config::default();
+        initial.actions.on_meeting_delete = MeetingDeleteActions::Delete;
+        let (state, view, visual) =
+            settings_root_window_with(cx, dir.path(), initial, dir.path().join("synthetic-cli"));
+        visual.simulate_resize(gpui::size(px(1120.), px(2600.)));
+        visual.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.set_page(SettingsPage::Storage, window, cx);
+            });
+        });
+        visual.run_until_parked();
+        for (id, value) in [
+            ("manual-action-option-1", MeetingDeleteActions::Keep),
+            ("manual-action-option-0", MeetingDeleteActions::Ask),
+        ] {
+            kit::dialog_gate::click(visual, id, gpui::Role::RadioButton);
+            visual.update(|_, cx| {
+                let app = state.read(cx);
+                assert_eq!(app.config().actions.on_meeting_delete, value);
+                let saved = Config::load(&app.paths().data_dir).unwrap();
+                assert_eq!(saved.actions.on_meeting_delete, value);
+            });
+        }
+    }
 
     #[gpui::test]
     fn disk_use_renders_multi_root_same_and_separate_volume_breakdowns(cx: &mut TestAppContext) {

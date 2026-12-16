@@ -12,6 +12,7 @@ pub const INDEX_DB: &str = ".index/broscribe.sqlite";
 pub const QUEUE_DIR: &str = ".queue";
 pub const MODELS_DIR: &str = "models";
 pub const LOCK_FILE: &str = ".lock";
+pub const ACTIONS_JSON: &str = "actions.json";
 pub const PEOPLE_DIR: &str = "people";
 pub const MEETING_JSON: &str = "meeting.json";
 pub const MEETING_MD: &str = "meeting.md";

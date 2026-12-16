@@ -100,7 +100,7 @@ impl LibraryRows {
         if health.database == IndexDatabase::NotNeeded {
             return Ok(Self::default());
         }
-        let index = Index::open_readonly(lib.root())
+        let index = Index::open_for_actions(lib)
             .map_err(IndexProblem::unreadable)?
             .with_review_config(config);
         let hits = recent_hits(&index).map_err(IndexProblem::unreadable)?;

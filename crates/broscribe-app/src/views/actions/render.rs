@@ -410,7 +410,14 @@ impl ActionsView {
                 let (id, spoken) = if matches!(row, Row::Action(_)) {
                     let action = &results.actions[item];
                     (
-                        format!("action-item-row-{}-{}", action.meeting_id, action.action_id),
+                        format!(
+                            "action-item-row-{}-{}",
+                            action
+                                .meeting_id
+                                .as_ref()
+                                .map_or("", broscribe_core::MeetingId::as_str),
+                            action.action_id
+                        ),
                         format!(
                             "Action item · {} · {}",
                             action.text,
@@ -771,14 +778,16 @@ impl ActionsView {
                     )
                 },
             )
-            .child(self.source_link(
-                Row::Action(index),
-                pane,
-                data::meeting_title(item.meeting_title.as_deref()).to_owned(),
-                None,
-                selected,
-                cx,
-            ));
+            .when(item.meeting_id.is_some(), |facts| {
+                facts.child(self.source_link(
+                    Row::Action(index),
+                    pane,
+                    data::meeting_title(item.meeting_title.as_deref()).to_owned(),
+                    None,
+                    selected,
+                    cx,
+                ))
+            });
         [title.into_any_element(), facts.into_any_element()]
     }
 

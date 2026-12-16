@@ -1,0 +1,499 @@
+//! Hand-written actions survive summary regeneration and may stand alone.
+//! Only the library writer replaces actions.json. Its owners are stored as
+//! selected, so undoing a profile merge restores the original assignments.
+
+use std::collections::BTreeSet;
+
+use chrono::{DateTime, FixedOffset, NaiveDate};
+use serde::{Deserialize, Serialize};
+
+use crate::index::{Index, IndexItem};
+use crate::schema::{self, ActionStatus, ProcessingStatus};
+use crate::{Error, Library, MeetingId, PersonId, Result, WriteTx, fsutil, lifecycle, ops, paths};
+
+const VERSION: u32 = 1;
+
+/// Summary IDs are local to a meeting. Manual IDs are library-wide, even when linked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ActionKey {
+    Summary {
+        meeting_id: MeetingId,
+        action_id: String,
+    },
+    Manual {
+        action_id: String,
+    },
+}
+
+impl ActionKey {
+    pub fn new(meeting_id: Option<MeetingId>, action_id: String) -> Result<Self> {
+        match (meeting_id, action_id.starts_with("ma-")) {
+            (Some(meeting_id), false) => Ok(Self::Summary {
+                meeting_id,
+                action_id,
+            }),
+            (None, true) => Ok(Self::Manual { action_id }),
+            _ => Err(Error::InvalidInput(
+                "Use a meeting and summary action ID, or a manual action ID alone.".into(),
+            )),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct File<T> {
+    schema_version: u32,
+    items: T,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManualAction {
+    pub id: String,
+    pub text: String,
+    pub owner_person_id: Option<PersonId>,
+    pub due: Option<NaiveDate>,
+    pub meeting_id: Option<MeetingId>,
+    pub status: ActionStatus,
+    pub created_at: DateTime<FixedOffset>,
+    pub updated_at: DateTime<FixedOffset>,
+    pub status_updated_at: Option<DateTime<FixedOffset>>,
+}
+
+impl ManualAction {
+    pub fn revision(&self) -> String {
+        schema::sha256_hex(&serde_json::to_vec(self).expect("serializable action"))
+    }
+
+    pub(crate) fn touch(&mut self) {
+        self.updated_at = schema::now();
+    }
+
+    pub(crate) fn resolved(&self, lib: &Library) -> Result<Self> {
+        let mut item = self.clone();
+        if let Some(id) = &self.owner_person_id {
+            item.owner_person_id = ops::resolve_merged_person_id(lib, id)?;
+        }
+        Ok(item)
+    }
+
+    fn check(&self, lib: &Library, expected: Option<&str>) -> Result<Self> {
+        if lifecycle::manual_action_deletion_pending(lib, &self.id)? {
+            return Err(Error::Service {
+                code: "deletion_pending",
+                message: "Finish deleting the meeting before changing this action.".into(),
+            });
+        }
+        if let Some(id) = &self.meeting_id {
+            check_deletion(lib, id)?;
+        }
+        let current = self.resolved(lib)?;
+        if expected.is_some_and(|v| v != current.revision()) {
+            return Err(Error::Service {
+                code: "action_changed",
+                message: "This action changed. Read it again before continuing.".into(),
+            });
+        }
+        Ok(current)
+    }
+}
+
+fn check_deletion(lib: &Library, id: &MeetingId) -> Result<()> {
+    if lifecycle::deletion_pending(lib, id)? {
+        return Err(Error::Service {
+            code: "deletion_pending",
+            message: "This meeting is being deleted.".into(),
+        });
+    }
+    Ok(())
+}
+
+#[derive(Clone, Default, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Create {
+    pub text: String,
+    pub owner: Option<PersonId>,
+    pub due: Option<NaiveDate>,
+    pub meeting_id: Option<MeetingId>,
+}
+
+#[derive(Clone, Default, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Edit {
+    pub text: Option<String>,
+    pub owner: Option<PersonId>,
+    pub clear_owner: bool,
+    pub due: Option<NaiveDate>,
+    pub clear_due: bool,
+    pub meeting_id: Option<MeetingId>,
+    pub clear_meeting: bool,
+    pub expected: Option<String>,
+}
+
+fn text(value: &str) -> Result<&str> {
+    let value = value.trim();
+    if value.is_empty()
+        || value.chars().count() > 4096
+        || value.chars().any(crate::names::is_name_control)
+    {
+        return Err(Error::InvalidInput(
+            "Enter a single line of action text, up to 4096 characters.".into(),
+        ));
+    }
+    Ok(value)
+}
+
+fn check_links(lib: &Library, owner: Option<&PersonId>, meeting: Option<&MeetingId>) -> Result<()> {
+    if let Some(owner) = owner {
+        lib.load_person(owner)?;
+        if ops::pending_person_merge(lib)?.is_some_and(|p| &p.source == owner)
+            || crate::cleanup::pending_entry(
+                lib.root(),
+                &crate::cleanup::Target::Person(owner.clone()),
+            )?
+            .is_some()
+        {
+            return Err(Error::InvalidInput(
+                "Finish the pending profile change before assigning this action.".into(),
+            ));
+        }
+    }
+    if let Some(id) = meeting {
+        check_deletion(lib, id)?;
+        if lib.load_meeting(id)?.processing.status == ProcessingStatus::Provisional {
+            return Err(Error::InvalidInput(
+                "Wait for the meeting to finish processing.".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn before_merge(tx: &WriteTx<'_>) -> Result<bool> {
+    let linked = load(tx.library())?
+        .iter()
+        .any(|a| a.owner_person_id.is_some());
+    if linked {
+        tx.index_changed(IndexItem::ManualActions)?;
+    }
+    Ok(linked)
+}
+
+pub fn load(lib: &Library) -> Result<Vec<ManualAction>> {
+    let path = lib.root().join(paths::ACTIONS_JSON);
+    let file: File<Vec<ManualAction>> = match fsutil::read_json(&path) {
+        Ok(file) => file,
+        Err(Error::NotFound(_)) if !path.is_symlink() => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    if file.schema_version != VERSION {
+        return Err(Error::Schema("Unsupported actions.json version.".into()));
+    }
+    let mut ids = BTreeSet::new();
+    for item in &file.items {
+        if !item
+            .id
+            .strip_prefix("ma-")
+            .is_some_and(|id| id.len() == 12 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+            || !ids.insert(&item.id)
+            || text(&item.text).is_err()
+        {
+            return Err(Error::Schema(
+                "Invalid or duplicate manual action in actions.json.".into(),
+            ));
+        }
+    }
+    Ok(file.items)
+}
+
+pub(crate) fn save(tx: &WriteTx<'_>, items: &[ManualAction]) -> Result<()> {
+    let path = tx.root().join(paths::ACTIONS_JSON);
+    let bytes = fsutil::json_bytes(
+        &path,
+        &File {
+            schema_version: VERSION,
+            items,
+        },
+    )?;
+    tx.index_changed(IndexItem::ManualActions)?;
+    fsutil::write_atomic_with_mode(&path, &bytes, Some(0o600))
+}
+
+fn publish(tx: &WriteTx<'_>, index: &mut Index, items: &[ManualAction]) -> Result<()> {
+    save(tx, items)?;
+    index.refresh_manual_actions(tx)
+}
+
+fn position(items: &[ManualAction], id: &str) -> Result<usize> {
+    items
+        .iter()
+        .position(|a| a.id == id)
+        .ok_or_else(|| Error::NotFound("manual action".into()))
+}
+
+pub fn get(lib: &Library, id: &str) -> Result<ManualAction> {
+    let items = load(lib)?;
+    items[position(&items, id)?].resolved(lib)
+}
+
+pub fn create(tx: &mut WriteTx<'_>, index: &mut Index, spec: Create) -> Result<ManualAction> {
+    let lib = tx.library();
+    let mut items = load(lib)?;
+    let value = text(&spec.text)?;
+    check_links(lib, spec.owner.as_ref(), spec.meeting_id.as_ref())?;
+    let id = loop {
+        let id = format!("ma-{:012x}", rand::random::<u64>() & 0xFFFF_FFFF_FFFF);
+        if !items.iter().any(|a| a.id == id) {
+            break id;
+        }
+    };
+    let now = schema::now();
+    let action = ManualAction {
+        id,
+        text: value.into(),
+        owner_person_id: spec.owner,
+        meeting_id: spec.meeting_id,
+        due: spec.due,
+        status: ActionStatus::Open,
+        created_at: now,
+        updated_at: now,
+        status_updated_at: None,
+    };
+    items.push(action.clone());
+    publish(tx, index, &items)?;
+    Ok(action)
+}
+
+pub fn edit(tx: &mut WriteTx<'_>, index: &mut Index, id: &str, spec: Edit) -> Result<ManualAction> {
+    if spec.text.is_none()
+        && spec.owner.is_none()
+        && !spec.clear_owner
+        && spec.due.is_none()
+        && !spec.clear_due
+        && spec.meeting_id.is_none()
+        && !spec.clear_meeting
+    {
+        return Err(Error::InvalidInput(
+            "Choose an action field to change.".into(),
+        ));
+    }
+    if (spec.owner.is_some() && spec.clear_owner)
+        || (spec.due.is_some() && spec.clear_due)
+        || (spec.meeting_id.is_some() && spec.clear_meeting)
+    {
+        return Err(Error::InvalidInput(
+            "Choose either a new value or clear the field.".into(),
+        ));
+    }
+    let lib = tx.library();
+    let mut items = load(lib)?;
+    let i = position(&items, id)?;
+    let item = &mut items[i];
+    item.check(lib, spec.expected.as_deref())?;
+    check_links(lib, spec.owner.as_ref(), spec.meeting_id.as_ref())?;
+    let before = item.clone();
+    if let Some(value) = spec.text {
+        item.text = text(&value)?.into();
+    }
+    if spec.clear_owner || spec.owner.is_some() {
+        item.owner_person_id = spec.owner;
+    }
+    if spec.clear_due || spec.due.is_some() {
+        item.due = spec.due;
+    }
+    if spec.clear_meeting || spec.meeting_id.is_some() {
+        item.meeting_id = spec.meeting_id;
+    }
+    if *item != before {
+        item.touch();
+        publish(tx, index, &items)?;
+    }
+    items[i].resolved(lib)
+}
+
+pub fn set_status(
+    tx: &mut WriteTx<'_>,
+    index: &mut Index,
+    id: &str,
+    status: ActionStatus,
+    expected: Option<&str>,
+) -> Result<ManualAction> {
+    change_status(tx, index, id, status, expected, Some(schema::now()))
+}
+
+/// Undo restores the previous status timestamp but advances the item revision.
+pub fn restore_status(
+    tx: &mut WriteTx<'_>,
+    index: &mut Index,
+    id: &str,
+    status: ActionStatus,
+    expected: &str,
+    updated: Option<DateTime<FixedOffset>>,
+) -> Result<ManualAction> {
+    change_status(tx, index, id, status, Some(expected), updated)
+}
+
+fn change_status(
+    tx: &mut WriteTx<'_>,
+    index: &mut Index,
+    id: &str,
+    status: ActionStatus,
+    expected: Option<&str>,
+    updated: Option<DateTime<FixedOffset>>,
+) -> Result<ManualAction> {
+    let lib = tx.library();
+    let mut items = load(lib)?;
+    let i = position(&items, id)?;
+    let item = &mut items[i];
+    item.check(lib, expected)?;
+    if item.status != status {
+        item.status = status;
+        item.touch();
+        item.status_updated_at = updated;
+        publish(tx, index, &items)?;
+    }
+    items[i].resolved(lib)
+}
+
+pub fn delete(
+    tx: &mut WriteTx<'_>,
+    index: &mut Index,
+    id: &str,
+    expected: &str,
+) -> Result<ManualAction> {
+    let mut items = load(tx.library())?;
+    let i = position(&items, id)?;
+    let removed = items[i].check(tx.library(), Some(expected))?;
+    items.remove(i);
+    publish(tx, index, &items)?;
+    Ok(removed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::index::{ActionQuery, IndexDatabase};
+
+    #[test]
+    fn standalone_actions_survive_index_loss_and_reject_unreadable_or_future_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = Library::open(tmp.path()).unwrap();
+        let item = ops::with_index(&lib, |tx, index| {
+            create(
+                tx,
+                index,
+                Create {
+                    text: "Confirm the route".into(),
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap();
+        let path = tmp.path().join(paths::ACTIONS_JSON);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        let restored = tempfile::tempdir().unwrap();
+        std::fs::copy(&path, restored.path().join(paths::ACTIONS_JSON)).unwrap();
+        let only = Library::open_existing(restored.path()).unwrap();
+        assert_eq!(
+            Index::health(only.root()).unwrap().database,
+            IndexDatabase::Missing
+        );
+        only.write(Index::repair_pending).unwrap();
+        let index = Index::open_for_actions(&only).unwrap();
+        assert_eq!(index.count_meetings_without_summary().unwrap(), 0);
+        assert_eq!(
+            index.list_actions(&ActionQuery::default()).unwrap()[0].action_id,
+            item.id
+        );
+        for bad in ["{", r#"{"schema_version":2,"items":[]}"#] {
+            std::fs::write(&path, bad).unwrap();
+            assert!(
+                ops::with_index(&lib, |tx, index| create(
+                    tx,
+                    index,
+                    Create {
+                        text: "New task".into(),
+                        ..Default::default()
+                    }
+                ))
+                .is_err()
+            );
+            assert!(lib.write(|tx| Index::rebuild(tx)).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), bad);
+        }
+    }
+
+    #[test]
+    fn upgrade_from_14_and_repair_of_interrupted_write_are_targeted_and_fenced() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = Library::open(tmp.path()).unwrap();
+        let mut item = ops::with_index(&lib, |tx, index| {
+            create(
+                tx,
+                index,
+                Create {
+                    text: "Review quote".into(),
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap();
+        rusqlite::Connection::open(Index::path(lib.root()))
+            .unwrap()
+            .execute_batch(
+                "DROP TABLE manual_actions; DROP TABLE manual_actions_fts;
+             UPDATE meta SET value='14' WHERE key='schema_version';",
+            )
+            .unwrap();
+        let health = Index::health(lib.root()).unwrap();
+        assert!(health.is_current() && health.backfill_pending() && !health.rebuild);
+        let select = || {
+            Index::open_for_actions(&lib)
+                .unwrap()
+                .list_actions(&ActionQuery::default())
+                .unwrap()
+        };
+        assert_eq!(select()[0].revision, Some(item.revision()));
+        assert!(!Index::health(lib.root()).unwrap().needs_maintenance());
+        let stale = item.revision();
+        item.text = "Review budget".into();
+        lib.write(|tx| save(tx, std::slice::from_ref(&item)))
+            .unwrap();
+        let plan = Index::repair_scope(&lib).unwrap();
+        assert!(plan.health.manual_actions && !plan.health.rebuild);
+        item.text = "Review terms".into();
+        lib.write(|tx| save(tx, std::slice::from_ref(&item)))
+            .unwrap();
+        assert_eq!(
+            plan.check(&Index::repair_scope(&lib).unwrap())
+                .unwrap_err()
+                .code(),
+            crate::confirmation::CHANGED_CODE
+        );
+        assert!(lib.write(Index::repair_pending).unwrap().manual_actions);
+        assert_eq!(select()[0].text, item.text);
+        // A rebuild covers changes without a separate pending action flag.
+        std::fs::write(
+            lib.root().join(".index/pending.json"),
+            r#"{"rebuild":true}"#,
+        )
+        .unwrap();
+        item.text = "Review contract".into();
+        lib.write(|tx| save(tx, std::slice::from_ref(&item)))
+            .unwrap();
+        assert!(Index::open_for_actions(&lib).is_err());
+        lib.write(Index::repair_pending).unwrap();
+        assert_eq!(select()[0].text, item.text);
+        assert_eq!(
+            ops::with_index(&lib, |tx, index| delete(tx, index, &item.id, &stale))
+                .unwrap_err()
+                .code(),
+            "action_changed"
+        );
+    }
+}

@@ -501,21 +501,32 @@ pub fn pending_person_merge(lib: &Library) -> Result<Option<MergePeople>> {
 /// Resolves attendance recorded before a merge. A restored profile (Undo)
 /// takes precedence over its saved redirect, and a missing target is unlinked.
 pub fn resolve_merged_person(lib: &Library, source: &PersonId) -> Result<Option<Person>> {
+    Ok(walk_redirects(lib, source)?.1)
+}
+
+pub fn resolve_merged_person_id(lib: &Library, source: &PersonId) -> Result<Option<PersonId>> {
+    Ok(resolve_merged_person(lib, source)?.map(|p| p.id))
+}
+
+pub(super) fn walk_redirects(
+    lib: &Library,
+    source: &PersonId,
+) -> Result<(PersonId, Option<Person>)> {
     let mut id = source.clone();
     let mut visited = HashSet::new();
     while visited.insert(id.clone()) {
         match lib.load_person(&id) {
-            Ok(person) => return Ok(Some(person)),
+            Ok(person) => return Ok((id, Some(person))),
             Err(Error::NotFound(_)) => {}
             Err(error) => return Err(error),
         }
         id = match fsutil::read_json(&merge_redirect_path(lib.root(), &id)) {
             Ok(keep) => keep,
-            Err(Error::NotFound(_)) => return Ok(None),
+            Err(Error::NotFound(_)) => return Ok((id, None)),
             Err(error) => return Err(error),
         };
     }
-    Ok(None)
+    Err(Error::Schema("Profile redirects form a cycle.".into()))
 }
 
 pub(crate) fn merge_redirect_path(root: &Path, source: &PersonId) -> PathBuf {
@@ -745,6 +756,7 @@ pub fn merge_people(
             return Err(enrollment_conflict(&dest));
         }
     }
+    let refresh = crate::manual_actions::before_merge(tx)?;
     save_merge_redirect(tx, &request.source, &request.keep)?;
     let listed: Vec<_> = pending
         .verified_enrollment
@@ -773,6 +785,9 @@ pub fn merge_people(
     let people = lib.root().join(crate::paths::PEOPLE_DIR);
     fsutil::sync_dir(&people)?;
     index.remove_person(tx, &request.source)?;
+    if refresh {
+        index.refresh_manual_actions(tx)?;
+    }
     fs::remove_file(&path).map_err(|e| Error::io_at(&path, e))?;
     fsutil::sync_dir(&people)?;
     Ok(MergePeopleOutcome {

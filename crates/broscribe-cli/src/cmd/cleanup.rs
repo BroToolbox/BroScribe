@@ -275,7 +275,8 @@ pub(super) fn retry(
     let outcome = match &target {
         Target::Meeting(id) => {
             if entry.preview_only || entry.is_meeting_preview() {
-                let report = lifecycle::recheck_delete_preview(&lib, probe, &opts, id, check)?;
+                let mut report = lifecycle::recheck_delete_preview(&lib, probe, &opts, id, check)?;
+                report.apply_action_preference(config.actions.on_meeting_delete)?;
                 let mut value = to_value(&report)?;
                 super::lifecycle::add_left_in_place(&mut value, &report.left_in_place)?;
                 if let Some(pending) = &report.pending {
@@ -285,11 +286,9 @@ pub(super) fn retry(
                     json!({"target": target.key(), "state": "confirm_meeting", "meeting_preview": value}),
                     |out| {
                         if let Some(token) = &report.preview_confirmation {
-                            let confirm = super::format_bound_removal_command(
-                                &cli,
-                                &library_fp,
-                                &["delete", id.as_str(), "--yes", "--expect-preview", token],
-                            );
+                            let confirm = super::lifecycle::confirmation_command(
+                                out, &cli, &library_fp, &report, token,
+                            )?;
                             writeln!(out, "Review with {cli} delete {id} --dry-run. Confirm the plan with {confirm}.")
                         } else {
                             writeln!(out, "{target}: {}", value["pending_summary"].as_str().unwrap_or("Still pending."))

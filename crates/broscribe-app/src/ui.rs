@@ -7359,7 +7359,7 @@ mod tests {
             };
             delete_meeting(&lib, &FakeProcessProbe::new(1), &opts, &id).unwrap();
             state.update(cx, |state, cx| {
-                state.meeting_deleted(id.clone(), "Synthetic meeting", 0, None, cx);
+                state.meeting_deleted(id.clone(), "Synthetic meeting", 0, None, None, cx);
                 state.rerun_search(cx);
             });
         });

@@ -575,6 +575,93 @@ fn delete_removes_the_meeting_and_its_derived_data_only() {
 }
 
 #[test]
+fn pending_meeting_delete_removes_only_the_confirmed_manual_action_revisions() {
+    use crate::manual_actions::{self, Create};
+
+    let fx = Fx::new();
+    let (m, owner) = populated(&fx, Handling::Copy);
+    let create = |text: &str, linked: bool| {
+        ops::with_index(&fx.lib, |tx, index| {
+            manual_actions::create(
+                tx,
+                index,
+                Create {
+                    text: text.into(),
+                    meeting_id: linked.then(|| m.id.clone()),
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap()
+    };
+    let mut changed = create("Send the sample", true);
+    let mut missing_owner = create("File the sample", true);
+    let unchanged = create("Check the draft", true);
+    let added = create("Review the sample", false);
+    let file = ledger::Store::library(fx.lib.root()).file(&Owner::Meeting(m.id.clone()));
+    let saved = fs::read(&file).unwrap();
+    fs::write(&file, b"{ torn").unwrap();
+    let preview = remember_delete_refusal(&fx.lib, &fx.probe, &fx.opts(), &m.id).unwrap();
+    assert!(preview.pending.unwrap().preview_only);
+    assert!(!manual_action_deletion_pending(&fx.lib, &changed.id).unwrap());
+
+    let pending = delete_meeting_with_actions(
+        &fx.lib,
+        &fx.probe,
+        &fx.opts(),
+        &m.id,
+        None,
+        DeleteActionChoice {
+            choice: Some(MeetingDeleteActions::Delete),
+            ..Default::default()
+        },
+        || Ok(()),
+    )
+    .unwrap();
+    assert_eq!(pending.state, DeleteState::CleanupPending);
+    assert!(pending.manual_actions_admitted);
+    assert!(!pending.pending.as_ref().unwrap().is_meeting_preview());
+    assert!(manual_action_deletion_pending(&fx.lib, &changed.id).unwrap());
+    let refusal = ops::with_index(&fx.lib, |tx, index| {
+        manual_actions::delete(tx, index, &changed.id, &changed.revision())
+    })
+    .unwrap_err();
+    assert_eq!(refusal.code(), "deletion_pending");
+
+    // Outside changes after admission must not turn a retry into broader consent.
+    fs::write(&file, saved).unwrap();
+    changed.owner_person_id = Some(owner);
+    // Both this ID and the original empty owner resolve to no live profile.
+    missing_owner.owner_person_id = Some(PersonId::parse("p-111111").unwrap());
+    let mut items = [changed.clone(), missing_owner.clone(), unchanged, added];
+    fx.lib.write(|tx| manual_actions::save(tx, &items)).unwrap();
+    let error = delete_meeting(&fx.lib, &fx.probe, &fx.opts(), &m.id).unwrap_err();
+    assert_eq!(error.code(), crate::confirmation::CHANGED_CODE);
+    assert!(fx.lib.meeting_exists(&m.id).unwrap());
+
+    // A crash after the first unlink must instead let cleanup finish safely.
+    let mut entry = pending.pending.unwrap();
+    entry.untouched = false;
+    items[3].meeting_id = Some(m.id.clone());
+    fx.lib
+        .write(|tx| {
+            cleanup::put_pending(tx, &entry)?;
+            manual_actions::save(tx, &items)
+        })
+        .unwrap();
+    let retry = delete_meeting(&fx.lib, &fx.probe, &fx.opts(), &m.id).unwrap();
+    assert_eq!(retry.state, DeleteState::Deleted);
+    let saved = manual_actions::load(&fx.lib).unwrap();
+    assert_eq!(saved.len(), 3);
+    assert_eq!(saved[0].text, changed.text);
+    assert_eq!(saved[0].owner_person_id, changed.owner_person_id);
+    assert_eq!(saved[1].owner_person_id, missing_owner.owner_person_id);
+    assert_eq!(saved[2].id, items[3].id);
+    assert!(saved.iter().all(|action| action.meeting_id.is_none()));
+    assert!(!manual_action_deletion_pending(&fx.lib, &changed.id).unwrap());
+}
+
+#[test]
 fn delete_never_touches_referenced_originals() {
     let fx = Fx::new();
     let external = fx.tmp.path().join("elsewhere");

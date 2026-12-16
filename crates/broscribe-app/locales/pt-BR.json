@@ -107,6 +107,82 @@
   "confirm.what_changes": "O que muda",
   "confirm.what_stays": "O que permanece",
   "confirm.irreversible": "Esta ação não pode ser desfeita.",
+  "delete.meeting.title": "Excluir reunião permanentemente?",
+  "delete.meeting.named": "Excluir “{title}” permanentemente?",
+  "delete.meeting.content": "A transcrição, o resumo, as decisões, as ações do resumo, os resultados dos modelos, os marcadores, as notas e os dados de busca desta reunião serão excluídos.",
+  "delete.meeting.files": {
+    "one": "{n} arquivo de gravação salvo será excluído.",
+    "other": "{n} arquivos de gravação salvos serão excluídos."
+  },
+  "delete.meeting.samples": {
+    "one": "{n} amostra de voz obtida nesta reunião será excluída.",
+    "other": "{n} amostras de voz obtidas nesta reunião serão excluídas."
+  },
+  "delete.meeting.caches": {
+    "one": "{n} arquivo do cache de reprodução será excluído.",
+    "other": "{n} arquivos do cache de reprodução serão excluídos."
+  },
+  "delete.meeting.jobs": {
+    "one": "O histórico de {n} tarefa em segundo plano e seus arquivos serão excluídos.",
+    "other": "O histórico de {n} tarefas em segundo plano e seus arquivos serão excluídos."
+  },
+  "delete.meeting.people": {
+    "one": "A voz de {n} pessoa será verificada novamente.",
+    "other": "As vozes de {n} pessoas serão verificadas novamente."
+  },
+  "delete.meeting.keep_people": "As pessoas e as outras amostras de voz serão mantidas.",
+  "delete.meeting.keep_exports": "Os arquivos exportados permanecem onde você os salvou.",
+  "delete.meeting.originals": {
+    "one": "{n} arquivo original usado por referência será mantido.",
+    "other": "{n} arquivos originais usados por referência serão mantidos."
+  },
+  "delete.meeting.only_copy": "Esta é a única cópia da gravação. Ela foi movida para a biblioteca na importação. Excluir a reunião também exclui a gravação para sempre.",
+  "delete.meeting.checking": "Verificando o que será excluído…",
+  "delete.meeting.deleting": "Excluindo a reunião…",
+  "delete.meeting.changed": "Os itens a excluir mudaram. Confira antes de confirmar novamente.",
+  "delete.manual.linked": {
+    "one": "{n} ação manual vinculada",
+    "other": "{n} ações manuais vinculadas"
+  },
+  "delete.manual.remove": {
+    "one": "{n} ação manual vinculada a esta reunião será excluída.",
+    "other": "{n} ações manuais vinculadas a esta reunião serão excluídas."
+  },
+  "delete.manual.retain": {
+    "one": "{n} ação manual será mantida sem o vínculo com a reunião.",
+    "other": "{n} ações manuais serão mantidas sem o vínculo com a reunião."
+  },
+  "delete.manual.keep": "Manter sem vínculo",
+  "delete.manual.delete": "Excluir",
+  "delete.manual.remember": "Lembrar minha escolha",
+  "delete.manual.save_failed": "Não foi possível salvar sua escolha. Tente de novo nas configurações de armazenamento.",
+  "settings.storage.manual_actions": "Ações manuais",
+  "settings.storage.manual_note": "Ao excluir uma reunião, o que fazer com as ações manuais vinculadas a ela?",
+  "settings.storage.manual_ask": "Perguntar sempre",
+  "settings.storage.manual_keep": "Manter as ações sem vínculo com a reunião",
+  "settings.storage.manual_delete": "Excluir as ações junto com a reunião",
+  "forget.title": "Esquecer {name}?",
+  "forget.self_title": "Esquecer seu perfil?",
+  "forget.profile": "O perfil de {name} e suas notas",
+  "forget.self_profile": "Seu perfil e suas notas",
+  "forget.samples": {
+    "one": "{n} amostra de voz",
+    "other": "{n} amostras de voz"
+  },
+  "forget.self_samples": {
+    "one": "{n} amostra da sua voz",
+    "other": "{n} amostras da sua voz"
+  },
+  "forget.photos": "As fotos do diretório salvas em cache",
+  "forget.speakers": {
+    "one": "Os participantes identificados como {name} em {n} reunião ficam sem nome",
+    "other": "Os participantes identificados como {name} em {n} reuniões ficam sem nome"
+  },
+  "forget.attendance": "{name} sai das listas de participantes",
+  "forget.self_attendance": "Você sai das listas de participantes",
+  "forget.meetings": "As reuniões, suas transcrições e gravações",
+  "forget.microphone": "Nas novas gravações, a faixa do seu microfone continua identificada como “Me”",
+  "forget.manual_actions": "As ações manuais dessa pessoa ficam sem responsável.",
   "record.recovery.storage": "Abrir configurações de Armazenamento",
   "record.recovery.setup": "Mostrar assistente de configuração",
   "record.recovery.updates": "Abrir configurações de atualização",
@@ -655,6 +731,7 @@
   "settings.repair.accept": "Reparar",
   "settings.repair.current": "Antes de cada etapa, o BroScribe verifica os itens da prévia.",
   "settings.repair.current_identity": "Antes de cada etapa, o BroScribe verifica os itens da prévia. As verificações em segundo plano usam as configurações em vigor quando são executadas.",
+  "settings.repair.manual_actions": "O índice de busca precisa atualizar as ações manuais da biblioteca.",
   "settings.repair.profile_index": "Verificar no índice as entradas de {profiles} e {meetings}. Atualizar a empresa e o cargo com os dados dos perfis e remover as entradas de arquivos ausentes. Se for preciso reconstruir o índice, ele será substituído e os vetores de busca sem uso serão removidos.",
   "settings.repair.profiles_pending": "O índice de busca precisa atualizar a empresa e o cargo com os dados dos perfis salvos.",
   "settings.repair.profiles": {

@@ -63,7 +63,9 @@ use rusqlite::config::DbConfig;
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
-pub use enrichment::{ActionItem, ActionQuery, DecisionItem, DecisionQuery, TemplateHit};
+pub use enrichment::{
+    ActionItem, ActionQuery, ActionSource, DecisionItem, DecisionQuery, TemplateHit,
+};
 pub use page::{
     CURSOR_MISMATCH, CURSOR_STALE, CursorRequest, INVALID_CURSOR, IndexRevision, MAX_CURSOR_LEN,
     MAX_PAGE_SIZE, Page, PageCursor,
@@ -134,11 +136,13 @@ struct PendingRepair {
     meetings: BTreeSet<MeetingId>,
     #[serde(default)]
     people: BTreeSet<PersonId>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    manual_actions: bool,
 }
 
 impl PendingRepair {
     fn is_empty(&self) -> bool {
-        !self.rebuild && self.meetings.is_empty() && self.people.is_empty()
+        !self.rebuild && !self.manual_actions && self.meetings.is_empty() && self.people.is_empty()
     }
 
     fn contains(&self, item: &IndexItem) -> bool {
@@ -146,6 +150,7 @@ impl PendingRepair {
             || match item {
                 IndexItem::Meeting(id) => self.meetings.contains(id),
                 IndexItem::Person(id) => self.people.contains(id),
+                IndexItem::ManualActions => self.manual_actions,
             }
     }
 
@@ -153,6 +158,7 @@ impl PendingRepair {
         match item {
             IndexItem::Meeting(id) => self.meetings.insert(id.clone()),
             IndexItem::Person(id) => self.people.insert(id.clone()),
+            IndexItem::ManualActions => !std::mem::replace(&mut self.manual_actions, true),
         };
     }
 
@@ -160,6 +166,7 @@ impl PendingRepair {
         match item {
             IndexItem::Meeting(id) => self.meetings.remove(id),
             IndexItem::Person(id) => self.people.remove(id),
+            IndexItem::ManualActions => std::mem::take(&mut self.manual_actions),
         };
     }
 
@@ -171,6 +178,7 @@ impl PendingRepair {
         let before = read_pending(root)?;
         let mut listed = before.clone();
         listed.rebuild |= self.rebuild;
+        listed.manual_actions |= self.manual_actions;
         listed.meetings.extend(self.meetings.iter().cloned());
         listed.people.extend(self.people.iter().cloned());
         if listed != before {
@@ -224,6 +232,8 @@ pub struct IndexHealth {
     /// whose folders were removed by hand after a damaged-ledger refusal.
     pub meetings: BTreeSet<MeetingId>,
     pub people: BTreeSet<PersonId>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub manual_actions: bool,
     /// True when an additive in-place schema upgrade left targeted backfill work
     /// (re-reading canonical files into new columns/tables) while keeping
     /// existing searches readable without a repair banner.
@@ -239,6 +249,7 @@ impl IndexHealth {
     /// Existing searches are current. Additive upgrades can still need maintenance.
     pub fn is_current(&self) -> bool {
         !self.rebuild
+            && !self.manual_actions
             && self.meetings.is_empty()
             && self.people.is_empty()
             && self.unreadable_folders.is_empty()
@@ -249,6 +260,14 @@ impl IndexHealth {
     /// existing searches readable without a repair banner.
     pub fn backfill_pending(&self) -> bool {
         self.backfill.any()
+    }
+
+    pub fn needs_profile_backfill(&self) -> bool {
+        self.backfill.people_crm
+    }
+
+    pub fn needs_manual_actions(&self) -> bool {
+        self.manual_actions || self.backfill.manual_actions
     }
 
     /// Whether [`Index::repair_pending`] or background index maintenance has
@@ -272,7 +291,7 @@ pub struct IndexRepairScope {
 impl IndexRepairScope {
     /// Number of person profiles covered by a pending additive backfill.
     pub fn backfill_people(&self) -> usize {
-        if self.health.rebuild || !self.health.backfill_pending() {
+        if self.health.rebuild || !self.health.backfill.people_crm {
             return 0;
         }
         self.files
@@ -296,10 +315,16 @@ impl IndexRepairScope {
             return Err(changed("The search index now needs a full rebuild."));
         }
         if !self.health.rebuild
-            && !self.health.backfill_pending()
-            && current.health.backfill_pending()
+            && !self.health.needs_profile_backfill()
+            && current.health.needs_profile_backfill()
         {
             return Err(changed("The search index now needs an upgrade backfill."));
+        }
+        if !self.health.rebuild
+            && !self.health.needs_manual_actions()
+            && current.health.needs_manual_actions()
+        {
+            return Err(changed("Manual actions now need index repair."));
         }
         // A backfill can leave a skipped profile pending. Require a previewed
         // hash here and compare it with the current file below.
@@ -329,6 +354,9 @@ impl IndexRepairScope {
         let mut people_changed = false;
         for (path, revision) in &current.files {
             if self.files.get(path) != Some(revision) {
+                if path.ends_with(paths::ACTIONS_JSON) {
+                    return Err(changed("Manual actions changed since the preview."));
+                }
                 if path.ends_with(paths::MEETING_JSON) {
                     meetings_changed = true;
                 } else {
@@ -358,6 +386,7 @@ impl IndexRepairScope {
 pub(crate) enum IndexItem {
     Meeting(MeetingId),
     Person(PersonId),
+    ManualActions,
 }
 
 /// What [`Index::repair_pending`] did.
@@ -366,6 +395,8 @@ pub struct RepairReport {
     /// Set when [`IndexHealth::rebuild`] asked for it and the index was
     /// rebuilt from the files.
     pub rebuilt: Option<RebuildReport>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub manual_actions: bool,
     /// Meetings re-indexed from their files.
     pub meetings: usize,
     /// People re-indexed from their files.
@@ -474,6 +505,51 @@ impl Index {
         })
     }
 
+    /// Upgrade just the action rows on first use, without running unrelated recovery.
+    pub fn open_for_actions(lib: &Library) -> Result<Self> {
+        let root = lib.root();
+        let health = Self::health(root)?;
+        // A rebuild request can cover a later action write without listing it.
+        // Never present the previous set as current after an interrupted write.
+        if health.rebuild
+            && health.database == IndexDatabase::Ready
+            && (health.manual_actions || canonical_file_present(&root.join(paths::ACTIONS_JSON))?)
+        {
+            return Err(Error::Service {
+                code: "index_upgrade_incomplete",
+                message: "Repair the library index to see up-to-date actions.".into(),
+            });
+        }
+        if health.needs_manual_actions() {
+            let _guard = crate::lock::LibraryLock::acquire(root, Duration::ZERO)?;
+            let health = Self::health(root)?;
+            if health.rebuild {
+                return Err(missing_index());
+            }
+            if health.needs_manual_actions() {
+                Self::open(root)?.replace_manual_actions(lib)?;
+                clear_pending(root, &BTreeSet::from([IndexItem::ManualActions]))?;
+            }
+        }
+        Self::open_unmigrated(root)
+    }
+
+    fn replace_manual_actions(&mut self, lib: &Library) -> Result<()> {
+        let t = self.write_tx()?;
+        t.execute_batch("DELETE FROM manual_actions; DELETE FROM manual_actions_fts;")
+            .map_err(db)?;
+        write_manual_actions(&t, lib)?;
+        schema::clear_backfill(&t, schema::MANUAL_ACTIONS_BACKFILL)?;
+        schema::bump_revision(&t)?;
+        t.commit().map_err(db)
+    }
+
+    pub fn refresh_manual_actions(&mut self, tx: &WriteTx<'_>) -> Result<()> {
+        self.replace_manual_actions(tx.library())?;
+        tx.index_synced(&IndexItem::ManualActions);
+        Ok(())
+    }
+
     /// Use the profile's naming threshold and grouping settings in meeting
     /// and utterance search. Callers without a profile use the defaults.
     pub fn with_review_config(mut self, config: &crate::config::Config) -> Self {
@@ -565,6 +641,7 @@ impl Index {
             }
         }
 
+        write_manual_actions(&t, lib)?;
         let mut seen = HashSet::new();
         let before_scan = report.skipped.len();
         let dirs = if review_backfill {
@@ -765,6 +842,7 @@ impl Index {
             rebuild,
             meetings: pending.meetings,
             people: pending.people,
+            manual_actions: pending.manual_actions,
             unreadable_folders: Vec::new(),
             backfill,
             manually_removed: BTreeSet::new(),
@@ -819,6 +897,10 @@ impl Index {
                 meetings
                     .into_iter()
                     .map(|dir| dir.join(paths::MEETING_JSON)),
+            )
+            .chain(
+                (health.rebuild || health.needs_manual_actions())
+                    .then(|| lib.root().join(paths::ACTIONS_JSON)),
             )
             .map(|path| {
                 // Unreadable inputs are already left pending by repair.
@@ -880,6 +962,7 @@ impl Index {
             .then(|| lib.meeting_lookup_for_repair(&mut branch_errors))
             .transpose()?;
         let complete_scan = branch_errors.is_empty();
+        let refresh_actions = health.needs_manual_actions();
         report.skipped = if lookup.is_some() {
             branch_errors
                 .into_iter()
@@ -913,6 +996,11 @@ impl Index {
         }
         if health.backfill.people_crm {
             backfill_people_crm_rows(&lib, &mut index, &health.people, &mut report)?;
+        }
+        if refresh_actions {
+            index.refresh_manual_actions(tx)?;
+            repaired.insert(IndexItem::ManualActions);
+            report.manual_actions = true;
         }
         let meetings = health
             .meetings
@@ -1328,6 +1416,9 @@ fn database_state(lib_root: &Path) -> Result<(IndexDatabase, schema::PendingBack
                 (IndexDatabase::Outdated, schema::PendingBackfill::default())
             } else {
                 let backfill = schema::PendingBackfill {
+                    manual_actions: (v < schema::MANUAL_ACTIONS_VERSION
+                        || schema::has_mark(&conn, schema::MANUAL_ACTIONS_BACKFILL)?)
+                        && canonical_file_present(&lib_root.join(paths::ACTIONS_JSON))?,
                     people_crm: v < schema::PERSON_CRM_VERSION
                         || schema::has_mark(&conn, schema::PEOPLE_CRM_BACKFILL)?,
                 };
@@ -1349,6 +1440,35 @@ fn review_upgrade_pending(conn: &Connection) -> Result<bool> {
         }
         _ => Ok(false),
     }
+}
+
+fn write_manual_actions(conn: &Connection, lib: &Library) -> Result<()> {
+    let mut insert = conn.prepare(
+        "INSERT INTO manual_actions(action_id,text,owner_person_id,due,meeting_id,status,status_updated_at,created_at,created_key,revision)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)"
+    ).map_err(db)?;
+    let mut words = conn
+        .prepare("INSERT INTO manual_actions_fts(action_id,text) VALUES (?1,?2)")
+        .map_err(db)?;
+    for item in crate::manual_actions::load(lib)? {
+        let a = item.resolved(lib)?;
+        insert
+            .execute(params![
+                a.id,
+                a.text,
+                a.owner_person_id.as_ref().map(PersonId::as_str),
+                a.due.map(|d| d.to_string()),
+                a.meeting_id.as_ref().map(MeetingId::as_str),
+                enum_str(&a.status)?,
+                a.status_updated_at.map(|at| at.to_rfc3339()),
+                a.created_at.to_rfc3339(),
+                schema::start_key(&a.created_at),
+                a.revision()
+            ])
+            .map_err(db)?;
+        words.execute([&a.id, &a.text]).map_err(db)?;
+    }
+    Ok(())
 }
 
 fn backfill_people_crm_rows(
@@ -1395,9 +1515,12 @@ fn has_indexable_files(lib: &Library) -> Result<bool> {
     // An uninspectable meeting folder may hold a record. The index must
     // stay incomplete until rebuilt, but can still be opened for writes.
     let mut skipped = Vec::new();
-    Ok(!scan_indexable_folders(lib, &mut skipped)?.is_empty()
-        || !skipped.is_empty()
-        || !person_ids_on_disk(lib)?.is_empty())
+    Ok(
+        canonical_file_present(&lib.root().join(paths::ACTIONS_JSON))?
+            || !scan_indexable_folders(lib, &mut skipped)?.is_empty()
+            || !skipped.is_empty()
+            || !person_ids_on_disk(lib)?.is_empty(),
+    )
 }
 
 fn scan_indexable_folders(lib: &Library, skipped: &mut Vec<SkippedFile>) -> Result<Vec<PathBuf>> {

@@ -52,17 +52,25 @@ pub struct TemplateHit {
     pub snippet: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionSource {
+    Summary,
+    Manual,
+}
+
 /// Filters of [`Index::list_actions`].
 #[derive(Clone, Debug, Default)]
 pub struct ActionQuery {
-    /// Actions owned by this person: the owner speaker is named as them, or
+    pub source: Option<ActionSource>,
+    /// An explicit manual assignment or a summary where the speaker is named as this person, or
     /// (without a named owner speaker) the owner is a line labelled as them
     /// or the provider's owner name is their name or an alias.
     pub owner: Option<PersonId>,
     pub status: Option<ActionStatus>,
-    /// Meetings that started at or after this time.
+    /// Meeting start (or standalone creation) at or after this time.
     pub since: Option<DateTime<FixedOffset>>,
-    /// Meetings that started before this time.
+    /// Meeting start (or standalone creation) before this time.
     pub until: Option<DateTime<FixedOffset>>,
     pub meeting: Option<MeetingId>,
     /// Words the action text must contain (names substituted).
@@ -86,11 +94,14 @@ pub struct DecisionQuery {
 /// One action item with names resolved.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ActionItem {
-    pub meeting_id: MeetingId,
+    pub source: ActionSource,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    pub meeting_id: Option<MeetingId>,
     pub meeting_title: Option<String>,
     pub started_at: DateTime<FixedOffset>,
     pub action_id: String,
-    /// Text with speaker placeholders replaced by current names.
+    /// Literal manual text, or summary text with speaker placeholders replaced by current names.
     pub text: String,
     pub owner_speaker: Option<SpeakerId>,
     /// The person the owner speaker is named as, else the line person the
@@ -702,16 +713,20 @@ type ActionRow = (
     bool,
     String,
     i64,
+    Option<String>,
+    Option<String>,
 );
 
 /// The action rows `q` selects, without order or limit; `None` when its
 /// text holds no searchable term (nothing matches).
-fn action_sql(q: &ActionQuery, labels: bool, meetings: &str) -> Result<Option<Sql>> {
+fn action_sql(q: &ActionQuery, version: u32, meetings: &str) -> Result<Option<Sql>> {
     let mut sql = Sql {
         text: format!(
-            "SELECT m.id, m.title, m.started_at, x.action_id, x.text, x.owner_speaker,
+            "SELECT * FROM (
+               SELECT m.id, m.title, m.started_at, x.action_id, x.text, x.owner_speaker,
                       x.owner_name, x.due, x.at_s, x.status, x.status_source,
-                      x.status_updated_at, x.stale, e.stale, m.started_unix, x.ord
+                      x.status_updated_at, x.stale, e.stale AS enrichment_stale, m.started_unix, x.ord,
+                      NULL AS owner_id, NULL AS revision
                FROM actions x
                JOIN {meetings} m ON m.id = x.meeting_id
                JOIN enrichments e ON e.meeting_id = x.meeting_id
@@ -719,9 +734,8 @@ fn action_sql(q: &ActionQuery, labels: bool, meetings: &str) -> Result<Option<Sq
         ),
         params: Vec::new(),
     };
-    if let Some(status) = &q.status {
-        let n = sql.bind(enum_str(status)?);
-        sql.push(&format!(" AND x.status = ?{n}"));
+    if q.source == Some(ActionSource::Manual) {
+        sql.push(" AND 0");
     }
     if let Some(owner) = &q.owner {
         let n = sql.bind(owner.as_str().to_owned());
@@ -739,10 +753,38 @@ fn action_sql(q: &ActionQuery, labels: bool, meetings: &str) -> Result<Option<Sq
                             WHERE person_id = ?{n}))))"
         ));
     }
-    sql.meeting_filters(q.since.as_ref(), q.until.as_ref(), q.meeting.as_ref());
-    if !sql.text_filter(q.text.as_deref(), "action", "action_id", labels) {
+    if !sql.text_filter(q.text.as_deref(), "action", "action_id", version >= 7) {
         return Ok(None);
     }
+    if version >= super::schema::MANUAL_ACTIONS_VERSION && q.source != Some(ActionSource::Summary) {
+        sql.push(
+            " UNION ALL
+            SELECT coalesce(x.meeting_id,''), m.title, coalesce(m.started_at,x.created_at),
+                   x.action_id, x.text, NULL, p.name, x.due, 0.0, x.status, 'user',
+                   x.status_updated_at, 0, 0, coalesce(m.started_unix,x.created_key), 0,
+                   x.owner_person_id, x.revision
+            FROM manual_actions x
+            LEFT JOIN meetings m ON m.id=x.meeting_id
+            LEFT JOIN people p ON p.id=x.owner_person_id WHERE 1=1",
+        );
+        if let Some(owner) = &q.owner {
+            let n = sql.bind(owner.as_str().to_owned());
+            sql.push(&format!(" AND x.owner_person_id = ?{n}"));
+        }
+        if let Some(text) = &q.text {
+            let Some(words) = fts_query(text) else {
+                return Ok(None);
+            };
+            let n = sql.bind(words);
+            sql.push(&format!(" AND x.action_id IN (SELECT action_id FROM manual_actions_fts WHERE manual_actions_fts MATCH ?{n})"));
+        }
+    }
+    sql.push(") m WHERE 1=1");
+    if let Some(status) = &q.status {
+        let n = sql.bind(enum_str(status)?);
+        sql.push(&format!(" AND m.status = ?{n}"));
+    }
+    sql.meeting_filters(q.since.as_ref(), q.until.as_ref(), q.meeting.as_ref());
     Ok(Some(sql))
 }
 
@@ -852,10 +894,10 @@ impl Index {
     }
 
     fn list_actions_in_snapshot(&self, q: &ActionQuery) -> Result<Vec<ActionItem>> {
-        let Some(mut sql) = action_sql(q, self.version >= 7, self.dated_meetings())? else {
+        let Some(mut sql) = action_sql(q, self.version, self.dated_meetings())? else {
             return Ok(Vec::new());
         };
-        sql.push(" ORDER BY m.started_unix DESC, m.id, x.ord");
+        sql.push(" ORDER BY m.started_unix DESC, m.id, m.ord, m.action_id");
         sql.limit(q.limit);
         let rows = self.action_rows(&sql)?;
         let mut names: Option<(String, Names)> = None;
@@ -877,6 +919,14 @@ impl Index {
             page,
             false,
             |fp| {
+                fp.text(
+                    "source",
+                    q.source.as_ref().map(enum_str).transpose()?.as_deref(),
+                );
+                fp.text(
+                    "manual_text",
+                    q.text.as_deref().and_then(fts_query).as_deref(),
+                );
                 fp.text("owner", q.owner.as_ref().map(PersonId::as_str));
                 let status = q.status.as_ref().map(enum_str).transpose()?;
                 fp.text("status", status.as_deref());
@@ -892,7 +942,7 @@ impl Index {
                 Ok(())
             },
             |after, take| {
-                let Some(mut sql) = action_sql(q, self.version >= 7, self.dated_meetings())? else {
+                let Some(mut sql) = action_sql(q, self.version, self.dated_meetings())? else {
                     return Ok(Vec::new());
                 };
                 match after {
@@ -901,12 +951,20 @@ impl Index {
                         started,
                         meeting,
                         ord,
+                        action,
                     }) => {
                         let condition = after_sql(
                             vec![
                                 ("m.started_unix", Dir::Desc, Value::Text(started.clone())),
-                                ("m.id", Dir::Asc, Value::Text(meeting.as_str().to_owned())),
-                                ("x.ord", Dir::Asc, Value::Integer(*ord)),
+                                (
+                                    "m.id",
+                                    Dir::Asc,
+                                    Value::Text(
+                                        meeting.as_ref().map_or("", MeetingId::as_str).to_owned(),
+                                    ),
+                                ),
+                                ("m.ord", Dir::Asc, Value::Integer(*ord)),
+                                ("m.action_id", Dir::Asc, Value::Text(action.clone())),
                             ],
                             |v| sql.bind(v),
                         );
@@ -914,19 +972,22 @@ impl Index {
                     }
                     Some(_) => return Err(invalid_key()),
                 }
-                sql.push(" ORDER BY m.started_unix DESC, m.id, x.ord");
+                sql.push(" ORDER BY m.started_unix DESC, m.id, m.ord, m.action_id");
                 sql.limit(Some(take));
                 let rows = self.action_rows(&sql)?;
                 let mut names: Option<(String, Names)> = None;
                 rows.into_iter()
                     .map(|row| {
+                        let started = row.14.clone();
+                        let ord = row.15;
+                        let item = self.action_item(&mut names, row)?;
                         let key = PageKey::Action {
-                            started: row.14.clone(),
-                            meeting: MeetingId::parse(&row.0)
-                                .map_err(|e| bad_row("meeting ID", e))?,
-                            ord: row.15,
+                            started,
+                            meeting: item.meeting_id.clone(),
+                            ord,
+                            action: item.action_id.clone(),
                         };
-                        Ok((self.action_item(&mut names, row)?, key))
+                        Ok((item, key))
                     })
                     .collect()
             },
@@ -953,6 +1014,8 @@ impl Index {
                 r.get(13)?,
                 r.get(14)?,
                 r.get(15)?,
+                r.get(16)?,
+                r.get(17)?,
             ))
         })
         .map_err(db)?
@@ -970,20 +1033,35 @@ impl Index {
         let (id, title, started, action_id, text, owner, owner_name, due, at_s) = (
             row.0, row.1, row.2, row.3, row.4, row.5, row.6, row.7, row.8,
         );
-        let n = meeting_names(self, names, &id)?;
         let owner_speaker = owner
             .as_deref()
             .map(|s| SpeakerId::parse(s).map_err(|e| bad_row("speaker ID", e)))
             .transpose()?;
+        let (source, text, owner_person_id, owner) = if row.17.is_some() {
+            let person = row.16.as_deref().map(PersonId::parse).transpose()?;
+            (ActionSource::Manual, text, person, owner_name)
+        } else {
+            let n = meeting_names(self, names, &id)?;
+            (
+                ActionSource::Summary,
+                n.substitute(&text),
+                n.person(owner_speaker, owner_name.as_deref()),
+                n.label(owner_speaker, owner_name),
+            )
+        };
         Ok(ActionItem {
-            meeting_id: MeetingId::parse(&id).map_err(|e| bad_row("meeting ID", e))?,
+            source,
+            revision: row.17,
+            meeting_id: (!id.is_empty())
+                .then(|| MeetingId::parse(&id).map_err(|e| bad_row("meeting ID", e)))
+                .transpose()?,
             meeting_title: title,
             started_at: timestamp(&started)?,
             action_id,
-            text: n.substitute(&text),
+            text,
             owner_speaker,
-            owner_person_id: n.person(owner_speaker, owner_name.as_deref()),
-            owner: n.label(owner_speaker, owner_name),
+            owner_person_id,
+            owner,
             due: due
                 .map(|d| NaiveDate::parse_from_str(&d, "%Y-%m-%d").map_err(|e| bad_row("date", e)))
                 .transpose()?,

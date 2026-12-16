@@ -5,6 +5,7 @@
 use std::path::Path;
 
 use broscribe_core::cleanup::Doubt;
+use broscribe_core::config::MeetingDeleteActions;
 use broscribe_core::lifecycle::{self, DeleteOptions};
 use broscribe_core::{Library, MeetingId, Result};
 use broscribe_ipc::Call;
@@ -86,6 +87,7 @@ pub(super) fn delete(
     meeting: &str,
     dry_run: bool,
     record_refusal: bool,
+    manual_actions: Option<MeetingDeleteActions>,
     expected: Option<&str>,
     expected_library: Option<&str>,
 ) -> Result<()> {
@@ -99,30 +101,38 @@ pub(super) fn delete(
     let probe = ctx.deps.process.as_ref();
     let mut changed = false;
     let check_library = || super::check_expected_library(lib.root(), expected_library);
-    let report = if record_refusal {
+    let preference = config.actions.on_meeting_delete;
+    let mut report = if record_refusal {
         lifecycle::remember_delete_refusal(&lib, probe, &opts, &id)?
     } else if dry_run {
         lifecycle::delete_plan(&lib, probe, &opts, &id)?
-    } else if let Some(expected) = expected {
+    } else {
         check_library()?;
-        match lifecycle::confirm_delete_meeting_checked(
+        match lifecycle::delete_meeting_with_actions(
             &lib,
             probe,
             &opts,
             &id,
             expected,
+            lifecycle::DeleteActionChoice {
+                preference,
+                choice: manual_actions,
+            },
             check_library,
         ) {
-            Err(error) if error.code() == broscribe_core::confirmation::CHANGED_CODE => {
+            Err(error)
+                if expected.is_some()
+                    && error.code() == broscribe_core::confirmation::CHANGED_CODE =>
+            {
                 changed = true;
                 lifecycle::delete_plan(&lib, probe, &opts, &id)?
             }
             other => other?,
         }
-    } else {
-        check_library()?;
-        lifecycle::delete_meeting_checked(&lib, probe, &opts, &id, check_library)?
     };
+    if report.dry_run {
+        report.apply_action_preference(preference)?;
+    }
     let mut value = to_value(&report)?;
     if changed {
         value["preview_changed"] = true.into();
@@ -170,15 +180,46 @@ pub(super) fn delete(
                 "Dismiss the request for meeting:{id} with {dismiss}. Nothing will be deleted."
             )?;
         } else if let Some(token) = &report.preview_confirmation {
-            let confirm = super::format_bound_removal_command(
-                &cli,
-                &library_fp,
-                &["delete", id.as_str(), "--yes", "--expect-preview", token],
-            );
+            let confirm = confirmation_command(out, &cli, &library_fp, &report, token)?;
             writeln!(out, "Review this plan before confirming with {confirm}.")?;
         }
         Ok(())
     })
+}
+
+pub(super) fn confirmation_command(
+    out: &mut dyn std::io::Write,
+    cli: &str,
+    library_fp: &str,
+    report: &lifecycle::DeleteReport,
+    token: &str,
+) -> std::io::Result<String> {
+    let mut args = vec![
+        "delete",
+        report.meeting_id.as_str(),
+        "--yes",
+        "--expect-preview",
+        token,
+    ];
+    if report.manual_actions > 0 {
+        match report.manual_actions_disposition {
+            MeetingDeleteActions::Ask => {
+                writeln!(
+                    out,
+                    "The command below keeps the manual actions. Use --manual-actions delete instead to delete them."
+                )?;
+                args.extend(["--manual-actions", "keep"]);
+            }
+            MeetingDeleteActions::Delete => {
+                writeln!(out, "This also deletes the linked manual actions.")?
+            }
+            MeetingDeleteActions::Keep => writeln!(
+                out,
+                "The linked manual actions will be kept without the meeting."
+            )?,
+        }
+    }
+    Ok(super::format_bound_removal_command(cli, library_fp, &args))
 }
 
 pub(super) fn add_left_in_place(

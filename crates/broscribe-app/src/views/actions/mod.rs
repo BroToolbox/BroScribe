@@ -503,11 +503,11 @@ impl ActionsView {
             Row::Action(i) => {
                 let item = &results.actions[i];
                 Some(Source {
-                    meeting: item.meeting_id.clone(),
+                    meeting: item.meeting_id.clone()?,
                     action: true,
                     id: item.action_id.clone(),
                     at: item.at_s,
-                    stale: item.stale || item.enrichment_stale,
+                    stale: item.revision.is_some() || item.stale || item.enrichment_stale,
                 })
             }
             Row::Decision(i) => {
@@ -528,7 +528,7 @@ impl ActionsView {
         // Remember the source row even if it was opened by pointer or AT.
         self.panes[pane.slot()].selected = Some(if source.action {
             Selection::Action(Key {
-                meeting: source.meeting.clone(),
+                meeting: Some(source.meeting.clone()),
                 id: source.id.clone(),
             })
         } else {

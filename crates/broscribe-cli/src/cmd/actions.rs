@@ -1,20 +1,21 @@
-//! `actions [--owner me|<person>] [--status s] [--since] [--until]
+//! `actions [--source manual|summary] [--owner me|<person>] [--status s] [--since] [--until]
 //! [--meeting] [--query | --query-stdin] [--limit N | --page-size N
 //! [--cursor C]]`,
-//! `actions set-status <meeting> <action-id> <status>` and
+//! `actions add|set|set-status|delete` and
 //! `decisions [--topic t] [--since] [--until] [--meeting]
 //! [--query | --query-stdin]` (plan M2 §2, §10.4). No default limit, unlike
 //! the MCP tools; `--page-size` reads the same keyset pages MCP and the app
 //! read.
 
-use broscribe_core::index::{ActionItem, Index};
+use broscribe_core::index::{ActionItem, ActionSource, Index};
+use broscribe_core::manual_actions::{self, ActionKey, ManualAction};
 use broscribe_core::render::{NameStyle, format_hms};
 use broscribe_core::schema::ActionStatus;
 use broscribe_core::{Error, Library, PersonId, Result, ops};
 use serde_json::{Value, json};
 
 use super::meeting_id;
-use crate::cli::{ActionStatusArg, ActionsArgs, DecisionsArgs};
+use crate::cli::{ActionStatusArg, ActionsArgs, ActionsCmd, DecisionsArgs};
 use crate::query::{
     ActionFilters, DecisionFilters, action_query, decision_query, page_request, page_value,
     resolve_at,
@@ -80,6 +81,7 @@ pub(super) fn list(ctx: &mut Ctx<'_>, mut a: ActionsArgs) -> Result<()> {
     let q = action_query(
         &lib,
         &ActionFilters {
+            source: a.source.map(Into::into),
             owner: a.owner.as_deref(),
             status: a.status.map(status_of),
             since: a.since.as_deref(),
@@ -92,7 +94,7 @@ pub(super) fn list(ctx: &mut Ctx<'_>, mut a: ActionsArgs) -> Result<()> {
         },
         resolve_at(page.as_ref(), now),
     )?;
-    let index = Index::open_readonly(lib.root())?.with_json_enrichment_labels(ctx.json);
+    let index = Index::open_for_actions(&lib)?.with_json_enrichment_labels(ctx.json);
     let (items, value): (Vec<ActionItem>, Value) = match &page {
         None => {
             let items = index.list_actions(&q)?;
@@ -127,9 +129,12 @@ pub(super) fn list(ctx: &mut Ctx<'_>, mut a: ActionsArgs) -> Result<()> {
                 "[{}] {}  {} {}  [{}]  {}{}{}{}",
                 status_str(i.status),
                 i.action_id,
-                i.meeting_id,
+                i.meeting_id.as_ref().map_or("—", |id| id.as_str()),
                 i.started_at.format("%Y-%m-%d"),
-                format_hms(i.at_s),
+                match i.source {
+                    ActionSource::Manual => "manual".to_owned(),
+                    ActionSource::Summary => format_hms(i.at_s),
+                },
                 i.text,
                 i.owner
                     .as_deref()
@@ -146,23 +151,214 @@ pub(super) fn list(ctx: &mut Ctx<'_>, mut a: ActionsArgs) -> Result<()> {
     })
 }
 
-pub(super) fn set_status(
-    ctx: &mut Ctx<'_>,
-    meeting: &str,
-    action: &str,
-    status: ActionStatusArg,
-) -> Result<()> {
-    let config = ctx.config()?;
-    let lib = ctx.library_existing(&config)?;
-    let id = meeting_id(meeting)?;
-    let status = status_of(status);
-    let updated = ops::with_index(&lib, |tx, index| {
-        ops::set_action_status(tx, index, &id, action, status)
+/// A summary action has two positional IDs. A manual action always uses
+/// just its own ID, including when it links to a meeting.
+fn key(target: &str, action: Option<&str>) -> Result<ActionKey> {
+    match action {
+        Some(id) => ActionKey::new(Some(meeting_id(target)?), id.to_owned()),
+        None => ActionKey::new(None, target.to_owned()),
+    }
+}
+
+pub(super) fn change(ctx: &mut Ctx<'_>, cmd: ActionsCmd) -> Result<()> {
+    let lib = ctx.library_existing(&ctx.config()?)?;
+    let check = || ctx.check_request_cancelled();
+    match cmd {
+        ActionsCmd::Add {
+            text,
+            owner,
+            due,
+            meeting,
+            spec_stdin,
+        } => {
+            let spec = if spec_stdin {
+                ctx.input_json("actions add")?
+            } else {
+                manual_actions::Create {
+                    text: text.ok_or_else(|| Error::InvalidInput("Missing action text.".into()))?,
+                    owner,
+                    due,
+                    meeting_id: meeting,
+                }
+            };
+            let item = ops::with_index_checked(&lib, check, |tx, index| {
+                manual_actions::create(tx, index, spec)
+            })?;
+            ctx.emit(manual_value(&item), |out| {
+                writeln!(out, "Added action {}.", item.id)
+            })
+        }
+        ActionsCmd::Set {
+            target,
+            action,
+            text,
+            owner,
+            clear_owner,
+            due,
+            clear_due,
+            meeting,
+            clear_meeting,
+            expected,
+            spec_stdin,
+        } => {
+            let key = key(&target, action.as_deref())?;
+            let spec = if spec_stdin {
+                ctx.input_json("actions set")?
+            } else {
+                manual_actions::Edit {
+                    text,
+                    owner,
+                    clear_owner,
+                    due,
+                    clear_due,
+                    meeting_id: meeting,
+                    clear_meeting,
+                    expected,
+                }
+            };
+            let updated = edit(&lib, check, key, spec)?;
+            ctx.emit(updated, |out| {
+                writeln!(
+                    out,
+                    "Updated action {}.",
+                    action.as_ref().unwrap_or(&target).trim()
+                )
+            })
+        }
+        ActionsCmd::SetStatus {
+            target,
+            action,
+            status,
+            expected,
+        } => {
+            let key = key(&target, action.as_deref())?;
+            let status = status_of(status);
+            let updated = set_status(&lib, check, key, status, expected.as_deref())?;
+            ctx.emit(updated, |out| {
+                write!(out, "{}", target.trim())?;
+                if let Some(id) = action {
+                    write!(out, " {}", id.trim())?;
+                }
+                writeln!(out, ": {}", status_str(status))
+            })
+        }
+        ActionsCmd::Delete {
+            action,
+            dry_run: _,
+            yes,
+            expected,
+        } => {
+            let item = delete(&lib, check, &action, yes, expected.as_deref())?;
+            ctx.emit(delete_value(&item, yes), |out| {
+                if yes {
+                    writeln!(out, "Deleted action {}.", item.id)
+                } else {
+                    writeln!(
+                        out,
+                        "Delete action {}? {}",
+                        item.id,
+                        NameStyle::Plain.apply(&item.text)
+                    )?;
+                    writeln!(
+                        out,
+                        "To delete, run again with --yes --expected {}",
+                        item.revision()
+                    )
+                }
+            })
+        }
+    }
+}
+
+pub(crate) fn manual_value(item: &ManualAction) -> Value {
+    json!({ "meeting_id": item.meeting_id, "action": item, "revision": item.revision() })
+}
+
+pub(crate) fn edit(
+    lib: &Library,
+    check: impl FnOnce() -> Result<()>,
+    key: ActionKey,
+    spec: manual_actions::Edit,
+) -> Result<Value> {
+    ops::with_index_checked(lib, check, |tx, index| match key {
+        ActionKey::Manual { action_id } => Ok(manual_value(&manual_actions::edit(
+            tx, index, &action_id, spec,
+        )?)),
+        ActionKey::Summary {
+            meeting_id,
+            action_id,
+        } => {
+            if spec.text.is_some()
+                || spec.meeting_id.is_some()
+                || spec.clear_meeting
+                || spec.expected.is_some()
+            {
+                return Err(Error::InvalidInput(
+                    "Summary actions support only owner and due date edits.".into(),
+                ));
+            }
+            let edit = ops::ActionEdit {
+                owner: spec.owner,
+                clear_owner: spec.clear_owner,
+                due: spec.due,
+                clear_due: spec.clear_due,
+                ..Default::default()
+            };
+            let action = ops::edit_action(tx, index, &meeting_id, &action_id, edit)?;
+            Ok(json!({ "meeting_id": meeting_id, "action": action }))
+        }
+    })
+}
+
+pub(crate) fn set_status(
+    lib: &Library,
+    check: impl FnOnce() -> Result<()>,
+    key: ActionKey,
+    status: ActionStatus,
+    expected: Option<&str>,
+) -> Result<Value> {
+    ops::with_index_checked(lib, check, |tx, index| match key {
+        ActionKey::Manual { action_id } => Ok(manual_value(&manual_actions::set_status(
+            tx, index, &action_id, status, expected,
+        )?)),
+        ActionKey::Summary {
+            meeting_id,
+            action_id,
+        } => {
+            if expected.is_some() {
+                return Err(Error::InvalidInput(
+                    "Only manual actions accept an expected revision.".into(),
+                ));
+            }
+            let action = ops::set_action_status(tx, index, &meeting_id, &action_id, status)?;
+            Ok(json!({ "meeting_id": meeting_id, "action": action }))
+        }
+    })
+}
+
+pub(crate) fn delete(
+    lib: &Library,
+    check: impl FnOnce() -> Result<()>,
+    id: &str,
+    confirm: bool,
+    expected: Option<&str>,
+) -> Result<ManualAction> {
+    ActionKey::new(None, id.to_owned())?;
+    if !confirm {
+        return manual_actions::get(lib, id);
+    }
+    let revision = expected.ok_or_else(|| {
+        Error::InvalidInput("Preview the action first and supply its revision as expected.".into())
     })?;
-    ctx.emit(
-        json!({ "meeting_id": id, "action": to_value(&updated)? }),
-        |out| writeln!(out, "{id} {}: {}", updated.id, status_str(updated.status)),
-    )
+    ops::with_index_checked(lib, check, |tx, index| {
+        manual_actions::delete(tx, index, id, revision)
+    })
+}
+
+pub(crate) fn delete_value(item: &ManualAction, confirm: bool) -> Value {
+    let mut result = manual_value(item);
+    result["preview"] = json!(!confirm);
+    result
 }
 
 pub(super) fn decisions(ctx: &mut Ctx<'_>, mut a: DecisionsArgs) -> Result<()> {
