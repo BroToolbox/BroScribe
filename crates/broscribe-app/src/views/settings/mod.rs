@@ -40,6 +40,7 @@ use broscribe_core::config::{AutoEnrich, Config, ReadingSize, Retention, ThemeCh
 use broscribe_core::retention::PreviewFailure;
 use broscribe_core::schema::Handling;
 use broscribe_core::{Library, Result};
+use broscribe_platform::about::PlatformAboutReader;
 use broscribe_platform_native::NativePlatform;
 use gpui::component::button::ButtonVariants as _;
 use gpui::component::input::{InputEvent, InputState, TextareaState};
@@ -69,13 +70,18 @@ use crate::views::setup::{self, MeetingApp, SetupAssistant, SetupDeps, Step};
 use crate::views::templates::TemplatesSettings;
 use crate::views::update::UpdateView;
 
+mod about_page;
+mod calendars;
 mod general;
 mod maintenance;
+mod notifications;
+mod privacy;
 mod recording;
 mod render;
 mod render_maintenance;
 mod speaker_grouping;
 mod speaker_naming;
+mod speech_and_voices;
 mod speech_models;
 mod storage;
 mod uninstall;
@@ -89,6 +95,7 @@ pub(crate) use storage::{recording_file_choices, recording_file_consequence, sto
 /// Roles shown in the Models section, in this order; other roles a model
 /// declares are listed after them.
 pub(crate) const MODEL_ROLES: [&str; 4] = ["vad", "asr", "diarization", "speaker_embedding"];
+pub(super) const SPEAKER_GROUPING_CONTROL: &str = "speaker-grouping";
 
 fn ssd_caveat() -> String {
     ssd_caveat_for(NativePlatform::host_platform())
@@ -1297,6 +1304,9 @@ struct Notice {
 enum SettingNoticeKind {
     SaveFailed(String),
     OpenSetupFailed,
+    WordsEmpty,
+    WordsSaved,
+    WordsSaveFailed(String),
 }
 
 struct BatchDownload {
@@ -1478,8 +1488,15 @@ pub struct SettingsView {
     your_voice_pending: bool,
     your_voice_visit: u64,
     updates: Option<Entity<UpdateView>>,
+    updates_observer: Option<Subscription>,
     uninstall: uninstall::RemovalDialog,
     uninstall_focus: FocusHandle,
+    about_reader: Arc<dyn PlatformAboutReader>,
+    about_facts: Option<std::result::Result<broscribe_platform::about::AboutFacts, String>>,
+    about_generation: u64,
+    about_licence_counts_open: bool,
+    about_licences_focus: FocusHandle,
+    about_licences_anchor: gpui::ScrollAnchor,
     tray_place: broscribe_platform::StatusIconPlace,
     library_switch: LibrarySwitch,
     library_before_switch: Option<PathBuf>,
@@ -1508,7 +1525,8 @@ pub struct SettingsView {
     audio_check_names: Option<(String, String)>,
     notifications_permission: Option<&'static str>,
     accessibility_trusted: Option<bool>,
-    words: Entity<TextareaState>,
+    calendar_lead_last: u8,
+    words: Entity<InputState>,
     setup: Option<Entity<SetupAssistant>>,
     /// The assistant is cancelling its work before it closes.
     integrations: Entity<crate::views::integrations::IntegrationsView>,
@@ -1521,10 +1539,13 @@ pub struct SettingsView {
     last_observed_instructions: String,
     instructions_saving: bool,
     exit_on_summary_save: Option<(gpui::AnyWindowHandle, SettingsExit)>,
+    exit_on_speaker_grouping_save: Option<(gpui::AnyWindowHandle, SettingsExit)>,
     instructions_notice: Option<(String, bool)>,
     /// Settings → Templates.
     templates: Entity<TemplatesSettings>,
     _subscriptions: Vec<Subscription>,
+    daemon_entity_id: Option<gpui::EntityId>,
+    daemon_subscriptions: Vec<Subscription>,
 }
 
 impl SettingsView {
@@ -1572,8 +1593,13 @@ impl SettingsView {
                 .placeholder("Keep it short and focus on budget decisions")
                 .default_value(seen_instructions.clone())
         });
+        let calendar_lead_last = config.notifications.calendar_lead_minutes.unwrap_or(1);
+        let initial_locale = crate::i18n::locale(cx);
         let words = cx.new(|cx| {
-            TextareaState::new(window, cx).placeholder("Product names, acronyms, colleagues’ names")
+            InputState::new(window, cx).placeholder(crate::i18n::t_in(
+                initial_locale,
+                crate::i18n::Key::SettingsSpeechWordPlaceholder,
+            ))
         });
         let settings = cx.weak_entity();
         let assistant_closed = crate::ui::setup_window::on_closed(cx, move |cx| {
@@ -1583,10 +1609,20 @@ impl SettingsView {
                 view.load_enrollment(cx);
                 if view.window_page == Some(SettingsPage::Recording) {
                     view.load_permissions(cx);
+                } else if view.window_page == Some(SettingsPage::Notifications) {
+                    view.load_notifications_permission(cx);
                 }
                 view.providers
                     .update(cx, |providers, cx| providers.reload(cx));
                 view.agents.update(cx, |agents, cx| agents.reload(cx));
+                if view.window_page == Some(SettingsPage::Privacy) {
+                    view.search_providers
+                        .update(cx, |providers, cx| providers.reload(cx));
+                    view.integrations
+                        .update(cx, |integrations, cx| integrations.reload(cx));
+                    let updates = view.ensure_updates_view(cx);
+                    updates.update(cx, |view, cx| view.refresh(cx));
+                }
                 cx.notify();
             });
         });
@@ -1608,6 +1644,9 @@ impl SettingsView {
                     if this.window_page == Some(SettingsPage::Recording) {
                         this.load_permissions(cx);
                     }
+                    if this.window_page == Some(SettingsPage::Notifications) {
+                        this.load_notifications_permission(cx);
+                    }
                     let page_uses_models = matches!(
                         this.window_page,
                         Some(SettingsPage::SpeechAndVoices | SettingsPage::SpeechModels)
@@ -1627,6 +1666,19 @@ impl SettingsView {
                     if this.window_page == Some(SettingsPage::Calendars) {
                         this.integrations.update(cx, |view, cx| view.reload(cx));
                     }
+                    if this.window_page == Some(SettingsPage::Privacy) {
+                        this.providers.update(cx, |view, cx| view.reload(cx));
+                        this.search_providers.update(cx, |view, cx| view.reload(cx));
+                        this.agents.update(cx, |view, cx| view.reload(cx));
+                        this.integrations.update(cx, |view, cx| view.reload(cx));
+                        let updates = this.ensure_updates_view(cx);
+                        updates.update(cx, |view, cx| view.refresh(cx));
+                    }
+                }
+            }),
+            cx.subscribe_in(&words, window, |this, _, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.save_words(window, cx);
                 }
             }),
             cx.subscribe_in(&language, window, |this, _, event, window, cx| {
@@ -1697,15 +1749,18 @@ impl SettingsView {
             // Saved values changed (here, from a meeting's "Save as default"
             // or a terminal): an untouched field follows them, a draft stays.
             cx.observe_in(&state, window, |this, state, window, cx| {
+                this.ensure_daemon_subscriptions(cx);
                 let config = state.read(cx).config();
+                if let Some(minutes) = config.notifications.calendar_lead_minutes {
+                    this.calendar_lead_last = minutes;
+                }
                 let saved = saved_instructions(config).to_owned();
                 let language = language_text(config);
                 let days = retention_days_text(config);
                 let model = config.profile.speaker_embedding.clone();
                 let grouping = config.speaker_grouping(&model);
                 let naming = config.speaker_naming(&model);
-                this.speaker_grouping
-                    .sync(model.clone(), grouping, window, cx);
+                this.sync_speaker_grouping(model.clone(), grouping, window, cx);
                 this.speaker_naming.sync(model, naming, window, cx);
                 if saved != this.last_observed_instructions {
                     this.last_observed_instructions = saved.clone();
@@ -1761,6 +1816,7 @@ impl SettingsView {
             summary_section_focus: std::array::from_fn(|_| cx.focus_handle()),
             window_page: None,
             retention_receipt_anchor: gpui::ScrollAnchor::for_handle(page_scroll.clone()),
+            about_licences_anchor: gpui::ScrollAnchor::for_handle(page_scroll.clone()),
             retention_result_scroll: gpui::ScrollHandle::new(),
             page_scroll,
             maintenance: maintenance::Maintenance::new(cx),
@@ -1770,8 +1826,14 @@ impl SettingsView {
             your_voice_pending: false,
             your_voice_visit: 0,
             updates: None,
+            updates_observer: None,
             uninstall: uninstall::RemovalDialog::default(),
             uninstall_focus: cx.focus_handle(),
+            about_reader: NativePlatform::about_reader(crate::views::about::APP_VERSION),
+            about_facts: None,
+            about_generation: 0,
+            about_licence_counts_open: false,
+            about_licences_focus: cx.focus_handle().tab_stop(false),
             tray_place: crate::ui::status_icon_place(cx),
             library_switch: LibrarySwitch::Idle,
             library_before_switch: None,
@@ -1802,6 +1864,7 @@ impl SettingsView {
             audio_check_names: None,
             notifications_permission: None,
             accessibility_trusted: None,
+            calendar_lead_last,
             words,
             setup: None,
             integrations: cx.new(|cx| {
@@ -1813,9 +1876,12 @@ impl SettingsView {
             last_observed_instructions,
             instructions_saving: false,
             exit_on_summary_save: None,
+            exit_on_speaker_grouping_save: None,
             instructions_notice: None,
             templates: cx.new(|cx| TemplatesSettings::new(state.clone(), cx)),
             _subscriptions: subscriptions,
+            daemon_entity_id: None,
+            daemon_subscriptions: Vec::new(),
         };
         let downloads = state.read(cx).model_downloads().clone();
         this._subscriptions
@@ -1955,6 +2021,10 @@ impl SettingsView {
             .push(cx.observe(&this.providers, |_, _, cx| cx.notify()));
         this._subscriptions
             .push(cx.observe(&this.search_providers, |_, _, cx| cx.notify()));
+        this._subscriptions
+            .push(cx.observe(&this.agents, |_, _, cx| cx.notify()));
+        this._subscriptions
+            .push(cx.observe(&this.integrations, |_, _, cx| cx.notify()));
         this.templates.update(cx, |view, cx| {
             view.use_summary_providers(this.providers.clone(), cx)
         });
@@ -1963,22 +2033,27 @@ impl SettingsView {
                 this.maybe_switch_library(cx);
                 cx.notify();
             }));
-        if let Some(daemon) = state.read(cx).daemon().cloned() {
-            this._subscriptions.push(cx.subscribe(
-                &daemon,
-                |view, _, event: &crate::daemon::DaemonEvent, cx| {
-                    if matches!(
-                        event,
-                        crate::daemon::DaemonEvent::Received(broscribe_ipc::Event::State(_))
-                    ) {
-                        view.maybe_switch_library(cx);
+        this.ensure_daemon_subscriptions(cx);
+        this._subscriptions.push(cx.subscribe(
+            &state,
+            |this, _, event: &crate::state::AppEvent, cx| {
+                if matches!(event, crate::state::AppEvent::DaemonAttached) {
+                    this.ensure_daemon_subscriptions(cx);
+                    if this.window_page == Some(SettingsPage::About) {
+                        cx.notify();
                     }
-                },
-            ));
-        }
+                }
+            },
+        ));
         this._subscriptions
             .push(
-                cx.observe_global_in::<crate::i18n::ActiveLocale>(window, |_, _, cx| {
+                cx.observe_global_in::<crate::i18n::ActiveLocale>(window, |this, window, cx| {
+                    let placeholder =
+                        crate::i18n::t(crate::i18n::Key::SettingsSpeechWordPlaceholder, cx);
+                    this.words.update(cx, |input, cx| {
+                        input.set_placeholder(placeholder, window, cx);
+                    });
+                    this.speaker_grouping.refresh_locale(window, cx);
                     cx.notify();
                 }),
             );
@@ -2017,20 +2092,40 @@ impl SettingsView {
             ));
         }
         if let Some(kind) = self.localized_notices.get(control) {
-            let text = match kind {
-                SettingNoticeKind::SaveFailed(cause) => failure_text(
-                    crate::i18n::t_in(locale, crate::i18n::Key::SettingsSaveFailed),
-                    cause,
-                    "",
+            let (kind_status, text) = match kind {
+                SettingNoticeKind::SaveFailed(cause) => (
+                    StatusKind::Failed,
+                    failure_text(
+                        crate::i18n::t_in(locale, crate::i18n::Key::SettingsSaveFailed),
+                        cause,
+                        "",
+                    ),
                 ),
-                SettingNoticeKind::OpenSetupFailed => {
+                SettingNoticeKind::OpenSetupFailed => (
+                    StatusKind::Failed,
                     crate::i18n::t_in(locale, crate::i18n::Key::SettingsGeneralSetupOpenFailed)
-                        .to_owned()
-                }
+                        .to_owned(),
+                ),
+                SettingNoticeKind::WordsEmpty => (
+                    StatusKind::Failed,
+                    crate::i18n::t_in(locale, crate::i18n::Key::SettingsSpeechWordEmpty).to_owned(),
+                ),
+                SettingNoticeKind::WordsSaved => (
+                    StatusKind::Done,
+                    crate::i18n::t_in(locale, crate::i18n::Key::SettingsSpeechWordSaved).to_owned(),
+                ),
+                SettingNoticeKind::WordsSaveFailed(cause) => (
+                    StatusKind::Failed,
+                    failure_text(
+                        crate::i18n::t_in(locale, crate::i18n::Key::SettingsSpeechWordSaveFailed),
+                        cause,
+                        "",
+                    ),
+                ),
             };
             return Some(kit::status_line(
                 format!("status-{control}"),
-                StatusKind::Failed,
+                kind_status,
                 text,
                 cx,
             ));
@@ -2039,7 +2134,22 @@ impl SettingsView {
         if !notice.error
             && matches!(
                 control,
-                "language" | "consent-reminder" | "live-identity" | "reading-size" | "summary-mode"
+                "language"
+                    | "consent-reminder"
+                    | "live-identity"
+                    | "reading-size"
+                    | "summary-mode"
+                    | "speaker-grouping"
+                    | "calendar-invitees"
+                    | "notif-calendar-lead"
+                    | "notif-meeting-started"
+                    | "notif-transcript-ready"
+                    | "notif-voices-waiting"
+                    | "notif-summary-ready"
+                    | "notif-actions-due"
+                    | "notif-long-recording"
+                    | "notif-sound"
+                    | "notif-show-title"
             )
         {
             return None;
@@ -2214,6 +2324,7 @@ impl SettingsView {
     pub(crate) fn needs_quit_guard(&self, cx: &App) -> bool {
         self.uninstall.applying()
             || self.instructions_saving
+            || self.speaker_grouping_busy()
             || matches!(
                 self.library_switch,
                 LibrarySwitch::Opening | LibrarySwitch::Cancelling
@@ -2243,15 +2354,25 @@ impl SettingsView {
         self.apply_page_follow_up(follow_up, focus_content, window, cx);
     }
 
-    pub(crate) fn on_leave_embedded(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn on_leave_embedded(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.active = false;
-        self.reset_page_transient_state(self.window_page, cx);
+        self.reset_page_transient_state(self.window_page, window, cx);
+        self.discard_speaker_grouping_failure_and_draft(window, cx);
     }
 
-    fn reset_page_transient_state(&mut self, page: Option<SettingsPage>, cx: &mut Context<Self>) {
+    fn reset_page_transient_state(
+        &mut self,
+        page: Option<SettingsPage>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.your_voice_pending = false;
         self.your_voice_visit = self.your_voice_visit.wrapping_add(1);
         match page {
+            Some(SettingsPage::SpeechAndVoices) => {
+                self.flush_or_cancel_speaker_grouping_debounce(cx);
+                self.discard_speaker_grouping_failure_and_draft(window, cx);
+            }
             Some(SettingsPage::SummariesAndAi) => {
                 self.providers.update(cx, |view, cx| view.reset_drafts(cx))
             }
@@ -2268,6 +2389,16 @@ impl SettingsView {
             }
             _ => {}
         }
+    }
+
+    fn ensure_updates_view(&mut self, cx: &mut Context<Self>) -> Entity<UpdateView> {
+        if let Some(updates) = &self.updates {
+            return updates.clone();
+        }
+        let updates = UpdateView::shared(&self.state, cx);
+        self.updates_observer = Some(cx.observe(&updates, |_, _, cx| cx.notify()));
+        self.updates = Some(updates.clone());
+        updates
     }
 
     fn refresh_page_data(&mut self, page: SettingsPage, cx: &mut Context<Self>) {
@@ -2300,15 +2431,22 @@ impl SettingsView {
             SettingsPage::Calendars => self
                 .integrations
                 .update(cx, |view, cx| view.set_window_target(None, cx)),
+            SettingsPage::Notifications => self.load_notifications_permission(cx),
+            SettingsPage::Privacy => {
+                self.providers.update(cx, |view, cx| view.reload(cx));
+                self.search_providers.update(cx, |view, cx| view.reload(cx));
+                self.agents.update(cx, |view, cx| view.reload(cx));
+                self.integrations.update(cx, |view, cx| view.reload(cx));
+                let updates = self.ensure_updates_view(cx);
+                updates.update(cx, |view, cx| view.refresh(cx));
+            }
             SettingsPage::Updates => {
-                if let Some(updates) = &self.updates {
-                    updates.update(cx, |view, cx| view.refresh(cx));
-                } else {
-                    self.updates = Some(UpdateView::shared(&self.state, cx));
-                    if let Some(updates) = &self.updates {
-                        updates.update(cx, |view, cx| view.refresh(cx));
-                    }
-                }
+                let updates = self.ensure_updates_view(cx);
+                updates.update(cx, |view, cx| view.refresh(cx));
+            }
+            SettingsPage::About => {
+                self.ensure_daemon_subscriptions(cx);
+                self.load_about_facts(cx);
             }
             _ => {}
         }
@@ -2404,13 +2542,13 @@ impl SettingsView {
     pub(crate) fn set_page(
         &mut self,
         page: SettingsPage,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.window_page == Some(page) {
             return;
         }
-        self.reset_page_transient_state(self.window_page, cx);
+        self.reset_page_transient_state(self.window_page, window, cx);
         self.refresh_page_data(page, cx);
         self.window_page = Some(page);
         self.page_scroll.set_offset(gpui::point(px(0.), px(0.)));
@@ -2745,31 +2883,130 @@ impl SettingsView {
         .detach();
     }
 
+    fn load_notifications_permission(&mut self, cx: &mut Context<Self>) {
+        use broscribe_platform::SystemSettingsOpener as _;
+        self.permission_generation += 1;
+        let generation = self.permission_generation;
+        let task = cx
+            .background_executor()
+            .spawn(async move { NativePlatform::system_settings().notifications_permission() });
+        cx.spawn(async move |this, cx| {
+            let notifications = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if matches!(
+                    this.window_page,
+                    Some(SettingsPage::Recording | SettingsPage::Notifications)
+                ) && this.permission_generation == generation
+                    && this.notifications_permission != notifications
+                {
+                    this.notifications_permission = notifications;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn ensure_daemon_subscriptions(&mut self, cx: &mut Context<Self>) {
+        let daemon = self.state.read(cx).daemon().cloned();
+        let next_id = daemon.as_ref().map(Entity::entity_id);
+        if self.daemon_entity_id == next_id {
+            return;
+        }
+        self.daemon_entity_id = next_id;
+        self.daemon_subscriptions.clear();
+        if let Some(daemon) = daemon {
+            self.daemon_subscriptions
+                .push(cx.observe(&daemon, |this, _, cx| {
+                    if this.window_page == Some(SettingsPage::About) {
+                        cx.notify();
+                    }
+                }));
+            self.daemon_subscriptions.push(cx.subscribe(
+                &daemon,
+                |view, _, event: &crate::daemon::DaemonEvent, cx| {
+                    if matches!(
+                        event,
+                        crate::daemon::DaemonEvent::Received(broscribe_ipc::Event::State(_))
+                    ) {
+                        view.maybe_switch_library(cx);
+                    }
+                },
+            ));
+        }
+    }
+
+    pub(super) fn load_about_facts(&mut self, cx: &mut Context<Self>) {
+        self.about_generation += 1;
+        let generation = self.about_generation;
+        if matches!(&self.about_facts, Some(Err(_))) {
+            self.about_facts = None;
+            cx.notify();
+        }
+        let reader = Arc::clone(&self.about_reader);
+        let task = cx
+            .background_executor()
+            .spawn(async move { reader.read().map_err(|e| core_user_text(&e)) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.about_generation == generation {
+                    this.about_facts = Some(result);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_about_reader_for_test(
+        &mut self,
+        reader: Arc<dyn PlatformAboutReader>,
+        cx: &mut Context<Self>,
+    ) {
+        self.about_reader = reader;
+        self.about_facts = None;
+        if self.window_page == Some(SettingsPage::About) {
+            self.load_about_facts(cx);
+        } else {
+            cx.notify();
+        }
+    }
+
     fn save_words(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.begin_save("word-list", cx) {
             return;
         }
         let text = self.words.read(cx).value().to_string();
         let Some(task) = setup::save_word_list(&self.state, &text, cx) else {
-            self.finish_save("word-list", Err("Enter at least one word.".into()), cx);
+            self.saving.remove("word-list");
+            self.localized_notices
+                .insert("word-list", SettingNoticeKind::WordsEmpty);
+            cx.notify();
             return;
         };
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.saving.remove("word-list");
-                let message = match result {
+                this.setting_notices.remove("word-list");
+                match result {
                     Ok(_) => {
                         if this.words.read(cx).value().as_ref() == text {
                             this.words
                                 .update(cx, |input, cx| input.set_value(String::new(), window, cx));
                         }
                         reload_config(&this.state, cx).detach();
-                        Ok("Word list saved.".into())
+                        this.localized_notices
+                            .insert("word-list", SettingNoticeKind::WordsSaved);
                     }
-                    Err(cause) => Err(failure_text("Couldn’t save the word list.", &cause, "")),
-                };
-                this.report_setting("word-list", message, cx);
+                    Err(cause) => {
+                        this.localized_notices
+                            .insert("word-list", SettingNoticeKind::WordsSaveFailed(cause));
+                    }
+                }
+                cx.notify();
             });
         })
         .detach();
@@ -2915,7 +3152,10 @@ impl SettingsView {
             self.report_setting("library", Ok("That library is already open.".into()), cx);
             return;
         }
-        if self.has_unsaved_edits(cx) || other_window_drafts(cx) {
+        if self.has_unsaved_edits(cx)
+            || self.speaker_grouping_has_unresolved_failure()
+            || other_window_drafts(cx)
+        {
             self.report_setting("library", Err(EXIT_DRAFTS.into()), cx);
             return;
         }
@@ -2974,6 +3214,7 @@ impl SettingsView {
             return;
         }
         if self.has_unsaved_edits(cx)
+            || self.speaker_grouping_has_unresolved_failure()
             || other_window_drafts(cx)
             || library_activity_busy(self.state.read(cx), self.imports.read(cx), cx)
         {
@@ -3264,6 +3505,7 @@ impl SettingsView {
         self.instructions_saving
             || self.instructions_dirty(cx)
             || self.templates.read(cx).has_unsaved_edits(cx)
+            || self.speaker_grouping_busy()
     }
 
     fn revert_instructions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3330,8 +3572,9 @@ impl SettingsView {
         if self.uninstall.applying() || self.instructions_saving {
             return false;
         }
+        self.flush_or_cancel_speaker_grouping_debounce(cx);
         if !self.instructions_dirty(cx) {
-            return true;
+            return self.defer_exit_if_speaker_grouping_saving(window, cx, on_resolved);
         }
         if window.has_active_dialog(cx) {
             return false;
@@ -3373,11 +3616,20 @@ impl SettingsView {
                                 .label("Don’t save")
                                 .ghost()
                                 .on_click(move |_, window, cx| {
-                                    let _ = discard.update(cx, |this, cx| {
-                                        this.revert_instructions(window, cx)
-                                    });
+                                    let can_exit = discard
+                                        .update(cx, |this, cx| {
+                                            this.revert_instructions(window, cx);
+                                            this.defer_exit_if_speaker_grouping_saving(
+                                                window,
+                                                cx,
+                                                on_resolved,
+                                            )
+                                        })
+                                        .unwrap_or(true);
                                     window.close_dialog(cx);
-                                    on_resolved(window, cx);
+                                    if can_exit {
+                                        on_resolved(window, cx);
+                                    }
                                 }),
                         )
                         .child(kit::confirm_actions(
@@ -3475,7 +3727,14 @@ impl SettingsView {
                 reload.await;
                 if let Some((handle, on_resolved)) = exit {
                     let _ = cx.update_window(handle, |_, window, cx| {
-                        on_resolved(window, cx);
+                        let can_exit = this
+                            .update(cx, |this, cx| {
+                                this.defer_exit_if_speaker_grouping_saving(window, cx, on_resolved)
+                            })
+                            .unwrap_or(true);
+                        if can_exit {
+                            on_resolved(window, cx);
+                        }
                     });
                 }
             }
@@ -4626,6 +4885,30 @@ pub(super) fn permission_status_badge(
     }
 }
 
+pub(super) fn permission_status_badge_for_notifications(
+    notifications: Option<&'static str>,
+) -> PermissionStatusBadge {
+    permission_status_badge(
+        None,
+        notifications,
+        "",
+        broscribe_platform::SettingsPane::Notifications,
+        None,
+    )
+}
+
+pub(super) fn about_architecture_key(os: &str, arch: &str) -> crate::i18n::Key {
+    use crate::i18n::Key;
+    match (os, arch) {
+        ("macos", "aarch64") => Key::SettingsAboutArchAppleSilicon,
+        ("macos", "x86_64") => Key::SettingsAboutArchIntel,
+        (_, "aarch64") => Key::SettingsAboutArchArm64,
+        (_, "x86_64") => Key::SettingsAboutArchX8664,
+        (_, "x86") => Key::SettingsAboutArchX86,
+        _ => Key::SettingsAboutArchUnknown,
+    }
+}
+
 /// The microphone options: "System default", then each device. A pinned
 /// device missing from a loaded list is kept (selected) so the user sees it
 /// is not used and can switch back to the default; `devices` is `None` when
@@ -4698,18 +4981,20 @@ fn pin_mic_args(target: Option<&str>) -> Vec<OsString> {
 pub(super) enum SpeechAndVoicesCard {
     ModelStatus,
     Language,
-    WordList,
-    SpeakerGrouping,
     YourVoice,
+    Speakers,
+    WordList,
+    Search,
 }
 
 impl SpeechAndVoicesCard {
-    pub(super) const ORDER: [Self; 5] = [
+    pub(super) const ORDER: [Self; 6] = [
         Self::ModelStatus,
         Self::Language,
-        Self::WordList,
-        Self::SpeakerGrouping,
         Self::YourVoice,
+        Self::Speakers,
+        Self::WordList,
+        Self::Search,
     ];
 
     pub(super) fn scroll_index(self) -> usize {
@@ -5722,9 +6007,19 @@ mod tests {
                     SettingsPage::SummariesAndAi => Some("Preview summaries"),
                     SettingsPage::Storage => Some("Preview retention"),
                     SettingsPage::About => {
-                        for name in ["Check library", "Preview repair", "Rebuild index", "Copy diagnostics", "Open diagnostics", "Keyboard shortcuts", "About BroScribe"] {
+                        for name in [
+                            "Check library",
+                            "Preview repair",
+                            "Rebuild index",
+                            "Copy diagnostics",
+                            "Keyboard shortcuts",
+                            "Open setup assistant",
+                            "Third-party licenses",
+                        ] {
                             assert!(tree.nodes.iter().any(|node| node.role == "Button" && node.name == name), "{name}");
                         }
+                        assert!(tree.all("about-signing").is_empty());
+                        assert!(tree.all("about-notarization").is_empty());
                         Some("Check installation")
                     }
                     _ => None,
@@ -6191,7 +6486,7 @@ mod tests {
                 ("settings-saved-word-0", "Acorn Labs"),
                 ("settings-saved-word-1", "Sabiá"),
                 ("settings-remove-word-1", "Remove Sabiá from the word list"),
-                ("settings-words-save", "Add words"),
+                ("settings-words-save", "Add"),
             ] {
                 assert_eq!(tree.read(tree.find(id)).1, text);
             }
@@ -7143,14 +7438,8 @@ mod tests {
                 tree.read(tree.find("privacy-optional")).1,
                 "Leaves only when you turn it on"
             );
-            for id in [
-                "providers",
-                "search",
-                "tools",
-                "calendars",
-                "updates",
-                "downloads",
-            ] {
+            for id in ["providers", "tools", "calendars", "updates", "downloads"] {
+                tree.find(&format!("privacy-badge-{id}"));
                 assert!(
                     tree.read(tree.find(&format!("privacy-open-{id}")))
                         .1
@@ -7315,7 +7604,7 @@ mod tests {
                 let required: &[&str] = match page {
                     SettingsPage::General => &["Refresh status"],
                     SettingsPage::SpeechAndVoices => {
-                        &["Manage models", "Save thresholds", "Cancel edits"]
+                        &["Manage models", "Custom", "Preview changes"]
                     }
                     SettingsPage::SpeechModels => &["All models"],
                     SettingsPage::SummariesAndAi => &["Preview summaries"],
@@ -7325,12 +7614,16 @@ mod tests {
                         "Run after automatic summaries: Meeting notes",
                         "New template…",
                     ],
+                    SettingsPage::Notifications => &[
+                        "One of your actions is due today",
+                        "Play a sound with notifications",
+                    ],
                     SettingsPage::Storage => &["Preview retention"],
                     SettingsPage::Privacy => &["Uninstall BroScribe…"],
-                    SettingsPage::About => &["Third-party licences"],
+                    SettingsPage::About => &["Third-party licenses"],
                     _ => &[],
                 };
-                if matches!(page, SettingsPage::Dictation | SettingsPage::Notifications) {
+                if page == SettingsPage::Dictation {
                     continue;
                 }
                 crate::ui::kit::assert_tab_region(
@@ -8572,6 +8865,10 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
         visual.run_until_parked();
         let unreadable = spoken_now(visual);
         std::fs::write(&pending_path, previous_list).unwrap();
+        visual.update(|window, cx| {
+            view.read(cx).page_scroll.scroll_to_top_of_item(4);
+            window.refresh();
+        });
         crate::ui::kit::dialog_gate::click(visual, "settings-cleanup-refresh", Role::Button);
         visual.run_until_parked();
 
@@ -8632,6 +8929,10 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
         });
         visual.run_until_parked();
         assert!(!cli_log(dir.path()).contains(retry));
+        visual.update(|window, cx| {
+            view.read(cx).page_scroll.scroll_to_top_of_item(4);
+            window.refresh();
+        });
         crate::ui::kit::dialog_gate::click(visual, "settings-cleanup-retry-0", Role::Button);
         visual.run_until_parked();
         assert!(cli_log(dir.path()).contains(&format!(
@@ -8703,6 +9004,10 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
                     });
                 });
             }
+            visual.update(|window, cx| {
+                view.read(cx).page_scroll.scroll_to_top_of_item(4);
+                window.refresh();
+            });
             crate::ui::kit::dialog_gate::click(visual, "settings-cleanup-retry-0", Role::Button);
             visual.run_until_parked();
             let window = main.borrow().expect("main window opened");
@@ -8905,6 +9210,10 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
             );
         });
         for confirm in [false, true] {
+            visual.update(|window, cx| {
+                view.read(cx).page_scroll.scroll_to_top_of_item(4);
+                window.refresh();
+            });
             click_button(visual, "settings-cleanup-retry-0");
             visual.update(|window, cx| {
                 let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
@@ -9139,6 +9448,10 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
                 tree.read(tree.find("settings-cleanup-dismiss-foreign-0")).1,
                 "Dismiss request from another profile for Synthetic person, Person removal waiting"
             );
+        });
+        visual.update(|window, cx| {
+            view.read(cx).page_scroll.scroll_to_top_of_item(4);
+            window.refresh();
         });
         crate::ui::kit::dialog_gate::click(
             visual,
@@ -11692,7 +12005,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
             let (_, warning) = tree.read(tree.find("settings-language-support"));
             assert!(
-                warning.contains("doesn't list Français · French"),
+                warning.contains("doesn’t list Français · French"),
                 "expected SET-F25 warning to survive P6-2: {warning:?}"
             );
             let picker_ix = tree.find("settings-language-picker");
@@ -11751,9 +12064,989 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
             let (_, warning) = tree.read(tree.find("settings-language-support"));
             assert!(
-                warning.contains("doesn't list yue-Hant."),
+                warning.contains("doesn’t list yue-Hant."),
                 "expected custom tag in SET-F25 warning instead of Other language: {warning:?}"
             );
+        });
+    }
+
+    #[gpui::test]
+    fn p4_6c_speech_and_voices_enter_saves_word_keeps_hotword_note_and_updates_placeholder(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.profile.asr = "parakeet-en".into();
+        let listing = serde_json::json!({
+            "models": [
+                {
+                    "id": "parakeet-en",
+                    "display_name": "Parakeet English",
+                    "roles": ["asr"],
+                    "languages": ["en"],
+                    "accepts_hotwords": false,
+                    "state": "installed",
+                    "active_for": ["asr"],
+                    "license": "CC-BY-4.0",
+                    "license_verified": true,
+                    "platform_supported": true
+                },
+                {
+                    "id": "clover-asr",
+                    "display_name": "Clover Voice",
+                    "roles": ["asr"],
+                    "languages": ["en"],
+                    "accepts_hotwords": true,
+                    "state": "available",
+                    "license": "MIT",
+                    "license_verified": true,
+                    "platform_supported": true
+                }
+            ],
+            "profiles": [
+                {
+                    "id": "parakeet-en",
+                    "description": "Parakeet English",
+                    "asr": "parakeet-en",
+                    "languages": ["en"],
+                    "active": true
+                },
+                {
+                    "id": "clover-asr",
+                    "description": "Clover Voice",
+                    "asr": "clover-asr",
+                    "languages": ["en"]
+                }
+            ]
+        });
+        let data_for_cli = resolve_paths(&FakePaths::new(dir.path())).unwrap().data_dir;
+        let list_for_cli = listing.clone();
+        let cli = TestCli::fake(move |req, _| {
+            let joined = req.full_joined();
+            if joined.contains("models list") {
+                return Ok(list_for_cli.clone());
+            }
+            if joined.contains("--words-file")
+                && let Some(pos) = req.args.iter().position(|a| a == "--words-file")
+                && let Some(path) = req.args.get(pos + 1)
+            {
+                let text = std::fs::read_to_string(path).unwrap();
+                Config::update(&data_for_cli, |c| {
+                    for w in text.lines().map(str::trim).filter(|w| !w.is_empty()) {
+                        if !c.hotwords.iter().any(|existing| existing == w) {
+                            c.hotwords.push(w.to_owned());
+                        }
+                    }
+                    Ok(())
+                })
+                .unwrap();
+                return Ok(serde_json::json!({"ok": true}));
+            }
+            Ok(serde_json::json!({}))
+        });
+        let (state, view, visual) = settings_root_window_with(cx, dir.path(), cfg, cli);
+        visual.simulate_resize(gpui::size(px(1000.), px(900.)));
+        visual.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.set_page(SettingsPage::SpeechAndVoices, window, cx);
+                let list = parse_models_list(&listing);
+                this.state
+                    .read(cx)
+                    .model_catalog()
+                    .clone()
+                    .update(cx, |c, cx| c.set_list_for_tests(list, cx));
+                this.page_scroll
+                    .scroll_to_top_of_item(SpeechAndVoicesCard::WordList.scroll_index());
+                let words = this.words.clone();
+                words.focus_handle(cx).focus(window, cx);
+                words.update(cx, |input, cx| input.set_value("Juniper", window, cx));
+            });
+        });
+        visual.run_until_parked();
+        visual.simulate_keystrokes("enter");
+        visual.run_until_parked();
+
+        visual.update(|window, cx| {
+            let data_dir = &state.read(cx).paths().data_dir;
+            assert_eq!(Config::load(data_dir).unwrap().hotwords, ["Juniper"]);
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert!(
+                tree.read(tree.find("settings-word-model"))
+                    .1
+                    .contains("Parakeet English doesn’t use your word list. Clover Voice does.")
+            );
+            assert_eq!(tree.read(tree.find("settings-saved-word-0")).1, "Juniper");
+            assert_eq!(
+                tree.read(tree.find("settings-word-count")).1,
+                "1 word saved"
+            );
+            assert_eq!(tree.read(tree.find("status-word-list")).1, "Word added.");
+            assert_eq!(view.read(cx).words.read(cx).value(), "");
+
+            crate::i18n::apply_locale(crate::i18n::Locale::PtBr, cx);
+            window.refresh();
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            let pt_placeholder = crate::i18n::t_in(
+                crate::i18n::Locale::PtBr,
+                crate::i18n::Key::SettingsSpeechWordPlaceholder,
+            );
+            assert!(
+                tree.nodes.iter().any(|node| node.name == pt_placeholder),
+                "expected localized PT-BR words placeholder {pt_placeholder:?}"
+            );
+            crate::i18n::apply_locale(crate::i18n::Locale::EnUs, cx);
+        });
+    }
+
+    #[gpui::test]
+    fn p4_6c_calendars_in_meetings_toggles_invitees_opens_notifications_and_omits_in_setup(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, view, visual) =
+            settings_root_window_with(cx, dir.path(), Config::default(), synthetic_cli(dir.path()));
+        visual.simulate_resize(gpui::size(px(1200.), px(900.)));
+        visual.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.set_page(SettingsPage::Calendars, window, cx)
+            });
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let scroll = view.read(cx).page_scroll.clone();
+            scroll.set_offset(gpui::point(px(0.), -scroll.max_offset().y));
+            window.refresh();
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("settings-calendars-in-meetings-heading"))
+                    .1,
+                "In meetings"
+            );
+        });
+        crate::ui::kit::dialog_gate::click(visual, "settings-calendar-invitees", Role::Switch);
+        visual.update(|_, cx| {
+            let data_dir = &state.read(cx).paths().data_dir;
+            assert_eq!(
+                Config::load(data_dir)
+                    .unwrap()
+                    .calendar
+                    .use_invitees_for_suggestions,
+                Some(false)
+            );
+        });
+        crate::ui::kit::dialog_gate::click(
+            visual,
+            "settings-calendar-open-notifications",
+            Role::Button,
+        );
+        visual.update(|_, cx| {
+            assert_eq!(view.read(cx).window_page, Some(SettingsPage::Notifications));
+        });
+
+        // Setup embeds IntegrationsView::in_setup(), which must not show the In meetings card.
+        let setup_window = visual.add_window(|window, cx| {
+            let cal = cx.new(|cx| {
+                crate::views::integrations::IntegrationsView::new(state.clone(), window, cx)
+                    .in_setup()
+            });
+            gpui::component::Root::new(cal, window, cx)
+        });
+        let mut setup_vcx = gpui::VisualTestContext::from_window(setup_window.into(), visual);
+        setup_vcx.run_until_parked();
+        setup_vcx.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert!(
+                tree.all("settings-calendars-in-meetings-heading")
+                    .is_empty()
+            );
+            assert!(tree.all("settings-calendar-invitees").is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn p4_6c_notifications_renders_d5_always_on_disk_and_persists_lead_and_switches(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, view, visual) =
+            settings_root_window_with(cx, dir.path(), Config::default(), synthetic_cli(dir.path()));
+        visual.simulate_resize(gpui::size(px(1200.), px(1200.)));
+        visual.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.set_page(SettingsPage::Notifications, window, cx)
+            });
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            tree.find("notif-system-status");
+            assert_eq!(
+                tree.read(tree.find("notif-actions-due-title")).1,
+                "One of your actions is due today"
+            );
+            assert_eq!(
+                tree.read(tree.find("notif-low-disk-state")).1,
+                "Low disk space · Always on"
+            );
+            assert!(
+                !tree
+                    .nodes
+                    .iter()
+                    .any(|node| node.role == "Switch" && node.name.contains("Low disk space"))
+            );
+        });
+
+        for (id, check) in [
+            (
+                "notif-meeting-started-switch",
+                Box::new(|n: &broscribe_core::config::NotificationsSettings| !n.meeting_started_ask)
+                    as Box<dyn Fn(&broscribe_core::config::NotificationsSettings) -> bool>,
+            ),
+            (
+                "notif-actions-due-switch",
+                Box::new(|n| !n.actions_due_today),
+            ),
+            ("notif-sound-switch", Box::new(|n| !n.sound)),
+            (
+                "notif-show-title-switch",
+                Box::new(|n| !n.show_meeting_title),
+            ),
+        ] {
+            visual.update(|window, cx| {
+                let scroll = view.read(cx).page_scroll.clone();
+                if id == "notif-sound-switch" || id == "notif-show-title-switch" {
+                    scroll.set_offset(gpui::point(px(0.), -scroll.max_offset().y));
+                } else {
+                    scroll.set_offset(gpui::point(px(0.), px(0.)));
+                }
+                window.refresh();
+            });
+            crate::ui::kit::dialog_gate::click(visual, id, Role::Switch);
+            visual.update(|_, cx| {
+                let data_dir = &state.read(cx).paths().data_dir;
+                let saved = Config::load(data_dir).unwrap().notifications;
+                assert!(check(&saved), "switch {id} failed to persist");
+            });
+        }
+
+        // Scroll back to calendar lead picker, choose "5 min before", toggle calendar switch Off -> On.
+        visual.update(|window, cx| {
+            view.read(cx)
+                .page_scroll
+                .set_offset(gpui::point(px(0.), px(0.)));
+            window.refresh();
+        });
+        crate::ui::kit::dialog_gate::click(visual, "notif-calendar-lead", Role::ComboBox);
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            let options: Vec<&str> = tree
+                .nodes
+                .iter()
+                .filter(|node| node.role == "ListItem")
+                .map(|node| node.name.as_str())
+                .collect();
+            assert_eq!(options, ["At start time", "1 min before", "5 min before"]);
+        });
+        let five_min = visual
+            .debug_bounds("option-row-box-2")
+            .expect("5 min before option row bounds")
+            .center();
+        visual.simulate_click(five_min, gpui::Modifiers::none());
+        visual.run_until_parked();
+        visual.update(|_, cx| {
+            let data_dir = &state.read(cx).paths().data_dir;
+            assert_eq!(
+                Config::load(data_dir)
+                    .unwrap()
+                    .notifications
+                    .calendar_lead_minutes,
+                Some(5)
+            );
+            assert_eq!(view.read(cx).calendar_lead_last, 5);
+        });
+
+        crate::ui::kit::dialog_gate::click(visual, "notif-calendar-switch", Role::Switch);
+        visual.update(|window, cx| {
+            let data_dir = &state.read(cx).paths().data_dir;
+            assert_eq!(
+                Config::load(data_dir)
+                    .unwrap()
+                    .notifications
+                    .calendar_lead_minutes,
+                None
+            );
+            let _ = crate::ui::a11y_tree::draw_and_read(window, cx);
+            let lead = gpui::base::test_support::snapshots(window)
+                .into_iter()
+                .find(|node| {
+                    node.role() == Some(gpui::Role::ComboBox)
+                        && node
+                            .path()
+                            .last()
+                            .is_some_and(|p| p.to_string() == "notif-calendar-lead")
+                })
+                .expect("notif-calendar-lead ComboBox when disabled");
+            assert_eq!(lead.disabled(), Some(true));
+        });
+
+        crate::ui::kit::dialog_gate::click(visual, "notif-calendar-switch", Role::Switch);
+        visual.update(|_, cx| {
+            let data_dir = &state.read(cx).paths().data_dir;
+            assert_eq!(
+                Config::load(data_dir)
+                    .unwrap()
+                    .notifications
+                    .calendar_lead_minutes,
+                Some(5)
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn p4_6c_privacy_badges_hydrate_on_direct_entry_and_distinguish_loopback_and_cloud(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let consented_at = Some("2026-11-14T00:00:00+00:00".parse().unwrap());
+        let mut cloud_cfg = Config::default();
+        cloud_cfg.providers.insert(
+            "remote".into(),
+            broscribe_core::config::ProviderConfig {
+                enabled: true,
+                consented_at,
+                base_url: Some("https://api.example.com/v1".into()),
+                model: Some("example-model".into()),
+            },
+        );
+        let log_path = dir.path().join("args.log");
+        let mode_file = dir.path().join("privacy_mode");
+        std::fs::write(&mode_file, "cloud").unwrap();
+        let cli = {
+            let log_path = log_path.clone();
+            let mode_file = mode_file.clone();
+            TestCli::fake(move |req, _| {
+                let full = req.full_joined();
+                crate::test_support::append_log_line(&log_path, &full);
+                let mode = std::fs::read_to_string(&mode_file).unwrap_or_default();
+                let mode = mode.trim();
+                if full.contains("providers list") {
+                    return Ok(serde_json::json!({"providers": [
+                        {
+                            "id": "remote",
+                            "name": "Example AI",
+                            "runtime": "openai-compatible-http",
+                            "purpose": "llm",
+                            "enabled": true,
+                            "consented": true,
+                            "location": "cloud",
+                            "has_key": true
+                        }
+                    ]}));
+                }
+                if full.contains("agents status") {
+                    let link_state = if mode == "skill" { "missing" } else { "ours" };
+                    let skills = if matches!(mode, "skill" | "both") {
+                        serde_json::json!([{
+                            "target": "claude",
+                            "path": "/synthetic/.claude",
+                            "state": "current"
+                        }])
+                    } else {
+                        serde_json::json!([])
+                    };
+                    return Ok(serde_json::json!({
+                        "cli": {"path": "/synthetic/bin/broscribe", "link": {"state": link_state, "path": "/synthetic/link"}},
+                        "agents": [],
+                        "skills": skills,
+                        "mcp": {"enabled": mode == "cloud"}
+                    }));
+                }
+                if full.contains("integrations status") {
+                    return Ok(serde_json::json!({
+                        "integrations": if mode == "cloud" {
+                            serde_json::json!([{
+                                "integration": "google",
+                                "configured": true,
+                                "state": {"generation": 1, "selection_generation": 1, "status": "active", "native_calendar_ids": []}
+                            }])
+                        } else {
+                            serde_json::json!([{
+                                "integration": "system-calendar",
+                                "configured": true,
+                                "state": {"generation": 1, "status": "active", "native_calendar_ids": []},
+                                "system_calendar": {"authorization": "granted", "helper_required": false, "calendars": []}
+                            }])
+                        }
+                    }));
+                }
+                if full.contains("update status") {
+                    return Ok(serde_json::json!({
+                        "settings": {"enabled": mode == "cloud", "feed_configured": true, "trusted_keys": 1},
+                        "update": {"state": if mode == "cloud" { "idle" } else { "off" }},
+                        "agent": {"running": true},
+                        "runner": null
+                    }));
+                }
+                Ok(serde_json::json!({"models": [], "profiles": []}))
+            })
+        };
+
+        let (state, view, visual) = settings_root_window_with(cx, dir.path(), cloud_cfg, cli);
+        visual.simulate_resize(gpui::size(px(1200.), px(900.)));
+        visual.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.set_page(SettingsPage::Privacy, window, cx)
+            });
+        });
+        visual.run_until_parked();
+
+        let log = cli_log(dir.path());
+        for cmd in [
+            "providers list",
+            "agents status",
+            "integrations status",
+            "update status",
+        ] {
+            assert!(
+                log.contains(cmd),
+                "direct Privacy open must reload {cmd}: {log}"
+            );
+        }
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("privacy-badge-providers")).1,
+                "Cloud AI · On"
+            );
+            assert_eq!(
+                tree.read(tree.find("privacy-badge-tools")).1,
+                "AI tools · On"
+            );
+            assert_eq!(
+                tree.read(tree.find("privacy-badge-calendars")).1,
+                "Calendars · Connected"
+            );
+            assert_eq!(
+                tree.read(tree.find("privacy-badge-updates")).1,
+                "Updates · Automatic"
+            );
+            assert_eq!(
+                tree.read(tree.find("privacy-badge-downloads")).1,
+                "Model downloads · When you ask"
+            );
+        });
+
+        // Switch to loopback Ollama + command-only agent + local calendar + updates off.
+        std::fs::write(&mode_file, "local").unwrap();
+        let data_dir = state.read_with(visual, |s, _| s.paths().data_dir.clone());
+        let (local_cfg, ()) = Config::update(&data_dir, |cfg| {
+            cfg.providers.get_mut("remote").unwrap().base_url =
+                Some("http://127.0.0.1:11434/v1".into());
+            Ok(())
+        })
+        .unwrap();
+        visual.update(|window, cx| {
+            state.update(cx, |s, cx| s.set_config(local_cfg, cx));
+            view.update(cx, |this, cx| {
+                this.refresh_page_data(SettingsPage::Privacy, cx)
+            });
+            window.refresh();
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("privacy-badge-providers")).1,
+                "Cloud AI · Off"
+            );
+            assert_eq!(
+                tree.read(tree.find("privacy-badge-tools")).1,
+                "AI tools · Command only"
+            );
+            assert_eq!(
+                tree.read(tree.find("privacy-badge-calendars")).1,
+                "Calendars · This computer only"
+            );
+            assert_eq!(
+                tree.read(tree.find("privacy-badge-updates")).1,
+                "Updates · Off"
+            );
+        });
+
+        // Skill only and Command and skill are also distinguished accurately.
+        for (mode, expected) in [
+            ("skill", "AI tools · Skill only"),
+            ("both", "AI tools · Command and skill"),
+        ] {
+            std::fs::write(&mode_file, mode).unwrap();
+            visual.update(|window, cx| {
+                view.update(cx, |this, cx| {
+                    this.refresh_page_data(SettingsPage::Privacy, cx)
+                });
+                window.refresh();
+            });
+            visual.run_until_parked();
+            visual.update(|window, cx| {
+                let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                assert_eq!(tree.read(tree.find("privacy-badge-tools")).1, expected);
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn p4_6c_about_shows_facts_omits_signing_shows_mismatches_expands_licences_and_k51(
+        cx: &mut TestAppContext,
+    ) {
+        use broscribe_platform::about::{
+            FakeAboutReader, INVENTORY_FILE, InspectedInstallation, LICENCE_FILE, LocationNote,
+            NOTICES_FILE, Packaging, SealState, SignatureFacts, SignatureKind, collect_about,
+        };
+        use broscribe_platform::update::BUILD_INFO_FILE;
+
+        let dir = tempfile::tempdir().unwrap();
+        let install_dir = dir.path().join("install");
+        std::fs::create_dir_all(&install_dir).unwrap();
+        std::fs::write(
+            install_dir.join(BUILD_INFO_FILE),
+            serde_json::json!({
+                "schema": 1, "product": "BroScribe", "version": "9.9.9", "build": 42, "target": "aarch64-apple-darwin"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(install_dir.join(LICENCE_FILE), "synthetic licence").unwrap();
+        std::fs::write(install_dir.join(NOTICES_FILE), "synthetic notices").unwrap();
+        std::fs::write(
+            install_dir.join(INVENTORY_FILE),
+            serde_json::json!({
+                "schema": 1, "target": "synthetic-target", "complete": false,
+                "unresolved": ["synthetic-c 1.0.0: no text"],
+                "packages": [
+                    { "name": "synthetic-a", "version": "1.0.0", "license": "MIT" },
+                    { "name": "synthetic-c", "version": "1.0.0", "license": null },
+                ],
+                "native": [],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let facts = collect_about(
+            crate::views::about::APP_VERSION,
+            InspectedInstallation {
+                packaging: Packaging::InstallFolder,
+                resources: Some(install_dir),
+                location_notes: vec![LocationNote::Temporary],
+                bundle: None,
+                signature: SignatureFacts::without_notarization(
+                    SignatureKind::ManifestOnly,
+                    SealState::NotChecked,
+                ),
+                translated: Some(false),
+            },
+        );
+
+        let log_path = dir.path().join("args.log");
+        let cli = {
+            let log_path = log_path.clone();
+            TestCli::fake(move |req, _| {
+                let full = req.full_joined();
+                crate::test_support::append_log_line(&log_path, &full);
+                if full.contains("diagnostics") {
+                    return Ok(serde_json::json!({
+                        "report": "synthetic-diagnostics-report"
+                    }));
+                }
+                Ok(serde_json::json!({}))
+            })
+        };
+        let (state, view, visual) =
+            settings_root_window_with(cx, dir.path(), Config::default(), cli);
+        let daemon =
+            visual.update(|_, cx| crate::daemon::DaemonClient::detached(Arc::new(SilentAgent), cx));
+        visual.simulate_resize(gpui::size(px(1440.), px(900.)));
+        visual.update(|window, cx| {
+            state.update(cx, |s, cx| s.attach_daemon(daemon.clone(), cx));
+            daemon.update(cx, |d, cx| {
+                d.incompatible_agent = Some(Some(1));
+                cx.notify();
+            });
+            view.update(cx, |this, cx| {
+                this.set_about_reader_for_test(Arc::new(FakeAboutReader::new(facts.clone())), cx);
+                this.set_page(SettingsPage::About, window, cx);
+            });
+        });
+        visual.run_until_parked();
+
+        // K51: opening About never runs diagnostics automatically.
+        assert!(!cli_log(dir.path()).contains("diagnostics"));
+
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            tree.find("about-architecture");
+            assert_eq!(
+                tree.read(tree.find("about-translation")).1,
+                "Translation: Running natively"
+            );
+            assert_eq!(tree.read(tree.find("about-build")).1, "Build: 42");
+            assert!(
+                tree.read(tree.find("about-installation"))
+                    .1
+                    .contains("Install folder")
+            );
+            assert!(tree.all("about-signing").is_empty());
+            assert!(tree.all("about-notarization").is_empty());
+            tree.find("about-mismatch-0");
+            assert_eq!(tree.nodes[tree.find("about-agent-protocol")].role, "Alert");
+            tree.find("about-licences");
+            tree.find("about-licences-incomplete");
+            assert!(tree.all("about-licence-0").is_empty());
+        });
+
+        visual.update(|window, cx| {
+            view.read(cx).page_scroll.scroll_to_top_of_item(2);
+            window.refresh();
+        });
+        click_button(visual, "about-licence-toggle");
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            tree.find("about-licence-0");
+            view.read(cx).page_scroll.scroll_to_top_of_item(5);
+            window.refresh();
+        });
+        click_button(visual, "settings-copy-diagnostics");
+        assert!(cli_log(dir.path()).contains("diagnostics"));
+    }
+
+    #[gpui::test]
+    fn p4_6c_secondary_settings_render_in_pt_br_and_fr_fr(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (_state, view, visual) =
+            settings_root_window_with(cx, dir.path(), Config::default(), synthetic_cli(dir.path()));
+        for locale in [crate::i18n::Locale::PtBr, crate::i18n::Locale::FrFr] {
+            visual.update(|_, cx| {
+                crate::i18n::apply_locale(locale, cx);
+            });
+            for (page, heading_id, key) in [
+                (
+                    SettingsPage::SpeechAndVoices,
+                    "settings-word-list",
+                    crate::i18n::Key::SettingsSpeechWordListHeading,
+                ),
+                (
+                    SettingsPage::Calendars,
+                    "settings-calendars-in-meetings-heading",
+                    crate::i18n::Key::SettingsCalendarsInMeetingsHeading,
+                ),
+                (
+                    SettingsPage::Notifications,
+                    "settings-notif-when-heading",
+                    crate::i18n::Key::SettingsNotificationsWhenHeading,
+                ),
+                (
+                    SettingsPage::Privacy,
+                    "privacy-local",
+                    crate::i18n::Key::SettingsPrivacyLocalHeading,
+                ),
+                (
+                    SettingsPage::About,
+                    "about-build-heading",
+                    crate::i18n::Key::SettingsAboutBuildHeading,
+                ),
+            ] {
+                visual.update(|window, cx| {
+                    view.update(cx, |this, cx| this.set_page(page, window, cx));
+                });
+                visual.run_until_parked();
+                visual.update(|window, cx| {
+                    let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                    assert_eq!(
+                        tree.read(tree.find(heading_id)).1,
+                        crate::i18n::t_in(locale, key),
+                        "{locale:?} {page:?}"
+                    );
+                });
+            }
+        }
+        visual.update(|_, cx| {
+            crate::i18n::apply_locale(crate::i18n::Locale::EnUs, cx);
+        });
+    }
+
+    #[gpui::test]
+    fn p4_6c_privacy_failed_refresh_replaces_stale_badges_with_unknown(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let fail_flag = dir.path().join("fail_refresh");
+        let native_err_flag = dir.path().join("native_helper_err");
+        let native_signed_out_flag = dir.path().join("native_signed_out");
+        let fail_for_cli = fail_flag.clone();
+        let native_err_for_cli = native_err_flag.clone();
+        let native_out_for_cli = native_signed_out_flag.clone();
+        let cli = TestCli::fake(move |req, _| {
+            let full = req.full_joined();
+            let failing = fail_for_cli.exists();
+            if full.contains("integrations status") {
+                if failing {
+                    return Err(crate::jobs::CliError::new("failed", "synthetic error"));
+                }
+                if native_err_for_cli.exists() {
+                    let status = if native_out_for_cli.exists() {
+                        "signed_out"
+                    } else {
+                        "active"
+                    };
+                    return Ok(serde_json::json!({
+                        "integrations": [{
+                            "integration": "system-calendar",
+                            "configured": true,
+                            "state": {"generation": 1, "selection_generation": 1, "status": status, "native_calendar_ids": []},
+                            "helper_error": {"code": "helper_required", "message": "synthetic helper missing"}
+                        }]
+                    }));
+                }
+                return Ok(serde_json::json!({
+                    "integrations": [{
+                        "integration": "google",
+                        "configured": true,
+                        "state": {"generation": 1, "selection_generation": 1, "status": "active", "native_calendar_ids": []}
+                    }]
+                }));
+            }
+            if full.contains("update status") {
+                if failing {
+                    return Err(crate::jobs::CliError::new("failed", "synthetic error"));
+                }
+                return Ok(serde_json::json!({
+                    "settings": {"enabled": true, "feed_configured": true, "trusted_keys": 1},
+                    "update": {"state": "idle"},
+                    "agent": {"running": true},
+                    "runner": null
+                }));
+            }
+            Ok(serde_json::json!({"providers": [], "models": [], "profiles": []}))
+        });
+
+        let (_state, view, visual) =
+            settings_root_window_with(cx, dir.path(), Config::default(), cli);
+        visual.simulate_resize(gpui::size(px(1200.), px(900.)));
+        visual.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.set_page(SettingsPage::Privacy, window, cx)
+            });
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("privacy-badge-calendars")).1,
+                "Calendars · Connected"
+            );
+            assert_eq!(
+                tree.read(tree.find("privacy-badge-updates")).1,
+                "Updates · Automatic"
+            );
+        });
+
+        std::fs::write(&fail_flag, b"1").unwrap();
+        visual.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.refresh_page_data(SettingsPage::Privacy, cx)
+            });
+            window.refresh();
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("privacy-badge-calendars")).1,
+                "Calendars · Unknown"
+            );
+            assert_eq!(
+                tree.read(tree.find("privacy-badge-updates")).1,
+                "Updates · Unknown"
+            );
+        });
+
+        // Astra M4: opted-in native calendar with helper_error shows Unknown; signed_out with helper_error stays Off.
+        std::fs::remove_file(&fail_flag).unwrap();
+        std::fs::write(&native_err_flag, b"1").unwrap();
+        visual.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.refresh_page_data(SettingsPage::Privacy, cx)
+            });
+            window.refresh();
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("privacy-badge-calendars")).1,
+                "Calendars · Unknown"
+            );
+        });
+
+        std::fs::write(&native_signed_out_flag, b"1").unwrap();
+        visual.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.refresh_page_data(SettingsPage::Privacy, cx)
+            });
+            window.refresh();
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("privacy-badge-calendars")).1,
+                "Calendars · Off"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn p4_6c_about_retry_shows_loading_and_hero_licences_scrolls_focuses_and_uses_fr_nbsp(
+        cx: &mut TestAppContext,
+    ) {
+        use broscribe_platform::about::{
+            FakeAboutReader, INVENTORY_FILE, InspectedInstallation, LICENCE_FILE, Packaging,
+            SealState, SignatureFacts, SignatureKind, collect_about,
+        };
+        use broscribe_platform::update::BUILD_INFO_FILE;
+
+        let dir = tempfile::tempdir().unwrap();
+        let install_dir = dir.path().join("install");
+        std::fs::create_dir_all(&install_dir).unwrap();
+        std::fs::write(
+            install_dir.join(BUILD_INFO_FILE),
+            serde_json::json!({
+                "schema": 1, "product": "BroScribe", "version": crate::views::about::APP_VERSION,
+                "build": 77, "target": "aarch64-apple-darwin"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(install_dir.join(LICENCE_FILE), "synthetic licence").unwrap();
+        std::fs::write(
+            install_dir.join(INVENTORY_FILE),
+            serde_json::json!({
+                "schema": 1, "target": "synthetic-target", "complete": true,
+                "unresolved": [],
+                "packages": [{ "name": "synthetic-a", "version": "1.0.0", "license": "MIT" }],
+                "native": []
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let facts = collect_about(
+            crate::views::about::APP_VERSION,
+            InspectedInstallation {
+                packaging: Packaging::InstallFolder,
+                resources: Some(install_dir),
+                location_notes: vec![],
+                bundle: None,
+                signature: SignatureFacts::without_notarization(
+                    SignatureKind::ManifestOnly,
+                    SealState::NotChecked,
+                ),
+                translated: Some(false),
+            },
+        );
+
+        let (state, view, visual) =
+            settings_root_window_with(cx, dir.path(), Config::default(), synthetic_cli(dir.path()));
+        let daemon =
+            visual.update(|_, cx| crate::daemon::DaemonClient::detached(Arc::new(SilentAgent), cx));
+        visual.simulate_resize(gpui::size(px(1000.), px(600.)));
+        visual.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.set_about_reader_for_test(
+                    Arc::new(FakeAboutReader::failing("synthetic failure")),
+                    cx,
+                );
+                this.set_page(SettingsPage::About, window, cx);
+            });
+        });
+        visual.run_until_parked();
+
+        // Astra M6 / Neon N1: attaching daemon while About is open observes protocol mismatch without calling load_about_facts.
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            tree.find("about-unavailable");
+            assert!(tree.all("about-agent-protocol").is_empty());
+            state.update(cx, |s, cx| s.attach_daemon(daemon.clone(), cx));
+        });
+        visual.run_until_parked();
+        visual.update(|_, cx| {
+            daemon.update(cx, |d, cx| {
+                d.incompatible_agent = Some(Some(1));
+                cx.notify();
+            });
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(tree.nodes[tree.find("about-agent-protocol")].role, "Alert");
+            daemon.update(cx, |d, cx| {
+                d.incompatible_agent = None;
+                cx.notify();
+            });
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert!(tree.all("about-agent-protocol").is_empty());
+            daemon.update(cx, |d, cx| {
+                d.incompatible_agent = Some(Some(1));
+                cx.notify();
+            });
+            // Astra Minor #4: setup failure notice renders on About Hero.
+            view.update(cx, |this, cx| {
+                this.localized_notices
+                    .insert("setup", SettingNoticeKind::OpenSetupFailed);
+                this.about_reader = Arc::new(FakeAboutReader::new(facts.clone()));
+                cx.notify();
+            });
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            tree.find("status-setup");
+        });
+        click_button(visual, "about-unavailable-retry");
+        // Actually run load_about_facts cleanly before settling to observe about-loading right after reset.
+        visual.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.about_facts = Some(Err("synthetic failure".into()));
+                this.load_about_facts(cx);
+            });
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            tree.find("about-loading");
+            assert_eq!(tree.nodes[tree.find("about-agent-protocol")].role, "Alert");
+        });
+        visual.run_until_parked();
+
+        // Clicking Hero Third-party licenses without ThirdPartyNotices expands counts, scrolls, and focuses.
+        click_button(visual, "settings-licences");
+        for _ in 0..2 {
+            visual.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                window.simulate_next_frame(cx);
+            });
+            visual.run_until_parked();
+        }
+        visual.update(|window, cx| {
+            assert!(view.read(cx).about_licence_counts_open);
+            assert!(view.read(cx).about_licences_focus.is_focused(window));
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            tree.find("about-licence-0");
+
+            // Astra N3: French fact_row spoken label uses U+00A0 NBSP before ':'.
+            crate::i18n::apply_locale(crate::i18n::Locale::FrFr, cx);
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            let (_, build_spoken) = tree.read(tree.find("about-build"));
+            assert!(
+                build_spoken.contains("\u{00a0}: "),
+                "expected French NBSP colon in spoken fact_row: {build_spoken:?}"
+            );
+            crate::i18n::apply_locale(crate::i18n::Locale::EnUs, cx);
         });
     }
 }

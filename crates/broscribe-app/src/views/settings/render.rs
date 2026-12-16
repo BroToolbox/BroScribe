@@ -2,12 +2,6 @@
 
 use super::*;
 
-fn saved_word_tooltip(word: String) -> gpui::component::tooltip::Tooltip {
-    gpui::component::tooltip::Tooltip::new(word)
-        .max_w(gpui::rems(22.5))
-        .whitespace_normal()
-}
-
 impl SettingsView {
     // ---- rendering ----
 
@@ -22,7 +16,10 @@ impl SettingsView {
             }
             LibrarySwitch::Waiting(path) => {
                 let name = folder_name(path);
-                if self.has_unsaved_edits(cx) || super::other_window_drafts(cx) {
+                if self.has_unsaved_edits(cx)
+                    || self.speaker_grouping_has_unresolved_failure()
+                    || super::other_window_drafts(cx)
+                {
                     format!(
                         "Save or discard your edits in People, Settings or Recording controls to finish switching to “{name}”. Keep Settings open."
                     )
@@ -41,46 +38,69 @@ impl SettingsView {
         ))
     }
 
-    fn render_default_language(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_language_picker_control(
+        &self,
+        label: SharedString,
+        cx: &mut Context<Self>,
+    ) -> crate::ui::select::Picker {
         let config = self.state.read(cx).config();
         let preferred_languages = config.effective_preferred_languages();
-        let catalog = self.state.read(cx).model_catalog().read(cx);
-        let active_profile = catalog
-            .list()
-            .profiles
-            .iter()
-            .find(|profile| profile.asr == config.profile.asr);
         let language = self.language.read(cx).value();
-        let warning = active_profile.filter(|profile| {
-            !language.is_empty()
-                && !profile.languages.iter().any(|code| {
-                    code == "*"
-                        || code.eq_ignore_ascii_case(language.as_ref())
-                        || language
-                            .split_once('-')
-                            .is_some_and(|(base, _)| code.eq_ignore_ascii_case(base))
+        crate::ui::select::Picker::languages(
+            "settings-language-picker",
+            label,
+            &preferred_languages,
+            &language,
+            cx,
+            |this, value, window, cx| {
+                this.language.update(cx, |input, cx| {
+                    input.set_value(value.to_owned(), window, cx)
+                });
+                this.save_language(window, cx);
+            },
+        )
+    }
+
+    #[cfg(test)]
+    fn render_default_language(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let warning_desc = {
+            let config = self.state.read(cx).config();
+            let catalog = self.state.read(cx).model_catalog().read(cx);
+            let active_profile = catalog
+                .list()
+                .profiles
+                .iter()
+                .find(|profile| profile.asr == config.profile.asr);
+            let language = self.language.read(cx).value();
+            active_profile
+                .filter(|profile| {
+                    !language.is_empty()
+                        && !profile.languages.iter().any(|code| {
+                            code == "*"
+                                || code.eq_ignore_ascii_case(language.as_ref())
+                                || language
+                                    .split_once('-')
+                                    .is_some_and(|(base, _)| code.eq_ignore_ascii_case(base))
+                        })
                 })
-        });
+                .map(|profile| {
+                    (
+                        profile.description.clone(),
+                        crate::ui::format::language_display_name(&language),
+                    )
+                })
+        };
+        let picker = self.render_language_picker_control("Meeting language".into(), cx);
         kit::field(
             "settings-language-title", "Meeting language",
             Some(("settings-language-note".into(),
                 "Used when a recording or import doesn't name its language, and to choose the passage you read in Your voice.".into())),
-            |label| row()
-                .child(div().min_w_0().w(gpui::rems(18.)).child(
-                    crate::ui::select::Picker::languages(
-                        "settings-language-picker", label,
-                        &preferred_languages, &language, cx,
-                        |this, value, window, cx| {
-                            this.language.update(cx, |input, cx| input.set_value(value.to_owned(), window, cx));
-                            this.save_language(window, cx);
-                        },
-                    )
-                )),
+            move |_| row()
+                .child(div().min_w_0().w(gpui::rems(18.)).child(picker)),
             cx,
-        ).children(warning.map(|profile| kit::status_line(
+        ).children(warning_desc.map(|(model, lang)| kit::status_line(
             "settings-language-support", StatusKind::Attention,
-            format!("{} doesn't list {}. Choose a multilingual speech model under Transcription.",
-                profile.description, crate::ui::format::language_display_name(&language)),
+            format!("{model} doesn't list {lang}. Choose a multilingual speech model under Transcription."),
             cx,
         ))).children(self.setting_notice("language", cx))
     }
@@ -133,123 +153,7 @@ impl SettingsView {
         )
     }
 
-    fn render_word_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let config = self.state.read(cx).config();
-        let count = config.hotwords.len();
-        let saving = self.saving.contains("word-list");
-        kit::stack()
-            .w_full()
-            .child(heading("settings-word-list", "Word list"))
-            .when_some(
-                hotword_note(
-                    self.state.read(cx).model_catalog().read(cx).list(),
-                    &config.profile.asr,
-                ),
-                |group, note| {
-                    group.child(kit::status_line(
-                        "settings-word-model",
-                        StatusKind::Attention,
-                        note.text(),
-                        cx,
-                    ))
-                },
-            )
-            .child(
-                kit::field(
-                    "settings-words-title",
-                    "Words to add",
-                    Some((
-                        "settings-words-hint".into(),
-                        "Enter one word or phrase per line.".into(),
-                    )),
-                    |label| {
-                        Textarea::new(&self.words)
-                            .h(gpui::rems(7.5))
-                            .aria_label(label)
-                            .disabled(saving)
-                    },
-                    cx,
-                )
-                .w_full(),
-            )
-            .child(
-                Button::new("settings-words-save")
-                    .label("Add words")
-                    .outline()
-                    .self_start()
-                    .disabled(saving)
-                    .on_click(cx.listener(|this, _, window, cx| this.save_words(window, cx))),
-            )
-            .children(self.setting_notice("word-list", cx))
-            .child(muted(
-                "settings-word-count",
-                format!(
-                    "{count} {} saved",
-                    crate::ui::format::plural(count as u64, "word", "words")
-                ),
-                cx,
-            ))
-            .when(count > 0, |group| {
-                group.child(div().w_full().flex().flex_wrap().gap_1().children(
-                    config.hotwords.iter().enumerate().map(|(index, word)| {
-                        let remove = word.clone();
-                        let tooltip = word.clone();
-                        let label = div()
-                            .id(("settings-word-text", index))
-                            .min_w_0()
-                            .truncate()
-                            .tooltip(move |window, cx| {
-                                saved_word_tooltip(tooltip.clone()).build(window, cx)
-                            })
-                            .child(word.clone());
-                        kit::tag_chip(label, cx)
-                            .id(("settings-saved-word", index))
-                            .spoken(Role::Label, word.clone())
-                            .max_w_full()
-                            .child(
-                                Button::new(("settings-remove-word", index))
-                                    .ghost()
-                                    .xsmall()
-                                    .flex_none()
-                                    .icon(crate::ui::icons::DISMISS)
-                                    .accessibility_label(format!(
-                                        "Remove {word} from the word list"
-                                    ))
-                                    .tooltip("Remove from word list")
-                                    .disabled(saving)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let word = remove.clone();
-                                        this.apply_setting(
-                                            "word-list",
-                                            move |config| {
-                                                config.remove_hotword(&word);
-                                            },
-                                            cx,
-                                        );
-                                    })),
-                            )
-                    }),
-                ))
-            })
-    }
-
-    fn render_speech_model_status_summary(&self, cx: &mut Context<Self>) -> Div {
-        let locale = crate::i18n::locale(cx);
-        self.render_speech_model_status(cx).child(
-            Button::new("settings-manage-models")
-                .label(crate::i18n::t_in(
-                    locale,
-                    crate::i18n::Key::SettingsSpeechManageModels,
-                ))
-                .outline()
-                .self_start()
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.request_page(SettingsPage::SpeechModels, true, window, cx);
-                })),
-        )
-    }
-
-    fn render_speech_model_status(&self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_speech_model_status(&self, cx: &mut Context<Self>) -> Div {
         let m = &self.models;
         let state = self.state.read(cx);
         let profile = &state.config().profile;
@@ -1126,15 +1030,36 @@ impl SettingsView {
             )
     }
 
-    fn render_your_voice(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_speaker_model_row(&self, cx: &mut Context<Self>) -> Div {
+        self.render_local_model_picker(
+            "settings-speaker-model",
+            "Speaker recognition model",
+            "speaker_embedding",
+            &self
+                .state
+                .read(cx)
+                .config()
+                .profile
+                .speaker_embedding
+                .clone(),
+            cx,
+        )
+    }
+
+    #[cfg(test)]
+    fn render_your_voice(&self, cx: &mut Context<Self>) -> Div {
+        kit::stack()
+            .w_full()
+            .child(self.render_speaker_model_row(cx))
+            .child(self.render_your_voice_reading(cx))
+    }
+
+    pub(super) fn render_your_voice_reading(&self, cx: &mut Context<Self>) -> Div {
         let e = &self.enrollment;
         let bytes: u64 = e.files.iter().map(|(_, b)| b).sum();
-        let mut el = kit::stack().w_full()
-            .child(self.render_local_model_picker(
-                "settings-speaker-model", "Speaker recognition model", "speaker_embedding",
-                &self.state.read(cx).config().profile.speaker_embedding.clone(), cx,
-            ))
-            .child(heading("settings-enrollment-heading", "Your voice reading").mt_2())
+        let mut el = kit::stack()
+            .w_full()
+            .child(heading("settings-enrollment-heading", "Your voice reading"))
             .child(muted(
                 "settings-enrollment-note",
                 "The text you read aloud in setup is kept with your person, so BroScribe can learn your voice again if you change the speaker recognition model.",
@@ -1214,84 +1139,9 @@ impl SettingsView {
             .children(self.setting_notice("setup", cx))
     }
 
-    fn render_privacy(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        use broscribe_platform::HostPlatform;
-        let calendar = match NativePlatform::host_platform() {
-            HostPlatform::MacOs => {
-                "BroScribe reads event titles and attendees from the Apple calendars you allow and the Microsoft 365 or Google calendars you connect. Calendar services receive no recordings or transcripts."
-            }
-            HostPlatform::Windows | HostPlatform::Linux => {
-                "BroScribe signs in to read event titles and attendees of the Microsoft 365 and Google calendars you choose. Calendar services receive no recordings or transcripts."
-            }
-        };
-        let channels = [
-            (
-                "providers",
-                "AI providers",
-                "When you run a summary or template, BroScribe sends transcript text and related text context to the provider you enabled. Audio and voice data are never sent to AI providers.",
-                SettingsPage::SummariesAndAi,
-            ),
-            (
-                "search",
-                "Search providers",
-                "A search provider receives transcript text to build the search index.",
-                SettingsPage::SpeechModels,
-            ),
-            (
-                "tools",
-                "AI tools",
-                "Tools you connect through MCP or the terminal command can read your meetings. Each tool governs what it sends to its own AI service.",
-                SettingsPage::AiTools,
-            ),
-            ("calendars", "Calendars", calendar, SettingsPage::Calendars),
-            (
-                "updates",
-                "Updates",
-                "When automatic checks are on, BroScribe asks its update feed for new versions shortly after it starts if a check is due, then every 6 hours.",
-                SettingsPage::Updates,
-            ),
-            (
-                "downloads",
-                "Model downloads",
-                "Downloading a model contacts the host listed for it.",
-                SettingsPage::SpeechModels,
-            ),
-        ];
-        let locale = crate::i18n::locale(cx);
-        kit::stack()
-            .items_stretch()
-            .gap(kit::SPACE_6)
-            .child(settings_group(cx).child(kit::section("privacy-local", "Stays on this computer", true,
-                div().child(muted("settings-privacy-local",
-                    "Recordings, transcripts, voice data and the search index stay in your library folder on this computer. Transcription and speaker recognition run on this computer.", cx)
-                    .text_role(TextRole::Body)))))
-            .child(settings_group(cx).child(kit::section("privacy-optional", "Leaves only when you turn it on", true,
-                settings_row_list(cx).children(channels.into_iter().enumerate().map(|(index, (id, label, note, page))|
-                    settings_list_row(index != 0, cx).child(kit::field_row(
-                        format!("privacy-{id}"), label, Some((format!("privacy-{id}-note").into(), note.into())),
-                        self.use_vertical_fields(cx),
-                        |_| Button::new(format!("privacy-open-{id}")).label(crate::i18n::fmt_in(locale, crate::i18n::Key::SettingsOpenSection, &[("section", page.title_in(locale))])).ghost()
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.request_page(page, true, window, cx);
-                            })),
-                        cx,
-                    ))
-                )))))
-            .child(settings_group(cx).child(kit::field_row("privacy-forget", "Forget a person or a voice",
-                Some(("privacy-forget-note".into(), "Deletes their voice samples. Meetings keep their transcripts.".into())),
-                self.use_vertical_fields(cx), |_| Button::new("privacy-open-people").label("Open People")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        if !crate::ui::settings_window::leave_to_route(
-                            crate::state::Route::People { person: None },
-                            window,
-                            cx,
-                        ) {
-                            this.state.update(cx, |state, cx| {
-                                state.navigate(crate::state::Route::People { person: None }, cx);
-                                cx.emit(crate::state::AppEvent::OpenMainWindow);
-                            });
-                        }
-                    })), cx)))
+    #[cfg(test)]
+    fn render_privacy(&self, cx: &mut Context<Self>) -> Div {
+        self.render_privacy_sections(cx)
     }
 
     fn render_summaries(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1601,15 +1451,6 @@ impl SettingsView {
     }
 }
 
-#[test]
-fn saved_word_tooltip_width_scales_with_text_size() {
-    let mut tooltip = saved_word_tooltip("Acorn Labs".into());
-    assert_eq!(
-        tooltip.style().max_size.width,
-        Some(gpui::rems(22.5).into())
-    );
-}
-
 pub(super) fn switch_with_words(
     id: &'static str,
     label: &str,
@@ -1857,37 +1698,7 @@ impl SettingsView {
         content = match page {
             SettingsPage::General => self.append_general_pane(content, false, window, cx),
             SettingsPage::Recording => self.append_recording_pane(content, cx),
-            SettingsPage::SpeechAndVoices => content
-                .children(SpeechAndVoicesCard::ORDER.map(|card| {
-                    let card_group = group(cx);
-                    match card {
-                        SpeechAndVoicesCard::ModelStatus => {
-                            self.render_speech_model_status_summary(cx)
-                        }
-                        SpeechAndVoicesCard::Language => card_group
-                            .child(heading("settings-language-group", "Language"))
-                            .child(self.render_default_language(cx)),
-                        SpeechAndVoicesCard::WordList => {
-                            card_group.child(self.render_word_list(cx))
-                        }
-                        SpeechAndVoicesCard::SpeakerGrouping => {
-                            card_group.child(self.render_speaker_grouping(cx))
-                        }
-                        SpeechAndVoicesCard::YourVoice => card_group
-                            .track_focus(&self.your_voice_focus)
-                            .child(heading(
-                                "settings-your-voice",
-                                crate::i18n::t_in(
-                                    locale,
-                                    crate::i18n::Key::SettingsSpeechYourVoiceHeading,
-                                ),
-                            ))
-                            .child(self.render_your_voice(cx))
-                            .child(self.render_uncalibrated_me(cx)),
-                    }
-                }))
-                .child(group(cx).child(self.render_speaker_naming(cx)))
-                .child(self.render_recheck(cx)),
+            SettingsPage::SpeechAndVoices => self.append_speech_and_voices_pane(content, cx),
             SettingsPage::SpeechModels => content
                 .children(SpeechModelsCard::ORDER.map(|card| {
                     let card_group = group(cx);
@@ -1976,28 +1787,14 @@ impl SettingsView {
                     ))
                     .child(self.templates.clone()),
             ),
-            SettingsPage::Calendars => content.child(self.integrations.clone()),
-            SettingsPage::Notifications => content.child(
-                group(cx).child(
-                    muted(
-                        "settings-notifications-placeholder",
-                        crate::i18n::t_in(
-                            locale,
-                            crate::i18n::Key::SettingsNotificationsPlaceholder,
-                        ),
-                        cx,
-                    )
-                    .text_role(TextRole::Body),
-                ),
-            ),
+            SettingsPage::Calendars => content
+                .child(self.integrations.clone())
+                .child(self.render_calendars_in_meetings_card(cx)),
+            SettingsPage::Notifications => self.append_notifications_pane(content, cx),
             SettingsPage::AiTools => content.child(self.agents.clone()),
-            SettingsPage::Privacy => content.child(self.render_privacy(cx)).child(
-                group(cx)
-                    .child(heading("settings-removal-heading", "Remove BroScribe"))
-                    .child(self.uninstall_button(cx)),
-            ),
+            SettingsPage::Privacy => self.append_privacy_pane(content, cx),
             SettingsPage::Updates => content.children(self.updates.iter().cloned()),
-            SettingsPage::About => content.children(self.render_help(cx)),
+            SettingsPage::About => self.append_about_pane(content, cx),
         };
         settings_landmark_in(locale)
             .size_full()

@@ -642,6 +642,7 @@ pub struct IntegrationsModel {
     /// Reading status failed.
     pub status_error: Option<String>,
     status_loading: bool,
+    status_loaded: bool,
     pub instructions: BTreeMap<IntegrationId, String>,
     /// One draft per connected native source; they never share a selection.
     pub selection: BTreeMap<IntegrationId, NativeSelection>,
@@ -827,6 +828,7 @@ impl IntegrationsModel {
         {
             self.google_revoke = false;
         }
+        self.status_loaded = true;
         Ok(())
     }
     /// Starts a status read; only the latest one's result is applied.
@@ -1403,6 +1405,15 @@ enum AccountAction {
     Remove,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CalendarsPrivacyState {
+    Loading,
+    Unknown,
+    Connected,
+    ThisComputerOnly,
+    Off,
+}
+
 pub struct IntegrationsView {
     native_supported: bool,
     state: Entity<AppState>,
@@ -1432,6 +1443,51 @@ impl IntegrationsView {
     pub(crate) fn in_setup(mut self) -> Self {
         self.in_setup = true;
         self
+    }
+
+    pub(crate) fn privacy_summary(&self) -> CalendarsPrivacyState {
+        if self.model.status_error.is_some() {
+            return CalendarsPrivacyState::Unknown;
+        }
+        if !self.model.status_loaded {
+            return CalendarsPrivacyState::Loading;
+        }
+        let cloud_connected = self.model.statuses.values().any(|status| {
+            !status.integration.is_native_calendar()
+                && (status.state.status == AccountStatus::Active
+                    || status
+                        .microsoft_accounts
+                        .iter()
+                        .any(|account| account.status == AccountStatus::Active))
+        });
+        if cloud_connected {
+            return CalendarsPrivacyState::Connected;
+        }
+        let native_connected = self.model.statuses.values().any(|status| {
+            status.integration.is_native_calendar()
+                && matches!(
+                    status.native_state(),
+                    NativeState::Connected | NativeState::ListFailed { .. }
+                )
+        });
+        if native_connected {
+            return CalendarsPrivacyState::ThisComputerOnly;
+        }
+        let native_unknown = self.model.statuses.values().any(|status| {
+            status.integration.is_native_calendar()
+                && status.state.status == AccountStatus::Active
+                && matches!(
+                    status.native_state(),
+                    NativeState::AgentMissing
+                        | NativeState::AgentOutdated
+                        | NativeState::AgentError(_)
+                )
+        });
+        if native_unknown {
+            CalendarsPrivacyState::Unknown
+        } else {
+            CalendarsPrivacyState::Off
+        }
     }
 
     fn with_native_support(

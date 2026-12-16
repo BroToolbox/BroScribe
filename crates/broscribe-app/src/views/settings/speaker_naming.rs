@@ -11,7 +11,7 @@ use gpui::{
 use super::{
     ChoiceGroup, SettingsView, args, core_user_text, error_line, failure_text, kit, muted,
     reload_config,
-    speaker_grouping::{parse_percent, percent},
+    speaker_grouping::{parse_threshold, percent},
 };
 use crate::jobs::ChildKind;
 use crate::ui::format::threshold_percent;
@@ -21,11 +21,15 @@ const CONTROL: &str = "speaker-naming";
 pub(super) struct SpeakerNamingEditor {
     model: String,
     saved: SpeakerNaming,
-    custom_open: bool,
+    pub(super) custom_open: bool,
     custom_focus: FocusHandle,
     automatic: Entity<InputState>,
     suggest: Entity<InputState>,
     lead: Entity<InputState>,
+}
+
+fn parse_percent(input: &str, label: &str) -> Result<Option<f32>, String> {
+    parse_threshold(input).map_err(|()| format!("Enter a percentage from 0 to 100 for {label}."))
 }
 
 impl SpeakerNamingEditor {

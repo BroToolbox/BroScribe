@@ -1327,6 +1327,15 @@ struct SharedUpdateView(Entity<UpdateView>);
 
 impl Global for SharedUpdateView {}
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UpdatesPrivacyState {
+    Loading,
+    Unknown,
+    Automatic,
+    Off,
+    NotSetUp,
+}
+
 pub struct UpdateView {
     cli: CliRunner,
     state: Option<WeakEntity<AppState>>,
@@ -1349,6 +1358,7 @@ pub struct UpdateView {
     message: Option<(bool, String)>,
     /// A failed foreground status read, cleared when local status recovers.
     status_message: Option<(bool, String)>,
+    last_status_failed: bool,
     kept: bool,
     restart: Option<Restart>,
     /// Stops the running step's child; set only for a
@@ -1388,6 +1398,7 @@ impl UpdateView {
             banner_rollback_focus: cx.focus_handle(),
             message: None,
             status_message: None,
+            last_status_failed: false,
             kept: false,
             restart: None,
             cancel: Arc::default(),
@@ -1469,6 +1480,27 @@ impl UpdateView {
         self.status_message.as_ref().or(self.message.as_ref())
     }
 
+    pub(crate) fn privacy_summary(&self) -> UpdatesPrivacyState {
+        if self.last_status_failed {
+            return UpdatesPrivacyState::Unknown;
+        }
+        if let Some(snapshot) = &self.snapshot {
+            if !snapshot.configured {
+                UpdatesPrivacyState::NotSetUp
+            } else if matches!(snapshot.state, UpdateState::Unavailable { .. }) {
+                UpdatesPrivacyState::Unknown
+            } else if snapshot.enabled && snapshot.state != UpdateState::Off {
+                UpdatesPrivacyState::Automatic
+            } else {
+                UpdatesPrivacyState::Off
+            }
+        } else if self.phase == Phase::Loading {
+            UpdatesPrivacyState::Loading
+        } else {
+            UpdatesPrivacyState::Unknown
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn restart(&self) -> Option<Restart> {
         self.restart
@@ -1527,6 +1559,7 @@ impl UpdateView {
         let recording = self.recording(cx);
         let failure = match status {
             Ok(snapshot) => {
+                self.last_status_failed = false;
                 self.status_message = None;
                 if snapshot.agent_running == Some(true)
                     && matches!(&self.message, Some((true, text)) if text == RECOVERY_AGENT_STOPPED)
@@ -1561,6 +1594,7 @@ impl UpdateView {
                 failure
             }
             Err(error) => {
+                self.last_status_failed = true;
                 if let Some(snapshot) = self.snapshot.as_mut() {
                     snapshot.settings_revision = None;
                 }

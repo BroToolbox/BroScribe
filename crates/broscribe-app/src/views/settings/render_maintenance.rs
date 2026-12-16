@@ -439,10 +439,11 @@ impl SettingsView {
             )
     }
 
-    pub(super) fn render_uncalibrated_me(&self, cx: &Context<Self>) -> impl IntoElement {
+    pub(super) fn render_uncalibrated_me_content(&self, cx: &Context<Self>) -> Div {
         let config = self.state.read(cx).config();
         let enabled = config.allow_uncalibrated_me_suggestions();
-        settings_group(cx)
+        kit::stack()
+            .w_full()
             .child(kit::field_row(
                 "settings-me-suggestions-title",
                 "Suggest Me before your voice is calibrated",
@@ -458,18 +459,40 @@ impl SettingsView {
             .children(self.setting_notice("uncalibrated-me", cx))
     }
 
-    pub(super) fn render_recheck(&self, cx: &Context<Self>) -> impl IntoElement {
-        self.maintenance_card(
+    pub(super) fn render_recheck_content(&self, cx: &Context<Self>) -> Div {
+        let operation = Operation::Recheck;
+        self.maintenance_row_stacked(
             "Check unnamed voices again",
             "Check unnamed voices and automatic names in saved meetings using your current speaker naming settings. Suggestions go to Review.",
-            Operation::Recheck,
+            operation,
             self.maintenance_button(
-                Operation::Recheck, "Preview changes", kit::ActionVariant::Primary,
-                self.maintenance.is_busy(Operation::Recheck, cx).then_some("A voice check is already running."),
-                cx, |this, window, cx| this.request_maintenance(Request::Recheck, window, cx),
+                operation,
+                "Preview changes",
+                kit::ActionVariant::Primary,
+                self.maintenance
+                    .is_busy(operation, cx)
+                    .then_some("A voice check is already running."),
+                cx,
+                |this, window, cx| this.request_maintenance(Request::Recheck, window, cx),
             ),
             cx,
         )
+    }
+
+    fn maintenance_row_stacked(
+        &self,
+        title: &'static str,
+        help: &'static str,
+        op: Operation,
+        button: Button,
+        cx: &Context<Self>,
+    ) -> Div {
+        kit::stack()
+            .w_full()
+            .child(heading(format!("{}-heading", op.id()), title))
+            .child(muted(format!("{}-help", op.id()), help, cx))
+            .child(kit::focus_target(button.self_start()))
+            .child(self.maintenance_feedback(op, cx))
     }
 
     pub(super) fn render_bulk_summary(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -553,11 +576,7 @@ impl SettingsView {
         button: Button,
         cx: &Context<Self>,
     ) -> Div {
-        settings_group(cx)
-            .child(heading(format!("{}-heading", op.id()), title))
-            .child(muted(format!("{}-help", op.id()), help, cx))
-            .child(kit::focus_target(button.self_start()))
-            .child(self.maintenance_feedback(op, cx))
+        settings_group(cx).child(self.maintenance_row_stacked(title, help, op, button, cx))
     }
 
     fn maintenance_row(
@@ -755,15 +774,14 @@ impl SettingsView {
                     self.maintenance.is_busy(Diagnostics, cx).then_some("Diagnostics are being collected."),
                     cx, |this, _, cx| this.run_maintenance(Request::Diagnostics, cx)).self_start())
                 .child(self.maintenance_feedback(Diagnostics, cx))
-                .child(row()
-                    .child(kit::text_action("settings-shortcuts", "Keyboard shortcuts", cx,
-                        |_, window, cx| window.dispatch_action(Box::new(crate::menu::KeyboardShortcuts), cx)))
-                    .child(kit::text_action("settings-diagnostics", "Open diagnostics", cx,
-                        |_, window, cx| window.dispatch_action(Box::new(crate::menu::ShowDiagnostics), cx)))
-                    .child(kit::text_action("settings-about", "About BroScribe", cx,
-                        |_, window, cx| window.dispatch_action(Box::new(crate::menu::ShowAbout), cx)))
-                    .child(kit::text_action("settings-licences", "Third-party licences", cx,
-                        |_, window, cx| window.dispatch_action(Box::new(crate::menu::ShowLicences), cx)))),
+                .child(row().child(kit::text_action(
+                    "settings-shortcuts",
+                    "Keyboard shortcuts",
+                    cx,
+                    |_, window, cx| {
+                        window.dispatch_action(Box::new(crate::menu::KeyboardShortcuts), cx)
+                    },
+                ))),
         ]
     }
 }

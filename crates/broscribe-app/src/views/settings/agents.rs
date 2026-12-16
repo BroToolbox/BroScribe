@@ -119,6 +119,17 @@ pub enum AgentsAction {
     DisableMcp,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AiToolsPrivacyState {
+    Loading,
+    Unknown,
+    On,
+    CommandAndSkill,
+    CommandOnly,
+    SkillOnly,
+    Off,
+}
+
 impl AgentsAction {
     fn args(self) -> Vec<OsString> {
         match self {
@@ -407,6 +418,30 @@ impl AgentsView {
     /// The command running, if any.
     pub fn running(&self) -> Option<AgentsAction> {
         self.running
+    }
+
+    /// Summary of agent connection state for Settings › Privacy.
+    pub(crate) fn privacy_summary(&self) -> AiToolsPrivacyState {
+        match &self.status {
+            None => AiToolsPrivacyState::Loading,
+            Some(Err(_)) => AiToolsPrivacyState::Unknown,
+            Some(Ok(status)) => {
+                if status.mcp_enabled {
+                    return AiToolsPrivacyState::On;
+                }
+                let has_link = status.link_state == "ours";
+                let has_skill = status
+                    .skills
+                    .iter()
+                    .any(|skill| matches!(skill.state.as_str(), "current" | "outdated"));
+                match (has_link, has_skill) {
+                    (true, true) => AiToolsPrivacyState::CommandAndSkill,
+                    (true, false) => AiToolsPrivacyState::CommandOnly,
+                    (false, true) => AiToolsPrivacyState::SkillOnly,
+                    (false, false) => AiToolsPrivacyState::Off,
+                }
+            }
+        }
     }
 
     /// Whether the buttons and the switch accept a click.
@@ -1818,6 +1853,74 @@ pub(crate) mod tests {
                 lines[2]
             );
             assert!(lines[2].1.contains("Timed out."), "{:?}", lines[2]);
+        });
+    }
+
+    #[gpui::test]
+    fn privacy_summary_distinguishes_mcp_command_and_skill_states(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = agents_state(cx, dir.path());
+        let view = cx.new(|_| AgentsView::new(state));
+
+        view.read_with(cx, |this, _| {
+            assert_eq!(this.privacy_summary(), AiToolsPrivacyState::Loading);
+        });
+
+        view.update(cx, |this, _| {
+            this.status = Some(Err("boom".into()));
+        });
+        view.read_with(cx, |this, _| {
+            assert_eq!(this.privacy_summary(), AiToolsPrivacyState::Unknown);
+        });
+
+        let set_status = |view: &Entity<AgentsView>,
+                          cx: &mut TestAppContext,
+                          mcp_enabled: bool,
+                          link_state: &str,
+                          skill_state: Option<&str>| {
+            view.update(cx, |this, _| {
+                this.status = Some(Ok(AgentsStatus {
+                    cli: "/synthetic/broscribe".into(),
+                    link_path: "/synthetic/bin/broscribe".into(),
+                    link_state: link_state.into(),
+                    agents: Vec::new(),
+                    skills: skill_state
+                        .map(|s| SkillTarget {
+                            target: "claude".into(),
+                            path: "/synthetic/.claude".into(),
+                            state: s.into(),
+                        })
+                        .into_iter()
+                        .collect(),
+                    mcp_enabled,
+                    last_registration: None,
+                }));
+            });
+        };
+
+        set_status(&view, cx, true, "missing", None);
+        view.read_with(cx, |this, _| {
+            assert_eq!(this.privacy_summary(), AiToolsPrivacyState::On);
+        });
+
+        set_status(&view, cx, false, "ours", Some("current"));
+        view.read_with(cx, |this, _| {
+            assert_eq!(this.privacy_summary(), AiToolsPrivacyState::CommandAndSkill);
+        });
+
+        set_status(&view, cx, false, "ours", Some("missing"));
+        view.read_with(cx, |this, _| {
+            assert_eq!(this.privacy_summary(), AiToolsPrivacyState::CommandOnly);
+        });
+
+        set_status(&view, cx, false, "missing", Some("outdated"));
+        view.read_with(cx, |this, _| {
+            assert_eq!(this.privacy_summary(), AiToolsPrivacyState::SkillOnly);
+        });
+
+        set_status(&view, cx, false, "other", Some("foreign"));
+        view.read_with(cx, |this, _| {
+            assert_eq!(this.privacy_summary(), AiToolsPrivacyState::Off);
         });
     }
 }

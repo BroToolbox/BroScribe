@@ -550,7 +550,7 @@ mod tests {
         vcx.simulate_keystrokes("enter");
         settle(vcx);
         in_pane(vcx);
-        assert_eq!(focused_id(vcx), "Name(\"settings-doctor\")");
+        assert_eq!(focused_id(vcx), "Name(\"about-open-setup\")");
 
         vcx.update(|_, cx| {
             let size = broscribe_core::config::ReadingSize::Standard;

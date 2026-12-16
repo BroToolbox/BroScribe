@@ -333,6 +333,7 @@ pub enum AppEvent {
     OpenMicrophonePrivacy,
     OpenSystemAudioPrivacy,
     ShowSetup,
+    DaemonAttached,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1795,7 +1796,11 @@ impl AppState {
         load
     }
 
-    pub fn attach_daemon(&mut self, daemon: Entity<crate::daemon::DaemonClient>, cx: &mut App) {
+    pub fn attach_daemon(
+        &mut self,
+        daemon: Entity<crate::daemon::DaemonClient>,
+        cx: &mut Context<Self>,
+    ) {
         // The open library is fixed for the app's life: the client compares
         // each library the agent reports with it as the state arrives.
         let open = absolute_dir(self.library.root());
@@ -1810,6 +1815,7 @@ impl AppState {
         // Installation is checked asynchronously. Fail closed until known.
         self.local_jobs_allowed = false;
         self.deferred_wakeup = None;
+        cx.emit(AppEvent::DaemonAttached);
     }
 
     pub fn attach_agent_starter(&mut self, agent: &Entity<crate::launch::AgentStarter>) {
