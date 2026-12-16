@@ -536,7 +536,6 @@ fn choice_radio(
     let choose = option.choose.clone();
     let allow_reselect = option.allow_reselect && checked && !disabled;
     let reselect_click = choose.clone();
-    let reselect_key = choose.clone();
     let radio = gpui::base::Radio::new(id)
         .accessibility_label(
             option
@@ -552,16 +551,7 @@ fn choice_radio(
         .set_position(index, size)
         .on_change(move |_, _, window, cx| choose(window, cx))
         .when(allow_reselect, |radio| {
-            radio
-                .on_click(move |_, window, cx| reselect_click(window, cx))
-                .on_key_down(move |event, window, cx| {
-                    if !event.keystroke.modifiers.modified()
-                        && matches!(event.keystroke.key.as_str(), "space" | "enter")
-                    {
-                        reselect_key(window, cx);
-                        cx.stop_propagation();
-                    }
-                })
+            radio.on_click(move |_, window, cx| reselect_click(window, cx))
         })
         .flex()
         .items_start()
@@ -607,7 +597,6 @@ fn segmented_choice(
     let allow_reselect = option.allow_reselect && option.checked && !option.disabled;
     let choose = option.choose;
     let reselect_click = choose.clone();
-    let reselect_key = choose.clone();
     let radio = gpui::base::Radio::new(option.id)
         .accessibility_label(
             option
@@ -623,16 +612,7 @@ fn segmented_choice(
         .set_position(index, size)
         .on_change(move |_, _, window, cx| choose(window, cx))
         .when(allow_reselect, |radio| {
-            radio
-                .on_click(move |_, window, cx| reselect_click(window, cx))
-                .on_key_down(move |event, window, cx| {
-                    if !event.keystroke.modifiers.modified()
-                        && matches!(event.keystroke.key.as_str(), "space" | "enter")
-                    {
-                        reselect_key(window, cx);
-                        cx.stop_propagation();
-                    }
-                })
+            radio.on_click(move |_, window, cx| reselect_click(window, cx))
         })
         .flex()
         .items_center()

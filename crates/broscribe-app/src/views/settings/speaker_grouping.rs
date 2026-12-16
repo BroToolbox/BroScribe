@@ -15,8 +15,9 @@ use gpui::component::Sizable as _;
 use gpui::component::button::ButtonVariants as _;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
-    KeyDownEvent, ParentElement as _, Styled as _, Subscription, Task, Window, div, rems,
+    App, AppContext as _, Context, Entity, FocusHandle, Focusable as _, InteractiveElement as _,
+    IntoElement, KeyDownEvent, ParentElement as _, Styled as _, Subscription, Task, Window, div,
+    rems,
 };
 
 use crate::ui::format::threshold_percent_in;
@@ -131,8 +132,29 @@ impl SpeakerGroupingEditor {
                     .map_or(true, |draft| draft != self.saved && draft != saved));
         self.saved = saved;
         if !has_local_draft {
-            self.reset(window, cx);
+            self.sync_inputs(window, cx);
         }
+    }
+
+    fn sync_inputs(&mut self, window: &mut Window, cx: &mut Context<SettingsView>) {
+        let locale = i18n::locale(cx);
+        self.custom_open = self.saved.preset == SpeakerGroupingPreset::Custom;
+        sync_threshold_field(
+            &self.suggest,
+            self.custom_open,
+            locale,
+            self.saved.merge,
+            window,
+            cx,
+        );
+        sync_threshold_field(
+            &self.automatic,
+            self.custom_open,
+            locale,
+            self.saved.auto_merge,
+            window,
+            cx,
+        );
     }
 
     fn reset(&mut self, window: &mut Window, cx: &mut Context<SettingsView>) {
@@ -202,6 +224,30 @@ fn percent_in(locale: Locale, score: Option<f32>) -> String {
 fn is_unedited_value(current: &str, saved: Option<f32>) -> bool {
     let dot = percent(saved);
     current == dot || current == dot.replace('.', ",")
+}
+
+fn parsed_score(input: &str) -> Option<Option<f32>> {
+    parse_threshold(input)
+        .ok()
+        .map(|percent| percent.map(|value| value / 100.0))
+}
+
+fn sync_threshold_field(
+    field: &Entity<InputState>,
+    custom_open: bool,
+    locale: Locale,
+    saved: Option<f32>,
+    window: &mut Window,
+    cx: &mut Context<SettingsView>,
+) {
+    let target = percent_in(locale, saved);
+    let current = field.read(cx).value();
+    let keep_focused_raw = custom_open
+        && field.focus_handle(cx).is_focused(window)
+        && parsed_score(&current) == Some(saved);
+    if !keep_focused_raw && current.as_ref() != target.as_str() {
+        field.update(cx, |input, cx| input.set_value(target, window, cx));
+    }
 }
 
 pub(super) fn parse_threshold(input: &str) -> std::result::Result<Option<f32>, ()> {
@@ -831,7 +877,7 @@ mod tests {
     use super::super::tests::{settings_root_window_with, synthetic_cli};
     use super::*;
     use crate::state::SettingsPage;
-    use gpui::{Focusable as _, TestAppContext};
+    use gpui::TestAppContext;
 
     #[gpui::test]
     fn custom_draft_escape_restores_settings_and_radio_focus(cx: &mut TestAppContext) {
@@ -1624,7 +1670,13 @@ mod tests {
             focus.focus(window, cx);
         });
         super::super::tests::draw_twice(visual2);
-        visual2.simulate_keystrokes("space");
+        let space = gpui::Keystroke::parse("space").unwrap();
+        visual2.simulate_event(gpui::KeyDownEvent {
+            keystroke: space.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        visual2.simulate_event(gpui::KeyUpEvent { keystroke: space });
         visual2.run_until_parked();
         visual2.update(|_, cx| {
             let v = view2.read(cx);
@@ -1839,6 +1891,113 @@ mod tests {
             assert!(v.speaker_grouping.custom_focus.is_focused(window));
             assert_eq!(&*v.speaker_grouping.suggest.read(cx).value(), "50");
             assert_eq!(&*v.speaker_grouping.automatic.read(cx).value(), "80");
+        });
+    }
+
+    #[gpui::test]
+    fn autosave_preserves_trailing_decimal_separator_and_caret_while_typing(
+        cx: &mut TestAppContext,
+    ) {
+        // R7 Astra M1: En-US trailing "." must survive 400 ms autosave so continuing with "5" saves 5.5%.
+        let (_dir, model, state, view, visual) =
+            custom_open_in_speech_and_voices(cx, SpeakerGrouping::STANDARD);
+        visual.update(|window, cx| {
+            let suggest = view.read(cx).speaker_grouping.suggest.clone();
+            suggest.focus_handle(cx).focus(window, cx);
+            suggest.update(cx, |input, cx| input.set_value("", window, cx));
+        });
+        super::super::tests::draw_twice(visual);
+        visual.simulate_input("5.");
+        visual.executor().advance_clock(AUTOSAVE_DEBOUNCE);
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let data_dir = &state.read(cx).paths().data_dir;
+            assert_eq!(
+                Config::load(data_dir).unwrap().speaker_grouping(&model),
+                SpeakerGrouping::custom(Some(5.0), Some(80.0)).unwrap()
+            );
+            let suggest = &view.read(cx).speaker_grouping.suggest;
+            assert_eq!(&*suggest.read(cx).value(), "5.");
+            assert!(suggest.focus_handle(cx).is_focused(window));
+        });
+        visual.simulate_input("5");
+        visual.executor().advance_clock(AUTOSAVE_DEBOUNCE);
+        visual.run_until_parked();
+        visual.update(|_, cx| {
+            let suggest = &view.read(cx).speaker_grouping.suggest;
+            assert_eq!(&*suggest.read(cx).value(), "5.5");
+            let data_dir = &state.read(cx).paths().data_dir;
+            assert_eq!(
+                Config::load(data_dir).unwrap().speaker_grouping(&model),
+                SpeakerGrouping::custom(Some(5.5), Some(80.0)).unwrap()
+            );
+        });
+
+        // Pt-BR / Fr-FR decimal "," in both suggest and automatic fields must survive 400 ms autosave.
+        let (_dir2, model2, state2, view2, visual2) =
+            custom_open_in_speech_and_voices(cx, SpeakerGrouping::STANDARD);
+        visual2.update(|window, cx| {
+            crate::i18n::apply_locale(crate::i18n::Locale::PtBr, cx);
+            let suggest = view2.read(cx).speaker_grouping.suggest.clone();
+            suggest.focus_handle(cx).focus(window, cx);
+            suggest.update(cx, |input, cx| input.set_value("", window, cx));
+        });
+        super::super::tests::draw_twice(visual2);
+        visual2.simulate_input("5,");
+        visual2.executor().advance_clock(AUTOSAVE_DEBOUNCE);
+        visual2.run_until_parked();
+        visual2.update(|window, cx| {
+            let data_dir = &state2.read(cx).paths().data_dir;
+            assert_eq!(
+                Config::load(data_dir).unwrap().speaker_grouping(&model2),
+                SpeakerGrouping::custom(Some(5.0), Some(80.0)).unwrap()
+            );
+            let suggest = &view2.read(cx).speaker_grouping.suggest;
+            assert_eq!(&*suggest.read(cx).value(), "5,");
+            assert!(suggest.focus_handle(cx).is_focused(window));
+        });
+        visual2.simulate_input("5");
+        visual2.executor().advance_clock(AUTOSAVE_DEBOUNCE);
+        visual2.run_until_parked();
+        visual2.update(|window, cx| {
+            let suggest = &view2.read(cx).speaker_grouping.suggest;
+            assert_eq!(&*suggest.read(cx).value(), "5,5");
+            let data_dir = &state2.read(cx).paths().data_dir;
+            assert_eq!(
+                Config::load(data_dir).unwrap().speaker_grouping(&model2),
+                SpeakerGrouping::custom(Some(5.5), Some(80.0)).unwrap()
+            );
+
+            let automatic = view2.read(cx).speaker_grouping.automatic.clone();
+            automatic.focus_handle(cx).focus(window, cx);
+            automatic.update(cx, |input, cx| input.set_value("", window, cx));
+        });
+        super::super::tests::draw_twice(visual2);
+        visual2.simulate_input("85,");
+        visual2.executor().advance_clock(AUTOSAVE_DEBOUNCE);
+        visual2.run_until_parked();
+        visual2.update(|window, cx| {
+            let data_dir = &state2.read(cx).paths().data_dir;
+            assert_eq!(
+                Config::load(data_dir).unwrap().speaker_grouping(&model2),
+                SpeakerGrouping::custom(Some(5.5), Some(85.0)).unwrap()
+            );
+            let automatic = &view2.read(cx).speaker_grouping.automatic;
+            assert_eq!(&*automatic.read(cx).value(), "85,");
+            assert!(automatic.focus_handle(cx).is_focused(window));
+        });
+        visual2.simulate_input("5");
+        visual2.executor().advance_clock(AUTOSAVE_DEBOUNCE);
+        visual2.run_until_parked();
+        visual2.update(|_, cx| {
+            let automatic = &view2.read(cx).speaker_grouping.automatic;
+            assert_eq!(&*automatic.read(cx).value(), "85,5");
+            let data_dir = &state2.read(cx).paths().data_dir;
+            assert_eq!(
+                Config::load(data_dir).unwrap().speaker_grouping(&model2),
+                SpeakerGrouping::custom(Some(5.5), Some(85.5)).unwrap()
+            );
+            crate::i18n::apply_locale(crate::i18n::Locale::EnUs, cx);
         });
     }
 }
