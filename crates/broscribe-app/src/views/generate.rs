@@ -1254,7 +1254,13 @@ impl GeneratePanel {
         let Some(provider) = self.provider.clone() else {
             return;
         };
-        let key = model_cache_key(&provider, self.state.read(cx).config());
+        let (key, start_revision) = {
+            let state = self.state.read(cx);
+            (
+                model_cache_key(&provider, state.config()),
+                state.model_list_revision(&provider),
+            )
+        };
         match mode {
             Fetch::IfMissing => {
                 if self.state.read(cx).model_list(&key).is_some()
@@ -1290,6 +1296,11 @@ impl GeneratePanel {
             let result = task.await;
             this.update(cx, |this, cx| {
                 if this.models.generation != generation {
+                    return;
+                }
+                if this.state.read(cx).model_list_revision(&provider) != start_revision {
+                    this.models.loading = false;
+                    cx.notify();
                     return;
                 }
                 this.models.loading = false;
@@ -3119,25 +3130,35 @@ impl GeneratePanel {
 
 /// Session cache of model lists, held by [`AppState`].
 #[derive(Default)]
-pub struct ModelLists(HashMap<ModelCacheKey, ModelList>);
+pub struct ModelLists {
+    lists: HashMap<ModelCacheKey, ModelList>,
+    revisions: HashMap<String, u64>,
+}
 
 impl ModelLists {
     pub fn get(&self, key: &ModelCacheKey) -> Option<&ModelList> {
-        self.0.get(key)
+        self.lists.get(key)
     }
 
     /// Stores `list`, dropping the provider's lists under older configs.
     pub fn insert(&mut self, key: ModelCacheKey, list: ModelList) {
-        self.0.retain(|k, _| k.0 != key.0);
-        self.0.insert(key, list);
+        self.lists.retain(|k, _| k.0 != key.0);
+        self.lists.insert(key, list);
     }
 
     pub fn remove(&mut self, key: &ModelCacheKey) {
-        self.0.remove(key);
+        self.lists.remove(key);
     }
 
-    pub fn remove_provider(&mut self, provider: &str) {
-        self.0.retain(|k, _| k.0 != provider);
+    pub fn revision(&self, provider: &str) -> u64 {
+        self.revisions.get(provider).copied().unwrap_or(0)
+    }
+
+    pub fn invalidate_provider(&mut self, provider: &str) -> u64 {
+        self.lists.retain(|k, _| k.0 != provider);
+        let rev = self.revisions.entry(provider.to_owned()).or_insert(0);
+        *rev += 1;
+        *rev
     }
 }
 

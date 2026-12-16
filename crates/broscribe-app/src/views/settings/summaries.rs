@@ -439,4 +439,90 @@ mod tests {
             assert_eq!(bulk.disabled(), Some(true));
         });
     }
+
+    #[gpui::test]
+    fn cold_general_page_skips_model_discovery_until_summaries_opened(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.providers.insert(
+            "cli-a".into(),
+            ProviderConfig {
+                enabled: true,
+                consented_at: Some("2026-11-14T00:00:00+00:00".parse().unwrap()),
+                ..Default::default()
+            },
+        );
+        let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        config.save(&paths.data_dir).unwrap();
+        let log = dir.path().join("args.log");
+        let cli = TestCli::fake({
+            let log = log.clone();
+            move |req, _| {
+                crate::test_support::append_log_line(&log, &req.full_joined());
+                let words = req.words();
+                let second = words.get(1).map(|w| w.as_ref()).unwrap_or("");
+                if second == "list" {
+                    return crate::test_support::cli_result_json(serde_json::json!({
+                        "providers": [{
+                            "id": "cli-a",
+                            "name": "CLI Alpha",
+                            "runtime": "agent-cli",
+                            "purpose": "llm",
+                            "enabled": true,
+                            "consented": true,
+                            "detection": {"status": "ready"}
+                        }]
+                    }));
+                }
+                if second == "models" {
+                    return crate::test_support::cli_result_json(serde_json::json!({
+                        "source": "cli",
+                        "models": [{"id": "alpha"}]
+                    }));
+                }
+                crate::test_support::cli_result_json(serde_json::json!({}))
+            }
+        });
+        let library = Library::open(dir.path().join("lib")).unwrap();
+        let state = cx.new(|cx| AppState::new(cli.into_init(paths, config, library), cx));
+        let deps = SetupDeps {
+            mic: Arc::new(FakeMicCapture::new(16_000)),
+            system: Arc::new(FakeSystemInfo::default()),
+        };
+        cx.update(crate::ui::theme::init);
+        let view_slot: Rc<RefCell<Option<Entity<SettingsView>>>> = Rc::default();
+        let slot = view_slot.clone();
+        let (_, visual) = cx.add_window_view(move |window, cx| {
+            let view = cx.new(|cx| SettingsView::new(state, deps, window, cx));
+            *slot.borrow_mut() = Some(view.clone());
+            gpui::component::Root::new(view, window, cx)
+        });
+        let view = view_slot.borrow().clone().unwrap();
+
+        visual.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.set_page(SettingsPage::General, window, cx);
+            });
+        });
+        visual.run_until_parked();
+        let before = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(before.contains("providers list"));
+        assert!(
+            !before.contains("providers models"),
+            "cold General entry must not start model discovery: {before}"
+        );
+
+        visual.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.set_page(SettingsPage::SummariesAndAi, window, cx);
+            });
+        });
+        visual.run_until_parked();
+        let after = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(
+            after.contains("providers models cli-a"),
+            "opening Summaries and AI should load models for the active default provider: {after}"
+        );
+    }
 }

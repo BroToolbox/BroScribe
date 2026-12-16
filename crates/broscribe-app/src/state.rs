@@ -1762,8 +1762,18 @@ impl AppState {
         self.model_lists.remove(key);
     }
 
-    pub fn forget_model_lists_for_provider(&mut self, provider: &str) {
-        self.model_lists.remove_provider(provider);
+    pub fn model_list_revision(&self, provider: &str) -> u64 {
+        self.model_lists.revision(provider)
+    }
+
+    pub fn invalidate_model_lists_for_provider(
+        &mut self,
+        provider: &str,
+        cx: &mut Context<Self>,
+    ) -> u64 {
+        let rev = self.model_lists.invalidate_provider(provider);
+        cx.notify();
+        rev
     }
 
     /// Every person's voice samples for the active speaker-embedding model,

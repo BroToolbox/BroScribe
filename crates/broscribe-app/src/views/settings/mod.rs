@@ -1860,7 +1860,9 @@ impl SettingsView {
             search_model_focus: cx.focus_handle(),
             enrollment: EnrollmentModel::default(),
             enrollment_delete_focus: cx.focus_handle(),
-            providers: cx.new(|cx| ProvidersView::new(state.clone(), ProviderScope::All, cx)),
+            providers: cx.new(|cx| {
+                ProvidersView::new(state.clone(), ProviderScope::All, cx).defer_default_models()
+            }),
             search_providers: cx
                 .new(|cx| ProvidersView::new(state.clone(), ProviderScope::Search, cx)),
             agents: cx.new(|_| AgentsView::new(state.clone())),
@@ -2274,6 +2276,9 @@ impl SettingsView {
     ) -> Self {
         let mut this = Self::new_inner(state, deps, false, window, cx);
         this.window_page = Some(page);
+        this.providers.update(cx, |p, cx| {
+            p.set_default_models_enabled(false, cx);
+        });
         this
     }
 
@@ -2359,8 +2364,11 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) {
         self.active = true;
-        self.entered_settings(cx);
         let target = page.unwrap_or_else(|| self.current_page());
+        self.providers.update(cx, |p, cx| {
+            p.set_default_models_enabled(target == SettingsPage::SummariesAndAi, cx);
+        });
+        self.entered_settings(cx);
         if self.window_page == Some(target) {
             self.refresh_page_data(target, cx);
             crate::ui_state::remember_settings_page(target, cx);
@@ -2373,6 +2381,8 @@ impl SettingsView {
 
     pub(crate) fn on_leave_embedded(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.active = false;
+        self.providers
+            .update(cx, |p, cx| p.set_default_models_enabled(false, cx));
         self.reset_page_transient_state(self.window_page, window, cx);
         self.discard_speaker_grouping_failure_and_draft(window, cx);
     }
@@ -2570,6 +2580,9 @@ impl SettingsView {
             return;
         }
         self.reset_page_transient_state(self.window_page, window, cx);
+        self.providers.update(cx, |p, cx| {
+            p.set_default_models_enabled(page == SettingsPage::SummariesAndAi, cx);
+        });
         self.refresh_page_data(page, cx);
         self.window_page = Some(page);
         self.page_scroll.set_offset(gpui::point(px(0.), px(0.)));
