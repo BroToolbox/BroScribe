@@ -340,7 +340,7 @@ pub fn fts_query(text: &str) -> Option<String> {
 
 /// SQL display name of person alias `p` (NULL when unnamed), as
 /// `PeopleLookup::display_name`.
-fn display_name_sql(p: &str) -> String {
+pub(super) fn display_name_sql(p: &str) -> String {
     format!("CASE WHEN trim({p}.name) <> '' THEN {p}.name WHEN {p}.is_self = 1 THEN 'Me' END")
 }
 

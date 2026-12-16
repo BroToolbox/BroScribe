@@ -9,8 +9,8 @@ use chrono::{DateTime, FixedOffset, Local, Utc};
 use broscribe_core::config::Config;
 use broscribe_core::export::{self, ExportDoc, ExportFormat, ExportSection};
 use broscribe_core::index::{
-    ActionQuery, ActionSource, CursorRequest, DecisionQuery, Index, MAX_PAGE_SIZE, Page,
-    PageCursor, SearchQuery, TemplateHit,
+    ActionItem, ActionQuery, ActionSource, CursorRequest, DecisionQuery, Index, MAX_PAGE_SIZE,
+    Page, PageCursor, SearchQuery, TemplateHit,
 };
 use broscribe_core::ops;
 use broscribe_core::render;
@@ -395,6 +395,31 @@ pub(crate) fn action_query(
         text: text(f.query),
         limit: f.limit,
     })
+}
+
+/// The count is library-wide, even when the action rows are filtered or paged.
+pub(crate) fn action_list(
+    index: &Index,
+    query: &ActionQuery,
+    page: Option<&CursorRequest>,
+) -> Result<(Vec<ActionItem>, Value)> {
+    let (items, mut value) = index.read_snapshot(|| {
+        let mut value =
+            json!({ "meetings_without_summary": index.count_meetings_without_summary()? });
+        let items = if let Some(request) = page {
+            let page = index.list_actions_page(query, request)?;
+            value["revision"] = json!(page.revision);
+            if let Some(cursor) = page.next_cursor {
+                value["next_cursor"] = json!(cursor);
+            }
+            page.items
+        } else {
+            index.list_actions(query)?
+        };
+        Ok((items, value))
+    })?;
+    value["actions"] = crate::to_value(&items)?;
+    Ok((items, value))
 }
 
 /// The [`DecisionQuery`] of `decisions` and `list_decisions`, its relative

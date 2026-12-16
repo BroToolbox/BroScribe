@@ -79,6 +79,7 @@ pub use search::{
 pub use vectors::{VECTORS_DB, VectorCache};
 pub use windows::{Window, meeting_window_revision, meeting_windows, window_revision};
 
+use crate::manual_actions::{self, ManualAction};
 use crate::schema::{Meeting, Person};
 use crate::{
     Error, Library, MeetingId, PersonId, Result, WriteTx, fsutil, library::canonical_file_present,
@@ -508,44 +509,45 @@ impl Index {
     /// Upgrade just the action rows on first use, without running unrelated recovery.
     pub fn open_for_actions(lib: &Library) -> Result<Self> {
         let root = lib.root();
-        let health = Self::health(root)?;
-        // A rebuild request can cover a later action write without listing it.
-        // Never present the previous set as current after an interrupted write.
-        if health.rebuild
-            && health.database == IndexDatabase::Ready
-            && (health.manual_actions || canonical_file_present(&root.join(paths::ACTIONS_JSON))?)
-        {
-            return Err(Error::Service {
-                code: "index_upgrade_incomplete",
-                message: "Repair the library index to see up-to-date actions.".into(),
-            });
-        }
-        if health.needs_manual_actions() {
-            let _guard = crate::lock::LibraryLock::acquire(root, Duration::ZERO)?;
+        let needs_refresh = || -> Result<bool> {
             let health = Self::health(root)?;
-            if health.rebuild {
-                return Err(missing_index());
+            // A rebuild can cover an interrupted action write without listing it.
+            if health.rebuild
+                && (health.manual_actions
+                    || canonical_file_present(&root.join(paths::ACTIONS_JSON))?)
+            {
+                return Err(Error::Service {
+                    code: "index_upgrade_incomplete",
+                    message: "Repair the library index to see up-to-date actions.".into(),
+                });
             }
-            if health.needs_manual_actions() {
-                Self::open(root)?.replace_manual_actions(lib)?;
+            Ok(health.database == IndexDatabase::Ready && health.needs_manual_actions())
+        };
+        if needs_refresh()? {
+            // A live writer lists pending work before saving. Let it finish,
+            // then repair only if it actually left an unfinished change.
+            let _guard =
+                crate::lock::LibraryLock::acquire(root, crate::lock::LibraryLock::DEFAULT_WAIT)?;
+            if needs_refresh()? {
+                Self::open(root)?.replace_manual_actions(&manual_actions::load_resolved(lib)?)?;
                 clear_pending(root, &BTreeSet::from([IndexItem::ManualActions]))?;
             }
         }
         Self::open_unmigrated(root)
     }
 
-    fn replace_manual_actions(&mut self, lib: &Library) -> Result<()> {
+    pub(crate) fn replace_manual_actions(&mut self, items: &[ManualAction]) -> Result<()> {
         let t = self.write_tx()?;
         t.execute_batch("DELETE FROM manual_actions; DELETE FROM manual_actions_fts;")
             .map_err(db)?;
-        write_manual_actions(&t, lib)?;
+        write_manual_actions(&t, items)?;
         schema::clear_backfill(&t, schema::MANUAL_ACTIONS_BACKFILL)?;
         schema::bump_revision(&t)?;
         t.commit().map_err(db)
     }
 
     pub fn refresh_manual_actions(&mut self, tx: &WriteTx<'_>) -> Result<()> {
-        self.replace_manual_actions(tx.library())?;
+        self.replace_manual_actions(&manual_actions::load_resolved(tx.library())?)?;
         tx.index_synced(&IndexItem::ManualActions);
         Ok(())
     }
@@ -641,7 +643,16 @@ impl Index {
             }
         }
 
-        write_manual_actions(&t, lib)?;
+        match manual_actions::load_resolved(lib) {
+            Ok(items) => write_manual_actions(&t, &items)?,
+            Err(error) => {
+                unindexed.manual_actions = true;
+                report.skipped.push(SkippedFile {
+                    path: lib.root().join(paths::ACTIONS_JSON),
+                    error: error.to_string(),
+                });
+            }
+        }
         let mut seen = HashSet::new();
         let before_scan = report.skipped.len();
         let dirs = if review_backfill {
@@ -998,9 +1009,17 @@ impl Index {
             backfill_people_crm_rows(&lib, &mut index, &health.people, &mut report)?;
         }
         if refresh_actions {
-            index.refresh_manual_actions(tx)?;
-            repaired.insert(IndexItem::ManualActions);
-            report.manual_actions = true;
+            match manual_actions::load_resolved(&lib) {
+                Ok(items) => {
+                    index.replace_manual_actions(&items)?;
+                    repaired.insert(IndexItem::ManualActions);
+                    report.manual_actions = true;
+                }
+                Err(error) => report.skipped.push(SkippedFile {
+                    path: root.join(paths::ACTIONS_JSON),
+                    error: error.to_string(),
+                }),
+            }
         }
         let meetings = health
             .meetings
@@ -1442,7 +1461,7 @@ fn review_upgrade_pending(conn: &Connection) -> Result<bool> {
     }
 }
 
-fn write_manual_actions(conn: &Connection, lib: &Library) -> Result<()> {
+fn write_manual_actions(conn: &Connection, items: &[ManualAction]) -> Result<()> {
     let mut insert = conn.prepare(
         "INSERT INTO manual_actions(action_id,text,owner_person_id,due,meeting_id,status,status_updated_at,created_at,created_key,revision)
          VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)"
@@ -1450,8 +1469,7 @@ fn write_manual_actions(conn: &Connection, lib: &Library) -> Result<()> {
     let mut words = conn
         .prepare("INSERT INTO manual_actions_fts(action_id,text) VALUES (?1,?2)")
         .map_err(db)?;
-    for item in crate::manual_actions::load(lib)? {
-        let a = item.resolved(lib)?;
+    for a in items {
         insert
             .execute(params![
                 a.id,

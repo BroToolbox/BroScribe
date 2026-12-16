@@ -210,12 +210,10 @@ pub(super) fn confirmation_command(
                 )?;
                 args.extend(["--manual-actions", "keep"]);
             }
-            MeetingDeleteActions::Delete => {
-                writeln!(out, "This also deletes the linked manual actions.")?
-            }
-            MeetingDeleteActions::Keep => writeln!(
+            MeetingDeleteActions::Delete | MeetingDeleteActions::Keep => writeln!(
                 out,
-                "The linked manual actions will be kept without the meeting."
+                "Of the linked manual actions, {} will be deleted and {} will be kept without the meeting.",
+                report.manual_actions_to_delete, report.manual_actions_to_keep
             )?,
         }
     }

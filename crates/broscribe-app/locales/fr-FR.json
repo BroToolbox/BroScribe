@@ -107,6 +107,19 @@
   "confirm.what_changes": "Ce qui change",
   "confirm.what_stays": "Ce qui est conservé",
   "confirm.irreversible": "Cette action est irréversible.",
+  "actions.region": "Actions à suivre et décisions",
+  "actions.empty_title": "Aucune action ni décision pour le moment",
+  "actions.empty_body": "Les actions manuelles apparaissent ici même sans réunion. Pour y ajouter les actions et décisions des réunions, générez un résumé ou activez les résumés automatiques.",
+  "actions.summary_settings": "Réglages des résumés",
+  "actions.open_meetings": "Ouvrir Réunions",
+  "actions.source_manual": {
+    "one": "{n} action manuelle",
+    "other": "{n} actions manuelles"
+  },
+  "actions.source_summaries": {
+    "one": "{n} résumé de réunion",
+    "other": "{n} résumés de réunion"
+  },
   "delete.meeting.title": "Supprimer définitivement la réunion ?",
   "delete.meeting.named": "Supprimer définitivement « {title} » ?",
   "delete.meeting.content": "La transcription, le résumé, les décisions, les actions du résumé, les résultats des modèles, les signets, les notes et les entrées de recherche de cette réunion seront supprimés.",

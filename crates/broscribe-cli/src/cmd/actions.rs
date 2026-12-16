@@ -7,7 +7,7 @@
 //! the MCP tools; `--page-size` reads the same keyset pages MCP and the app
 //! read.
 
-use broscribe_core::index::{ActionItem, ActionSource, Index};
+use broscribe_core::index::{ActionSource, Index};
 use broscribe_core::manual_actions::{self, ActionKey, ManualAction};
 use broscribe_core::render::{NameStyle, format_hms};
 use broscribe_core::schema::ActionStatus;
@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use super::meeting_id;
 use crate::cli::{ActionStatusArg, ActionsArgs, ActionsCmd, DecisionsArgs};
 use crate::query::{
-    ActionFilters, DecisionFilters, action_query, decision_query, page_request, page_value,
+    ActionFilters, DecisionFilters, action_list, action_query, decision_query, page_request,
     resolve_at,
 };
 use crate::{Ctx, to_value};
@@ -95,22 +95,7 @@ pub(super) fn list(ctx: &mut Ctx<'_>, mut a: ActionsArgs) -> Result<()> {
         resolve_at(page.as_ref(), now),
     )?;
     let index = Index::open_for_actions(&lib)?.with_json_enrichment_labels(ctx.json);
-    let (items, value): (Vec<ActionItem>, Value) = match &page {
-        None => {
-            let items = index.list_actions(&q)?;
-            let value = json!({ "actions": to_value(&items)? });
-            (items, value)
-        }
-        Some(request) => {
-            let mut items = Vec::new();
-            let value = page_value("actions", index.list_actions_page(&q, request)?, |i| {
-                let v = to_value(&i)?;
-                items.push(i);
-                Ok(v)
-            })?;
-            (items, value)
-        }
-    };
+    let (items, value) = action_list(&index, &q, page.as_ref())?;
     let next = value["next_cursor"].as_str().map(str::to_owned);
     ctx.emit(value, |out| {
         if items.is_empty() {

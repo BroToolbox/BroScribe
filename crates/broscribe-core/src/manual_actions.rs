@@ -170,14 +170,17 @@ fn check_links(lib: &Library, owner: Option<&PersonId>, meeting: Option<&Meeting
     Ok(())
 }
 
-pub(crate) fn before_merge(tx: &WriteTx<'_>) -> Result<bool> {
-    let linked = load(tx.library())?
-        .iter()
-        .any(|a| a.owner_person_id.is_some());
-    if linked {
-        tx.index_changed(IndexItem::ManualActions)?;
+pub(crate) fn before_owner_change(tx: &WriteTx<'_>) -> Result<bool> {
+    let items = load(tx.library());
+    if let Ok(items) = &items
+        && items.iter().all(|item| item.owner_person_id.is_none())
+    {
+        return Ok(false);
     }
-    Ok(linked)
+    // A profile may be restored by Undo. Check stored IDs, even if they
+    // currently resolve to no owner. Leave a damaged file pending for repair.
+    tx.index_changed(IndexItem::ManualActions)?;
+    Ok(items.is_ok())
 }
 
 pub fn load(lib: &Library) -> Result<Vec<ManualAction>> {
@@ -220,9 +223,31 @@ pub(crate) fn save(tx: &WriteTx<'_>, items: &[ManualAction]) -> Result<()> {
     fsutil::write_atomic_with_mode(&path, &bytes, Some(0o600))
 }
 
+pub(crate) fn load_resolved(lib: &Library) -> Result<Vec<ManualAction>> {
+    load(lib)?.iter().map(|item| item.resolved(lib)).collect()
+}
+
 fn publish(tx: &WriteTx<'_>, index: &mut Index, items: &[ManualAction]) -> Result<()> {
+    // Resolve every owner before replacing the file. A bad profile must
+    // never turn an apparently failed create into a duplicate on retry.
+    let rows = items
+        .iter()
+        .map(|item| item.resolved(tx.library()))
+        .collect::<Result<Vec<_>>>()?;
     save(tx, items)?;
-    index.refresh_manual_actions(tx)
+    index.replace_manual_actions(&rows).map_err(|error| {
+        tracing::warn!(
+            code = error.code(),
+            "manual actions saved with index repair pending"
+        );
+        Error::Service {
+            code: "action_saved_index_pending",
+            message: "The action change was saved. Repair the library index before continuing."
+                .into(),
+        }
+    })?;
+    tx.index_synced(&IndexItem::ManualActions);
+    Ok(())
 }
 
 fn position(items: &[ManualAction], id: &str) -> Result<usize> {
@@ -423,7 +448,10 @@ mod tests {
                 ))
                 .is_err()
             );
-            assert!(lib.write(|tx| Index::rebuild(tx)).is_err());
+            let report = lib.write(|tx| Index::rebuild(tx)).unwrap();
+            assert!(report.skipped.iter().any(|skipped| skipped.path == path));
+            assert!(Index::health(lib.root()).unwrap().manual_actions);
+            assert!(Index::open_for_actions(&lib).is_err());
             assert_eq!(std::fs::read_to_string(&path).unwrap(), bad);
         }
     }

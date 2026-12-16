@@ -107,6 +107,19 @@
   "confirm.what_changes": "O que muda",
   "confirm.what_stays": "O que permanece",
   "confirm.irreversible": "Esta ação não pode ser desfeita.",
+  "actions.region": "Itens de ação e decisões",
+  "actions.empty_title": "Ainda não há ações nem decisões",
+  "actions.empty_body": "As ações manuais aparecem aqui mesmo sem uma reunião. Para incluir ações e decisões das reuniões, gere um resumo ou ative os resumos automáticos.",
+  "actions.summary_settings": "Configurações de resumo",
+  "actions.open_meetings": "Abrir Reuniões",
+  "actions.source_manual": {
+    "one": "{n} ação manual",
+    "other": "{n} ações manuais"
+  },
+  "actions.source_summaries": {
+    "one": "{n} resumo de reunião",
+    "other": "{n} resumos de reuniões"
+  },
   "delete.meeting.title": "Excluir reunião permanentemente?",
   "delete.meeting.named": "Excluir “{title}” permanentemente?",
   "delete.meeting.content": "A transcrição, o resumo, as decisões, as ações do resumo, os resultados dos modelos, os marcadores, as notas e os dados de busca desta reunião serão excluídos.",

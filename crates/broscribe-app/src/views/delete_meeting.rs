@@ -161,6 +161,35 @@ fn delete_plan_in(locale: Locale, report: &Value) -> DeletePlan {
 
     let linked = count(report, "manual_actions");
     let disposition = report["manual_actions_disposition"].as_str();
+    let admitted = report["manual_actions_admitted"] == true;
+    let manual = (linked > 0 || admitted).then_some(LinkedActions {
+        count: linked,
+        ask: !admitted && !matches!(disposition, Some("keep" | "delete")),
+        delete: disposition == Some("delete"),
+        remember: false,
+    });
+    if let Some(choice) = manual.filter(|choice| !choice.ask) {
+        // A Delete retry keeps changed or newly linked actions. Its original
+        // disposition still goes to the CLI, even when every action survives.
+        let remove = report["manual_actions_to_delete"]
+            .as_u64()
+            .unwrap_or(if choice.delete { linked } else { 0 });
+        let keep = report["manual_actions_to_keep"]
+            .as_u64()
+            .unwrap_or_else(|| linked.saturating_sub(remove));
+        if remove > 0 {
+            goes.insert(
+                0,
+                i18n::plural_in(locale, PluralKey::DeleteManualRemove, remove),
+            );
+        }
+        if keep > 0 {
+            stays.insert(
+                0,
+                i18n::plural_in(locale, PluralKey::DeleteManualRetain, keep),
+            );
+        }
+    }
     DeletePlan {
         goes,
         changes,
@@ -170,13 +199,7 @@ fn delete_plan_in(locale: Locale, report: &Value) -> DeletePlan {
         details: left.map(|left| left.details),
         token: report["preview_confirmation"].as_str().map(str::to_owned),
         changed: report["preview_changed"] == true,
-        manual: (linked > 0).then_some(LinkedActions {
-            count: linked,
-            ask: report["manual_actions_admitted"] != true
-                && !matches!(disposition, Some("keep" | "delete")),
-            delete: disposition == Some("delete"),
-            remember: false,
-        }),
+        manual,
     }
 }
 
@@ -758,7 +781,7 @@ impl DeleteMeetingPrompt {
                 spec.goes = lines(&plan.goes);
                 spec.changes = lines(&plan.changes);
                 spec.stays = lines(&plan.stays);
-                if let Some(manual) = plan.manual {
+                if let Some(manual) = plan.manual.filter(|choice| choice.ask) {
                     let (section, key) = if manual.delete {
                         (&mut spec.goes, PluralKey::DeleteManualRemove)
                     } else {
@@ -910,6 +933,37 @@ mod tests {
 
     fn delete_plan(report: &Value) -> DeletePlan {
         delete_plan_in(Locale::EnUs, report)
+    }
+
+    #[test]
+    fn delete_retry_discloses_retained_actions_without_changing_the_admitted_choice() {
+        for remove in [1, 0] {
+            let plan = delete_plan(&json!({
+                "manual_actions": 3,
+                "manual_actions_disposition": "delete",
+                "manual_actions_admitted": true,
+                "manual_actions_to_delete": remove,
+                "manual_actions_to_keep": 3 - remove
+            }));
+            let choice = plan.manual.unwrap();
+            assert!(!choice.ask);
+            assert_eq!(choice.disposition(), MeetingDeleteActions::Delete);
+            assert_eq!(
+                plan.stays[0],
+                format!(
+                    "Keeps {} manual actions without the meeting link.",
+                    3 - remove
+                )
+            );
+            if remove == 0 {
+                assert!(plan.goes.iter().all(|line| !line.contains("manual action")));
+            } else {
+                assert_eq!(
+                    plan.goes[0],
+                    "Deletes 1 manual action linked to this meeting."
+                );
+            }
+        }
     }
 
     #[test]

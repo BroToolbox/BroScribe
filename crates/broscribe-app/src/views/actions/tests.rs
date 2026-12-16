@@ -486,6 +486,83 @@ fn updates_and_undo_are_fenced_by_meeting_and_shown_status() {
     );
 }
 
+#[gpui::test]
+fn a_standalone_action_shows_its_status_control_without_any_meetings(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().join("lib")).unwrap();
+    ops::with_index(&lib, |tx, index| {
+        broscribe_core::manual_actions::create(
+            tx,
+            index,
+            broscribe_core::manual_actions::Create {
+                text: "Send the revised agenda".into(),
+                ..Default::default()
+            },
+        )
+    })
+    .unwrap();
+    let (_, visual) = mount(state(cx, dir.path(), lib), cx);
+    visual.update(|window, cx| {
+        let tree = draw_and_read(window, cx);
+        assert!(tree.all("actions-empty-heading").is_empty());
+        assert_eq!(tree.read(tree.find("actions-source")).1, "1 manual action");
+        tree.assert_button_label("actions-source-settings", "Summary settings");
+        assert_eq!(
+            tree.read(tree.find("action-item-done-0")),
+            ("CheckBox", "Done: Send the revised agenda")
+        );
+    });
+}
+
+#[gpui::test]
+fn filtering_keeps_manual_actions_distinct_from_meeting_summaries(cx: &mut TestAppContext) {
+    use broscribe_core::manual_actions::{self, Create};
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().join("lib")).unwrap();
+    seed(&lib, 0);
+    let id = MeetingId::random();
+    ops::with_index(&lib, |tx, index| {
+        let meeting = Meeting::new(
+            id.clone(),
+            MeetingSource::Import,
+            chrono::Local::now().fixed_offset(),
+        );
+        tx.create_meeting_dir(&meeting)?;
+        tx.save_meeting(&meeting)?;
+        index.upsert_meeting(tx, &meeting)?;
+        for meeting_id in [Some(id.clone()), None] {
+            manual_actions::create(
+                tx,
+                index,
+                Create {
+                    text: "Recheck the agenda".into(),
+                    meeting_id,
+                    ..Default::default()
+                },
+            )?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let (view, visual) = mount(state(cx, dir.path(), lib), cx);
+    visual.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            assert_eq!(view.results.as_ref().unwrap().catalog.meetings.len(), 3);
+            view.filters.meeting = Some(id);
+            view.filter_changed(false, cx);
+        });
+    });
+    visual.run_until_parked();
+    visual.update(|window, cx| {
+        let tree = draw_and_read(window, cx);
+        assert_eq!(view.read(cx).results.as_ref().unwrap().actions.len(), 1);
+        assert_eq!(
+            tree.read(tree.find("actions-source")).1,
+            "2 manual actions · 2 meeting summaries"
+        );
+    });
+}
+
 #[test]
 fn manual_status_undo_respects_revisions_with_and_without_a_meeting() {
     use broscribe_core::manual_actions::{self, Create};

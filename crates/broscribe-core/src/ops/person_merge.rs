@@ -501,32 +501,46 @@ pub fn pending_person_merge(lib: &Library) -> Result<Option<MergePeople>> {
 /// Resolves attendance recorded before a merge. A restored profile (Undo)
 /// takes precedence over its saved redirect, and a missing target is unlinked.
 pub fn resolve_merged_person(lib: &Library, source: &PersonId) -> Result<Option<Person>> {
-    Ok(walk_redirects(lib, source)?.1)
+    // Attendance has always left cyclical attribution unresolved.
+    Ok(walk_redirects(lib, source, None)?.and_then(|(_, person)| person))
 }
 
 pub fn resolve_merged_person_id(lib: &Library, source: &PersonId) -> Result<Option<PersonId>> {
-    Ok(resolve_merged_person(lib, source)?.map(|p| p.id))
+    Ok(owner_redirects(lib, source, None)?.1.map(|p| p.id))
 }
 
-pub(super) fn walk_redirects(
+pub(super) fn owner_redirects(
     lib: &Library,
     source: &PersonId,
+    forgetting: Option<&PersonId>,
 ) -> Result<(PersonId, Option<Person>)> {
+    walk_redirects(lib, source, forgetting)?
+        .ok_or_else(|| Error::Schema("Profile redirects form a cycle.".into()))
+}
+
+fn walk_redirects(
+    lib: &Library,
+    source: &PersonId,
+    forgetting: Option<&PersonId>,
+) -> Result<Option<(PersonId, Option<Person>)>> {
     let mut id = source.clone();
     let mut visited = HashSet::new();
     while visited.insert(id.clone()) {
         match lib.load_person(&id) {
-            Ok(person) => return Ok((id, Some(person))),
+            Ok(person) => return Ok(Some((id, Some(person)))),
             Err(Error::NotFound(_)) => {}
+            // Leave an unreadable target to the forget plan's RestoreProfile
+            // check. Missing profiles still follow redirects, even at the target.
+            Err(_) if forgetting == Some(&id) => return Ok(Some((id, None))),
             Err(error) => return Err(error),
         }
         id = match fsutil::read_json(&merge_redirect_path(lib.root(), &id)) {
             Ok(keep) => keep,
-            Err(Error::NotFound(_)) => return Ok((id, None)),
+            Err(Error::NotFound(_)) => return Ok(Some((id, None))),
             Err(error) => return Err(error),
         };
     }
-    Err(Error::Schema("Profile redirects form a cycle.".into()))
+    Ok(None)
 }
 
 pub(crate) fn merge_redirect_path(root: &Path, source: &PersonId) -> PathBuf {
@@ -756,7 +770,7 @@ pub fn merge_people(
             return Err(enrollment_conflict(&dest));
         }
     }
-    let refresh = crate::manual_actions::before_merge(tx)?;
+    let refresh = crate::manual_actions::before_owner_change(tx)?;
     save_merge_redirect(tx, &request.source, &request.keep)?;
     let listed: Vec<_> = pending
         .verified_enrollment

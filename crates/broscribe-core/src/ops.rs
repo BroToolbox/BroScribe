@@ -4424,7 +4424,7 @@ fn plan_forget(
             let Some(owner) = &action.owner_person_id else {
                 continue;
             };
-            let (terminal, profile) = person_merge::walk_redirects(lib, owner)?;
+            let (terminal, profile) = person_merge::owner_redirects(lib, owner, Some(id))?;
             if &terminal == id
                 || (profile.is_none() && saved.is_some_and(|ids| ids.contains(&action.id)))
             {

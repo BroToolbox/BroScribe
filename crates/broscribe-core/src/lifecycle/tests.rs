@@ -630,6 +630,22 @@ fn pending_meeting_delete_removes_only_the_confirmed_manual_action_revisions() {
 
     // Outside changes after admission must not turn a retry into broader consent.
     fs::write(&file, saved).unwrap();
+    let keep = delete_meeting_with_actions(
+        &fx.lib,
+        &fx.probe,
+        &fx.opts(),
+        &m.id,
+        None,
+        DeleteActionChoice {
+            choice: Some(MeetingDeleteActions::Keep),
+            ..Default::default()
+        },
+        || Ok(()),
+    )
+    .unwrap_err();
+    assert_eq!(keep.code(), "manual_action_choice_conflict");
+    assert!(fx.lib.meeting_exists(&m.id).unwrap());
+    assert_eq!(manual_actions::load(&fx.lib).unwrap().len(), 4);
     changed.owner_person_id = Some(owner);
     // Both this ID and the original empty owner resolve to no live profile.
     missing_owner.owner_person_id = Some(PersonId::parse("p-111111").unwrap());
@@ -638,6 +654,11 @@ fn pending_meeting_delete_removes_only_the_confirmed_manual_action_revisions() {
     let error = delete_meeting(&fx.lib, &fx.probe, &fx.opts(), &m.id).unwrap_err();
     assert_eq!(error.code(), crate::confirmation::CHANGED_CODE);
     assert!(fx.lib.meeting_exists(&m.id).unwrap());
+
+    let fresh = delete_plan(&fx.lib, &fx.probe, &fx.opts(), &m.id).unwrap();
+    assert!(!fresh.manual_actions_admitted);
+    assert!(fresh.preview_confirmation.is_some());
+    assert_eq!(fresh.manual_actions_disposition, MeetingDeleteActions::Ask);
 
     // A crash after the first unlink must instead let cleanup finish safely.
     let mut entry = pending.pending.unwrap();
@@ -649,6 +670,10 @@ fn pending_meeting_delete_removes_only_the_confirmed_manual_action_revisions() {
             manual_actions::save(tx, &items)
         })
         .unwrap();
+    let plan = delete_plan(&fx.lib, &fx.probe, &fx.opts(), &m.id).unwrap();
+    assert_eq!(plan.manual_actions, 4);
+    assert_eq!(plan.manual_actions_to_delete, 1);
+    assert_eq!(plan.manual_actions_to_keep, 3);
     let retry = delete_meeting(&fx.lib, &fx.probe, &fx.opts(), &m.id).unwrap();
     assert_eq!(retry.state, DeleteState::Deleted);
     let saved = manual_actions::load(&fx.lib).unwrap();

@@ -757,16 +757,17 @@ fn action_sql(q: &ActionQuery, version: u32, meetings: &str) -> Result<Option<Sq
         return Ok(None);
     }
     if version >= super::schema::MANUAL_ACTIONS_VERSION && q.source != Some(ActionSource::Summary) {
-        sql.push(
+        sql.push(&format!(
             " UNION ALL
             SELECT coalesce(x.meeting_id,''), m.title, coalesce(m.started_at,x.created_at),
-                   x.action_id, x.text, NULL, p.name, x.due, 0.0, x.status, 'user',
+                   x.action_id, x.text, NULL, {}, x.due, 0.0, x.status, 'user',
                    x.status_updated_at, 0, 0, coalesce(m.started_unix,x.created_key), 0,
                    x.owner_person_id, x.revision
             FROM manual_actions x
             LEFT JOIN meetings m ON m.id=x.meeting_id
             LEFT JOIN people p ON p.id=x.owner_person_id WHERE 1=1",
-        );
+            super::search::display_name_sql("p")
+        ));
         if let Some(owner) = &q.owner {
             let n = sql.bind(owner.as_str().to_owned());
             sql.push(&format!(" AND x.owner_person_id = ?{n}"));

@@ -1313,14 +1313,8 @@ impl Server {
                     at,
                 )?;
                 let index = Index::open_for_actions(&lib)?.with_json_enrichment_labels(true);
-                match page {
-                    None => Ok(json!({ "actions": index.list_actions(&q)? })),
-                    Some(page) => {
-                        query::page_value("actions", index.list_actions_page(&q, &page)?, |a| {
-                            crate::to_value(&a)
-                        })
-                    }
-                }
+                let (_, value) = query::action_list(&index, &q, page.as_ref())?;
+                Ok(value)
             })
             .await,
         )

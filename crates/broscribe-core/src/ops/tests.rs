@@ -1964,9 +1964,39 @@ fn forget_person_deletes_unreadable_person_and_writes_tombstones() {
     // hints); restored, the forget goes through.
     let bia = Person::new(pid(BIA), "Bia Sample");
     lib.write(|tx| tx.save_person(&bia)).unwrap();
+    let assigned = with_index(&lib, |tx, idx| {
+        crate::manual_actions::create(
+            tx,
+            idx,
+            crate::manual_actions::Create {
+                text: "Bring the draft".into(),
+                owner: Some(pid(BIA)),
+                ..Default::default()
+            },
+        )
+    })
+    .unwrap();
     let md = lib.person_dir(&pid(BIA)).join(paths::PERSON_MD);
     let good = fs::read(&md).unwrap();
     fs::write(&md, "---\nnot: [valid\n").unwrap();
+    // Reject the new action before touching the file. Retrying a failed
+    // create after restoring the bad profile must not leave duplicates.
+    let saved = fs::read(lib.root().join(paths::ACTIONS_JSON)).unwrap();
+    assert!(
+        with_index(&lib, |tx, idx| crate::manual_actions::create(
+            tx,
+            idx,
+            crate::manual_actions::Create {
+                text: "Confirm the venue".into(),
+                ..Default::default()
+            }
+        ))
+        .is_err()
+    );
+    assert_eq!(
+        fs::read(lib.root().join(paths::ACTIONS_JSON)).unwrap(),
+        saved
+    );
     let refused = with_index(&lib, |tx, idx| forget_person(tx, idx, BIA)).unwrap_err();
     assert_eq!(refused.code(), crate::cleanup::PENDING, "{refused}");
     let entry =
@@ -1974,6 +2004,7 @@ fn forget_person_deletes_unreadable_person_and_writes_tombstones() {
             .unwrap()
             .unwrap();
     assert_eq!(entry.items[0].path, md);
+    assert_eq!(entry.identity.forget_action_ids, [assigned.id]);
     assert!(md.exists(), "nothing changed");
     assert_eq!(forgotten_since(&lib, BIA).unwrap(), None);
     fs::write(&md, good).unwrap();
@@ -1981,6 +2012,10 @@ fn forget_person_deletes_unreadable_person_and_writes_tombstones() {
     assert!(out.person_deleted);
     assert!(!lib.person_dir(&pid(BIA)).exists());
     assert!(name_forgotten_since(&lib, "Bia Sample").unwrap().is_some());
+    assert_eq!(
+        crate::manual_actions::load(&lib).unwrap()[0].owner_person_id,
+        None
+    );
 }
 
 #[test]

@@ -432,7 +432,12 @@ impl PendingEntry {
         if self.identity.discard_digest.is_none() {
             self.identity.discard_digest = old.identity.discard_digest;
         }
-        if !self.preview_only && !old.preview_only && old.identity.manual_actions.is_some() {
+        // An untouched request may have been confirmed again against a new preview.
+        if !self.preview_only
+            && !old.preview_only
+            && old.identity.manual_actions.is_some()
+            && (!old.untouched || self.identity.manual_actions.is_none())
+        {
             self.identity
                 .manual_actions
                 .clone_from(&old.identity.manual_actions);

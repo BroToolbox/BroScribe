@@ -725,6 +725,8 @@ fn meeting_delete_binds_manual_actions_and_the_saved_choice_to_the_preview() {
         let preview = f.json(&["delete", id.as_str(), "--dry-run"]);
         assert_eq!(preview["manual_actions"], 1);
         assert_eq!(preview["manual_actions_disposition"], "ask");
+        assert_eq!(preview["manual_actions_to_delete"], 0);
+        assert_eq!(preview["manual_actions_to_keep"], 0);
         let token = preview["preview_confirmation"].as_str().unwrap();
         let (_, refusal) = json_fail(&f, &["delete", id.as_str(), "--yes"]);
         assert_eq!(refusal["error"]["code"], "invalid_input");
@@ -761,6 +763,14 @@ fn meeting_delete_binds_manual_actions_and_the_saved_choice_to_the_preview() {
         let changed = f.json(&["delete", id.as_str(), "--yes", "--expect-preview", token]);
         assert_eq!(changed["preview_changed"], true);
         assert_eq!(changed["manual_actions_disposition"], "delete");
+        assert_eq!(changed["manual_actions_to_delete"], 1);
+        assert_eq!(changed["manual_actions_to_keep"], 0);
+        let (code, out, err) = f.run(&["delete", id.as_str(), "--dry-run"]);
+        assert_eq!(code, 0, "{out}{err}");
+        assert!(
+            out.contains("1 will be deleted and 0 will be kept"),
+            "{out}"
+        );
         assert!(lib.meeting_exists(&id).unwrap());
         let token = changed["preview_confirmation"].as_str().unwrap();
         let mut args = vec!["delete", id.as_str(), "--yes", "--expect-preview", token];

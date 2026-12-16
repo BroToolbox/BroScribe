@@ -1974,8 +1974,12 @@ pub enum DeleteState {
 pub struct DeleteReport {
     pub meeting_id: MeetingId,
     pub manual_actions: usize,
+    /// Both counts stay zero until there is a choice to preview.
+    pub manual_actions_to_delete: usize,
+    pub manual_actions_to_keep: usize,
     pub manual_actions_disposition: MeetingDeleteActions,
     pub manual_actions_admitted: bool,
+    pub manual_actions_changed: bool,
     #[serde(skip)]
     action_targets: BTreeMap<String, String>,
     pub dry_run: bool,
@@ -2563,9 +2567,26 @@ fn plan_deletion(
     let mut report = DeleteReport::preview(id);
     report.action_targets = linked_action_targets(lib, id, &crate::manual_actions::load(lib)?)?;
     report.manual_actions = report.action_targets.len();
-    if let Some(admitted) = previous.as_ref().and_then(admitted_manual_actions) {
-        report.manual_actions_disposition = admitted.disposition;
-        report.manual_actions_admitted = true;
+    if let Some(entry) = previous.as_ref().filter(|e| !e.is_meeting_preview()) {
+        let admitted = admitted_manual_actions(entry);
+        report.manual_actions_changed = entry.untouched
+            && admitted.map_or(report.manual_actions > 0, |a| {
+                a.targets != report.action_targets
+            });
+        if let Some(admitted) = admitted.filter(|_| !report.manual_actions_changed) {
+            report.manual_actions_admitted = true;
+            report.disposition(admitted.disposition);
+            // After a partial removal changed and newly linked actions survive.
+            if admitted.disposition == MeetingDeleteActions::Delete {
+                report.manual_actions_to_delete = report
+                    .action_targets
+                    .iter()
+                    .filter(|(id, revision)| admitted.deletes(id, revision))
+                    .count();
+                report.manual_actions_to_keep =
+                    report.manual_actions - report.manual_actions_to_delete;
+            }
+        }
     }
     let mut unpublished = Vec::new();
     let mut folders = meeting_folders(lib, id, &mut unpublished)?;
@@ -3298,6 +3319,9 @@ impl DeleteReport {
         Self {
             meeting_id: id.clone(),
             manual_actions: 0,
+            manual_actions_to_delete: 0,
+            manual_actions_to_keep: 0,
+            manual_actions_changed: false,
             manual_actions_disposition: MeetingDeleteActions::Ask,
             manual_actions_admitted: false,
             action_targets: BTreeMap::new(),
@@ -3324,14 +3348,24 @@ impl DeleteReport {
         crate::confirmation::digest(&(removal.digest()?, self, &self.action_targets))
     }
 
+    fn disposition(&mut self, choice: MeetingDeleteActions) {
+        self.manual_actions_disposition = choice;
+        (self.manual_actions_to_delete, self.manual_actions_to_keep) = match choice {
+            MeetingDeleteActions::Ask => (0, 0),
+            MeetingDeleteActions::Delete => (self.manual_actions, 0),
+            MeetingDeleteActions::Keep => (0, self.manual_actions),
+        };
+    }
+
     /// Bind the saved default to the preview, leaving the in-dialog choice open.
     pub fn apply_action_preference(&mut self, preference: MeetingDeleteActions) -> Result<()> {
         if self.manual_actions > 0
             && !self.manual_actions_admitted
+            && !self.manual_actions_changed
             && !self.deletion_started
             && preference != MeetingDeleteActions::Ask
         {
-            self.manual_actions_disposition = preference;
+            self.disposition(preference);
             if let Some(token) = &mut self.preview_confirmation {
                 *token = crate::confirmation::digest(&(&*token, preference))?;
             }
@@ -3343,23 +3377,31 @@ impl DeleteReport {
         &mut self,
         previous: Option<&PendingEntry>,
         choice: Option<MeetingDeleteActions>,
+        confirmed_preview: bool,
     ) -> Result<Option<AdmittedManualActions>> {
-        if let Some(entry) = previous.filter(|entry| !entry.is_meeting_preview()) {
-            if let Some(admitted) = admitted_manual_actions(entry) {
-                if entry.untouched && admitted.targets != self.action_targets {
-                    return Err(crate::confirmation::changed());
-                }
-                return Ok(Some(admitted.clone()));
-            }
-            // An older request gave no permission to delete newly linked actions.
-            if entry.untouched && self.manual_actions > 0 {
+        if self.manual_actions_changed {
+            // An automatic retry, even with a saved preference, cannot extend consent.
+            if !confirmed_preview {
                 return Err(crate::confirmation::changed());
             }
+        } else if let Some(admitted) = previous.and_then(admitted_manual_actions) {
+            if choice.is_some_and(|choice| choice != admitted.disposition) {
+                let message = if self.deletion_started {
+                    "This deletion has started. Retry without changing the saved manual action choice."
+                } else {
+                    "This request already has a different manual action choice. Dismiss the pending request and preview the deletion again to change it."
+                };
+                return Err(Error::Service {
+                    code: "manual_action_choice_conflict",
+                    message: message.into(),
+                });
+            }
+            return Ok(Some(admitted.clone()));
         }
-        if self.manual_actions == 0 {
+        if self.manual_actions == 0 && !self.manual_actions_changed {
             return Ok(None);
         }
-        let disposition = if self.deletion_started {
+        let disposition = if self.deletion_started || self.manual_actions == 0 {
             MeetingDeleteActions::Keep
         } else {
             choice.unwrap_or(self.manual_actions_disposition)
@@ -3369,7 +3411,7 @@ impl DeleteReport {
                 "Choose --manual-actions keep to unlink the manual actions or --manual-actions delete to delete them.".into(),
             ));
         }
-        self.manual_actions_disposition = disposition;
+        self.disposition(disposition);
         self.manual_actions_admitted = true;
         Ok(Some(AdmittedManualActions {
             disposition,
@@ -3380,7 +3422,7 @@ impl DeleteReport {
     fn describe_removal(&mut self, lib: &Library, removal: &Removal) {
         self.deletion_started = removal.started();
         if self.deletion_started && self.manual_actions > 0 && !self.manual_actions_admitted {
-            self.manual_actions_disposition = MeetingDeleteActions::Keep;
+            self.disposition(MeetingDeleteActions::Keep);
         }
         self.left_in_place = removal.left_items();
         self.pending = removal.pending().map(|mut entry| {
@@ -3614,7 +3656,8 @@ pub fn delete_meeting_with_actions(
             if expected.is_some() && report.preview_confirmation.take().as_deref() != expected {
                 return Err(crate::confirmation::changed());
             }
-            let admitted = report.admit_actions(previous.as_ref(), actions.choice)?;
+            let admitted =
+                report.admit_actions(previous.as_ref(), actions.choice, expected.is_some())?;
             let removal = removal.map(|mut removal| {
                 removal.manual_actions.clone_from(&admitted);
                 removal
@@ -3654,6 +3697,14 @@ fn linked_action_targets(
 }
 
 impl AdmittedManualActions {
+    fn deletes(&self, id: &str, revision: &str) -> bool {
+        self.disposition == MeetingDeleteActions::Delete
+            && self
+                .targets
+                .get(id)
+                .is_some_and(|approved| approved == revision)
+    }
+
     fn apply(&self, tx: &WriteTx<'_>, index: &mut Index, id: &MeetingId) -> Result<()> {
         let mut actions = crate::manual_actions::load(tx.library())?;
         let current = linked_action_targets(tx.library(), id, &actions)?;
@@ -3662,10 +3713,9 @@ impl AdmittedManualActions {
                 return true;
             }
             // After unlinking starts, finish the deletion but preserve any changed actions.
-            if self.disposition == MeetingDeleteActions::Delete
-                && current
-                    .get(&action.id)
-                    .is_some_and(|revision| self.targets.get(&action.id) == Some(revision))
+            if current
+                .get(&action.id)
+                .is_some_and(|revision| self.deletes(&action.id, revision))
             {
                 return false;
             }

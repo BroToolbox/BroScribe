@@ -4,7 +4,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use broscribe_core::index::{
-    ActionItem, ActionQuery, DecisionItem, DecisionQuery, Index, IndexDatabase, PersonSummary,
+    ActionItem, ActionQuery, ActionSource, DecisionItem, DecisionQuery, Index, IndexDatabase,
+    PersonSummary,
 };
 use broscribe_core::library::Library;
 use broscribe_core::schema::{Action, ActionStatus, StatusSource};
@@ -144,6 +145,8 @@ pub(super) fn meeting_title(title: Option<&str>) -> &str {
 pub(super) struct Catalog {
     actions: Vec<ActionItem>,
     decisions: Vec<DecisionItem>,
+    pub manual_actions: usize,
+    pub summary_meetings: usize,
     pub people: Vec<PersonSummary>,
     pub by_person: HashMap<PersonId, usize>,
     pub owners: Arc<[OptionItem]>,
@@ -152,6 +155,10 @@ pub(super) struct Catalog {
 }
 
 impl Catalog {
+    pub(super) fn is_empty(&self) -> bool {
+        self.actions.is_empty() && self.decisions.is_empty()
+    }
+
     fn read(index: &Index) -> Result<Self> {
         let actions = index.list_actions(&ActionQuery::default())?;
         let decisions = index.list_decisions(&DecisionQuery::default())?;
@@ -179,6 +186,7 @@ impl Catalog {
         let mut meetings = BTreeMap::new();
         for (id, title) in actions
             .iter()
+            .filter(|item| item.source == ActionSource::Summary)
             .filter_map(|item| Some((item.meeting_id.as_ref()?, &item.meeting_title)))
             .chain(
                 decisions
@@ -186,11 +194,24 @@ impl Catalog {
                     .map(|item| (&item.meeting_id, &item.meeting_title)),
             )
         {
-            meetings
-                .entry(id.clone())
-                .or_insert_with(|| meeting_title(title.as_deref()).to_owned());
+            meetings.entry(id).or_insert(title);
         }
-        let mut meetings: Vec<_> = meetings.into_iter().collect();
+        // A linked manual action adds a meeting to the filter, not a summary.
+        let summary_meetings = meetings.len();
+        let mut manual_actions = 0;
+        for item in actions
+            .iter()
+            .filter(|item| item.source == ActionSource::Manual)
+        {
+            manual_actions += 1;
+            if let Some(id) = &item.meeting_id {
+                meetings.entry(id).or_insert(&item.meeting_title);
+            }
+        }
+        let mut meetings: Vec<_> = meetings
+            .into_iter()
+            .map(|(id, title)| (id.clone(), meeting_title(title.as_deref()).to_owned()))
+            .collect();
         meetings.sort_by_key(|(id, title)| (title.to_lowercase(), id.clone()));
         let meetings = meetings
             .into_iter()
@@ -206,6 +227,8 @@ impl Catalog {
         Ok(Self {
             actions,
             decisions,
+            manual_actions,
+            summary_meetings,
             people,
             by_person,
             owners,

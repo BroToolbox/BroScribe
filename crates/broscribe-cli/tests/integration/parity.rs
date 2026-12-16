@@ -2202,7 +2202,16 @@ fn add_person_and_edit_actions_are_available_in_cli_and_mcp() {
 
 #[test]
 fn manual_actions_share_the_listing_and_require_a_current_deletion_preview() {
-    let f = Fixture::new_small();
+    let f = Fixture::with_meetings(3);
+    // This meeting has neither a summary nor an action matching the filters.
+    let lib = Library::open_existing(f.lib()).unwrap();
+    broscribe_core::ops::with_index(&lib, |tx, index| {
+        let mut meeting = tx.load_meeting(&f.ids[2])?;
+        meeting.enrichment = None;
+        tx.save_meeting(&meeting)?;
+        index.upsert_meeting(tx, &meeting)
+    })
+    .unwrap();
     let mid = f.ids[0].as_str();
     let owner = f.cli_ok(&["people", "add", "--name", "Quinn Fiction"]);
     let person = owner["person"]["id"].as_str().unwrap();
@@ -2235,15 +2244,33 @@ fn manual_actions_share_the_listing_and_require_a_current_deletion_preview() {
         ("list_action_items", json!({"source":"manual"})),
         (
             "list_action_items",
-            json!({"source":"manual", "owner":person, "meeting_id":mid, "query":"agenda"}),
+            json!({"source":"manual", "owner":person, "meeting_id":mid, "query":"agenda", "page_size":1}),
         ),
     ]);
     assert_eq!(all, listed[0]);
+    assert_eq!(all["meetings_without_summary"], 1);
     assert_eq!(rows(&all, "actions").len(), 4);
     assert_eq!(rows(&summary, "actions").len(), 2);
     assert_eq!(manual, listed[1]);
     assert_eq!(rows(&manual, "actions").len(), 2);
     assert_eq!(rows(&listed[2], "actions").len(), 1);
+    assert_eq!(listed[2]["meetings_without_summary"], 1);
+    assert_eq!(
+        listed[2],
+        f.cli_ok(&[
+            "actions",
+            "--source",
+            "manual",
+            "--owner",
+            person,
+            "--meeting",
+            mid,
+            "--query",
+            "agenda",
+            "--page-size",
+            "1"
+        ])
+    );
     let owned = &listed[2]["actions"][0];
     assert_eq!(owned["revision"], linked["revision"]);
     assert_eq!(owned["owner"], "Quinn Fiction");

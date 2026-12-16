@@ -113,6 +113,19 @@
   "confirm.what_changes": "What changes",
   "confirm.what_stays": "What stays",
   "confirm.irreversible": "This can't be undone.",
+  "actions.region": "Action items and decisions",
+  "actions.empty_title": "No action items or decisions yet",
+  "actions.empty_body": "Manual actions appear here even without a meeting. To include action items and decisions from meetings, generate a summary or turn on automatic summaries.",
+  "actions.summary_settings": "Summary settings",
+  "actions.open_meetings": "Open Meetings",
+  "actions.source_manual": {
+    "one": "{n} manual action",
+    "other": "{n} manual actions"
+  },
+  "actions.source_summaries": {
+    "one": "{n} meeting summary",
+    "other": "{n} meeting summaries"
+  },
   "delete.meeting.title": "Delete meeting permanently?",
   "delete.meeting.named": "Delete “{title}” permanently?",
   "delete.meeting.content": "Removes this meeting’s transcript, summary and its action items, decisions, template results, bookmarks, notes and search entries.",
