@@ -681,14 +681,17 @@ impl Index {
             check()?;
         }
         let index = Self::open_unmigrated(lib.root())?;
-        // A repair may clear pending.json after this read pins older rows.
-        // A backfill can also add skipped profiles as it clears the SQLite mark.
-        let repairing = !read_pending(lib.root())?.people.is_empty();
-        index.read_snapshot(|| {
-            let pending = repairing
-                || index.version < schema::PERSON_CRM_VERSION
+        // Backfill moves skipped profiles from the SQLite mark to pending.json.
+        // Repair can then clear the file while this reader still sees older rows.
+        // Check both in order before the snapshot and again inside it.
+        let incomplete = || -> Result<bool> {
+            Ok(index.version < schema::PERSON_CRM_VERSION
                 || schema::has_mark(&index.conn, schema::PEOPLE_CRM_BACKFILL)?
-                || !read_pending(lib.root())?.people.is_empty();
+                || !read_pending(lib.root())?.people.is_empty())
+        };
+        let before = incomplete()?;
+        index.read_snapshot(|| {
+            let pending = before || incomplete()?;
             Ok((index.list_people()?, pending))
         })
     }
