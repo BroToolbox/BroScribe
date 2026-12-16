@@ -629,11 +629,15 @@ pub(super) fn disk_usage(ctx: &mut Ctx<'_>) -> Result<()> {
     let models_bytes = if breakdown.models_nested {
         breakdown.nested_models_bytes
     } else {
+        // Keep `models_bytes: u64` in the CLI JSON contract (reporting 0 when
+        // the models root is skipped as a link or non-directory).
         broscribe_core::fsutil::models_dir_bytes(
             &models,
+            Some(&path),
             &broscribe_platform::release_layout::is_reparse,
             &mut || ctx.check_request_cancelled(),
         )?
+        .unwrap_or(0)
     };
     let system = broscribe_platform_native::NativePlatform::system_info();
     let free_bytes = system.free_disk_bytes(&path)?;
@@ -948,10 +952,12 @@ mod tests {
 
     fn models_dir_bytes(
         models: &std::path::Path,
+        exclude: Option<&std::path::Path>,
         cancelled: &mut dyn FnMut() -> Result<()>,
-    ) -> Result<u64> {
+    ) -> Result<Option<u64>> {
         broscribe_core::fsutil::models_dir_bytes(
             models,
+            exclude,
             &broscribe_platform::release_layout::is_reparse,
             cancelled,
         )
@@ -1005,15 +1011,35 @@ mod tests {
         assert_eq!(same_root.all_bytes, 5000);
         assert_eq!(same_root.library_total_bytes(), 0);
 
-        // Hardened non-nested models walk: sums regular files, returns 0 when missing,
-        // and propagates cancellation.
-        assert_eq!(models_dir_bytes(&models, never).unwrap(), 5000);
+        // Hardened non-nested models walk: sums regular files, returns Some(0) when
+        // missing, excludes a nested library root, and propagates cancellation.
+        assert_eq!(models_dir_bytes(&models, None, never).unwrap(), Some(5000));
         assert_eq!(
-            models_dir_bytes(&dir.path().join("missing-models"), never).unwrap(),
-            0
+            models_dir_bytes(&dir.path().join("missing-models"), None, never).unwrap(),
+            Some(0)
         );
         assert!(
-            models_dir_bytes(&models, &mut || Err(Error::InvalidInput("cancel".into()))).is_err()
+            models_dir_bytes(&models, None, &mut || Err(Error::InvalidInput(
+                "cancel".into()
+            )))
+            .is_err()
+        );
+
+        let outer_models = dir.path().join("outer-models");
+        let nested_library = outer_models.join("meetings");
+        let nested_audio = nested_library.join("2026/03/m-0000aa/audio.m4a");
+        std::fs::create_dir_all(nested_audio.parent().unwrap()).unwrap();
+        std::fs::write(&nested_audio, vec![0_u8; 1000]).unwrap();
+        let outer_model = outer_models.join("synthetic/model.onnx");
+        std::fs::create_dir_all(outer_model.parent().unwrap()).unwrap();
+        std::fs::write(&outer_model, vec![0_u8; 5000]).unwrap();
+        let nested_lib_breakdown =
+            library_breakdown(&nested_library, &outer_models, never).unwrap();
+        assert!(!nested_lib_breakdown.models_nested);
+        assert_eq!(nested_lib_breakdown.library_total_bytes(), 1000);
+        assert_eq!(
+            models_dir_bytes(&outer_models, Some(&nested_library), never).unwrap(),
+            Some(5000)
         );
 
         // A cancelled request stops the walk.
@@ -1043,12 +1069,15 @@ mod tests {
         let breakdown = library_breakdown(&root, &models, &mut || Ok(())).unwrap();
         assert_eq!(breakdown.all_bytes, 10);
         assert_eq!(breakdown.transcripts_bytes, 10);
-        assert_eq!(models_dir_bytes(&models, &mut || Ok(())).unwrap(), 25);
+        assert_eq!(
+            models_dir_bytes(&models, None, &mut || Ok(())).unwrap(),
+            Some(25)
+        );
         let symlink_models = dir.path().join("models-link");
         std::os::unix::fs::symlink(&outside, &symlink_models).unwrap();
         assert_eq!(
-            models_dir_bytes(&symlink_models, &mut || Ok(())).unwrap(),
-            0
+            models_dir_bytes(&symlink_models, None, &mut || Ok(())).unwrap(),
+            None
         );
     }
 }

@@ -330,7 +330,6 @@ impl SettingsView {
             cx,
             |this, id, _, cx| this.pin_mic((!id.is_empty()).then(|| id.to_owned()), cx),
         )
-        .searchable(false)
         .disabled(self.mics.pinning)
     }
 

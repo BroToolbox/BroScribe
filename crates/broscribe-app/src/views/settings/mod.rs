@@ -4150,10 +4150,12 @@ fn measure_disk_use_snapshot(
         .or_else(|| {
             broscribe_core::fsutil::models_dir_bytes(
                 models_root,
+                Some(root),
                 &broscribe_platform::release_layout::is_reparse,
                 &mut check_cancelled,
             )
             .ok()
+            .flatten()
         });
     if is_cancelled() {
         return None;

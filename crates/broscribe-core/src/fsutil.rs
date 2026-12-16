@@ -650,22 +650,30 @@ pub fn library_breakdown(
 }
 
 /// Total regular-file bytes in `models` when it sits outside the library.
-/// Returns `0` when `models` does not exist or is a link; skips links and
-/// entries that disappear mid-walk, and checks `cancelled` once per folder.
+/// Returns `Ok(Some(0))` when `models` does not exist, `Ok(None)` when
+/// `models` itself is skipped by `skip_link` or is not a directory, and skips
+/// any descendant matching `exclude` (such as a library nested inside `models`).
+/// Skips links and entries that disappear mid-walk, and checks `cancelled`
+/// once per folder.
 pub fn models_dir_bytes(
     models: &Path,
+    exclude: Option<&Path>,
     skip_link: &dyn Fn(&fs::Metadata) -> bool,
     cancelled: &mut dyn FnMut() -> Result<()>,
-) -> Result<u64> {
+) -> Result<Option<u64>> {
     let root_meta = match fs::symlink_metadata(models) {
         Ok(meta) => meta,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(0),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Some(0)),
         Err(e) => return Err(Error::io_at(models, e)),
     };
     if skip_link(&root_meta) || !root_meta.is_dir() {
-        return Ok(0);
+        return Ok(None);
     }
     let models = stable_path(models);
+    let exclude = exclude.map(stable_path);
+    if exclude.as_deref() == Some(models.as_path()) {
+        return Ok(Some(0));
+    }
     let mut total = 0_u64;
     let mut dirs = vec![models];
     while let Some(dir) = dirs.pop() {
@@ -687,13 +695,15 @@ pub fn models_dir_bytes(
                 continue;
             }
             if meta.is_dir() {
-                dirs.push(path);
+                if exclude.as_deref() != Some(path.as_path()) {
+                    dirs.push(path);
+                }
             } else if meta.is_file() {
                 total = total.saturating_add(meta.len());
             }
         }
     }
-    Ok(total)
+    Ok(Some(total))
 }
 
 /// The example audio inside an installed ASR model folder: the Parakeet
