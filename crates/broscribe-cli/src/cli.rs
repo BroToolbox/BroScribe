@@ -258,7 +258,8 @@ pub(crate) enum Command {
     Diagnostics,
     /// Preview or remove BroScribe and its integrations.
     Uninstall(UninstallArgs),
-    /// Import a recording, a folder of recordings or a manifest.
+    /// Import recordings or transcribe one file without saving it.
+    #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
     Import(ImportArgs),
     /// Search transcripts; results carry meeting, timestamp and speaker.
     Search(SearchArgs),
@@ -1929,8 +1930,53 @@ impl EchoHandlingArg {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ImportKindArg {
+    /// Identify speakers and follow the meeting summary settings.
+    Meeting,
+    /// Transcribe with timestamps only, without identifying speakers or summarizing.
+    OtherAudio,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum ImportCmd {
+    /// Save a prepared transcript without repeating speech recognition.
+    SaveTranscript {
+        /// Read JSON with path (original recording), transcript (private result
+        /// file), and optional title and participants.
+        #[arg(long, required = true)]
+        spec_stdin: bool,
+        /// How to store the recording (default from the config).
+        #[arg(long, value_enum)]
+        handling: Option<HandlingArg>,
+    },
+    /// Export a prepared transcript without opening the library.
+    ExportTranscript {
+        /// Read JSON with transcript (private result file), out (new file),
+        /// format (txt, md, json or srt) and optional timestamps (default true).
+        #[arg(long, required = true)]
+        spec_stdin: bool,
+    },
+}
+
 #[derive(Debug, Args)]
 pub(crate) struct ImportArgs {
+    #[command(subcommand)]
+    pub action: Option<ImportCmd>,
+    /// What to transcribe (default meeting).
+    #[arg(long, value_enum)]
+    pub kind: Option<ImportKindArg>,
+    /// Shorthand for --kind other-audio.
+    #[arg(long)]
+    pub no_diarize: bool,
+    /// Transcribe a single recording without saving or moving it. With
+    /// --spec-stdin, give "out" to create a private result file.
+    #[arg(long, conflicts_with_all = ["handling", "manifest", "enrich"])]
+    pub transcribe_only: bool,
+    /// Prepared transcript destination supplied via --spec-stdin.
+    #[arg(skip)]
+    pub out: Option<PathBuf>,
     /// Inspect the file, folder or manifest without importing anything.
     #[arg(long)]
     pub dry_run: bool,
@@ -1968,23 +2014,21 @@ pub(crate) struct ImportArgs {
         conflicts_with_all = ["manifest", "spec_stdin"]
     )]
     pub participants: Vec<String>,
-    /// Read the recording (path, title, participants) or the manifest from
-    /// stdin instead, as an [`ImportSpec`], so no path appears in argv (the
-    /// app's path).
+    /// Read JSON with path, optional title and participants, or manifest
+    /// alone. With --transcribe-only, out can name a new private result file.
     #[arg(long, conflicts_with = "manifest")]
     pub spec_stdin: bool,
-    /// Enrich the imported meetings (needs an LLM provider enabled with
-    /// consent; without the flag, single files follow `auto_enrich`).
+    /// Enrich imported meetings with an enabled LLM provider after consent.
+    /// By default, single meeting files follow auto_enrich.
     #[arg(long)]
     pub enrich: bool,
 }
 
 /// `import --spec-stdin` input: the values of the argv forms it replaces,
 /// read from one JSON object with exactly one of `path` (with its optional
-/// `title` and `participants`) and `manifest` (alone: a manifest carries its
-/// own titles and participants, and `--lang` and `--date` are refused beside
-/// it as in argv). A relative path resolves against the working directory,
-/// as in argv.
+/// `title`, `participants` and transcript destination `out`) and `manifest`
+/// (alone, as a manifest carries its own titles, participants, language and
+/// date). Relative paths resolve against the working directory as in argv.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "ImportSpecFields")]
 pub(crate) enum ImportSpec {
@@ -1994,6 +2038,7 @@ pub(crate) enum ImportSpec {
         path: PathBuf,
         title: Option<String>,
         participants: Vec<String>,
+        out: Option<PathBuf>,
     },
     /// As `--manifest`.
     Manifest(PathBuf),
@@ -2011,6 +2056,8 @@ struct ImportSpecFields {
     title: Option<String>,
     #[serde(default)]
     participants: Vec<String>,
+    #[serde(default)]
+    out: Option<PathBuf>,
 }
 
 impl TryFrom<ImportSpecFields> for ImportSpec {
@@ -2022,8 +2069,11 @@ impl TryFrom<ImportSpecFields> for ImportSpec {
                 path,
                 title: f.title,
                 participants: f.participants,
+                out: f.out,
             }),
-            (None, Some(manifest)) if f.title.is_none() && f.participants.is_empty() => {
+            (None, Some(manifest))
+                if f.title.is_none() && f.participants.is_empty() && f.out.is_none() =>
+            {
                 Ok(Self::Manifest(manifest))
             }
             (None, Some(_)) => {
@@ -5167,6 +5217,7 @@ mod recording_args_tests {
                 path: "/synthetic/a.m4a".into(),
                 title: Some("Synthetic".into()),
                 participants: vec!["Ana <ana@example.invalid>".into()],
+                out: None,
             }
         );
         assert_eq!(

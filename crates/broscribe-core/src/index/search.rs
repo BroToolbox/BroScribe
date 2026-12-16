@@ -1045,9 +1045,36 @@ fn fingerprint_filters(fp: &mut QueryFingerprint, q: &SearchQuery) -> Result<()>
 impl Index {
     /// Uses the Meetings filter's definition of a saved summary.
     pub fn count_meetings_without_summary(&self) -> Result<usize> {
+        // Old read-only databases and a re-upgrade can still have other
+        // audio indexed as a meeting. Resolve just those imports from disk.
+        if self.version < super::schema::IMPORT_KIND_VERSION
+            || super::schema::has_mark(&self.conn, super::schema::IMPORT_KIND_BACKFILL)?
+        {
+            let lib = crate::Library::open_existing(&self.lib_root)?;
+            let lookup = lib.meeting_lookup()?;
+            let mut query = self
+                .conn
+                .prepare(&format!(
+                    "SELECT id,source FROM meetings m WHERE NOT {HAS_SUMMARY}"
+                ))
+                .map_err(db)?;
+            let mut rows = query.query([]).map_err(db)?;
+            let mut count = 0;
+            while let Some(row) = rows.next().map_err(db)? {
+                if row.get::<_, String>(1).map_err(db)? != "import"
+                    || lookup
+                        .load(&MeetingId::parse(&row.get::<_, String>(0).map_err(db)?)?)?
+                        .import_kind
+                        .is_meeting()
+                {
+                    count += 1;
+                }
+            }
+            return Ok(count);
+        }
         self.conn
             .query_row(
-                &format!("SELECT count(*) FROM meetings m WHERE NOT {HAS_SUMMARY}"),
+                &format!("SELECT count(*) FROM meetings m WHERE m.import_kind='meeting' AND NOT {HAS_SUMMARY}"),
                 [],
                 |r| r.get::<_, i64>(0),
             )

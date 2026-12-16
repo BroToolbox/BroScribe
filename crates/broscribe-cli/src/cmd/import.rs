@@ -5,13 +5,14 @@ use std::path::Path;
 
 use broscribe_core::config::Config;
 use broscribe_core::render::format_hms;
-use broscribe_core::schema::{Handling, Participant};
+use broscribe_core::schema::{Handling, ImportKind, Participant};
 use broscribe_core::{Error, Library, MeetingId, Result, ops};
 use broscribe_models::Registry;
 use broscribe_models::llm::ProviderRegistry;
 use broscribe_pipeline::import::{
-    MoveRecovery, import_file_with_recoveries, import_media_folder_without_moves,
-    import_media_without_moves, is_media_source,
+    FolderReport, ImportModels, MoveRecovery, PreparedImport, import_file_with_recoveries,
+    import_media_folder_without_moves, import_media_without_moves, is_media_source,
+    save_transcript,
 };
 use broscribe_pipeline::{
     BatchOptions, CalibrateOptions, Env, ImportOptions, ImportOutcome, calibrate, import_folder,
@@ -21,8 +22,10 @@ use serde_json::{Value, json};
 
 use super::write_value;
 use crate::args::parse_start;
-use crate::cli::{HandlingArg, ImportArgs};
+use crate::cli::{HandlingArg, ImportArgs, ImportCmd, ImportKindArg};
 use crate::{Ctx, Deps, to_value};
+
+mod transcript;
 
 /// A `--participant` value: `Name <email>`, `<email>`, an e-mail or a name.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -75,21 +78,43 @@ fn same_participant(a: &Participant, b: &Participant) -> bool {
     same_key || (a.is_self && b.is_self) || (a.person_id.is_some() && a.person_id == b.person_id)
 }
 
-/// `--participant` values as meeting participants, matched to known people
-/// by e-mail or name (the user by the setup name and e-mails), without
-/// duplicates; a repeated person fills in the e-mail or name it lacked.
+/// Match participants at save time only. Temporary transcripts carry names
+/// and e-mails, never links to people in a library.
 fn participants_from_args(
-    lib: &Library,
+    lib: Option<&Library>,
     config: &Config,
     args: &[String],
+    prepared: Option<&PreparedImport>,
 ) -> Result<Vec<Participant>> {
-    let people = lib.list_people()?;
+    let participants = if args.is_empty()
+        && let Some(p) = prepared
+    {
+        p.meeting
+            .participants
+            .iter()
+            .map(|participant| ParticipantArg {
+                name: participant.name.clone(),
+                email: participant.email.clone(),
+            })
+            .collect()
+    } else {
+        args.iter()
+            .map(|arg| parse_participant(arg))
+            .collect::<Result<Vec<_>>>()?
+    };
+    if participants.is_empty() {
+        return Ok(Vec::new());
+    }
+    let people = lib
+        .map(Library::list_people)
+        .transpose()?
+        .unwrap_or_default();
     let mut out: Vec<Participant> = Vec::new();
-    for arg in args {
-        let p = parse_participant(arg)?;
+    for p in participants {
         let matched = manifest::match_person(&people, p.name.as_deref(), p.email.as_deref());
-        let is_self = manifest::is_user(&config.setup, p.name.as_deref(), p.email.as_deref())
-            || matched.is_some_and(|person| person.is_self);
+        let is_self = lib.is_some()
+            && (manifest::is_user(&config.setup, p.name.as_deref(), p.email.as_deref())
+                || matched.is_some_and(|person| person.is_self));
         let participant = Participant {
             name: p.name,
             email: p.email,
@@ -329,7 +354,7 @@ fn manifest_has_audio(entry: &manifest::ManifestMeeting, file_ok: impl Fn(&Path)
     }
 }
 
-fn preview(ctx: &mut Ctx<'_>, a: &ImportArgs) -> Result<()> {
+fn preview(ctx: &mut Ctx<'_>, a: &ImportArgs, import_kind: ImportKind) -> Result<()> {
     use broscribe_core::import_files::{folder_media, is_media};
 
     let mcp = ctx.request_library.is_some();
@@ -386,13 +411,18 @@ fn preview(ctx: &mut Ctx<'_>, a: &ImportArgs) -> Result<()> {
         }
     };
     let count = recordings.len();
+    let mut value = json!({
+        "dry_run": true, "kind": kind, "count": count, "recordings": recordings,
+        "import_kind": import_kind, "diarize": import_kind.is_meeting(), "issues": issues,
+    });
     if mcp {
-        return ctx.emit_json(json!({
-            "dry_run": true, "kind": kind, "count": count, "recordings": recordings,
-            "skipped_count": skipped.len(), "issues": issues,
-        }));
+        value["skipped_count"] = json!(skipped.len());
+        return ctx.emit_json(value);
     }
-    let value = json!({"dry_run": true, "kind": kind, "count": count, "recordings": recordings, "skipped": skipped, "issues": issues});
+    value["skipped"] = json!(skipped);
+    if a.transcribe_only {
+        value["transcribe_only"] = json!(true);
+    }
     ctx.emit(value, |out| {
         writeln!(out, "{kind}: {count} recording(s)")?;
         for path in skipped {
@@ -407,7 +437,55 @@ fn preview(ctx: &mut Ctx<'_>, a: &ImportArgs) -> Result<()> {
     })
 }
 
-pub(super) fn import(ctx: &mut Ctx<'_>, a: ImportArgs) -> Result<()> {
+fn checked_kind(a: &ImportArgs) -> Result<ImportKind> {
+    if a.no_diarize && a.kind == Some(ImportKindArg::Meeting) {
+        return Err(Error::InvalidInput(
+            "--no-diarize conflicts with --kind meeting".into(),
+        ));
+    }
+    let kind = if a.no_diarize || a.kind == Some(ImportKindArg::OtherAudio) {
+        ImportKind::OtherAudio
+    } else {
+        ImportKind::Meeting
+    };
+    if (a.manifest.is_some() || a.manifest_content.is_some())
+        && (!kind.is_meeting() || a.transcribe_only)
+    {
+        return Err(Error::InvalidInput(
+            "A manifest imports meetings into the library.".into(),
+        ));
+    }
+    if !kind.is_meeting() && a.enrich {
+        return Err(Error::InvalidInput(
+            "--enrich requires --kind meeting".into(),
+        ));
+    }
+    if a.out.is_some() && (!a.transcribe_only || a.dry_run) {
+        return Err(Error::InvalidInput(
+            "Use out only with --transcribe-only and without --dry-run.".into(),
+        ));
+    }
+    if a.transcribe_only && a.path.as_deref().is_none_or(|path| !path.is_file()) {
+        return Err(Error::InvalidInput(
+            "--transcribe-only requires a single recording file.".into(),
+        ));
+    }
+    Ok(kind)
+}
+
+pub(super) fn import(ctx: &mut Ctx<'_>, mut a: ImportArgs) -> Result<()> {
+    let prepared = match a.action.take() {
+        Some(ImportCmd::ExportTranscript { .. }) => return transcript::export(ctx),
+        Some(ImportCmd::SaveTranscript { handling, .. }) => {
+            a.handling = handling;
+            Some(transcript::read_save_spec(ctx, &mut a)?)
+        }
+        None => None,
+    };
+    let kind = match &prepared {
+        Some(p) => p.meeting.import_kind,
+        None => checked_kind(&a)?,
+    };
     if a.title.is_some() && a.path.as_deref().is_some_and(Path::is_dir) {
         return Err(Error::InvalidInput(
             "Choose a single recording to specify a title.".into(),
@@ -420,7 +498,7 @@ pub(super) fn import(ctx: &mut Ctx<'_>, a: ImportArgs) -> Result<()> {
         HandlingArg::Move => Handling::Move,
     });
     if a.dry_run && !mcp {
-        return preview(ctx, &a);
+        return preview(ctx, &a, kind);
     }
     let config = ctx.config()?;
     if mcp {
@@ -431,7 +509,10 @@ pub(super) fn import(ctx: &mut Ctx<'_>, a: ImportArgs) -> Result<()> {
         handling = Some(resolved);
     }
     if a.dry_run {
-        return preview(ctx, &a);
+        return preview(ctx, &a, kind);
+    }
+    if a.transcribe_only {
+        return transcript::transcribe(ctx, &config, &a, kind);
     }
     let deps = ctx.deps;
     // Pin the destination before a requested import begins.
@@ -529,8 +610,10 @@ pub(super) fn import(ctx: &mut Ctx<'_>, a: ImportArgs) -> Result<()> {
             config.profile.asr
         ));
     }
-    let participants = participants_from_args(&lib, &config, &a.participants)?;
+    let participants =
+        participants_from_args(Some(&lib), &config, &a.participants, prepared.as_ref())?;
     let opts = ImportOptions {
+        kind,
         handling,
         language: a.lang.clone(),
         auto_language: a.auto_language,
@@ -547,155 +630,194 @@ pub(super) fn import(ctx: &mut Ctx<'_>, a: ImportArgs) -> Result<()> {
             "choose a supported audio or video file".into(),
         ));
     }
-    let mut models = deps.models.load(&config.profile)?;
     let progress = ctx.background_notes();
     let env = env(deps, &lib, &config, &progress);
     for n in &notes {
         ctx.note(format!("note: {n}"));
     }
-    if path.is_dir() {
-        let report = if mcp {
-            import_media_folder_without_moves(&env, &mut models, path, &opts)?
-        } else {
-            import_folder(&env, &mut models, path, &opts)?
+    let mut completed = Vec::new();
+    let result = if let Some(prepared) = prepared {
+        save_transcript(
+            &env,
+            deps.models.as_ref(),
+            path,
+            &opts,
+            prepared,
+            &mut completed,
+        )
+    } else {
+        let (mut full, mut speech);
+        let models = match kind {
+            ImportKind::Meeting => {
+                full = deps.models.load(&config.profile)?;
+                ImportModels::Meeting(&mut full)
+            }
+            ImportKind::OtherAudio => {
+                speech = deps.models.load_speech(&config.profile)?;
+                ImportModels::Speech(&mut speech)
+            }
         };
-        let existing: Vec<MeetingId> = report
-            .imported
-            .iter()
-            .filter(|o| o.already_exists)
-            .map(|o| o.meeting_id.clone())
-            .collect();
-        add_participants(&lib, &existing, &participants)?;
-        let publications: Vec<_> = report
-            .imported
-            .iter()
-            .filter(|outcome| !outcome.recovered && outcome.enrichment_allowed)
-            .filter_map(|outcome| outcome.publication.clone())
-            .collect();
-        for publication in report
-            .imported
-            .iter()
-            .filter(|outcome| outcome.recovered || !outcome.enrichment_allowed)
-            .filter_map(|outcome| outcome.publication.as_ref())
-        {
-            refresh_recovered_search(ctx, &lib, &config, publication);
-        }
-        refresh_import_search(ctx, &lib, &config, &publications);
-        let completed: Vec<_> = report
-            .imported
-            .iter()
-            .filter_map(|outcome| outcome.publication.clone())
-            .collect();
-        super::retain_publications(ctx, &lib, &completed);
-        let moved = follow_up_completed_moves(ctx, &lib, &config, &report.completed_moves);
-        let mut value = to_value(&report)?;
-        let mut enrichment = Value::Null;
-        if a.enrich {
-            let new: Vec<_> = report
-                .imported
-                .iter()
-                .filter(|o| o.enrichment_allowed)
-                .filter_map(|o| o.publication.clone())
-                .collect();
-            enrichment = super::enrich::queue_after_import(
+        if path.is_dir() {
+            let report = if mcp {
+                import_media_folder_without_moves(&env, models, path, &opts)?
+            } else {
+                import_folder(&env, models, path, &opts)?
+            };
+            return finish_folder(
                 ctx,
-                &lib,
-                &config,
-                &new,
+                &env,
+                report,
+                &participants,
+                &notes,
                 requested_confirmation.as_deref(),
-                false,
             );
         }
-        let enrichment = merge_enrichment(enrichment, moved);
-        if a.enrich || !enrichment.is_null() {
-            value["enrichment"] = enrichment;
+        if mcp {
+            import_media_without_moves(&env, models, path, &opts)
+        } else {
+            import_file_with_recoveries(&env, models, path, &opts, &mut completed)
         }
-        value["notes"] = json!(notes);
-        value["participants"] = json!(participants.len());
-        ctx.emit(value, |out| {
-            for o in &report.imported {
-                writeln!(out, "{}", outcome_line(o))?;
-            }
-            for line in report
-                .completed_moves
-                .iter()
-                .filter_map(completed_move_line)
-            {
-                writeln!(out, "{line}")?;
-            }
-            for f in &report.failed {
-                writeln!(
-                    out,
-                    "Failed {}: [{}] {}",
-                    f.path.display(),
-                    f.code,
-                    f.message
-                )?;
-            }
+    };
+    let outcome = match result {
+        Ok(o) => o,
+        Err(e) => {
+            follow_up_completed_moves(ctx, &lib, &config, &completed);
+            return Err(e);
+        }
+    };
+    if outcome.already_exists {
+        add_participants(
+            &lib,
+            std::slice::from_ref(&outcome.meeting_id),
+            &participants,
+        )?;
+    }
+    if outcome.recovered || !outcome.enrichment_allowed {
+        if let Some(publication) = &outcome.publication {
+            refresh_recovered_search(ctx, &lib, &config, publication);
+        }
+    } else {
+        refresh_import_search(ctx, &lib, &config, outcome.publication.as_slice());
+    }
+    super::retain_publications(ctx, &lib, outcome.publication.as_slice());
+    let moved = follow_up_completed_moves(ctx, &lib, &config, &completed);
+    let mut value = to_value(&outcome)?;
+    let enrichment = if !outcome.enrichment_allowed {
+        Value::Null
+    } else {
+        super::enrich::queue_after_import(
+            ctx,
+            &lib,
+            &config,
+            outcome.publication.as_slice(),
+            requested_confirmation.as_deref(),
+            false,
+        )
+    };
+    if !outcome.already_exists || !moved.is_null() {
+        value["enrichment"] = merge_enrichment(enrichment, moved);
+    }
+    value["completed_moves"] = to_value(&completed)?;
+    value["notes"] = json!(notes);
+    value["participants"] = json!(participants.len());
+    ctx.emit(value, |out| {
+        writeln!(out, "{}", outcome_line(&outcome))?;
+        for line in completed.iter().filter_map(completed_move_line) {
+            writeln!(out, "{line}")?;
+        }
+        Ok(())
+    })
+}
+
+fn finish_folder(
+    ctx: &mut Ctx<'_>,
+    env: &Env<'_>,
+    report: FolderReport,
+    participants: &[Participant],
+    notes: &[String],
+    requested_confirmation: Option<&str>,
+) -> Result<()> {
+    let (lib, config) = (env.lib, env.config);
+    let existing: Vec<MeetingId> = report
+        .imported
+        .iter()
+        .filter(|o| o.already_exists)
+        .map(|o| o.meeting_id.clone())
+        .collect();
+    add_participants(lib, &existing, participants)?;
+    let publications: Vec<_> = report
+        .imported
+        .iter()
+        .filter(|outcome| !outcome.recovered && outcome.enrichment_allowed)
+        .filter_map(|outcome| outcome.publication.clone())
+        .collect();
+    for publication in report
+        .imported
+        .iter()
+        .filter(|outcome| outcome.recovered || !outcome.enrichment_allowed)
+        .filter_map(|outcome| outcome.publication.as_ref())
+    {
+        refresh_recovered_search(ctx, lib, config, publication);
+    }
+    refresh_import_search(ctx, lib, config, &publications);
+    let completed: Vec<_> = report
+        .imported
+        .iter()
+        .filter_map(|outcome| outcome.publication.clone())
+        .collect();
+    super::retain_publications(ctx, lib, &completed);
+    let moved = follow_up_completed_moves(ctx, lib, config, &report.completed_moves);
+    let mut value = to_value(&report)?;
+    let mut enrichment = Value::Null;
+    if requested_confirmation.is_some() {
+        let new: Vec<_> = report
+            .imported
+            .iter()
+            .filter(|o| o.enrichment_allowed)
+            .filter_map(|o| o.publication.clone())
+            .collect();
+        enrichment = super::enrich::queue_after_import(
+            ctx,
+            lib,
+            config,
+            &new,
+            requested_confirmation,
+            false,
+        );
+    }
+    let enrichment = merge_enrichment(enrichment, moved);
+    if requested_confirmation.is_some() || !enrichment.is_null() {
+        value["enrichment"] = enrichment;
+    }
+    value["notes"] = json!(notes);
+    value["participants"] = json!(participants.len());
+    ctx.emit(value, |out| {
+        for o in &report.imported {
+            writeln!(out, "{}", outcome_line(o))?;
+        }
+        for line in report
+            .completed_moves
+            .iter()
+            .filter_map(completed_move_line)
+        {
+            writeln!(out, "{line}")?;
+        }
+        for f in &report.failed {
             writeln!(
                 out,
-                "{} imported, {} failed.",
-                report.imported.len(),
-                report.failed.len()
-            )
-        })
-    } else {
-        let mut completed = Vec::new();
-        let result = if mcp {
-            import_media_without_moves(&env, &mut models, path, &opts)
-        } else {
-            import_file_with_recoveries(&env, &mut models, path, &opts, &mut completed)
-        };
-        let outcome = match result {
-            Ok(o) => o,
-            Err(e) => {
-                follow_up_completed_moves(ctx, &lib, &config, &completed);
-                return Err(e);
-            }
-        };
-        if outcome.already_exists {
-            add_participants(
-                &lib,
-                std::slice::from_ref(&outcome.meeting_id),
-                &participants,
+                "Failed {}: [{}] {}",
+                f.path.display(),
+                f.code,
+                f.message
             )?;
         }
-        if outcome.recovered || !outcome.enrichment_allowed {
-            if let Some(publication) = &outcome.publication {
-                refresh_recovered_search(ctx, &lib, &config, publication);
-            }
-        } else {
-            refresh_import_search(ctx, &lib, &config, outcome.publication.as_slice());
-        }
-        super::retain_publications(ctx, &lib, outcome.publication.as_slice());
-        let moved = follow_up_completed_moves(ctx, &lib, &config, &completed);
-        let mut value = to_value(&outcome)?;
-        let enrichment = if !outcome.enrichment_allowed {
-            Value::Null
-        } else {
-            super::enrich::queue_after_import(
-                ctx,
-                &lib,
-                &config,
-                outcome.publication.as_slice(),
-                requested_confirmation.as_deref(),
-                false,
-            )
-        };
-        if !outcome.already_exists || !moved.is_null() {
-            value["enrichment"] = merge_enrichment(enrichment, moved);
-        }
-        value["completed_moves"] = to_value(&completed)?;
-        value["notes"] = json!(notes);
-        value["participants"] = json!(participants.len());
-        ctx.emit(value, |out| {
-            writeln!(out, "{}", outcome_line(&outcome))?;
-            for line in completed.iter().filter_map(completed_move_line) {
-                writeln!(out, "{line}")?;
-            }
-            Ok(())
-        })
-    }
+        writeln!(
+            out,
+            "{} imported, {} failed.",
+            report.imported.len(),
+            report.failed.len()
+        )
+    })
 }
 
 pub(super) fn calibrate_cmd(ctx: &mut Ctx<'_>, manifest_path: &Path) -> Result<()> {
@@ -792,7 +914,7 @@ mod tests {
         ]
         .map(String::from)
         .to_vec();
-        let out = participants_from_args(&lib, &Config::default(), &args).unwrap();
+        let out = participants_from_args(Some(&lib), &Config::default(), &args, None).unwrap();
         let keys: Vec<_> = out
             .iter()
             .map(|p| (p.name.as_deref(), p.email.as_deref()))

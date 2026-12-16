@@ -231,6 +231,11 @@ pub fn set_utterance_people(
 ) -> Result<Meeting> {
     let lib = tx.library().clone();
     let mut meeting = editable_meeting(tx, meeting_id, "correcting lines", EditBusy::Enrichment)?;
+    if !meeting.import_kind.is_meeting() && person_ref.is_some() {
+        return Err(Error::InvalidInput(
+            "Other audio has no speaker assignments.".into(),
+        ));
+    }
     if fingerprints.is_empty() {
         return Err(Error::InvalidInput("no transcript line given".into()));
     }

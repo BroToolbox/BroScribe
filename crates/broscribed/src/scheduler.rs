@@ -236,6 +236,8 @@ fn until(at: DateTime<FixedOffset>, t: DateTime<FixedOffset>) -> Duration {
 struct Scan {
     /// The job to run now.
     job: Option<Job>,
+    /// The chosen import needs journal settlement, independent of ASR.
+    recover_moves: bool,
     /// Runnable jobs (the chosen one included).
     waiting: usize,
     /// Jobs held back: not before a time, in retry backoff, left waiting by
@@ -275,12 +277,19 @@ fn next(s: &Shared) -> Result<Scan> {
         pending = snap.pending_work(probe, &delay);
     }
     let at = snap.at();
+    let recoveries = queue.pending_move_recoveries(&snap, probe);
+    let due_moves: HashSet<_> = recoveries.runnable.iter().collect();
     let runnable: HashSet<&JobId> = pending.runnable.iter().collect();
     let recording = s.is_recording();
     let now = Instant::now();
     lock(&s.waiting).retain(|_, until| now < *until);
     let mut scan = Scan {
-        wake_in: pending.wake_at.map(|t| until(at, t)),
+        wake_in: pending
+            .wake_at
+            .into_iter()
+            .chain(recoveries.wake_at)
+            .min()
+            .map(|t| until(at, t)),
         retry_gen,
         ..Scan::default()
     };
@@ -289,13 +298,14 @@ fn next(s: &Shared) -> Result<Scan> {
         // The queue's own rules decide what may run now (claimable, its
         // lease not held by a live process, `not_before` and the retry delay
         // passed); never a second copy of them.
-        if !runnable.contains(&j.id) {
+        let recover = due_moves.contains(&j.id);
+        if !recover && !runnable.contains(&j.id) {
             if j.not_before.is_some_and(|t| at < t) || snap.is_waiting(j) {
                 scan.deferred += 1;
             }
             continue;
         }
-        if j.attempts >= s.cfg.max_attempts {
+        if !recover && j.attempts >= s.cfg.max_attempts {
             // The daemon's limit, when below the queue's own.
             if j.state != JobState::Failed
                 && s.lib.write(|tx| {
@@ -318,8 +328,11 @@ fn next(s: &Shared) -> Result<Scan> {
             continue;
         }
         scan.waiting += 1;
-        if scan.job.is_none() {
+        // Settle interrupted moves even in a mixed queue. Continuing
+        // processing can take hours and the job may hold the only copy.
+        if scan.job.is_none() || (recover && !scan.recover_moves) {
             scan.job = Some(j.clone());
+            scan.recover_moves = recover;
         }
     }
     let running = lock(&s.jobs).running.clone();
@@ -460,7 +473,7 @@ pub(crate) async fn run(s: Arc<Shared>) {
         match result {
             Ok(Ok((scan, changed))) => {
                 if let Some(job) = scan.job
-                    && run_job(&s, job).await
+                    && run_job(&s, job, scan.recover_moves).await
                 {
                     continue;
                 }
@@ -568,7 +581,7 @@ enum WaitOutcome {
     Shutdown,
 }
 
-async fn run_job(s: &Arc<Shared>, job: Job) -> bool {
+async fn run_job(s: &Arc<Shared>, job: Job, recover_moves: bool) -> bool {
     let started = job_progress(&job, "started", Some(0.0), None);
     if !s.reserve_job(started) {
         return false;
@@ -583,10 +596,12 @@ async fn run_job(s: &Arc<Shared>, job: Job) -> bool {
     progress(s, &job, "started", Some(0.0), None, None);
     s.publish_state();
     let id = job.id.to_string();
-    let mut cmd = s
-        .cfg
-        .worker
-        .tokio_command(s.lib.root(), &[OsStr::new("run-one"), OsStr::new(&id)]);
+    let args: &[&OsStr] = if recover_moves {
+        &[OsStr::new("recover-moves")]
+    } else {
+        &[OsStr::new("run-one"), OsStr::new(&id)]
+    };
+    let mut cmd = s.cfg.worker.tokio_command(s.lib.root(), args);
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::inherit())
@@ -702,6 +717,11 @@ async fn run_job(s: &Arc<Shared>, job: Job) -> bool {
             // A planned stop is no crash: its claim is released without an
             // attempt, and no crash takeover runs.
             Exit::Stopped { pid, token } => release_stopped(&s2, &job2.id, pid, token.as_deref()),
+            // A recovery worker crash is never a transcription attempt.
+            Exit::Exited(false) if recover_moves => {
+                lock(&s2.waiting).insert(job2.id.clone(), Instant::now() + s2.cfg.retry_backoff);
+                Ok(Reconciled::Failed)
+            }
             Exit::Exited(success) => reconcile(&s2, &job2, success),
         }?;
         let failure_attempt = if ended == Reconciled::Failed {
@@ -912,11 +932,20 @@ fn ready_notification(
 }
 
 pub(crate) fn pending(shared: &Shared) -> Result<Vec<JobId>> {
-    Ok(Queue::open(shared.lib.root())?
-        .jobs()?
+    let queue = Queue::open(shared.lib.root())?;
+    let mut snap = queue.snapshot()?;
+    snap.jobs.retain(|job| shared.lib.can_run_job(job));
+    let recoveries = queue.pending_move_recoveries(&snap, shared.probe.as_ref());
+    let due_moves: HashSet<_> = recoveries.runnable.into_iter().collect();
+    Ok(snap
+        .jobs
         .into_iter()
-        .filter(|job| shared.lib.can_run_job(job))
-        .filter(|job| job.is_claimable() && job.attempts < shared.cfg.max_attempts)
+        .filter(|job| {
+            due_moves.contains(&job.id)
+                || (!job.is_prepared_import()
+                    && job.is_claimable()
+                    && job.attempts < shared.cfg.max_attempts)
+        })
         .map(|job| job.id)
         .collect())
 }
@@ -1590,7 +1619,7 @@ mod tests {
             }
         };
         tokio::time::timeout(Duration::from_secs(10), async {
-            tokio::join!(run_job(&daemon.shared, job), stop)
+            tokio::join!(run_job(&daemon.shared, job, false), stop)
         })
         .await
         .unwrap();
@@ -1729,6 +1758,81 @@ mod tests {
             lib.write(|tx| queue.set_state(tx, &id, JobState::Done, None))
                 .unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn a_prepared_move_is_scheduled_only_for_recovery_with_or_without_other_jobs() {
+        use broscribe_core::queue::{IMPORT_OTHER_AUDIO_KIND, MOVE_JOURNAL, MOVE_RECOVERY_RETRY};
+        let tmp = tempfile::tempdir().unwrap();
+        let daemon = daemon(tmp.path());
+        let s = &daemon.shared;
+        let queue = Queue::open(s.lib.root()).unwrap();
+        let earlier = s
+            .lib
+            .write(|tx| queue.enqueue(tx, "synthetic", "earlier", serde_json::json!({})))
+            .unwrap();
+        let id = s
+            .lib
+            .write(|tx| {
+                queue.enqueue(
+                    tx,
+                    IMPORT_OTHER_AUDIO_KIND,
+                    "sha",
+                    serde_json::json!({"prepared": true, "interactive": true}),
+                )
+            })
+            .unwrap();
+        let child = FakeProcessProbe::new(4242);
+        drop(queue.claim(&s.lib, &id, &child).unwrap().unwrap());
+        // A prepared Copy has no journal. It fails once and cannot cause
+        // another worker launch, even with no other jobs in the queue.
+        let scan = next(s).unwrap();
+        assert_eq!(scan.job.unwrap().id, earlier);
+        assert!(!scan.recover_moves);
+        assert_eq!(queue.get(&id).unwrap().state, JobState::Failed);
+        assert_eq!(pending(s).unwrap(), std::slice::from_ref(&earlier));
+
+        std::fs::write(queue.job_dir(&id).join(MOVE_JOURNAL), "{}").unwrap();
+
+        let scan = next(s).unwrap();
+        assert!(scan.recover_moves);
+        assert_eq!(scan.job.unwrap().id, id);
+        assert_eq!(queue.get(&id).unwrap().state, JobState::Failed);
+        let lease = queue
+            .claim_due_move_recovery(&s.lib, &id, s.probe.as_ref())
+            .unwrap()
+            .unwrap();
+        lease
+            .defer_move_recovery(&s.lib, "synthetic backoff")
+            .unwrap();
+        lease.release(&s.lib).unwrap();
+
+        let scan = next(s).unwrap();
+        assert!(!scan.recover_moves);
+        assert_eq!(scan.job.unwrap().id, earlier);
+        assert!(
+            scan.wake_in
+                .is_some_and(|delay| !delay.is_zero() && delay <= MOVE_RECOVERY_RETRY)
+        );
+        s.lib
+            .write(|tx| queue.set_state(tx, &earlier, JobState::Done, None))
+            .unwrap();
+        assert!(next(s).unwrap().job.is_none());
+        let mut job = queue.get(&id).unwrap();
+        job.not_before = None;
+        broscribe_core::fsutil::write_json_atomic(
+            &queue.job_dir(&id).join(broscribe_core::queue::JOB_JSON),
+            &job,
+        )
+        .unwrap();
+        assert_eq!(pending(s).unwrap(), std::slice::from_ref(&id));
+        let scan = next(s).unwrap();
+        assert!(scan.recover_moves);
+        assert_eq!(scan.job.unwrap().id, id);
+        std::fs::remove_file(queue.job_dir(&id).join(MOVE_JOURNAL)).unwrap();
+        let scan = next(s).unwrap();
+        assert!(scan.job.is_none() && scan.wake_in.is_none());
+        assert!(pending(s).unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -1882,7 +1986,7 @@ mod tests {
             .unwrap();
         let job = queue.get(&id).unwrap();
         let events = daemon.subscribe();
-        tokio::time::timeout(Duration::from_secs(10), run_job(&daemon.shared, job))
+        tokio::time::timeout(Duration::from_secs(10), run_job(&daemon.shared, job, false))
             .await
             .unwrap();
         let message = Some("2 of 4 meetings checked".to_owned());

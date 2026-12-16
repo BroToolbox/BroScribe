@@ -10,7 +10,9 @@ use crate::{Error, Result};
 /// Version of the SQL layout below; a mismatch requires `index rebuild`,
 /// except the versions [`is_migratable`] accepts, which [`migrate`]
 /// upgrades in place.
-pub const INDEX_SCHEMA_VERSION: u32 = 15;
+pub const INDEX_SCHEMA_VERSION: u32 = 16;
+pub(super) const IMPORT_KIND_VERSION: u32 = 16;
+pub(super) const IMPORT_KIND_BACKFILL: &str = "import_kind_backfill";
 pub(super) const MANUAL_ACTIONS_VERSION: u32 = 15;
 pub(super) const MANUAL_ACTIONS_BACKFILL: &str = "manual_actions_backfill";
 pub(super) const PRECISE_START_VERSION: u32 = 12;
@@ -51,6 +53,9 @@ pub(super) const PEOPLE_CRM_BACKFILL: &str = "people_crm_backfill";
 /// - 13 → 14 added each person's nullable `company` and `role` and records
 ///   a targeted SQLite backfill mark so a rollback-and-reupgrade re-reads
 ///   `people/*` without forcing a full FTS/window rebuild.
+/// - 14 → 15 adds manual actions and their full-text index.
+/// - 15 → 16 adds the import kind. A previous version can rebuild an
+///   index of other audio, so derive the column from the canonical files.
 pub(super) const OLDEST_MIGRATABLE: u32 = 4;
 
 /// Whether [`migrate`] upgrades layout `v` in place.
@@ -71,6 +76,7 @@ CREATE TABLE meetings(
     started_unix TEXT NOT NULL,
     duration_s REAL NOT NULL,
     source TEXT NOT NULL,
+    import_kind TEXT NOT NULL DEFAULT 'meeting',
     app TEXT,
     app_fold TEXT,
     language TEXT,
@@ -542,6 +548,24 @@ pub(super) fn migrate(conn: &Connection, from: u32) -> rusqlite::Result<()> {
             [MANUAL_ACTIONS_BACKFILL],
         )?;
     }
+    if from < IMPORT_KIND_VERSION {
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('meetings') WHERE name='import_kind')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            conn.execute(
+                "ALTER TABLE meetings ADD COLUMN import_kind TEXT NOT NULL DEFAULT 'meeting'",
+                [],
+            )?;
+        }
+        conn.execute(
+            "INSERT OR REPLACE INTO meta(key,value) SELECT ?1,'1'
+             WHERE EXISTS(SELECT 1 FROM meetings WHERE source='import')",
+            [IMPORT_KIND_BACKFILL],
+        )?;
+    }
     conn.execute(
         "UPDATE meta SET value = ?1 WHERE key = 'schema_version'",
         [INDEX_SCHEMA_VERSION.to_string()],
@@ -579,11 +603,13 @@ pub(super) struct PendingBackfill {
     pub people_crm: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub manual_actions: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub import_kind: bool,
 }
 
 impl PendingBackfill {
     pub(super) fn any(self) -> bool {
-        self.people_crm || self.manual_actions
+        self.people_crm || self.manual_actions || self.import_kind
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -608,7 +634,7 @@ pub(super) fn has_mark(conn: &Connection, key: &str) -> Result<bool> {
 /// Clears the mark of [`rebuild_required`] (inside a rebuild).
 pub(super) fn clear_rebuild_required(conn: &Connection) -> Result<()> {
     conn.execute(
-        "DELETE FROM meta WHERE key IN ('rebuild_required', 'review_rebuild_required', 'people_crm_backfill', 'manual_actions_backfill')",
+        "DELETE FROM meta WHERE key IN ('rebuild_required', 'review_rebuild_required', 'people_crm_backfill', 'manual_actions_backfill', 'import_kind_backfill')",
         [],
     )
     .map_err(db)?;

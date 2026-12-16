@@ -7,7 +7,8 @@ use std::collections::BTreeMap;
 use broscribe_core::identity::mean_normalized;
 use broscribe_core::schema::{Centroid, LanguageSpan, Meeting, Segment, Speaker, Word};
 use broscribe_core::{Error, Result, SpeakerId};
-use broscribe_models::{AsrToken, DiarSegment, ModelSet, SpeakerEmbedder};
+use broscribe_models::{Asr, AsrToken, DiarSegment, ModelSet, SpeakerEmbedder, SpeechModels, Vad};
+use serde::{Deserialize, Serialize};
 
 use crate::audio::{TARGET_RATE, slice_s};
 use crate::ranges::{self, Range};
@@ -39,7 +40,7 @@ impl Default for AnalyzeOptions {
 }
 
 /// A diarized turn with its meeting speaker ID.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Turn {
     pub start: f64,
     pub end: f64,
@@ -73,20 +74,61 @@ pub fn analyze_with_languages(
     opts: AnalyzeOptions,
     languages: &[LanguageSpan],
 ) -> Result<Analysis> {
-    let duration_s = samples.len() as f64 / f64::from(TARGET_RATE);
     let asr_regions = if opts.run_asr {
         transcribe_speech(samples, models, languages)?
     } else {
         Vec::new()
     };
-    let diar_segments = label_turns(&models.diarizer.diarize(samples)?);
+    assemble(
+        samples,
+        asr_regions,
+        label_turns(&models.diarizer.diarize(samples)?),
+        Some(models.embedder.as_ref()),
+    )
+}
+
+/// Timed text for other audio. No speaker models are needed.
+pub fn analyze_speech(
+    samples: &[f32],
+    models: &mut SpeechModels,
+    languages: &[LanguageSpan],
+) -> Result<Analysis> {
+    let regions = transcribe_regions(samples, models.vad.as_mut(), models.asr.as_ref(), languages)?;
+    assemble(samples, regions, Vec::new(), None)
+}
+
+/// A temporary meeting transcript keeps the turns for a possible later
+/// save. No voice centroids are computed until the user chooses to save.
+pub fn analyze_ephemeral(
+    samples: &[f32],
+    models: &mut ModelSet,
+    languages: &[LanguageSpan],
+) -> Result<Analysis> {
+    let regions = transcribe_speech(samples, models, languages)?;
+    assemble(
+        samples,
+        regions,
+        label_turns(&models.diarizer.diarize(samples)?),
+        None,
+    )
+}
+
+fn assemble(
+    samples: &[f32],
+    asr_regions: Vec<AsrRegion>,
+    diar_segments: Vec<Turn>,
+    embedder: Option<&dyn SpeakerEmbedder>,
+) -> Result<Analysis> {
     let segments = segments_from(asr_regions, &diar_segments);
-    let speakers = build_speakers(samples, &diar_segments, models.embedder.as_ref())?;
+    let speakers = match embedder {
+        Some(embedder) => build_speakers(samples, &diar_segments, embedder)?,
+        None => clusters(&diar_segments),
+    };
     Ok(Analysis {
         segments,
         speakers,
         diar_segments,
-        duration_s,
+        duration_s: samples.len() as f64 / f64::from(TARGET_RATE),
     })
 }
 
@@ -98,14 +140,23 @@ pub fn transcribe_speech(
     models: &mut ModelSet,
     languages: &[LanguageSpan],
 ) -> Result<Vec<AsrRegion>> {
+    transcribe_regions(samples, models.vad.as_mut(), models.asr.as_ref(), languages)
+}
+
+pub(crate) fn transcribe_regions(
+    samples: &[f32],
+    vad: &mut dyn Vad,
+    asr: &dyn Asr,
+    languages: &[LanguageSpan],
+) -> Result<Vec<AsrRegion>> {
     let mut regions = Vec::new();
-    for seg in models.vad.segments(samples)? {
+    for seg in vad.segments(samples)? {
         for (range, lang) in split_at_languages((seg.start_s, seg.end_s), languages) {
             for (start, end) in split_even(range, MAX_ASR_S) {
                 let audio = slice_s(samples, start, end);
                 let out = match lang {
-                    Some(l) => models.asr.transcribe_with(audio, Some(l))?,
-                    None => models.asr.transcribe(audio)?,
+                    Some(l) => asr.transcribe_with(audio, Some(l))?,
+                    None => asr.transcribe(audio)?,
                 };
                 let words = tokens_to_words(&out.tokens, start);
                 regions.push(((start, end), words, out.text));
@@ -639,17 +690,28 @@ pub(crate) fn build_speakers(
     turns: &[Turn],
     embedder: &dyn SpeakerEmbedder,
 ) -> Result<Vec<Speaker>> {
+    let mut speakers = clusters(turns);
+    for speaker in &mut speakers {
+        let clean = speaker.clean_speech.iter().map(|&[a, b]| (a, b)).collect();
+        let selected = ranges::longest(clean, MIN_CLEAN_S, MAX_CLEAN_TURNS);
+        speaker.centroid = centroid_of(samples, &selected, embedder)?;
+    }
+    Ok(speakers)
+}
+
+/// Recover the anonymous speakers and clean speech intervals from turns alone.
+pub(crate) fn clusters(turns: &[Turn]) -> Vec<Speaker> {
     let mut out = Vec::new();
     for id in speaker_ids(turns) {
         let mut s = Speaker::new(id, TRACK_ID);
         s.talk_s = ranges::total(&speaker_ranges(turns, id));
-        let clean = single_speaker_ranges(turns, id);
-        s.clean_speech = clean.iter().map(|&(start, end)| [start, end]).collect();
-        let selected = ranges::longest(clean, MIN_CLEAN_S, MAX_CLEAN_TURNS);
-        s.centroid = centroid_of(samples, &selected, embedder)?;
+        s.clean_speech = single_speaker_ranges(turns, id)
+            .into_iter()
+            .map(|(start, end)| [start, end])
+            .collect();
         out.push(s);
     }
-    Ok(out)
+    out
 }
 
 /// A stored meeting's turns, one per run of consecutive segments of the same
@@ -1005,6 +1067,50 @@ mod tests {
         let b = analyze(&audio, &mut models, AnalyzeOptions { run_asr: false }).unwrap();
         assert!(b.segments.is_empty());
         assert_eq!(b.speakers, a.speakers);
+    }
+
+    #[test]
+    fn temporary_meeting_keeps_clean_turns_and_other_audio_keeps_only_timed_text() {
+        struct NoVoice;
+        impl SpeakerEmbedder for NoVoice {
+            fn model_id(&self) -> &str {
+                panic!("temporary transcription must not use the voice model")
+            }
+            fn dim(&self) -> usize {
+                unreachable!()
+            }
+            fn embed(&self, _: &[f32]) -> Result<Option<Vec<f32>>> {
+                unreachable!()
+            }
+        }
+        let samples = crate::testutil::conversation(&[(Some(0), 3.0), (Some(1), 3.0)]);
+        let languages = [LanguageSpan {
+            lang: "fr".into(),
+            from_s: 3.0,
+            to_s: 6.0,
+        }];
+        let mut models = crate::testutil::models();
+        models.embedder = Box::new(NoVoice);
+        let meeting = analyze_ephemeral(&samples, &mut models, &languages).unwrap();
+        assert_eq!(
+            meeting.diar_segments,
+            [turn(0.0, 3.0, 1), turn(3.0, 6.0, 2)]
+        );
+        assert_eq!(meeting.speakers.len(), 2);
+        assert!(meeting.speakers.iter().all(|s| s.centroid.is_none()));
+        assert_eq!(meeting.speakers[1].clean_speech, [[3.0, 6.0]]);
+
+        let mut speech = FakeModelProvider::default()
+            .load_speech(&Profile::default())
+            .unwrap();
+        let audio = analyze_speech(&samples, &mut speech, &languages).unwrap();
+        assert!(audio.speakers.is_empty() && audio.diar_segments.is_empty());
+        assert_eq!(audio.segments.len(), 2);
+        assert_eq!(audio.segments[1].words[0].start, 3.0);
+        for (mut labeled, plain) in meeting.segments.into_iter().zip(audio.segments) {
+            assert!(labeled.speaker.take().is_some());
+            assert_eq!(plain, labeled);
+        }
     }
 
     #[test]

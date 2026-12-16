@@ -619,16 +619,19 @@ pub(super) struct ReprocessInput {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ImportInput {
-    /// File or folder (supply exactly one of `path` or `manifest`).
+    /// File or folder, instead of manifest.
     pub(super) path: Option<PathBuf>,
-    /// Inline BroScribe import manifest JSON object.
+    /// Inline meeting manifest.
     pub(super) manifest: Option<serde_json::Map<String, Value>>,
+    pub(super) kind: Option<ImportKindArg>,
+    /// false selects other_audio.
+    pub(super) diarize: Option<bool>,
     pub(super) title: Option<String>,
     /// Local date/time or RFC 3339.
     pub(super) date: Option<String>,
     #[serde(default)]
     pub(super) participants: Vec<String>,
-    /// `copy` or `reference` (omitted uses config unless Move).
+    /// Defaults to config unless Move.
     pub(super) handling: Option<McpHandling>,
     /// BCP 47 tag.
     pub(super) language: Option<String>,
@@ -649,6 +652,13 @@ impl ImportInput {
                 "choose language or auto_language".into(),
             ));
         }
+        if matches!(
+            (self.kind, self.diarize),
+            (Some(ImportKindArg::OtherAudio), Some(true))
+                | (Some(ImportKindArg::Meeting), Some(false))
+        ) {
+            return Err(Error::InvalidInput("kind and diarize disagree".into()));
+        }
         if self.manifest.is_some()
             && (self.language.is_some()
                 || self.auto_language
@@ -661,6 +671,11 @@ impl ImportInput {
             ));
         }
         Ok(ImportArgs {
+            action: None,
+            kind: self.kind,
+            no_diarize: self.diarize == Some(false),
+            transcribe_only: false,
+            out: None,
             dry_run,
             path: self.path,
             manifest: None,

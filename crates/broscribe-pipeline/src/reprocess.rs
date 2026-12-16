@@ -24,6 +24,8 @@
 //!   translations).
 //! - `asr_only` keeps the stored speakers and replaces the text only: words
 //!   go to the stored speaker turns; references stay.
+//! - Other audio always runs VAD and ASR alone, without speaker attribution
+//!   or automatic enrichment.
 //! - Line corrections (`utterance_people`) move to the new segment on the
 //!   same track with the same text that overlaps at least half of either
 //!   span; the others are dropped with a review note. `asr_only` usually
@@ -53,20 +55,31 @@ use broscribe_core::ops::{self, attribution_revision, reapply_utterance_people};
 use broscribe_core::publication::TranscriptRevision;
 use broscribe_core::queue::{JobId, JobState, LeaseHandle, Queue, REPROCESS_KIND};
 use broscribe_core::schema::{
-    Assignment, GroupOrigin, LanguageSpan, Meeting, ProcessingStatus, ReviewSource, Segment,
-    SpeakerGroup,
+    Assignment, GroupOrigin, ImportKind, LanguageSpan, Meeting, ModelsUsed, ProcessingStatus,
+    ReviewSource, Segment, SpeakerGroup,
 };
 use broscribe_core::{Error, Library, MeetingId, PersonId, Result, SpeakerId, WriteTx};
-use broscribe_models::{ModelProvider, ModelSet};
+#[cfg(test)]
+use broscribe_models::ModelSet;
+use broscribe_models::{Asr, ModelProvider, Vad};
 use serde::{Deserialize, Serialize};
 
 use crate::Env;
-use crate::analyze::{AsrRegion, Turn, segment_runs, segments_with_overlap, transcribe_speech};
+use crate::analyze::{AsrRegion, Turn, segment_runs, segments_with_overlap, transcribe_regions};
 use crate::audio::{TrackSource, meeting_tracks};
 use crate::enrich::remap_speakers;
 use crate::finish::finish_meeting;
+use crate::import::ImportModels;
 use crate::record::{ME_EVIDENCE_PASSES, me_evidence_changed};
 use crate::{multitrack, ranges};
+
+pub(crate) fn speech_models_used(profile: &Profile) -> ModelsUsed {
+    ModelsUsed {
+        vad: Some(profile.vad.clone()),
+        asr: Some(profile.asr.clone()),
+        ..ModelsUsed::default()
+    }
+}
 
 /// The speech model IDs selected for a reprocessing job.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -317,7 +330,6 @@ fn run_input(
     } else {
         config.profile = profile_named(&config.profile, input.profile.as_deref())?;
     }
-    let mut loaded = models.load(&config.profile)?;
     let env = Env {
         lib: env.lib,
         config: &config,
@@ -326,17 +338,25 @@ fn run_input(
         progress: env.progress,
         execution: env.execution,
     };
-    reprocess_published(
-        &env,
-        &mut loaded,
-        &input.meeting_id,
-        ReprocessOptions {
-            asr_only: input.asr_only,
-        },
-        lease,
-        input.search_confirmation.as_deref().unwrap_or_default(),
-        cancelled,
-    )
+    let run = |loaded| {
+        reprocess_published(
+            &env,
+            loaded,
+            &input.meeting_id,
+            ReprocessOptions {
+                asr_only: input.asr_only,
+            },
+            lease,
+            input.search_confirmation.as_deref().unwrap_or_default(),
+            cancelled,
+        )
+    };
+    match meeting.import_kind {
+        ImportKind::Meeting => run(ImportModels::Meeting(&mut models.load(&config.profile)?)),
+        ImportKind::OtherAudio => run(ImportModels::Speech(
+            &mut models.load_speech(&config.profile)?,
+        )),
+    }
 }
 
 /// Shortest overlap that links an old speaker to a new one.
@@ -402,8 +422,11 @@ pub fn profile_named(active: &Profile, name: Option<&str>) -> Result<Profile> {
 
 /// Recognition hints for a meeting: its attendees, known people (names and
 /// aliases), the configured terms and the meeting's own, in that priority,
-/// without duplicates.
+/// without duplicates. Other audio gets only the configured and local terms.
 pub fn hotwords(lib: &Library, env_terms: &[String], meeting: &Meeting) -> Result<Vec<String>> {
+    if meeting.import_kind == ImportKind::OtherAudio {
+        return collect_hotwords(std::iter::empty(), None, env_terms, &meeting.hotwords);
+    }
     let attendees = meeting
         .participants
         .iter()
@@ -508,7 +531,8 @@ pub(crate) fn capture_setup(
 /// the commit assigns them to the latest stored turns of that track.
 fn transcribe_tracks(
     env: &Env<'_>,
-    models: &mut ModelSet,
+    vad: &mut dyn Vad,
+    asr: &dyn Asr,
     meeting: &Meeting,
     sources: &[TrackSource],
 ) -> Result<Vec<(String, Vec<AsrRegion>)>> {
@@ -524,7 +548,7 @@ fn transcribe_tracks(
                 to_s: l.to_s - source.offset_s,
             })
             .collect();
-        let mut regions = transcribe_speech(&samples, models, &languages)?;
+        let mut regions = transcribe_regions(&samples, vad, asr, &languages)?;
         for (range, words, _) in &mut regions {
             range.0 = (range.0 + source.offset_s).max(0.0);
             range.1 += source.offset_s;
@@ -567,7 +591,7 @@ pub(crate) fn reprocess(
         REPROCESS_KIND,
         &what,
         &AtomicBool::new(false),
-        |lease| reprocess_published(env, models, meeting_id, opts, lease, "", None),
+        |lease| reprocess_published(env, models.into(), meeting_id, opts, lease, "", None),
     )?
     .ok_or_else(|| Error::LibraryBusy(format!("{meeting_id} (a worker took its reprocessing)")))
 }
@@ -576,7 +600,7 @@ pub(crate) fn reprocess(
 /// written once `cancelled` is set.
 fn reprocess_published(
     env: &Env<'_>,
-    models: &mut ModelSet,
+    mut models: ImportModels<'_>,
     meeting_id: &MeetingId,
     opts: ReprocessOptions,
     lease: &LeaseHandle,
@@ -611,29 +635,44 @@ fn reprocess_published(
         return Ok(out);
     }
     let sources = meeting_tracks(&meeting);
-    if models.asr.accepts_hotwords() {
+    let kind_changed = || Error::InvalidInput("Import kind changed during reprocessing".into());
+    let read_current = |tx: &WriteTx<'_>| {
+        let current = tx.library().load_meeting(meeting_id)?;
+        if current.import_kind != meeting.import_kind {
+            return Err(kind_changed());
+        }
+        Ok(current)
+    };
+    let (vad, asr, speaker_model) = match (&mut models, meeting.import_kind) {
+        (ImportModels::Meeting(set), ImportKind::Meeting) => {
+            (&mut set.vad, &mut set.asr, Some(set.embedder.model_id()))
+        }
+        (ImportModels::Speech(set), ImportKind::OtherAudio) => (&mut set.vad, &mut set.asr, None),
+        _ => return Err(kind_changed()),
+    };
+    if asr.accepts_hotwords() {
         let terms = hotwords(env.lib, &env.config.hotwords, &meeting)?;
-        models.asr.set_hotwords(&terms)?;
+        asr.set_hotwords(&terms)?;
     }
     env.say(format_args!(
         "{meeting_id}: analyzing stored recording tracks"
     ));
-    let model = models.embedder.model_id().to_owned();
-    let thresholds = env.thresholds(&model);
-    let models_used = crate::import::models_used(env, &model, true);
-
-    if opts.asr_only {
-        let regions = transcribe_tracks(env, models, &meeting, &sources)?;
+    if opts.asr_only || speaker_model.is_none() {
+        let regions = transcribe_tracks(env, vad.as_mut(), asr.as_ref(), &meeting, &sources)?;
         let finished = lease.commit(env.lib, JobState::Done, |tx, _| {
             tx.bind_learning_search(search_confirmation);
             if let Some(e) = interrupted() {
                 return Err(e);
             }
-            let mut cur = tx.library().load_meeting(meeting_id)?;
+            let mut cur = read_current(tx)?;
             let published = cur.clone();
             let before = meeting_window_revision(&cur);
             // Words go to the speaker turns stored now (re-read under the lock).
-            let turns = segment_runs(&cur);
+            let turns = if speaker_model.is_some() {
+                segment_runs(&cur)
+            } else {
+                Vec::new()
+            };
             let mut segments: Vec<Segment> = Vec::new();
             for (track, regions) in regions {
                 let track_turns: Vec<_> = turns
@@ -641,12 +680,15 @@ fn reprocess_published(
                     .copied()
                     .filter(|t| cur.speaker(t.speaker).is_some_and(|s| s.track == track))
                     .collect();
-                let saved_overlap: Vec<_> = cur
-                    .segments
-                    .iter()
-                    .filter(|s| s.track == track)
-                    .flat_map(|s| s.speech_overlap.iter().map(|&[a, b]| (a, b)))
-                    .collect();
+                let saved_overlap: Vec<_> = if speaker_model.is_some() {
+                    cur.segments
+                        .iter()
+                        .filter(|s| s.track == track)
+                        .flat_map(|s| s.speech_overlap.iter().map(|&[a, b]| (a, b)))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 let mut transcribed = segments_with_overlap(regions, &track_turns, &saved_overlap);
                 for segment in &mut transcribed {
                     segment.track = track.clone();
@@ -659,23 +701,32 @@ fn reprocess_published(
                     .map_err(|_| Error::InvalidInput("too many transcript segments".into()))?;
             }
             cur.segments = segments;
-            cur.models.vad = models_used.vad.clone();
-            cur.models.asr = models_used.asr.clone();
-            let dropped = reapply_utterance_people(&mut cur);
-            let _ = ops::withdraw_line_samples(tx, &published.utterance_people, &cur, None)?;
-            cur.add_review_notes(ReviewSource::Reprocess, dropped.iter().cloned());
-            crate::live_identity::recheck_meeting(tx.library(), &mut cur)?;
-            ops::guard_automatic_names(&mut cur);
-            ops::reconcile_live_speakers(tx.library(), &mut cur, &env.config.live)?;
-            ops::sync_weak_samples(
-                tx,
-                &cur,
-                &crate::caption_replay::speaker_changes(
+            let used = speech_models_used(&env.config.profile);
+            let dropped = if let Some(model) = speaker_model {
+                cur.models.vad = used.vad;
+                cur.models.asr = used.asr;
+                let dropped = reapply_utterance_people(&mut cur);
+                let _ = ops::withdraw_line_samples(tx, &published.utterance_people, &cur, None)?;
+                cur.add_review_notes(ReviewSource::Reprocess, dropped.iter().cloned());
+                crate::live_identity::recheck_meeting(tx.library(), &mut cur)?;
+                ops::guard_automatic_names(&mut cur);
+                ops::reconcile_live_speakers(tx.library(), &mut cur, &env.config.live)?;
+                ops::sync_weak_samples(
+                    tx,
                     &cur,
-                    crate::caption_replay::speaker_states(&published),
-                ),
-            )?;
-            ops::sync_live_promotions(tx, Some(&published), &cur, &model)?;
+                    &crate::caption_replay::speaker_changes(
+                        &cur,
+                        crate::caption_replay::speaker_states(&published),
+                    ),
+                )?;
+                ops::sync_live_promotions(tx, Some(&published), &cur, model)?;
+                dropped
+            } else {
+                cur.models = used;
+                cur.processing.status = ProcessingStatus::Done;
+                cur.processing.error = None;
+                Vec::new()
+            };
             cur.translations.clear();
             let after = meeting_window_revision(&cur);
             let (changed, stale) = mark_stale(&mut cur, &before, &after);
@@ -693,7 +744,7 @@ fn reprocess_published(
                 stale,
                 dropped,
                 revision,
-                stale || cur.enrichment.is_none(),
+                cur.import_kind.is_meeting() && (stale || cur.enrichment.is_none()),
             ))
         })?;
         let (segments, changed, stale, dropped, revision, needs_enrichment) = finished;
@@ -711,6 +762,12 @@ fn reprocess_published(
         return Ok(out);
     }
 
+    let ImportModels::Meeting(models) = models else {
+        unreachable!("other audio was transcribed above")
+    };
+    let model = models.embedder.model_id().to_owned();
+    let thresholds = env.thresholds(&model);
+    let models_used = crate::import::models_used(env, &model, true);
     let dir = env.lib.meeting_dir(meeting_id)?;
     let inputs: Vec<_> = sources
         .iter()
@@ -803,7 +860,7 @@ fn reprocess_published(
                 me_changed = true;
                 return Err(me_evidence_changed("reprocessing"));
             }
-            let old = tx.library().load_meeting(meeting_id)?;
+            let old = read_current(tx)?;
             let before = meeting_window_revision(&old);
             let plan = plan_publication(
                 &old,
@@ -942,7 +999,7 @@ fn reprocess_published(
                 changed,
                 stale,
                 revision,
-                stale || done.enrichment.is_none(),
+                done.import_kind.is_meeting() && (stale || done.enrichment.is_none()),
                 kept_captions,
             ))
         });
@@ -2200,6 +2257,88 @@ mod tests {
     }
 
     #[test]
+    fn other_audio_reprocesses_with_only_speech_models_and_never_requests_enrichment() {
+        use broscribe_models::fakes::{FakeAsr, FakeModelProvider};
+
+        struct SpeechOnly;
+        impl ModelProvider for SpeechOnly {
+            fn load(&self, _: &Profile) -> Result<ModelSet> {
+                panic!("other audio must not load a diarizer")
+            }
+            fn load_vad(&self, id: &str) -> Result<Box<dyn Vad + Send>> {
+                FakeModelProvider::default().load_vad(id)
+            }
+            fn load_asr(&self, _: &str) -> Result<Box<dyn Asr + Send>> {
+                Ok(Box::new(FakeAsr::new(&["reprocessed"])))
+            }
+            fn load_embedder(
+                &self,
+                _: &str,
+            ) -> Result<Box<dyn broscribe_models::SpeakerEmbedder + Send>> {
+                panic!("other audio must not load a speaker model")
+            }
+        }
+
+        let fx = Fixture::new();
+        let wav = fx.wav("speech.wav", &[(Some(0), 3.0)]);
+        // Any attempt at matching the voice library would fail on this profile.
+        let person = Person::new(fx.lib.new_person_id(), "Mira Invented");
+        fx.lib.write(|tx| tx.save_person(&person)).unwrap();
+        let voices = fx
+            .lib
+            .person_dir(&person.id)
+            .join(broscribe_core::paths::VOICEPRINTS_JSON);
+        std::fs::write(&voices, b"{broken").unwrap();
+        let mut speech = FakeModelProvider::default()
+            .load_speech(&fx.config.profile)
+            .unwrap();
+        let id = import_file(
+            &fx.env(),
+            &mut speech,
+            &wav,
+            &ImportOptions {
+                kind: ImportKind::OtherAudio,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .meeting_id;
+        // A retry can finish an earlier failed transcription without loading voices.
+        fx.lib
+            .write(|tx| {
+                let mut failed = tx.library().load_meeting(&id)?;
+                failed.processing.status = ProcessingStatus::Failed;
+                failed.processing.error = Some("synthetic decode failure".into());
+                tx.save_meeting(&failed)
+            })
+            .unwrap();
+        for asr_only in [false, true] {
+            let InteractiveReprocess::Ran(out) = run_reprocess_interactive(
+                &fx.env(),
+                &id,
+                None,
+                asr_only,
+                &SpeechOnly,
+                &AtomicBool::new(false),
+                None,
+            )
+            .unwrap() else {
+                panic!("expected an interactive run")
+            };
+            assert!(out.publication.is_some() && !out.needs_enrichment);
+            let saved = fx.lib.load_meeting(&id).unwrap();
+            assert_eq!(saved.import_kind, ImportKind::OtherAudio);
+            assert_eq!(saved.processing.status, ProcessingStatus::Done);
+            assert!(saved.processing.error.is_none());
+            assert_eq!(saved.models, speech_models_used(&fx.config.profile));
+            assert!(saved.speakers.is_empty());
+            assert_eq!(saved.segments[0].text, "reprocessed");
+            assert!(saved.segments[0].speaker.is_none());
+        }
+        assert_eq!(std::fs::read(&voices).unwrap(), b"{broken");
+    }
+
+    #[test]
     fn queued_reprocess_skips_deleted_audio_before_loading_models() {
         struct MissingModels;
         impl ModelProvider for MissingModels {
@@ -2958,7 +3097,7 @@ mod tests {
         for asr_only in [false, true] {
             let err = reprocess_published(
                 &fx.env(),
-                &mut models(),
+                (&mut models()).into(),
                 &id,
                 ReprocessOptions { asr_only },
                 &holder,

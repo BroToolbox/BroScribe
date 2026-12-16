@@ -30,7 +30,7 @@ use broscribe_core::config::{Config, validate_model_name};
 use broscribe_core::confirmation::{self, Preview};
 use broscribe_core::index::Index;
 use broscribe_core::publication::TranscriptRevision;
-use broscribe_core::schema::Meeting;
+use broscribe_core::schema::{ImportKind, Meeting};
 use broscribe_core::templates;
 use broscribe_core::{Error, Library, MeetingId, Result, ops};
 use broscribe_models::llm::ProviderRegistry;
@@ -122,7 +122,10 @@ fn meetings_to_enrich(lib: &Library, missing_only: bool) -> Result<Vec<Transcrip
         // preview must not use Index::open_readonly, which can migrate.
         for dir in lib.list_meeting_dirs()? {
             let meeting = lib.load_meeting_at(&dir)?;
-            if meeting.enrichment.is_none() && has_input(&meeting) {
+            if meeting.import_kind == ImportKind::Meeting
+                && meeting.enrichment.is_none()
+                && has_input(&meeting)
+            {
                 revisions.push(TranscriptRevision::capture(&meeting)?);
             }
         }
@@ -131,7 +134,8 @@ fn meetings_to_enrich(lib: &Library, missing_only: bool) -> Result<Vec<Transcrip
     } else {
         for id in Index::open_readonly(lib.root())?.meeting_ids()? {
             let meeting = lib.load_meeting(&id)?;
-            if (meeting.enrichment.is_none() || ops::enrichment_is_stale(&meeting))
+            if meeting.import_kind == ImportKind::Meeting
+                && (meeting.enrichment.is_none() || ops::enrichment_is_stale(&meeting))
                 && has_input(&meeting)
             {
                 revisions.push(TranscriptRevision::capture(&meeting)?);
@@ -151,7 +155,8 @@ pub(super) fn unenriched_manifest_meetings(
     let mut meetings = Vec::new();
     for dir in lib.list_meeting_dirs()? {
         let m = lib.load_meeting_at(&dir)?;
-        if m.processing.status == broscribe_core::schema::ProcessingStatus::Done
+        if m.import_kind == ImportKind::Meeting
+            && m.processing.status == broscribe_core::schema::ProcessingStatus::Done
             && (m.enrichment.is_none() || ops::enrichment_is_stale(&m))
             && has_input(&m)
         {
@@ -877,13 +882,18 @@ pub(super) fn queue_after_import(
         .write(|tx| {
             for revision in revisions {
                 let result = (|| {
-                    if missing_or_stale {
-                        let current = revision.require_current(tx)?;
-                        if !has_input(&current)
-                            || (current.enrichment.is_some() && !ops::enrichment_is_stale(&current))
-                        {
-                            return Ok(None);
-                        }
+                    // A manifest or duplicate may resolve to an earlier speech-only
+                    // import. Only an explicit single-meeting request can enrich it.
+                    let current = revision.require_current(tx)?;
+                    if current.import_kind == ImportKind::OtherAudio {
+                        return Ok(None);
+                    }
+                    if missing_or_stale
+                        && (!has_input(&current)
+                            || (current.enrichment.is_some()
+                                && !ops::enrichment_is_stale(&current)))
+                    {
+                        return Ok(None);
                     }
                     if requested_confirmation.is_some() {
                         enqueue_requested_enrich(tx, revision, Some(confirmation)).map(Some)

@@ -18,7 +18,9 @@ use broscribe_core::activity::{
     ActivityVerb,
 };
 use broscribe_core::import_files::{MANIFEST_FORMAT, is_media};
-use broscribe_core::schema::Handling;
+use broscribe_core::schema::{Handling, ImportKind};
+
+mod transcript;
 use broscribe_platform::ui::{ImportFileDrop, ImportPathPicker, ImportPathRequest};
 use chrono::{DateTime, FixedOffset, Local, NaiveDate, NaiveDateTime};
 use gpui::component::Sizable as _;
@@ -35,6 +37,7 @@ use gpui::{
     Render, Role, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Task,
     Window, div, px,
 };
+pub use transcript::TemporaryTranscript;
 
 use crate::jobs::activity::ActivityProvider;
 use crate::jobs::{ChildKind, CliError, unsendable_path};
@@ -220,11 +223,19 @@ impl ImportRequest {
             args.extend(["--handling".into(), handling_arg(self.handling).into()]);
             return args;
         }
-        let mut args: Vec<OsString> = vec![
-            "import".into(),
-            "--handling".into(),
-            handling_arg(self.handling).into(),
-        ];
+        self.media_args(ImportKind::Meeting, false)
+    }
+
+    fn media_args(&self, kind: ImportKind, temporary: bool) -> Vec<OsString> {
+        let mut args: Vec<OsString> = vec!["import".into()];
+        if temporary {
+            args.push("--transcribe-only".into());
+        } else {
+            args.extend(["--handling".into(), handling_arg(self.handling).into()]);
+        }
+        if kind == ImportKind::OtherAudio {
+            args.extend(["--kind".into(), "other-audio".into()]);
+        }
         if let Some(lang) = &self.language {
             args.extend(["--lang".into(), lang.into()]);
         } else {

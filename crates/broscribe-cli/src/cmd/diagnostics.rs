@@ -484,6 +484,8 @@ pub(crate) struct IndexCounts {
     pub backfill_pending: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub manual_actions: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub import_kind_backfill: bool,
 }
 
 fn index(lib: &Library) -> Result<IndexCounts> {
@@ -495,6 +497,7 @@ fn index(lib: &Library) -> Result<IndexCounts> {
         pending_people: health.people.len(),
         backfill_pending: health.needs_profile_backfill(),
         manual_actions: health.needs_manual_actions(),
+        import_kind_backfill: health.needs_import_kind_backfill(),
     })
 }
 
@@ -1511,11 +1514,19 @@ fn human(out: &mut dyn Write, r: &DiagnosticsReport) -> std::io::Result<()> {
             }
             match &lib.index {
                 Part::Available(i) => {
-                    let backfill = match (i.manual_actions, i.backfill_pending) {
-                        (true, true) => " (manual actions need indexing, profile backfill pending)",
-                        (true, false) => " (manual actions need indexing)",
-                        (false, true) => " (profile backfill pending)",
-                        (false, false) => "",
+                    let pending = [
+                        i.manual_actions.then_some("manual actions need indexing"),
+                        i.backfill_pending.then_some("profile backfill pending"),
+                        i.import_kind_backfill
+                            .then_some("import kind backfill pending"),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>();
+                    let backfill = if pending.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({})", pending.join(", "))
                     };
                     writeln!(
                         out,

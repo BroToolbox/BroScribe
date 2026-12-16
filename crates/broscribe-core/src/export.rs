@@ -510,12 +510,17 @@ pub fn transcript_lines(
     crate::render::transcript_turns(meeting, &attribution, people)
         .into_iter()
         .map(|t| {
-            let name = t.display_name(style);
-            if timestamps {
-                format!("[{}] {name}: {}", format_hms(t.start), t.text)
+            let mut line = if timestamps {
+                format!("[{}] ", format_hms(t.start))
             } else {
-                format!("{name}: {}", t.text)
+                String::new()
+            };
+            if meeting.import_kind.is_meeting() {
+                line.push_str(&t.display_name(style));
+                line.push_str(": ");
             }
+            line.push_str(&t.text);
+            line
         })
         .collect()
 }
@@ -751,7 +756,7 @@ fn json_value(
                 .into_iter()
                 .map(|t| {
                     let mut v = json!({
-                        "speaker": t.name,
+                        "speaker": meeting.import_kind.is_meeting().then_some(t.name),
                         "person_id": t.person_id,
                         "text": t.text,
                     });

@@ -38,7 +38,9 @@ fn deps(data_dir: &Path) -> Deps {
             std::sync::Arc::new(broscribe_updates::FakeTransport::default()),
         ),
         models: Box::new(FakeModelProvider::default()),
-        decoder: DecoderChain::default(),
+        decoder: DecoderChain::new(vec![Box::new(
+            broscribe_platform::symphonia_decoder::SymphoniaDecoder::new(),
+        )]),
         process: Box::new(FakeProcessProbe::new(1)),
         mic: Box::new(broscribe_platform::fakes::FakeMicCapture::new(16_000)),
         secrets: std::sync::Arc::new(broscribe_platform::fakes::FakeSecretStore::default()),
@@ -3267,6 +3269,57 @@ license_verified = false
             "{use_model:?}"
         );
         assert_eq!(Config::load(&data).unwrap().profile, before);
+        client.cancel().await.unwrap();
+    });
+}
+
+#[test]
+fn mcp_preview_and_import_agree_on_other_audio_and_refuse_conflicts() {
+    with_parity_client(|client, root, _| async move {
+        let source = root.join("other.wav");
+        std::fs::write(&source, super::cli::conversation_wav_bytes()).unwrap();
+        let manifest = json!({
+            "format":"broscribe-import-manifest","version":1,"meetings":[{"audio_path":source}],
+        });
+        for tool in ["preview_import", "import_recording"] {
+            for input in [
+                json!({"manifest":manifest,"kind":"other_audio"}),
+                json!({"manifest":manifest,"diarize":false}),
+                json!({"path":source,"kind":"other_audio","diarize":true}),
+                json!({"path":source,"kind":"meeting","diarize":false}),
+                json!({"path":source,"transcribe_only":true}),
+            ] {
+                let result = call(&client, tool, input).await;
+                assert_eq!(result.is_error, Some(true), "{tool}: {result:?}");
+            }
+        }
+        let preview = ok(
+            &client,
+            "preview_import",
+            json!({"path":source,"diarize":false}),
+        )
+        .await;
+        assert_eq!(preview["kind"], "file");
+        assert_eq!(preview["import_kind"], "other_audio");
+        assert_eq!(preview["diarize"], false);
+        let result = ok(
+            &client,
+            "import_recording",
+            json!({"path":source,"kind":"other_audio"}),
+        )
+        .await;
+        assert_eq!(result["import_kind"], preview["import_kind"]);
+        assert_eq!(result["already_exists"], false);
+        assert_eq!(result["speakers"], 0);
+        assert!(result["segments"].as_u64().unwrap() > 0);
+        let meeting = ok(
+            &client,
+            "get_meeting",
+            json!({"meeting_id": result["meeting_id"]}),
+        )
+        .await;
+        assert_eq!(meeting["import_kind"], "other_audio");
+        assert!(meeting["models"]["speaker_embedding"].is_null());
         client.cancel().await.unwrap();
     });
 }
