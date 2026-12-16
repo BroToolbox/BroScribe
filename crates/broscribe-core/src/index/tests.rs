@@ -2548,6 +2548,15 @@ fn import_kind_backfills_legacy_rows_from_files_and_fences_drift() {
     let path = lib.meeting_dir(&m.id).unwrap().join(paths::MEETING_JSON);
     let bytes = std::fs::read(&path).unwrap();
     std::fs::write(&path, b"broken").unwrap();
+    // A damaged import must not take down the Actions list on an old
+    // index. Its kind falls back to the same default as the migration.
+    assert_eq!(
+        Index::open_unmigrated(lib.root())
+            .unwrap()
+            .count_meetings_without_summary()
+            .unwrap(),
+        expected + 1
+    );
     let current = Index::repair_scope(&lib).unwrap();
     assert_eq!(
         preview.check(&current).unwrap_err().code(),

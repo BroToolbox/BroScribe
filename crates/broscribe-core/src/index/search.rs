@@ -1051,7 +1051,9 @@ impl Index {
             || super::schema::has_mark(&self.conn, super::schema::IMPORT_KIND_BACKFILL)?
         {
             let lib = crate::Library::open_existing(&self.lib_root)?;
-            let lookup = lib.meeting_lookup()?;
+            // Use the migration default for inaccessible imports. An
+            // unrelated damaged file must not hide the rest of Actions.
+            let lookup = lib.meeting_lookup_tolerant().ok();
             let mut query = self
                 .conn
                 .prepare(&format!(
@@ -1061,12 +1063,13 @@ impl Index {
             let mut rows = query.query([]).map_err(db)?;
             let mut count = 0;
             while let Some(row) = rows.next().map_err(db)? {
-                if row.get::<_, String>(1).map_err(db)? != "import"
-                    || lookup
-                        .load(&MeetingId::parse(&row.get::<_, String>(0).map_err(db)?)?)?
-                        .import_kind
-                        .is_meeting()
-                {
+                if row.get::<_, String>(1).map_err(db)? != "import" {
+                    count += 1;
+                    continue;
+                }
+                let id = MeetingId::parse(&row.get::<_, String>(0).map_err(db)?)?;
+                let imported = lookup.as_ref().and_then(|lookup| lookup.load(&id).ok());
+                if imported.is_none_or(|m| m.import_kind.is_meeting()) {
                     count += 1;
                 }
             }

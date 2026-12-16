@@ -300,7 +300,11 @@ fn next(s: &Shared) -> Result<Scan> {
         // passed); never a second copy of them.
         let recover = due_moves.contains(&j.id);
         if !recover && !runnable.contains(&j.id) {
-            if j.not_before.is_some_and(|t| at < t) || snap.is_waiting(j) {
+            if snap.is_waiting(j)
+                || (j.not_before.is_some_and(|t| at < t)
+                    && ((!j.is_prepared_import() && j.claimable_state())
+                        || queue.has_pending_move_recovery(j)))
+            {
                 scan.deferred += 1;
             }
             continue;
@@ -842,6 +846,15 @@ fn reconcile(s: &Shared, old: &Job, success: bool) -> Result<Reconciled> {
         return Ok(Reconciled::Waiting);
     }
     if success {
+        // A clean recovery can put the source back. The worker succeeded
+        // but the import failed, with nothing left for a worker to retry.
+        if current.state == JobState::Failed
+            && !current.claimable_state()
+            && !queue.has_pending_move_recovery(&current)
+        {
+            lock(&s.waiting).remove(&old.id);
+            return Ok(Reconciled::Failed);
+        }
         // A worker that exits cleanly without completing the job left it
         // waiting on purpose: no attempt is spent, and it is offered again
         // after a delay instead of right away.
@@ -1830,7 +1843,17 @@ mod tests {
         assert!(scan.recover_moves);
         assert_eq!(scan.job.unwrap().id, id);
         std::fs::remove_file(queue.job_dir(&id).join(MOVE_JOURNAL)).unwrap();
+        // An older rollback may have left a future deadline despite
+        // removing the journal. Nothing is waiting, even before it elapses.
+        job.not_before = Some(schema::now() + chrono::TimeDelta::minutes(15));
+        broscribe_core::fsutil::write_json_atomic(
+            &queue.job_dir(&id).join(broscribe_core::queue::JOB_JSON),
+            &job,
+        )
+        .unwrap();
+        assert_eq!(reconcile(s, &job, true).unwrap(), Reconciled::Failed);
         let scan = next(s).unwrap();
+        assert_eq!(scan.deferred, 0);
         assert!(scan.job.is_none() && scan.wake_in.is_none());
         assert!(pending(s).unwrap().is_empty());
     }

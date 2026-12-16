@@ -376,7 +376,7 @@ fn chronological_line_runs(meeting: &Meeting, include_empty: bool) -> Vec<Vec<us
     while start < order.len() {
         let key = key_of(order[start]);
         let mut end = start + 1;
-        while end < order.len() && key_of(order[end]) == key {
+        while meeting.import_kind.is_meeting() && end < order.len() && key_of(order[end]) == key {
             end += 1;
         }
         runs.push(order[start..end].to_vec());
@@ -990,6 +990,7 @@ pub fn plan_line_split(
     flat_word_index: usize,
     target: SplitSpeakerTarget,
 ) -> Result<SplitSegmentSpec> {
+    super::attribution::require_speaker_assignments(meeting)?;
     if segment_ids.is_empty() {
         return Err(Error::InvalidInput("no transcript line given".into()));
     }
@@ -1112,6 +1113,7 @@ pub fn split_transcript_line(
         "splitting a transcript line",
         EditBusy::ExceptConfirmAndVectors,
     )?;
+    super::attribution::require_speaker_assignments(&before_meeting)?;
     if let Some(fence) = &spec.fence {
         check_speaker_fence(&before_meeting, fence)?;
     }
@@ -1763,6 +1765,7 @@ pub fn plan_line_merge(
     first_line_segment_ids: &[u32],
     keep: MergeKeep,
 ) -> Result<MergeLinesSpec> {
+    super::attribution::require_speaker_assignments(meeting)?;
     let stale = || Error::InvalidInput("the transcript changed; reload".into());
     if first_line_segment_ids.is_empty() {
         return Err(Error::InvalidInput("no transcript line given".into()));
@@ -2352,6 +2355,7 @@ fn merge_lines_locked(
         "merging transcript lines",
         EditBusy::ExceptConfirmAndVectors,
     )?;
+    super::attribution::require_speaker_assignments(&before_meeting)?;
     if let Some(fence) = &spec.fence {
         check_speaker_fence(&before_meeting, fence)?;
     }

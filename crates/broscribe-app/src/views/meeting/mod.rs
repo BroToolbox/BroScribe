@@ -5726,6 +5726,9 @@ impl MeetingView {
         let Some(data) = self.data.as_ref() else {
             return;
         };
+        if !data.meeting.import_kind.is_meeting() {
+            return;
+        }
         let Some(line) = data.lines.get(ix) else {
             return;
         };

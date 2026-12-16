@@ -2817,21 +2817,33 @@ fn known_save_meeting_overwrites_outside_duplicate_folder() {
         Some(expected),
         "Property 1 violated: save_meeting overwrote outside duplicate folder's meeting.json at {dup_json:?}"
     );
-    let jobs = Queue::open(h.lib.root())
-        .unwrap()
-        .list(IMPORT_KIND)
-        .unwrap();
+    let queue = Queue::open(h.lib.root()).unwrap();
+    let mut jobs = queue.list(IMPORT_KIND).unwrap();
+    let [job] = jobs.as_mut_slice() else {
+        panic!("expected one blocked Move: {jobs:?}");
+    };
+    assert_eq!(job.state, JobState::Failed);
     assert!(
-        jobs.iter().any(|job| {
-            job.state == JobState::Failed
-                && job.error.as_deref().is_some_and(|message| {
-                    message.contains("conflicting folders")
-                        && message.contains(dup_dir.to_string_lossy().as_ref())
-                })
+        job.error.as_deref().is_some_and(|message| {
+            message.contains("conflicting folders")
+                && message.contains(dup_dir.to_string_lossy().as_ref())
         }),
-        "{jobs:?}"
+        "{job:?}"
     );
     fs::remove_dir_all(&dup_dir).unwrap();
+
+    // A worker wake-up must respect the blocked Move's retry deadline.
+    assert!(job.not_before.is_some_and(|at| at > schema::now()));
+    work_queue(&h.env(), &provider, &opts, &mut |_| {}).unwrap();
+    assert_eq!(queue.get(&job.id).unwrap().not_before, job.not_before);
+    assert_eq!(
+        h.lib.load_meeting(&m.id).unwrap().processing.status,
+        ProcessingStatus::Analyzed
+    );
+    // Let the deadline expire and retry through the same queue.
+    job.not_before = Some(schema::now() - TimeDelta::seconds(1));
+    let record = queue.job_dir(&job.id).join(broscribe_core::queue::JOB_JSON);
+    broscribe_core::fsutil::write_json_atomic(&record, job).unwrap();
     work_queue(&h.env(), &provider, &opts, &mut |_| {}).unwrap();
     assert_eq!(
         h.lib.load_meeting(&m.id).unwrap().processing.status,

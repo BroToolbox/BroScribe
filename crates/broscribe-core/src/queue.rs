@@ -1710,7 +1710,7 @@ impl Queue {
     ) -> PendingWork {
         let mut work = PendingWork::default();
         for job in &snapshot.jobs {
-            if !job.can_recover_move() || !self.has_move_journal(job).unwrap_or(false) {
+            if !self.has_pending_move_recovery(job) {
                 continue;
             }
             let holder = self.holder(job, probe, snapshot.at);
@@ -1732,6 +1732,11 @@ impl Queue {
             }
         }
         work
+    }
+
+    /// A retry deadline alone is not evidence that recovery is still needed.
+    pub fn has_pending_move_recovery(&self, job: &Job) -> bool {
+        job.can_recover_move() && self.has_move_journal(job).unwrap_or(false)
     }
 
     fn has_move_journal(&self, job: &Job) -> Result<bool> {
@@ -1822,7 +1827,10 @@ impl Queue {
                     job.attempts += 1;
                 }
             }
-            if !move_recovery && !job.is_claimable_at(at) {
+            if move_recovery {
+                // Consume the old deadline. Only a still-blocked Move sets a new one.
+                job.not_before = None;
+            } else if !job.is_claimable_at(at) {
                 return Ok(None);
             }
             if job.profile.is_none() {

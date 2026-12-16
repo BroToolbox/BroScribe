@@ -824,7 +824,9 @@ impl MeetingView {
         cx: &mut Context<Self>,
     ) {
         let Some(data) = &self.data else { return };
-        if data.meeting.processing.status != ProcessingStatus::Done {
+        if !data.meeting.import_kind.is_meeting()
+            || data.meeting.processing.status != ProcessingStatus::Done
+        {
             return;
         }
         let Some(line) = data.lines.get(ix).cloned() else {
@@ -1716,7 +1718,11 @@ impl MeetingView {
     fn copy_line(&mut self, ix: usize, cx: &mut Context<Self>) {
         if let Some(line) = self.data.as_ref().and_then(|data| data.lines.get(ix)) {
             let name = line.speaker_display_name(NameStyle::Plain);
-            let text = format!("{} {name}: {}", format_clock(line.start), line.text);
+            let text = if name.is_empty() {
+                format!("{} {}", format_clock(line.start), line.text)
+            } else {
+                format!("{} {name}: {}", format_clock(line.start), line.text)
+            };
             cx.write_to_clipboard(ClipboardItem::new_string(text));
             self.transcript_copy_status = Some(CopyStatus::Line);
             cx.notify();
@@ -1739,10 +1745,11 @@ impl MeetingView {
     }
 
     pub(super) fn transcript_tools(&self, cx: &Context<Self>) -> Stateful<Div> {
-        let lines = self
+        let meeting = self
             .data
             .as_ref()
-            .map_or(&[][..], |data| data.lines.as_slice());
+            .filter(|d| d.meeting.import_kind.is_meeting());
+        let lines = meeting.map_or(&[][..], |data| data.lines.as_slice());
         let mut options = vec![OptionItem::new("", "Everyone")];
         let mut seen = std::collections::HashSet::new();
         let mut selected_label = None;
@@ -1783,31 +1790,33 @@ impl MeetingView {
                     Self::open_find,
                 ))
             })
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(kit::SPACE_1)
-                    .max_w_full()
-                    .child(
-                        text_line("transcript-speaker-label", Role::Label, "Speaker")
-                            .text_role(TextRole::Caption)
-                            .text_color(cx.theme().muted_foreground),
-                    )
-                    .child(
-                        div().w(rems(11.)).min_w_0().child(
-                            Picker::new(
-                                "transcript-speaker-filter",
-                                "Speaker",
-                                options,
-                                &self.transcript_speaker,
-                                cx,
-                                Self::set_transcript_speaker,
-                            )
-                            .compact(),
+            .when(meeting.is_some(), |tools| {
+                tools.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(kit::SPACE_1)
+                        .max_w_full()
+                        .child(
+                            text_line("transcript-speaker-label", Role::Label, "Speaker")
+                                .text_role(TextRole::Caption)
+                                .text_color(cx.theme().muted_foreground),
+                        )
+                        .child(
+                            div().w(rems(11.)).min_w_0().child(
+                                Picker::new(
+                                    "transcript-speaker-filter",
+                                    "Speaker",
+                                    options,
+                                    &self.transcript_speaker,
+                                    cx,
+                                    Self::set_transcript_speaker,
+                                )
+                                .compact(),
+                            ),
                         ),
-                    ),
-            )
+                )
+            })
             .when_some(selected_label.as_deref(), |tools, label| {
                 let count = self
                     .transcript_line_rows
@@ -1839,7 +1848,7 @@ impl MeetingView {
                 tools.child(
                     button(
                         "show-meeting-about",
-                        "About this meeting",
+                        self.about_label(),
                         true,
                         cx,
                         |this, window, cx| {
@@ -1985,7 +1994,9 @@ impl MeetingView {
         };
         let can_play = !matches!(self.playable(), Playable::Nothing);
         let can_edit_meeting = data.meeting.processing.status == ProcessingStatus::Done;
-        let can_split = can_edit_meeting
+        let has_speakers = data.meeting.import_kind.is_meeting();
+        let can_split = has_speakers
+            && can_edit_meeting
             && !line.overlapping_speech
             && ops::line_word_slots(&data.meeting, &line.segment_ids).len() >= 2;
         let line_edited = line.edited;
@@ -2077,18 +2088,20 @@ impl MeetingView {
                             .shortcut_for(NameTranscriptLine),
                         )
                     })
-                    .item(
-                        command("Name this line only…".into(), |this, ix, window, cx| {
-                            this.open_line_naming(
-                                ix,
-                                Some(NamingScope::ThisLine),
-                                false,
-                                window,
-                                cx,
-                            )
-                        })
-                        .icon(IconName::Pencil),
-                    )
+                    .when(has_speakers, |menu| {
+                        menu.item(
+                            command("Name this line only…".into(), |this, ix, window, cx| {
+                                this.open_line_naming(
+                                    ix,
+                                    Some(NamingScope::ThisLine),
+                                    false,
+                                    window,
+                                    cx,
+                                )
+                            })
+                            .icon(IconName::Pencil),
+                        )
+                    })
                     .when_some(clear, |menu, label| {
                         menu.item(command(label, Self::clear_line).icon(IconName::Undo))
                     })
@@ -2117,13 +2130,15 @@ impl MeetingView {
                             })
                     })
                     .separator()
-                    .item(
-                        command(speaker_filter.into(), |this, ix, window, cx| {
-                            let key = line_speaker_key(&this.data.as_ref().unwrap().lines[ix]);
-                            this.set_transcript_speaker(&key, window, cx);
-                        })
-                        .icon(IconName::ListFilter),
-                    )
+                    .when(has_speakers, |menu| {
+                        menu.item(
+                            command(speaker_filter.into(), |this, ix, window, cx| {
+                                let key = line_speaker_key(&this.data.as_ref().unwrap().lines[ix]);
+                                this.set_transcript_speaker(&key, window, cx);
+                            })
+                            .icon(IconName::ListFilter),
+                        )
+                    })
                     .item(
                         command("Copy line".into(), |this, ix, _, cx| this.copy_line(ix, cx))
                             .icon(IconName::Copy)
@@ -2490,7 +2505,9 @@ impl MeetingView {
             .as_ref()
             .filter(|e| e.segment_ids == line.segment_ids);
         let inline_editor_open = editing_text.is_some() || editing_split.is_some();
-        let can_split = can_edit_meeting
+        let has_speakers = data.meeting.import_kind.is_meeting();
+        let can_split = has_speakers
+            && can_edit_meeting
             && !inline_editor_open
             && !line.overlapping_speech
             && line.text.split_whitespace().nth(1).is_some();
@@ -2512,10 +2529,14 @@ impl MeetingView {
         } else {
             ""
         };
-        let described = format!(
-            "{found_word}{playing}{label} at {spoken_time}{correction}: {}",
-            line.text
-        );
+        let described = if has_speakers {
+            format!(
+                "{found_word}{playing}{label} at {spoken_time}{correction}: {}",
+                line.text
+            )
+        } else {
+            format!("{found_word}{playing}{spoken_time}: {}", line.text)
+        };
         let muted = kit::row_metadata_colour(current || selected, cx);
         let ring = cx.theme().ring;
         let mono = cx.theme().mono_font_family.clone();
@@ -2555,7 +2576,7 @@ impl MeetingView {
                     ))
                 },
             )
-        } else if line.person_id.is_none() && line.speaker.is_none() {
+        } else if has_speakers && line.person_id.is_none() && line.speaker.is_none() {
             Some((kit::BadgeTone::Unresolved, label.clone()))
         } else {
             None
@@ -2660,6 +2681,16 @@ impl MeetingView {
                 .child(edit_btn)
                 .children(split_btn)
         });
+        let (header_edits, inline_edits) = if has_speakers {
+            (edit_actions, None)
+        } else {
+            (None, edit_actions)
+        };
+        let show_header = has_speakers
+            || (current && self.playback.playing)
+            || current_hit
+            || library_match.is_some()
+            || line.edited;
         let highlights = |text: &str| find_highlight(text, &self.find_query, cx);
         let name_text = if found {
             highlights(&label).into_any_element()
@@ -2786,7 +2817,7 @@ impl MeetingView {
                     3.
                 }))
                 .flex_none()
-                .pt(kit::SPACE_1)
+                .when(show_header, |time| time.pt(kit::SPACE_1))
                 .text_color(muted)
                 .child(format_clock(line.start))
                 .map(|time| {
@@ -2801,12 +2832,12 @@ impl MeetingView {
                 .min_w_0()
                 .flex()
                 .flex_col()
-                .gap(kit::SPACE_HALF)
+                .when(show_header, |column| column.gap(kit::SPACE_HALF))
                 .child(
                     div()
                         .flex()
                         .flex_wrap()
-                        .min_h(kit::CONTROL_SM)
+                        .when(show_header, |header| header.min_h(kit::CONTROL_SM))
                         .gap_x(kit::SPACE_2)
                         .gap_y(kit::SPACE_HALF)
                         .items_center()
@@ -2886,8 +2917,8 @@ impl MeetingView {
                                 )
                             },
                         )
-                        .child(actions)
-                        .children(edit_actions),
+                        .when(has_speakers, |header| header.child(actions))
+                        .children(header_edits),
                 )
                 .child(if let Some(edit) = editing_text {
                     self.render_transcript_text_editor(ix, line, edit, can_play, cx)
@@ -2909,20 +2940,22 @@ impl MeetingView {
                     el.children(self.line_refusal(ix, line, cx))
                 }),
         );
-        let row = row.children(session.filter(|_| !button_anchor).map(|session| {
-            div()
-                .absolute()
-                .left_0()
-                .bottom_0()
-                .child(self.line_naming_popover(
-                    ix,
-                    line,
-                    session,
-                    div().size(gpui::Pixels::ZERO),
-                    window,
-                    cx,
-                ))
-        }));
+        let row = row
+            .children(inline_edits)
+            .children(session.filter(|_| !button_anchor).map(|session| {
+                div()
+                    .absolute()
+                    .left_0()
+                    .bottom_0()
+                    .child(self.line_naming_popover(
+                        ix,
+                        line,
+                        session,
+                        div().size(gpui::Pixels::ZERO),
+                        window,
+                        cx,
+                    ))
+            }));
         #[cfg(test)]
         let row = gpui::base::TestSupportExt::test_support(row);
         row.into_any_element()
@@ -2931,7 +2964,11 @@ impl MeetingView {
     pub(super) fn empty_transcript(&self, data: &MeetingData) -> Option<AnyElement> {
         self.transcript_entries.is_empty().then(|| {
             let text = if data.meeting.processing.status == ProcessingStatus::Done {
-                "No speech was transcribed in this meeting."
+                if data.meeting.import_kind.is_meeting() {
+                    "No speech was transcribed in this meeting."
+                } else {
+                    "No speech was transcribed in this recording."
+                }
             } else {
                 "The transcript appears when processing finishes."
             };
@@ -2955,6 +2992,10 @@ impl MeetingView {
             .active_transcript_row()
             .map(|row| self.transcript_item(row));
         let about_item = self.transcript_item(self.transcript_entries.len());
+        let has_speakers = self
+            .data
+            .as_ref()
+            .is_some_and(|d| d.meeting.import_kind.is_meeting());
         let list = div()
             .id("transcript")
             .debug_selector(|| "transcript-list".into())
@@ -2963,13 +3004,19 @@ impl MeetingView {
             } else {
                 Role::List
             })
-            .aria_label(if self.stacked {
+            .aria_label(if !self.stacked {
+                "Transcript lines"
+            } else if has_speakers {
                 "Meeting content"
             } else {
-                "Transcript lines"
+                "Recording content"
             })
             .set_size(self.transcript_entries.len())
-            .aria_keyshortcuts("ArrowUp ArrowDown Home End PageUp PageDown Enter N E S")
+            .aria_keyshortcuts(if has_speakers {
+                "ArrowUp ArrowDown Home End PageUp PageDown Enter N E S"
+            } else {
+                "ArrowUp ArrowDown Home End PageUp PageDown Enter E"
+            })
             .key_context("Transcript")
             .relative()
             .flex_1()

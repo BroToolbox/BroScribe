@@ -58,6 +58,9 @@ pub fn speaker_label_as(
     people: &PeopleLookup,
     style: NameStyle,
 ) -> String {
+    if !meeting.import_kind.is_meeting() {
+        return String::new();
+    }
     let Some(id) = speaker else {
         return "Unknown".to_owned();
     };

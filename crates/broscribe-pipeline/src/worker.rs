@@ -5732,7 +5732,9 @@ mod follow_up_tests {
                 assert!(done.is_none());
                 assert!(settled.imported.is_empty());
                 assert_eq!(std::fs::read(&source).unwrap(), original);
-                assert!(!queue.get(&job.id).unwrap().is_claimable());
+                let rolled_back = queue.get(&job.id).unwrap();
+                assert!(!rolled_back.is_claimable());
+                assert!(rolled_back.not_before.is_none());
             }
             assert_eq!(run(), WorkerSummary::default());
         }

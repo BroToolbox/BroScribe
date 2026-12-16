@@ -17,7 +17,8 @@
 //!   live decision a line correction came from.
 //! - **Lines:** consecutive segments with one shown speaker and one line
 //!   correction merge into one line ([`merge_lines`]); a correction starts
-//!   and ends its own line.
+//!   and ends its own line. Other audio keeps each timed segment separate
+//!   and omits the speaker label.
 //! - **Filters:** [`resolve_who`] reads a speaker ID, a person or a shown
 //!   label the same way for every front end; times keep overlapping lines.
 //!
@@ -62,6 +63,7 @@ impl AttributionSource {
 /// One transcript segment as every front end shows it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TranscriptSegment<'m> {
+    pub import_kind: crate::schema::ImportKind,
     pub segment_id: u32,
     pub track: &'m str,
     pub start: f64,
@@ -265,6 +267,7 @@ pub fn transcript<'m>(
                 _ => speaker_label.clone(),
             };
             TranscriptSegment {
+                import_kind: meeting.import_kind,
                 segment_id: seg.id,
                 track: &seg.track,
                 start: seg.start,
@@ -365,7 +368,8 @@ pub(crate) fn display_label(label: &str, name_in_overlap: bool, style: NameStyle
 pub fn merge_lines(segments: &[TranscriptSegment<'_>]) -> Vec<TranscriptLine> {
     let mut lines: Vec<TranscriptLine> = Vec::new();
     for s in segments {
-        if let Some(last) = lines.last_mut()
+        if s.import_kind.is_meeting()
+            && let Some(last) = lines.last_mut()
             && last.speaker == s.speaker
             && last.line_person.as_ref() == s.line_person()
             && last.overlapping_speech == s.overlapping_speech
@@ -515,7 +519,11 @@ pub fn annotate_emptied_edits(meeting: &Meeting, lines: &mut [TranscriptLine]) {
 /// terminal text, `Markdown` for `meeting.md` and Markdown exports); the
 /// text is never rewritten.
 pub fn format_line(start: f64, label: &str, text: &str, style: NameStyle) -> String {
-    format!("[{}] {}: {}", format_hms(start), style.apply(label), text)
+    if label.is_empty() {
+        format!("[{}] {text}", format_hms(start))
+    } else {
+        format!("[{}] {}: {}", format_hms(start), style.apply(label), text)
+    }
 }
 
 /// Fingerprints of `segment_ids` in `meeting` (all of them, or `None` when

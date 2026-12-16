@@ -203,6 +203,15 @@ pub fn mark_generated_stale(meeting: &mut Meeting) -> bool {
     meeting.enrichment.as_ref().is_some_and(|e| e.stale)
 }
 
+pub(super) fn require_speaker_assignments(meeting: &Meeting) -> Result<()> {
+    if !meeting.import_kind.is_meeting() {
+        return Err(Error::InvalidInput(
+            "Other audio has no speaker assignments.".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Attributes the segments `fingerprints` name to the person `person_ref`
 /// names (ID, e-mail or name, as [`super::name_speaker`]; a new name creates
 /// the person), or removes their line corrections with `None`. Queues
@@ -231,10 +240,8 @@ pub fn set_utterance_people(
 ) -> Result<Meeting> {
     let lib = tx.library().clone();
     let mut meeting = editable_meeting(tx, meeting_id, "correcting lines", EditBusy::Enrichment)?;
-    if !meeting.import_kind.is_meeting() && person_ref.is_some() {
-        return Err(Error::InvalidInput(
-            "Other audio has no speaker assignments.".into(),
-        ));
+    if person_ref.is_some() {
+        require_speaker_assignments(&meeting)?;
     }
     if fingerprints.is_empty() {
         return Err(Error::InvalidInput("no transcript line given".into()));

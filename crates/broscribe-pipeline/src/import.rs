@@ -2051,10 +2051,22 @@ fn fail_move(
             _ => Ok(None),
         });
     match kept {
-        Ok(Some(kept)) => lease.fail_keeping(env.lib, message, kept),
-        Ok(None) if !preserve_attempts => lease.fail(env.lib, message),
-        Ok(None) | Err(_) => lease.defer_move_recovery(env.lib, message),
+        Ok(Some(kept)) => return lease.fail_keeping(env.lib, message, kept),
+        Err(_) => return lease.defer_move_recovery(env.lib, message),
+        Ok(None) => {}
     }
+    if preserve_attempts {
+        if cleanup::present_or_unknown(&lease.job_dir().join(MOVE_JOURNAL)) {
+            return lease.defer_move_recovery(env.lib, message);
+        }
+        // Once the journal is gone, a prepared or exhausted import has no
+        // work left. A clean rollback must not schedule another recovery.
+        let job = lease.claimed_job();
+        if job.is_prepared_import() || job.attempts >= MAX_ATTEMPTS {
+            return lease.fail_terminal(env.lib, message);
+        }
+    }
+    lease.fail(env.lib, message)
 }
 
 /// Why an import source the library owns is refused ([`refuse_library_source`]):
@@ -3218,7 +3230,8 @@ fn recover_moves_preserving(
             if !message.starts_with("move interrupted") {
                 env.say(format_args!("job {}: {message}", job.id));
             }
-            let preserve_attempts = verification_blocked
+            let preserve_attempts = due_only
+                || verification_blocked
                 || lease.claimed_job().is_prepared_import()
                 || lease.claimed_job().attempts >= MAX_ATTEMPTS;
             let _ = fail_move(env, &queue, &lease, message, preserve_attempts);
@@ -4002,8 +4015,17 @@ mod tests {
             "{staged:?}"
         );
         let note = format!("its audio is at {}", staged.display());
-        let first = queue.get(&id).unwrap().attempts + 1;
-        for attempt in first..=MAX_ATTEMPTS {
+        let attempts = queue.get(&id).unwrap().attempts;
+        recover_due_moves(&fx.env()).unwrap();
+        let blocked = queue.get(&id).unwrap();
+        assert_eq!(blocked.attempts, attempts);
+        assert!(
+            blocked
+                .not_before
+                .is_some_and(|at| at > broscribe_core::schema::now())
+        );
+        // Explicit recovery can override the backoff.
+        for attempt in attempts + 1..=MAX_ATTEMPTS {
             recover_moves(&fx.env()).unwrap();
             let job = queue.get(&id).unwrap();
             assert_eq!((job.state, job.attempts), (JobState::Failed, attempt));

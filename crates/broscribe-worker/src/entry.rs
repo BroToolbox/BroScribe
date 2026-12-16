@@ -279,6 +279,7 @@ fn run(args: Args) -> broscribe_core::Result<()> {
         }
         Command::RunOne { .. } | Command::RecoverMoves => {
             let provider = if run_one_id.is_none() {
+                broscribe_models::Registry::builtin()?.migrate_profile(&mut config.profile);
                 None
             } else if translation {
                 Some(SherpaProvider::new(

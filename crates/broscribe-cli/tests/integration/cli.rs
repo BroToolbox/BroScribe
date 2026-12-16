@@ -5772,6 +5772,40 @@ fn temporary_transcript_exports_before_setup_then_saves_the_previewed_text() {
 }
 
 #[test]
+fn saved_other_audio_keeps_timed_lines_and_refuses_speaker_splits() {
+    let f = Fixture::new();
+    let wave = f.wav("timed.wav");
+    let saved = f.json(&["import", wave.to_str().unwrap(), "--no-diarize"]);
+    let id = saved["meeting_id"].as_str().unwrap();
+    let before = f.json(&["transcript", id]);
+    let segments = before["segments"].as_array().unwrap();
+    assert_eq!(segments.len(), 2, "{before}");
+    let (code, text, _) = f.run(&["transcript", id]);
+    assert_eq!(code, 0);
+    assert_eq!(text.lines().count(), 2, "{text}");
+    assert!(!text.contains("Unknown"), "{text}");
+    let hits = f.json_stdin(&["transcript", id, "--find-stdin"], "pricing");
+    assert_eq!(hits["matches"][1]["start"], segments[1]["start"]);
+    assert_eq!(hits["matches"][1]["speaker_name"], "");
+
+    let (code, out, _) = f.run(&[
+        "--json",
+        "transcript",
+        "split",
+        id,
+        "--segment",
+        "0",
+        "--at-word",
+        "1",
+    ]);
+    assert_ne!(code, 0, "{out}");
+    let error = serde_json::from_str::<Value>(&out).unwrap();
+    assert_eq!(error["error"]["code"], "invalid_input", "{out}");
+    assert!(out.contains("Other audio"), "{out}");
+    assert_eq!(f.json(&["transcript", id]), before);
+}
+
+#[test]
 fn import_refuses_incompatible_modes_before_creating_a_library() {
     let f = Fixture::new();
     let wave = f.wav("one.wav");

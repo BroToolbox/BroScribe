@@ -2648,7 +2648,7 @@ const OPERATIONS: &[(&str, &[&str])] = &[
     ("enrich", &["instructions", "template"]),
     ("export", &[]),
     ("identity", &["calibrate", "re-resolve", "status"]),
-    ("import", &[]),
+    ("import", &["save-transcript", "export-transcript"]),
     ("index", &["rebuild"]),
     (
         "integrations",
