@@ -1168,6 +1168,18 @@ fn manual_action_owner_follows_merge_undo_and_forget_chain() {
     edit.replay(&lib, true).unwrap();
     merge(BIA, CAI);
     check(Some(CAI));
+    #[cfg(unix)]
+    {
+        // A lookup error for a redirected profile must not hide an assignment
+        // from Forget. A symlink loop fails even when tests run as root.
+        let source = lib.person_dir(&pid(ANA));
+        fs::create_dir_all(&source).unwrap();
+        let profile = source.join(crate::paths::PERSON_MD);
+        std::os::unix::fs::symlink(crate::paths::PERSON_MD, &profile).unwrap();
+        assert!(manual_actions::get(&lib, &action.id).is_err());
+        assert!(preview_forget(&lib, CAI, true, |_, _| {}).is_err());
+        fs::remove_file(profile).unwrap();
+    }
     with_index(&lib, |tx, index| forget_voice(tx, index, CAI)).unwrap();
     with_index(&lib, |tx, index| forget_person(tx, index, ANA)).unwrap();
     check(Some(CAI));

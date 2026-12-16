@@ -214,7 +214,7 @@ impl Read {
     fn check_index_health(&self, lib: &Library) -> Result<IndexDatabase, ReadError> {
         let health = Index::health_for(lib).map_err(index_error)?;
         self.check_cancelled()?;
-        if health.is_current() {
+        if health.meetings_and_people_current() {
             return Ok(health.database);
         }
         let reason = match health.database {
@@ -366,6 +366,12 @@ mod tests {
         .unwrap();
         let healthy = first().ok().unwrap();
         assert!(healthy.is_empty() && healthy.transcript_error.is_none());
+
+        // An interrupted manual action edit cannot affect meeting or people matches.
+        let pending = library.root().join(".index/pending.json");
+        std::fs::write(&pending, r#"{"manual_actions":true}"#).unwrap();
+        assert!(first().is_ok_and(|batch| batch.is_empty()));
+        std::fs::remove_file(pending).unwrap();
 
         let mut changed = meeting;
         changed.title = Some("Orbit planning".into());

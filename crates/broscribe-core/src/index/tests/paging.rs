@@ -265,6 +265,20 @@ fn action_pages_equal_the_unpaged_order_and_filters() {
             .code(),
         CURSOR_MISMATCH
     );
+    // Recovering a missing folder may remove its rows from the index.
+    // Suppress stale navigation without changing the saved action's link.
+    crate::ops::with_index(&lib, |tx, index| index.remove_meeting(tx, &mid("m-000004"))).unwrap();
+    let remaining = r.list_actions(&queries[2]).unwrap();
+    assert_eq!(remaining.len(), 3);
+    assert!(remaining.iter().all(|row| row.meeting_id.is_none()));
+    let saved = crate::manual_actions::load(&lib).unwrap();
+    assert_eq!(
+        saved
+            .iter()
+            .filter(|item| item.meeting_id.is_some())
+            .count(),
+        2
+    );
 }
 
 #[test]

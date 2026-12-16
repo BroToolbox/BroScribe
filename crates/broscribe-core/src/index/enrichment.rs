@@ -759,7 +759,7 @@ fn action_sql(q: &ActionQuery, version: u32, meetings: &str) -> Result<Option<Sq
     if version >= super::schema::MANUAL_ACTIONS_VERSION && q.source != Some(ActionSource::Summary) {
         sql.push(&format!(
             " UNION ALL
-            SELECT coalesce(x.meeting_id,''), m.title, coalesce(m.started_at,x.created_at),
+            SELECT coalesce(m.id,''), m.title, coalesce(m.started_at,x.created_at),
                    x.action_id, x.text, NULL, {}, x.due, 0.0, x.status, 'user',
                    x.status_updated_at, 0, 0, coalesce(m.started_unix,x.created_key), 0,
                    x.owner_person_id, x.revision

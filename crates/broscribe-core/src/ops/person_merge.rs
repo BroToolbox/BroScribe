@@ -515,13 +515,20 @@ pub fn resolve_merged_person_id(lib: &Library, source: &PersonId) -> Result<Opti
     Ok(present.then_some(terminal))
 }
 
-/// Keep the ID of an unreadable owner while person.md exists.
-/// Assigning a new owner still requires
+/// Keep the ID of an unreadable owner. A new assignment still requires
 /// a readable profile, and forgetting one still requires RestoreProfile.
 pub(super) fn owner_redirects(lib: &Library, source: &PersonId) -> Result<(PersonId, bool)> {
     let (id, present) = walk_redirects(lib, source, |id| {
         let path = lib.person_dir(id).join(crate::paths::PERSON_MD);
-        Ok(path.try_exists().unwrap_or(true).then_some(()))
+        match path.try_exists() {
+            Ok(present) => Ok(present.then_some(())),
+            // Without a redirect this ID is terminal either way. With one,
+            // we must distinguish a merged profile from a restored one.
+            Err(error) if crate::cleanup::present(&merge_redirect_path(lib.root(), id))? => {
+                Err(Error::io_at(&path, error))
+            }
+            Err(_) => Ok(Some(())),
+        }
     })?
     .ok_or_else(|| Error::Schema("Profile redirects form a cycle.".into()))?;
     Ok((id, present.is_some()))

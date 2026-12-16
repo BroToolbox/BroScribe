@@ -274,7 +274,21 @@ pub(super) fn retry(
     let mut left_in_place = Vec::new();
     let outcome = match &target {
         Target::Meeting(id) => {
-            if entry.preview_only || entry.is_meeting_preview() {
+            let retry = if entry.preview_only || entry.is_meeting_preview() {
+                None
+            } else {
+                match lifecycle::delete_meeting_checked(&lib, probe, &opts, id, check) {
+                    // Activity needs a fresh choice if linked items changed before removal.
+                    Err(error)
+                        if entry.untouched
+                            && error.code() == broscribe_core::confirmation::CHANGED_CODE =>
+                    {
+                        None
+                    }
+                    result => Some(result?),
+                }
+            };
+            let Some(report) = retry else {
                 let mut report = lifecycle::recheck_delete_preview(&lib, probe, &opts, id, check)?;
                 report.apply_action_preference(config.actions.on_meeting_delete)?;
                 let mut value = to_value(&report)?;
@@ -295,8 +309,7 @@ pub(super) fn retry(
                         }
                     },
                 );
-            }
-            let report = lifecycle::delete_meeting_checked(&lib, probe, &opts, id, check)?;
+            };
             match report.state {
                 DeleteState::Deleted => RetryOutcome::DeletedWithItems(report.left_in_place),
                 _ => {

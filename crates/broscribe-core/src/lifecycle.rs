@@ -3454,6 +3454,9 @@ impl DeleteReport {
                 self.state = DeleteState::CleanupPending;
                 self.deletion_started = !entry.untouched;
                 self.manual_actions_admitted = admitted_manual_actions(&entry).is_some();
+                if entry.untouched && !self.manual_actions_admitted {
+                    self.disposition(MeetingDeleteActions::Ask);
+                }
                 self.cleanup_failures = vec![entry.summary()];
                 self.pending = Some(entry);
             }

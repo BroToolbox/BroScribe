@@ -623,6 +623,17 @@ fn pending_meeting_delete_removes_only_the_confirmed_manual_action_revisions() {
     let pending = request();
     assert_eq!(pending.state, DeleteState::CleanupPending);
     assert!(!pending.manual_actions_admitted);
+    assert_eq!(
+        pending.manual_actions_disposition,
+        MeetingDeleteActions::Ask
+    );
+    assert_eq!(
+        (
+            pending.manual_actions_to_keep,
+            pending.manual_actions_to_delete
+        ),
+        (0, 0)
+    );
     assert!(pending.pending.as_ref().unwrap().is_meeting_preview());
     fs::write(&file, saved).unwrap();
     let preview = recheck_delete_preview(&fx.lib, &fx.probe, &fx.opts(), &m.id, || Ok(())).unwrap();
