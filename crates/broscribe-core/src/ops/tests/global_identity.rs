@@ -569,6 +569,7 @@ fn manually_added_and_edited_people_return_their_persisted_hue_and_revision() {
                 name: "Ana Example".into(),
                 emails: vec![],
                 notes: "Seed notes".into(),
+                ..NewPersonSpec::default()
             },
         )
     })
@@ -1000,4 +1001,91 @@ fn r61_person_merge_and_review_restore_leave_unlisted_enrollment_audio() {
         b"unlisted older audio",
         "review restore redo must leave unlisted audio in place"
     );
+}
+
+#[test]
+fn person_merge_inherits_empty_company_and_role_and_undo_restores() {
+    let a = meeting(MA, 1, vec![named(1, ANA), named(2, ANA)]);
+    let b = meeting(MB, 2, vec![named(1, BIA)]);
+    let mut ana = Person::new(pid(ANA), "Ana Example");
+    ana.company = Some("Keep Co".into());
+    let mut bia = Person::new(pid(BIA), "Bia Example");
+    bia.company = Some("Source Co".into());
+    bia.role = Some("Director".into());
+    let (_tmp, lib) = setup(
+        vec![(ana, vec![basis(0)]), (bia, vec![basis(0)])],
+        vec![a, b],
+    );
+
+    let dups = person_duplicates(&lib, MODEL, None).unwrap();
+    assert_eq!(dups.len(), 1);
+    assert_eq!(
+        dups[0].companies,
+        [Some("Keep Co".into()), Some("Source Co".into())]
+    );
+    assert_eq!(dups[0].roles, [None, Some("Director".into())]);
+    let preview = preview_person_merge(&lib, &dups[0].pair, MODEL).unwrap();
+    assert_eq!(preview.companies, dups[0].companies);
+    assert_eq!(preview.roles, dups[0].roles);
+
+    let request = MergePeople {
+        keep: pid(ANA),
+        source: pid(BIA),
+        revision: preview.revision,
+    };
+    let (_merged, edit) = with_index(&lib, |tx, index| {
+        record_review_edit(tx, index, MODEL, |tx, index| {
+            merge_people(tx, index, &request, MODEL, None)
+        })
+    })
+    .unwrap();
+    let mut edit = edit.unwrap();
+    let kept = lib.load_person(&pid(ANA)).unwrap();
+    assert_eq!(kept.company.as_deref(), Some("Keep Co"));
+    assert_eq!(kept.role.as_deref(), Some("Director"));
+
+    edit.replay(&lib, false).unwrap();
+    let ana_restored = lib.load_person(&pid(ANA)).unwrap();
+    let bia_restored = lib.load_person(&pid(BIA)).unwrap();
+    assert_eq!(ana_restored.company.as_deref(), Some("Keep Co"));
+    assert_eq!(ana_restored.role, None);
+    assert_eq!(bia_restored.company.as_deref(), Some("Source Co"));
+    assert_eq!(bia_restored.role.as_deref(), Some("Director"));
+
+    edit.replay(&lib, true).unwrap();
+    let ana_redone = lib.load_person(&pid(ANA)).unwrap();
+    assert_eq!(ana_redone.company.as_deref(), Some("Keep Co"));
+    assert_eq!(ana_redone.role.as_deref(), Some("Director"));
+}
+
+#[test]
+fn person_merge_treats_blank_crm_values_as_empty() {
+    let a = meeting(MA, 1, vec![named(1, ANA), named(2, ANA)]);
+    let b = meeting(MB, 2, vec![named(1, BIA)]);
+    let mut ana = Person::new(pid(ANA), "Ana Example");
+    ana.company = Some("   ".into());
+    ana.role = Some("Lead".into());
+    let mut bia = Person::new(pid(BIA), "Bia Example");
+    bia.company = Some("Inherited Co".into());
+    bia.role = Some("   ".into());
+    let (_tmp, lib) = setup(
+        vec![(ana, vec![basis(0)]), (bia, vec![basis(0)])],
+        vec![a, b],
+    );
+    let rev = person_duplicates(&lib, MODEL, None)
+        .unwrap()
+        .remove(0)
+        .revision;
+    let request = MergePeople {
+        keep: pid(ANA),
+        source: pid(BIA),
+        revision: rev,
+    };
+    with_index(&lib, |tx, index| {
+        merge_people(tx, index, &request, MODEL, None)
+    })
+    .unwrap();
+    let kept = lib.load_person(&pid(ANA)).unwrap();
+    assert_eq!(kept.company.as_deref(), Some("Inherited Co"));
+    assert_eq!(kept.role.as_deref(), Some("Lead"));
 }

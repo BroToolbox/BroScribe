@@ -1448,6 +1448,10 @@ pub struct Person {
     pub aliases: Vec<String>,
     #[serde(default)]
     pub emails: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub company: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
     #[serde(default)]
     pub is_self: bool,
     /// Caption-only identities require a user decision before they are trusted.
@@ -1490,6 +1494,8 @@ impl Person {
             name: name.into(),
             aliases: Vec::new(),
             emails: Vec::new(),
+            company: None,
+            role: None,
             is_self: false,
             needs_review: false,
             hue: None,

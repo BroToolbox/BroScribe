@@ -115,6 +115,23 @@ impl InstallRecord {
     /// Schema 2 records `unchanged` (schema 1 did not).
     pub const SCHEMA: u32 = 2;
 
+    pub fn for_rollback(
+        expected: &broscribe_updates::UpdateExpectation,
+        fence: u64,
+        agent_pid: u32,
+        agent_library: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            schema: Self::SCHEMA,
+            fence,
+            agent_pid,
+            agent_library,
+            expected: expected.from.clone(),
+            unchanged: expected.to.clone(),
+            runner_pid: None,
+        }
+    }
+
     pub fn load(data_dir: &Path) -> Result<Option<Self>> {
         load(
             &state_dir(data_dir).join(INSTALL_RECORD),

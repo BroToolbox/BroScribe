@@ -1835,6 +1835,8 @@ mod tests {
             is_self: false,
             aliases: aliases.iter().map(|a| (*a).to_owned()).collect(),
             emails: emails.iter().map(|e| (*e).to_owned()).collect(),
+            company: None,
+            role: None,
             hue: 1,
             meetings,
             talk_s: 0.0,

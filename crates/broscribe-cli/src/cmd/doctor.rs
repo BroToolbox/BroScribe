@@ -131,7 +131,10 @@ fn check_library(
             value["person_ids"] = json!(health.people);
             value["unreadable_folders"] = json!(health.unreadable_folders);
         }
-        let ok = health.is_current();
+        if health.backfill_pending() {
+            value["backfill_pending"] = json!(true);
+        }
+        let ok = !health.needs_maintenance();
         if !ok {
             value["repair"] = format!("{cli} library repair --only index --yes").into();
         }
@@ -295,6 +298,7 @@ fn library_summary(check: &LibraryCheck, cli: &str) -> String {
         }
     };
     add("index rebuild needed", &v["index"]["rebuild"]);
+    add("index backfill pending", &v["index"]["backfill_pending"]);
     add("index meetings pending", &v["index"]["meetings"]);
     add("index people pending", &v["index"]["people"]);
     add("deletions pending", &v["lifecycle"]["pending_deletions"]);
@@ -903,7 +907,7 @@ fn repair_preview(
             }
             RepairScopeArg::Index => {
                 let scope = Index::repair_scope(lib)?;
-                let mut report = index_repair_report(&scope.health, None);
+                let mut report = index_repair_report(&scope.health, None, scope.backfill_people());
                 if !scope.skipped_meetings.is_empty() {
                     report["pending"]["skipped_meetings"] = json!(scope.skipped_meetings);
                 }
@@ -930,15 +934,24 @@ fn repair_requests_rechecks(only: &[RepairScopeArg]) -> bool {
     only.contains(&RepairScopeArg::Identity)
 }
 
-fn index_repair_report(health: &IndexHealth, repaired: Option<Value>) -> Value {
+fn index_repair_report(
+    health: &IndexHealth,
+    repaired: Option<Value>,
+    backfill_people: usize,
+) -> Value {
+    let mut pending = json!({
+        "rebuild": health.rebuild,
+        "meetings": health.meetings,
+        "people": health.people,
+    });
+    if health.backfill_pending() {
+        pending["backfill_pending"] = json!(true);
+        pending["backfill_people"] = json!(backfill_people);
+    }
     json!({
         "repaired": repaired,
         "database": health.database,
-        "pending": {
-            "rebuild": health.rebuild,
-            "meetings": health.meetings,
-            "people": health.people,
-        },
+        "pending": pending,
     })
 }
 
@@ -1095,11 +1108,15 @@ pub(super) fn library_repair(
                     }
                     let health = Index::health_for(&lib)?;
                     value["database"] = json!(health.database);
-                    value["pending"] = json!({
+                    let mut pending = json!({
                         "rebuild": health.rebuild,
                         "meetings": health.meetings,
                         "people": health.people,
                     });
+                    if health.backfill_pending() {
+                        pending["backfill_pending"] = json!(true);
+                    }
+                    value["pending"] = pending;
                 }
             }
             Ok(())

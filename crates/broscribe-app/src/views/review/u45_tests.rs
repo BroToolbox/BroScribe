@@ -65,6 +65,8 @@ fn today_duplicate_request_reveals_the_section_after_loading(cx: &mut TestAppCon
                 .push(ops::PersonDuplicate {
                     pair: ops::PersonPair::new(keep.clone(), PersonId::random()),
                     names: ["Taylor Example".into(), "T. Example".into()],
+                    companies: [None, None],
+                    roles: [None, None],
                     samples: [None, None],
                     sample_clips: [None, None],
                     score: 0.95,

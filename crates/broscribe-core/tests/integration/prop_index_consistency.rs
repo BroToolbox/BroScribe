@@ -488,6 +488,7 @@ fn run_index_sequence(actions: &[IndexAction]) -> std::result::Result<(), TestCa
                                 Vec::new()
                             },
                             notes: String::new(),
+                            ..NewPersonSpec::default()
                         };
                         let person = ops::add_person(tx, index, &spec)?;
                         if let Some(a_idx) = alias_idx {

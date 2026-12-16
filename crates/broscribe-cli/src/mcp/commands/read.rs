@@ -1085,7 +1085,16 @@ impl Server {
     }
 
     #[tool(
-        description = "Find local profiles by name, alias, e-mail or ID.",
+        description = "List profiles with aliases, emails, company, role, talk time, meeting and voice sample counts.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn list_people(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
+        self.command_read(&ctx, Command::People { action: None }, None)
+            .await
+    }
+
+    #[tool(
+        description = "Find local profiles by name, alias, e-mail, company, role or ID.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn search_people(

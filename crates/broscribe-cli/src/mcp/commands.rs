@@ -122,6 +122,10 @@ fn check_command(command: &Command) -> Result<()> {
             | Command::People {
                 action: Some(
                     PeopleCmd::Merge { .. }
+                        | PeopleCmd::Add(PeopleAddArgs {
+                            notes_file: Some(_),
+                            ..
+                        })
                         | PeopleCmd::Edit(PeopleEditArgs {
                             notes_file: Some(_),
                             ..

@@ -919,6 +919,7 @@ fn downgrade_to_v9(lib: &Library) {
 }
 
 fn downgrade_to_v11(lib: &Library) {
+    downgrade_to_v13(lib);
     let conn = Connection::open(Index::path(lib.root())).unwrap();
     conn.execute_batch(
         "DROP INDEX meetings_started;
@@ -2252,6 +2253,252 @@ fn layout_6_upgrade_is_marked_for_rebuild_until_one_runs() {
         reader(&lib).search(&text("microphone")).unwrap()[0].speaker_name,
         "Unknown (mic)"
     );
+}
+
+fn downgrade_to_v13(lib: &Library) {
+    let conn = Connection::open(Index::path(lib.root())).unwrap();
+    conn.execute_batch(
+        "ALTER TABLE people DROP COLUMN company;
+         ALTER TABLE people DROP COLUMN role;
+         UPDATE meta SET value = '13' WHERE key = 'schema_version';",
+    )
+    .unwrap();
+}
+
+#[test]
+fn version_13_index_upgrades_to_14_and_backfills_without_full_rebuild_even_after_rollback() {
+    let (_tmp, lib) = setup();
+    lib.write(|tx| {
+        let mut ana = tx.library().load_person(&pid(ANA))?;
+        ana.company = Some("Éclair Systems".into());
+        ana.role = Some("Ingénieur".into());
+        tx.save_person(&ana)?;
+        let mut caio = tx.library().load_person(&pid(CAIO))?;
+        caio.company = Some("Beacon Works".into());
+        tx.save_person(&caio)
+    })
+    .unwrap();
+    rebuild(&lib);
+
+    // Downgrade to v13: `database_state` stays Ready and `is_current()` stays true
+    // so Today/Search never show a spurious repair banner, while `needs_maintenance()`
+    // schedules the targeted backfill.
+    downgrade_to_v13(&lib);
+    let pre_open = pending(&lib);
+    assert_eq!(pre_open.database, IndexDatabase::Ready);
+    assert!(pre_open.is_current());
+    assert!(pre_open.backfill_pending());
+    assert!(pre_open.needs_maintenance());
+
+    // First open upgrades 13 -> 14 atomically in SQLite with `people_crm_backfill = '1'`.
+    let idx = reader(&lib);
+    assert_eq!(idx.version, INDEX_SCHEMA_VERSION);
+    drop(idx);
+    assert_eq!(meta_value(&lib, schema::PEOPLE_CRM_BACKFILL), "1");
+    assert!(!Index::review_upgrade_pending(lib.root()).unwrap());
+
+    // Simulate one unreadable person.md during backfill: SQLite clears `people_crm_backfill`
+    // only after `mark_pending` records CAIO durably so no skipped person is ever lost.
+    let caio_md = lib.person_dir(&pid(CAIO)).join("person.md");
+    let caio_bytes = std::fs::read(&caio_md).unwrap();
+    std::fs::write(&caio_md, b"{ broken").unwrap();
+    let partial = lib.write(Index::repair_pending).unwrap();
+    assert!(partial.rebuilt.is_none());
+    assert_eq!(partial.skipped.len(), 1);
+    assert_eq!(pending(&lib).people, BTreeSet::from([pid(CAIO)]));
+
+    std::fs::write(&caio_md, caio_bytes).unwrap();
+    let second = lib.write(Index::repair_pending).unwrap();
+    assert!(second.rebuilt.is_none());
+    assert!(second.skipped.is_empty());
+    assert!(!pending(&lib).needs_maintenance());
+
+    let listed = reader(&lib).list_people().unwrap();
+    let ana_row = listed.iter().find(|p| p.id == pid(ANA)).unwrap();
+    let caio_row = listed.iter().find(|p| p.id == pid(CAIO)).unwrap();
+    assert_eq!(ana_row.company.as_deref(), Some("Éclair Systems"));
+    assert_eq!(ana_row.role.as_deref(), Some("Ingénieur"));
+    assert_eq!(caio_row.company.as_deref(), Some("Beacon Works"));
+
+    // Re-simulate a v13 layout (as rebuilt by a pre-14 build on an older client) and
+    // re-upgrade via `Index::open`: backfill runs cleanly without a full rebuild.
+    downgrade_to_v13(&lib);
+    let idx = reader(&lib);
+    assert_eq!(idx.version, INDEX_SCHEMA_VERSION);
+    drop(idx);
+    assert!(pending(&lib).is_current());
+    assert!(pending(&lib).needs_maintenance());
+    let after_reupgrade = lib.write(Index::repair_pending).unwrap();
+    assert!(after_reupgrade.rebuilt.is_none());
+    assert!(!pending(&lib).needs_maintenance());
+    let ana_row = reader(&lib)
+        .list_people()
+        .unwrap()
+        .into_iter()
+        .find(|p| p.id == pid(ANA))
+        .unwrap();
+    assert_eq!(ana_row.company.as_deref(), Some("Éclair Systems"));
+    assert_eq!(ana_row.role.as_deref(), Some("Ingénieur"));
+
+    // Calling `Index::repair_pending` directly on an unmigrated v13 DB upgrades and backfills
+    // in one pass before any reader opens it.
+    downgrade_to_v13(&lib);
+    let direct = lib.write(Index::repair_pending).unwrap();
+    assert!(direct.rebuilt.is_none());
+    assert!(!pending(&lib).needs_maintenance());
+
+    // Setting `schema_version = '13'` while CRM columns already exist (idempotent guard)
+    // still upgrades cleanly without duplicate-column errors.
+    Connection::open(Index::path(lib.root()))
+        .unwrap()
+        .execute(
+            "UPDATE meta SET value = '13' WHERE key = 'schema_version'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(reader(&lib).version, INDEX_SCHEMA_VERSION);
+    lib.write(Index::repair_pending).unwrap();
+    assert!(!pending(&lib).needs_maintenance());
+}
+
+#[test]
+fn future_schema_version_ignores_review_upgrade_marker() {
+    let (_tmp, lib) = setup();
+    rebuild(&lib);
+    Connection::open(Index::path(lib.root()))
+        .unwrap()
+        .execute_batch(
+            "UPDATE meta SET value = '99' WHERE key = 'schema_version';
+             INSERT OR REPLACE INTO meta(key, value) VALUES ('review_rebuild_required', '1');",
+        )
+        .unwrap();
+    assert!(!Index::review_upgrade_pending(lib.root()).unwrap());
+    Index::try_upgrade_review_evidence(&lib, || Ok(())).unwrap();
+    assert_eq!(meta_value(&lib, "schema_version"), "99");
+    assert_eq!(meta_value(&lib, "review_rebuild_required"), "1");
+}
+
+#[test]
+fn repair_scope_handles_crm_backfill_narrowing_and_drift() {
+    let (_tmp, lib) = setup();
+    rebuild(&lib);
+    downgrade_to_v6(&lib);
+    let rebuild_scope = Index::repair_scope(&lib).unwrap();
+    assert!(rebuild_scope.health.rebuild);
+
+    // Narrowing from a full rebuild preview to CRM-backfill-only must be accepted.
+    rebuild(&lib);
+    downgrade_to_v13(&lib);
+    let backfill_scope = Index::repair_scope(&lib).unwrap();
+    assert!(backfill_scope.health.backfill_pending());
+    assert_eq!(backfill_scope.backfill_people(), 3);
+    assert!(rebuild_scope.check(&backfill_scope).unwrap());
+
+    // Narrowing to clean succeeds; previewing clean before a new pending item catches new backfill.
+    let (_tmp2, clean_lib) = setup();
+    rebuild(&clean_lib);
+    let mut ana = clean_lib.load_person(&pid(ANA)).unwrap();
+    ana.name = "Ana Changed".into();
+    clean_lib.write(|tx| tx.save_person(&ana)).unwrap();
+    let meeting_only = Index::repair_scope(&clean_lib).unwrap();
+    assert!(!meeting_only.health.backfill_pending());
+    downgrade_to_v13(&clean_lib);
+    let now_backfill = Index::repair_scope(&clean_lib).unwrap();
+    assert_eq!(
+        meeting_only.check(&now_backfill).unwrap_err().code(),
+        crate::confirmation::CHANGED_CODE
+    );
+
+    // Editing a person.md between backfill preview and confirmation fails closed.
+    let mut edited = lib.load_person(&pid(ANA)).unwrap();
+    edited.company = Some("Changed Mid-Preview".into());
+    std::fs::write(
+        lib.person_dir(&edited.id).join(paths::PERSON_MD),
+        crate::render::render_person_md(&edited, "").unwrap(),
+    )
+    .unwrap();
+    let after_edit = Index::repair_scope(&lib).unwrap();
+    assert_eq!(backfill_scope.health.people, after_edit.health.people);
+    assert_eq!(
+        backfill_scope.check(&after_edit).unwrap_err().code(),
+        crate::confirmation::CHANGED_CODE
+    );
+
+    // Narrowing backfill -> clean succeeds once repair finishes.
+    lib.write(Index::repair_pending).unwrap();
+    let clean_after = Index::repair_scope(&lib).unwrap();
+    assert!(backfill_scope.check(&clean_after).unwrap());
+}
+
+#[test]
+fn people_read_leaves_interrupted_merge_for_a_real_writer() {
+    let (_tmp, lib) = setup();
+    rebuild(&lib);
+    downgrade_to_v13(&lib);
+    let receipt = lib.root().join(".pending-line-merge.json");
+    let pending = br#"{"meeting":"m-abc123","original":"synthetic","writes":[]}"#;
+    std::fs::write(&receipt, pending).unwrap();
+    let (people, deferred) = Index::read_people(&lib, || Ok(())).unwrap();
+    assert!(deferred);
+    assert!(!people.is_empty());
+    assert_eq!(std::fs::read(receipt).unwrap(), pending);
+}
+
+#[test]
+fn read_only_version_13_index_reads_and_searches_people_without_crm() {
+    let (_tmp, lib) = setup();
+    rebuild(&lib);
+    downgrade_to_v13(&lib);
+    let mut conn =
+        Connection::open_with_flags(Index::path(lib.root()), OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    let version = migrate_if_writable(&mut conn, 13).unwrap();
+    assert_eq!(version, 13);
+    let index = Index {
+        conn,
+        lib_root: lib.root().to_owned(),
+        review_config: crate::config::Config::default(),
+        enrichment_name_style: crate::render::NameStyle::Raw,
+        read_only: true,
+        vectors: false,
+        version,
+    };
+    let people = index.list_people().unwrap();
+    assert!(!people.is_empty());
+    assert!(
+        people
+            .iter()
+            .all(|p| p.company.is_none() && p.role.is_none())
+    );
+    let hits = index.search_people_page("Ana", 10, None).unwrap();
+    assert_eq!(hits.items.len(), 1);
+    assert_eq!(hits.items[0].id, pid(ANA));
+}
+
+#[test]
+fn search_people_page_matches_company_and_role_folded() {
+    let (_tmp, lib) = setup();
+    lib.write(|tx| {
+        let mut ana = tx.library().load_person(&pid(ANA))?;
+        ana.company = Some("Éclair Systems".into());
+        ana.role = Some("Ingénieur".into());
+        tx.save_person(&ana)
+    })
+    .unwrap();
+    rebuild(&lib);
+
+    let idx = reader(&lib);
+    let by_company = idx.search_people_page("eclair", 10, None).unwrap();
+    assert_eq!(by_company.items.len(), 1);
+    assert_eq!(by_company.items[0].id, pid(ANA));
+
+    let by_role = idx.search_people_page("ingenieur", 10, None).unwrap();
+    assert_eq!(by_role.items.len(), 1);
+    assert_eq!(by_role.items[0].id, pid(ANA));
+
+    let cross_field = idx.search_people_page("ana eclair", 10, None).unwrap();
+    assert_eq!(cross_field.items.len(), 1);
+    assert_eq!(cross_field.items[0].id, pid(ANA));
 }
 
 mod paging;

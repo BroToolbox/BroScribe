@@ -1087,6 +1087,8 @@ fn field_label(field: PersonField) -> &'static str {
         PersonField::Name => "name",
         PersonField::Aliases => "other names",
         PersonField::Emails => "emails",
+        PersonField::Company => "company",
+        PersonField::Role => "role",
         PersonField::Notes => "notes",
     }
 }
@@ -3175,6 +3177,7 @@ impl PeopleView {
             name,
             emails: split_list(&form.emails, &[',', ';', ' ', '\n', '\t']),
             notes: form.notes,
+            ..ops::NewPersonSpec::default()
         };
         let cli = self.state.read(cx).cli().clone();
         let generation = editor.generation;

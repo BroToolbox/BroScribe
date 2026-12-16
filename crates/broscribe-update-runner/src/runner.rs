@@ -23,7 +23,12 @@ pub enum HandoffAction {
     Install { expected: UpdateExpectation },
     /// Restore the previous installation in place of exactly the
     /// installed, unconfirmed update `expected` names.
-    Rollback { expected: UpdateExpectation },
+    Rollback {
+        expected: UpdateExpectation,
+        /// Older commands saved the rollback record before handing off.
+        #[serde(default)]
+        agent_pid: Option<u32>,
+    },
     /// Finish or undo an interrupted replacement.
     Recover,
 }
@@ -338,7 +343,7 @@ fn step_with_updater(
         HandoffAction::Install { expected } => {
             updater.prepare_install(Some(expected))?;
         }
-        HandoffAction::Rollback { expected } => updater.awaiting_expected(expected)?,
+        HandoffAction::Rollback { expected, .. } => updater.awaiting_expected(expected)?,
         HandoffAction::Recover => updater.prepare_recovery()?,
     }
     // Orderly: the agent saves and exits; nothing records under the
@@ -370,8 +375,23 @@ fn step_with_updater(
                 to: installed.to,
             })
         }
-        HandoffAction::Rollback { expected } => Ok(RunnerOutcome::RolledBack {
-            restored: updater.rollback(expected, &lease)?,
+        HandoffAction::Rollback {
+            expected,
+            agent_pid,
+        } => Ok(RunnerOutcome::RolledBack {
+            restored: updater.rollback_with(expected, &lease, || {
+                if let Some(pid) = agent_pid {
+                    let mut record = crate::InstallRecord::for_rollback(
+                        expected,
+                        handoff.fence,
+                        *pid,
+                        handoff.agent_library.clone(),
+                    );
+                    record.runner_pid = Some(std::process::id());
+                    record.save(&handoff.data_dir)?;
+                }
+                Ok(())
+            })?,
         }),
         HandoffAction::Recover => Ok(match updater.recover(&lease)? {
             RecoveryOutcome::RolledBack { restored } => RunnerOutcome::RolledBack { restored },

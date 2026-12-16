@@ -2177,6 +2177,8 @@ impl Server {
                     name: None,
                     aliases: vec![],
                     emails: vec![],
+                    company: None,
+                    role: None,
                     notes_file: None,
                     spec_stdin: true,
                     expect_generation: Some(p.account_generation),

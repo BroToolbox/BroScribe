@@ -651,6 +651,20 @@
   "settings.general.setup_open": "Abrir assistente",
   "settings.general.setup_open_a11y": "Abrir assistente de configuração",
   "settings.general.setup_open_failed": "Não foi possível abrir o assistente de configuração.",
+  "settings.repair.title": "Reparar a biblioteca?",
+  "settings.repair.accept": "Reparar",
+  "settings.repair.current": "Antes de cada etapa, o BroScribe verifica os itens da prévia.",
+  "settings.repair.current_identity": "Antes de cada etapa, o BroScribe verifica os itens da prévia. As verificações em segundo plano usam as configurações em vigor quando são executadas.",
+  "settings.repair.profile_index": "Verificar no índice as entradas de {profiles} e {meetings}. Atualizar a empresa e o cargo com os dados dos perfis e remover as entradas de arquivos ausentes. Se for preciso reconstruir o índice, ele será substituído e os vetores de busca sem uso serão removidos.",
+  "settings.repair.profiles_pending": "O índice de busca precisa atualizar a empresa e o cargo com os dados dos perfis salvos.",
+  "settings.repair.profiles": {
+    "one": "{n} perfil",
+    "other": "{n} perfis"
+  },
+  "settings.repair.meetings": {
+    "one": "{n} reunião",
+    "other": "{n} reuniões"
+  },
   "settings.agent.heading": "BroScribe Agent",
   "settings.agent.help": "Grava e transcreve em segundo plano, mesmo quando você fecha a janela do app.",
   "settings.agent.restart": "Reiniciar agente",

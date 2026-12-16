@@ -10,12 +10,15 @@ use crate::{Error, Result};
 /// Version of the SQL layout below; a mismatch requires `index rebuild`,
 /// except the versions [`is_migratable`] accepts, which [`migrate`]
 /// upgrades in place.
-pub const INDEX_SCHEMA_VERSION: u32 = 13;
+pub const INDEX_SCHEMA_VERSION: u32 = 14;
 pub(super) const PRECISE_START_VERSION: u32 = 12;
 /// The first layout with Review placement evidence that accounts for visible conflicts.
 pub(super) const REVIEW_EVIDENCE_VERSION: u32 = 13;
+/// The first layout storing each person's optional `company` and `role`.
+pub(super) const PERSON_CRM_VERSION: u32 = 14;
 /// The last layout that stored a meeting's blanket unnamed voice tally.
 pub(super) const STORED_VOICE_TALLY_VERSION: u32 = 10;
+pub(super) const PEOPLE_CRM_BACKFILL: &str = "people_crm_backfill";
 
 /// The oldest layout [`migrate`] upgrades in place, step by step:
 /// - 4 → 5 added two `enrichments` columns, which every pre-5 row has at
@@ -43,6 +46,9 @@ pub(super) const STORED_VOICE_TALLY_VERSION: u32 = 10;
 /// - 11 → 12 backfilled precise UTC sort keys from the stored meeting dates.
 /// - 12 → 13 rebuilds Review evidence from library files so visible identity
 ///   conflicts stay actionable even without transcript or sample evidence.
+/// - 13 → 14 added each person's nullable `company` and `role` and records
+///   a targeted SQLite backfill mark so a rollback-and-reupgrade re-reads
+///   `people/*` without forcing a full FTS/window rebuild.
 pub(super) const OLDEST_MIGRATABLE: u32 = 4;
 
 /// Whether [`migrate`] upgrades layout `v` in place.
@@ -97,6 +103,8 @@ CREATE TABLE people(
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
     name_fold TEXT NOT NULL,
+    company TEXT,
+    role TEXT,
     is_self INTEGER NOT NULL,
     needs_review INTEGER NOT NULL,
     hue INTEGER NOT NULL DEFAULT 0
@@ -492,6 +500,28 @@ pub(super) fn migrate(conn: &Connection, from: u32) -> rusqlite::Result<()> {
     if from < REVIEW_EVIDENCE_VERSION {
         mark_review_rebuild_required(conn)?;
     }
+    if from < PERSON_CRM_VERSION {
+        let has_col = |name: &str| -> rusqlite::Result<bool> {
+            let mut stmt = conn.prepare("PRAGMA table_info(people)")?;
+            let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            for col in cols {
+                if col? == name {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        };
+        if !has_col("company")? {
+            conn.execute("ALTER TABLE people ADD COLUMN company TEXT", [])?;
+        }
+        if !has_col("role")? {
+            conn.execute("ALTER TABLE people ADD COLUMN role TEXT", [])?;
+        }
+        conn.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES (?1, '1')",
+            [PEOPLE_CRM_BACKFILL],
+        )?;
+    }
     conn.execute(
         "UPDATE meta SET value = ?1 WHERE key = 'schema_version'",
         [INDEX_SCHEMA_VERSION.to_string()],
@@ -523,7 +553,29 @@ pub(super) fn mark_review_rebuild_required(conn: &Connection) -> rusqlite::Resul
     Ok(())
 }
 
-fn has_mark(conn: &Connection, key: &str) -> Result<bool> {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub(super) struct PendingBackfill {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub people_crm: bool,
+}
+
+impl PendingBackfill {
+    pub(super) fn any(self) -> bool {
+        self.people_crm
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        !self.any()
+    }
+}
+
+pub(super) fn clear_backfill(conn: &Connection, key: &str) -> Result<()> {
+    conn.execute("DELETE FROM meta WHERE key = ?1", [key])
+        .map_err(db)?;
+    Ok(())
+}
+
+pub(super) fn has_mark(conn: &Connection, key: &str) -> Result<bool> {
     let mark: Option<String> = conn
         .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
         .optional()
@@ -534,7 +586,7 @@ fn has_mark(conn: &Connection, key: &str) -> Result<bool> {
 /// Clears the mark of [`rebuild_required`] (inside a rebuild).
 pub(super) fn clear_rebuild_required(conn: &Connection) -> Result<()> {
     conn.execute(
-        "DELETE FROM meta WHERE key IN ('rebuild_required', 'review_rebuild_required')",
+        "DELETE FROM meta WHERE key IN ('rebuild_required', 'review_rebuild_required', 'people_crm_backfill')",
         [],
     )
     .map_err(db)?;

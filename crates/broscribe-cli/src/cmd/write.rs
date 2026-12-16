@@ -877,6 +877,8 @@ pub(super) fn edit_person(ctx: &mut Ctx<'_>, a: PeopleEditArgs) -> Result<()> {
             remove_aliases,
             add_emails,
             remove_emails,
+            company: a.company,
+            role: a.role,
             notes: a
                 .notes_file
                 .as_deref()

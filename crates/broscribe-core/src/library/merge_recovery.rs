@@ -7,18 +7,25 @@ use serde::{Deserialize, Serialize};
 const PENDING: &str = ".pending-line-merge.json";
 
 impl Library {
+    pub(crate) fn transcript_merge_pending(root: &Path) -> Result<bool> {
+        let path = root.join(PENDING);
+        path.try_exists().map_err(|e| Error::io_at(&path, e))
+    }
+
     /// Keep a supported rollback from handing a half-published merge to a
     /// binary that cannot interpret its receipt. Protected locations include
     /// caches and dormant profiles, so don't create a library or open an index.
     pub fn guard_rollback(root: &Path) -> Result<Option<LockGuard>> {
         let marker = root.join(paths::INDEX_DIR);
-        let guard = if marker.try_exists().map_err(|e| Error::io_at(&marker, e))? {
+        let people = root.join(paths::PEOPLE_DIR);
+        let guard = if marker.try_exists().map_err(|e| Error::io_at(&marker, e))?
+            || people.try_exists().map_err(|e| Error::io_at(&people, e))?
+        {
             Some(LibraryLock::acquire(root, Duration::ZERO)?)
         } else {
             None
         };
-        let path = root.join(PENDING);
-        if path.try_exists().map_err(|e| Error::io_at(&path, e))? {
+        if Self::transcript_merge_pending(root)? {
             return Err(Error::Service {
                 code: "transcript_merge_pending",
                 message: format!(

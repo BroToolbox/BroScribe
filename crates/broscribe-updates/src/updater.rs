@@ -998,7 +998,7 @@ impl<'a> Updater<'a> {
         journal.updated_at = Utc::now();
         self.state.write_journal(&journal, self.platform)?;
         if let Err(error) = self.swap_in(&root, &incoming, &previous) {
-            self.restore(&mut journal)?;
+            self.restore(&mut journal, || Ok(()))?;
             return Err(error);
         }
         journal.phase = Phase::Swapped;
@@ -1009,7 +1009,7 @@ impl<'a> Updater<'a> {
             &journal.installed_signer,
             &journal.preserved_files,
         ) {
-            self.restore(&mut journal)?;
+            self.restore(&mut journal, || Ok(()))?;
             return Err(fail(
                 codes::VERIFICATION_FAILED,
                 format!("the installed update failed verification and was rolled back: {error}"),
@@ -1117,7 +1117,8 @@ impl<'a> Updater<'a> {
         self.lock_installation(&journal.install_root)?;
         self.check_stage(&journal)?;
         check_expected(expected, &journal)?;
-        self.check_restore_trees(&journal)
+        self.check_restore_trees(&journal)?;
+        self.guard_rollback(&journal).map(drop)
     }
 
     /// Restores the previous copy of the installed, unconfirmed update
@@ -1128,6 +1129,17 @@ impl<'a> Updater<'a> {
         expected: &UpdateExpectation,
         lease: &dyn InstallLease,
     ) -> Result<PayloadIdentity> {
+        self.rollback_with(expected, lease, || Ok(()))
+    }
+
+    /// Keep the install proof valid while the update can still be confirmed.
+    /// Record the rollback only once recovery owns the journal, before moving files.
+    pub fn rollback_with(
+        &mut self,
+        expected: &UpdateExpectation,
+        lease: &dyn InstallLease,
+        started: impl FnOnce() -> Result<()>,
+    ) -> Result<PayloadIdentity> {
         let mut journal = self.journal_in(Phase::Committed)?;
         self.lock_installation(&journal.install_root)?;
         self.check_stage(&journal)?;
@@ -1135,7 +1147,7 @@ impl<'a> Updater<'a> {
         self.check_restore_trees(&journal)?;
         lease.confirm()?;
         journal.fence = Some(lease.fence());
-        self.restore(&mut journal)
+        self.restore(&mut journal, started)
     }
 
     /// Qualifies the trees an interrupted swap would move before a restart or handoff.
@@ -1187,21 +1199,16 @@ impl<'a> Updater<'a> {
                 self.check_restore_trees(&journal)?;
                 lease.confirm()?;
                 journal.fence = Some(lease.fence());
-                let restored = self.restore(&mut journal)?;
+                let restored = self.restore(&mut journal, || Ok(()))?;
                 Ok(RecoveryOutcome::RolledBack { restored })
             }
         }
     }
 
-    /// Puts `journal.from` back at the installation root from wherever it
-    /// is, then removes the staging folder and the journal (the journal
-    /// last). Idempotent: every step is decided from the identities on disk,
-    /// so a restore interrupted at any point can run again. Nothing is
-    /// deleted unless the previous installation is back in place.
-    fn restore(&self, journal: &mut Journal) -> Result<PayloadIdentity> {
-        self.check_location(&journal.install_root)?;
-        self.check_location(&journal.staging)?;
-        self.check_restore_trees(journal)?;
+    fn guard_rollback(
+        &self,
+        journal: &Journal,
+    ) -> Result<Vec<Option<broscribe_core::lock::LockGuard>>> {
         // Both in-place rollback and the detached runner restore here. Hold
         // existing libraries through the swap and recheck profile settings,
         // which may have changed since staging.
@@ -1213,14 +1220,60 @@ impl<'a> Updater<'a> {
             .iter()
             .map(|p| broscribe_platform::stable_path(p))
             .collect();
-        let _guards = roots
+        let guards = roots
             .iter()
             .map(|p| broscribe_core::Library::guard_rollback(p))
             .collect::<Result<Vec<_>>>()?;
+        // Releases through 0.6.0 silently discard company and role on save.
+        // Fence a requested rollback before touching the journal. Interrupted
+        // swaps must still be able to restore a working installation.
+        if journal.phase == Phase::Committed
+            && release_version(&journal.from.version)
+                .is_none_or(|v| v <= semver::Version::new(0, 6, 0))
+        {
+            for root in &roots {
+                let dir = root.join(broscribe_core::paths::PEOPLE_DIR);
+                if !dir.try_exists().map_err(|e| Error::io_at(&dir, e))? {
+                    continue;
+                }
+                let library = broscribe_core::Library::open_existing(root)?;
+                // Include every profile the index reads, even linked directories.
+                for id in broscribe_core::index::person_ids_on_disk(&library)? {
+                    let person = library.load_person(&id).map_err(|_| fail(
+                        codes::DOWNGRADE,
+                        "Some profiles could not be checked for compatibility. Repair them before restoring the previous version.",
+                    ))?;
+                    if person.company.is_some() || person.role.is_some() {
+                        return Err(fail(
+                            codes::DOWNGRADE,
+                            "The previous version would erase saved company or role information when editing profiles. Keep this version to preserve it.",
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(guards)
+    }
+
+    /// Puts `journal.from` back at the installation root from wherever it
+    /// is, then removes the staging folder and the journal (the journal
+    /// last). Idempotent: every step is decided from the identities on disk,
+    /// so a restore interrupted at any point can run again. Nothing is
+    /// deleted unless the previous installation is back in place.
+    fn restore(
+        &self,
+        journal: &mut Journal,
+        started: impl FnOnce() -> Result<()>,
+    ) -> Result<PayloadIdentity> {
+        self.check_location(&journal.install_root)?;
+        self.check_location(&journal.staging)?;
+        self.check_restore_trees(journal)?;
+        let _guards = self.guard_rollback(journal)?;
         journal.phase = Phase::RollingBack;
         journal.owner_pid = std::process::id();
         journal.updated_at = Utc::now();
         self.state.write_journal(journal, self.platform)?;
+        started()?;
         let root = journal.install_root.clone();
         let slots = [journal.incoming(), journal.previous(), journal.discard()];
         if self.identity_at(&root).as_ref() != Some(&journal.from) {

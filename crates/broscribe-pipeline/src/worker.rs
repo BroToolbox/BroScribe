@@ -7673,6 +7673,7 @@ mod follow_up_tests {
                     name: "Synthetic Bo".into(),
                     emails: vec![],
                     notes: String::new(),
+                    ..ops::NewPersonSpec::default()
                 },
             )
         })

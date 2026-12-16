@@ -265,6 +265,7 @@ proptest! {
                         name: (*name).to_owned(),
                         emails: vec![format!("pv{i}@example.invalid")],
                         notes: format!("Notes for person {i}"),
+                        ..NewPersonSpec::default()
                     },
                 )?;
                 if i == 0 && first_is_self {
@@ -493,6 +494,7 @@ proptest! {
                     name: "Keep Example".into(),
                     emails: Vec::new(),
                     notes: String::new(),
+                    ..NewPersonSpec::default()
                 },
             )?;
             let b = ops::add_person(
@@ -502,6 +504,7 @@ proptest! {
                     name: "Source Example".into(),
                     emails: Vec::new(),
                     notes: String::new(),
+                    ..NewPersonSpec::default()
                 },
             )?;
             Ok((a.id, b.id))

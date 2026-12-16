@@ -800,7 +800,16 @@ fn confirmation_args(request: &Request, answer: &Value) -> Result<Vec<OsString>,
         .ok_or_else(missing_answer)
 }
 
+#[cfg(test)]
 fn preview_spec(request: &Request, answer: &Value) -> Result<kit::ConfirmSpec, String> {
+    preview_spec_in(request, answer, crate::i18n::Locale::EnUs)
+}
+
+fn preview_spec_in(
+    request: &Request,
+    answer: &Value,
+    locale: crate::i18n::Locale,
+) -> Result<kit::ConfirmSpec, String> {
     use kit::confirm_line as line;
 
     let spec = match request {
@@ -946,11 +955,16 @@ fn preview_spec(request: &Request, answer: &Value) -> Result<kit::ConfirmSpec, S
             spec
         }
         Request::Repair(scopes) => {
+            use crate::i18n::{Key, PluralKey, fmt_in, plural_in, t_in};
             require_dry_run(answer)?;
             let irreversible = scopes
                 .iter()
                 .any(|scope| matches!(scope, RepairScope::Temps | RepairScope::Identity));
-            let mut spec = confirmation("Repair the library?", "Repair library", irreversible);
+            let mut spec = confirmation(
+                t_in(locale, Key::SettingsRepairTitle),
+                t_in(locale, Key::SettingsRepairAccept),
+                irreversible,
+            );
             for &scope in scopes {
                 let finding = &answer["scopes"][scope.key()];
                 let n = |key: &str| finding[key].as_u64().ok_or_else(missing_answer);
@@ -969,11 +983,28 @@ fn preview_spec(request: &Request, answer: &Value) -> Result<kit::ConfirmSpec, S
                                 .as_array()
                                 .ok_or_else(missing_answer)?
                                 .len() as u64;
-                            format!(
-                                "Check pending index entries for {} and {}. Entries whose files are gone are removed. If a rebuild becomes necessary, it replaces the index and prunes unused search vectors.",
-                                crate::ui::format::count(meetings, "meeting", "meetings"),
-                                crate::ui::format::count(people, "person", "people"),
-                            )
+                            if pending["backfill_pending"] == true {
+                                // The preview already includes pending profiles in this count.
+                                let profiles = pending["backfill_people"]
+                                    .as_u64()
+                                    .filter(|&n| n >= people)
+                                    .ok_or_else(missing_answer)?;
+                                let profiles =
+                                    plural_in(locale, PluralKey::SettingsRepairProfiles, profiles);
+                                let meetings =
+                                    plural_in(locale, PluralKey::SettingsRepairMeetings, meetings);
+                                fmt_in(
+                                    locale,
+                                    Key::SettingsRepairProfileIndex,
+                                    &[("profiles", &profiles), ("meetings", &meetings)],
+                                )
+                            } else {
+                                format!(
+                                    "Check pending index entries for {} and {}. Entries whose files are gone are removed. If a rebuild becomes necessary, it replaces the index and prunes unused search vectors.",
+                                    crate::ui::format::count(meetings, "meeting", "meetings"),
+                                    crate::ui::format::count(people, "person", "people"),
+                                )
+                            }
                         };
                         spec.changes.push(line("settings-repair-index", words));
                         if let Some(skipped) = pending["skipped_meetings"].as_array() {
@@ -1027,12 +1058,13 @@ fn preview_spec(request: &Request, answer: &Value) -> Result<kit::ConfirmSpec, S
                 spec.caveat = Some(line("settings-repair-backups", ssd_caveat()));
             }
             if scopes.as_slice() != [RepairScope::Deletions] {
-                let words = if scopes.contains(&RepairScope::Identity) {
-                    "Each repair step checks the previewed items before it runs. Background rechecks use the settings in effect when they run."
+                let key = if scopes.contains(&RepairScope::Identity) {
+                    Key::SettingsRepairCurrentIdentity
                 } else {
-                    "Each repair step checks the previewed items before it runs."
+                    Key::SettingsRepairCurrent
                 };
-                spec.changes.push(line("settings-repair-current", words));
+                spec.changes
+                    .push(line("settings-repair-current", t_in(locale, key)));
             }
             spec
         }
@@ -1139,7 +1171,7 @@ impl SettingsView {
             return;
         }
         let Some(preview) = request.preview_args() else {
-            match preview_spec(&request, &Value::Null) {
+            match preview_spec_in(&request, &Value::Null, crate::i18n::locale(cx)) {
                 Ok(spec) => self.confirm_maintenance(
                     request,
                     MaintenanceApproval {
@@ -1215,7 +1247,7 @@ impl SettingsView {
                     );
                     return;
                 }
-                match preview_spec(&request, &answer) {
+                match preview_spec_in(&request, &answer, crate::i18n::locale(cx)) {
                     Ok(_) if operation == Retention && !retention_has_work(&answer) => {
                         let feedback = if answer["unreadable_jobs"]
                             .as_u64()
@@ -1587,7 +1619,9 @@ impl SettingsView {
     ) -> Result<Feedback, String> {
         let (kind, words) = match request {
             Request::Doctor => return doctor_feedback(value).ok_or_else(missing_answer),
-            Request::LibraryCheck => return library_feedback(value).ok_or_else(missing_answer),
+            Request::LibraryCheck => {
+                return library_feedback(value, crate::i18n::locale(cx)).ok_or_else(missing_answer);
+            }
             Request::Recheck => recheck_feedback(value).ok_or_else(missing_answer)?,
             Request::Summarise => {
                 let (done, queued, failed, skipped) =
@@ -1830,7 +1864,7 @@ fn doctor_feedback(value: &Value) -> Option<Feedback> {
         .collect()
 }
 
-fn library_feedback(value: &Value) -> Option<Feedback> {
+fn library_feedback(value: &Value, locale: crate::i18n::Locale) -> Option<Feedback> {
     let clean = value["clean"].as_bool()?;
     let mut lines = vec![if clean {
         (
@@ -1895,6 +1929,11 @@ fn library_feedback(value: &Value) -> Option<Feedback> {
         lines.push((
             StatusKind::Attention,
             "The search index needs a rebuild.".into(),
+        ));
+    } else if value["index"]["backfill_pending"] == true {
+        lines.push((
+            StatusKind::Attention,
+            crate::i18n::t_in(locale, crate::i18n::Key::SettingsRepairProfilesPending).into(),
         ));
     }
     if value["queue"]["error"].is_string() {
@@ -2247,6 +2286,30 @@ mod tests {
         );
         answer["scopes"]["index"]["pending"]["skipped_meetings"] = json!(["m-0000a1", "m-0000a2"]);
         has_line(&answer, "2 meetings can't be read and stay pending.");
+    }
+
+    #[test]
+    fn index_preview_counts_pending_profiles_once_during_an_upgrade() {
+        use crate::i18n::Locale;
+        let request = Request::Repair(vec![RepairScope::Index]);
+        let mut answer = json!({
+            "dry_run": true,
+            "scopes": {"index": {"pending": {
+                "rebuild": false, "meetings": ["m-0000a1"], "people": ["p-0000a1"],
+                "backfill_pending": true, "backfill_people": 2
+            }}}
+        });
+        for (locale, profiles, meetings) in [
+            (Locale::EnUs, "2 profiles", "1 meeting"),
+            (Locale::FrFr, "2 profils", "1 réunion"),
+            (Locale::PtBr, "2 perfis", "1 reunião"),
+        ] {
+            let spec = preview_spec_in(&request, &answer, locale).unwrap();
+            let text = &spec.changes[0].1;
+            assert!(text.contains(profiles) && text.contains(meetings), "{text}");
+        }
+        answer["scopes"]["index"]["pending"]["backfill_people"] = Value::Null;
+        assert!(preview_spec(&request, &answer).is_err());
     }
 
     #[test]

@@ -6329,8 +6329,8 @@ fn retire_absent_discards(s: &Arc<Shared>) {
 /// state.
 fn maintain_index(s: &Arc<Shared>) {
     retire_absent_discards(s);
-    let current =
-        broscribe_core::index::Index::health_for(&s.lib).is_ok_and(|health| health.is_current());
+    let current = broscribe_core::index::Index::health_for(&s.lib)
+        .is_ok_and(|health| !health.needs_maintenance());
     let before = lock(&s.index).clone();
     if current && before == IndexState::Current {
         return;

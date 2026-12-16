@@ -2356,15 +2356,12 @@ pub(crate) enum PeopleCmd {
     /// Remember that two profiles are separate people (IDs, names, aliases or e-mails).
     NotSame { a: String, b: String },
 
-    /// Create a person without voice data from name, optional emails and notes.
-    Add {
-        /// Read the JSON person fields from stdin.
-        #[arg(long, required = true)]
-        spec_stdin: bool,
-    },
+    /// Create a person without voice data from name, optional aliases, emails,
+    /// company, role and notes.
+    Add(PeopleAddArgs),
     /// List people (the default).
     List {
-        /// Match a name, alias, e-mail or ID.
+        /// Match a name, alias, e-mail, company, role or ID.
         query: Option<String>,
     },
     /// List the sources and playback ranges of a person's voice samples.
@@ -2444,6 +2441,34 @@ pub(crate) struct LookupSpec {
 }
 
 #[derive(Debug, Args)]
+pub(crate) struct PeopleAddArgs {
+    /// Read the JSON person fields from stdin.
+    #[arg(
+        long,
+        conflicts_with_all = ["name", "aliases", "emails", "company", "role", "notes_file"]
+    )]
+    pub spec_stdin: bool,
+    /// Display name (required unless `--spec-stdin` is given).
+    #[arg(long, required_unless_present = "spec_stdin")]
+    pub name: Option<String>,
+    /// Alias (repeatable).
+    #[arg(long = "alias", value_name = "ALIAS")]
+    pub aliases: Vec<String>,
+    /// E-mail address (repeatable).
+    #[arg(long = "email", value_name = "EMAIL")]
+    pub emails: Vec<String>,
+    /// Company / organisation.
+    #[arg(long)]
+    pub company: Option<String>,
+    /// Role / job title.
+    #[arg(long)]
+    pub role: Option<String>,
+    /// Read initial notes from this file.
+    #[arg(long, value_name = "FILE")]
+    pub notes_file: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
 pub(crate) struct PeopleEditArgs {
     /// Person ID, e-mail, name or alias.
     pub person: String,
@@ -2456,14 +2481,23 @@ pub(crate) struct PeopleEditArgs {
     /// `+email` or `email` adds, `-email` removes (repeatable).
     #[arg(long = "email", value_name = "[+|-]EMAIL", allow_hyphen_values = true)]
     pub emails: Vec<String>,
+    /// Company / organisation (empty clears it).
+    #[arg(long)]
+    pub company: Option<String>,
+    /// Role / job title (empty clears it).
+    #[arg(long)]
+    pub role: Option<String>,
     /// Replace the notes with this file's text (an empty file clears them).
     #[arg(long, value_name = "FILE")]
     pub notes_file: Option<PathBuf>,
     /// Read the whole edit from stdin instead, as `ops::PersonEditSpec`
-    /// (name, alias and e-mail changes, notes and the optional `expected`
+    /// (name, alias, e-mail, company, role changes, notes and the optional `expected`
     /// revision the caller saw), so nothing typed appears in argv (the app's
     /// path). The result carries the new `revision` and an `undo_id`.
-    #[arg(long, conflicts_with_all = ["name", "aliases", "emails", "notes_file"])]
+    #[arg(
+        long,
+        conflicts_with_all = ["name", "aliases", "emails", "company", "role", "notes_file"]
+    )]
     pub spec_stdin: bool,
     /// Commit only while the directory account remains at this generation.
     /// Google: google:N. Microsoft: PROVIDER/ACCOUNT_ID:N.
