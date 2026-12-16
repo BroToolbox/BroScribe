@@ -35,6 +35,8 @@ pub(super) struct SpeakerGroupingEditor {
     in_flight_revision: Option<u64>,
     pending_saves: BTreeMap<String, (SpeakerGrouping, u64)>,
     last_dispatched: Option<SpeakerGrouping>,
+    drain_error: Option<String>,
+    unresolved_failure: bool,
 }
 
 impl SpeakerGroupingEditor {
@@ -61,6 +63,8 @@ impl SpeakerGroupingEditor {
             in_flight_revision: None,
             pending_saves: BTreeMap::new(),
             last_dispatched: None,
+            drain_error: None,
+            unresolved_failure: false,
         }
     }
 
@@ -228,6 +232,23 @@ impl SettingsView {
             || !self.speaker_grouping.pending_saves.is_empty()
     }
 
+    pub(super) fn speaker_grouping_has_unresolved_failure(&self) -> bool {
+        self.speaker_grouping.unresolved_failure
+    }
+
+    pub(super) fn sync_speaker_grouping(
+        &mut self,
+        model: String,
+        saved: SpeakerGrouping,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.speaker_grouping.model != model {
+            self.flush_or_cancel_speaker_grouping_debounce(cx);
+        }
+        self.speaker_grouping.sync(model, saved, window, cx);
+    }
+
     pub(super) fn defer_exit_if_speaker_grouping_saving(
         &mut self,
         window: &mut Window,
@@ -259,14 +280,14 @@ impl SettingsView {
         self.speaker_grouping.draft_revision += 1;
         cx.notify();
         if !self.speaker_grouping.custom_open {
-            if !self.speaker_grouping_busy() {
+            if !self.speaker_grouping_busy() && !self.speaker_grouping.unresolved_failure {
                 self.maybe_switch_library(cx);
             }
             return;
         }
         let locale = i18n::locale(cx);
         let Ok(grouping) = self.speaker_grouping.custom(locale, cx) else {
-            if !self.speaker_grouping_busy() {
+            if !self.speaker_grouping_busy() && !self.speaker_grouping.unresolved_failure {
                 self.maybe_switch_library(cx);
             }
             return;
@@ -285,7 +306,7 @@ impl SettingsView {
             })
             .unwrap_or(self.speaker_grouping.saved);
         if grouping == effective {
-            if !self.speaker_grouping_busy() {
+            if !self.speaker_grouping_busy() && !self.speaker_grouping.unresolved_failure {
                 self.maybe_switch_library(cx);
             }
             return;
@@ -368,7 +389,7 @@ impl SettingsView {
             return;
         }
         if grouping == self.speaker_grouping.saved {
-            if !self.speaker_grouping_busy() {
+            if !self.speaker_grouping_busy() && !self.speaker_grouping.unresolved_failure {
                 self.maybe_switch_library(cx);
             }
             return;
@@ -405,53 +426,7 @@ impl SettingsView {
             let result = task.await;
             let exit = this
                 .update(cx, |this, cx| {
-                    this.speaker_grouping.in_flight_model = None;
-                    this.speaker_grouping.last_dispatched = None;
-                    this.speaker_grouping.in_flight_revision = None;
-                    let ok = result.is_ok();
-                    this.finish_save_cause(CONTROL, result, cx);
-                    loop {
-                        let active_model = this.speaker_grouping.model.clone();
-                        let next = this
-                            .speaker_grouping
-                            .pending_saves
-                            .remove(&active_model)
-                            .map(|(next_grouping, next_rev)| {
-                                (active_model, next_grouping, next_rev)
-                            })
-                            .or_else(|| {
-                                this.speaker_grouping.pending_saves.pop_first().map(
-                                    |(m, (next_grouping, next_rev))| (m, next_grouping, next_rev),
-                                )
-                            });
-                        let Some((next_model, next_grouping, next_rev)) = next else {
-                            break;
-                        };
-                        let current = this.state.read(cx).config().speaker_grouping(&next_model);
-                        if next_grouping != current {
-                            this.dispatch_speaker_grouping_save(
-                                next_model,
-                                next_grouping,
-                                next_rev,
-                                cx,
-                            );
-                            return None;
-                        }
-                    }
-                    if !this.saving.contains(CONTROL)
-                        && this.speaker_grouping.pending_saves.is_empty()
-                    {
-                        this.maybe_switch_library(cx);
-                        if let Some((handle, on_resolved)) =
-                            this.exit_on_speaker_grouping_save.take()
-                        {
-                            if ok {
-                                return Some((handle, on_resolved));
-                            }
-                            super::clear_pending_transitions(cx);
-                        }
-                    }
-                    None
+                    this.on_speaker_grouping_save_finished(result, cx)
                 })
                 .ok()
                 .flatten();
@@ -460,6 +435,61 @@ impl SettingsView {
             }
         })
         .detach();
+    }
+
+    fn on_speaker_grouping_save_finished(
+        &mut self,
+        result: Result<(), String>,
+        cx: &mut Context<Self>,
+    ) -> Option<(gpui::AnyWindowHandle, super::SettingsExit)> {
+        self.speaker_grouping.in_flight_model = None;
+        self.speaker_grouping.last_dispatched = None;
+        self.speaker_grouping.in_flight_revision = None;
+        let err_cause = result.as_ref().err().cloned();
+        self.finish_save_cause(CONTROL, result, cx);
+        if let Some(cause) = err_cause
+            && self.speaker_grouping.drain_error.is_none()
+        {
+            self.speaker_grouping.drain_error = Some(cause);
+        }
+        loop {
+            let active_model = self.speaker_grouping.model.clone();
+            let next = self
+                .speaker_grouping
+                .pending_saves
+                .remove(&active_model)
+                .map(|(next_grouping, next_rev)| (active_model, next_grouping, next_rev))
+                .or_else(|| {
+                    self.speaker_grouping
+                        .pending_saves
+                        .pop_first()
+                        .map(|(m, (next_grouping, next_rev))| (m, next_grouping, next_rev))
+                });
+            let Some((next_model, next_grouping, next_rev)) = next else {
+                break;
+            };
+            let current = self.state.read(cx).config().speaker_grouping(&next_model);
+            if next_grouping != current {
+                self.dispatch_speaker_grouping_save(next_model, next_grouping, next_rev, cx);
+                return None;
+            }
+        }
+        if !self.saving.contains(CONTROL) && self.speaker_grouping.pending_saves.is_empty() {
+            if let Some(cause) = self.speaker_grouping.drain_error.take() {
+                self.speaker_grouping.unresolved_failure = true;
+                if self.setting_notices.get(CONTROL).is_none_or(|n| !n.error) {
+                    self.finish_save_cause(CONTROL, Err(cause), cx);
+                }
+                if self.exit_on_speaker_grouping_save.take().is_some() {
+                    super::clear_pending_transitions(cx);
+                }
+                return None;
+            }
+            self.speaker_grouping.unresolved_failure = false;
+            self.maybe_switch_library(cx);
+            return self.exit_on_speaker_grouping_save.take();
+        }
+        None
     }
 
     fn cancel_custom_speaker_grouping(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -474,6 +504,10 @@ impl SettingsView {
                 self.speaker_grouping.last_dispatched = None;
             }
         }
+        if !self.saving.contains(CONTROL) {
+            self.speaker_grouping.drain_error = None;
+        }
+        self.speaker_grouping.unresolved_failure = false;
         self.speaker_grouping
             .pending_saves
             .remove(&self.speaker_grouping.model);
@@ -1135,6 +1169,7 @@ mod tests {
         visual.simulate_input("72");
         visual.run_until_parked();
         let data_dir = state.read_with(visual, |s, _| s.paths().data_dir.clone());
+        let window_id = visual.update(|window, _| window.window_handle().window_id());
         visual.update(|window, cx| {
             let ready = view.update(cx, |v, cx| {
                 v.should_close(window, cx, crate::ui::windows::close_window_checked)
@@ -1148,6 +1183,14 @@ mod tests {
         assert_eq!(
             Config::load(&data_dir).unwrap().speaker_grouping(&model),
             SpeakerGrouping::custom(Some(72.0), Some(80.0)).unwrap()
+        );
+        assert!(
+            !cx.update(|cx| {
+                cx.windows()
+                    .into_iter()
+                    .any(|live| live.window_id() == window_id)
+            }),
+            "deferred should_close callback must close the Settings window after save completes"
         );
     }
 
@@ -1212,6 +1255,106 @@ mod tests {
                 saved.speaker_grouping(&model_b),
                 SpeakerGrouping::CONSERVATIVE
             );
+        });
+    }
+
+    #[gpui::test]
+    fn model_switch_during_debounce_flushes_original_model_and_failure_during_drain_blocks_exit_and_restart(
+        cx: &mut TestAppContext,
+    ) {
+        // R4 Astra M1: switching active model via AppState before 400 ms elapses must flush Model A first.
+        let (dir_a, model_a, state_a, view_a, visual_a) =
+            custom_open_in_speech_and_voices(cx, SpeakerGrouping::STANDARD);
+        visual_a.update(|window, cx| {
+            let suggest = view_a.read(cx).speaker_grouping.suggest.clone();
+            suggest.focus_handle(cx).focus(window, cx);
+            suggest.update(cx, |input, cx| input.set_value("", window, cx));
+        });
+        super::super::tests::draw_twice(visual_a);
+        visual_a.simulate_input("65");
+        visual_a.run_until_parked();
+        let data_dir_a = state_a.read_with(visual_a, |s, _| s.paths().data_dir.clone());
+        let _keep_dir_a = dir_a;
+        let model_b = "synthetic-model-b".to_owned();
+        let (switched_cfg, ()) = Config::update(&data_dir_a, |cfg| {
+            cfg.profile.speaker_embedding = model_b.clone();
+            cfg.set_speaker_grouping(&model_b, SpeakerGrouping::STANDARD);
+            Ok(())
+        })
+        .unwrap();
+        visual_a.update(|_, cx| {
+            state_a.update(cx, |s, cx| s.set_config(switched_cfg, cx));
+        });
+        visual_a.run_until_parked();
+        visual_a.update(|_, cx| {
+            assert_eq!(
+                Config::load(&data_dir_a)
+                    .unwrap()
+                    .speaker_grouping(&model_a),
+                SpeakerGrouping::custom(Some(65.0), Some(80.0)).unwrap(),
+                "debounced edit on original model must flush before switching editor to new model"
+            );
+            assert_eq!(view_a.read(cx).speaker_grouping.model, model_b);
+            assert!(!view_a.read(cx).speaker_grouping.custom_open);
+        });
+
+        // R4 Astra M2: failure on Model A followed by queued Model B preserves error notice, blocks deferred exit and library restart until resolved.
+        static EXIT_RAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        fn fail_if_called(_: &mut Window, _: &mut App) {
+            EXIT_RAN.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        EXIT_RAN.store(false, std::sync::atomic::Ordering::SeqCst);
+
+        let (dir_fail, model_1, state_fail, view_fail, visual_fail) =
+            custom_open_in_speech_and_voices(cx, SpeakerGrouping::STANDARD);
+        let model_2 = "synthetic-model-2".to_owned();
+        let next_lib = dir_fail.path().join("other-lib");
+        visual_fail.update(|window, cx| {
+            let exit = view_fail.update(cx, |view, cx| {
+                assert!(view.begin_save(CONTROL, cx));
+                view.speaker_grouping.in_flight_model = Some(model_1.clone());
+                view.speaker_grouping
+                    .pending_saves
+                    .insert(model_2.clone(), (SpeakerGrouping::CONSERVATIVE, 2));
+                view.exit_on_speaker_grouping_save = Some((window.window_handle(), fail_if_called));
+                view.library_switch = super::super::LibrarySwitch::Waiting(next_lib.clone());
+                view.on_speaker_grouping_save_finished(Err("synthetic write error".into()), cx)
+            });
+            assert!(exit.is_none());
+        });
+        visual_fail.run_until_parked();
+        visual_fail.update(|window, cx| {
+            assert!(!EXIT_RAN.load(std::sync::atomic::Ordering::SeqCst));
+            let saved = Config::load(&state_fail.read(cx).paths().data_dir).unwrap();
+            assert_eq!(
+                saved.speaker_grouping(&model_2),
+                SpeakerGrouping::CONSERVATIVE
+            );
+            let v = view_fail.read(cx);
+            assert!(v.speaker_grouping_has_unresolved_failure());
+            assert!(
+                v.setting_notices
+                    .get(CONTROL)
+                    .is_some_and(|n| n.error && n.text.contains("synthetic write error"))
+            );
+            assert_eq!(
+                v.localized_notices.get(CONTROL),
+                Some(&super::super::SettingNoticeKind::SaveFailed(
+                    "synthetic write error".into()
+                ))
+            );
+            assert!(matches!(
+                v.library_switch,
+                super::super::LibrarySwitch::Waiting(_)
+            ));
+
+            // Resolving via Escape clears unresolved failure and lets deferred switch proceed.
+            view_fail.update(cx, |v, cx| v.cancel_custom_speaker_grouping(window, cx));
+            assert!(!view_fail.read(cx).speaker_grouping_has_unresolved_failure());
+            assert!(!matches!(
+                view_fail.read(cx).library_switch,
+                super::super::LibrarySwitch::Waiting(_)
+            ));
         });
     }
 }

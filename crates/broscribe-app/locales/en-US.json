@@ -1330,7 +1330,7 @@
   "settings.privacy.updates_title": "Updates",
   "settings.privacy.updates_note": "When automatic checks are on, BroScribe checks its update feed after startup if due and every 6 hours.",
   "settings.privacy.downloads_title": "Model downloads",
-  "settings.privacy.downloads_note": "Downloading a speech or helper model contacts only the host listed for that model.",
+  "settings.privacy.downloads_note": "Downloading a speech or helper model connects to the source listed for that model and any HTTPS download redirects.",
   "settings.privacy.badge_on": "On",
   "settings.privacy.badge_off": "Off",
   "settings.privacy.badge_skill_only": "Skill only",

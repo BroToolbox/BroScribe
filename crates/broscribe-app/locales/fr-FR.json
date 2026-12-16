@@ -1174,7 +1174,7 @@
   "settings.privacy.updates_title": "Mises à jour",
   "settings.privacy.updates_note": "Quand les vérifications automatiques sont activées, BroScribe consulte le flux au démarrage puis toutes les 6 heures.",
   "settings.privacy.downloads_title": "Téléchargements de modèles",
-  "settings.privacy.downloads_note": "Télécharger un modèle vocal ou auxiliaire contacte uniquement l’hôte indiqué pour ce modèle.",
+  "settings.privacy.downloads_note": "Télécharger un modèle vocal ou auxiliaire se connecte à la source indiquée pour ce modèle et aux redirections HTTPS du téléchargement.",
   "settings.privacy.badge_on": "Activé",
   "settings.privacy.badge_off": "Désactivé",
   "settings.privacy.badge_skill_only": "Compétence seule",

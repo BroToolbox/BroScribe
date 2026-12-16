@@ -16,7 +16,10 @@ impl SettingsView {
             }
             LibrarySwitch::Waiting(path) => {
                 let name = folder_name(path);
-                if self.has_unsaved_edits(cx) || super::other_window_drafts(cx) {
+                if self.has_unsaved_edits(cx)
+                    || self.speaker_grouping_has_unresolved_failure()
+                    || super::other_window_drafts(cx)
+                {
                     format!(
                         "Save or discard your edits in People, Settings or Recording controls to finish switching to “{name}”. Keep Settings open."
                     )

@@ -1760,8 +1760,7 @@ impl SettingsView {
                 let model = config.profile.speaker_embedding.clone();
                 let grouping = config.speaker_grouping(&model);
                 let naming = config.speaker_naming(&model);
-                this.speaker_grouping
-                    .sync(model.clone(), grouping, window, cx);
+                this.sync_speaker_grouping(model.clone(), grouping, window, cx);
                 this.speaker_naming.sync(model, naming, window, cx);
                 if saved != this.last_observed_instructions {
                     this.last_observed_instructions = saved.clone();
@@ -3146,7 +3145,10 @@ impl SettingsView {
             self.report_setting("library", Ok("That library is already open.".into()), cx);
             return;
         }
-        if self.has_unsaved_edits(cx) || other_window_drafts(cx) {
+        if self.has_unsaved_edits(cx)
+            || self.speaker_grouping_has_unresolved_failure()
+            || other_window_drafts(cx)
+        {
             self.report_setting("library", Err(EXIT_DRAFTS.into()), cx);
             return;
         }
@@ -3205,6 +3207,7 @@ impl SettingsView {
             return;
         }
         if self.has_unsaved_edits(cx)
+            || self.speaker_grouping_has_unresolved_failure()
             || other_window_drafts(cx)
             || library_activity_busy(self.state.read(cx), self.imports.read(cx), cx)
         {
