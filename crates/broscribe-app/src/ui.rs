@@ -1087,7 +1087,7 @@ impl MainWindow {
             return;
         }
         if let Some(settings) = &self.settings {
-            settings.update(cx, |view, cx| view.on_leave_embedded(cx));
+            settings.update(cx, |view, cx| view.on_leave_embedded(window, cx));
         }
         self.settings_open = false;
         self.last_settings_page = None;

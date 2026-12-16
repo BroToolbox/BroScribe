@@ -1177,6 +1177,8 @@
   "settings.privacy.downloads_note": "Télécharger un modèle vocal ou auxiliaire se connecte à la source indiquée pour ce modèle et aux redirections HTTPS du téléchargement.",
   "settings.privacy.badge_on": "Activé",
   "settings.privacy.badge_off": "Désactivé",
+  "settings.privacy.badge_command_and_skill": "Commande et compétence",
+  "settings.privacy.badge_command_only": "Commande seule",
   "settings.privacy.badge_skill_only": "Compétence seule",
   "settings.privacy.badge_connected": "Connecté",
   "settings.privacy.badge_local_only": "Cet ordinateur seul",

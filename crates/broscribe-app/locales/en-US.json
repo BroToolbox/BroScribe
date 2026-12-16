@@ -1333,6 +1333,8 @@
   "settings.privacy.downloads_note": "Downloading a speech or helper model connects to the source listed for that model and any HTTPS download redirects.",
   "settings.privacy.badge_on": "On",
   "settings.privacy.badge_off": "Off",
+  "settings.privacy.badge_command_and_skill": "Command and skill",
+  "settings.privacy.badge_command_only": "Command only",
   "settings.privacy.badge_skill_only": "Skill only",
   "settings.privacy.badge_connected": "Connected",
   "settings.privacy.badge_local_only": "This computer only",

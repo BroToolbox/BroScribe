@@ -179,6 +179,7 @@ pub(crate) struct ChoiceOption {
     id: ElementId,
     label: SharedString,
     checked: bool,
+    allow_reselect: bool,
     accessibility_label: Option<SharedString>,
     disabled: bool,
     dimmed: bool,
@@ -224,6 +225,11 @@ impl ChoiceOption {
         self.focus = Some(focus.clone());
         self
     }
+
+    pub(crate) fn allow_reselect(mut self, allow: bool) -> Self {
+        self.allow_reselect = allow;
+        self
+    }
 }
 
 pub(crate) fn choice(
@@ -236,6 +242,7 @@ pub(crate) fn choice(
         id: id.into(),
         label: label.into(),
         checked,
+        allow_reselect: false,
         accessibility_label: None,
         disabled: false,
         dimmed: false,
@@ -527,6 +534,9 @@ fn choice_radio(
         });
     let label = option.label.clone();
     let choose = option.choose.clone();
+    let allow_reselect = option.allow_reselect && checked && !disabled;
+    let reselect_click = choose.clone();
+    let reselect_key = choose.clone();
     let radio = gpui::base::Radio::new(id)
         .accessibility_label(
             option
@@ -541,6 +551,18 @@ fn choice_radio(
         // From 0, as AccessKit counts (see `InSet`).
         .set_position(index, size)
         .on_change(move |_, _, window, cx| choose(window, cx))
+        .when(allow_reselect, |radio| {
+            radio
+                .on_click(move |_, window, cx| reselect_click(window, cx))
+                .on_key_down(move |event, window, cx| {
+                    if !event.keystroke.modifiers.modified()
+                        && matches!(event.keystroke.key.as_str(), "space" | "enter")
+                    {
+                        reselect_key(window, cx);
+                        cx.stop_propagation();
+                    }
+                })
+        })
         .flex()
         .items_start()
         .gap_2()
@@ -582,6 +604,10 @@ fn segmented_choice(
     let colours = brand(cx);
     let theme = cx.theme();
     let hover = theme.muted;
+    let allow_reselect = option.allow_reselect && option.checked && !option.disabled;
+    let choose = option.choose;
+    let reselect_click = choose.clone();
+    let reselect_key = choose.clone();
     let radio = gpui::base::Radio::new(option.id)
         .accessibility_label(
             option
@@ -595,7 +621,19 @@ fn segmented_choice(
         // From 0, as AccessKit counts (see `InSet`), though gpui-base's
         // documentation says one-based.
         .set_position(index, size)
-        .on_change(move |_, _, window, cx| (option.choose)(window, cx))
+        .on_change(move |_, _, window, cx| choose(window, cx))
+        .when(allow_reselect, |radio| {
+            radio
+                .on_click(move |_, window, cx| reselect_click(window, cx))
+                .on_key_down(move |event, window, cx| {
+                    if !event.keystroke.modifiers.modified()
+                        && matches!(event.keystroke.key.as_str(), "space" | "enter")
+                    {
+                        reselect_key(window, cx);
+                        cx.stop_propagation();
+                    }
+                })
+        })
         .flex()
         .items_center()
         .min_h(CONTROL_SM)

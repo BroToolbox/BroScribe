@@ -39,6 +39,14 @@ fn ai_tools_badge(locale: Locale, state: AiToolsPrivacyState) -> (kit::BadgeTone
             kit::BadgeTone::Suggested,
             i18n::t_in(locale, Key::SettingsPrivacyBadgeOn),
         ),
+        AiToolsPrivacyState::CommandAndSkill => (
+            kit::BadgeTone::Quiet,
+            i18n::t_in(locale, Key::SettingsPrivacyBadgeCommandAndSkill),
+        ),
+        AiToolsPrivacyState::CommandOnly => (
+            kit::BadgeTone::Quiet,
+            i18n::t_in(locale, Key::SettingsPrivacyBadgeCommandOnly),
+        ),
         AiToolsPrivacyState::SkillOnly => (
             kit::BadgeTone::Quiet,
             i18n::t_in(locale, Key::SettingsPrivacyBadgeSkillOnly),

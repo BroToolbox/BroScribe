@@ -2354,19 +2354,24 @@ impl SettingsView {
         self.apply_page_follow_up(follow_up, focus_content, window, cx);
     }
 
-    pub(crate) fn on_leave_embedded(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn on_leave_embedded(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.active = false;
-        self.reset_page_transient_state(self.window_page, cx);
-        self.clear_speaker_grouping_unresolved_failure(cx);
+        self.reset_page_transient_state(self.window_page, window, cx);
+        self.discard_speaker_grouping_failure_and_draft(window, cx);
     }
 
-    fn reset_page_transient_state(&mut self, page: Option<SettingsPage>, cx: &mut Context<Self>) {
+    fn reset_page_transient_state(
+        &mut self,
+        page: Option<SettingsPage>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.your_voice_pending = false;
         self.your_voice_visit = self.your_voice_visit.wrapping_add(1);
         match page {
             Some(SettingsPage::SpeechAndVoices) => {
                 self.flush_or_cancel_speaker_grouping_debounce(cx);
-                self.clear_speaker_grouping_unresolved_failure(cx);
+                self.discard_speaker_grouping_failure_and_draft(window, cx);
             }
             Some(SettingsPage::SummariesAndAi) => {
                 self.providers.update(cx, |view, cx| view.reset_drafts(cx))
@@ -2537,13 +2542,13 @@ impl SettingsView {
     pub(crate) fn set_page(
         &mut self,
         page: SettingsPage,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.window_page == Some(page) {
             return;
         }
-        self.reset_page_transient_state(self.window_page, cx);
+        self.reset_page_transient_state(self.window_page, window, cx);
         self.refresh_page_data(page, cx);
         self.window_page = Some(page);
         self.page_scroll.set_offset(gpui::point(px(0.), px(0.)));
@@ -12425,7 +12430,8 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
             TestCli::fake(move |req, _| {
                 let full = req.full_joined();
                 crate::test_support::append_log_line(&log_path, &full);
-                let local_mode = std::fs::read_to_string(&mode_file).unwrap_or_default() == "local";
+                let mode = std::fs::read_to_string(&mode_file).unwrap_or_default();
+                let mode = mode.trim();
                 if full.contains("providers list") {
                     return Ok(serde_json::json!({"providers": [
                         {
@@ -12441,35 +12447,45 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
                     ]}));
                 }
                 if full.contains("agents status") {
+                    let link_state = if mode == "skill" { "missing" } else { "ours" };
+                    let skills = if matches!(mode, "skill" | "both") {
+                        serde_json::json!([{
+                            "target": "claude",
+                            "path": "/synthetic/.claude",
+                            "state": "current"
+                        }])
+                    } else {
+                        serde_json::json!([])
+                    };
                     return Ok(serde_json::json!({
-                        "cli": {"path": "/synthetic/bin/broscribe", "link": {"state": "ours", "path": "/synthetic/link"}},
+                        "cli": {"path": "/synthetic/bin/broscribe", "link": {"state": link_state, "path": "/synthetic/link"}},
                         "agents": [],
-                        "skills": [],
-                        "mcp": {"enabled": !local_mode}
+                        "skills": skills,
+                        "mcp": {"enabled": mode == "cloud"}
                     }));
                 }
                 if full.contains("integrations status") {
                     return Ok(serde_json::json!({
-                        "integrations": if local_mode {
+                        "integrations": if mode == "cloud" {
+                            serde_json::json!([{
+                                "integration": "google",
+                                "configured": true,
+                                "state": {"generation": 1, "selection_generation": 1, "status": "active", "native_calendar_ids": []}
+                            }])
+                        } else {
                             serde_json::json!([{
                                 "integration": "system-calendar",
                                 "configured": true,
                                 "state": {"generation": 1, "status": "active", "native_calendar_ids": []},
                                 "system_calendar": {"authorization": "granted", "helper_required": false, "calendars": []}
                             }])
-                        } else {
-                            serde_json::json!([{
-                                "integration": "google",
-                                "configured": true,
-                                "state": {"generation": 1, "selection_generation": 1, "status": "active", "native_calendar_ids": []}
-                            }])
                         }
                     }));
                 }
                 if full.contains("update status") {
                     return Ok(serde_json::json!({
-                        "settings": {"enabled": !local_mode, "feed_configured": true, "trusted_keys": 1},
-                        "update": {"state": if local_mode { "off" } else { "idle" }},
+                        "settings": {"enabled": mode == "cloud", "feed_configured": true, "trusted_keys": 1},
+                        "update": {"state": if mode == "cloud" { "idle" } else { "off" }},
                         "agent": {"running": true},
                         "runner": null
                     }));
@@ -12523,7 +12539,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
             );
         });
 
-        // Switch to loopback Ollama + skill-only agent + local calendar + updates off.
+        // Switch to loopback Ollama + command-only agent + local calendar + updates off.
         std::fs::write(&mode_file, "local").unwrap();
         let data_dir = state.read_with(visual, |s, _| s.paths().data_dir.clone());
         let (local_cfg, ()) = Config::update(&data_dir, |cfg| {
@@ -12548,7 +12564,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
             );
             assert_eq!(
                 tree.read(tree.find("privacy-badge-tools")).1,
-                "AI tools · Skill only"
+                "AI tools · Command only"
             );
             assert_eq!(
                 tree.read(tree.find("privacy-badge-calendars")).1,
@@ -12559,6 +12575,25 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
                 "Updates · Off"
             );
         });
+
+        // Skill only and Command and skill are also distinguished accurately.
+        for (mode, expected) in [
+            ("skill", "AI tools · Skill only"),
+            ("both", "AI tools · Command and skill"),
+        ] {
+            std::fs::write(&mode_file, mode).unwrap();
+            visual.update(|window, cx| {
+                view.update(cx, |this, cx| {
+                    this.refresh_page_data(SettingsPage::Privacy, cx)
+                });
+                window.refresh();
+            });
+            visual.run_until_parked();
+            visual.update(|window, cx| {
+                let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                assert_eq!(tree.read(tree.find("privacy-badge-tools")).1, expected);
+            });
+        }
     }
 
     #[gpui::test]

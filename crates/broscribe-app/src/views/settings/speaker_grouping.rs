@@ -11,6 +11,8 @@ use super::{
     try_update_config_cause,
 };
 use gpui::component::ActiveTheme as _;
+use gpui::component::Sizable as _;
+use gpui::component::button::ButtonVariants as _;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
@@ -25,6 +27,8 @@ pub(super) struct SpeakerGroupingEditor {
     model: String,
     saved: SpeakerGrouping,
     custom_open: bool,
+    standard_focus: FocusHandle,
+    conservative_focus: FocusHandle,
     custom_focus: FocusHandle,
     suggest: Entity<InputState>,
     automatic: Entity<InputState>,
@@ -53,6 +57,8 @@ impl SpeakerGroupingEditor {
             model,
             saved,
             custom_open: saved.preset == SpeakerGroupingPreset::Custom,
+            standard_focus: cx.focus_handle(),
+            conservative_focus: cx.focus_handle(),
             custom_focus: cx.focus_handle(),
             suggest,
             automatic,
@@ -263,7 +269,10 @@ impl SettingsView {
     }
 
     pub(super) fn clear_speaker_grouping_unresolved_failure(&mut self, cx: &mut Context<Self>) {
-        if !self.speaker_grouping.unresolved_failure && self.speaker_grouping.drain_error.is_none()
+        if !self.speaker_grouping.unresolved_failure
+            && self.speaker_grouping.drain_error.is_none()
+            && !self.setting_notices.contains_key(CONTROL)
+            && !self.localized_notices.contains_key(CONTROL)
         {
             return;
         }
@@ -272,6 +281,52 @@ impl SettingsView {
             self.maybe_switch_library(cx);
         }
         cx.notify();
+    }
+
+    pub(super) fn discard_speaker_grouping_failure_and_draft(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let had_failure = self.speaker_grouping.unresolved_failure
+            || self.speaker_grouping.drain_error.is_some()
+            || self.setting_notices.contains_key(CONTROL)
+            || self.localized_notices.contains_key(CONTROL);
+        if had_failure {
+            self.clear_speaker_grouping_failure_state();
+        }
+        if !self.speaker_grouping_busy() {
+            let (model, saved) = {
+                let config = self.state.read(cx).config();
+                let model = config.profile.speaker_embedding.clone();
+                let saved = config.speaker_grouping(&model);
+                (model, saved)
+            };
+            let locale = i18n::locale(cx);
+            let needs_reset = had_failure
+                || self.speaker_grouping.model != model
+                || self.speaker_grouping.saved != saved
+                || self.speaker_grouping.custom_open
+                    != (saved.preset == SpeakerGroupingPreset::Custom)
+                || self.speaker_grouping.suggest.read(cx).value().as_ref()
+                    != percent_in(locale, saved.merge).as_str()
+                || self.speaker_grouping.automatic.read(cx).value().as_ref()
+                    != percent_in(locale, saved.auto_merge).as_str();
+            if needs_reset {
+                self.speaker_grouping.draft_revision += 1;
+                self.speaker_grouping.model = model;
+                self.speaker_grouping.saved = saved;
+                self.speaker_grouping.reset(window, cx);
+            }
+            if had_failure {
+                self.maybe_switch_library(cx);
+            }
+            if had_failure || needs_reset {
+                cx.notify();
+            }
+        } else if had_failure {
+            cx.notify();
+        }
     }
 
     pub(super) fn defer_exit_if_speaker_grouping_saving(
@@ -527,7 +582,11 @@ impl SettingsView {
         None
     }
 
-    fn cancel_custom_speaker_grouping(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn reset_speaker_grouping_and_clear_failure(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.cancel_speaker_grouping_debounce();
         if self.speaker_grouping.same_model_in_flight() {
             if let Some(in_flight_revision) = self.speaker_grouping.in_flight_revision {
@@ -546,12 +605,27 @@ impl SettingsView {
             .remove(&self.speaker_grouping.model);
         let editor = &mut self.speaker_grouping;
         editor.reset(window, cx);
-        editor.custom_focus.focus(window, cx);
         self.setting_notices.remove(CONTROL);
         self.localized_notices.remove(CONTROL);
         if !self.speaker_grouping_busy() {
             self.maybe_switch_library(cx);
         }
+    }
+
+    fn cancel_custom_speaker_grouping(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reset_speaker_grouping_and_clear_failure(window, cx);
+        self.speaker_grouping.custom_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn dismiss_speaker_grouping_failure(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reset_speaker_grouping_and_clear_failure(window, cx);
+        let target = match self.speaker_grouping.saved.preset {
+            SpeakerGroupingPreset::Standard => &self.speaker_grouping.standard_focus,
+            SpeakerGroupingPreset::Conservative => &self.speaker_grouping.conservative_focus,
+            SpeakerGroupingPreset::Custom => &self.speaker_grouping.custom_focus,
+        };
+        target.focus(window, cx);
         cx.notify();
     }
 
@@ -580,26 +654,34 @@ impl SettingsView {
             i18n::t_in(locale, Key::SettingsSpeechGroupingTitle),
         )
         .segmented()
-        .option(kit::radio_option(
-            "speaker-grouping-standard",
-            i18n::t_in(locale, Key::SettingsSpeechGroupingStandard),
-            selected == SpeakerGroupingPreset::Standard,
-            true,
-            cx,
-            |view, window, cx| {
-                view.select_speaker_grouping_preset(SpeakerGrouping::STANDARD, window, cx);
-            },
-        ))
-        .option(kit::radio_option(
-            "speaker-grouping-conservative",
-            i18n::t_in(locale, Key::SettingsSpeechGroupingConservative),
-            selected == SpeakerGroupingPreset::Conservative,
-            true,
-            cx,
-            |view, window, cx| {
-                view.select_speaker_grouping_preset(SpeakerGrouping::CONSERVATIVE, window, cx);
-            },
-        ))
+        .option(
+            kit::radio_option(
+                "speaker-grouping-standard",
+                i18n::t_in(locale, Key::SettingsSpeechGroupingStandard),
+                selected == SpeakerGroupingPreset::Standard,
+                true,
+                cx,
+                |view, window, cx| {
+                    view.select_speaker_grouping_preset(SpeakerGrouping::STANDARD, window, cx);
+                },
+            )
+            .track_focus(&editor.standard_focus)
+            .allow_reselect(editor.unresolved_failure),
+        )
+        .option(
+            kit::radio_option(
+                "speaker-grouping-conservative",
+                i18n::t_in(locale, Key::SettingsSpeechGroupingConservative),
+                selected == SpeakerGroupingPreset::Conservative,
+                true,
+                cx,
+                |view, window, cx| {
+                    view.select_speaker_grouping_preset(SpeakerGrouping::CONSERVATIVE, window, cx);
+                },
+            )
+            .track_focus(&editor.conservative_focus)
+            .allow_reselect(editor.unresolved_failure),
+        )
         .option(
             kit::radio_option(
                 "speaker-grouping-custom",
@@ -610,8 +692,6 @@ impl SettingsView {
                 |view, _, cx| {
                     view.speaker_grouping.custom_open = true;
                     view.clear_speaker_grouping_unresolved_failure(cx);
-                    view.setting_notices.remove(CONTROL);
-                    view.localized_notices.remove(CONTROL);
                     cx.notify();
                 },
             )
@@ -646,6 +726,31 @@ impl SettingsView {
             }
         };
 
+        let notice = self.setting_notice(CONTROL, cx).map(|notice| {
+            if editor.unresolved_failure && !self.saving.contains(CONTROL) {
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(kit::CONTROL_GAP)
+                    .child(notice)
+                    .child(
+                        kit::button(
+                            "speaker-grouping-dismiss-error",
+                            i18n::t_in(locale, Key::CommonDismiss),
+                            true,
+                            cx,
+                            SettingsView::dismiss_speaker_grouping_failure,
+                        )
+                        .ghost()
+                        .small()
+                        .self_center(),
+                    )
+                    .into_any_element()
+            } else {
+                notice.into_any_element()
+            }
+        });
         let custom = editor.custom_open.then(|| editor.custom(locale, cx));
         kit::field_heading(
             "settings-speaker-grouping-title",
@@ -717,7 +822,7 @@ impl SettingsView {
                     }),
             )
         })
-        .children(self.setting_notice(CONTROL, cx))
+        .children(notice)
     }
 }
 
@@ -1450,44 +1555,290 @@ mod tests {
             ));
         });
 
-        // R5 Opus M1: failed preset save from Standard clears on re-selecting saved preset, opening Custom, or leaving SpeechAndVoices.
-        let (dir2, model2, _state2, view2, visual2) =
+        // R6 Astra M1 & Opus Minor #1: failed preset save recovery via rendered controls and model switch.
+        let (dir2, model2, state2, view2, visual2) =
             custom_open_in_speech_and_voices(cx, SpeakerGrouping::STANDARD);
-        let next_lib2 = dir2.path().join("other-lib-2");
         visual2.update(|window, cx| {
-            view2.update(cx, |v, cx| {
-                v.speaker_grouping.custom_open = false;
-                v.library_switch = super::super::LibrarySwitch::Waiting(next_lib2.clone());
-                assert!(v.begin_save(CONTROL, cx));
-                v.speaker_grouping.in_flight_model = Some(model2.clone());
-                v.on_speaker_grouping_save_finished(Err("synthetic read-only error".into()), cx);
-                assert!(v.speaker_grouping_has_unresolved_failure());
-                v.select_speaker_grouping_preset(SpeakerGrouping::STANDARD, window, cx);
+            view2.update(cx, |v, _| v.speaker_grouping.custom_open = false);
+            view2
+                .read(cx)
+                .page_scroll
+                .scroll_to_top_of_item(super::super::SpeechAndVoicesCard::Speakers.scroll_index());
+            window.refresh();
+        });
+
+        let inject_failure = |visual: &mut gpui::VisualTestContext,
+                              next_lib: std::path::PathBuf| {
+            visual.update(|window, cx| {
+                view2.update(cx, |v, cx| {
+                    v.speaker_grouping.custom_open = false;
+                    v.library_switch = super::super::LibrarySwitch::Waiting(next_lib);
+                    assert!(v.begin_save(CONTROL, cx));
+                    v.speaker_grouping.in_flight_model = Some(model2.clone());
+                    v.on_speaker_grouping_save_finished(
+                        Err("synthetic read-only error".into()),
+                        cx,
+                    );
+                    assert!(v.speaker_grouping_has_unresolved_failure());
+                });
+                view2.read(cx).page_scroll.scroll_to_top_of_item(
+                    super::super::SpeechAndVoicesCard::Speakers.scroll_index(),
+                );
+                window.refresh();
+                let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                assert_eq!(
+                    tree.nodes[tree.find("status-speaker-grouping")].role,
+                    "Alert"
+                );
+                tree.find("speaker-grouping-dismiss-error");
             });
-            assert!(!view2.read(cx).speaker_grouping_has_unresolved_failure());
-            assert!(!view2.read(cx).setting_notices.contains_key(CONTROL));
+        };
+
+        // 1) Rendered click on the already-checked Standard radio clears the failure.
+        inject_failure(visual2, dir2.path().join("other-lib-2"));
+        crate::ui::kit::dialog_gate::click(
+            visual2,
+            "speaker-grouping-standard",
+            gpui::Role::RadioButton,
+        );
+        visual2.run_until_parked();
+        visual2.update(|_, cx| {
+            let v = view2.read(cx);
+            assert!(!v.speaker_grouping_has_unresolved_failure());
+            assert!(!v.setting_notices.contains_key(CONTROL));
             assert!(!matches!(
-                view2.read(cx).library_switch,
+                v.library_switch,
+                super::super::LibrarySwitch::Waiting(_)
+            ));
+            let data_dir = &state2.read(cx).paths().data_dir;
+            assert_eq!(
+                Config::load(data_dir).unwrap().speaker_grouping(&model2),
+                SpeakerGrouping::STANDARD
+            );
+        });
+
+        // 1b) Keyboard Space on the already-checked Standard radio also clears the failure.
+        inject_failure(visual2, dir2.path().join("other-lib-2b"));
+        visual2.update(|window, cx| {
+            let focus = view2.read(cx).speaker_grouping.standard_focus.clone();
+            focus.focus(window, cx);
+        });
+        super::super::tests::draw_twice(visual2);
+        visual2.simulate_keystrokes("space");
+        visual2.run_until_parked();
+        visual2.update(|_, cx| {
+            let v = view2.read(cx);
+            assert!(!v.speaker_grouping_has_unresolved_failure());
+            assert!(!v.setting_notices.contains_key(CONTROL));
+            assert!(!matches!(
+                v.library_switch,
                 super::super::LibrarySwitch::Waiting(_)
             ));
         });
 
-        // Clicking Custom radio or leaving Speech & Voices also clears unresolved failure.
-        let next_lib3 = dir2.path().join("other-lib-3");
+        // 2) Rendered click on Dismiss clears failure, advances library switch, and focuses the saved radio.
+        inject_failure(visual2, dir2.path().join("other-lib-3"));
+        crate::ui::kit::dialog_gate::click(
+            visual2,
+            "speaker-grouping-dismiss-error",
+            gpui::Role::Button,
+        );
+        visual2.run_until_parked();
         visual2.update(|window, cx| {
-            view2.update(cx, |v, cx| {
-                v.library_switch = super::super::LibrarySwitch::Waiting(next_lib3.clone());
-                assert!(v.begin_save(CONTROL, cx));
-                v.speaker_grouping.in_flight_model = Some(model2.clone());
-                v.on_speaker_grouping_save_finished(Err("synthetic read-only error".into()), cx);
-                assert!(v.speaker_grouping_has_unresolved_failure());
-                v.set_page(SettingsPage::Storage, window, cx);
-            });
-            assert!(!view2.read(cx).speaker_grouping_has_unresolved_failure());
+            let v = view2.read(cx);
+            assert!(!v.speaker_grouping_has_unresolved_failure());
+            assert!(!v.setting_notices.contains_key(CONTROL));
+            assert!(v.speaker_grouping.standard_focus.is_focused(window));
             assert!(!matches!(
-                view2.read(cx).library_switch,
+                v.library_switch,
                 super::super::LibrarySwitch::Waiting(_)
             ));
+        });
+
+        // 3) Rendered click on Custom radio opens Custom editor and clears failure.
+        inject_failure(visual2, dir2.path().join("other-lib-4"));
+        crate::ui::kit::dialog_gate::click(
+            visual2,
+            "speaker-grouping-custom",
+            gpui::Role::RadioButton,
+        );
+        visual2.run_until_parked();
+        visual2.update(|_, cx| {
+            let v = view2.read(cx);
+            assert!(v.speaker_grouping.custom_open);
+            assert!(!v.speaker_grouping_has_unresolved_failure());
+            assert!(!v.setting_notices.contains_key(CONTROL));
+            assert!(!matches!(
+                v.library_switch,
+                super::super::LibrarySwitch::Waiting(_)
+            ));
+        });
+
+        // 4) Switching active speaker embedding model clears unresolved failure and advances library switch.
+        inject_failure(visual2, dir2.path().join("other-lib-5"));
+        let model_alt = "synthetic-model-alt".to_owned();
+        let data_dir2 = state2.read_with(visual2, |s, _| s.paths().data_dir.clone());
+        let (alt_cfg, ()) = Config::update(&data_dir2, |cfg| {
+            cfg.profile.speaker_embedding = model_alt.clone();
+            cfg.set_speaker_grouping(&model_alt, SpeakerGrouping::STANDARD);
+            Ok(())
+        })
+        .unwrap();
+        visual2.update(|_, cx| state2.update(cx, |s, cx| s.set_config(alt_cfg, cx)));
+        visual2.run_until_parked();
+        visual2.update(|_, cx| {
+            let v = view2.read(cx);
+            assert_eq!(v.speaker_grouping.model, model_alt);
+            assert!(!v.speaker_grouping_has_unresolved_failure());
+            assert!(!matches!(
+                v.library_switch,
+                super::super::LibrarySwitch::Waiting(_)
+            ));
+        });
+
+        // 5) Rendered click on Conservative retries saving Conservative and resolves library switch when done.
+        let (dir3, model3, state3, view3, visual3) =
+            custom_open_in_speech_and_voices(cx, SpeakerGrouping::STANDARD);
+        visual3.update(|window, cx| {
+            view3.update(cx, |v, cx| {
+                v.speaker_grouping.custom_open = false;
+                v.library_switch =
+                    super::super::LibrarySwitch::Waiting(dir3.path().join("other-lib-6"));
+                assert!(v.begin_save(CONTROL, cx));
+                v.speaker_grouping.in_flight_model = Some(model3.clone());
+                v.on_speaker_grouping_save_finished(Err("synthetic write failure".into()), cx);
+                assert!(v.speaker_grouping_has_unresolved_failure());
+            });
+            view3
+                .read(cx)
+                .page_scroll
+                .scroll_to_top_of_item(super::super::SpeechAndVoicesCard::Speakers.scroll_index());
+            window.refresh();
+        });
+        crate::ui::kit::dialog_gate::click(
+            visual3,
+            "speaker-grouping-conservative",
+            gpui::Role::RadioButton,
+        );
+        visual3.run_until_parked();
+        visual3.update(|_, cx| {
+            let v = view3.read(cx);
+            assert!(!v.speaker_grouping_has_unresolved_failure());
+            assert!(!v.setting_notices.contains_key(CONTROL));
+            assert!(!matches!(
+                v.library_switch,
+                super::super::LibrarySwitch::Waiting(_)
+            ));
+            let data_dir = &state3.read(cx).paths().data_dir;
+            assert_eq!(
+                Config::load(data_dir).unwrap().speaker_grouping(&model3),
+                SpeakerGrouping::CONSERVATIVE
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn leaving_speech_and_voices_or_settings_discards_failed_custom_draft(cx: &mut TestAppContext) {
+        let saved_custom = SpeakerGrouping::custom(Some(50.0), Some(80.0)).unwrap();
+        let (dir, model, state, view, visual) = custom_open_in_speech_and_voices(cx, saved_custom);
+
+        let inject_failed_65 = |visual: &mut gpui::VisualTestContext,
+                                next_lib: std::path::PathBuf| {
+            visual.update(|window, cx| {
+                let suggest = view.read(cx).speaker_grouping.suggest.clone();
+                suggest.update(cx, |input, cx| input.set_value("65", window, cx));
+                view.update(cx, |v, cx| {
+                    v.cancel_speaker_grouping_debounce();
+                    v.library_switch = super::super::LibrarySwitch::Waiting(next_lib);
+                    assert!(v.begin_save(CONTROL, cx));
+                    v.speaker_grouping.in_flight_model = Some(model.clone());
+                    v.on_speaker_grouping_save_finished(
+                        Err("synthetic read-only error".into()),
+                        cx,
+                    );
+                });
+                view.read(cx).page_scroll.scroll_to_top_of_item(
+                    super::super::SpeechAndVoicesCard::Speakers.scroll_index(),
+                );
+                window.refresh();
+                let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                assert_eq!(
+                    tree.nodes[tree.find("status-speaker-grouping")].role,
+                    "Alert"
+                );
+                assert_eq!(
+                    &*view.read(cx).speaker_grouping.suggest.read(cx).value(),
+                    "65"
+                );
+            });
+        };
+
+        // 1) Navigating away via request_page clears the failure and restores the saved 50/80 draft.
+        inject_failed_65(visual, dir.path().join("switch-on-page-leave"));
+        visual.update(|window, cx| {
+            let switched = view.update(cx, |v, cx| {
+                v.request_page(SettingsPage::General, true, window, cx)
+            });
+            assert!(switched);
+            assert_eq!(view.read(cx).window_page, Some(SettingsPage::General));
+            assert!(!view.read(cx).speaker_grouping_has_unresolved_failure());
+            assert!(!matches!(
+                view.read(cx).library_switch,
+                super::super::LibrarySwitch::Waiting(_)
+            ));
+            let returned = view.update(cx, |v, cx| {
+                v.request_page(SettingsPage::SpeechAndVoices, true, window, cx)
+            });
+            assert!(returned);
+            let v = view.read(cx);
+            assert!(v.speaker_grouping.custom_open);
+            assert_eq!(&*v.speaker_grouping.suggest.read(cx).value(), "50");
+            assert_eq!(&*v.speaker_grouping.automatic.read(cx).value(), "80");
+
+            // A subsequent blur must not retry the discarded 65/80 edit.
+            v.speaker_grouping
+                .suggest
+                .clone()
+                .update(cx, |_, cx| cx.emit(InputEvent::Blur));
+        });
+        visual.run_until_parked();
+        visual.update(|_, cx| {
+            let data_dir = &state.read(cx).paths().data_dir;
+            assert_eq!(
+                Config::load(data_dir).unwrap().speaker_grouping(&model),
+                saved_custom
+            );
+        });
+
+        // 2) Leaving Settings via on_leave_embedded also clears failure and restores saved 50/80 draft.
+        inject_failed_65(visual, dir.path().join("switch-on-embedded-leave"));
+        visual.update(|window, cx| {
+            view.update(cx, |v, cx| v.on_leave_embedded(window, cx));
+            let v = view.read(cx);
+            assert!(!v.speaker_grouping_has_unresolved_failure());
+            assert!(!matches!(
+                v.library_switch,
+                super::super::LibrarySwitch::Waiting(_)
+            ));
+            assert_eq!(&*v.speaker_grouping.suggest.read(cx).value(), "50");
+            assert_eq!(&*v.speaker_grouping.automatic.read(cx).value(), "80");
+        });
+
+        // 3) Clicking Dismiss on a failed Custom edit restores saved 50/80 draft and focuses Custom radio.
+        inject_failed_65(visual, dir.path().join("switch-on-custom-dismiss"));
+        crate::ui::kit::dialog_gate::click(
+            visual,
+            "speaker-grouping-dismiss-error",
+            gpui::Role::Button,
+        );
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let v = view.read(cx);
+            assert!(!v.speaker_grouping_has_unresolved_failure());
+            assert!(v.speaker_grouping.custom_open);
+            assert!(v.speaker_grouping.custom_focus.is_focused(window));
+            assert_eq!(&*v.speaker_grouping.suggest.read(cx).value(), "50");
+            assert_eq!(&*v.speaker_grouping.automatic.read(cx).value(), "80");
         });
     }
 }

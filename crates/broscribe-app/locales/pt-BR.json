@@ -1177,6 +1177,8 @@
   "settings.privacy.downloads_note": "Baixar um modelo de fala ou auxiliar conecta ao endereço listado para aquele modelo e a eventuais redirecionamentos HTTPS do download.",
   "settings.privacy.badge_on": "Ligado",
   "settings.privacy.badge_off": "Desligado",
+  "settings.privacy.badge_command_and_skill": "Comando e skill",
+  "settings.privacy.badge_command_only": "Só o comando",
   "settings.privacy.badge_skill_only": "Só a skill",
   "settings.privacy.badge_connected": "Conectado",
   "settings.privacy.badge_local_only": "Só neste computador",
