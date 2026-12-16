@@ -15,10 +15,20 @@ use gpui::{
 use super::{Load, MatchMode, Moment, ResultKey, Row, SearchEvent, SearchView, Section};
 use crate::i18n::{self, Key};
 use crate::ui::Spoken as _;
-use crate::ui::format::{format_clock, length, local_date, local_date_time, spoken_position};
+use crate::ui::format::{format_clock, length, local_date, local_date_time};
 use crate::ui::kit::{self, AvatarIdentity, AvatarSize, MeetingRow, StatusKind};
 use crate::ui::type_scale::{TextRole, TextRoleExt as _};
-use crate::views::library::{highlighted_snippet, plain_snippet};
+use crate::views::library::{highlighted_snippet, snippet_position, spoken_snippet};
+
+impl Moment {
+    fn speaker(&self) -> String {
+        NameStyle::Plain.apply(
+            self.speaker_display_name
+                .as_deref()
+                .unwrap_or(&self.speaker_name),
+        )
+    }
+}
 
 impl gpui::Render for SearchView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -489,16 +499,7 @@ impl SearchView {
                 }
             }));
         } else if let Some(moment) = moment {
-            facts.push(format!(
-                "{} · {}",
-                NameStyle::Plain.apply(
-                    moment
-                        .speaker_display_name
-                        .as_deref()
-                        .unwrap_or(&moment.speaker_name)
-                ),
-                format_clock(moment.start)
-            ));
+            facts.push(snippet_position(&moment.speaker(), moment.start));
         }
         let facts = facts.iter().map(String::as_str).collect::<Vec<_>>();
         let activate = key.clone();
@@ -522,6 +523,8 @@ impl SearchView {
             row.child(
                 div()
                     .text_role(TextRole::Reading)
+                    .px(kit::SPACE_4)
+                    .pb(kit::SPACE_3)
                     .min_w_0()
                     .w_full()
                     .flex_none()
@@ -539,19 +542,8 @@ impl SearchView {
         focused: bool,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        let speaker = NameStyle::Plain.apply(
-            moment
-                .speaker_display_name
-                .as_deref()
-                .unwrap_or(&moment.speaker_name),
-        );
-        let plain = plain_snippet(&moment.snippet);
-        let name = format!(
-            "{} at {}, {}",
-            speaker,
-            spoken_position(moment.start),
-            plain
-        );
+        let speaker = moment.speaker();
+        let name = spoken_snippet(&speaker, moment.start, &moment.snippet);
         let id = SharedString::from(format!(
             "search-moment-{}-{}",
             moment.meeting_id, moment.segment_id
@@ -576,13 +568,15 @@ impl SearchView {
                             .text_role(TextRole::Mono)
                             .child(format_clock(moment.start)),
                     )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .whitespace_normal()
-                            .text_role(TextRole::Caption)
-                            .child(speaker),
-                    ),
+                    .when(!speaker.is_empty(), |row| {
+                        row.child(
+                            div()
+                                .min_w_0()
+                                .whitespace_normal()
+                                .text_role(TextRole::Caption)
+                                .child(speaker),
+                        )
+                    }),
             )
             .child(
                 div()

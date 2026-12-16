@@ -12,7 +12,7 @@ use super::{
 use crate::cleanup;
 use crate::error::{Error, Result};
 use crate::library::{Library, WriteTx};
-use crate::queue::{IMPORT_KIND, Job, MANIFEST_KIND, Queue};
+use crate::queue::{Job, MANIFEST_KIND, Queue, is_import_kind};
 use crate::schema::{Meeting, Source};
 
 /// A store's marker: its migration ran.
@@ -345,12 +345,12 @@ fn adopt_jobs(
     };
     for j in &survey.jobs {
         match j.kind.as_str() {
-            IMPORT_KIND
-                if meeting
+            kind if is_import_kind(kind)
+                && meeting
                     .recording
                     .as_ref()
                     .is_some_and(|r| r.sha256 == j.key)
-                    && unique(&|m| m.recording.as_ref().is_some_and(|r| r.sha256 == j.key)) =>
+                && unique(&|m| m.recording.as_ref().is_some_and(|r| r.sha256 == j.key)) =>
             {
                 job(j)
             }

@@ -127,13 +127,16 @@ pub(super) fn search(ctx: &mut Ctx<'_>, mut a: SearchArgs) -> Result<()> {
         for h in &hits {
             writeln!(
                 out,
-                "{}  {}  {}  [{}] {}: {}",
+                "{}  {}  {}  {}",
                 h.meeting_id,
                 h.started_at.format("%Y-%m-%d %H:%M"),
                 NameStyle::Plain.apply(h.meeting_title.as_deref().unwrap_or("(untitled)")),
-                format_hms(h.start),
-                h.display_speaker_name(),
-                h.snippet
+                transcript::format_line(
+                    h.start,
+                    &h.display_speaker_name(),
+                    &h.snippet,
+                    NameStyle::Plain
+                )
             )?;
         }
         write_next_page(out, next.as_deref())
@@ -481,6 +484,7 @@ pub(super) fn show(ctx: &mut Ctx<'_>, meeting: &str) -> Result<()> {
         "id": m.id,
         "title": m.title,
         "source": m.source,
+        "import_kind": m.import_kind,
         "source_id": m.source_id,
         "app": m.app,
         "started_at": m.started_at,
@@ -518,6 +522,9 @@ pub(super) fn show(ctx: &mut Ctx<'_>, meeting: &str) -> Result<()> {
         )?;
         writeln!(out, "started:  {}", m.started_at.to_rfc3339())?;
         writeln!(out, "duration: {}", format_hms(m.duration_s))?;
+        if !m.import_kind.is_meeting() {
+            writeln!(out, "kind:     other audio")?;
+        }
         if !m.languages.is_empty() {
             let langs: Vec<&str> = m.languages.iter().map(|l| l.lang.as_str()).collect();
             writeln!(out, "language: {}", langs.join(", "))?;

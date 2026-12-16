@@ -2514,3 +2514,82 @@ fn search_people_page_matches_company_and_role_folded() {
 mod paging;
 mod relations;
 mod templates;
+
+#[test]
+fn import_kind_backfills_legacy_rows_from_files_and_fences_drift() {
+    use crate::schema::ImportKind;
+    let (_tmp, lib) = setup();
+    let mut m = lib.load_meeting(&mid(M1)).unwrap();
+    m.import_kind = ImportKind::OtherAudio;
+    m.enrichment = None;
+    lib.write(|tx| tx.save_meeting(&m)).unwrap();
+    rebuild(&lib);
+    let at = Index::path(lib.root());
+    let index = Index::open_unmigrated(lib.root()).unwrap();
+    let expected = index.count_meetings_without_summary().unwrap();
+    drop(index);
+    Connection::open(&at)
+        .unwrap()
+        .execute_batch(
+            "ALTER TABLE meetings DROP COLUMN import_kind;
+         UPDATE meta SET value='15' WHERE key='schema_version';",
+        )
+        .unwrap();
+    let preview = Index::repair_scope(&lib).unwrap();
+    assert!(preview.health.needs_import_kind_backfill());
+    assert!(preview.health.meetings.contains(&m.id));
+    {
+        let legacy = Index::open_unmigrated(lib.root()).unwrap();
+        assert_eq!(legacy.count_meetings_without_summary().unwrap(), expected);
+        let hits = legacy.search(&text("começa")).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].display_speaker_name(), "");
+    }
+    let path = lib.meeting_dir(&m.id).unwrap().join(paths::MEETING_JSON);
+    let bytes = std::fs::read(&path).unwrap();
+    std::fs::write(&path, b"broken").unwrap();
+    // A damaged import must not take down the Actions list on an old
+    // index. Its kind falls back to the same default as the migration.
+    assert_eq!(
+        Index::open_unmigrated(lib.root())
+            .unwrap()
+            .count_meetings_without_summary()
+            .unwrap(),
+        expected + 1
+    );
+    let current = Index::repair_scope(&lib).unwrap();
+    assert_eq!(
+        preview.check(&current).unwrap_err().code(),
+        crate::confirmation::CHANGED_CODE
+    );
+    let report = lib.write(Index::repair_pending).unwrap();
+    assert!(report.rebuilt.is_none());
+    assert!(!report.skipped.is_empty());
+    assert!(pending(&lib).meetings.contains(&m.id));
+    std::fs::write(&path, bytes).unwrap();
+    lib.write(Index::repair_pending).unwrap();
+    assert!(!pending(&lib).needs_maintenance());
+    assert_eq!(
+        Index::open_unmigrated(lib.root())
+            .unwrap()
+            .count_meetings_without_summary()
+            .unwrap(),
+        expected
+    );
+    Connection::open(&at)
+        .unwrap()
+        .execute_batch(
+            "UPDATE meetings SET import_kind='meeting';
+         UPDATE meta SET value='15' WHERE key='schema_version';",
+        )
+        .unwrap();
+    let report = lib.write(Index::repair_pending).unwrap();
+    assert!(report.meetings > 0 && report.rebuilt.is_none());
+    assert_eq!(
+        Index::open_unmigrated(lib.root())
+            .unwrap()
+            .count_meetings_without_summary()
+            .unwrap(),
+        expected
+    );
+}

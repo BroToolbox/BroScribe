@@ -58,6 +58,9 @@ pub fn speaker_label_as(
     people: &PeopleLookup,
     style: NameStyle,
 ) -> String {
+    if !meeting.import_kind.is_meeting() {
+        return String::new();
+    }
     let Some(id) = speaker else {
         return "Unknown".to_owned();
     };
@@ -792,6 +795,10 @@ fn render_meeting_md_as(meeting: &Meeting, people: &PeopleLookup, pending: bool)
     }
     out.push_str("## Transcript\n\n");
     for turn in transcript_turns(meeting, &attribution, people) {
+        if !meeting.import_kind.is_meeting() {
+            out.push_str(&format!("[{}] {}\n", format_hms(turn.start), turn.text));
+            continue;
+        }
         out.push_str(&format!(
             "[{}] {}: {}\n",
             format_hms(turn.start),
@@ -870,7 +877,8 @@ pub(crate) fn transcript_turns_as(
         let mut text = first.text.trim().to_owned();
         let mut end = first.end;
         let mut j = i + 1;
-        while j < segments.len()
+        while meeting.import_kind.is_meeting()
+            && j < segments.len()
             && shown(segments[j].0) == shown(first)
             && segments[j].1.line_person() == who.line_person()
             && segments[j].0.speech_overlap.is_empty() == first.speech_overlap.is_empty()

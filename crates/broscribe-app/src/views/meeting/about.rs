@@ -69,6 +69,18 @@ impl Expansion {
 }
 
 impl MeetingView {
+    pub(super) fn about_label(&self) -> &'static str {
+        if self
+            .data
+            .as_ref()
+            .is_some_and(|data| !data.meeting.import_kind.is_meeting())
+        {
+            "About this audio"
+        } else {
+            "About this meeting"
+        }
+    }
+
     pub(super) fn sync_about_visibility(&self, cx: &mut Context<Self>) {
         let Some(data) = &self.data else { return };
         let has_summary = data.meeting.enrichment.is_some();
@@ -286,7 +298,7 @@ impl MeetingView {
             .track_focus(&self.about_focus)
             .when(self.stacked, |card| card.w_full())
             .role(Role::Region)
-            .aria_label("About this meeting")
+            .aria_label(self.about_label())
             .debug_selector(|| "meeting-about".into())
             .min_w_0()
             .when(!self.stacked, |card| {

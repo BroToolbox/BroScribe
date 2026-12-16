@@ -1385,6 +1385,14 @@ impl MeetingView {
                 .text_role(TextRole::Caption)
                 .text_color(cx.theme().muted_foreground)
         };
+        if !data.meeting.import_kind.is_meeting() {
+            return caption(
+                "speakers-empty",
+                Role::Status,
+                "Speaker identification was off for this import.".into(),
+            )
+            .into_any_element();
+        }
         let total_speech = data
             .speakers
             .iter()

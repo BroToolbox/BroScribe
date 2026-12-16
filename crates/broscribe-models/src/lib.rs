@@ -18,7 +18,7 @@ pub mod whisper;
 
 pub use adapters::{
     Asr, AsrOutput, AsrToken, DiarSegment, Diarizer, ModelProvider, ModelSet, SpeakerEmbedder,
-    SpeechSegment, Vad,
+    SpeechModels, SpeechSegment, Vad,
 };
 pub use execution::{ExecutionContext, TRUST_STORE_UNAVAILABLE, TlsState};
 pub use pull::{MIRROR_ENV, PullOptions, PullOutcome, pull};

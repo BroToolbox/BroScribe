@@ -1596,6 +1596,7 @@ pub(super) fn setup_try(ctx: &mut Ctx<'_>, a: TryArgs) -> Result<()> {
         };
         // Copy: the temporary file goes at exit.
         let opts = ImportOptions {
+            kind: broscribe_core::schema::ImportKind::Meeting,
             handling: Some(Handling::Copy),
             language: a.lang.clone(),
             title,

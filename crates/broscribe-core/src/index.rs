@@ -272,6 +272,10 @@ impl IndexHealth {
         self.backfill.people_crm
     }
 
+    pub fn needs_import_kind_backfill(&self) -> bool {
+        self.backfill.import_kind
+    }
+
     pub fn needs_manual_actions(&self) -> bool {
         self.manual_actions || self.backfill.manual_actions
     }
@@ -325,6 +329,12 @@ impl IndexRepairScope {
             && current.health.needs_profile_backfill()
         {
             return Err(changed("The search index now needs an upgrade backfill."));
+        }
+        if !self.health.rebuild
+            && !self.health.needs_import_kind_backfill()
+            && current.health.needs_import_kind_backfill()
+        {
+            return Err(changed("Imported recordings now need index repair."));
         }
         if !self.health.rebuild
             && !self.health.needs_manual_actions()
@@ -879,7 +889,14 @@ impl Index {
     }
 
     pub fn repair_scope(lib: &Library) -> Result<IndexRepairScope> {
-        let health = Self::health_for(lib)?;
+        let mut health = Self::health_for(lib)?;
+        if health.needs_import_kind_backfill() {
+            // Include the imported files in the same digest and narrowing
+            // checks as pending meeting repairs, without double-counting.
+            health
+                .meetings
+                .extend(Self::open_unmigrated(lib.root())?.imported_ids()?);
+        }
         let lookup = (!health.rebuild && !health.meetings.is_empty())
             .then(|| lib.meeting_lookup_for_repair(&mut Vec::new()))
             .transpose()?;
@@ -945,6 +962,17 @@ impl Index {
         })
     }
 
+    fn imported_ids(&self) -> Result<BTreeSet<MeetingId>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id FROM meetings WHERE source='import'")
+            .map_err(db)?;
+        stmt.query_map([], |row| row.get::<_, String>(0))
+            .map_err(db)?
+            .map(|row| MeetingId::parse(&row.map_err(db)?))
+            .collect()
+    }
+
     /// Known meetings whose canonical writes still need index repair.
     pub fn pending_review_meetings(lib_root: &Path) -> Result<BTreeSet<MeetingId>> {
         Ok(read_pending(lib_root)?.meetings)
@@ -974,7 +1002,7 @@ impl Index {
             return Ok(report);
         }
         let mut branch_errors = Vec::new();
-        let lookup = (!health.meetings.is_empty())
+        let lookup = (!health.meetings.is_empty() || health.needs_import_kind_backfill())
             .then(|| lib.meeting_lookup_for_repair(&mut branch_errors))
             .transpose()?;
         let complete_scan = branch_errors.is_empty();
@@ -1009,6 +1037,43 @@ impl Index {
                 }
             }
             repaired.insert(IndexItem::Person(id.clone()));
+        }
+        if health.backfill.import_kind {
+            // Only a new column needs filling. Ordinary pending entries go
+            // through the complete repair below (including missing folders).
+            let ids = index.imported_ids()?;
+            let lookup = lookup
+                .as_ref()
+                .expect("import backfill needs meeting lookup");
+            let mut skipped = PendingRepair::default();
+            let mut updates = Vec::new();
+            for id in ids.difference(&health.meetings) {
+                match lookup.load(id) {
+                    Ok(m) => updates.push((id, m.import_kind)),
+                    Err(error) => {
+                        skipped.meetings.insert(id.clone());
+                        report.skipped.push(SkippedFile {
+                            path: root.join(id.as_str()),
+                            error: error.to_string(),
+                        });
+                    }
+                }
+            }
+            let t = index.write_tx()?;
+            for (id, kind) in &updates {
+                t.execute(
+                    "UPDATE meetings SET import_kind=?1 WHERE id=?2",
+                    params![kind.as_str(), id.as_str()],
+                )
+                .map_err(db)?;
+            }
+            if !updates.is_empty() {
+                schema::bump_revision(&t)?;
+            }
+            schema::clear_backfill(&t, schema::IMPORT_KIND_BACKFILL)?;
+            skipped.record_skipped(root)?;
+            t.commit().map_err(db)?;
+            report.meetings += updates.len();
         }
         if health.backfill.people_crm {
             backfill_people_crm_rows(&lib, &mut index, &health.people, &mut report)?;
@@ -1440,6 +1505,16 @@ fn database_state(lib_root: &Path) -> Result<(IndexDatabase, schema::PendingBack
                 (IndexDatabase::Outdated, schema::PendingBackfill::default())
             } else {
                 let backfill = schema::PendingBackfill {
+                    import_kind: if v < schema::IMPORT_KIND_VERSION {
+                        conn.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM meetings WHERE source='import')",
+                            [],
+                            |row| row.get(0),
+                        )
+                        .map_err(db)?
+                    } else {
+                        schema::has_mark(&conn, schema::IMPORT_KIND_BACKFILL)?
+                    },
                     manual_actions: (v < schema::MANUAL_ACTIONS_VERSION
                         || schema::has_mark(&conn, schema::MANUAL_ACTIONS_BACKFILL)?)
                         && canonical_file_present(&lib_root.join(paths::ACTIONS_JSON))?,
@@ -1981,8 +2056,8 @@ fn write_meeting(conn: &Connection, m: &Meeting, dir: &str) -> Result<usize> {
     conn.execute(
         "INSERT INTO meetings(id, dir, title, started_at, started_unix, duration_s, source,
                               app, app_fold, language, recording_state, processing_status,
-                              window_revision, setup, has_live_review, review_audio, provisional_session_id, has_live_naming)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+                              window_revision, setup, has_live_review, review_audio, provisional_session_id, has_live_naming, import_kind)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
         params![
             id,
             dir,
@@ -2002,6 +2077,7 @@ fn write_meeting(conn: &Connection, m: &Meeting, dir: &str) -> Result<usize> {
             audio.as_ref().map(projection_json).transpose()?,
             session,
             !crate::live_identity::speaker_namings(m).is_empty(),
+            m.import_kind.as_str(),
         ],
     )
     .map_err(db)?;

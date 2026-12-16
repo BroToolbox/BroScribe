@@ -162,7 +162,7 @@ fn cues_of(label: &str, words: Vec<Token>) -> Vec<Cue> {
     };
     let mut lines: Vec<String> = Vec::new();
     let mut line = if prefix.is_empty() {
-        String::from(":")
+        String::new()
     } else {
         format!("{prefix}:")
     };
@@ -239,7 +239,11 @@ pub(super) fn render(meeting: &Meeting, people: &PeopleLookup) -> String {
         if words.is_empty() {
             continue;
         }
-        let label = turn.display_name(NameStyle::Plain);
+        let label = if meeting.import_kind.is_meeting() {
+            turn.display_name(NameStyle::Plain)
+        } else {
+            String::new()
+        };
         cues.extend(cues_of(&label, words));
     }
     cues.sort_by_key(|cue| (to_ms(cue.start), to_ms(cue.end)));

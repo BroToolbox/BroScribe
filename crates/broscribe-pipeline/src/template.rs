@@ -282,6 +282,17 @@ pub fn run_template_job(
     lease: Option<&LeaseHandle>,
 ) -> Result<QueuedRun<TemplateOutcome>> {
     let input = parse_job_input(input)?;
+    if input.auto
+        && !env
+            .lib
+            .load_meeting(&input.meeting_id)?
+            .import_kind
+            .is_meeting()
+    {
+        return Ok(QueuedRun::Skipped(
+            "Other audio is not summarized automatically.".into(),
+        ));
+    }
     let config = Config::load(data_dir)?;
     let registry = ProviderRegistry::load(data_dir)?;
     if input.auto
@@ -738,7 +749,7 @@ pub(crate) fn queue_auto_templates_bound(
 ) -> Result<Vec<String>> {
     let meeting_id = revision.meeting();
     let config = Config::load(data_dir)?;
-    if config.templates.auto.is_empty() {
+    if config.templates.auto.is_empty() || !lib.load_meeting(meeting_id)?.import_kind.is_meeting() {
         return Ok(Vec::new());
     }
     let registry = ProviderRegistry::load(data_dir)?;

@@ -2599,6 +2599,13 @@ with sqlite3.connect(sys.argv[1]) as db:
     assert_eq!(rows(&cli_hit, "people").len(), 1);
     assert_eq!(rows(&cli_hit, "people")[0]["id"], grace_id);
     assert_eq!(rows(&cli_hit, "people")[0]["company"], "Vanguard Labs");
+    // A People read only refreshes profiles. The imported meetings in this
+    // fixture still need their kind read from the canonical files.
+    let check = f.cli_ok(&["library", "check"]);
+    assert_eq!(check["index"]["profile_backfill"], false);
+    assert_eq!(check["index"]["import_kind_backfill"], true);
+    assert_eq!(check["clean"], false);
+    f.cli_ok(&["library", "repair", "--only", "index", "--yes"]);
     assert_eq!(f.cli_ok(&["library", "check"])["clean"], json!(true));
 
     // The global marker clears even if an unreadable profile needs repair.

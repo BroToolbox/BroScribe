@@ -94,6 +94,9 @@ pub struct Meeting {
     pub schema_version: u32,
     pub id: MeetingId,
     pub source: Source,
+    /// Absent on older records and ordinary meetings.
+    #[serde(default, skip_serializing_if = "ImportKind::is_meeting")]
+    pub import_kind: ImportKind,
     /// The other tool's ID for imports from a manifest.
     #[serde(default)]
     pub source_id: Option<String>,
@@ -231,6 +234,7 @@ impl Meeting {
             schema_version: SCHEMA_VERSION,
             id,
             source,
+            import_kind: ImportKind::Meeting,
             source_id: None,
             title: None,
             title_source: Some(TitleSource::File),
@@ -1028,6 +1032,28 @@ pub fn enrichment_item_id(text: &str, at_s: f64) -> String {
 pub enum Source {
     Import,
     Recording,
+}
+
+/// Other audio uses speech recognition alone and never auto-enriches.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImportKind {
+    #[default]
+    Meeting,
+    OtherAudio,
+}
+
+impl ImportKind {
+    pub fn is_meeting(&self) -> bool {
+        *self == Self::Meeting
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Meeting => "meeting",
+            Self::OtherAudio => "other_audio",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

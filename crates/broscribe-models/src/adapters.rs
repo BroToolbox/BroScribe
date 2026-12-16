@@ -88,9 +88,23 @@ pub struct ModelSet {
     pub embedder: Box<dyn SpeakerEmbedder + Send>,
 }
 
+/// Speech recognition alone, independent of any installed speaker models.
+pub struct SpeechModels {
+    pub vad: Box<dyn Vad + Send>,
+    pub asr: Box<dyn Asr + Send>,
+}
+
 pub trait ModelProvider: Send + Sync {
     /// Loads the profile's models; `Error::ModelMissing` when one is not installed.
     fn load(&self, profile: &Profile) -> Result<ModelSet>;
+
+    /// Loads just the profile's speech detector and recognizer.
+    fn load_speech(&self, profile: &Profile) -> Result<SpeechModels> {
+        Ok(SpeechModels {
+            vad: self.load_vad(&profile.vad)?,
+            asr: self.load_asr(&profile.asr)?,
+        })
+    }
 
     /// Loads only one VAD model, for commands that need speech regions
     /// without transcribing, diarizing or embedding (e.g. the enrollment

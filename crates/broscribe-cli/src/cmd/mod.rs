@@ -654,7 +654,8 @@ fn import_spec(a: &mut ImportArgs, spec: ImportSpec) -> Result<()> {
             path,
             title,
             participants,
-        } => (a.path, a.title, a.participants) = (Some(path), title, participants),
+            out,
+        } => (a.path, a.title, a.participants, a.out) = (Some(path), title, participants, out),
         ImportSpec::Manifest(_) if a.lang.is_some() || a.auto_language || a.date.is_some() => {
             return Err(Error::InvalidInput(
                 "--lang, --auto-language and --date do not apply to a manifest: each meeting carries its own".into(),
@@ -950,6 +951,7 @@ mod tests {
                 path: "/synthetic/a.m4a".into(),
                 title: Some("Synthetic".into()),
                 participants: vec!["Ana <ana@example.invalid>".into()],
+                out: None,
             },
         )
         .unwrap();

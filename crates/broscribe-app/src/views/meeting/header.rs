@@ -1,8 +1,8 @@
 //! Meeting facts, header actions, processing feedback and playback transport.
 
 use broscribe_core::queue::{
-    IMPORT_KIND, MANIFEST_KIND, QueueSnapshot, RECORD_FINAL_KIND, RECORD_PROVISIONAL_KIND,
-    REPROCESS_KIND,
+    MANIFEST_KIND, QueueSnapshot, RECORD_FINAL_KIND, RECORD_PROVISIONAL_KIND, REPROCESS_KIND,
+    is_import_kind,
 };
 use broscribe_core::schema::Source;
 use gpui::assets::IconName;
@@ -28,10 +28,11 @@ pub(super) enum HeaderJob {
 }
 
 fn transcribes(kind: &str) -> bool {
-    matches!(
-        kind,
-        IMPORT_KIND | MANIFEST_KIND | RECORD_FINAL_KIND | RECORD_PROVISIONAL_KIND | REPROCESS_KIND
-    )
+    is_import_kind(kind)
+        || matches!(
+            kind,
+            MANIFEST_KIND | RECORD_FINAL_KIND | RECORD_PROVISIONAL_KIND | REPROCESS_KIND
+        )
 }
 
 pub(super) fn meeting_job(queue: &QueueSnapshot, meeting: &Meeting) -> Option<HeaderJob> {

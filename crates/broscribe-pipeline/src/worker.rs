@@ -4,9 +4,12 @@
 //! nothing runnable is left.
 //!
 //! Job kinds:
-//! - [`IMPORT_KIND`]: a single-file import that was enqueued but not finished
+//! - [`IMPORT_KIND`] and [`IMPORT_OTHER_AUDIO_KIND`]: a single-file import
+//!   that was enqueued but not finished
 //!   (crashed or failed run). Input `{"path","sha256"}` plus the optional
-//!   import flags `handling`, `language`, `title`, `started_at`.
+//!   import flags `handling`, `language`, `title`, `started_at`, `import_kind`.
+//!   Prepared interactive requests never run again. Interrupted Move
+//!   journals are settled separately, even after the last attempt.
 //! - [`MANIFEST_KIND`]: manifest meetings. Jobs whose analysis is checkpointed
 //!   (`hints.json`) are finished by running the batch's enrolment and resolve
 //!   phases; jobs interrupted before that need the manifest again and are
@@ -57,8 +60,9 @@ use broscribe_core::ops::{
 use broscribe_core::process::ProcessProbe;
 use broscribe_core::publication::{RetentionTarget, TranscriptRevision};
 use broscribe_core::queue::{
-    CONFIRM_KIND, ConfirmationRequest, IMPORT_KIND, Job, JobId, JobState, LeaseHandle,
-    MANIFEST_KIND, MergeVoiceFence, Next, PLAYBACK_KIND, Queue, REPROCESS_KIND, VECTORS_KIND,
+    CONFIRM_KIND, ConfirmationRequest, IMPORT_KIND, IMPORT_OTHER_AUDIO_KIND, Job, JobId, JobState,
+    LeaseHandle, MANIFEST_KIND, MergeVoiceFence, Next, PLAYBACK_KIND, Queue, REPROCESS_KIND,
+    VECTORS_KIND,
 };
 use broscribe_core::retention::PLAYBACK_CACHE_DIR;
 use broscribe_core::schema::{
@@ -66,7 +70,7 @@ use broscribe_core::schema::{
     VoiceprintKind, VoiceprintOrigin, VoiceprintSource, Voiceprints,
 };
 use broscribe_core::{Error, Library, MeetingId, PersonId, Result, SpeakerId, fsutil, paths};
-use broscribe_models::{ModelProvider, ModelSet};
+use broscribe_models::{ModelProvider, ModelSet, SpeechModels};
 use serde::{Deserialize, Serialize};
 
 use crate::Env;
@@ -82,7 +86,7 @@ use crate::confirm::{
 use crate::enrich::{ENRICH_KIND, QueuedRun};
 use crate::import::{
     MoveOutcome, MoveRecovery, discard_abandoned_setup_imports, is_folder_import, is_setup_import,
-    recover_moves, resume_import_job, setup_import_discarded,
+    recover_due_moves, resume_import_job, setup_import_discarded,
 };
 use crate::record::{self, RecordInput};
 use crate::reidentify::{MEETINGS_PER_RUN, REIDENTIFY_KIND};
@@ -93,8 +97,9 @@ use broscribe_core::queue::{
 };
 
 /// Every kind the worker runs, in no particular order (jobs run oldest first).
-pub const WORKER_KINDS: [&str; 12] = [
+pub const WORKER_KINDS: [&str; 13] = [
     IMPORT_KIND,
+    IMPORT_OTHER_AUDIO_KIND,
     MANIFEST_KIND,
     CONFIRM_KIND,
     PLAYBACK_KIND,
@@ -289,6 +294,51 @@ enum Outcome {
     Busy,
 }
 
+#[derive(Default)]
+struct WorkerModels {
+    meeting: Option<ModelSet>,
+    speech: Option<SpeechModels>,
+}
+
+/// Settle due Move journals independently of processing attempts. The
+/// interrupted import may have been prepared in a foreground process that
+/// no longer exists. No speech or speaker models are needed for this pass.
+pub fn recover_interrupted_moves(env: &Env<'_>, opts: &WorkerOptions) -> Result<WorkerSummary> {
+    recover_and_report_moves(env, opts, &[], &mut |_| {})
+}
+
+fn recover_and_report_moves(
+    env: &Env<'_>,
+    opts: &WorkerOptions,
+    jobs: &[Job],
+    emit: EventSink<'_>,
+) -> Result<WorkerSummary> {
+    let completed: Vec<_> = recover_due_moves(env)?
+        .into_iter()
+        .filter(|r| r.outcome == MoveOutcome::Completed)
+        .collect();
+    let mut summary = WorkerSummary {
+        done: completed.len(),
+        ..Default::default()
+    };
+    follow_up_completed_moves(env, &opts.data_dir, &completed, &mut summary);
+    // The fallback worker may already have reported this exact run as
+    // interrupted. Clear it only for a successfully published Move.
+    for recovered in &completed {
+        if let Some(job) = jobs.iter().find(|job| job.id == recovered.job_id) {
+            let mut done = WorkerEvent::job(WorkerEventKind::JobDone, job, Some(1.0), None);
+            done.meeting_id.clone_from(&recovered.meeting_id);
+            emit(&done);
+        }
+    }
+    if let Err(e) = apply_completed_retention(env, opts, &summary.retention) {
+        let message = format!("retention after move recovery failed: {e} ({})", e.code());
+        tracing::warn!("{message}");
+        summary.retention_failures.push(message);
+    }
+    Ok(summary)
+}
+
 /// Runs runnable jobs, oldest first, until none is left (or one with
 /// `once`), then emits `idle`. Per-job failures are reported as
 /// `job_failed` events and recorded on the job; only queue-wide errors
@@ -302,8 +352,31 @@ pub fn work_queue(
     let queue = Queue::open(env.lib.root())?;
     discard_abandoned_setup_imports_logged(env);
     let mut tried: HashSet<JobId> = HashSet::new();
-    let mut models: Option<ModelSet> = None;
-    let mut summary = WorkerSummary::default();
+    let mut models = WorkerModels::default();
+    let mut snap = queue.snapshot()?;
+    snap.jobs.retain(|job| env.lib.can_run_job(job));
+    if !snap
+        .pending_work(env.probe, &|_| std::time::Duration::ZERO)
+        .exhausted
+        .is_empty()
+    {
+        env.lib.write(|tx| queue.fail_exhausted(tx, env.probe))?;
+        snap = queue.snapshot()?;
+        snap.jobs.retain(|job| env.lib.can_run_job(job));
+    }
+    let mut summary = if queue
+        .pending_move_recoveries(&snap, env.probe)
+        .runnable
+        .is_empty()
+    {
+        WorkerSummary::default()
+    } else {
+        recover_and_report_moves(env, opts, &snap.jobs, emit)?
+    };
+    if opts.once && summary.done > 0 {
+        emit(&WorkerEvent::idle());
+        return Ok(summary);
+    }
     while let Some(job) = next_job(env.lib, &queue, env.probe, &tried)? {
         tried.insert(job.id.clone());
         let before = summary.retention.len();
@@ -344,9 +417,12 @@ pub fn work_job(
     if !env.lib.can_run_job(&job) {
         return Ok(WorkerSummary::default());
     }
+    if job.is_prepared_import() {
+        return recover_and_report_moves(env, opts, std::slice::from_ref(&job), emit);
+    }
     discard_abandoned_setup_imports_logged(env);
     let mut tried: HashSet<JobId> = HashSet::from([job.id.clone()]);
-    let mut models: Option<ModelSet> = None;
+    let mut models = WorkerModels::default();
     let mut summary = WorkerSummary::default();
     dispatch(
         env,
@@ -441,7 +517,7 @@ fn dispatch(
     opts: &WorkerOptions,
     queue: &Queue,
     job: &Job,
-    models: &mut Option<ModelSet>,
+    models: &mut WorkerModels,
     tried: &mut HashSet<JobId>,
     emit: EventSink<'_>,
     summary: &mut WorkerSummary,
@@ -462,7 +538,15 @@ fn dispatch(
     let emit: EventSink<'_> = &mut observe;
     if job.kind == MANIFEST_KIND {
         manifest_jobs(
-            env, provider, opts, models, queue, job, tried, emit, summary,
+            env,
+            provider,
+            opts,
+            &mut models.meeting,
+            queue,
+            job,
+            tried,
+            emit,
+            summary,
         );
         return;
     }
@@ -476,12 +560,20 @@ fn dispatch(
     // picked the job, its input may have changed before the claim.
     let mut meeting: Option<MeetingId> = None;
     let result = match job.kind.as_str() {
-        IMPORT_KIND => import_job(env, provider, opts, models, queue, job, summary),
+        kind if broscribe_core::queue::is_import_kind(kind) => {
+            import_job(env, provider, opts, models, queue, job, summary)
+        }
         CONFIRM_KIND | PLAYBACK_KIND => leased_job(env, provider, opts, queue, job, emit, summary),
         VECTORS_KIND => vectors_job(env, opts, queue, job, &mut meeting),
-        FINALIZE_KIND | PROVISIONAL_KIND => {
-            record_job(env, provider, opts, models, queue, job, summary)
-        }
+        FINALIZE_KIND | PROVISIONAL_KIND => record_job(
+            env,
+            provider,
+            opts,
+            &mut models.meeting,
+            queue,
+            job,
+            summary,
+        ),
         ENRICH_KIND | TEMPLATE_KIND | TRANSLATE_KIND | REPROCESS_KIND => {
             processing_job(env, provider, opts, queue, job, emit, &mut meeting, summary)
         }
@@ -571,7 +663,7 @@ fn next_job(
 /// claim would accept it ([`Job::is_claimable`]; an interrupted or failed
 /// synchronous run is the user's to retry) and its lease is free.
 pub fn runnable(queue: &Queue, job: &Job, probe: &dyn ProcessProbe) -> bool {
-    job.is_claimable() && lease_free(queue, job, probe)
+    !job.is_prepared_import() && job.is_claimable() && lease_free(queue, job, probe)
 }
 
 /// No lease, or one its holder no longer holds (stale on either side of
@@ -933,19 +1025,30 @@ fn import_job(
     env: &Env<'_>,
     provider: &dyn ModelProvider,
     opts: &WorkerOptions,
-    models: &mut Option<ModelSet>,
+    models: &mut WorkerModels,
     queue: &Queue,
     job: &Job,
     summary: &mut WorkerSummary,
 ) -> Result<Outcome> {
-    let set = match model_set(models, provider, env) {
-        Ok(set) => set,
-        Err(e) => return import_without_models(env, opts, queue, job, e, summary),
-    };
     // A missing source is left to the import: it first recovers an
     // interrupted `move` import of that file.
     let mut completed = Vec::new();
-    let result = resume_import_job(env, set, job, &mut completed);
+    let result = if job.kind == IMPORT_OTHER_AUDIO_KIND {
+        let speech = match &mut models.speech {
+            Some(speech) => speech,
+            None => match provider.load_speech(&env.config.profile) {
+                Ok(speech) => models.speech.insert(speech),
+                Err(e) => return import_without_models(env, opts, queue, job, e, summary),
+            },
+        };
+        resume_import_job(env, speech, job, &mut completed)
+    } else {
+        let set = match model_set(&mut models.meeting, provider, env) {
+            Ok(set) => set,
+            Err(e) => return import_without_models(env, opts, queue, job, e, summary),
+        };
+        resume_import_job(env, set, job, &mut completed)
+    };
     // Their jobs are gone: these follow-ups are the only ones they get.
     let notes = follow_up_completed_moves(env, &opts.data_dir, &completed, summary);
     let outcome = match result {
@@ -986,7 +1089,7 @@ fn import_job(
                 Ok(_) | Err(Error::NotFound(_)) => {}
                 Err(e) => return Err(e),
             }
-            queue.remove_finished_preserving_report(tx, IMPORT_KIND, env.probe, &sources)
+            queue.remove_finished_preserving_report(tx, &job.kind, env.probe, &sources)
         })?;
         for kept in cleaned.kept {
             if !kept_folders
@@ -1004,17 +1107,17 @@ fn import_job(
         let mut message = format!("imported as {}", outcome.meeting_id);
         if let Some(publication) = outcome.publication {
             let single = !is_folder_import(&job.input) && !is_setup_import(&job.input);
-            if single && outcome.enrichment_allowed {
+            if single && job.kind == IMPORT_KIND && outcome.enrichment_allowed {
                 match queue_auto_enrich(env, &opts.data_dir, &publication) {
                     Ok(true) => message.push_str("; enrichment queued"),
                     Ok(false) => {}
                     Err(e) => message.push_str(&format!("; enrichment not queued: {e}")),
                 }
             }
-            summary.published_for_search(if outcome.recovered || !outcome.enrichment_allowed {
-                DeferredSearch::local(publication)
-            } else {
+            summary.published_for_search(if outcome.use_configured_search {
                 DeferredSearch::from_publish(publication, env.config, &opts.data_dir)
+            } else {
+                DeferredSearch::local(publication)
             });
         }
         message
@@ -1038,7 +1141,7 @@ fn import_job(
 }
 
 /// The import's models could not be loaded (`error`). Interrupted `move`
-/// imports are settled anyway ([`recover_moves`] needs no models, and the
+/// imports are settled anyway ([`recover_due_moves`] needs no models, and the
 /// user's files must not wait on them) and the meetings they completed get
 /// their follow-ups. Then the failure is recorded on this job through a
 /// lease of its own, so its attempts count and a model that never loads
@@ -1052,7 +1155,7 @@ fn import_without_models(
     error: Error,
     summary: &mut WorkerSummary,
 ) -> Result<Outcome> {
-    let notes = match recover_moves(env) {
+    let notes = match recover_due_moves(env) {
         Ok(recovered) => {
             let completed: Vec<MoveRecovery> = recovered
                 .into_iter()
@@ -1138,6 +1241,14 @@ fn queue_auto_enrich(
     data_dir: &Path,
     revision: &TranscriptRevision,
 ) -> Result<bool> {
+    if !env
+        .lib
+        .load_meeting(revision.meeting())?
+        .import_kind
+        .is_meeting()
+    {
+        return Ok(false);
+    }
     let config = env.config;
     let registry = broscribe_models::llm::ProviderRegistry::load(data_dir)?;
     if !crate::enrich::auto_enrich_applies(config, &registry) {
@@ -5469,6 +5580,170 @@ mod follow_up_tests {
         fx.lib
             .write(|tx| queue.enqueue(tx, IMPORT_KIND, &sha, input))
             .unwrap()
+    }
+
+    #[derive(Default)]
+    struct SpeechOnly(std::sync::atomic::AtomicUsize);
+
+    impl ModelProvider for SpeechOnly {
+        fn load(&self, _: &broscribe_core::config::Profile) -> Result<ModelSet> {
+            panic!("Other audio must not load meeting models")
+        }
+
+        fn load_speech(&self, profile: &broscribe_core::config::Profile) -> Result<SpeechModels> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            FakeModelProvider::default().load_speech(profile)
+        }
+
+        fn load_vad(&self, _: &str) -> Result<Box<dyn broscribe_models::Vad + Send>> {
+            unreachable!()
+        }
+
+        fn load_asr(&self, _: &str) -> Result<Box<dyn broscribe_models::Asr + Send>> {
+            unreachable!()
+        }
+
+        fn load_embedder(
+            &self,
+            _: &str,
+        ) -> Result<Box<dyn broscribe_models::SpeakerEmbedder + Send>> {
+            panic!("Other audio must not load a speaker embedder")
+        }
+    }
+
+    #[test]
+    fn prepared_moves_recover_without_retranscribing_or_enriching_other_audio() {
+        use crate::import::{
+            ImportOptions, MOVE_FAIL_AT, MOVE_JOURNAL, MoveStep, save_transcript,
+            transcribe_file_ephemeral,
+        };
+        use broscribe_core::queue::JOB_JSON;
+        use std::sync::atomic::Ordering;
+
+        for kind in broscribe_core::queue::IMPORT_KINDS {
+            assert!(WORKER_KINDS.contains(&kind));
+        }
+        for step in [MoveStep::Verified, MoveStep::Committed] {
+            let mut fx = Fixture::new();
+            fx.config.providers.insert(
+                "openai-http".into(),
+                ProviderConfig {
+                    enabled: true,
+                    consented_at: Some(schema::now()),
+                    model: Some("synthetic-model".into()),
+                    base_url: Some("http://127.0.0.1:9/v1".into()),
+                },
+            );
+            let _search = remote_search(&mut fx);
+            let import = ImportOptions {
+                kind: schema::ImportKind::OtherAudio,
+                handling: Some(schema::Handling::Move),
+                ..Default::default()
+            };
+            let source = fx.wav("prepared.wav", &[(Some(0), 2.0)]);
+            let original = std::fs::read(&source).unwrap();
+            let provider = SpeechOnly::default();
+            let prepared =
+                transcribe_file_ephemeral(&fx.config, &fx.chain, &provider, &source, &import)
+                    .unwrap();
+            MOVE_FAIL_AT.set(Some(step));
+            let err = save_transcript(
+                &fx.env(),
+                &provider,
+                &source,
+                &import,
+                prepared,
+                &mut Vec::new(),
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("failpoint"), "{err}");
+
+            let queue = Queue::open(fx.lib.root()).unwrap();
+            let mut job = queue.list(IMPORT_OTHER_AUDIO_KIND).unwrap().pop().unwrap();
+            assert!(job.is_prepared_import());
+            assert!(!runnable(&queue, &job, &fx.probe));
+            let journal = queue.job_dir(&job.id).join(MOVE_JOURNAL);
+            let record = queue.job_dir(&job.id).join(JOB_JSON);
+            let lease = queue
+                .claim_move_recovery(&fx.lib, &job.id, &fx.probe)
+                .unwrap()
+                .unwrap();
+            lease
+                .defer_move_recovery(&fx.lib, "synthetic backoff")
+                .unwrap();
+            lease.release(&fx.lib).unwrap();
+            let opts = options(&fx);
+            let run = || work_queue(&fx.env(), &provider, &opts, &mut |_| {}).unwrap();
+            assert_eq!(run(), WorkerSummary::default());
+            assert!(journal.is_file());
+
+            // A different file can be transcribed during the backoff. It
+            // must neither settle this Move early nor schedule a summary.
+            let other = fx.wav("other.wav", &[(Some(1), 2.0)]);
+            let (sha, _) = crate::audio::file_sha256(&other).unwrap();
+            fx.lib
+                .write(|tx| {
+                    let input = serde_json::json!({
+                        "path": other, "handling": "copy", "import_kind": "other_audio"
+                    });
+                    queue.enqueue(tx, IMPORT_OTHER_AUDIO_KIND, &sha, input)
+                })
+                .unwrap();
+            let mixed = run();
+            assert_eq!((mixed.done, mixed.failed), (1, 0), "{mixed:?}");
+            assert_eq!(mixed.search.len(), 1);
+            assert_eq!(
+                mixed.search[0].confirmation,
+                crate::vectors::search_confirmation(&fx.config, &opts.data_dir).unwrap()
+            );
+            assert_eq!(provider.0.load(Ordering::Relaxed), 2);
+            assert!(journal.is_file());
+            assert!(queue.list(ENRICH_KIND).unwrap().is_empty());
+
+            // The import's own retry is exhausted. An idle queue still
+            // settles the Move, without running a recognizer.
+            job = queue.get(&job.id).unwrap();
+            job.not_before = Some(schema::now() - chrono::TimeDelta::seconds(1));
+            job.attempts = MAX_ATTEMPTS;
+            fsutil::write_json_atomic(&record, &job).unwrap();
+            let mut events = Vec::new();
+            let settled = work_queue(&fx.env(), &provider, &opts, &mut |event| {
+                events.push(event.clone());
+            })
+            .unwrap();
+            assert!(!journal.exists());
+            assert_eq!(provider.0.load(Ordering::Relaxed), 2);
+            assert_eq!(settled.failed, 0);
+            assert!(queue.list(ENRICH_KIND).unwrap().is_empty());
+            let done = events
+                .iter()
+                .find(|event| event.event == WorkerEventKind::JobDone);
+            if step == MoveStep::Committed {
+                assert_eq!(settled.imported.len(), 1);
+                let done = done.unwrap();
+                assert_eq!(done.job_id.as_deref(), Some(job.id.as_str()));
+                assert_eq!(done.kind.as_deref(), Some(IMPORT_OTHER_AUDIO_KIND));
+                assert_eq!(done.meeting_id.as_ref(), settled.imported.first());
+                assert_eq!(settled.search.len(), 1);
+                assert!(settled.search[0].confirmation.is_empty());
+                assert_eq!(
+                    fx.lib
+                        .load_meeting(&settled.imported[0])
+                        .unwrap()
+                        .import_kind,
+                    schema::ImportKind::OtherAudio
+                );
+                assert!(!source.exists());
+            } else {
+                assert!(done.is_none());
+                assert!(settled.imported.is_empty());
+                assert_eq!(std::fs::read(&source).unwrap(), original);
+                let rolled_back = queue.get(&job.id).unwrap();
+                assert!(!rolled_back.is_claimable());
+                assert!(rolled_back.not_before.is_none());
+            }
+            assert_eq!(run(), WorkerSummary::default());
+        }
     }
 
     fn remote_search(fx: &mut Fixture) -> std::net::TcpListener {

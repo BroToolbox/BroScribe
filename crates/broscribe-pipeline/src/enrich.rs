@@ -404,6 +404,17 @@ pub fn run_enrich_job(
     lease: Option<&LeaseHandle>,
 ) -> Result<QueuedRun<EnrichOutcome>> {
     let input = parse_job_input(input)?;
+    if input.auto
+        && !env
+            .lib
+            .load_meeting(&input.meeting_id)?
+            .import_kind
+            .is_meeting()
+    {
+        return Ok(QueuedRun::Skipped(
+            "Other audio is not summarized automatically.".into(),
+        ));
+    }
     let config = Config::load(data_dir)?;
     let registry = ProviderRegistry::load(data_dir)?;
     if input.auto

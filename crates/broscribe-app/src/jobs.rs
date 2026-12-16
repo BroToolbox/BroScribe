@@ -924,25 +924,21 @@ pub fn has_pending_jobs(
     now: DateTime<FixedOffset>,
 ) -> Result<QueueCheck> {
     let queue = Queue::open(library.root())?;
-    let mut snap = queue.snapshot()?;
-    snap.jobs.retain(|job| library.can_run_job(job));
-    let work = snap.pending_work(probe, &retry_delay);
-    // Due jobs that waited for a time; `runnable` is in the snapshot's order.
-    let mut runnable = work.runnable.iter().peekable();
-    let waited_due = snap.jobs.iter().any(|job| {
-        if runnable.peek() != Some(&&job.id) {
-            return false;
-        }
-        runnable.next();
-        job.attempts > 0 || job.not_before.is_some()
-    });
+    let local_snapshot = || -> Result<_> {
+        let mut snap = queue.snapshot()?;
+        snap.jobs.retain(|job| library.can_run_job(job));
+        Ok(snap)
+    };
+    let mut snap = local_snapshot()?;
+    let mut work = snap.pending_work(probe, &retry_delay);
     let mut crashed = Vec::new();
     if !work.exhausted.is_empty() {
-        // Bookkeeping only: a busy library must not hide pending work. An
-        // exhausted job is never runnable, so the plan above stands.
+        // A busy library must not hide other pending work.
         match library.write(|tx| queue.fail_exhausted_jobs(tx, probe)) {
             Ok(failed) => {
                 tracing::info!("queue: {} crashed job(s) out of attempts", failed.len());
+                snap = local_snapshot()?;
+                work = snap.pending_work(probe, &retry_delay);
                 for job in failed {
                     let Some(attempt) = job.failure_attempt() else {
                         continue;
@@ -963,16 +959,27 @@ pub fn has_pending_jobs(
             Err(e) => tracing::warn!(code = e.code(), "queue: marking crashed jobs failed"),
         }
     }
+    // An interrupted foreground import can still need filesystem recovery
+    // after its last processing attempt, even in an otherwise idle library.
+    let moves = queue.pending_move_recoveries(&snap, probe);
+    let wake_at = work.wake_at.into_iter().chain(moves.wake_at).min();
+    let mut runnable = work.runnable.iter().peekable();
+    let waited_due = !moves.runnable.is_empty()
+        || snap.jobs.iter().any(|job| {
+            if runnable.peek() != Some(&&job.id) {
+                return false;
+            }
+            runnable.next();
+            job.attempts > 0 || job.not_before.is_some()
+        });
     Ok(QueueCheck {
         // The snapshot was planned at its own read time; a waiting job the
         // app's clock has reached counts too.
-        pending: !work.runnable.is_empty() || work.wake_at.is_some_and(|at| at <= now),
+        pending: !work.runnable.is_empty()
+            || !moves.runnable.is_empty()
+            || wake_at.is_some_and(|at| at <= now),
         crashed,
-        wake_at: if waited_due {
-            Some(snap.at())
-        } else {
-            work.wake_at
-        },
+        wake_at: if waited_due { Some(snap.at()) } else { wake_at },
     })
 }
 
@@ -2468,6 +2475,30 @@ impl CliRunner {
         result
     }
 
+    /// Deliver one complete spec, then close stdin. Once the child has
+    /// accepted a save it must finish publication or roll back its Move.
+    pub(crate) fn run_blocking_cooperative_spec(
+        &self,
+        args: &[OsString],
+        spec: &[u8],
+    ) -> std::result::Result<serde_json::Value, CliError> {
+        #[cfg(test)]
+        if let Some(fake) = &self.fake {
+            return self.run_fake(fake.as_ref(), args, Some(spec), None::<fn(&[u8])>);
+        }
+        let mut sent = Ok(());
+        let reply = self.run_blocking_cooperative(
+            args,
+            |mut pipe| {
+                use std::io::Write as _;
+                sent = pipe.write_all(spec);
+            },
+            |_| {},
+        )?;
+        sent.map_err(|_| CliError::new("io", "Could not send the import options."))?;
+        Ok(reply)
+    }
+
     fn run_blocking_cooperative_unlogged(
         &self,
         args: &[OsString],
@@ -2617,7 +2648,7 @@ const OPERATIONS: &[(&str, &[&str])] = &[
     ("enrich", &["instructions", "template"]),
     ("export", &[]),
     ("identity", &["calibrate", "re-resolve", "status"]),
-    ("import", &[]),
+    ("import", &["save-transcript", "export-transcript"]),
     ("index", &["rebuild"]),
     (
         "integrations",
@@ -4396,6 +4427,52 @@ exit 3
         let never = has_pending_jobs(&lib, &app, now() + TimeDelta::days(1)).unwrap();
         assert!(!never.pending);
         assert_eq!(never.wake_at, None);
+    }
+
+    #[test]
+    fn a_crashed_prepared_move_wakes_the_fallback_worker_only_when_recovery_is_due() {
+        use broscribe_core::queue::{IMPORT_OTHER_AUDIO_KIND, MOVE_JOURNAL};
+        use broscribe_core::schema::now;
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open(dir.path()).unwrap();
+        let queue = Queue::open(lib.root()).unwrap();
+        let app = FakeProcessProbe::new(900);
+        let id = lib
+            .write(|tx| {
+                queue.enqueue(
+                    tx,
+                    IMPORT_OTHER_AUDIO_KIND,
+                    "sha",
+                    serde_json::json!({"prepared": true, "interactive": true}),
+                )
+            })
+            .unwrap();
+        assert!(!has_pending_jobs(&lib, &app, now()).unwrap().pending);
+        let lease = queue
+            .claim(&lib, &id, &FakeProcessProbe::new(4242))
+            .unwrap()
+            .unwrap();
+        std::fs::write(queue.job_dir(&id).join(MOVE_JOURNAL), "{}").unwrap();
+        drop(lease);
+        let check = has_pending_jobs(&lib, &app, now()).unwrap();
+        assert!(check.pending);
+        assert_eq!(check.crashed.len(), 1);
+        let lease = queue
+            .claim_due_move_recovery(&lib, &id, &app)
+            .unwrap()
+            .unwrap();
+        lease
+            .defer_move_recovery(&lib, "synthetic backoff")
+            .unwrap();
+        lease.release(&lib).unwrap();
+        let due = queue.get(&id).unwrap().not_before.unwrap();
+        let check = has_pending_jobs(&lib, &app, now()).unwrap();
+        assert!(!check.pending);
+        assert_eq!(check.wake_at, Some(due));
+        assert!(has_pending_jobs(&lib, &app, due).unwrap().pending);
+        std::fs::remove_file(queue.job_dir(&id).join(MOVE_JOURNAL)).unwrap();
+        let idle = has_pending_jobs(&lib, &app, due).unwrap();
+        assert!(!idle.pending && idle.wake_at.is_none() && idle.crashed.is_empty());
     }
 
     #[test]

@@ -1040,10 +1040,15 @@ impl Render for MeetingView {
                             } else {
                                 "Shift+F10"
                             };
-                            let hint = if matches!(self.playable(), Playable::Nothing) {
-                                format!("↑↓ move · N names · E edits · S splits · {menu} opens the line menu")
+                            let edits = if data.meeting.import_kind.is_meeting() {
+                                "N names · E edits · S splits"
                             } else {
-                                format!("Click a line to play it · ↑↓ move · Enter plays · N names · E edits · S splits · {menu} opens the line menu")
+                                "E edits"
+                            };
+                            let hint = if matches!(self.playable(), Playable::Nothing) {
+                                format!("↑↓ move · {edits} · {menu} opens the line menu")
+                            } else {
+                                format!("Click a line to play it · ↑↓ move · Enter plays · {edits} · {menu} opens the line menu")
                             };
                             card.child(
                                 text_line("transcript-navigation-hint", Role::Note, hint)

@@ -3461,6 +3461,7 @@ fn meeting_view(m: &Meeting, people: &PeopleLookup) -> Result<Value> {
         "started_at": m.started_at,
         "duration_s": m.duration_s,
         "source": m.source,
+        "import_kind": m.import_kind,
         "app": m.app,
         "tags": m.effective_tags(),
         "languages": m.languages,

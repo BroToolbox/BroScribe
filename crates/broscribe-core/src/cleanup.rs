@@ -880,7 +880,7 @@ impl CleanupTarget<'_> {
                 ids.push(JobId::for_key(kind, id));
             }
             for sha in recording_hashes(m) {
-                ids.push(JobId::for_key(queue::IMPORT_KIND, sha));
+                ids.extend(queue::IMPORT_KINDS.map(|kind| JobId::for_key(kind, sha)));
                 ids.push(JobId::for_key(
                     queue::PLAYBACK_KIND,
                     &crate::ops::playback_cache_key(&m.id, sha),
@@ -1057,7 +1057,7 @@ impl<'a> Named<'a> {
         match kind {
             queue::RECORD_FINAL_KIND => n.sessions.push(key),
             queue::RECORD_PROVISIONAL_KIND => n.sessions.push(before('@')),
-            queue::IMPORT_KIND => n.hashes.push(key),
+            k if queue::is_import_kind(k) => n.hashes.push(key),
             queue::ENRICH_KIND | queue::REPROCESS_KIND | queue::VECTORS_KIND => {
                 n.meetings.push(key);
             }
@@ -1084,19 +1084,19 @@ impl<'a> Named<'a> {
             // A new kind's raw key has no known namespace.
             _ => {}
         }
-        n.no_session = matches!(
-            kind,
-            queue::IMPORT_KIND
-                | queue::MANIFEST_KIND
-                | queue::ENRICH_KIND
-                | queue::REPROCESS_KIND
-                | queue::VECTORS_KIND
-                | queue::TEMPLATE_KIND
-                | queue::TRANSLATE_KIND
-                | queue::CONFIRM_KIND
-                | queue::PLAYBACK_KIND
-                | crate::learning::REIDENTIFY_KIND
-        );
+        n.no_session = queue::is_import_kind(kind)
+            || matches!(
+                kind,
+                queue::MANIFEST_KIND
+                    | queue::ENRICH_KIND
+                    | queue::REPROCESS_KIND
+                    | queue::VECTORS_KIND
+                    | queue::TEMPLATE_KIND
+                    | queue::TRANSLATE_KIND
+                    | queue::CONFIRM_KIND
+                    | queue::PLAYBACK_KIND
+                    | crate::learning::REIDENTIFY_KIND
+            );
         if !n.no_session && n.sessions.is_empty() {
             n.sessions
                 .extend(field("session_id").filter(|s| crate::lifecycle::is_session_id(s)));

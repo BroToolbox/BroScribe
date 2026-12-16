@@ -6512,9 +6512,12 @@ fn install_locked(
                 let queue = Queue::open(s.lib.root()).map_err(IpcError::from)?;
                 let snapshot = queue.snapshot().map_err(IpcError::from)?;
                 let pending = snapshot.pending_work(s.probe.as_ref(), &|_| Duration::ZERO);
+                let moves = queue.pending_move_recoveries(&snapshot, s.probe.as_ref());
                 if jobs.running.is_some()
                     || !pending.runnable.is_empty()
                     || pending.wake_at.is_some()
+                    || !moves.runnable.is_empty()
+                    || moves.wake_at.is_some()
                     || snapshot
                         .jobs
                         .iter()

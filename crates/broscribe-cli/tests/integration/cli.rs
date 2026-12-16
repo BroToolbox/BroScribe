@@ -74,7 +74,7 @@ fn conversation() -> Vec<f32> {
     a
 }
 
-fn conversation_wav_bytes() -> &'static [u8] {
+pub(super) fn conversation_wav_bytes() -> &'static [u8] {
     static WAV: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
     WAV.get_or_init(|| wav_bytes(&conversation()))
 }
@@ -5661,6 +5661,195 @@ fn setup_spec_seeds_people_from_its_contacts_file_and_names_me() {
     assert!(value.get("me").is_none(), "{value}");
 }
 
+#[test]
+fn temporary_transcript_exports_before_setup_then_saves_the_previewed_text() {
+    use broscribe_core::schema::Handling;
+    use serde_json::json;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    Config::update(&root.join("data"), |c| {
+        c.import_handling = Handling::Move;
+        Ok(())
+    })
+    .unwrap();
+    let source = root.join("original.wav");
+    std::fs::write(&source, conversation_wav_bytes()).unwrap();
+    let transcript = root.join("prepared.json");
+    let spec = json!({"path":source, "out":transcript, "title":"Synthetic title", "participants":["Synthetic Guest"]});
+    let run = |args: &[&str], spec: &Value| in_process_stdin(root, args, &spec.to_string());
+    let (ok, reply) = run(&["import", "--transcribe-only", "--spec-stdin"], &spec);
+    assert!(ok, "{reply}");
+    assert_eq!(reply["out"], json!(transcript));
+    assert_eq!(reply["import_kind"], "meeting");
+    assert!(!reply.to_string().contains("pricing"));
+    let prepared: Value = serde_json::from_slice(&std::fs::read(&transcript).unwrap()).unwrap();
+    let meeting = &prepared["meeting"];
+    assert!(meeting["models"]["speaker_embedding"].is_null());
+    assert!(
+        meeting["speakers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|speaker| speaker["centroid"].is_null())
+    );
+    assert!(meeting["segments"].to_string().contains("pricing"));
+    let subtitle = root.join("example.srt");
+    let export = |out: &Path| {
+        run(
+            &["import", "export-transcript", "--spec-stdin"],
+            &json!({"transcript":transcript,"out":out,"format":"srt"}),
+        )
+    };
+    let (ok, reply) = export(&subtitle);
+    assert!(ok, "{reply}");
+    let srt = std::fs::read_to_string(&subtitle).unwrap();
+    assert!(srt.contains(" --> ") && srt.contains("pricing"), "{srt}");
+    #[cfg(unix)]
+    for path in [&transcript, &subtitle] {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(
+            std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    assert!(!export(&source).0);
+    assert!(!export(&root.join("data").join("export.srt")).0);
+    assert!(!export(&root.join("lib")).0);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let out = root.join("refused.srt");
+        std::fs::set_permissions(&transcript, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!export(&out).0);
+        assert!(!out.exists());
+        std::fs::set_permissions(&transcript, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let json_export = root.join("transcript.json");
+    let (ok, reply) = run(
+        &["import", "export-transcript", "--spec-stdin"],
+        &json!({"transcript":transcript,"out":json_export,"format":"json"}),
+    );
+    assert!(ok, "{reply}");
+    let content = std::fs::read_to_string(&json_export).unwrap();
+    assert!(content.contains("pricing"));
+    for private in [
+        "Synthetic Guest",
+        "centroid",
+        "sha256",
+        "turns",
+        "original.wav",
+    ] {
+        assert!(!content.contains(private), "{private}");
+    }
+    assert_eq!(std::fs::read(&source).unwrap(), conversation_wav_bytes());
+    assert!(!root.join("lib").exists());
+    let (ok, saved) = run(
+        &[
+            "import",
+            "save-transcript",
+            "--spec-stdin",
+            "--handling",
+            "copy",
+        ],
+        &json!({"transcript":transcript,"path":source}),
+    );
+    assert!(ok, "{saved}");
+    assert_eq!(saved["participants"], 1);
+    assert!(source.exists());
+    let id = MeetingId::parse(saved["meeting_id"].as_str().unwrap()).unwrap();
+    let actual = Library::open_existing(root.join("lib"))
+        .unwrap()
+        .load_meeting(&id)
+        .unwrap();
+    assert_eq!(actual.title.as_deref(), Some("Synthetic title"));
+    assert_eq!(
+        actual.participants[0].name.as_deref(),
+        Some("Synthetic Guest")
+    );
+    assert_eq!(json!(actual.segments), meeting["segments"]);
+    assert!(actual.models.speaker_embedding.is_some());
+}
+
+#[test]
+fn saved_other_audio_keeps_timed_lines_and_refuses_speaker_splits() {
+    let f = Fixture::new();
+    let wave = f.wav("timed.wav");
+    let saved = f.json(&["import", wave.to_str().unwrap(), "--no-diarize"]);
+    let id = saved["meeting_id"].as_str().unwrap();
+    let before = f.json(&["transcript", id]);
+    let segments = before["segments"].as_array().unwrap();
+    assert_eq!(segments.len(), 2, "{before}");
+    let (code, text, _) = f.run(&["transcript", id]);
+    assert_eq!(code, 0);
+    assert_eq!(text.lines().count(), 2, "{text}");
+    assert!(!text.contains("Unknown"), "{text}");
+    let hits = f.json_stdin(&["transcript", id, "--find-stdin"], "pricing");
+    assert_eq!(hits["matches"][1]["start"], segments[1]["start"]);
+    assert_eq!(hits["matches"][1]["speaker_name"], "");
+    let search = f.json(&["search", "pricing", "--mode", "keyword"]);
+    let results = search["results"].as_array().unwrap();
+    assert_eq!(results.len(), segments.len());
+    for (hit, segment) in results.iter().zip(segments) {
+        assert_eq!(hit["start"], segment["start"]);
+        assert_eq!(hit["speaker_name"], "");
+    }
+
+    let (code, out, _) = f.run(&[
+        "--json",
+        "transcript",
+        "split",
+        id,
+        "--segment",
+        "0",
+        "--at-word",
+        "1",
+    ]);
+    assert_ne!(code, 0, "{out}");
+    let error = serde_json::from_str::<Value>(&out).unwrap();
+    assert_eq!(error["error"]["code"], "invalid_input", "{out}");
+    assert!(out.contains("Other audio"), "{out}");
+    assert_eq!(f.json(&["transcript", id]), before);
+}
+
+#[test]
+fn import_refuses_incompatible_modes_before_creating_a_library() {
+    let f = Fixture::new();
+    let wave = f.wav("one.wav");
+    let path = wave.to_str().unwrap();
+    let folder = wave.parent().unwrap().to_str().unwrap();
+    for args in [
+        vec!["--transcribe-only", folder],
+        vec!["--transcribe-only", path, path],
+        vec!["--transcribe-only", "--manifest", path],
+        vec!["--transcribe-only", "--handling", "move", path],
+        vec!["--transcribe-only", "--enrich", path],
+        vec!["--manifest", path, "--kind", "other-audio"],
+        vec!["--manifest", path, "--no-diarize"],
+        vec!["--kind", "meeting", "--no-diarize", path],
+        vec!["--kind", "other-audio", "--enrich", path],
+        vec!["save-transcript"],
+        vec!["export-transcript"],
+    ] {
+        let mut argv = vec!["--json", "import"];
+        argv.extend(args);
+        let (code, out, _) = f.run(&argv);
+        assert_ne!(code, 0, "{argv:?}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&out).unwrap()["error"]["code"],
+            "invalid_input",
+            "{argv:?} {out}"
+        );
+    }
+    let prepared = f.json(&["import", path, "--no-diarize", "--transcribe-only"]);
+    let m = &prepared["meeting"];
+    assert_eq!(m["import_kind"], "other_audio");
+    assert!(m["models"]["diarization"].is_null());
+    assert!(m["speakers"].as_array().unwrap().is_empty());
+    assert!(m["segments"].to_string().contains("pricing"));
+    assert!(!f.lib().exists());
+}
+
 /// CL02: `import --spec-stdin` with `{"manifest"}` reads the manifest file
 /// where it is (relative to the working directory, as in argv) and refuses
 /// what argv refuses beside `--manifest`.
@@ -6409,6 +6598,30 @@ fn import_enrich_queues_requested_passes_and_auto_enrich_automatic_ones() {
     write_wav(&automatic, &audio);
     let v = f.json(&["import", automatic.to_str().unwrap()]);
     assert_eq!(auto_of(&v), Some(Value::Bool(true)), "{v}");
+
+    let speech = f.tmp.path().join("other");
+    std::fs::create_dir(&speech).unwrap();
+    audio.extend(silence(1.0));
+    write_wav(&speech.join("example.wav"), &audio);
+    let v = f.json(&["import", "--kind", "other-audio", speech.to_str().unwrap()]);
+    assert_eq!(v["imported"][0]["import_kind"], "other_audio", "{v}");
+    assert_eq!(v["imported"][0]["speakers"], 0);
+    audio.extend(silence(1.0));
+    let file = speech.join("another.wav");
+    write_wav(&file, &audio);
+    let v = f.json(&["import", "--no-diarize", file.to_str().unwrap()]);
+    assert_eq!(v["import_kind"], "other_audio", "{v}");
+    assert!(v["enrichment"].is_null());
+    let summary = f.json(&["enrich", "--all", "--missing-only", "--dry-run"]);
+    assert_eq!(summary["meetings"], 2, "{summary}");
+    assert_eq!(
+        Queue::open(f.lib())
+            .unwrap()
+            .list(ENRICH_KIND)
+            .unwrap()
+            .len(),
+        2
+    );
 }
 
 #[test]

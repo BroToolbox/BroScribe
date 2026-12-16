@@ -428,7 +428,8 @@ pub(crate) struct Finished {
 /// adds no groups) it also groups over-split clusters after resolution
 /// ([`ops::apply_auto_groups`], before the weak samples, so grouped members
 /// teach no weak sample). Publishes `done` only after those idempotent side
-/// effects succeed.
+/// effects succeed. Other audio goes straight to publication without
+/// reading or updating any speaker evidence.
 pub(crate) fn finish_meeting(
     tx: &mut WriteTx<'_>,
     index: &mut Index,
@@ -444,28 +445,37 @@ pub(crate) fn finish_meeting(
         ));
     }
     let mut out = Finished::default();
-    let people = ops::load_person_samples(&lib, model)?;
-    let invitees = lib.invitees_for_suggestions();
-    out.invitees = invitees;
-    out.changes = resolve_identities(&mut meeting, model, &people, thresholds, invitees)?;
-    if meeting.processing.status == ProcessingStatus::Analyzed {
-        let shown = ops::effective_speakers(&meeting).count();
-        let proven = ops::caption_proven(&lib, &meeting)?;
-        ops::apply_auto_groups(&mut meeting, model, thresholds, &proven)?;
-        out.merged = shown - ops::effective_speakers(&meeting).count();
-        // A kept speaker never stays named as someone a member rejected.
-        let roster = meeting.roster_person_ids(invitees);
-        let again =
-            ops::resolve_rejected_kept(&mut meeting, model, &people, thresholds, Some(&roster))?;
-        ops::merge_changes(&mut out.changes, again);
+    if meeting.import_kind.is_meeting() {
+        let people = ops::load_person_samples(&lib, model)?;
+        let invitees = lib.invitees_for_suggestions();
+        out.invitees = invitees;
+        out.changes = resolve_identities(&mut meeting, model, &people, thresholds, invitees)?;
+        if meeting.processing.status == ProcessingStatus::Analyzed {
+            let shown = ops::effective_speakers(&meeting).count();
+            let proven = ops::caption_proven(&lib, &meeting)?;
+            ops::apply_auto_groups(&mut meeting, model, thresholds, &proven)?;
+            out.merged = shown - ops::effective_speakers(&meeting).count();
+            // A kept speaker never stays named as someone a member rejected.
+            let roster = meeting.roster_person_ids(invitees);
+            let again = ops::resolve_rejected_kept(
+                &mut meeting,
+                model,
+                &people,
+                thresholds,
+                Some(&roster),
+            )?;
+            ops::merge_changes(&mut out.changes, again);
+        }
+        let conflicted = ops::guard_automatic_names(&mut meeting);
+        ops::merge_changes(&mut out.changes, conflicted);
     }
-    let conflicted = ops::guard_automatic_names(&mut meeting);
-    ops::merge_changes(&mut out.changes, conflicted);
     meeting.processing.status = ProcessingStatus::Done;
     meeting.processing.error = None;
     meeting.updated_at = broscribe_core::schema::now();
     crate::batch::failpoint(crate::batch::FailPoint::FinishBeforeIndex)?;
-    ops::sync_weak_samples(tx, &meeting, &out.changes)?;
+    if meeting.import_kind.is_meeting() {
+        ops::sync_weak_samples(tx, &meeting, &out.changes)?;
+    }
     tx.save_meeting(&meeting)?;
     index.upsert_meeting(tx, &meeting)?;
     for s in &meeting.speakers {

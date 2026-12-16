@@ -25,6 +25,8 @@ enum Command {
     RunOne {
         job_id: String,
     },
+    /// Settle interrupted Move journals, including foreground-only imports.
+    RecoverMoves,
     Live {
         session_id: String,
     },
@@ -275,13 +277,19 @@ fn run(args: Args) -> broscribe_core::Result<()> {
                 &mut std::io::stdout().lock(),
             )
         }
-        Command::RunOne { .. } => {
-            let provider = if translation {
-                SherpaProvider::new(broscribe_models::Registry::builtin()?, &paths.data_dir)
+        Command::RunOne { .. } | Command::RecoverMoves => {
+            let provider = if run_one_id.is_none() {
+                broscribe_models::Registry::builtin()?.migrate_profile(&mut config.profile);
+                None
+            } else if translation {
+                Some(SherpaProvider::new(
+                    broscribe_models::Registry::builtin()?,
+                    &paths.data_dir,
+                ))
             } else {
                 let provider = SherpaProvider::from_data_dir(&paths.data_dir)?;
                 provider.registry().migrate_profile(&mut config.profile);
-                provider
+                Some(provider)
             };
             let decoders = NativePlatform::decoder_chain();
             let execution = ExecutionContext::new(
@@ -307,20 +315,18 @@ fn run(args: Args) -> broscribe_core::Result<()> {
                 data_dir: paths.data_dir,
                 secrets,
             };
-            let result = broscribe_pipeline::worker::work_job(
-                &env,
-                &provider,
-                &opts,
-                &run_one_id.expect("run-one job ID"),
-                &mut |event| {
+            let result = if let Some((id, provider)) = run_one_id.zip(provider) {
+                broscribe_pipeline::worker::work_job(&env, &provider, &opts, &id, &mut |event| {
                     use std::io::Write;
                     let mut out = std::io::stdout().lock();
                     if serde_json::to_writer(&mut out, event).is_ok() {
                         let _ = writeln!(out);
                         let _ = out.flush();
                     }
-                },
-            )?;
+                })?
+            } else {
+                broscribe_pipeline::worker::recover_interrupted_moves(&env, &opts)?
+            };
             if let Err(e) = broscribe_pipeline::vectors::refresh_completed(
                 &lib,
                 &result,

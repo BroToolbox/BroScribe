@@ -1,6 +1,6 @@
 //! Importing media files into the library (design §6.5): one file, or each
 //! media file of a folder as its own meeting. Every import runs as a queue
-//! job (kind [`IMPORT_KIND`], key = content SHA-256): analysis outside the
+//! job (one of [`IMPORT_KINDS`], key = content SHA-256): analysis outside the
 //! lock, then one commit through the job's lease.
 //!
 //! `move` handling (plan §9.9) is journaled in the job folder
@@ -22,14 +22,15 @@ use broscribe_core::ledger::{self, Mark, RecordingReferences, ReferenceProtectio
 use broscribe_core::process::ProcessProbe;
 use broscribe_core::publication::TranscriptRevision;
 use broscribe_core::queue::{
-    self, IMPORT_KIND, Job, JobId, JobState, LeaseHandle, MAX_ATTEMPTS, Queue,
+    self, IMPORT_KIND, IMPORT_KINDS, IMPORT_OTHER_AUDIO_KIND, Job, JobId, JobState, LeaseHandle,
+    MAX_ATTEMPTS, Queue,
 };
 use broscribe_core::schema::{
-    Handling, LanguageSpan, Meeting, ModelsUsed, Participant, Processing, ProcessingStatus,
-    Recording, RecordingState, Source, TitleSource, Track, TrackRole,
+    Handling, ImportKind, LanguageSpan, Meeting, ModelsUsed, Participant, Processing,
+    ProcessingStatus, Recording, RecordingState, Source, TitleSource, Track, TrackRole,
 };
 use broscribe_core::{Error, Library, MeetingId, Result, WriteTx, cleanup, fsutil, paths};
-use broscribe_models::ModelSet;
+use broscribe_models::{ModelSet, SpeechModels};
 use chrono::{DateTime, FixedOffset};
 use serde::{Deserialize, Serialize};
 
@@ -41,10 +42,60 @@ use crate::finish::{audio_ext, file_mtime, find_meeting_by_sha, finish_meeting, 
 pub use broscribe_core::import_files::MEDIA_EXTENSIONS;
 use broscribe_core::import_files::folder_media;
 
+mod prepared;
+use prepared::ImportAnalysis;
+pub use prepared::{PreparedImport, save_transcript, transcribe_file_ephemeral};
+
+fn job_kind(kind: ImportKind) -> &'static str {
+    match kind {
+        ImportKind::Meeting => IMPORT_KIND,
+        ImportKind::OtherAudio => IMPORT_OTHER_AUDIO_KIND,
+    }
+}
+
+fn input_kind(input: &serde_json::Value) -> Result<ImportKind> {
+    input
+        .get("import_kind")
+        .or_else(|| input.get("kind"))
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .map(|kind| kind.unwrap_or_default())
+        .map_err(|_| Error::InvalidInput("unknown import kind".into()))
+}
+
+fn import_jobs(queue: &Queue) -> Result<Vec<Job>> {
+    let mut jobs = Vec::new();
+    for kind in IMPORT_KINDS {
+        jobs.extend(queue.list(kind)?);
+    }
+    Ok(jobs)
+}
+
+/// Loaded once for a file or folder. Other audio never needs speaker models.
+pub enum ImportModels<'a> {
+    Meeting(&'a mut ModelSet),
+    Speech(&'a mut SpeechModels),
+}
+
+impl<'a> From<&'a mut ModelSet> for ImportModels<'a> {
+    fn from(models: &'a mut ModelSet) -> Self {
+        Self::Meeting(models)
+    }
+}
+
+impl<'a> From<&'a mut SpeechModels> for ImportModels<'a> {
+    fn from(models: &'a mut SpeechModels) -> Self {
+        Self::Speech(models)
+    }
+}
+
 /// Flags of one import; unset fields fall back to the file and the config.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct ImportOptions {
+    #[serde(alias = "import_kind")]
+    pub kind: ImportKind,
     /// `None`: the configured handling.
     pub handling: Option<Handling>,
     /// BCP 47 tag; `None`: the configured default language.
@@ -62,11 +113,16 @@ pub struct ImportOptions {
 /// Result of importing one file.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ImportOutcome {
+    pub import_kind: ImportKind,
     pub meeting_id: MeetingId,
     #[serde(skip)]
     pub publication: Option<TranscriptRevision>,
     #[serde(skip)]
     pub enrichment_allowed: bool,
+    /// A fresh publication can use the initiating Search selection, even
+    /// for Other Audio. Recovered Moves and index repairs stay local.
+    #[serde(skip)]
+    pub use_configured_search: bool,
     pub source_path: PathBuf,
     /// The file was already in the library (same SHA-256): nothing changed.
     pub already_exists: bool,
@@ -93,9 +149,11 @@ pub struct ImportOutcome {
 impl ImportOutcome {
     fn existing(meeting: &Meeting, path: &Path) -> Self {
         Self {
+            import_kind: meeting.import_kind,
             meeting_id: meeting.id.clone(),
             publication: None,
             enrichment_allowed: false,
+            use_configured_search: false,
             source_path: path.to_owned(),
             already_exists: true,
             copied_from_managed_storage: false,
@@ -169,6 +227,7 @@ fn import_input(
     };
     Ok(serde_json::json!({
         "path": path,
+        "import_kind": opts.kind,
         "sha256": sha,
         "handling": opts.handling.unwrap_or(env.config.import_handling),
         "language": language,
@@ -200,9 +259,9 @@ pub(crate) fn is_folder_import(input: &serde_json::Value) -> bool {
 /// `opts` are resolved afresh and written over any earlier job of the same
 /// file that no live process holds: a re-run takes the caller's new flags,
 /// and an explicit re-run of a failed job starts its attempts over.
-pub fn import_file(
+pub fn import_file<'m>(
     env: &Env<'_>,
-    models: &mut ModelSet,
+    models: impl Into<ImportModels<'m>>,
     path: &Path,
     opts: &ImportOptions,
 ) -> Result<ImportOutcome> {
@@ -213,16 +272,16 @@ pub fn import_file(
 /// another file that its recovery completed ([`MoveOutcome::Completed`]),
 /// also when the import itself fails: those meetings are new to the caller,
 /// who owes them the follow-ups their interrupted import never reached.
-pub fn import_file_with_recoveries(
+pub fn import_file_with_recoveries<'m>(
     env: &Env<'_>,
-    models: &mut ModelSet,
+    models: impl Into<ImportModels<'m>>,
     path: &Path,
     opts: &ImportOptions,
     completed: &mut Vec<MoveRecovery>,
 ) -> Result<ImportOutcome> {
     import(
         env,
-        models,
+        ImportAnalysis::Compute(&mut models.into()),
         path,
         Request::Direct(opts, false),
         completed,
@@ -231,15 +290,15 @@ pub fn import_file_with_recoveries(
 }
 
 /// Imports supported media without recovering other import jobs or moving originals.
-pub fn import_media_without_moves(
+pub fn import_media_without_moves<'m>(
     env: &Env<'_>,
-    models: &mut ModelSet,
+    models: impl Into<ImportModels<'m>>,
     path: &Path,
     opts: &ImportOptions,
 ) -> Result<ImportOutcome> {
     import(
         env,
-        models,
+        ImportAnalysis::Compute(&mut models.into()),
         path,
         Request::Direct(opts, false),
         &mut Vec::new(),
@@ -269,9 +328,9 @@ pub(crate) fn redact_decode_error(error: Error) -> Error {
 /// enqueued (handling, title and whether the user typed it, language,
 /// date, participants). Its attempts are kept. Other files' moves its
 /// recovery completed go to `completed`, as in [`import_file_with_recoveries`].
-pub(crate) fn resume_import_job(
+pub(crate) fn resume_import_job<'m>(
     env: &Env<'_>,
-    models: &mut ModelSet,
+    models: impl Into<ImportModels<'m>>,
     job: &Job,
     completed: &mut Vec<MoveRecovery>,
 ) -> Result<ImportOutcome> {
@@ -281,7 +340,14 @@ pub(crate) fn resume_import_job(
         .and_then(serde_json::Value::as_str)
         .map(PathBuf::from)
         .ok_or_else(|| Error::InvalidInput(format!("job {} has no source path", job.id)))?;
-    import(env, models, &path, Request::Resume(job), completed, true)
+    import(
+        env,
+        ImportAnalysis::Compute(&mut models.into()),
+        &path,
+        Request::Resume(job),
+        completed,
+        true,
+    )
 }
 
 /// Where an import's options come from.
@@ -313,12 +379,15 @@ impl Request<'_> {
 
 fn import(
     env: &Env<'_>,
-    models: &mut ModelSet,
+    analysis: ImportAnalysis<'_, '_>,
     path: &Path,
     request: Request<'_>,
     completed: &mut Vec<MoveRecovery>,
     recover_interrupted_moves: bool,
 ) -> Result<ImportOutcome> {
+    if let Request::Resume(job) = &request {
+        validate_resumable(job)?;
+    }
     if !recover_interrupted_moves {
         if let Request::Direct(opts, _) = request {
             check_handling(opts.handling.unwrap_or(env.config.import_handling))?;
@@ -362,7 +431,7 @@ fn import(
     let start = completed.len();
     if recover_interrupted_moves {
         completed.extend(
-            recover_moves_preserving(env, Some(&source))?
+            recover_moves_preserving(env, Some(&source), matches!(request, Request::Resume(_)))?
                 .into_iter()
                 .filter(|r| r.outcome == MoveOutcome::Completed),
         );
@@ -380,6 +449,14 @@ fn import(
         && let Some(id) = completed[i].meeting_id.clone()
     {
         let m = env.lib.load_meeting(&id)?;
+        // Recovery can remove the original before we hash it below. A path
+        // match alone must not claim another recording's completed Move.
+        if let ImportAnalysis::Prepared(_, transcript) = &analysis {
+            let recording = m.recording.as_ref().ok_or_else(|| {
+                Error::InvalidInput("The recovered import has no recording to verify.".into())
+            })?;
+            transcript.verify_source(&recording.sha256, recording.bytes)?;
+        }
         // This file's own recovery: its outcome is this call's result.
         let r = completed.remove(i);
         if is_unfinished(env, &m)?
@@ -410,6 +487,9 @@ fn import(
         )));
     }
     let (sha, bytes) = file_sha256(&path)?;
+    if let ImportAnalysis::Prepared(_, transcript) = &analysis {
+        transcript.verify_source(&sha, bytes)?;
+    }
     // A queued job runs only on the content it was queued for: never
     // complete it through another file's dedupe.
     if let Request::Resume(job) = &request
@@ -420,11 +500,12 @@ fn import(
             path.display()
         )));
     }
-    if recover_interrupted_moves
-        && let Some(queue) = Queue::open_existing(env.lib.root())?
-        && let Some(error) = pending_move_recovery(&queue, &JobId::for_key(IMPORT_KIND, &sha))?
-    {
-        return Err(error);
+    if recover_interrupted_moves && let Some(queue) = Queue::open_existing(env.lib.root())? {
+        for kind in IMPORT_KINDS {
+            if let Some(error) = pending_move_recovery(&queue, &JobId::for_key(kind, &sha))? {
+                return Err(error);
+            }
+        }
     }
     if let Some(m) = find_meeting_by_sha(env.lib, &sha, bytes)? {
         if is_unfinished(env, &m)? {
@@ -448,7 +529,11 @@ fn import(
     let (lease, stored) = match request {
         Request::Direct(opts, folder) => {
             // Probe the media before taking the library lock.
-            let input = import_input(env, &path, &sha, opts, folder)?;
+            let mut input = import_input(env, &path, &sha, opts, folder)?;
+            if matches!(analysis, ImportAnalysis::Prepared(..)) {
+                input["interactive"] = true.into();
+                input["prepared"] = true.into();
+            }
             let lease = claim_direct(env, &queue, &path, &sha, &input, recover_interrupted_moves)?;
             (lease, input)
         }
@@ -472,7 +557,9 @@ fn import(
             return Err(e);
         }
     };
-    let result = run_import(env, models, &lease, &path, &sha, bytes, handling, &resolved);
+    let result = run_import(
+        env, analysis, &lease, &path, &sha, bytes, handling, &resolved,
+    );
     let mut result = if recover_interrupted_moves {
         result
     } else {
@@ -485,7 +572,12 @@ fn import(
         Ok(outcome) => {
             lease.release(env.lib)?;
             let cleaned = env.lib.write(|tx| {
-                queue.remove_finished_preserving_report(tx, IMPORT_KIND, env.probe, &sources)
+                queue.remove_finished_preserving_report(
+                    tx,
+                    job_kind(resolved.kind),
+                    env.probe,
+                    &sources,
+                )
             })?;
             report_kept_job_folders(env, outcome, cleaned.kept);
         }
@@ -533,6 +625,20 @@ fn import(
     result
 }
 
+fn validate_resumable(job: &Job) -> Result<()> {
+    if job.input["prepared"] == true {
+        return Err(Error::InvalidInput(
+            "Save the prepared transcript again to retry this import.".into(),
+        ));
+    }
+    if job.kind != job_kind(input_kind(&job.input)?) {
+        return Err(Error::InvalidInput(
+            "queued import kind does not match the job".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// The input of a resumed job, from the record captured under its claim
 /// ([`LeaseHandle::claimed_job`]), never from the listing it was scheduled
 /// from: a job whose key or source changed since then is refused. One
@@ -546,6 +652,7 @@ fn resumed_input(
     sha: &str,
 ) -> Result<serde_json::Value> {
     let claimed = lease.claimed_job();
+    validate_resumable(claimed)?;
     fn source(job: &Job) -> Option<&str> {
         job.input.get("path").and_then(serde_json::Value::as_str)
     }
@@ -659,11 +766,12 @@ fn discard_setup_import(
     probe: &dyn ProcessProbe,
     sources: &[&Path],
 ) -> Result<()> {
+    let kind = lease.claimed_job().kind.clone();
     let committed = lease.commit(lib, JobState::Done, |_, _| Ok(()));
     let released = lease.release(lib);
     committed?;
     released?;
-    lib.write(|tx| queue.remove_finished_preserving(tx, IMPORT_KIND, probe, sources))
+    lib.write(|tx| queue.remove_finished_preserving(tx, &kind, probe, sources))
         .map(|_| ())
 }
 
@@ -687,7 +795,7 @@ fn discard_setup_imports_where(
 ) -> Result<SetupDiscards> {
     let queue = Queue::open(lib.root())?;
     let mut out = SetupDiscards::default();
-    for job in queue.list(IMPORT_KIND)? {
+    for job in import_jobs(&queue)? {
         if !lib.can_run_job(&job) || job.state == JobState::Done || !is_setup_import(&job.input) {
             continue;
         }
@@ -718,7 +826,7 @@ fn discard_setup_imports_where(
                             ) =>
                     {
                         queue.set_state(tx, &job.id, JobState::Done, j.error)?;
-                        queue.remove_finished_preserving(tx, IMPORT_KIND, probe, sources)?;
+                        queue.remove_finished_preserving(tx, &job.kind, probe, sources)?;
                         Ok(true)
                     }
                     Ok(_) | Err(Error::NotFound(_)) => Ok(false),
@@ -795,7 +903,7 @@ fn is_unfinished(env: &Env<'_>, m: &Meeting) -> Result<bool> {
     };
     let queue = Queue::open(env.lib.root())?;
     match queue.get(&broscribe_core::queue::JobId::for_key(
-        IMPORT_KIND,
+        job_kind(m.import_kind),
         &recording.sha256,
     )) {
         Ok(job) => Ok(job.state != JobState::Done),
@@ -839,17 +947,31 @@ fn claim_direct(
     input: &serde_json::Value,
     recover_interrupted_moves: bool,
 ) -> Result<LeaseHandle> {
+    let kind = job_kind(input_kind(input)?);
     let enqueue = || {
         env.lib.write(|tx| {
-            if !recover_interrupted_moves {
-                let dir = queue.job_dir(&JobId::for_key(IMPORT_KIND, sha));
-                if dir.join(MOVE_JOURNAL).exists() || dir.join(MOVE_CONFLICT).exists() {
+            // The two job IDs deliberately differ so older workers cannot
+            // diarize other audio. They still share one content claim.
+            for candidate in IMPORT_KINDS {
+                let id = JobId::for_key(candidate, sha);
+                let dir = queue.job_dir(&id);
+                if (!recover_interrupted_moves || candidate != kind)
+                    && (cleanup::present(&dir.join(MOVE_JOURNAL))? || cleanup::present(&dir.join(MOVE_CONFLICT))?) {
                     return Err(Error::InvalidInput(
                         "an incomplete Move import exists for this recording; finish it in BroScribe or the CLI".into(),
                     ));
                 }
+                if candidate != kind {
+                    match queue.get(&id) {
+                        Ok(job) if job.claimable_state() || job.keeps_file() => {
+                            return Err(Error::LibraryBusy("This file is already queued for another kind of import.".into()));
+                        }
+                        Ok(_) | Err(Error::NotFound(_)) => {}
+                        Err(e) => return Err(e),
+                    }
+                }
             }
-            queue.enqueue(tx, IMPORT_KIND, sha, input.clone())
+            queue.enqueue(tx, kind, sha, input.clone())
         })
     };
     let job = enqueue()?;
@@ -892,6 +1014,7 @@ fn finish_unfinished(
             path,
             sha,
             &ImportOptions {
+                kind: m.import_kind,
                 handling: m.recording.as_ref().map(|r| r.handling),
                 language: m.languages.first().map(|l| l.lang.clone()),
                 // A file-derived title is derived again, never stored as
@@ -918,7 +1041,9 @@ fn finish_unfinished(
             }
             let lease = claim_to_resume(env, &queue, &job.id, path)?;
             // The record captured under the claim decides, not the listing.
-            let checked = if lease.claimed_job().key == sha {
+            let checked = if lease.claimed_job().key == sha
+                && validate_resumable(lease.claimed_job()).is_ok()
+            {
                 lease.set_input(env.lib, input)
             } else {
                 Err(Error::InvalidInput(format!(
@@ -942,7 +1067,12 @@ fn finish_unfinished(
             lease.release(env.lib)?;
             let source = fsutil::stable_path(path);
             let cleaned = env.lib.write(|tx| {
-                queue.remove_finished_preserving_report(tx, IMPORT_KIND, env.probe, &[&source])
+                queue.remove_finished_preserving_report(
+                    tx,
+                    job_kind(outcome.import_kind),
+                    env.probe,
+                    &[&source],
+                )
             })?;
             report_kept_job_folders(env, outcome, cleaned.kept);
         }
@@ -982,34 +1112,43 @@ fn resume_import(
         "{}: finishing the earlier import",
         path.display()
     ));
-    let (publication, enrichment_allowed) = lease.commit(env.lib, JobState::Done, |tx, _| {
-        let model = env.config.profile.speaker_embedding.clone();
-        let thresholds = env.thresholds(&model);
-        let mut index = Index::open(tx.root())?;
-        let current = tx.load_meeting(id)?;
-        let finalized = current.processing.status == ProcessingStatus::Done;
-        if finalized && published_move {
-            // The journal proves this move already finished identity and sample work.
-            index.upsert_meeting(tx, &current)?;
-        } else {
-            finish_meeting(tx, &mut index, id, &model, thresholds.as_ref())?;
-        }
-        let publication = crate::vectors::indexed_publication(tx, &index, id)?;
-        // A recovery that found an already-final transcript can repair the
-        // index. Retention needs the original publication from its journal.
-        let publication = if finalized {
-            publication.map(TranscriptRevision::search_only)
-        } else {
-            publication
-        };
-        Ok((publication, !finalized))
-    })?;
+    let (publication, enrichment_allowed, use_configured_search) =
+        lease.commit(env.lib, JobState::Done, |tx, _| {
+            let model = env.config.profile.speaker_embedding.clone();
+            let thresholds = env.thresholds(&model);
+            let mut index = Index::open(tx.root())?;
+            let current = tx.load_meeting(id)?;
+            let finalized = current.processing.status == ProcessingStatus::Done;
+            if finalized && published_move {
+                // The journal proves this move already finished identity and sample work.
+                index.upsert_meeting(tx, &current)?;
+            } else {
+                finish_meeting(tx, &mut index, id, &model, thresholds.as_ref())?;
+            }
+            let publication = crate::vectors::indexed_publication(tx, &index, id)?;
+            // A recovery that found an already-final transcript can repair the
+            // index. Retention needs the original publication from its journal.
+            let publication = if finalized {
+                publication.map(TranscriptRevision::search_only)
+            } else {
+                publication
+            };
+            // A retry can publish for the first time, regardless of how
+            // the audio was stored. Move recovery uses its own local-only
+            // follow-up and never takes the retry's Search selection.
+            Ok((
+                publication,
+                !finalized && current.import_kind.is_meeting(),
+                !finalized,
+            ))
+        })?;
     let saved = env.lib.load_meeting(id)?;
     env.say(format_args!("{}: imported as {}", path.display(), saved.id));
     Ok(ImportOutcome {
         already_exists: false,
         publication,
         enrichment_allowed,
+        use_configured_search,
         ..ImportOutcome::existing(&saved, path)
     })
 }
@@ -1017,7 +1156,7 @@ fn resume_import(
 #[allow(clippy::too_many_arguments)]
 fn run_import(
     env: &Env<'_>,
-    models: &mut ModelSet,
+    analysis: ImportAnalysis<'_, '_>,
     lease: &LeaseHandle,
     path: &Path,
     sha: &str,
@@ -1026,87 +1165,54 @@ fn run_import(
     opts: &ImportOptions,
 ) -> Result<ImportOutcome> {
     let started = Instant::now();
-    env.say(format_args!("{}: decoding", path.display()));
-    let decoded = decode_16k(env.decoders, path)?;
-    env.say(format_args!(
-        "{}: analyzing {:.0} s",
-        path.display(),
-        decoded.duration_s()
-    ));
-    let model = models.embedder.model_id().to_owned();
-
-    let started_at = opts
-        .started_at
-        .or(decoded.info.created_at)
-        .or_else(|| file_mtime(path))
-        .unwrap_or_else(broscribe_core::schema::now);
-    let mut meeting = Meeting::new(env.lib.new_meeting_id()?, Source::Import, started_at);
-    meeting.title = opts.title.clone().or_else(|| title_from_path(path));
-    meeting.title_source = Some(if opts.title.is_some() {
-        TitleSource::User
-    } else {
-        TitleSource::File
-    });
-    meeting.participants = opts.participants.clone();
-    meeting.duration_s = decoded.duration_s();
-    if let Some(lang) = opts.language.clone() {
-        meeting.languages.push(LanguageSpan {
-            lang,
-            from_s: 0.0,
-            to_s: decoded.duration_s(),
-        });
-    }
-    meeting.hotwords = env.config.hotwords.clone();
-    if models.asr.accepts_hotwords() {
-        models.asr.set_hotwords(&crate::reprocess::hotwords(
-            env.lib,
-            &env.config.hotwords,
-            &meeting,
-        )?)?;
-    }
-    let analysis = analyze_with_languages(
-        &decoded.samples,
-        models,
-        AnalyzeOptions::default(),
-        &meeting.languages,
-    )?;
-    meeting.tracks.push(Track {
-        id: TRACK_ID.to_owned(),
-        role: TrackRole::Mixed,
-    });
-    meeting.speakers = analysis.speakers;
-    meeting.segments = analysis.segments;
-    meeting.models = models_used(env, &model, true);
+    let ext = audio_ext(path);
+    let job_dir = lease.job_dir();
+    let stage = || -> Result<_> {
+        let journal = if handling == Handling::Move {
+            stage_move(env, lease, path, sha, bytes, &ext)?
+        } else {
+            None
+        };
+        // Managed audio stays in place even when Move or Reference was requested.
+        let effective = match handling {
+            Handling::Move if journal.is_none() => Handling::Copy,
+            Handling::Reference if env.lib.is_managed_media(path)? => Handling::Copy,
+            _ => handling,
+        };
+        let copied = stage_audio(env.lib, lease, path, effective, &ext)?;
+        if let Some(copy) = &copied {
+            copy.verify(path, sha, bytes)?;
+        }
+        Ok((journal, copied, effective))
+    };
+    // Analyze a new import before taking ownership. For an existing
+    // transcript, compute voice embeddings from the audio we will publish.
+    let (mut meeting, staged) = match analysis {
+        ImportAnalysis::Compute(models) => {
+            let meeting = prepared::compute(env, models, path, opts)?;
+            (meeting, stage()?)
+        }
+        ImportAnalysis::Prepared(provider, transcript) => {
+            let (journal, copied, effective) = stage()?;
+            let audio = copied
+                .as_ref()
+                .map(|copy| copy.path.as_path())
+                .or_else(|| journal.as_ref().map(|j| j.staged.as_path()))
+                .unwrap_or(path);
+            let meeting = transcript.finish(env, provider, audio, opts)?;
+            (meeting, (journal, copied, effective))
+        }
+    };
+    let (mut journal, copied, effective) = staged;
+    let copied_from_managed_storage = handling != effective;
+    let handling = effective;
+    let model = meeting.models.speaker_embedding.clone().unwrap_or_default();
     meeting.processing = Processing {
         status: ProcessingStatus::Analyzed,
         duration_ms: Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)),
         error: None,
         echo_report: None,
     };
-    let ext = audio_ext(path);
-    let job_dir = lease.job_dir();
-    let mut journal = match handling {
-        Handling::Move => stage_move(env, lease, path, sha, bytes, &ext)?,
-        Handling::Copy | Handling::Reference => None,
-    };
-    let copied_from_managed_storage = match handling {
-        Handling::Move => journal.is_none(),
-        Handling::Reference => env.lib.is_managed_media(path)?,
-        Handling::Copy => false,
-    };
-    let handling = if copied_from_managed_storage {
-        Handling::Copy
-    } else {
-        handling
-    };
-    let copied = match &journal {
-        Some(_) => None,
-        None => stage_audio(env.lib, lease, path, handling, &ext)?,
-    };
-    // A copy (this attempt's own file) must hold exactly the analysed content.
-    if let Some(copy) = &copied {
-        copy.verify(path, sha, bytes)?;
-    }
     let mut saved_recording = recording(path, sha, bytes, handling, &ext);
     if copied_from_managed_storage {
         saved_recording.original_path = None;
@@ -1231,7 +1337,8 @@ fn run_import(
     Ok(ImportOutcome {
         already_exists: false,
         publication: finished.ok().flatten(),
-        enrichment_allowed: true,
+        enrichment_allowed: saved.import_kind.is_meeting(),
+        use_configured_search: true,
         copied_from_managed_storage: copied_from_managed_storage || source_kept,
         ..ImportOutcome::existing(&saved, path)
     })
@@ -1845,6 +1952,10 @@ pub(crate) fn pending_move_recovery(queue: &Queue, id: &JobId) -> Result<Option<
 /// An interrupted move found by [`recover_moves`].
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct MoveRecovery {
+    /// Lets the worker retire the interrupted run even after cleanup
+    /// removed its job folder.
+    #[serde(skip)]
+    pub(crate) job_id: JobId,
     pub source: PathBuf,
     /// The meeting that owns the imported audio after recovery.
     pub meeting_id: Option<MeetingId>,
@@ -1963,10 +2074,22 @@ fn fail_move(
             _ => Ok(None),
         });
     match kept {
-        Ok(Some(kept)) => lease.fail_keeping(env.lib, message, kept),
-        Ok(None) if !preserve_attempts => lease.fail(env.lib, message),
-        Ok(None) | Err(_) => lease.defer_move_recovery(env.lib, message),
+        Ok(Some(kept)) => return lease.fail_keeping(env.lib, message, kept),
+        Err(_) => return lease.defer_move_recovery(env.lib, message),
+        Ok(None) => {}
     }
+    if preserve_attempts {
+        if cleanup::present_or_unknown(&lease.job_dir().join(MOVE_JOURNAL)) {
+            return lease.defer_move_recovery(env.lib, message);
+        }
+        // Once the journal is gone, a prepared or exhausted import has no
+        // work left. A clean rollback must not schedule another recovery.
+        let job = lease.claimed_job();
+        if job.is_prepared_import() || job.attempts >= MAX_ATTEMPTS {
+            return lease.fail_terminal(env.lib, message);
+        }
+    }
+    lease.fail(env.lib, message)
 }
 
 /// Why an import source the library owns is refused ([`refuse_library_source`]):
@@ -2933,8 +3056,9 @@ fn settle_held_move(
             let publication = j.publication.clone();
             let source_kept_in_managed_storage = finish_source(env, &mut j, job_dir, None)?;
             Ok(Some(MoveRecovery {
+                job_id: job.id.clone(),
                 source: j.source,
-                enrichment_allowed: publication.is_some(),
+                enrichment_allowed: publication.is_some() && m.import_kind.is_meeting(),
                 publication,
                 meeting_id: Some(m.id),
                 outcome: MoveOutcome::Completed,
@@ -2946,6 +3070,7 @@ fn settle_held_move(
         None => {
             let kept = rollback_move(env, &j, job_dir)?;
             Ok(Some(MoveRecovery {
+                job_id: job.id.clone(),
                 source: j.source,
                 meeting_id: None,
                 publication: None,
@@ -2972,14 +3097,27 @@ fn settle_held_move(
 /// ([`broscribe_core::queue::Job::keeps`]), also when a crash (or an older
 /// build) left that unrecorded.
 pub fn recover_moves(env: &Env<'_>) -> Result<Vec<MoveRecovery>> {
-    recover_moves_preserving(env, None)
+    recover_moves_preserving(env, None, false)
 }
 
-fn recover_moves_preserving(env: &Env<'_>, source: Option<&Path>) -> Result<Vec<MoveRecovery>> {
+pub(crate) fn recover_due_moves(env: &Env<'_>) -> Result<Vec<MoveRecovery>> {
+    recover_moves_preserving(env, None, true)
+}
+
+fn recover_moves_preserving(
+    env: &Env<'_>,
+    source: Option<&Path>,
+    due_only: bool,
+) -> Result<Vec<MoveRecovery>> {
     let queue = Queue::open(env.lib.root())?;
     let mut out = Vec::new();
-    for job in queue.list(IMPORT_KIND)? {
-        if !env.lib.can_run_job(&job) {
+    for job in import_jobs(&queue)? {
+        if !env.lib.can_run_job(&job)
+            || (due_only
+                && job
+                    .not_before
+                    .is_some_and(|at| at > broscribe_core::schema::now()))
+        {
             continue;
         }
         let dir = queue.job_dir(&job.id);
@@ -3050,7 +3188,12 @@ fn recover_moves_preserving(env: &Env<'_>, source: Option<&Path>) -> Result<Vec<
         if !cleanup::present_or_unknown(&dir.join(MOVE_JOURNAL)) {
             continue;
         }
-        let lease = match queue.claim_move_recovery(env.lib, &job.id, env.probe) {
+        let claim = if due_only {
+            queue.claim_due_move_recovery(env.lib, &job.id, env.probe)
+        } else {
+            queue.claim_move_recovery(env.lib, &job.id, env.probe)
+        };
+        let lease = match claim {
             Ok(Some(lease)) => lease,
             Ok(None) | Err(Error::NotFound(_)) => continue,
             Err(e @ (Error::Io { .. } | Error::Schema(_))) => {
@@ -3110,8 +3253,10 @@ fn recover_moves_preserving(env: &Env<'_>, source: Option<&Path>) -> Result<Vec<
             if !message.starts_with("move interrupted") {
                 env.say(format_args!("job {}: {message}", job.id));
             }
-            let preserve_attempts =
-                verification_blocked || lease.claimed_job().attempts >= MAX_ATTEMPTS;
+            let preserve_attempts = due_only
+                || verification_blocked
+                || lease.claimed_job().is_prepared_import()
+                || lease.claimed_job().attempts >= MAX_ATTEMPTS;
             let _ = fail_move(env, &queue, &lease, message, preserve_attempts);
         }
         lease.release(env.lib)?;
@@ -3124,8 +3269,12 @@ fn recover_moves_preserving(env: &Env<'_>, source: Option<&Path>) -> Result<Vec<
             .into_iter()
             .chain(out.iter().map(|r| r.source.as_path()))
             .collect();
-        env.lib
-            .write(|tx| queue.remove_finished_preserving(tx, IMPORT_KIND, env.probe, &sources))?;
+        env.lib.write(|tx| {
+            for kind in IMPORT_KINDS {
+                queue.remove_finished_preserving(tx, kind, env.probe, &sources)?;
+            }
+            Ok(())
+        })?;
     }
     Ok(out)
 }
@@ -3183,9 +3332,9 @@ fn note_stranded_move(env: &Env<'_>, queue: &Queue, id: &JobId) -> Result<()> {
 
 /// Imports every media file directly inside `dir` (by extension, sorted by
 /// name) as its own meeting. A failing file is reported and the rest continue.
-pub fn import_folder(
+pub fn import_folder<'m>(
     env: &Env<'_>,
-    models: &mut ModelSet,
+    models: impl Into<ImportModels<'m>>,
     dir: &Path,
     opts: &ImportOptions,
 ) -> Result<FolderReport> {
@@ -3193,9 +3342,9 @@ pub fn import_folder(
 }
 
 /// Imports media in a folder without recovering other import jobs or moving originals.
-pub fn import_media_folder_without_moves(
+pub fn import_media_folder_without_moves<'m>(
     env: &Env<'_>,
-    models: &mut ModelSet,
+    models: impl Into<ImportModels<'m>>,
     dir: &Path,
     opts: &ImportOptions,
 ) -> Result<FolderReport> {
@@ -3203,13 +3352,14 @@ pub fn import_media_folder_without_moves(
     import_folder_with_recovery(env, models, dir, opts, false)
 }
 
-fn import_folder_with_recovery(
+fn import_folder_with_recovery<'m>(
     env: &Env<'_>,
-    models: &mut ModelSet,
+    models: impl Into<ImportModels<'m>>,
     dir: &Path,
     opts: &ImportOptions,
     recover_interrupted_moves: bool,
 ) -> Result<FolderReport> {
+    let mut models = models.into();
     let (files, _) = folder_media(dir).map_err(|e| Error::io_at(dir, e))?;
     let mut report = FolderReport::default();
     // Flags that name one meeting do not apply to every file of a folder.
@@ -3223,7 +3373,7 @@ fn import_folder_with_recovery(
     {
         match import(
             env,
-            models,
+            ImportAnalysis::Compute(&mut models),
             &f,
             Request::Direct(&per_file, true),
             &mut report.completed_moves,
@@ -3888,8 +4038,17 @@ mod tests {
             "{staged:?}"
         );
         let note = format!("its audio is at {}", staged.display());
-        let first = queue.get(&id).unwrap().attempts + 1;
-        for attempt in first..=MAX_ATTEMPTS {
+        let attempts = queue.get(&id).unwrap().attempts;
+        recover_due_moves(&fx.env()).unwrap();
+        let blocked = queue.get(&id).unwrap();
+        assert_eq!(blocked.attempts, attempts);
+        assert!(
+            blocked
+                .not_before
+                .is_some_and(|at| at > broscribe_core::schema::now())
+        );
+        // Explicit recovery can override the backoff.
+        for attempt in attempts + 1..=MAX_ATTEMPTS {
             recover_moves(&fx.env()).unwrap();
             let job = queue.get(&id).unwrap();
             assert_eq!((job.state, job.attempts), (JobState::Failed, attempt));
@@ -4862,6 +5021,7 @@ mod tests {
                 let published = matches!(step, Committed | SourceDeleted);
                 assert!(!out.already_exists, "{copy} {step:?}");
                 assert_eq!(out.recovered, published, "{copy} {step:?}");
+                assert_eq!(out.use_configured_search, !published, "{copy} {step:?}");
                 assert_moved(&fx, &out.meeting_id, &source, &sha);
 
                 // Recovery is idempotent.
@@ -5078,6 +5238,52 @@ mod tests {
             assert_eq!(file_sha256(&source).unwrap(), original_hash);
             assert!(!dir.join(MOVE_JOURNAL).exists() && !journal.staged.exists());
         }
+    }
+
+    #[test]
+    fn prepared_save_checks_the_recording_before_claiming_a_recovered_move() {
+        let fx = Fixture::new();
+        let original = fx.wav("transcribed.wav", &[(Some(0), 6.0)]);
+        let moved = fx.wav("moved.wav", &[(Some(1), 6.0)]);
+        let source = absolute(&moved).unwrap();
+        let (sha, bytes) = file_sha256(&moved).unwrap();
+        let provider = broscribe_models::fakes::FakeModelProvider::default();
+        let prepared =
+            transcribe_file_ephemeral(&fx.config, &fx.chain, &provider, &original, &move_opts())
+                .unwrap();
+        assert_eq!(prepared.bytes, bytes);
+        assert_ne!(prepared.sha256, sha);
+
+        FORCE_COPY.set(true);
+        MOVE_FAIL_AT.set(Some(MoveStep::Committed));
+        let result = import_file(&fx.env(), &mut models(), &moved, &move_opts());
+        MOVE_FAIL_AT.set(None);
+        FORCE_COPY.set(false);
+        assert!(is_move_failpoint(&result.unwrap_err()));
+        assert!(moved.is_file());
+
+        let mut completed = Vec::new();
+        let result = save_transcript(
+            &fx.env(),
+            &provider,
+            &moved,
+            &move_opts(),
+            prepared,
+            &mut completed,
+        );
+        let err = result.unwrap_err();
+        assert_eq!(err.code(), "invalid_input");
+        assert!(err.to_string().contains("recording changed"), "{err}");
+        assert_eq!(completed.len(), 1);
+        assert_eq!(completed[0].outcome, MoveOutcome::Completed);
+        assert!(completed[0].publication.is_some());
+        assert_moved(
+            &fx,
+            completed[0].meeting_id.as_ref().unwrap(),
+            &source,
+            &sha,
+        );
+        assert!(original.is_file());
     }
 
     #[test]

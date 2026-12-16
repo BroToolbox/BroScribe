@@ -206,6 +206,9 @@ fn check_command(command: &Command) -> Result<()> {
     ) || match command {
         Command::Import(args) => {
             matches!(args.handling, Some(HandlingArg::Move))
+                || args.action.is_some()
+                || args.out.is_some()
+                || args.transcribe_only
                 || args.manifest.is_some()
                 || args.spec_stdin
                 || args.enrich

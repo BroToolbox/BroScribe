@@ -125,6 +125,15 @@ pub const PLAYBACK_KIND: &str = "playback-cache";
 pub const VECTORS_KIND: &str = "refresh-vectors";
 /// Queue kind of a single-file import, keyed by the recording hash.
 pub const IMPORT_KIND: &str = "import";
+/// A separate kind keeps older workers from resuming a speech-only import
+/// as a meeting. Both kinds use the same recording hash as their key.
+pub const IMPORT_OTHER_AUDIO_KIND: &str = "import-other-audio";
+pub const IMPORT_KINDS: [&str; 2] = [IMPORT_KIND, IMPORT_OTHER_AUDIO_KIND];
+
+pub fn is_import_kind(kind: &str) -> bool {
+    IMPORT_KINDS.contains(&kind)
+}
+
 /// Queue kind of one manifest meeting, keyed by its stable source ID.
 pub const MANIFEST_KIND: &str = "manifest-meeting";
 /// Queue kind of audio reprocessing, keyed by the meeting ID.
@@ -193,7 +202,7 @@ pub fn kind_label(kind: &str, input: &serde_json::Value) -> String {
             "Translating to {}",
             text("lang").unwrap_or("another language")
         ),
-        IMPORT_KIND => "Importing and transcribing a recording".to_owned(),
+        kind if is_import_kind(kind) => "Importing and transcribing a recording".to_owned(),
         MANIFEST_KIND => "Importing meetings".to_owned(),
         REPROCESS_KIND => "Transcribing again".to_owned(),
         RECORD_FINAL_KIND => "Transcribing a recording".to_owned(),
@@ -514,6 +523,19 @@ impl Job {
             == Some(true)
     }
 
+    /// Only the original foreground process has this import's prepared
+    /// transcript. A worker can settle its Move journal, never redo the ASR.
+    pub fn is_prepared_import(&self) -> bool {
+        is_import_kind(&self.kind) && self.is_interactive() && self.input["prepared"] == true
+    }
+
+    fn can_recover_move(&self) -> bool {
+        is_import_kind(&self.kind)
+            && self.error.as_deref() != Some(REVOKED)
+            && self.state != JobState::Done
+            && !self.keeps_file()
+    }
+
     /// Whether [`Queue::claim`] may take the job once its lease is free: not
     /// `done`, not keeping the user's file, not `failed` for good (its
     /// attempts used up, or an interactive run) and not waiting for its
@@ -611,7 +633,8 @@ impl QueueSnapshot {
     /// Whether a scheduler would still take `job`: claimable
     /// ([`Job::is_claimable`]) and not held by a fresh lease.
     pub fn is_waiting(&self, job: &Job) -> bool {
-        job.is_claimable_at(self.at)
+        !job.is_prepared_import()
+            && job.is_claimable_at(self.at)
             && !job
                 .lease
                 .as_ref()
@@ -672,6 +695,9 @@ impl QueueSnapshot {
                 {
                     out.wake_at = Some(out.wake_at.map_or(recheck, |w| w.min(recheck)));
                 }
+                continue;
+            }
+            if job.is_prepared_import() {
                 continue;
             }
             match job.due_at(self.at, retry_delay) {
@@ -890,6 +916,13 @@ pub struct KeptJobFolder {
 pub struct FinishedCleanup {
     pub removed: usize,
     pub kept: Vec<KeptJobFolder>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Claim {
+    Work,
+    RecoverMove,
+    RecoverDueMove,
 }
 
 impl Queue {
@@ -1637,7 +1670,7 @@ impl Queue {
         id: &JobId,
         probe: &dyn ProcessProbe,
     ) -> Result<Option<LeaseHandle>> {
-        self.claim_when_free(lib, id, probe, false, None)
+        self.claim_when_free(lib, id, probe, Claim::Work, None)
     }
 
     /// Claims the reserved generation, refusing a replacement under the same ID.
@@ -1648,7 +1681,7 @@ impl Queue {
         run: &str,
         probe: &dyn ProcessProbe,
     ) -> Result<Option<LeaseHandle>> {
-        self.claim_when_free(lib, id, probe, false, Some(run))
+        self.claim_when_free(lib, id, probe, Claim::Work, Some(run))
     }
 
     /// [`Self::claim`] for a cleanup that takes a job over to remove it
@@ -1664,7 +1697,50 @@ impl Queue {
         id: &JobId,
         probe: &dyn ProcessProbe,
     ) -> Result<Option<LeaseHandle>> {
-        self.claim_when_free(lib, id, probe, false, None)
+        self.claim_when_free(lib, id, probe, Claim::Work, None)
+    }
+
+    /// Filesystem recovery has its own schedule even after transcription
+    /// stopped for good. Pass the same profile-filtered snapshot as for
+    /// `pending_work`. A claim rechecks the journal, lease and deadline.
+    pub fn pending_move_recoveries(
+        &self,
+        snapshot: &QueueSnapshot,
+        probe: &dyn ProcessProbe,
+    ) -> PendingWork {
+        let mut work = PendingWork::default();
+        for job in &snapshot.jobs {
+            if !self.has_pending_move_recovery(job) {
+                continue;
+            }
+            let holder = self.holder(job, probe, snapshot.at);
+            if holder.live() {
+                if let Some(check) = job
+                    .lease
+                    .as_ref()
+                    .and_then(|lease| holder.next_check(lease, snapshot.stale_after))
+                {
+                    work.wake_at = Some(work.wake_at.map_or(check, |w| w.min(check)));
+                }
+                continue;
+            }
+            if let Some(due) = job.not_before.filter(|due| *due > snapshot.at) {
+                work.wake_at = Some(work.wake_at.map_or(due, |w| w.min(due)));
+                work.next_due_at = Some(work.next_due_at.map_or(due, |t| t.min(due)));
+            } else {
+                work.runnable.push(job.id.clone());
+            }
+        }
+        work
+    }
+
+    /// A retry deadline alone is not evidence that recovery is still needed.
+    pub fn has_pending_move_recovery(&self, job: &Job) -> bool {
+        job.can_recover_move() && self.has_move_journal(job).unwrap_or(false)
+    }
+
+    fn has_move_journal(&self, job: &Job) -> Result<bool> {
+        crate::cleanup::regular_file(&self.job_dir(&job.id).join(MOVE_JOURNAL))
     }
 
     /// Claims an interrupted import's durable move for filesystem recovery,
@@ -1676,7 +1752,18 @@ impl Queue {
         id: &JobId,
         probe: &dyn ProcessProbe,
     ) -> Result<Option<LeaseHandle>> {
-        self.claim_when_free(lib, id, probe, true, None)
+        self.claim_when_free(lib, id, probe, Claim::RecoverMove, None)
+    }
+
+    /// Automatic recovery observes a blocked verification's backoff even
+    /// if another process deferred it after the scheduling snapshot.
+    pub fn claim_due_move_recovery(
+        &self,
+        lib: &Library,
+        id: &JobId,
+        probe: &dyn ProcessProbe,
+    ) -> Result<Option<LeaseHandle>> {
+        self.claim_when_free(lib, id, probe, Claim::RecoverDueMove, None)
     }
 
     /// A takeover that could still race the old holder's file writes waits,
@@ -1686,7 +1773,7 @@ impl Queue {
         lib: &Library,
         id: &JobId,
         probe: &dyn ProcessProbe,
-        move_recovery: bool,
+        purpose: Claim,
         expected_run: Option<&str>,
     ) -> Result<Option<LeaseHandle>> {
         let token = new_token();
@@ -1704,18 +1791,29 @@ impl Queue {
             if !lib.can_run_job(&job) {
                 return Ok(None);
             }
+            let at = self.lease_now();
+            let move_recovery = purpose != Claim::Work;
             if move_recovery
-                && (job.kind != IMPORT_KIND
-                    || job.error.as_deref() == Some(REVOKED)
-                    || job.state == JobState::Done
-                    || !crate::cleanup::regular_file(&self.job_dir(id).join(MOVE_JOURNAL))?)
+                && (!job.can_recover_move()
+                    || (purpose == Claim::RecoverDueMove && job.not_before.is_some_and(|t| at < t))
+                    || !self.has_move_journal(&job)?)
             {
                 return Ok(None);
             }
-            if job.keeps_file() {
+            if !move_recovery && job.keeps_file() {
                 return Ok(None);
             }
-            let at = self.lease_now();
+            // Kind-specific IDs share one publication and dedupe namespace.
+            // Under the queue lock neither side can race the other's claim.
+            if is_import_kind(&job.kind) {
+                for kind in IMPORT_KINDS.into_iter().filter(|kind| *kind != job.kind) {
+                    match self.get(&JobId::for_key(kind, &job.key)) {
+                        Ok(other) if self.holder(&other, probe, at).live() => return Ok(None),
+                        Ok(_) | Err(Error::NotFound(_)) => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
             if job.lease.is_some() {
                 let holder = self.holder(&job, probe, at);
                 if !move_recovery && exhausted(&job, holder) {
@@ -1729,7 +1827,10 @@ impl Queue {
                     job.attempts += 1;
                 }
             }
-            if !move_recovery && !job.is_claimable_at(at) {
+            if move_recovery {
+                // Consume the old deadline. Only a still-blocked Move sets a new one.
+                job.not_before = None;
+            } else if !job.is_claimable_at(at) {
                 return Ok(None);
             }
             if job.profile.is_none() {
@@ -6310,6 +6411,39 @@ mod tests {
     }
 
     #[test]
+    fn both_import_kinds_exclude_live_holders_of_the_same_recording() {
+        let (_tmp, lib, q) = setup();
+        let sha = "a".repeat(64);
+        let [meeting, audio] = IMPORT_KINDS.map(|kind| {
+            lib.write(|tx| q.enqueue(tx, kind, &sha, serde_json::json!({})))
+                .unwrap()
+        });
+        assert_ne!(meeting, audio);
+        let me = Probe::new(100, &[]);
+        let mut lease = q.claim(&lib, &meeting, &me).unwrap().unwrap();
+        assert!(q.claim(&lib, &audio, &me).unwrap().is_none());
+        // Stale for commits but the process may still write files.
+        lease.stop_heartbeat();
+        let mut stale = q.get(&meeting).unwrap();
+        stale.lease.as_mut().unwrap().renewed_at = now() - TimeDelta::seconds(30);
+        q.write_job(&stale).unwrap();
+        assert!(!q.is_held(&stale, &me));
+        fs::write(q.job_dir(&audio).join(MOVE_JOURNAL), "{}").unwrap();
+        assert!(
+            q.claim_due_move_recovery(&lib, &audio, &me)
+                .unwrap()
+                .is_none()
+        );
+        let other = Probe::new(200, &[]);
+        let active = q
+            .claim_due_move_recovery(&lib, &audio, &other)
+            .unwrap()
+            .unwrap();
+        assert!(q.claim(&lib, &meeting, &other).unwrap().is_none());
+        active.release(&lib).unwrap();
+    }
+
+    #[test]
     fn leases_out_of_line_with_the_clock_are_taken_over_but_stay_fenced() {
         let (_tmp, lib, q) = setup();
         for (key, offset) in [
@@ -6576,6 +6710,19 @@ mod tests {
             let work = q.snapshot().unwrap().pending_work(&me, &|_| Duration::ZERO);
             assert!(!work.runnable.contains(&job), "pass {pass}: {work:?}");
             assert_eq!(work.wake_at, Some(due));
+            let snap = q.snapshot().unwrap();
+            let moves = q.pending_move_recoveries(&snap, &me);
+            assert!(moves.runnable.is_empty());
+            assert_eq!(moves.wake_at, Some(due));
+            assert_eq!(
+                q.pending_move_recoveries(&snap.with_at(due), &me).runnable,
+                std::slice::from_ref(&job)
+            );
+            assert!(
+                q.claim_due_move_recovery(&lib, &job, &me)
+                    .unwrap()
+                    .is_none()
+            );
             assert!(q.claim(&lib, &job, &me).unwrap().is_none(), "pass {pass}");
         }
     }
@@ -6876,6 +7023,7 @@ mod tests {
             ),
             (RECORD_FINAL_KIND, "s-other", &session, another),
             (IMPORT_KIND, sha.as_str(), &meeting_t, mine),
+            (IMPORT_OTHER_AUDIO_KIND, sha.as_str(), &meeting_t, mine),
             (IMPORT_KIND, &"c".repeat(64), &meeting_t, another),
             (IMPORT_KIND, &"c".repeat(64), &session, another),
             (ENRICH_KIND, "m-0000aa", &meeting_t, another),
@@ -6927,11 +7075,13 @@ mod tests {
         assert_eq!(job.owner(&session), mine);
         assert!(job_refers_to(&job, &meeting));
         assert_eq!(job.owner(&CleanupTarget::Session("s-other")), another);
-        assert!(
-            meeting_t
-                .derived_job_ids()
-                .contains(&JobId::for_key(IMPORT_KIND, &sha))
-        );
+        for kind in IMPORT_KINDS {
+            assert!(
+                meeting_t
+                    .derived_job_ids()
+                    .contains(&JobId::for_key(kind, &sha))
+            );
+        }
         assert!(
             session
                 .derived_job_ids()

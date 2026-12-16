@@ -14,10 +14,10 @@ use crate::lifecycle::RECORD_MEETING_ID_FILE;
 use crate::ops::recording_available_in;
 use crate::process::ProcessProbe;
 use crate::queue::{
-    CONFIRM_KIND, ENRICH_KIND, GENERATION_CANCELLED, IMPORT_KIND, Job, JobId, JobState,
-    MANIFEST_KIND, MAX_ATTEMPTS, PLAYBACK_KIND, Queue, QueueSnapshot, RECORD_FINAL_KIND,
-    RECORD_PROVISIONAL_KIND, REPROCESS_KIND, REVOKED, TEMPLATE_KIND, TRANSLATE_KIND, VECTORS_KIND,
-    default_retry_delay, kind_label,
+    CONFIRM_KIND, ENRICH_KIND, GENERATION_CANCELLED, Job, JobId, JobState, MANIFEST_KIND,
+    MAX_ATTEMPTS, PLAYBACK_KIND, Queue, QueueSnapshot, RECORD_FINAL_KIND, RECORD_PROVISIONAL_KIND,
+    REPROCESS_KIND, REVOKED, TEMPLATE_KIND, TRANSLATE_KIND, VECTORS_KIND, default_retry_delay,
+    is_import_kind, kind_label,
 };
 use crate::schema::{Meeting, ProcessingStatus};
 use crate::{Library, MeetingId, Result};
@@ -76,7 +76,7 @@ impl ActivityKind {
     pub fn for_job(kind: &str) -> Self {
         match kind {
             RECORD_FINAL_KIND | RECORD_PROVISIONAL_KIND | REPROCESS_KIND => Self::Transcription,
-            IMPORT_KIND | MANIFEST_KIND => Self::Import,
+            kind if is_import_kind(kind) || kind == MANIFEST_KIND => Self::Import,
             ENRICH_KIND => Self::Summary,
             TEMPLATE_KIND => Self::Template,
             TRANSLATE_KIND => Self::Translation,
@@ -460,10 +460,7 @@ pub fn failed_job_cause(kind: &str, error: Option<&str>) -> Option<&'static str>
         kind,
         RECORD_FINAL_KIND | RECORD_PROVISIONAL_KIND | REPROCESS_KIND
     );
-    let speech = matches!(
-        kind,
-        RECORD_FINAL_KIND | RECORD_PROVISIONAL_KIND | REPROCESS_KIND | IMPORT_KIND | MANIFEST_KIND
-    );
+    let speech = transcription || is_import_kind(kind) || kind == MANIFEST_KIND;
     let speaker = matches!(kind, REIDENTIFY_KIND | CONFIRM_KIND);
     let search = kind == VECTORS_KIND;
     let prefix = error
@@ -1480,7 +1477,7 @@ fn queue_activity<'a>(
         let state = state(&job, held);
         if state == ActivityState::Failed && job.failure_dismissed() {
             suppressed_failures.insert(job.id.to_string(), job.failure_attempt());
-            if job.kind == IMPORT_KIND
+            if is_import_kind(&job.kind)
                 && let Some(path) = job.input["path"].as_str().map(PathBuf::from)
             {
                 let started_at = job.started_at.unwrap_or(job.created_at);
@@ -1783,7 +1780,7 @@ fn queue_activity<'a>(
                 ),
             );
         }
-        let import_path = (job.kind == IMPORT_KIND)
+        let import_path = is_import_kind(&job.kind)
             .then(|| job.input["path"].as_str().map(PathBuf::from))
             .flatten();
         let mut label = kind_label(&job.kind, &job.input);
@@ -2105,6 +2102,7 @@ fn unnamed_recording(session: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use crate::queue::{IMPORT_KIND, IMPORT_OTHER_AUDIO_KIND};
     use serde_json::json;
 
     use super::*;
@@ -2740,6 +2738,13 @@ mod tests {
                 "Import failed · synthetic.wav",
             ),
             (
+                IMPORT_OTHER_AUDIO_KIND,
+                json!({"path": "fixtures/story.wav"}),
+                "Importing story.wav",
+                "Import complete · story.wav",
+                "Import failed · story.wav",
+            ),
+            (
                 MANIFEST_KIND,
                 json!({}),
                 "Importing meetings",
@@ -2836,6 +2841,7 @@ mod tests {
                     lease.fail_terminal(&lib, "Synthetic failure").unwrap();
                 }
                 assert_title(&id, state, title);
+                lease.release(&lib).unwrap();
             }
         }
     }
