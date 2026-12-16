@@ -119,6 +119,15 @@ pub enum AgentsAction {
     DisableMcp,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AiToolsPrivacyState {
+    Loading,
+    Unknown,
+    On,
+    SkillOnly,
+    Off,
+}
+
 impl AgentsAction {
     fn args(self) -> Vec<OsString> {
         match self {
@@ -407,6 +416,28 @@ impl AgentsView {
     /// The command running, if any.
     pub fn running(&self) -> Option<AgentsAction> {
         self.running
+    }
+
+    /// Summary of agent connection state for Settings › Privacy.
+    pub(crate) fn privacy_summary(&self) -> AiToolsPrivacyState {
+        match &self.status {
+            None => AiToolsPrivacyState::Loading,
+            Some(Err(_)) => AiToolsPrivacyState::Unknown,
+            Some(Ok(status)) => {
+                if status.mcp_enabled {
+                    AiToolsPrivacyState::On
+                } else if status.link_state == "ours"
+                    || status
+                        .skills
+                        .iter()
+                        .any(|skill| matches!(skill.state.as_str(), "current" | "outdated"))
+                {
+                    AiToolsPrivacyState::SkillOnly
+                } else {
+                    AiToolsPrivacyState::Off
+                }
+            }
+        }
     }
 
     /// Whether the buttons and the switch accept a click.

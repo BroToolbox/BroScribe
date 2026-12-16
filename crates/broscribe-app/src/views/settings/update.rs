@@ -1327,6 +1327,15 @@ struct SharedUpdateView(Entity<UpdateView>);
 
 impl Global for SharedUpdateView {}
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UpdatesPrivacyState {
+    Loading,
+    Unknown,
+    Automatic,
+    Off,
+    NotSetUp,
+}
+
 pub struct UpdateView {
     cli: CliRunner,
     state: Option<WeakEntity<AppState>>,
@@ -1467,6 +1476,22 @@ impl UpdateView {
 
     pub(crate) fn message(&self) -> Option<&(bool, String)> {
         self.status_message.as_ref().or(self.message.as_ref())
+    }
+
+    pub(crate) fn privacy_summary(&self) -> UpdatesPrivacyState {
+        if let Some(snapshot) = &self.snapshot {
+            if !snapshot.configured {
+                UpdatesPrivacyState::NotSetUp
+            } else if snapshot.enabled && snapshot.state != UpdateState::Off {
+                UpdatesPrivacyState::Automatic
+            } else {
+                UpdatesPrivacyState::Off
+            }
+        } else if self.phase == Phase::Loading {
+            UpdatesPrivacyState::Loading
+        } else {
+            UpdatesPrivacyState::Unknown
+        }
     }
 
     #[cfg(test)]

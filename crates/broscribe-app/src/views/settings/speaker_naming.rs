@@ -21,7 +21,7 @@ const CONTROL: &str = "speaker-naming";
 pub(super) struct SpeakerNamingEditor {
     model: String,
     saved: SpeakerNaming,
-    custom_open: bool,
+    pub(super) custom_open: bool,
     custom_focus: FocusHandle,
     automatic: Entity<InputState>,
     suggest: Entity<InputState>,

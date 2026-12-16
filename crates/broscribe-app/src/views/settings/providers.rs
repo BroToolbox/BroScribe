@@ -290,6 +290,58 @@ pub struct ProvidersView {
     results: BTreeMap<(String, ProviderControl), std::result::Result<String, String>>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CloudAiPrivacyState {
+    Loading,
+    Unknown,
+    On,
+    Off,
+}
+
+pub(crate) fn is_cloud_destination(
+    row: &ProviderRow,
+    config: Option<&broscribe_core::config::ProviderConfig>,
+) -> bool {
+    if row.http {
+        if let Some(url) = config.and_then(|p| p.base_url.as_deref())
+            && let Ok(addr) = broscribe_core::provider_address::parse_provider_address(url)
+        {
+            return !broscribe_core::provider_address::loopback_host(addr.host);
+        }
+        return matches!(row.location, ProviderLocation::Cloud);
+    }
+    !matches!(row.location, ProviderLocation::Local)
+}
+
+pub(crate) fn cloud_ai_privacy_state(
+    config: &Config,
+    summary_providers: &ProvidersView,
+    search_providers: &ProvidersView,
+) -> CloudAiPrivacyState {
+    let summary_cloud_on = summary_providers.rows().any(|row| {
+        row.purpose.as_deref() != Some("text_embedding")
+            && config.provider(&row.id).is_some_and(|p| p.is_consented())
+            && is_cloud_destination(row, config.provider(&row.id))
+    });
+    let search_cloud_on =
+        !broscribe_core::config::is_text_embedding_off(&config.profile.text_embedding)
+            && search_providers.rows().any(|row| {
+                row.id == config.profile.text_embedding
+                    && config.provider(&row.id).is_some_and(|p| p.is_consented())
+                    && (!row.http || http_configured(config.provider(&row.id)))
+                    && is_cloud_destination(row, config.provider(&row.id))
+            });
+    if summary_cloud_on || search_cloud_on {
+        CloudAiPrivacyState::On
+    } else if summary_providers.has_error() || search_providers.has_error() {
+        CloudAiPrivacyState::Unknown
+    } else if !summary_providers.is_loaded() || !search_providers.is_loaded() {
+        CloudAiPrivacyState::Loading
+    } else {
+        CloudAiPrivacyState::Off
+    }
+}
+
 impl ProvidersView {
     /// An empty view; [`Self::reload`] lists the providers.
     pub fn new(state: Entity<AppState>, scope: ProviderScope) -> Self {
@@ -2772,5 +2824,155 @@ pub(crate) mod tests {
         cx.run_until_parked();
         assert!(args_log(dir.path()).contains(&format!("providers enable {AGENT} --accept")));
         assert!(agent_consented(&state, cx));
+    }
+
+    fn synthetic_provider_row(
+        id: &str,
+        purpose: Option<&str>,
+        http: bool,
+        location: ProviderLocation,
+    ) -> ProviderRow {
+        ProviderRow {
+            id: id.into(),
+            name: id.into(),
+            purpose: purpose.map(str::to_owned),
+            enabled: false,
+            consented: false,
+            status: None,
+            consent_text: None,
+            http,
+            location,
+            origin: None,
+            provider_confirmation: None,
+            has_key: None,
+        }
+    }
+
+    #[gpui::test]
+    fn cloud_ai_privacy_state_distinguishes_loopback_http_remote_search_and_legacy_summary(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = providers_state(cx, dir.path());
+        let summary = cx.new(|_| ProvidersView::new(state.clone(), ProviderScope::Summaries));
+        let search = cx.new(|_| ProvidersView::new(state.clone(), ProviderScope::Search));
+
+        // Loading while neither view finished reloading.
+        cx.update(|cx| {
+            let cfg = Config::default();
+            assert_eq!(
+                cloud_ai_privacy_state(&cfg, summary.read(cx), search.read(cx)),
+                CloudAiPrivacyState::Loading
+            );
+        });
+
+        let consented_at = Some("2026-11-14T00:00:00+00:00".parse().unwrap());
+        let http_row =
+            synthetic_provider_row("local-http", Some("llm"), true, ProviderLocation::Cloud);
+        assert!(is_cloud_destination(&http_row, None));
+
+        // Loopback HTTP (localhost and 127.0.0.1) is local even when consented.
+        for addr in [
+            "http://localhost:11434/v1",
+            "http://127.0.0.1:11434/v1",
+            "http://[::1]:11434/v1",
+        ] {
+            let pcfg = ProviderConfig {
+                enabled: true,
+                consented_at,
+                base_url: Some(addr.into()),
+                model: Some("synthetic-local".into()),
+            };
+            assert!(
+                !is_cloud_destination(&http_row, Some(&pcfg)),
+                "{addr} should classify as loopback local"
+            );
+            cx.update(|cx| {
+                summary.update(cx, |v, _| {
+                    v.loaded = true;
+                    v.error = None;
+                    v.rows = vec![http_row.clone()];
+                });
+                search.update(cx, |v, _| {
+                    v.loaded = true;
+                    v.error = None;
+                    v.rows = Vec::new();
+                });
+                let mut cfg = Config::default();
+                cfg.providers.insert("local-http".into(), pcfg);
+                assert_eq!(
+                    cloud_ai_privacy_state(&cfg, summary.read(cx), search.read(cx)),
+                    CloudAiPrivacyState::Off
+                );
+            });
+        }
+
+        // Unlisted / legacy summary provider (purpose: None, location: Cloud) with consent -> On.
+        let legacy_row =
+            synthetic_provider_row("legacy-cloud", None, false, ProviderLocation::Cloud);
+        cx.update(|cx| {
+            summary.update(cx, |v, _| v.rows = vec![legacy_row]);
+            let mut cfg = Config::default();
+            cfg.providers.insert(
+                "legacy-cloud".into(),
+                ProviderConfig {
+                    enabled: true,
+                    consented_at,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                cloud_ai_privacy_state(&cfg, summary.read(cx), search.read(cx)),
+                CloudAiPrivacyState::On
+            );
+            // Without consent -> Off.
+            cfg.providers.get_mut("legacy-cloud").unwrap().consented_at = None;
+            assert_eq!(
+                cloud_ai_privacy_state(&cfg, summary.read(cx), search.read(cx)),
+                CloudAiPrivacyState::Off
+            );
+        });
+
+        // Configured + consented remote search embedding -> On when selected, Off when disabled.
+        let embed_row = synthetic_provider_row(
+            "remote-embed",
+            Some("text_embedding"),
+            true,
+            ProviderLocation::Cloud,
+        );
+        cx.update(|cx| {
+            summary.update(cx, |v, _| v.rows = Vec::new());
+            search.update(cx, |v, _| v.rows = vec![embed_row]);
+            let mut cfg = Config::default();
+            cfg.profile.text_embedding = "remote-embed".into();
+            cfg.providers.insert(
+                "remote-embed".into(),
+                ProviderConfig {
+                    enabled: true,
+                    consented_at,
+                    base_url: Some("https://api.example.com/v1".into()),
+                    model: Some("embed-1".into()),
+                },
+            );
+            assert_eq!(
+                cloud_ai_privacy_state(&cfg, summary.read(cx), search.read(cx)),
+                CloudAiPrivacyState::On
+            );
+            cfg.profile.text_embedding = "off".into();
+            assert_eq!(
+                cloud_ai_privacy_state(&cfg, summary.read(cx), search.read(cx)),
+                CloudAiPrivacyState::Off
+            );
+        });
+
+        // Error in either list with no cloud AI active -> Unknown.
+        cx.update(|cx| {
+            search.update(cx, |v, _| v.error = Some("failed".into()));
+            let cfg = Config::default();
+            assert_eq!(
+                cloud_ai_privacy_state(&cfg, summary.read(cx), search.read(cx)),
+                CloudAiPrivacyState::Unknown
+            );
+        });
     }
 }

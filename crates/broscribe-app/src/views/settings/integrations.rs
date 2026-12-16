@@ -1403,6 +1403,15 @@ enum AccountAction {
     Remove,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CalendarsPrivacyState {
+    Loading,
+    Unknown,
+    Connected,
+    ThisComputerOnly,
+    Off,
+}
+
 pub struct IntegrationsView {
     native_supported: bool,
     state: Entity<AppState>,
@@ -1432,6 +1441,38 @@ impl IntegrationsView {
     pub(crate) fn in_setup(mut self) -> Self {
         self.in_setup = true;
         self
+    }
+
+    pub(crate) fn privacy_summary(&self) -> CalendarsPrivacyState {
+        if self.model.status_loading && self.model.statuses.is_empty() {
+            return CalendarsPrivacyState::Loading;
+        }
+        if self.model.status_error.is_some() && self.model.statuses.is_empty() {
+            return CalendarsPrivacyState::Unknown;
+        }
+        let cloud_connected = self.model.statuses.values().any(|status| {
+            !status.integration.is_native_calendar()
+                && (status.state.status == AccountStatus::Active
+                    || status
+                        .microsoft_accounts
+                        .iter()
+                        .any(|account| account.status == AccountStatus::Active))
+        });
+        if cloud_connected {
+            return CalendarsPrivacyState::Connected;
+        }
+        let native_connected = self.model.statuses.values().any(|status| {
+            status.integration.is_native_calendar()
+                && matches!(
+                    status.native_state(),
+                    NativeState::Connected | NativeState::ListFailed { .. }
+                )
+        });
+        if native_connected {
+            CalendarsPrivacyState::ThisComputerOnly
+        } else {
+            CalendarsPrivacyState::Off
+        }
     }
 
     fn with_native_support(

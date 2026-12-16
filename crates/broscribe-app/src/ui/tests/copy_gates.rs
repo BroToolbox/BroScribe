@@ -764,8 +764,13 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
     LocalizedScope::WholeFile("ui/preferred_languages.rs"),
     LocalizedScope::WholeFile("ui/sidebar.rs"),
     LocalizedScope::WholeFile("views/interim.rs"),
+    LocalizedScope::WholeFile("views/settings/about_page.rs"),
+    LocalizedScope::WholeFile("views/settings/calendars.rs"),
     LocalizedScope::WholeFile("views/settings/general.rs"),
+    LocalizedScope::WholeFile("views/settings/notifications.rs"),
+    LocalizedScope::WholeFile("views/settings/privacy.rs"),
     LocalizedScope::WholeFile("views/settings/recording.rs"),
+    LocalizedScope::WholeFile("views/settings/speech_and_voices.rs"),
     LocalizedScope::WholeFile("views/settings/speech_models.rs"),
     LocalizedScope::WholeFile("views/settings/storage.rs"),
     LocalizedScope::WholeFile("views/settings/window.rs"),
@@ -2251,6 +2256,7 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                             | "app_banner"
                             | "card"
                             | "design_button"
+                            | "fact_row"
                             | "confirm_line"
                             | "choice"
                             | "radio_option"
