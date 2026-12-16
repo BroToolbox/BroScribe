@@ -288,9 +288,14 @@ impl SettingsView {
             i18n::t_in(locale, Key::SettingsPrivacyBadgeWhenAsked),
         );
 
+        let providers_page = super::providers::cloud_ai_privacy_target(
+            config,
+            self.providers.read(cx),
+            self.search_providers.read(cx),
+        );
         let providers_open = self.privacy_open_button(
             Button::new("privacy-open-providers"),
-            SettingsPage::SummariesAndAi,
+            providers_page,
             locale,
             cx,
         );

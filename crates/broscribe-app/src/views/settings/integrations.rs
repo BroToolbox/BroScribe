@@ -672,7 +672,6 @@ impl IntegrationsModel {
             return Err("There's no old sign-in to remove.".into());
         }
         self.legacy_discard = Some((id, status.state.generation));
-        self.status_loaded = true;
         Ok(())
     }
 
@@ -714,7 +713,6 @@ impl IntegrationsModel {
             return Err("Google is already signed out.".into());
         }
         self.google_revoke = true;
-        self.status_loaded = true;
         Ok(())
     }
 
@@ -1473,7 +1471,20 @@ impl IntegrationsView {
                 )
         });
         if native_connected {
-            CalendarsPrivacyState::ThisComputerOnly
+            return CalendarsPrivacyState::ThisComputerOnly;
+        }
+        let native_unknown = self.model.statuses.values().any(|status| {
+            status.integration.is_native_calendar()
+                && status.state.status == AccountStatus::Active
+                && matches!(
+                    status.native_state(),
+                    NativeState::AgentMissing
+                        | NativeState::AgentOutdated
+                        | NativeState::AgentError(_)
+                )
+        });
+        if native_unknown {
+            CalendarsPrivacyState::Unknown
         } else {
             CalendarsPrivacyState::Off
         }

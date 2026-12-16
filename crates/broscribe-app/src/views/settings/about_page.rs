@@ -233,6 +233,7 @@ impl SettingsView {
                             })),
                     ),
             )
+            .children(self.setting_notice("setup", cx))
     }
 
     fn render_about_build_section(&self, locale: Locale, cx: &mut Context<Self>) -> Div {

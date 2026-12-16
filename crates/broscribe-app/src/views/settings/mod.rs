@@ -1539,6 +1539,7 @@ pub struct SettingsView {
     last_observed_instructions: String,
     instructions_saving: bool,
     exit_on_summary_save: Option<(gpui::AnyWindowHandle, SettingsExit)>,
+    exit_on_speaker_grouping_save: Option<(gpui::AnyWindowHandle, SettingsExit)>,
     instructions_notice: Option<(String, bool)>,
     /// Settings → Templates.
     templates: Entity<TemplatesSettings>,
@@ -1876,6 +1877,7 @@ impl SettingsView {
             last_observed_instructions,
             instructions_saving: false,
             exit_on_summary_save: None,
+            exit_on_speaker_grouping_save: None,
             instructions_notice: None,
             templates: cx.new(|cx| TemplatesSettings::new(state.clone(), cx)),
             _subscriptions: subscriptions,
@@ -2033,6 +2035,17 @@ impl SettingsView {
                 cx.notify();
             }));
         this.ensure_daemon_subscriptions(cx);
+        this._subscriptions.push(cx.subscribe(
+            &state,
+            |this, _, event: &crate::state::AppEvent, cx| {
+                if matches!(event, crate::state::AppEvent::DaemonAttached) {
+                    this.ensure_daemon_subscriptions(cx);
+                    if this.window_page == Some(SettingsPage::About) {
+                        cx.notify();
+                    }
+                }
+            },
+        ));
         this._subscriptions
             .push(
                 cx.observe_global_in::<crate::i18n::ActiveLocale>(window, |this, window, cx| {
@@ -2041,6 +2054,7 @@ impl SettingsView {
                     this.words.update(cx, |input, cx| {
                         input.set_placeholder(placeholder, window, cx);
                     });
+                    this.speaker_grouping.refresh_locale(window, cx);
                     cx.notify();
                 }),
             );
@@ -2311,6 +2325,7 @@ impl SettingsView {
     pub(crate) fn needs_quit_guard(&self, cx: &App) -> bool {
         self.uninstall.applying()
             || self.instructions_saving
+            || self.speaker_grouping_busy()
             || matches!(
                 self.library_switch,
                 LibrarySwitch::Opening | LibrarySwitch::Cancelling
@@ -2423,7 +2438,10 @@ impl SettingsView {
                 let updates = self.ensure_updates_view(cx);
                 updates.update(cx, |view, cx| view.refresh(cx));
             }
-            SettingsPage::About => self.load_about_facts(cx),
+            SettingsPage::About => {
+                self.ensure_daemon_subscriptions(cx);
+                self.load_about_facts(cx);
+            }
             _ => {}
         }
     }
@@ -3543,8 +3561,9 @@ impl SettingsView {
         if self.uninstall.applying() || self.instructions_saving {
             return false;
         }
+        self.flush_or_cancel_speaker_grouping_debounce(cx);
         if !self.instructions_dirty(cx) {
-            return true;
+            return self.defer_exit_if_speaker_grouping_saving(window, cx, on_resolved);
         }
         if window.has_active_dialog(cx) {
             return false;
@@ -12703,13 +12722,32 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
     fn p4_6c_privacy_failed_refresh_replaces_stale_badges_with_unknown(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let fail_flag = dir.path().join("fail_refresh");
+        let native_err_flag = dir.path().join("native_helper_err");
+        let native_signed_out_flag = dir.path().join("native_signed_out");
         let fail_for_cli = fail_flag.clone();
+        let native_err_for_cli = native_err_flag.clone();
+        let native_out_for_cli = native_signed_out_flag.clone();
         let cli = TestCli::fake(move |req, _| {
             let full = req.full_joined();
             let failing = fail_for_cli.exists();
             if full.contains("integrations status") {
                 if failing {
                     return Err(crate::jobs::CliError::new("failed", "synthetic error"));
+                }
+                if native_err_for_cli.exists() {
+                    let status = if native_out_for_cli.exists() {
+                        "signed_out"
+                    } else {
+                        "active"
+                    };
+                    return Ok(serde_json::json!({
+                        "integrations": [{
+                            "integration": "system-calendar",
+                            "configured": true,
+                            "state": {"generation": 1, "selection_generation": 1, "status": status, "native_calendar_ids": []},
+                            "helper_error": {"code": "helper_required", "message": "synthetic helper missing"}
+                        }]
+                    }));
                 }
                 return Ok(serde_json::json!({
                     "integrations": [{
@@ -12771,6 +12809,40 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
             assert_eq!(
                 tree.read(tree.find("privacy-badge-updates")).1,
                 "Updates · Unknown"
+            );
+        });
+
+        // Astra M4: opted-in native calendar with helper_error shows Unknown; signed_out with helper_error stays Off.
+        std::fs::remove_file(&fail_flag).unwrap();
+        std::fs::write(&native_err_flag, b"1").unwrap();
+        visual.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.refresh_page_data(SettingsPage::Privacy, cx)
+            });
+            window.refresh();
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("privacy-badge-calendars")).1,
+                "Calendars · Unknown"
+            );
+        });
+
+        std::fs::write(&native_signed_out_flag, b"1").unwrap();
+        visual.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.refresh_page_data(SettingsPage::Privacy, cx)
+            });
+            window.refresh();
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("privacy-badge-calendars")).1,
+                "Calendars · Off"
             );
         });
     }
@@ -12840,18 +12912,46 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
         });
         visual.run_until_parked();
 
-        // Late-attach daemon updates protocol alert on About; retry clears error to about-loading immediately.
+        // Astra M6 / Neon N1: attaching daemon while About is open observes protocol mismatch without calling load_about_facts.
         visual.update(|window, cx| {
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
             tree.find("about-unavailable");
+            assert!(tree.all("about-agent-protocol").is_empty());
             state.update(cx, |s, cx| s.attach_daemon(daemon.clone(), cx));
+        });
+        visual.run_until_parked();
+        visual.update(|_, cx| {
             daemon.update(cx, |d, cx| {
                 d.incompatible_agent = Some(Some(1));
                 cx.notify();
             });
-            view.update(cx, |this, _cx| {
-                this.about_reader = Arc::new(FakeAboutReader::new(facts.clone()));
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(tree.nodes[tree.find("about-agent-protocol")].role, "Alert");
+            daemon.update(cx, |d, cx| {
+                d.incompatible_agent = None;
+                cx.notify();
             });
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert!(tree.all("about-agent-protocol").is_empty());
+            daemon.update(cx, |d, cx| {
+                d.incompatible_agent = Some(Some(1));
+                cx.notify();
+            });
+            // Astra Minor #4: setup failure notice renders on About Hero.
+            view.update(cx, |this, cx| {
+                this.localized_notices
+                    .insert("setup", SettingNoticeKind::OpenSetupFailed);
+                this.about_reader = Arc::new(FakeAboutReader::new(facts.clone()));
+                cx.notify();
+            });
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            tree.find("status-setup");
         });
         click_button(visual, "about-unavailable-retry");
         // Actually run load_about_facts cleanly before settling to observe about-loading right after reset.

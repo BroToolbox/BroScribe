@@ -712,6 +712,17 @@ pub(crate) fn percent_in(locale: Locale, value: u8) -> String {
     }
 }
 
+/// A configured similarity threshold displayed as a percentage in `locale`.
+pub(crate) fn threshold_percent_in(locale: Locale, fraction: f32) -> String {
+    let number = format!("{:.2}", fraction * 100.0);
+    let trimmed = number.trim_end_matches('0').trim_end_matches('.');
+    match locale {
+        Locale::EnUs => format!("{trimmed}%"),
+        Locale::PtBr => format!("{}%", trimmed.replace('.', ",")),
+        Locale::FrFr => format!("{}\u{00a0}%", trimmed.replace('.', ",")),
+    }
+}
+
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn progress_percent_in(locale: Locale, fraction: f64) -> Option<String> {
     progress_value(fraction).map(|value| percent_in(locale, value))
@@ -1132,6 +1143,14 @@ mod localized_tests {
         assert_eq!(percent_in(Locale::EnUs, 43), "43%");
         assert_eq!(percent_in(Locale::PtBr, 43), "43%");
         assert_eq!(percent_in(Locale::FrFr, 43), "43\u{00a0}%");
+        assert_eq!(threshold_percent_in(Locale::EnUs, 0.5), "50%");
+        assert_eq!(threshold_percent_in(Locale::EnUs, 0.5401943), "54.02%");
+        assert_eq!(threshold_percent_in(Locale::PtBr, 0.5401943), "54,02%");
+        assert_eq!(
+            threshold_percent_in(Locale::FrFr, 0.5401943),
+            "54,02\u{00a0}%"
+        );
+        assert_eq!(threshold_percent_in(Locale::FrFr, 0.9), "90\u{00a0}%");
         assert_eq!(
             progress_percent_in(Locale::FrFr, 0.425).as_deref(),
             Some("43\u{00a0}%")
