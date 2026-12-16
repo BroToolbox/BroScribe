@@ -2070,6 +2070,11 @@ impl IntegrationsView {
         self.target_anchor = Some(gpui::ScrollAnchor::for_handle(scroll));
     }
 
+    #[cfg(test)]
+    pub(crate) fn window_target_for_test(&self) -> Option<&str> {
+        self.target.as_deref()
+    }
+
     pub(crate) fn set_window_target(&mut self, provider: Option<String>, cx: &mut Context<Self>) {
         self.target_needs_focus = provider.is_some();
         if self.target != provider {
@@ -3422,7 +3427,9 @@ impl Render for IntegrationsView {
             .flex_col()
             .gap(kit::SPACE_6)
             .child(kit::stack().items_stretch().gap(kit::SPACE_1)
-                .when(!self.in_setup, |header| header.child(title("calendars-heading", "Calendars")))
+                .when(!self.in_setup, |header| {
+                    header.child(title("calendars-heading", "Calendars").aria_level(2))
+                })
                 .child(text_line(
                     "calendars-intro",
                     Role::Label,

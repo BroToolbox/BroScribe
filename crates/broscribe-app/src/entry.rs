@@ -105,6 +105,8 @@ impl Shell {
             }
             AppCommand::UpdatesFromStatus if menu::update_waiting(cx) => self.show(None, cx),
             AppCommand::Updates | AppCommand::UpdatesFromStatus => {
+                ui::show_main_window(&mut self.window, &self.state, &self.deps, cx);
+                self.sync_taskbar(cx);
                 if let Err(error) = ui::settings_window::show_updates(&self.state, &self.deps, cx) {
                     tracing::error!(%error, "cannot open Updates");
                 }
@@ -239,12 +241,16 @@ impl Shell {
     fn show(&mut self, route: Option<Route>, cx: &mut App) {
         ui::show_main_window(&mut self.window, &self.state, &self.deps, cx);
         self.sync_taskbar(cx);
-        if let Some(route) = route {
+        if let Some(route) = route
+            && !ui::settings_window::navigate_route(route.clone(), cx)
+        {
             self.state.update(cx, |state, cx| state.navigate(route, cx));
         }
     }
 
-    fn show_settings(&self, page: Option<crate::state::SettingsPage>, cx: &mut App) {
+    fn show_settings(&mut self, page: Option<crate::state::SettingsPage>, cx: &mut App) {
+        ui::show_main_window(&mut self.window, &self.state, &self.deps, cx);
+        self.sync_taskbar(cx);
         if let Err(error) = ui::settings_window::show(&self.state, &self.deps, page, cx) {
             tracing::error!(%error, "cannot open Settings");
         }
@@ -988,6 +994,7 @@ fn launched(
                     }
                     crate::state::AppEvent::OpenSettings(page) => shell.show_settings(*page, cx),
                     crate::state::AppEvent::OpenSummarySettings(section) => {
+                        shell.show(None, cx);
                         if let Err(error) = ui::settings_window::show_summary_section(
                             &shell.state,
                             &shell.deps,
@@ -998,6 +1005,7 @@ fn launched(
                         }
                     }
                     crate::state::AppEvent::OpenWordList => {
+                        shell.show(None, cx);
                         if let Err(error) =
                             ui::settings_window::show_word_list(&shell.state, &shell.deps, cx)
                         {
@@ -1169,6 +1177,7 @@ fn launched(
                     NotificationEvent::OpenMainWindow => shell.show(None, cx),
                     NotificationEvent::OpenUpdates => shell.app_command(AppCommand::Updates, cx),
                     NotificationEvent::OpenIntegrations(provider) => {
+                        shell.show(None, cx);
                         if let Err(error) = ui::settings_window::show_calendar(
                             &shell.state,
                             &shell.deps,
@@ -1316,8 +1325,12 @@ fn observe_shell_window_close(
         let Some(shell) = slot.as_mut() else {
             return;
         };
-        if shell.window.is_some_and(|window| window.window_id() == id) {
-            shell.window = None;
+        let matched_shell = shell.window.is_some_and(|window| window.window_id() == id);
+        let matched_host = ui::settings_window::take_closed_main_window(id, cx);
+        if matched_shell || matched_host {
+            if matched_shell {
+                shell.window = None;
+            }
             if !quitting.get() {
                 shell
                     .notifications
@@ -1563,8 +1576,8 @@ mod tests {
             FakeNotifier::default(),
         );
         cx.update(|cx| {
-            let slot = shell.borrow();
-            let current = slot.as_ref().unwrap();
+            let mut slot = shell.borrow_mut();
+            let current = slot.as_mut().unwrap();
             let commands = shell.clone();
             menu::install_app_menu(
                 Some(&current.state),
@@ -1577,7 +1590,7 @@ mod tests {
                 },
                 cx,
             );
-            current.show_settings(Some(crate::state::SettingsPage::SummariesAndTemplates), cx);
+            current.show_settings(Some(crate::state::SettingsPage::SummariesAndAi), cx);
         });
         let settings = cx.windows()[0];
         let mut visual = gpui::VisualTestContext::from_window(settings, cx);
@@ -2232,6 +2245,59 @@ mod tests {
     }
 
     #[gpui::test]
+    fn cold_settings_window_close_without_shell_adoption_posts_platform_notice(
+        cx: &mut TestAppContext,
+    ) {
+        use broscribe_platform::system::NotificationDelivery;
+
+        for (host, expected_body) in [
+            (
+                HostPlatform::Linux,
+                "Recording and processing continue. Open BroScribe from your app launcher.",
+            ),
+            (
+                HostPlatform::Windows,
+                "Recording and processing continue. Open BroScribe from the Start menu or from Show hidden icons (^) on the taskbar.",
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let notifier = FakeNotifier::default();
+            *notifier.delivery.lock().unwrap() = Some(NotificationDelivery::Delivered);
+            let shell = shell_fixture(cx, dir.path(), Arc::new(Agent::default()), notifier.clone());
+            cx.update(|cx| {
+                observe_shell_window_close(&shell, host, cx);
+                let slot = shell.borrow();
+                let s = slot.as_ref().unwrap();
+                assert!(s.window.is_none());
+                ui::settings_window::show(
+                    &s.state,
+                    &s.deps,
+                    Some(crate::state::SettingsPage::General),
+                    cx,
+                )
+                .unwrap();
+                assert!(s.window.is_none());
+            });
+            let handle = cx.update(|cx| ui::settings_window::live_main_window(cx).unwrap());
+            handle
+                .update(cx, |_, window, _| window.remove_window())
+                .unwrap();
+            cx.run_until_parked();
+            cx.update(|cx| {
+                assert!(ui::settings_window::live_main_window(cx).is_none());
+            });
+            let notices = notifier.actions.lock().unwrap();
+            let [notice] = notices.as_slice() else {
+                panic!("expected one notice, got {notices:?}");
+            };
+            assert_eq!(notice.id, "window-closed");
+            assert_eq!(notice.title, "BroScribe is still running");
+            assert_eq!(notice.body, expected_body);
+            shell.borrow_mut().take();
+        }
+    }
+
+    #[gpui::test]
     fn closing_controls_during_capture_posts_one_notice_and_leaves_capture_running(
         cx: &mut TestAppContext,
     ) {
@@ -2512,7 +2578,7 @@ mod tests {
         cx.update(|cx| cx.dispatch_action(&menu::OpenBroScribe));
         assert_eq!(shell.borrow().as_ref().unwrap().window, Some(reopened));
         cx.update(|cx| {
-            shell.borrow().as_ref().unwrap().show_settings(None, cx);
+            shell.borrow_mut().as_mut().unwrap().show_settings(None, cx);
             cx.dispatch_action(&menu::KeyboardShortcuts);
         });
         cx.run_until_parked();
@@ -2586,5 +2652,96 @@ mod tests {
         ] {
             assert_eq!(restorable_section(transient), ui_state::Section::Today);
         }
+    }
+
+    #[gpui::test]
+    fn notification_show_leaves_settings_when_underlying_route_already_matches(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let shell = shell_fixture(
+            cx,
+            dir.path(),
+            Arc::new(Agent::default()),
+            FakeNotifier::default(),
+        );
+        let seed = cx.update(|cx| {
+            let mut slot = shell.borrow_mut();
+            let shell = slot.as_mut().unwrap();
+            crate::views::person_picker::fixtures::seed(shell.state.read(cx).library())
+        });
+
+        let main = cx.update(|cx| {
+            let mut slot = shell.borrow_mut();
+            let shell = slot.as_mut().unwrap();
+            shell.show(Some(Route::Meetings), cx);
+            shell.window.unwrap()
+        });
+        let visual = gpui::VisualTestContext::from_window(main.into(), cx);
+        visual.run_until_parked();
+        cx.update(|cx| {
+            let mut slot = shell.borrow_mut();
+            let shell = slot.as_mut().unwrap();
+            ui::settings_window::show(
+                &shell.state,
+                &shell.deps,
+                Some(crate::state::SettingsPage::General),
+                cx,
+            )
+            .unwrap();
+        });
+        visual.run_until_parked();
+
+        // Notification opening Meetings while already on Meetings behind Settings must leave Settings.
+        cx.update(|cx| {
+            assert!(ui::settings_window::host_settings_open_for_test(cx));
+            let mut slot = shell.borrow_mut();
+            let shell = slot.as_mut().unwrap();
+            shell.show(Some(Route::Meetings), cx);
+        });
+        visual.run_until_parked();
+        cx.update(|cx| {
+            assert!(!ui::settings_window::host_settings_open_for_test(cx));
+            assert_eq!(
+                shell.borrow().as_ref().unwrap().state.read(cx).route(),
+                &Route::Meetings
+            );
+        });
+
+        // Same when opening a seeded meeting while Settings sits over that same meeting route.
+        cx.update(|cx| {
+            let mut slot = shell.borrow_mut();
+            let shell = slot.as_mut().unwrap();
+            shell.show(Some(Route::meeting(seed.meeting.clone())), cx);
+        });
+        visual.run_until_parked();
+        cx.update(|cx| {
+            let mut slot = shell.borrow_mut();
+            let shell = slot.as_mut().unwrap();
+            ui::settings_window::show(
+                &shell.state,
+                &shell.deps,
+                Some(crate::state::SettingsPage::General),
+                cx,
+            )
+            .unwrap();
+        });
+        visual.run_until_parked();
+        cx.update(|cx| {
+            assert!(ui::settings_window::host_settings_open_for_test(cx));
+            shell
+                .borrow_mut()
+                .as_mut()
+                .unwrap()
+                .show(Some(Route::meeting(seed.meeting.clone())), cx);
+        });
+        visual.run_until_parked();
+        cx.update(|cx| {
+            assert!(!ui::settings_window::host_settings_open_for_test(cx));
+            assert_eq!(
+                shell.borrow().as_ref().unwrap().state.read(cx).route(),
+                &Route::meeting(seed.meeting.clone())
+            );
+        });
     }
 }

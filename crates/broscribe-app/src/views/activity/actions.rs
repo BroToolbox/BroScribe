@@ -463,7 +463,7 @@ fn open_meeting(
 
 fn open_models(view: &ActivityController, cx: &mut App) {
     view.state.update(cx, |_, cx| {
-        cx.emit(AppEvent::OpenSettings(Some(SettingsPage::Transcription)));
+        cx.emit(AppEvent::OpenSettings(Some(SettingsPage::SpeechModels)));
     });
 }
 

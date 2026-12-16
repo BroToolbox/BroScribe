@@ -1,4 +1,4 @@
-//! Speech models card UI and categorized helper models (Settings › Transcription).
+//! Speech models card UI and categorized helper models (Settings › Speech models).
 
 use super::*;
 use crate::i18n::{self, Key};
@@ -269,7 +269,7 @@ impl SettingsView {
             .collect()
     }
 
-    /// Speech Models card UI inside `TranscriptionCard::SpeechModels`.
+    /// Speech Models card UI inside `SpeechModelsCard::SpeechModels`.
     pub(super) fn render_speech_models_section(&self, cx: &mut Context<Self>) -> Div {
         let locale = i18n::locale(cx);
         let state = self.state.read(cx);
@@ -763,8 +763,7 @@ impl SettingsView {
                             .label(i18n::t(Key::SpeechModelsChangeLanguages, cx))
                             .accessibility_label(i18n::t(Key::SpeechModelsChangeLanguagesAria, cx))
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.set_page(SettingsPage::General, window, cx);
-                                this.focus_first_control(window, cx);
+                                this.request_page(SettingsPage::General, true, window, cx);
                             })),
                     ),
             )
@@ -1869,7 +1868,7 @@ mod tests {
         let (_, view, vcx) = settings_root_window_with(cx, dir.path(), cfg, cli);
         vcx.update(|window, cx| {
             view.update(cx, |this, cx| {
-                this.set_page(SettingsPage::Transcription, window, cx);
+                this.set_page(SettingsPage::SpeechModels, window, cx);
                 let list = parse_models_list(&listing);
                 assert_eq!(list.models_dir, Some(dir.path().join("models")));
                 this.state
@@ -2012,7 +2011,7 @@ mod tests {
         let (_, view, vcx) = settings_root_window_with(cx, dir.path(), cfg, cli);
         vcx.update(|window, cx| {
             view.update(cx, |this, cx| {
-                this.set_page(SettingsPage::Transcription, window, cx);
+                this.set_page(SettingsPage::SpeechModels, window, cx);
                 let list = parse_models_list(&listing);
                 this.state
                     .read(cx)
@@ -2167,7 +2166,7 @@ mod tests {
         let (_, view, vcx) = settings_root_window_with(cx, dir.path(), cfg, cli);
         vcx.update(|window, cx| {
             view.update(cx, |this, cx| {
-                this.set_page(SettingsPage::Transcription, window, cx);
+                this.set_page(SettingsPage::SpeechModels, window, cx);
                 this.models.advanced = true;
                 let list = parse_models_list(&listing);
                 this.state
@@ -2208,7 +2207,7 @@ mod tests {
         vcx.update(|window, cx| {
             view.update(cx, |this, _| {
                 this.page_scroll
-                    .scroll_to_top_of_item(TranscriptionCard::AdvancedModels.scroll_index());
+                    .scroll_to_top_of_item(SpeechModelsCard::AdvancedModels.scroll_index());
                 window.refresh();
             });
         });
@@ -2315,7 +2314,7 @@ mod tests {
         let (_, view, vcx) = settings_root_window_with(cx, dir.path(), cfg, cli);
         vcx.update(|window, cx| {
             view.update(cx, |this, cx| {
-                this.set_page(SettingsPage::Transcription, window, cx);
+                this.set_page(SettingsPage::SpeechModels, window, cx);
                 this.models.advanced = true;
                 let list = parse_models_list(&listing);
                 this.state
@@ -2342,12 +2341,12 @@ mod tests {
             );
         });
 
-        // Leaving and re-entering Transcription retries the failed provider lookup and recovers.
+        // Leaving and re-entering Speech models retries the failed provider lookup and recovers.
         fail_providers.store(false, std::sync::atomic::Ordering::SeqCst);
         vcx.update(|window, cx| {
             view.update(cx, |this, cx| {
                 this.set_page(SettingsPage::General, window, cx);
-                this.set_page(SettingsPage::Transcription, window, cx);
+                this.set_page(SettingsPage::SpeechModels, window, cx);
             });
         });
         vcx.run_until_parked();
@@ -2443,7 +2442,7 @@ mod tests {
         let (_, view, vcx) = settings_root_window_with(cx, dir.path(), cfg, cli);
         vcx.update(|window, cx| {
             view.update(cx, |this, cx| {
-                this.set_page(SettingsPage::Transcription, window, cx);
+                this.set_page(SettingsPage::SpeechModels, window, cx);
                 let list = parse_models_list(&listing);
                 this.state
                     .read(cx)
@@ -2785,7 +2784,7 @@ mod tests {
         vcx.update(|window, cx| {
             crate::ui::follow_reading_size(&state, cx);
             view.update(cx, |this, cx| {
-                this.set_page(SettingsPage::Transcription, window, cx);
+                this.set_page(SettingsPage::SpeechModels, window, cx);
                 let list = parse_models_list(&listing);
                 this.state
                     .read(cx)
@@ -2935,7 +2934,7 @@ mod tests {
         vcx.update(|window, cx| {
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
             assert!(!tree.all("settings-your-languages").is_empty());
-            let (pane_focus, _, page) = view.read(cx).page_focus_for_test();
+            let (pane_focus, page) = view.read(cx).page_focus_for_test();
             assert_eq!(page, Some(SettingsPage::General));
             assert!(
                 pane_focus.contains_focused(window, cx),

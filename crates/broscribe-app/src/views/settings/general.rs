@@ -482,8 +482,8 @@ impl SettingsView {
 #[cfg(test)]
 mod tests {
     use super::super::maintenance::Operation;
-    use super::super::render::{settings_landmark_in, settings_title};
-    use super::super::tests::{TestCli, settings_root_window_with};
+    use super::super::render::settings_landmark_in;
+    use super::super::tests::{TestCli, settings_host_window_with, settings_root_window_with};
     use super::*;
     use broscribe_core::maintenance::Mode;
     use broscribe_ipc::agent::{AgentPing, AgentReadiness};
@@ -597,10 +597,10 @@ mod tests {
         let stopped = Arc::new(AtomicBool::new(false));
         let mut initial = Config::default();
         initial.app.language = AppLanguage::Fixed(Locale::EnUs);
-        let (state, view, visual) =
-            settings_root_window_with(cx, dir.path(), initial, agent_ready_cli(stopped.clone()));
+        let (state, main, view, visual) =
+            settings_host_window_with(cx, dir.path(), initial, agent_ready_cli(stopped.clone()));
         let data_dir = state.read_with(visual, |state, _| state.paths().data_dir.clone());
-        visual.simulate_resize(gpui::size(px(1280.), px(1400.)));
+        visual.simulate_resize(gpui::size(px(1280.), px(2000.)));
         visual.update(|window, cx| {
             i18n::set_system_locales(vec!["pt-BR".into()], cx);
             crate::menu::install_app_menu(Some(&state), |_, _| {}, cx);
@@ -611,9 +611,14 @@ mod tests {
             });
         });
         visual.run_until_parked();
+        let host = main.read_with(visual, |m, _| m.host_for_test());
         assert_eq!(
             visual.window_title(),
-            Some(crate::ui::windows::title_in(Locale::EnUs, "General"))
+            Some(crate::ui::windows::title_for_in(
+                Locale::EnUs,
+                host,
+                "General"
+            ))
         );
 
         // Open the Stop Agent confirmation dialog, then switch to French via picker/config
@@ -686,13 +691,17 @@ mod tests {
         );
         assert_eq!(
             visual.window_title(),
-            Some(crate::ui::windows::title_in(Locale::FrFr, "Général"))
+            Some(crate::ui::windows::title_for_in(
+                Locale::FrFr,
+                host,
+                "Général"
+            ))
         );
         visual.update(|window, cx| {
             assert_eq!(i18n::locale(cx), Locale::FrFr);
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
             assert_eq!(
-                tree.nodes[tree.find("settings-pages")].name,
+                tree.nodes[tree.find("settings-sidebar-owner")].name,
                 "Sections des réglages"
             );
             assert_eq!(
@@ -725,7 +734,11 @@ mod tests {
         );
         assert_eq!(
             visual.window_title(),
-            Some(crate::ui::windows::title_in(Locale::PtBr, "Geral"))
+            Some(crate::ui::windows::title_for_in(
+                Locale::PtBr,
+                host,
+                "Geral"
+            ))
         );
         visual.update(|window, cx| {
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
@@ -826,8 +839,6 @@ mod tests {
     #[test]
     fn settings_landmark_differs_from_title_in_every_locale() {
         use crate::ui::a11y_name;
-        let (_, _, en_title) = a11y_name(&settings_title()).expect("settings title node");
-        assert_eq!(en_title, i18n::t_in(Locale::EnUs, Key::SettingsTitle));
         for locale in Locale::ALL {
             let (landmark_id, landmark_role, landmark) =
                 a11y_name(&settings_landmark_in(locale)).expect("landmark node");
@@ -852,9 +863,9 @@ mod tests {
         let stopped = Arc::new(AtomicBool::new(false));
         let mut initial = Config::default();
         initial.appearance.reading_size = ReadingSize::Largest;
-        let (state, view, visual) =
-            settings_root_window_with(cx, dir.path(), initial, agent_ready_cli(stopped));
-        visual.simulate_resize(gpui::size(px(1440.), px(900.)));
+        let (state, main, view, visual) =
+            settings_host_window_with(cx, dir.path(), initial, agent_ready_cli(stopped));
+        visual.simulate_resize(gpui::size(px(2200.), px(1100.)));
         visual.update(|window, cx| {
             crate::ui::follow_reading_size(&state, cx);
             view.update(cx, |view, cx| {
@@ -862,7 +873,7 @@ mod tests {
             });
         });
 
-        const PAGE_SELECTORS: [&str; 12] = [
+        const PAGE_SELECTORS: [&str; 14] = [
             "settings-page-0",
             "settings-page-1",
             "settings-page-2",
@@ -875,6 +886,8 @@ mod tests {
             "settings-page-9",
             "settings-page-10",
             "settings-page-11",
+            "settings-page-12",
+            "settings-page-13",
         ];
 
         for locale in Locale::ALL {
@@ -901,7 +914,7 @@ mod tests {
             });
             let content = visual.debug_bounds("settings-page-content").unwrap();
             let reading_size = visual.debug_bounds("settings-reading-size").unwrap();
-            let sidebar = visual.debug_bounds("settings-pages").unwrap();
+            let sidebar = visual.debug_bounds("settings-sidebar-pages").unwrap();
             assert!(
                 reading_size.left() >= content.left() && reading_size.right() <= content.right(),
                 "{locale:?}: reading size {reading_size:?} exceeds {content:?}"
@@ -929,8 +942,9 @@ mod tests {
             );
             for (index, selector) in PAGE_SELECTORS.into_iter().enumerate() {
                 if index >= 9 {
+                    let page = SettingsPage::ALL[index];
                     visual.update(|window, cx| {
-                        view.update(cx, |view, _| view.page_list_scroll.scroll_to_item(index));
+                        main.update(cx, |main, _| main.scroll_settings_sidebar_to(page));
                         window.draw(cx).clear(cx);
                     });
                 }
@@ -945,7 +959,9 @@ mod tests {
                 );
             }
             visual.update(|window, cx| {
-                view.update(cx, |view, _| view.page_list_scroll.scroll_to_item(0));
+                main.update(cx, |main, _| {
+                    main.scroll_settings_sidebar_to(SettingsPage::General)
+                });
                 window.draw(cx).clear(cx);
             });
         }

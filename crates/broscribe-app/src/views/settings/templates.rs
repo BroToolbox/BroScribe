@@ -449,6 +449,14 @@ impl TemplatesSettings {
         });
     }
 
+    pub(super) fn has_discard_prompt(&self) -> bool {
+        self.discard_prompt
+    }
+
+    pub(super) fn has_editor_modal(&self) -> bool {
+        self.editor_modal.is_some()
+    }
+
     pub(super) fn close_editor(
         &mut self,
         window: &mut Window,
@@ -471,7 +479,7 @@ impl TemplatesSettings {
         cx: &mut Context<Self>,
         on_resolved: Option<super::SettingsExit>,
     ) -> bool {
-        if self.discard_prompt {
+        if self.discard_prompt || self.busy {
             return false;
         }
         let Some(editor) = &self.editor else {
@@ -517,7 +525,10 @@ impl TemplatesSettings {
                 Some(spec)
             },
             move |_, cx| {
-                let _ = cancel.update(cx, |this, _| this.discard_prompt = false);
+                let _ = cancel.update(cx, |this, cx| {
+                    this.discard_prompt = false;
+                    super::clear_pending_transitions(cx);
+                });
                 true
             },
             move |_, cx| {
@@ -539,6 +550,10 @@ impl TemplatesSettings {
             },
         );
         false
+    }
+
+    pub(super) fn is_saving(&self) -> bool {
+        self.busy
     }
 
     pub(super) fn has_unsaved_edits(&self, cx: &gpui::App) -> bool {

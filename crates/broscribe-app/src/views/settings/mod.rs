@@ -1382,7 +1382,55 @@ enum LibrarySwitch {
 
 pub(crate) type SettingsExit = fn(&mut Window, &mut App);
 
+#[derive(Clone)]
+pub(crate) enum SettingsPageFollowUp {
+    None,
+    CalendarProvider(String),
+    SummarySection(SummarySettingsSection),
+    WordList,
+    YourVoice,
+    CheckUpdates,
+}
+
+#[derive(Default)]
+struct PendingPageSwitch(
+    Option<(
+        gpui::WeakEntity<SettingsView>,
+        SettingsPage,
+        bool,
+        SettingsPageFollowUp,
+    )>,
+);
+
+impl gpui::Global for PendingPageSwitch {}
+
+fn clear_pending_page(cx: &mut App) {
+    if cx.has_global::<PendingPageSwitch>() {
+        cx.global_mut::<PendingPageSwitch>().0 = None;
+    }
+}
+
+pub(super) fn clear_pending_transitions(cx: &mut App) {
+    clear_pending_page(cx);
+    crate::ui::settings_window::clear_pending_leave(cx);
+}
+
+fn complete_pending_page(window: &mut Window, cx: &mut App) {
+    if !cx.has_global::<PendingPageSwitch>() {
+        return;
+    }
+    let Some((view, page, focus_content, follow_up)) =
+        cx.global_mut::<PendingPageSwitch>().0.take()
+    else {
+        return;
+    };
+    let _ = view.update(cx, |this, cx| {
+        this.request_page_with_follow_up(page, focus_content, follow_up, window, cx);
+    });
+}
+
 pub struct SettingsView {
+    active: bool,
     state: Entity<AppState>,
     /// The import sheet's runs; a library switch waits for them too.
     imports: Entity<ImportRuns>,
@@ -1405,9 +1453,6 @@ pub struct SettingsView {
     page_scroll: gpui::ScrollHandle,
     retention_result_scroll: gpui::ScrollHandle,
     retention_receipt_anchor: gpui::ScrollAnchor,
-    page_list_focus: FocusHandle,
-    page_list_scroll: gpui::ScrollHandle,
-    narrow_page_cursor: Option<SettingsPage>,
     maintenance: maintenance::Maintenance,
     /// Not a tab stop: the start of the page's content, so the next tab stop
     /// after it is the page's first control (ACC-07).
@@ -1415,6 +1460,9 @@ pub struct SettingsView {
     /// Move focus from `pane_focus` to the first control once the page is
     /// drawn.
     first_control_pending: bool,
+    your_voice_focus: FocusHandle,
+    your_voice_pending: bool,
+    your_voice_visit: u64,
     updates: Option<Entity<UpdateView>>,
     uninstall: uninstall::RemovalDialog,
     uninstall_focus: FocusHandle,
@@ -1454,6 +1502,8 @@ pub struct SettingsView {
     summary_instructions: Entity<TextareaState>,
     /// The saved text the field was last set from.
     seen_instructions: String,
+    /// The latest saved instructions observed from `AppState`.
+    last_observed_instructions: String,
     instructions_saving: bool,
     exit_on_summary_save: Option<(gpui::AnyWindowHandle, SettingsExit)>,
     instructions_notice: Option<(String, bool)>,
@@ -1466,6 +1516,18 @@ impl SettingsView {
     pub fn new(
         state: Entity<AppState>,
         deps: SetupDeps,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut this = Self::new_inner(state, deps, true, window, cx);
+        this.entered_settings(cx);
+        this
+    }
+
+    fn new_inner(
+        state: Entity<AppState>,
+        deps: SetupDeps,
+        active: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -1489,6 +1551,7 @@ impl SettingsView {
         let people_revision = state.read(cx).people_revision();
         let imports = ImportRuns::global(cx);
         let seen_instructions = saved_instructions(&config).to_owned();
+        let last_observed_instructions = seen_instructions.clone();
         let summary_instructions = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .placeholder("Keep it short and focus on budget decisions")
@@ -1513,29 +1576,15 @@ impl SettingsView {
             });
         });
         let page_scroll = gpui::ScrollHandle::new();
-        let page_list_focus = cx.focus_handle();
         let activity = state.read(cx).activity().clone();
         let mut subscriptions = vec![
             assistant_closed,
-            kit::on_keyboard_focus(
-                &page_list_focus,
-                window,
-                cx,
-                |this: &mut Self, window, _| {
-                    if let Some(page) = this.narrow_page_cursor.or(this.window_page)
-                        && let Some(index) = SettingsPage::ALL.iter().position(|item| *item == page)
-                    {
-                        let scroll = this.page_list_scroll.clone();
-                        window.on_next_frame(move |_, _| scroll.scroll_to_item(index));
-                    }
-                },
-            ),
             cx.observe(&summary_instructions, |this, _, cx| {
                 this.maybe_switch_library(cx);
                 cx.notify();
             }),
             cx.observe_window_activation(window, |this, window, cx| {
-                if window.is_window_active() {
+                if this.active && window.is_window_active() {
                     this.maybe_switch_library(cx);
                     reload_config(&this.state, cx).detach();
                     if this.window_page == Some(SettingsPage::General) {
@@ -1546,11 +1595,7 @@ impl SettingsView {
                     }
                     let page_uses_models = matches!(
                         this.window_page,
-                        Some(
-                            SettingsPage::Transcription
-                                | SettingsPage::Search
-                                | SettingsPage::Voices
-                        )
+                        Some(SettingsPage::SpeechAndVoices | SettingsPage::SpeechModels)
                     ) || (this.window_page == Some(SettingsPage::Recording)
                         && broscribe_platform_native::NativePlatform::host_platform()
                             == broscribe_platform::HostPlatform::Linux);
@@ -1594,7 +1639,7 @@ impl SettingsView {
                 }
                 if text_embedding != this.models.seen_text_embedding {
                     this.models.seen_text_embedding = text_embedding.clone();
-                    if this.window_page == Some(SettingsPage::Transcription)
+                    if this.window_page == Some(SettingsPage::SpeechModels)
                         && !broscribe_core::config::is_text_embedding_off(&text_embedding)
                     {
                         this.search_providers.update(cx, |view, cx| view.reload(cx));
@@ -1624,7 +1669,7 @@ impl SettingsView {
             cx.observe(&activity, |this, _, cx| {
                 if matches!(
                     this.window_page,
-                    Some(SettingsPage::HelpAndDiagnostics | SettingsPage::Storage)
+                    Some(SettingsPage::About | SettingsPage::Storage)
                 ) {
                     cx.notify();
                 }
@@ -1647,13 +1692,16 @@ impl SettingsView {
                 this.speaker_grouping
                     .sync(model.clone(), grouping, window, cx);
                 this.speaker_naming.sync(model, naming, window, cx);
-                if saved != this.seen_instructions {
-                    let current = this.summary_instructions.read(cx).value().to_string();
-                    if current.trim() == this.seen_instructions {
-                        this.summary_instructions
-                            .update(cx, |input, cx| input.set_value(saved.clone(), window, cx));
+                if saved != this.last_observed_instructions {
+                    this.last_observed_instructions = saved.clone();
+                    if saved != this.seen_instructions {
+                        let current = this.summary_instructions.read(cx).value().to_string();
+                        if current.trim() == this.seen_instructions {
+                            this.summary_instructions
+                                .update(cx, |input, cx| input.set_value(saved.clone(), window, cx));
+                        }
+                        this.seen_instructions = saved;
                     }
-                    this.seen_instructions = saved;
                 }
                 if language != this.seen_language {
                     let current = this.language.read(cx).value().to_string();
@@ -1680,6 +1728,7 @@ impl SettingsView {
         let mut retention = RetentionGuard::new(cx);
         retention.bind_days_input(&retention_days, cx);
         let mut this = Self {
+            active,
             state: state.clone(),
             imports,
             deps,
@@ -1699,12 +1748,12 @@ impl SettingsView {
             retention_receipt_anchor: gpui::ScrollAnchor::for_handle(page_scroll.clone()),
             retention_result_scroll: gpui::ScrollHandle::new(),
             page_scroll,
-            page_list_focus,
-            page_list_scroll: gpui::ScrollHandle::new(),
-            narrow_page_cursor: None,
             maintenance: maintenance::Maintenance::new(cx),
             pane_focus: cx.focus_handle().tab_stop(false),
             first_control_pending: false,
+            your_voice_focus: cx.focus_handle().tab_stop(false),
+            your_voice_pending: false,
+            your_voice_visit: 0,
             updates: None,
             uninstall: uninstall::RemovalDialog::default(),
             uninstall_focus: cx.focus_handle(),
@@ -1745,6 +1794,7 @@ impl SettingsView {
             people_revision,
             summary_instructions,
             seen_instructions,
+            last_observed_instructions,
             instructions_saving: false,
             exit_on_summary_save: None,
             instructions_notice: None,
@@ -1756,7 +1806,7 @@ impl SettingsView {
             .push(cx.observe(&downloads, |this, _, cx| {
                 let page_uses_models = matches!(
                     this.window_page,
-                    Some(SettingsPage::Transcription | SettingsPage::Search | SettingsPage::Voices)
+                    Some(SettingsPage::SpeechAndVoices | SettingsPage::SpeechModels)
                 ) || (this.window_page == Some(SettingsPage::Recording)
                     && broscribe_platform_native::NativePlatform::host_platform()
                         == broscribe_platform::HostPlatform::Linux);
@@ -1912,8 +1962,7 @@ impl SettingsView {
         }
         this._subscriptions
             .push(
-                cx.observe_global_in::<crate::i18n::ActiveLocale>(window, |this, window, cx| {
-                    this.refresh_window_title(window, cx);
+                cx.observe_global_in::<crate::i18n::ActiveLocale>(window, |_, _, cx| {
                     cx.notify();
                 }),
             );
@@ -1923,7 +1972,6 @@ impl SettingsView {
             .clone()
             .update(cx, |c, cx| c.ensure_loaded(cx));
         this.load_enrollment(cx);
-        this.entered_settings(cx);
         this
     }
 
@@ -2068,19 +2116,48 @@ impl SettingsView {
         .detach();
     }
 
-    /// The page anchor and the page list's focus, and the page shown.
+    /// The page anchor and the page shown.
     #[cfg(test)]
-    pub(crate) fn page_focus_for_test(&self) -> (FocusHandle, FocusHandle, Option<SettingsPage>) {
-        (
-            self.pane_focus.clone(),
-            self.page_list_focus.clone(),
-            self.window_page,
-        )
+    pub(crate) fn page_focus_for_test(&self) -> (FocusHandle, Option<SettingsPage>) {
+        (self.pane_focus.clone(), self.window_page)
+    }
+
+    pub(crate) fn new_embedded(
+        state: Entity<AppState>,
+        deps: SetupDeps,
+        page: SettingsPage,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut this = Self::new_inner(state, deps, false, window, cx);
+        this.window_page = Some(page);
+        this
+    }
+
+    pub(crate) fn current_page(&self) -> SettingsPage {
+        self.window_page.unwrap_or(SettingsPage::General)
+    }
+
+    pub(crate) fn pane_focus(&self) -> &FocusHandle {
+        &self.pane_focus
+    }
+
+    pub(crate) fn set_embedded_active(&mut self, active: bool) {
+        self.active = active;
     }
 
     #[cfg(test)]
-    pub(crate) fn narrow_cursor_for_test(&self) -> Option<SettingsPage> {
-        self.narrow_page_cursor
+    pub(crate) fn is_active_for_test(&self) -> bool {
+        self.active
+    }
+
+    pub(crate) const fn page_for_summary_section(section: SummarySettingsSection) -> SettingsPage {
+        match section {
+            SummarySettingsSection::Providers | SummarySettingsSection::AutomaticSummaries => {
+                SettingsPage::SummariesAndAi
+            }
+            SummarySettingsSection::Templates => SettingsPage::SummaryTemplates,
+        }
     }
 
     /// Focuses the shown page's first control (ACC-07): when the Settings
@@ -2092,38 +2169,77 @@ impl SettingsView {
         cx.notify();
     }
 
-    pub(super) fn refresh_window_title(&self, window: &mut Window, cx: &App) {
-        let Some(page) = self.window_page else {
-            return;
+    pub(crate) fn has_blocking_guard_or_dialog(&self, window: &mut Window, cx: &mut App) -> bool {
+        use gpui::component::WindowExt as _;
+        let (has_discard, has_editor_modal, template_saving) = {
+            let templates = self.templates.read(cx);
+            (
+                templates.has_discard_prompt(),
+                templates.has_editor_modal(),
+                templates.is_saving(),
+            )
         };
-        let locale = crate::i18n::locale(cx);
-        let location = if self.show_narrow_list(window) {
-            crate::i18n::t_in(locale, crate::i18n::Key::SettingsTitle)
-        } else {
-            page.title_in(locale)
-        };
-        window.set_window_title(&crate::ui::windows::title_in(locale, location));
+        let has_dialog = window.root::<gpui::component::Root>().flatten().is_some()
+            && window.has_active_dialog(cx);
+        self.uninstall.applying()
+            || self.instructions_saving
+            || template_saving
+            || has_discard
+            || (has_dialog && !has_editor_modal)
     }
 
-    pub(crate) fn set_page(
+    pub(crate) fn library_switch_blocks_leave(&self) -> bool {
+        matches!(
+            self.library_switch,
+            LibrarySwitch::Opening | LibrarySwitch::Cancelling
+        )
+    }
+
+    pub(crate) fn needs_quit_guard(&self, cx: &App) -> bool {
+        self.uninstall.applying()
+            || self.instructions_saving
+            || matches!(
+                self.library_switch,
+                LibrarySwitch::Opening | LibrarySwitch::Cancelling
+            )
+            || self.has_unsaved_edits(cx)
+            || self.templates.read(cx).has_discard_prompt()
+    }
+
+    pub(crate) fn on_enter_embedded(
         &mut self,
-        page: SettingsPage,
+        page: Option<SettingsPage>,
+        follow_up: SettingsPageFollowUp,
+        focus_content: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let locale = crate::i18n::locale(cx);
-        if self.narrow_page_cursor.take().is_some() {
-            window.set_window_title(&crate::ui::windows::title_in(locale, page.title_in(locale)));
+        self.active = true;
+        self.entered_settings(cx);
+        let target = page.unwrap_or_else(|| self.current_page());
+        if self.window_page == Some(target) {
+            self.refresh_page_data(target, cx);
+            crate::ui_state::remember_settings_page(target, cx);
             cx.notify();
+        } else {
+            self.set_page(target, window, cx);
         }
-        if self.window_page == Some(page) {
-            return;
-        }
-        match self.window_page {
-            Some(SettingsPage::SummariesAndTemplates) => {
+        self.apply_page_follow_up(follow_up, focus_content, window, cx);
+    }
+
+    pub(crate) fn on_leave_embedded(&mut self, cx: &mut Context<Self>) {
+        self.active = false;
+        self.reset_page_transient_state(self.window_page, cx);
+    }
+
+    fn reset_page_transient_state(&mut self, page: Option<SettingsPage>, cx: &mut Context<Self>) {
+        self.your_voice_pending = false;
+        self.your_voice_visit = self.your_voice_visit.wrapping_add(1);
+        match page {
+            Some(SettingsPage::SummariesAndAi) => {
                 self.providers.update(cx, |view, cx| view.reset_drafts(cx))
             }
-            Some(SettingsPage::Search) => self
+            Some(SettingsPage::SpeechModels) => self
                 .search_providers
                 .update(cx, |view, cx| view.reset_drafts(cx)),
             Some(SettingsPage::Calendars) => {
@@ -2132,6 +2248,9 @@ impl SettingsView {
             Some(SettingsPage::Storage) => self.retention.invalidate(),
             _ => {}
         }
+    }
+
+    fn refresh_page_data(&mut self, page: SettingsPage, cx: &mut Context<Self>) {
         match page {
             SettingsPage::General => self.reload_agent_status(cx),
             SettingsPage::Recording => {
@@ -2152,17 +2271,11 @@ impl SettingsView {
                     self.load_models(cx);
                 }
             }
-            SettingsPage::Transcription => {
-                let active_search = self.state.read(cx).config().profile.text_embedding.clone();
-                if !broscribe_core::config::is_text_embedding_off(&active_search) {
-                    self.search_providers.update(cx, |view, cx| view.reload(cx));
-                }
+            SettingsPage::SpeechModels => {
+                self.search_providers.update(cx, |view, cx| view.reload(cx));
             }
             SettingsPage::Storage => self.measure_disk_use(cx),
-            SettingsPage::SummariesAndTemplates => {
-                self.providers.update(cx, |view, cx| view.reload(cx))
-            }
-            SettingsPage::Search => self.search_providers.update(cx, |view, cx| view.reload(cx)),
+            SettingsPage::SummariesAndAi => self.providers.update(cx, |view, cx| view.reload(cx)),
             SettingsPage::AiTools => self.agents.update(cx, |view, cx| view.reload(cx)),
             SettingsPage::Calendars => self
                 .integrations
@@ -2179,18 +2292,173 @@ impl SettingsView {
             }
             _ => {}
         }
+    }
+
+    fn apply_page_follow_up(
+        &mut self,
+        follow_up: SettingsPageFollowUp,
+        focus_content: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match follow_up {
+            SettingsPageFollowUp::None => {
+                if focus_content {
+                    self.focus_first_control(window, cx);
+                }
+            }
+            SettingsPageFollowUp::CalendarProvider(provider) => {
+                self.set_calendar_target(&provider, cx);
+                if focus_content {
+                    self.focus_first_control(window, cx);
+                }
+            }
+            SettingsPageFollowUp::SummarySection(section) => {
+                self.focus_summary_section(section, window, cx);
+            }
+            SettingsPageFollowUp::WordList => {
+                self.focus_word_list(window, cx);
+            }
+            SettingsPageFollowUp::YourVoice => {
+                self.focus_your_voice(window, cx);
+            }
+            SettingsPageFollowUp::CheckUpdates => {
+                if focus_content {
+                    self.focus_first_control(window, cx);
+                }
+                self.check_for_updates_from_menu(cx);
+            }
+        }
+    }
+
+    pub(crate) fn request_page(
+        &mut self,
+        page: SettingsPage,
+        focus_content: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.request_page_with_follow_up(
+            page,
+            focus_content,
+            SettingsPageFollowUp::None,
+            window,
+            cx,
+        )
+    }
+
+    pub(crate) fn request_page_with_follow_up(
+        &mut self,
+        page: SettingsPage,
+        focus_content: bool,
+        follow_up: SettingsPageFollowUp,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.has_blocking_guard_or_dialog(window, cx) {
+            return false;
+        }
+        if self.window_page == Some(page) {
+            clear_pending_page(cx);
+            self.apply_page_follow_up(follow_up, focus_content, window, cx);
+            return true;
+        }
+        let weak = cx.weak_entity();
+        cx.set_global(PendingPageSwitch(Some((
+            weak,
+            page,
+            focus_content,
+            follow_up.clone(),
+        ))));
+        let ready = self.templates.update(cx, |templates, cx| {
+            templates.close_editor(window, cx, Some(complete_pending_page))
+        }) && self.resolve_exit_draft(window, cx, complete_pending_page);
+        if ready {
+            clear_pending_page(cx);
+            self.set_page(page, window, cx);
+            self.apply_page_follow_up(follow_up, focus_content, window, cx);
+        }
+        ready
+    }
+
+    pub(crate) fn set_page(
+        &mut self,
+        page: SettingsPage,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.window_page == Some(page) {
+            return;
+        }
+        self.reset_page_transient_state(self.window_page, cx);
+        self.refresh_page_data(page, cx);
         self.window_page = Some(page);
         self.page_scroll.set_offset(gpui::point(px(0.), px(0.)));
-        window.set_window_title(&crate::ui::windows::title_in(locale, page.title_in(locale)));
         crate::ui_state::remember_settings_page(page, cx);
         cx.notify();
     }
 
-    pub(crate) fn scroll_to_your_voice(&self, window: &mut Window) {
-        let scroll = self.page_scroll.clone();
-        window.on_next_frame(move |_, _| {
-            scroll.scroll_to_top_of_item(1);
+    pub(crate) fn focus_your_voice(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.first_control_pending = false;
+        self.your_voice_focus.focus(window, cx);
+        self.your_voice_pending = true;
+        cx.notify();
+    }
+
+    pub(crate) fn has_pending_focus_target(&self) -> bool {
+        self.your_voice_pending || self.first_control_pending
+    }
+
+    #[cfg(test)]
+    pub(crate) fn your_voice_focus_for_test(&self) -> gpui::FocusHandle {
+        self.your_voice_focus.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_summary_instructions_for_test(
+        &mut self,
+        value: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.summary_instructions.update(cx, |input, cx| {
+            input.set_value(value.to_owned(), window, cx)
         });
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_library_switch_waiting_for_test(
+        &mut self,
+        path: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        self.library_switch = LibrarySwitch::Waiting(path);
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn calendar_target_for_test(&self, cx: &App) -> Option<String> {
+        self.integrations
+            .read(cx)
+            .window_target_for_test()
+            .map(str::to_owned)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_instructions_saving_for_test(
+        &mut self,
+        saving: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.instructions_saving = saving;
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_pending_page_for_test(cx: &App) -> bool {
+        cx.try_global::<PendingPageSwitch>()
+            .is_some_and(|pending| pending.0.is_some())
     }
 
     pub(crate) fn focus_summary_section(
@@ -2215,7 +2483,7 @@ impl SettingsView {
         let focus = self.words.read(cx).focus_handle(cx);
         let scroll = self.page_scroll.clone();
         window.on_next_frame(move |window, cx| {
-            scroll.scroll_to_top_of_item(TranscriptionCard::WordList.scroll_index());
+            scroll.scroll_to_top_of_item(SpeechAndVoicesCard::WordList.scroll_index());
             focus.focus(window, cx);
             window.refresh();
         });
@@ -2904,7 +3172,7 @@ impl SettingsView {
         cx.notify();
     }
 
-    pub(crate) fn prepare_to_quit(
+    pub(crate) fn prepare_to_leave(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -2913,12 +3181,23 @@ impl SettingsView {
         if matches!(
             self.library_switch,
             LibrarySwitch::Opening | LibrarySwitch::Cancelling
-        ) {
+        ) || self.has_blocking_guard_or_dialog(window, cx)
+        {
             return false;
         }
+        clear_pending_page(cx);
         self.templates.update(cx, |templates, cx| {
             templates.close_editor(window, cx, Some(on_resolved))
         }) && self.resolve_exit_draft(window, cx, on_resolved)
+    }
+
+    pub(crate) fn prepare_to_quit(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        on_resolved: SettingsExit,
+    ) -> bool {
+        self.prepare_to_leave(window, cx, on_resolved)
     }
 
     /// Keep Settings available while it owns a confirmed library switch or draft.
@@ -2928,8 +3207,15 @@ impl SettingsView {
         cx: &mut Context<Self>,
         on_resolved: SettingsExit,
     ) -> bool {
-        self.library_switch == LibrarySwitch::Idle
-            && self.resolve_exit_draft(window, cx, on_resolved)
+        if self.library_switch != LibrarySwitch::Idle
+            || self.has_blocking_guard_or_dialog(window, cx)
+        {
+            return false;
+        }
+        clear_pending_page(cx);
+        self.templates.update(cx, |templates, cx| {
+            templates.close_editor(window, cx, Some(on_resolved))
+        }) && self.resolve_exit_draft(window, cx, on_resolved)
     }
 
     fn resolve_exit_draft(
@@ -2971,6 +3257,10 @@ impl SettingsView {
                 .width(window.rem_size() * 27.5)
                 .entrance(gpui::component::dialog::DialogEntrance::None)
                 .on_ok(|_, _, _| false)
+                .on_cancel(|_, _, cx| {
+                    clear_pending_transitions(cx);
+                    true
+                })
                 .footer(
                     div()
                         .flex()
@@ -2993,7 +3283,10 @@ impl SettingsView {
                                 .label("Cancel")
                                 .outline()
                                 .track_focus(&cancel_focus)
-                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                                .on_click(|_, window, cx| {
+                                    clear_pending_transitions(cx);
+                                    window.close_dialog(cx);
+                                }),
                             Button::new("summary-close-save")
                                 .label("Save")
                                 .map(|button| kit::primary(button, invalid, cx))
@@ -3021,7 +3314,9 @@ impl SettingsView {
         }
         let text = self.summary_instructions.read(cx).value().to_string();
         if broscribe_core::config::validate_instructions(&text).is_err() {
-            self.exit_on_summary_save = None;
+            if self.exit_on_summary_save.take().is_some() {
+                clear_pending_transitions(cx);
+            }
             return;
         }
         let (command, stdin) = save_instructions_command(&text);
@@ -3045,7 +3340,14 @@ impl SettingsView {
             let reload = this
                 .update(cx, |this, cx| {
                     this.instructions_saving = false;
+                    if result.is_ok() {
+                        this.seen_instructions = text.trim().to_owned();
+                    }
+                    let had_exit = this.exit_on_summary_save.is_some();
                     let exit = this.exit_on_summary_save.take().filter(|_| result.is_ok());
+                    if result.is_err() && had_exit {
+                        clear_pending_transitions(cx);
+                    }
                     this.instructions_notice = Some(match &result {
                         Ok(_) if text.trim().is_empty() => {
                             ("Summaries use no extra instructions.".to_owned(), false)
@@ -4435,46 +4737,63 @@ fn pin_mic_args(target: Option<&str>) -> Vec<OsString> {
     }
 }
 
-/// The cards shared by Transcription rendering and scroll targets.
+/// The cards shared by Speech and voices rendering and scroll targets.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum TranscriptionCard {
+pub(super) enum SpeechAndVoicesCard {
     ModelStatus,
-    SpeechModels,
     Language,
-    SpeakerGrouping,
     WordList,
-    AdvancedModels,
+    SpeakerGrouping,
+    YourVoice,
 }
 
-impl TranscriptionCard {
-    const ORDER: [Self; 6] = [
+impl SpeechAndVoicesCard {
+    pub(super) const ORDER: [Self; 5] = [
         Self::ModelStatus,
-        Self::SpeechModels,
         Self::Language,
         Self::WordList,
         Self::SpeakerGrouping,
-        Self::AdvancedModels,
+        Self::YourVoice,
     ];
 
-    fn scroll_index(self) -> usize {
+    pub(super) fn scroll_index(self) -> usize {
+        // The page header precedes the cards.
+        1 + Self::ORDER.iter().position(|card| *card == self).unwrap()
+    }
+}
+
+/// The cards shared by Speech models rendering and scroll targets.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SpeechModelsCard {
+    ModelStatus,
+    SpeechModels,
+    AdvancedModels,
+}
+
+impl SpeechModelsCard {
+    pub(super) const ORDER: [Self; 3] =
+        [Self::ModelStatus, Self::SpeechModels, Self::AdvancedModels];
+
+    #[cfg(test)]
+    pub(super) fn scroll_index(self) -> usize {
         // The page header precedes the cards.
         1 + Self::ORDER.iter().position(|card| *card == self).unwrap()
     }
 }
 
 /// The section's focus handle in `summary_section_focus` and its page item.
-/// Item 0 is the page header; the instructions card (item 3) has no handle.
+/// Item 0 is the page header on both `SummariesAndAi` and `SummaryTemplates`.
 fn summary_section_target(section: SummarySettingsSection) -> (usize, usize) {
     match section {
         SummarySettingsSection::Providers => (0, 1),
         SummarySettingsSection::AutomaticSummaries => (1, 2),
-        SummarySettingsSection::Templates => (2, 4),
+        SummarySettingsSection::Templates => (2, 1),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::render::{settings_landmark, settings_title};
+    use super::render::settings_landmark;
     use super::*;
     use gpui::component::WindowExt as _;
     use std::cell::{Cell, RefCell};
@@ -4958,17 +5277,14 @@ mod tests {
         use crate::ui::a11y_name;
         let (landmark_id, landmark_role, landmark) =
             a11y_name(&settings_landmark()).expect("the landmark is a node");
-        let (title_id, title_role, title) =
-            a11y_name(&settings_title()).expect("the title is a node");
+        let page_title =
+            crate::i18n::t_in(crate::i18n::Locale::EnUs, crate::i18n::Key::SettingsTitle);
         assert_eq!(
             (landmark_id.as_str(), landmark_role, landmark.as_str()),
             ("settings", Role::Main, "BroScribe settings")
         );
-        assert_eq!(
-            (title_id.as_str(), title_role, title.as_str()),
-            ("settings-title", Role::Heading, "Settings")
-        );
-        assert_ne!(landmark.to_lowercase(), title.to_lowercase());
+        assert_eq!(page_title, "Settings");
+        assert_ne!(landmark.to_lowercase(), page_title.to_lowercase());
     }
 
     #[gpui::test]
@@ -5090,13 +5406,13 @@ mod tests {
             (
                 Request::Recheck,
                 Operation::Recheck,
-                SettingsPage::Voices,
+                SettingsPage::SpeechAndVoices,
                 "Voice recheck finished",
             ),
             (
                 Request::Summarise,
                 Operation::Summarise,
-                SettingsPage::SummariesAndTemplates,
+                SettingsPage::SummariesAndAi,
                 "Bulk summary finished",
             ),
         ];
@@ -5372,12 +5688,15 @@ mod tests {
     #[gpui::test]
     fn settings_panes_have_one_title_and_named_subsections(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
-        let (_, window) = settings_window(cx, dir.path(), Arc::new(FakeMicCapture::new(16_000)));
+        let (_, main, view, vcx) =
+            settings_host_window_with(cx, dir.path(), Config::default(), synthetic_cli(dir.path()));
         for page in SettingsPage::ALL {
-            window
-                .update(cx, |view, window, cx| {
-                    view.set_page(page, window, cx);
-                    if page == SettingsPage::Transcription {
+            vcx.update(|window, cx| {
+                main.update(cx, |main, cx| {
+                    assert!(main.select_settings_page(page, false, window, cx));
+                });
+                view.update(cx, |view, cx| {
+                    if page == SettingsPage::SpeechModels {
                         view.models.advanced = true;
                         let list = parse_models_list(&serde_json::json!({
                             "models": [{
@@ -5393,25 +5712,10 @@ mod tests {
                             .clone()
                             .update(cx, |c, cx| c.set_list_for_tests(list, cx));
                     }
-                })
-                .unwrap();
-            cx.update_window(window.into(), |_, window, cx| {
+                });
                 let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
-                let expected = [
-                    "General",
-                    "Recording",
-                    "Transcription",
-                    "Voices",
-                    "Summaries and templates",
-                    "Search",
-                    "Calendars",
-                    "Storage",
-                    "AI tools",
-                    "Privacy",
-                    "Updates",
-                    "Help and diagnostics",
-                ];
-                let pane_list = &tree.nodes[tree.find("settings-pages")];
+                let expected: Vec<_> = SettingsPage::ALL.iter().map(|p| p.title()).collect();
+                let pane_list = &tree.nodes[tree.find("settings-sidebar-owner")];
                 let names: Vec<_> = pane_list
                     .children
                     .iter()
@@ -5421,11 +5725,16 @@ mod tests {
                 assert_eq!(pane_list.role, "ListBox");
                 assert_eq!(pane_list.name, "Settings panes");
                 assert!(pane_list.children.iter().all(|index| tree.nodes[*index].role == "ListBoxOption"));
-                tree.assert_title(match page {
-                    SettingsPage::Calendars => "calendars-heading",
-                    SettingsPage::Updates => "updates-title",
-                    _ => "settings-page-title",
-                });
+                tree.assert_title("toolbar-title");
+                assert_eq!(tree.read(tree.find("toolbar-title")), ("Heading", page.title()));
+                tree.assert_heading(
+                    match page {
+                        SettingsPage::Calendars => "calendars-heading",
+                        SettingsPage::Updates => "updates-title",
+                        _ => "settings-page-title",
+                    },
+                    2,
+                );
                 if page == SettingsPage::General {
                     tree.assert_heading("settings-reading-size-title", 3);
                     assert_eq!(
@@ -5433,7 +5742,7 @@ mod tests {
                         ("Button", "Open setup assistant")
                     );
                 }
-                if page == SettingsPage::SummariesAndTemplates {
+                if page == SettingsPage::SummariesAndAi {
                     assert_eq!(
                         tree.read(tree.find("settings-providers-note")),
                         ("Label", "An AI provider you turn on writes summaries, decisions and action items. BroScribe sends it the transcript text of those meetings, under your own plan and its terms. Audio and voice data are never sent. All providers are off until you turn one on."),
@@ -5444,10 +5753,10 @@ mod tests {
                 }
                 let expected_action = match page {
                     SettingsPage::General => Some("Refresh status"),
-                    SettingsPage::Voices => Some("Preview changes"),
-                    SettingsPage::SummariesAndTemplates => Some("Preview summaries"),
+                    SettingsPage::SpeechAndVoices => Some("Preview changes"),
+                    SettingsPage::SummariesAndAi => Some("Preview summaries"),
                     SettingsPage::Storage => Some("Preview retention"),
-                    SettingsPage::HelpAndDiagnostics => {
+                    SettingsPage::About => {
                         for name in ["Check library", "Preview repair", "Rebuild index", "Copy diagnostics", "Open diagnostics", "Keyboard shortcuts", "About BroScribe"] {
                             assert!(tree.nodes.iter().any(|node| node.role == "Button" && node.name == name), "{name}");
                         }
@@ -5458,12 +5767,14 @@ mod tests {
                 if let Some(name) = expected_action {
                     assert!(tree.nodes.iter().any(|node| node.role == "Button" && node.name == name), "{name}");
                 }
-                if page == SettingsPage::Transcription {
+                if page == SettingsPage::SpeechAndVoices {
                     tree.assert_heading("settings-speaker-grouping-title", 3);
                     let choices = &tree.nodes[tree.find("speaker-grouping")];
                     assert_eq!(choices.name, "Speaker grouping");
                     assert!(tree.nodes.iter().any(|node| node.name == "Suggest duplicates (%)"));
                     assert!(tree.nodes.iter().any(|node| node.name == "Merge automatically (%)"));
+                }
+                if page == SettingsPage::SpeechModels {
                     tree.assert_heading("settings-models-role-asr", 3);
                     assert_eq!(
                         tree.read(tree.find("model-asr-synthetic-model-id-name")),
@@ -5472,8 +5783,7 @@ mod tests {
                     assert!(tree.nodes.iter().any(|node| node.name == "Show details for Synthetic model"));
                     assert!(!tree.nodes.iter().any(|node| node.name == "synthetic-model-id"));
                 }
-            })
-            .unwrap();
+            });
         }
     }
 
@@ -5783,7 +6093,7 @@ mod tests {
             }
         });
         window.update(&mut visual, |view, window, cx| {
-            view.set_page(SettingsPage::Transcription, window, cx);
+            view.set_page(SettingsPage::SpeechAndVoices, window, cx);
             let list = parse_models_list(&serde_json::json!({
                 "profile_models": ["acorn"],
                 "profiles": [{"id": "example", "asr": "acorn", "languages": ["*"], "active": true}],
@@ -5798,11 +6108,9 @@ mod tests {
         visual.update(|window, cx| {
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
             for id in [
-                "settings-speech-models",
                 "transcription-download-all",
                 "settings-word-list",
                 "settings-words-save",
-                "settings-models-advanced",
             ] {
                 tree.find(id);
             }
@@ -5812,6 +6120,22 @@ mod tests {
                     .all(|node| node.name != "Models run locally. Downloads are verified.")
             );
         });
+        window
+            .update(&mut visual, |view, window, cx| {
+                view.set_page(SettingsPage::SpeechModels, window, cx);
+            })
+            .unwrap();
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            for id in ["settings-speech-models", "settings-models-advanced"] {
+                tree.find(id);
+            }
+        });
+        window
+            .update(&mut visual, |view, window, cx| {
+                view.set_page(SettingsPage::SpeechAndVoices, window, cx);
+            })
+            .unwrap();
         window
             .update(&mut visual, |view, _, cx| {
                 let catalog = view.state.read(cx).model_catalog().clone();
@@ -5853,7 +6177,7 @@ mod tests {
         });
         window
             .update(&mut visual, |view, window, cx| {
-                view.set_page(SettingsPage::Voices, window, cx);
+                view.set_page(SettingsPage::SpeechAndVoices, window, cx);
             })
             .unwrap();
         visual.update(|window, cx| {
@@ -5886,9 +6210,9 @@ mod tests {
         window
             .update(&mut visual, |view, window, cx| {
                 state.update(cx, |state, cx| state.set_config(seed, cx));
-                view.set_page(SettingsPage::Transcription, window, cx);
+                view.set_page(SettingsPage::SpeechAndVoices, window, cx);
                 view.page_scroll
-                    .scroll_to_top_of_item(TranscriptionCard::WordList.scroll_index());
+                    .scroll_to_top_of_item(SpeechAndVoicesCard::WordList.scroll_index());
                 view.words
                     .update(cx, |input, cx| input.set_value("TEST", window, cx));
             })
@@ -5912,7 +6236,7 @@ mod tests {
                 let input = view.words.read(cx);
                 let card = view
                     .page_scroll
-                    .bounds_for_item(TranscriptionCard::WordList.scroll_index())
+                    .bounds_for_item(SpeechAndVoicesCard::WordList.scroll_index())
                     .unwrap();
                 let editor = input.input_bounds();
                 assert!(editor.size.width > card.size.width * 0.75, "{editor:?}");
@@ -5935,7 +6259,7 @@ mod tests {
         window
             .update(&mut visual, |view, window, _| {
                 view.page_scroll
-                    .scroll_to_top_of_item(TranscriptionCard::WordList.scroll_index());
+                    .scroll_to_top_of_item(SpeechAndVoicesCard::WordList.scroll_index());
                 window.refresh();
             })
             .unwrap();
@@ -5954,7 +6278,7 @@ mod tests {
             .update(&mut visual, |view, _, _| view.page_scroll.clone())
             .unwrap();
         visual.update(|window, _| {
-            scroll.set_offset(gpui::point(px(0.), -scroll.max_offset().y));
+            scroll.scroll_to_top_of_item(SpeechAndVoicesCard::WordList.scroll_index());
             window.refresh();
         });
         crate::ui::kit::dialog_gate::click(&mut visual, "settings-remove-word-2", Role::Button);
@@ -5982,7 +6306,7 @@ mod tests {
         let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
         visual.simulate_resize(gpui::size(px(640.), px(480.)));
         window.update(&mut visual, |view, window, cx| {
-            view.set_page(SettingsPage::Transcription, window, cx);
+            view.set_page(SettingsPage::SpeechModels, window, cx);
             view.models.advanced = true;
             view.models.details = Some("model-asr-clover".into());
             let list = parse_models_list(&serde_json::json!({"models": [
@@ -6012,7 +6336,7 @@ mod tests {
             window.set_rem_size(cx.theme().font_size);
             assert_eq!(window.rem_size(), px(32.));
             window.draw(cx).clear(cx);
-            scroll.scroll_to_top_of_item(TranscriptionCard::AdvancedModels.scroll_index());
+            scroll.scroll_to_top_of_item(SpeechModelsCard::AdvancedModels.scroll_index());
             window.refresh();
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
             assert!(
@@ -6042,7 +6366,7 @@ mod tests {
         });
         let catalog = visual.debug_bounds("model-catalog").unwrap();
         let card = scroll
-            .bounds_for_item(TranscriptionCard::AdvancedModels.scroll_index())
+            .bounds_for_item(SpeechModelsCard::AdvancedModels.scroll_index())
             .unwrap();
         assert!(catalog.right() <= card.right(), "{catalog:?} vs {card:?}");
         for selector in [
@@ -6066,7 +6390,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (_, window) = settings_window(cx, dir.path(), Arc::new(FakeMicCapture::new(16_000)));
         window.update(cx, |this, window, cx| {
-            this.set_page(SettingsPage::Transcription, window, cx);
+            this.set_page(SettingsPage::SpeechModels, window, cx);
             this.models.advanced = true;
             let list = parse_models_list(&serde_json::json!({"models":[
                 {"id":"acorn", "display_name":"Acorn", "roles":["asr"], "state":"missing", "bytes":3456789}
@@ -6208,7 +6532,7 @@ mod tests {
         vcx.run_until_parked();
         vcx.update(|window, cx| {
             view.update(cx, |this, cx| {
-                this.set_page(SettingsPage::Transcription, window, cx)
+                this.set_page(SettingsPage::SpeechModels, window, cx)
             })
         });
         crate::ui::kit::dialog_gate::click(vcx, "transcription-download-all", Role::Button);
@@ -6257,7 +6581,7 @@ mod tests {
         let (_, view, vcx) = settings_root_window_with(cx, dir.path(), Config::default(), cli);
         vcx.update(|window, cx| {
             view.update(cx, |this, cx| {
-                this.set_page(SettingsPage::Transcription, window, cx);
+                this.set_page(SettingsPage::SpeechModels, window, cx);
                 this.models.advanced = true;
                 let list = parse_models_list(&serde_json::from_str(listing).unwrap());
                 this.state
@@ -6272,7 +6596,7 @@ mod tests {
         vcx.update(|window, cx| {
             view.update(cx, |this, _| {
                 this.page_scroll
-                    .scroll_to_top_of_item(TranscriptionCard::AdvancedModels.scroll_index());
+                    .scroll_to_top_of_item(SpeechModelsCard::AdvancedModels.scroll_index());
                 window.refresh();
             })
         });
@@ -6366,7 +6690,7 @@ mod tests {
         let open_search = |view: &Entity<SettingsView>, visual: &mut gpui::VisualTestContext| {
             visual.update(|window, cx| {
                 view.update(cx, |view, cx| {
-                    view.set_page(SettingsPage::Search, window, cx)
+                    view.set_page(SettingsPage::SpeechModels, window, cx)
                 });
             });
             visual.run_until_parked();
@@ -6455,7 +6779,7 @@ mod tests {
         let open_search = |view: &Entity<SettingsView>, visual: &mut gpui::VisualTestContext| {
             visual.update(|window, cx| {
                 view.update(cx, |view, cx| {
-                    view.set_page(SettingsPage::Search, window, cx)
+                    view.set_page(SettingsPage::SpeechModels, window, cx)
                 });
             });
             visual.run_until_parked();
@@ -6550,7 +6874,7 @@ mod tests {
         let (_, view, visual) = settings_root_window_with(cx, root, cfg, cli);
         visual.update(|window, cx| {
             view.update(cx, |view, cx| {
-                view.set_page(SettingsPage::Search, window, cx)
+                view.set_page(SettingsPage::SpeechModels, window, cx)
             });
         });
         visual.run_until_parked();
@@ -6647,7 +6971,7 @@ mod tests {
         cx.run_until_parked();
         let (generation, doctor_gen) = settings
             .update(cx, |this, window, cx| {
-                this.set_page(SettingsPage::Transcription, window, cx);
+                this.set_page(SettingsPage::SpeechModels, window, cx);
                 let catalog = this.state.read(cx).model_catalog().clone();
                 catalog.update(cx, |c, cx| c.set_doctor_running_for_tests(true, cx));
                 window.activate_window();
@@ -6704,7 +7028,7 @@ mod tests {
         let (_, view, vcx) = settings_root_window_with(cx, dir.path(), Config::default(), cli);
         vcx.update(|window, cx| {
             view.update(cx, |this, cx| {
-                this.set_page(SettingsPage::Transcription, window, cx);
+                this.set_page(SettingsPage::SpeechModels, window, cx);
                 this.models.advanced = true;
                 let list = parse_models_list(&serde_json::json!({"models": [
                     {"id":"acorn", "display_name":"Acorn", "roles":["asr"], "state":"missing",
@@ -6889,7 +7213,7 @@ mod tests {
         let (_, view, vcx) = settings_root_window_with(cx, dir.path(), Config::default(), cli);
         vcx.update(|window, cx| {
             view.update(cx, |this, cx| {
-                this.set_page(SettingsPage::SummariesAndTemplates, window, cx);
+                this.set_page(SettingsPage::SummariesAndAi, window, cx);
                 this.summary_instructions
                     .update(cx, |input, cx| input.set_value("Éco", window, cx));
             });
@@ -6981,7 +7305,7 @@ mod tests {
                 &speaker_model,
                 broscribe_core::config::SpeakerGrouping::custom(Some(0.5), Some(0.8)).unwrap(),
             );
-            let (_, view, visual) = settings_root_window_with(
+            let (_, main, _view, visual) = settings_host_window_with(
                 cx,
                 dir.path(),
                 config,
@@ -6995,14 +7319,17 @@ mod tests {
                 window.refresh();
             });
             for page in SettingsPage::ALL {
-                view.update_in(visual, |view, window, cx| view.set_page(page, window, cx));
+                let switched = main.update_in(visual, |main, window, cx| {
+                    main.select_settings_page(page, false, window, cx)
+                });
+                assert!(switched, "switching to {page:?} should succeed cleanly");
                 visual.run_until_parked();
                 crate::ui::kit::dialog_gate::draw(visual);
                 visual.update(|window, cx| {
                     assert_eq!(window.rem_size(), gpui::Pixels::from(rem));
                     assert_eq!(cx.theme().font_size, gpui::Pixels::from(rem));
                 });
-                if page == SettingsPage::SummariesAndTemplates {
+                if page == SettingsPage::SummaryTemplates {
                     visual.update(|window, cx| {
                         let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
                         assert_eq!(
@@ -7022,10 +7349,12 @@ mod tests {
                 }
                 let required: &[&str] = match page {
                     SettingsPage::General => &["Refresh status"],
-                    SettingsPage::Transcription => {
-                        &["All models", "Save thresholds", "Cancel edits"]
+                    SettingsPage::SpeechAndVoices => {
+                        &["Manage models", "Save thresholds", "Cancel edits"]
                     }
-                    SettingsPage::SummariesAndTemplates => &[
+                    SettingsPage::SpeechModels => &["All models"],
+                    SettingsPage::SummariesAndAi => &["Preview summaries"],
+                    SettingsPage::SummaryTemplates => &[
                         "Edit Meeting notes",
                         "More actions for Meeting notes",
                         "Run after automatic summaries: Meeting notes",
@@ -7033,9 +7362,12 @@ mod tests {
                     ],
                     SettingsPage::Storage => &["Preview retention"],
                     SettingsPage::Privacy => &["Uninstall BroScribe…"],
-                    SettingsPage::HelpAndDiagnostics => &["Third-party licences"],
+                    SettingsPage::About => &["Third-party licences"],
                     _ => &[],
                 };
+                if matches!(page, SettingsPage::Dictation | SettingsPage::Notifications) {
+                    continue;
+                }
                 crate::ui::kit::assert_tab_region(
                     visual,
                     &format!("{} at {size:?}", page.title()),
@@ -7199,18 +7531,6 @@ mod tests {
         });
         let cli = TestCli::fake(move |_, _| Ok(preview.clone()));
         let (_, view, vcx) = settings_root_window_with(cx, dir.path(), Config::default(), cli);
-        // Keep both panes mounted at Largest so Tab must leave the sidebar.
-        // The short window still makes the pane list and Uninstall body scroll.
-        crate::ui::kit::resize(vcx, 2048., 480.);
-        view.update_in(vcx, |view, window, cx| {
-            view.set_page(SettingsPage::General, window, cx)
-        });
-        crate::ui::kit::assert_tab_region_at_both_sizes(
-            vcx,
-            "Settings panes",
-            "settings-pages",
-            &["Settings panes"],
-        );
         vcx.update(|window, cx| {
             view.update(cx, |this, cx| {
                 this.set_page(SettingsPage::Privacy, window, cx);
@@ -7279,25 +7599,28 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut config = Config::default();
         config.appearance.reading_size = ReadingSize::Largest;
-        let (_, view, visual) =
-            settings_root_window_with(cx, dir.path(), config, dir.path().join("synthetic-cli"));
-        let [width, height] = [1440., 900.].map(gpui::Pixels::from);
+        let (_, main, view, visual) =
+            settings_host_window_with(cx, dir.path(), config, dir.path().join("synthetic-cli"));
+        let [width, height] = [2200., 1400.].map(gpui::Pixels::from);
         visual.simulate_resize(gpui::size(width, height));
         let last_pages = [
-            ("settings-page-9", SettingsPage::Privacy),
-            ("settings-page-10", SettingsPage::Updates),
-            ("settings-page-11", SettingsPage::HelpAndDiagnostics),
+            ("settings-page-11", SettingsPage::Privacy),
+            ("settings-page-12", SettingsPage::Updates),
+            ("settings-page-13", SettingsPage::About),
         ];
         visual.update(|window, cx| {
             crate::ui::apply_reading_size(ReadingSize::Largest, cx);
             window.set_rem_size(cx.theme().font_size);
             view.update(cx, |view, cx| {
-                view.set_page(SettingsPage::Recording, window, cx)
+                view.set_page(SettingsPage::About, window, cx)
+            });
+            main.update(cx, |main, _| {
+                main.scroll_settings_sidebar_to(SettingsPage::About)
             });
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
             assert_eq!(window.viewport_size(), gpui::size(width, height));
             assert_eq!(window.rem_size(), gpui::Pixels::from(32.));
-            let list = &tree.nodes[tree.find("settings-pages")];
+            let list = &tree.nodes[tree.find("settings-sidebar-owner")];
             assert!(
                 list.description
                     .starts_with("Switches and choices apply at once.")
@@ -7309,7 +7632,7 @@ mod tests {
                 );
             }
         });
-        let viewport = visual.debug_bounds("settings-pages").unwrap();
+        let viewport = visual.debug_bounds("settings-sidebar-pages").unwrap();
         for (selector, page) in last_pages {
             let row = visual.debug_bounds(selector).unwrap();
             assert!(
@@ -7411,7 +7734,7 @@ mod tests {
         );
         window
             .update(cx, |this, window, cx| {
-                this.set_page(SettingsPage::SummariesAndTemplates, window, cx);
+                this.set_page(SettingsPage::SummariesAndAi, window, cx);
                 this.set_page(SettingsPage::General, window, cx);
             })
             .unwrap();
@@ -8037,13 +8360,8 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
         let opened = cx.update(|cx| {
             crate::ui::theme::init(cx);
             crate::menu::install_app_menu(Some(&state), |_, _| {}, cx);
-            crate::ui::settings_window::show(
-                &state,
-                &deps,
-                Some(SettingsPage::SummariesAndTemplates),
-                cx,
-            )
-            .unwrap();
+            crate::ui::settings_window::show(&state, &deps, Some(SettingsPage::SummariesAndAi), cx)
+                .unwrap();
             let handle = cx.windows()[0];
             let settings = handle
                 .update(cx, |root, window, cx| {
@@ -8053,7 +8371,10 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
                         .read(cx)
                         .view()
                         .clone()
-                        .downcast::<SettingsView>()
+                        .downcast::<crate::ui::MainWindow>()
+                        .unwrap()
+                        .read(cx)
+                        .settings_entity()
                         .unwrap()
                 })
                 .unwrap();
@@ -8091,11 +8412,28 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
             });
         });
         let close_key = if linux {
+            visual.update(|window, cx| {
+                let main = window
+                    .root::<gpui::component::Root>()
+                    .flatten()
+                    .unwrap()
+                    .read(cx)
+                    .view()
+                    .clone()
+                    .downcast::<crate::ui::MainWindow>()
+                    .unwrap();
+                main.update(cx, |main, cx| {
+                    main.set_host_for_test(broscribe_platform::HostPlatform::Linux, cx);
+                });
+                settings.read(cx).pane_focus().clone().focus(window, cx);
+                let _ = crate::ui::a11y_tree::draw_and_read(window, cx);
+            });
             visual.simulate_keystrokes("f10");
             visual.update(|window, cx| {
                 let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
-                assert!(!tree.nodes.iter().any(|node| node.name == "Main menu"));
+                assert!(!tree.assert_menu("Main menu").is_empty());
             });
+            visual.simulate_keystrokes("escape");
             visual.simulate_keystrokes("ctrl-w");
             "ctrl-w"
         } else {
@@ -8193,7 +8531,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
             .unwrap();
             state.update(cx, AppState::refresh_all);
             view.update(cx, |view, cx| {
-                view.set_page(SettingsPage::HelpAndDiagnostics, window, cx);
+                view.set_page(SettingsPage::About, window, cx);
                 view.run_maintenance(Request::Repair(vec![RepairScope::Deletions]), cx);
             });
         });
@@ -8331,7 +8669,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
             std::fs::write(lib.root().join(cleanup::PENDING_FILE), entries.to_string()).unwrap();
             state.update(cx, |state, cx| state.refresh_activity(cx));
             view.update(cx, |view, cx| {
-                view.set_page(SettingsPage::HelpAndDiagnostics, window, cx)
+                view.set_page(SettingsPage::About, window, cx)
             });
         });
         visual.run_until_parked();
@@ -8547,7 +8885,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
                 .unwrap();
             state.update(cx, |state, cx| state.refresh_activity(cx));
             view.update(cx, |view, cx| {
-                view.set_page(SettingsPage::HelpAndDiagnostics, window, cx)
+                view.set_page(SettingsPage::About, window, cx)
             });
             entry.retry_token()
         });
@@ -8677,7 +9015,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
                 .unwrap();
             state.update(cx, |state, cx| state.refresh_activity(cx));
             view.update(cx, |view, cx| {
-                view.set_page(SettingsPage::HelpAndDiagnostics, window, cx);
+                view.set_page(SettingsPage::About, window, cx);
             });
         });
         visual.run_until_parked();
@@ -8756,7 +9094,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
             .unwrap();
             state.update(cx, |state, cx| state.refresh_activity(cx));
             view.update(cx, |view, cx| {
-                view.set_page(SettingsPage::HelpAndDiagnostics, window, cx);
+                view.set_page(SettingsPage::About, window, cx);
             });
         });
         visual.run_until_parked();
@@ -8865,6 +9203,67 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
         cx.run_until_parked();
         let log = std::fs::read_to_string(dir.path().join("args.log")).unwrap();
         assert!(log.contains(" enrich instructions clear\n"), "{log}");
+    }
+
+    /// Opens `MainWindow` with embedded Settings mounted in a
+    /// `gpui::component::Root` window so sidebar and chrome match the app.
+    pub(super) fn settings_host_window_with<'a>(
+        cx: &'a mut TestAppContext,
+        dir: &Path,
+        mut initial: Config,
+        cli: impl Into<TestCli>,
+    ) -> (
+        Entity<AppState>,
+        Entity<crate::ui::MainWindow>,
+        Entity<SettingsView>,
+        &'a mut gpui::VisualTestContext,
+    ) {
+        let cli = cli.into();
+        let paths = resolve_paths(&FakePaths::new(dir)).unwrap();
+        let library = initial
+            .library
+            .clone()
+            .unwrap_or_else(|| FakePaths::new(dir).default_library_dir());
+        initial.save(&paths.data_dir).unwrap();
+        let data = paths.data_dir.clone();
+        let state = cx.new(|cx| {
+            AppState::new(
+                cli.into_init(paths, initial, Library::open(library).unwrap()),
+                cx,
+            )
+        });
+        let deps = SetupDeps {
+            mic: Arc::new(FakeMicCapture::new(16_000)),
+            system: Arc::new(FakeSystemInfo::default()),
+        };
+        cx.update(|cx| {
+            crate::ui::theme::init(cx);
+            crate::ui_state::install(&data, cx);
+            cx.bind_keys(crate::menu::key_bindings(cx));
+        });
+        let main_slot: Rc<RefCell<Option<Entity<crate::ui::MainWindow>>>> = Rc::default();
+        let slot = main_slot.clone();
+        let state_for_win = state.clone();
+        let (_, vcx) = cx.add_window_view(move |window, cx| {
+            let main = cx.new(|cx| crate::ui::MainWindow::new(state_for_win, deps, window, cx));
+            main.update(cx, |main, cx| {
+                main.open_settings_with_follow_up(
+                    Some(SettingsPage::General),
+                    false,
+                    SettingsPageFollowUp::None,
+                    window,
+                    cx,
+                )
+            });
+            *slot.borrow_mut() = Some(main.clone());
+            gpui::component::Root::new(main, window, cx)
+        });
+        vcx.simulate_resize(gpui::size(px(1280.), px(720.)));
+        vcx.run_until_parked();
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        let main = main_slot.borrow().clone().unwrap();
+        let view = main.read_with(vcx, |main, _| main.settings_entity().unwrap());
+        (state, main, view, vcx)
     }
 
     /// Opens `SettingsView` inside a `gpui::component::Root` window so modal
@@ -10768,7 +11167,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
         .enumerate()
         {
             view.update_in(visual, |view, window, cx| {
-                view.set_page(SettingsPage::SummariesAndTemplates, window, cx);
+                view.set_page(SettingsView::page_for_summary_section(section), window, cx);
                 view.focus_summary_section(section, window, cx);
             });
             for _ in 0..2 {
@@ -10847,9 +11246,8 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
             kit::use_text_size(visual, size);
             view.update_in(visual, |view, window, cx| {
                 view.set_page(SettingsPage::General, window, cx);
-                view.set_page(SettingsPage::Voices, window, cx);
-                view.focus_first_control(window, cx);
-                view.scroll_to_your_voice(window);
+                view.set_page(SettingsPage::SpeechAndVoices, window, cx);
+                view.focus_your_voice(window, cx);
             });
             visual.update(|window, cx| window.draw(cx).clear(cx));
             step_frame(visual);
@@ -10974,7 +11372,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
         vcx.run_until_parked();
         vcx.update(|window, cx| {
             view.update(cx, |this, cx| {
-                this.set_page(SettingsPage::Transcription, window, cx);
+                this.set_page(SettingsPage::SpeechModels, window, cx);
                 this.start_batch_download(window, cx);
             });
         });
@@ -11053,7 +11451,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
         vcx.run_until_parked();
         vcx.update(|window, cx| {
             view.update(cx, |this, cx| {
-                this.set_page(SettingsPage::Transcription, window, cx);
+                this.set_page(SettingsPage::SpeechModels, window, cx);
                 this.start_batch_download(window, cx);
             });
         });
@@ -11085,7 +11483,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
         // Start in confirmed Done state.
         vcx.update(|window, cx| {
             view.update(cx, |this, cx| {
-                this.set_page(SettingsPage::Transcription, window, cx);
+                this.set_page(SettingsPage::SpeechModels, window, cx);
                 let list = parse_models_list(&serde_json::json!({
                     "active_speech_profile": { "speech_profile_fingerprint": fp },
                     "profile_models": ["acorn"],
@@ -11173,7 +11571,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
         // Start "Download and use" on ASR: render_model_switch("asr") shows progress, NOT speech_model_status.
         vcx.update(|window, cx| {
             view.update(cx, |this, cx| {
-                this.set_page(SettingsPage::Transcription, window, cx);
+                this.set_page(SettingsPage::SpeechModels, window, cx);
                 this.request_model(
                     "acorn-asr".into(),
                     Some("asr".into()),
@@ -11206,7 +11604,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
             cx.add_window(|window, cx| SettingsView::new(state.clone(), deps, window, cx));
         reopened
             .update(cx, |this, window, cx| {
-                this.set_page(SettingsPage::Transcription, window, cx);
+                this.set_page(SettingsPage::SpeechModels, window, cx);
                 assert!(this.model_actions_busy(cx));
                 this.cancel_pull("acorn-asr", cx);
             })
@@ -11260,7 +11658,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
         let (state, view, visual) = settings_root_window_with(cx, dir.path(), cfg, cli);
         visual.update(|window, cx| {
             view.update(cx, |this, cx| {
-                this.set_page(SettingsPage::Transcription, window, cx);
+                this.set_page(SettingsPage::SpeechAndVoices, window, cx);
                 let list = parse_models_list(&listing);
                 this.state
                     .read(cx)

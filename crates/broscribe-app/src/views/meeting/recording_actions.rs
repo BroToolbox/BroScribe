@@ -1049,7 +1049,7 @@ impl MeetingView {
                 if options.is_empty() {
                     view.recording_options_open = false;
                     view.edit_status.insert(EditTarget::Processing, Notice::Error(
-                        "Download a speech model in Settings › Transcription, then try again.".into(),
+                        "Download a speech model in Settings › Speech models, then try again.".into(),
                     ));
                     cx.notify();
                     return None;

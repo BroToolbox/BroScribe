@@ -317,7 +317,7 @@ mod tests {
         let (_, view, visual) = settings_root_window_with(cx, dir.path(), Config::default(), cli);
         visual.update(|window, cx| {
             view.update(cx, |view, cx| {
-                view.set_page(SettingsPage::Voices, window, cx);
+                view.set_page(SettingsPage::SpeechAndVoices, window, cx);
                 view.speaker_naming.custom_open = true;
                 view.speaker_naming.suggest.update(cx, |input, cx| {
                     input.set_value("91", window, cx);

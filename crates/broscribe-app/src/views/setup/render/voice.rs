@@ -533,7 +533,7 @@ impl SetupAssistant {
                             cx,
                         ))
                         .child(self.settings_link(
-                            SettingsPage::Voices,
+                            SettingsPage::SpeechAndVoices,
                             "Open Voices settings",
                             cx,
                         ))
@@ -777,10 +777,16 @@ impl SetupAssistant {
                                     .label("Open meeting")
                                     .tab_stop(true)
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.state.update(cx, |state, cx| {
-                                            state.navigate(Route::Meeting { id: id.clone() }, cx);
-                                            cx.emit(AppEvent::OpenMainWindow);
-                                        });
+                                        let route = Route::Meeting { id: id.clone() };
+                                        if !crate::ui::settings_window::navigate_route(
+                                            route.clone(),
+                                            cx,
+                                        ) {
+                                            this.state.update(cx, |state, cx| {
+                                                state.navigate(route, cx);
+                                                cx.emit(AppEvent::OpenMainWindow);
+                                            });
+                                        }
                                     })),
                             )),
                     );

@@ -273,7 +273,7 @@ mod tests {
         let (state, view, visual) = settings_root_window_with(cx, dir.path(), initial, cli);
         visual.update(|window, cx| {
             view.update(cx, |view, cx| {
-                view.set_page(SettingsPage::Transcription, window, cx);
+                view.set_page(SettingsPage::SpeechAndVoices, window, cx);
                 view.speaker_grouping.custom_open = true;
                 view.speaker_grouping.suggest.update(cx, |input, cx| {
                     input.set_value("65", window, cx);

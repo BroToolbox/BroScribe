@@ -525,10 +525,10 @@ impl Request {
     fn owning_pane(&self) -> SettingsPage {
         match self.operation() {
             AgentStatus | AgentStart | AgentRestart | AgentStop => SettingsPage::General,
-            Recheck => SettingsPage::Voices,
-            Summarise => SettingsPage::SummariesAndTemplates,
+            Recheck => SettingsPage::SpeechAndVoices,
+            Summarise => SettingsPage::SummariesAndAi,
             Retention => SettingsPage::Storage,
-            _ => SettingsPage::HelpAndDiagnostics,
+            _ => SettingsPage::About,
         }
     }
 
@@ -1190,8 +1190,8 @@ impl SettingsView {
                         return;
                     }
                 };
-                if this.window_page != Some(request.owning_pane())
-                    || this.show_narrow_list(window)
+                if !this.active
+                    || this.window_page != Some(request.owning_pane())
                     || window.has_active_dialog(cx)
                 {
                     if approved.is_some() {

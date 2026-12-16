@@ -974,7 +974,7 @@ impl LibraryView {
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.state.update(cx, |_, cx| {
                                 cx.emit(crate::state::AppEvent::OpenSettings(Some(
-                                    crate::state::SettingsPage::Transcription,
+                                    crate::state::SettingsPage::SpeechModels,
                                 )));
                             })
                         })),

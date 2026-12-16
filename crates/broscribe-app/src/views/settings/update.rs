@@ -2688,7 +2688,7 @@ impl UpdateView {
     fn parts(&self, cx: &Context<Self>) -> Vec<Part> {
         use crate::ui::kit::{StatusKind, status_line, status_without_wait_clock};
         let busy = self.busy();
-        let mut parts = vec![Part::Node(title("updates-title", "Updates"))];
+        let mut parts = vec![Part::Node(title("updates-title", "Updates").aria_level(2))];
         parts.extend(self.facts(cx));
         match (&self.phase, &self.pending) {
             (Phase::Loading, _) => parts.push(Part::Node(status_line(
