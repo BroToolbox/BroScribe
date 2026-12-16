@@ -1762,6 +1762,10 @@ impl AppState {
         self.model_lists.remove(key);
     }
 
+    pub fn forget_model_lists_for_provider(&mut self, provider: &str) {
+        self.model_lists.remove_provider(provider);
+    }
+
     /// Every person's voice samples for the active speaker-embedding model,
     /// read on the background executor once per (people revision, model):
     /// pickers open at the same time share one load. A failed load is

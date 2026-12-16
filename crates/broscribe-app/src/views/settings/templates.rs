@@ -12,8 +12,6 @@ use crate::ui::kit::Input;
 use crate::ui::kit::Textarea;
 use broscribe_core::Error;
 use broscribe_core::templates::{self, Template};
-use gpui::assets::IconName;
-use gpui::component::Icon;
 use gpui::component::button::ButtonVariants as _;
 use gpui::component::input::{InputState, TextareaState};
 use gpui::component::{ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _};
@@ -21,14 +19,13 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AppContext as _, Context, Entity, FocusHandle, Focusable as _, InteractiveElement as _,
     IntoElement, ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Window, div, px,
+    Styled as _, Subscription, Window, div,
 };
 
 use crate::i18n::{self, Key, Locale};
 use crate::jobs::{ChildKind, core_user_text, failure_text};
 use crate::state::{AppEvent, AppState, SummarySettingsSection};
 use crate::ui::Spoken as _;
-use crate::ui::brand::brand;
 use crate::ui::format::integer_in;
 use crate::ui::kit::{self, BadgeTone, StatusKind, button};
 use crate::ui::text_line;
@@ -928,7 +925,7 @@ impl TemplatesSettings {
             id.clone(),
             (
                 StatusKind::Pending,
-                i18n::t_in(locale, Key::SettingsProvidersSaving).into(),
+                i18n::t_in(locale, Key::CommonSaving).into(),
             ),
         );
         cx.notify();
@@ -1312,11 +1309,10 @@ impl Render for TemplatesSettings {
                 i18n::t_in(locale, Key::SettingsTemplatesBlockerAutoOffAction),
             ))
         } else if providers_ready
-            && !self.providers.as_ref().is_some_and(|providers| {
-                providers.read(cx).summary_rows(config).iter().any(|row| {
-                    config.profile.llm.is_empty() || config.profile.llm.contains(&row.id)
-                })
-            })
+            && !self
+                .providers
+                .as_ref()
+                .is_some_and(|providers| providers.read(cx).has_active_summary_provider(config))
         {
             Some((
                 i18n::t_in(locale, Key::SettingsTemplatesBlockerNoProvider),
@@ -1341,54 +1337,25 @@ impl Render for TemplatesSettings {
                     Key::SettingsTemplatesBlockerBody,
                     &[("reason", reason_text)],
                 );
-                let colors = brand(cx);
-                let theme = cx.theme();
                 el.child(
-                    div()
-                        .w_full()
-                        .rounded(px(10.))
-                        .bg(colors.warning_soft)
-                        .border_1()
-                        .border_color(theme.warning)
-                        .p(kit::SPACE_3)
-                        .flex()
-                        .flex_col()
-                        .gap(kit::SPACE_2)
-                        .child(
-                            div()
-                                .flex()
-                                .items_start()
-                                .gap(kit::SPACE_2)
-                                .child(
-                                    div().pt(px(2.)).flex_none().child(
-                                        Icon::new(IconName::TriangleAlert)
-                                            .size_4()
-                                            .text_color(theme.warning),
-                                    ),
-                                )
-                                .child(
-                                    text_line(
-                                        "settings-templates-auto-note",
-                                        Role::Status,
-                                        reason_full,
-                                    )
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_role(TextRole::Body),
-                                ),
-                        )
-                        .child(
-                            kit::Button::new("templates-open-automatic-settings")
-                                .label(action_label)
-                                .outline()
-                                .small()
-                                .self_start()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.state.update(cx, |_, cx| {
-                                        cx.emit(AppEvent::OpenSummarySettings(section))
-                                    })
-                                })),
-                        ),
+                    kit::banner(
+                        "settings-templates-auto-note",
+                        StatusKind::Attention,
+                        Role::Status,
+                        reason_full,
+                        cx,
+                    )
+                    .child(
+                        kit::Button::new("templates-open-automatic-settings")
+                            .label(action_label)
+                            .outline()
+                            .small()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.state.update(cx, |_, cx| {
+                                    cx.emit(AppEvent::OpenSummarySettings(section))
+                                })
+                            })),
+                    ),
                 )
             })
             .child(

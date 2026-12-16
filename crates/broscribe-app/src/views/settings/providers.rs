@@ -46,7 +46,9 @@ use crate::ui::kit::{self, BadgeTone, StatusKind};
 use crate::ui::select::{OptionItem, Picker};
 use crate::ui::text_line;
 use crate::ui::type_scale::{TextRole, TextRoleExt as _};
-use crate::views::generate::{ModelCacheKey, ModelList, model_cache_key, parse_model_list};
+use crate::views::generate::{
+    ModelCacheKey, ModelList, model_cache_key, parse_model_list, providers_fingerprint,
+};
 
 use super::render::{
     settings_card, settings_card_row, settings_list_row, settings_row_list, settings_section,
@@ -55,8 +57,8 @@ use crate::views::settings::{args, muted, outcome, reload_config, row};
 
 const AGY_CLI_ID: &str = "agy-cli";
 const GEMINI_CLI_ID: &str = "gemini-cli";
-const MODEL_CHOICE_DEFAULT: &str = "__default__";
-const MODEL_CHOICE_OTHER: &str = "__other__";
+const MODEL_CHOICE_DEFAULT: &str = " broscribe:default";
+const MODEL_CHOICE_OTHER: &str = " broscribe:other";
 const PURPOSE_LLM: &str = "llm";
 const PURPOSE_SEARCH: &str = "text_embedding";
 const MODEL_SOURCE_NONE: &str = "none";
@@ -210,8 +212,6 @@ pub enum ProviderScope {
     /// Summary (LLM) providers; text-embedding providers are chosen with
     /// the models.
     Llm,
-    /// Settings providers for summaries/templates, including old unlisted providers.
-    Summaries,
     /// Remote providers used for search by meaning.
     Search,
 }
@@ -221,7 +221,6 @@ impl ProviderScope {
         match self {
             Self::All => true,
             Self::Llm => row.purpose.as_deref() == Some("llm"),
-            Self::Summaries => row.purpose.as_deref() != Some("text_embedding"),
             Self::Search => row.purpose.as_deref() == Some("text_embedding"),
         }
     }
@@ -289,6 +288,14 @@ struct OtherModelDraft {
     saving: bool,
     error: Option<String>,
     _submit: Subscription,
+}
+
+#[derive(Clone, PartialEq)]
+struct ProvidersStateSnapshot {
+    providers: String,
+    profile_llm: Vec<String>,
+    reading_size: broscribe_core::config::ReadingSize,
+    active_model_list: Option<(ModelCacheKey, Option<ModelList>)>,
 }
 
 fn is_escape_key(event: &gpui::KeyDownEvent) -> bool {
@@ -463,10 +470,13 @@ pub struct ProvidersView {
     models_generation: u64,
     models_loading_for: Option<ModelCacheKey>,
     models_error: Option<(ModelCacheKey, String)>,
-    model_saving: Option<String>,
+    model_save_generation: u64,
+    model_saving: Option<(u64, String)>,
     model_notice: Option<(String, std::result::Result<String, String>)>,
+    prefer_notice: Option<std::result::Result<String, String>>,
     other_model: Option<OtherModelDraft>,
     default_model_picker_focus: std::rc::Rc<std::cell::RefCell<Option<FocusHandle>>>,
+    last_state_snapshot: ProvidersStateSnapshot,
     /// The provider whose consent text is shown, awaiting an explicit answer.
     consent_for: Option<String>,
     consent_origin: Option<String>,
@@ -573,7 +583,21 @@ pub(crate) fn cloud_ai_privacy_target(
 impl ProvidersView {
     /// An empty view; [`Self::reload`] lists the providers.
     pub fn new(state: Entity<AppState>, scope: ProviderScope, cx: &mut Context<Self>) -> Self {
+        let last_state_snapshot = {
+            let config = state.read(cx).config();
+            ProvidersStateSnapshot {
+                providers: providers_fingerprint(config),
+                profile_llm: config.profile.llm.clone(),
+                reading_size: config.appearance.reading_size,
+                active_model_list: None,
+            }
+        };
         let _state_observer = cx.observe(&state, |this, _, cx| {
+            let snapshot = this.state_snapshot(cx);
+            if snapshot == this.last_state_snapshot {
+                return;
+            }
+            this.last_state_snapshot = snapshot;
             this.reconcile_other_draft(cx);
             this.ensure_default_models_loaded(cx);
             cx.notify();
@@ -595,10 +619,13 @@ impl ProvidersView {
             models_generation: 0,
             models_loading_for: None,
             models_error: None,
+            model_save_generation: 0,
             model_saving: None,
             model_notice: None,
+            prefer_notice: None,
             other_model: None,
             default_model_picker_focus: std::rc::Rc::new(std::cell::RefCell::new(None)),
+            last_state_snapshot,
             consent_for: None,
             consent_origin: None,
             key_form: None,
@@ -675,7 +702,45 @@ impl ProvidersView {
 
     fn shows_default_card(&self) -> bool {
         !self.hide_unavailable
-            && matches!(self.scope, ProviderScope::All | ProviderScope::Summaries)
+            && self.scope == ProviderScope::All
+            && !(self.error.is_some() && self.rows.is_empty())
+    }
+
+    fn state_snapshot(&self, cx: &App) -> ProvidersStateSnapshot {
+        let state = self.state.read(cx);
+        let config = state.config();
+        let active_model_list = self.active_default_provider(config).map(|provider| {
+            let key = model_cache_key(&provider.id, config);
+            let list = state.model_list(&key).cloned();
+            (key, list)
+        });
+        ProvidersStateSnapshot {
+            providers: providers_fingerprint(config),
+            profile_llm: config.profile.llm.clone(),
+            reading_size: config.appearance.reading_size,
+            active_model_list,
+        }
+    }
+
+    fn invalidate_models_for(&mut self, provider_id: &str, cx: &mut Context<Self>) {
+        self.state
+            .update(cx, |s, _| s.forget_model_lists_for_provider(provider_id));
+        if self
+            .models_loading_for
+            .as_ref()
+            .is_none_or(|(id, _)| id == provider_id)
+        {
+            self.models_generation += 1;
+            self.models_loading_for = None;
+        }
+        if self
+            .models_error
+            .as_ref()
+            .is_some_and(|((id, _), _)| id == provider_id)
+        {
+            self.models_error = None;
+        }
+        self.last_state_snapshot = self.state_snapshot(cx);
     }
 
     fn default_summary_selection<'a>(
@@ -706,9 +771,9 @@ impl ProvidersView {
     }
 
     fn reconcile_other_draft(&mut self, cx: &App) {
-        let active_id: Option<String> = self
-            .active_default_provider(self.state.read(cx).config())
-            .map(|r| r.id.clone());
+        let config = self.state.read(cx).config();
+        let enabled_empty = self.summary_rows(config).is_empty();
+        let active_id: Option<String> = self.active_default_provider(config).map(|r| r.id.clone());
         if self
             .other_model
             .as_ref()
@@ -722,6 +787,9 @@ impl ProvidersView {
             .is_some_and(|(notice_id, _)| active_id.as_deref() != Some(notice_id.as_str()))
         {
             self.model_notice = None;
+        }
+        if enabled_empty {
+            self.prefer_notice = None;
         }
     }
 
@@ -819,6 +887,7 @@ impl ProvidersView {
                         this.models_error = Some((key, err));
                     }
                 }
+                this.last_state_snapshot = this.state_snapshot(cx);
                 cx.notify();
             });
         })
@@ -832,6 +901,9 @@ impl ProvidersView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.model_saving.is_some() {
+            return;
+        }
         if value == MODEL_CHOICE_OTHER {
             self.open_other_model(provider_id.to_owned(), window, cx);
             return;
@@ -867,8 +939,11 @@ impl ProvidersView {
             cx.notify();
             return;
         }
-        self.model_saving = Some(provider_id.clone());
+        self.model_save_generation += 1;
+        let save_gen = self.model_save_generation;
+        self.model_saving = Some((save_gen, provider_id.clone()));
         self.model_notice = None;
+        self.prefer_notice = None;
         cx.notify();
         let state = self.state.clone();
         let task = state.read(cx).run_cli(
@@ -881,7 +956,13 @@ impl ProvidersView {
             cx.update(|cx| reload_config(&state, cx)).await;
             let _ = this.update(cx, |this, cx| {
                 let locale = i18n::locale(cx);
-                this.model_saving = None;
+                if this
+                    .model_saving
+                    .as_ref()
+                    .is_some_and(|(gen_id, _)| *gen_id == save_gen)
+                {
+                    this.model_saving = None;
+                }
                 let still_active = this
                     .active_default_provider(this.state.read(cx).config())
                     .map(|r| r.id.as_str())
@@ -915,6 +996,9 @@ impl ProvidersView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.model_saving.is_some() {
+            return;
+        }
         let locale = i18n::locale(cx);
         let initial = configured_model(self.state.read(cx).config(), &provider_id)
             .unwrap_or_default()
@@ -926,12 +1010,13 @@ impl ProvidersView {
                 .default_value(initial)
         });
         input.focus_handle(cx).focus(window, cx);
-        let submit = cx.subscribe(&input, |this, _, event, cx| {
+        let submit = cx.subscribe_in(&input, window, |this, _, event, window, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
-                this.submit_other_model(cx);
+                this.submit_other_model(window, cx);
             }
         });
         self.model_notice = None;
+        self.prefer_notice = None;
         self.other_model = Some(OtherModelDraft {
             provider: provider_id,
             input,
@@ -953,12 +1038,12 @@ impl ProvidersView {
         cx.notify();
     }
 
-    fn submit_other_model(&mut self, cx: &mut Context<Self>) {
+    fn submit_other_model(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let locale = i18n::locale(cx);
         let Some(draft) = &self.other_model else {
             return;
         };
-        if draft.saving {
+        if draft.saving || self.model_saving.is_some() {
             return;
         }
         let provider_id = draft.provider.clone();
@@ -983,9 +1068,14 @@ impl ProvidersView {
             draft.saving = true;
             draft.error = None;
         }
-        self.model_saving = Some(provider_id.clone());
+        self.model_save_generation += 1;
+        let save_gen = self.model_save_generation;
+        self.model_saving = Some((save_gen, provider_id.clone()));
         self.model_notice = None;
+        self.prefer_notice = None;
         cx.notify();
+        let window_handle = window.window_handle();
+        let focus_target = self.default_model_picker_focus.clone();
         let state = self.state.clone();
         let task = state.read(cx).run_cli(
             set_provider_model_command(&provider_id, Some(&trimmed)),
@@ -995,59 +1085,81 @@ impl ProvidersView {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             cx.update(|cx| reload_config(&state, cx)).await;
-            let _ = this.update(cx, |this, cx| {
-                let locale = i18n::locale(cx);
-                this.model_saving = None;
-                let still_active = this
-                    .active_default_provider(this.state.read(cx).config())
-                    .map(|r| r.id.as_str())
-                    == Some(provider_id.as_str());
-                match result {
-                    Ok(_) => {
-                        if this
-                            .other_model
-                            .as_ref()
-                            .is_some_and(|d| d.provider == provider_id)
-                        {
-                            this.other_model = None;
+            let closed = this
+                .update(cx, |this, cx| {
+                    let locale = i18n::locale(cx);
+                    if this
+                        .model_saving
+                        .as_ref()
+                        .is_some_and(|(gen_id, _)| *gen_id == save_gen)
+                    {
+                        this.model_saving = None;
+                    }
+                    let still_active = this
+                        .active_default_provider(this.state.read(cx).config())
+                        .map(|r| r.id.as_str())
+                        == Some(provider_id.as_str());
+                    let mut closed = false;
+                    match result {
+                        Ok(_) => {
+                            if let Some(draft) = &mut this.other_model
+                                && draft.provider == provider_id
+                            {
+                                if draft.input.read(cx).value().trim() == trimmed {
+                                    this.other_model = None;
+                                    closed = true;
+                                } else {
+                                    draft.saving = false;
+                                }
+                            }
+                            if still_active {
+                                this.model_notice = Some((
+                                    provider_id,
+                                    Ok(i18n::t_in(locale, Key::SettingsProvidersModelSaved)
+                                        .to_owned()),
+                                ));
+                            }
                         }
-                        if still_active {
-                            this.model_notice = Some((
-                                provider_id,
-                                Ok(i18n::t_in(locale, Key::SettingsProvidersModelSaved).to_owned()),
-                            ));
+                        Err(e) => {
+                            let msg = failure_text(
+                                i18n::t_in(locale, Key::SettingsProvidersModelSaveFailed),
+                                &e.user_text(),
+                                "",
+                            );
+                            if let Some(draft) = &mut this.other_model
+                                && draft.provider == provider_id
+                            {
+                                draft.saving = false;
+                                draft.error = Some(msg);
+                            } else if still_active {
+                                this.model_notice = Some((provider_id, Err(msg)));
+                            }
                         }
                     }
-                    Err(e) => {
-                        let msg = failure_text(
-                            i18n::t_in(locale, Key::SettingsProvidersModelSaveFailed),
-                            &e.user_text(),
-                            "",
-                        );
-                        if let Some(draft) = &mut this.other_model
-                            && draft.provider == provider_id
-                        {
-                            draft.saving = false;
-                            draft.error = Some(msg);
-                        } else if still_active {
-                            this.model_notice = Some((provider_id, Err(msg)));
-                        }
+                    this.ensure_default_models_loaded(cx);
+                    cx.notify();
+                    closed
+                })
+                .unwrap_or(false);
+            if closed {
+                let _ = window_handle.update(cx, |_, window, cx| {
+                    if let Some(focus) = focus_target.borrow().clone() {
+                        focus.focus(window, cx);
                     }
-                }
-                this.ensure_default_models_loaded(cx);
-                cx.notify();
-            });
+                });
+            }
         })
         .detach();
     }
 
     pub(crate) fn prefer(&mut self, id: String, cx: &mut Context<Self>) {
-        if !self.configuring.insert(id.clone()) {
+        if self.model_saving.is_some() || !self.configuring.insert(id.clone()) {
             return;
         }
         self.results.remove(&(id.clone(), ProviderControl::Consent));
         self.other_model = None;
         self.model_notice = None;
+        self.prefer_notice = None;
         self.models_error = None;
         cx.notify();
         let state = self.state.clone();
@@ -1065,25 +1177,23 @@ impl ProvidersView {
             let _ = this.update(cx, |this, cx| {
                 let locale = i18n::locale(cx);
                 this.configuring.remove(&id);
-                this.tell(
-                    id,
-                    ProviderControl::Consent,
-                    result
-                        .map(|_| {
-                            i18n::fmt_in(
-                                locale,
-                                Key::SettingsProvidersPreferUpdated,
-                                &[("provider", &name)],
-                            )
-                        })
-                        .map_err(|e| {
-                            failure_text(
-                                i18n::t_in(locale, Key::SettingsProvidersPreferSaveFailed),
-                                &e.user_text(),
-                                "",
-                            )
-                        }),
-                );
+                let outcome = result
+                    .map(|_| {
+                        i18n::fmt_in(
+                            locale,
+                            Key::SettingsProvidersPreferUpdated,
+                            &[("provider", &name)],
+                        )
+                    })
+                    .map_err(|e| {
+                        failure_text(
+                            i18n::t_in(locale, Key::SettingsProvidersPreferSaveFailed),
+                            &e.user_text(),
+                            "",
+                        )
+                    });
+                this.prefer_notice = Some(outcome.clone());
+                this.tell(id, ProviderControl::Consent, outcome);
                 this.ensure_default_models_loaded(cx);
                 cx.notify();
             });
@@ -1437,6 +1547,7 @@ impl ProvidersView {
         self.reset_drafts(cx);
         window.close_dialog(cx);
         self.results.remove(&(id.clone(), ProviderControl::Key));
+        let key_changed = key.is_some();
         let state = self.state.clone();
         let cli = state.read(cx).cli().clone();
         let command = configure_provider_command(&id, &address, &model);
@@ -1459,6 +1570,9 @@ impl ProvidersView {
             let _ = this.update(cx, |this, cx| {
                 let locale = i18n::locale(cx);
                 this.configuring.remove(&id);
+                if key_changed && result.is_ok() {
+                    this.invalidate_models_for(&id, cx);
+                }
                 this.tell(
                     id,
                     ProviderControl::Key,
@@ -1507,6 +1621,7 @@ impl ProvidersView {
                 }
                 this.reconcile_other_draft(cx);
                 this.ensure_default_models_loaded(cx);
+                this.last_state_snapshot = this.state_snapshot(cx);
                 cx.notify();
             })
             .ok();
@@ -1521,6 +1636,7 @@ impl ProvidersView {
         self.key_form = None;
         self.consent_for = None;
         self.other_model = None;
+        self.prefer_notice = None;
         cx.notify();
     }
 
@@ -1667,6 +1783,9 @@ impl ProvidersView {
                     // last outcome.
                     this.results.remove(&(id.clone(), ProviderControl::Test));
                 }
+                if matches!(op, ProviderOp::SetKey | ProviderOp::DeleteKey) && text.is_ok() {
+                    this.invalidate_models_for(&id, cx);
+                }
                 this.tell(id, op.control(), text);
                 this.reload(cx);
                 cx.notify();
@@ -1737,7 +1856,7 @@ impl ProvidersView {
     /// only) configured providers the list does not have.
     fn visible_rows(&self, config: &Config) -> Vec<ProviderRow> {
         let mut rows: Vec<ProviderRow> = self.rows().cloned().collect();
-        if matches!(self.scope, ProviderScope::All | ProviderScope::Summaries) {
+        if self.scope == ProviderScope::All {
             for (id, pc) in &config.providers {
                 if !self.rows.iter().any(|r| &r.id == id) {
                     rows.push(ProviderRow {
@@ -2003,7 +2122,7 @@ fn sentence(text: &str, keep_case: bool) -> Option<String> {
 /// [`CliError::user_text`]: crate::jobs::CliError::user_text
 fn list_failure(locale: Locale, scope: ProviderScope, cause: &str) -> String {
     match scope {
-        ProviderScope::All | ProviderScope::Summaries => failure_text(
+        ProviderScope::All => failure_text(
             i18n::t_in(locale, Key::SettingsProvidersDetectFailed),
             &cause_sentence(cause).unwrap_or_default(),
             i18n::t_in(locale, Key::SettingsProvidersDetectPartial),
@@ -2039,9 +2158,7 @@ impl Render for ProvidersView {
             ));
         }
         if !self.loaded && self.error.is_none() {
-            if !self.hide_unavailable
-                && matches!(self.scope, ProviderScope::All | ProviderScope::Summaries)
-            {
+            if !self.hide_unavailable && self.scope == ProviderScope::All {
                 group = group.child(settings_section(
                     "provider-summaries",
                     i18n::t_in(locale, Key::SettingsProvidersSummariesHeading),
@@ -2251,6 +2368,7 @@ impl ProvidersView {
                 .map_or("", |r| r.id.as_str())
                 .to_owned();
             let any_configuring = enabled_owned.iter().any(|r| self.is_configuring(&r.id));
+            let model_saving = self.model_saving.is_some();
             let active_id = active_owned.as_ref().map(|r| r.id.clone());
 
             let provider_row = settings_card_row(false, cx)
@@ -2275,7 +2393,7 @@ impl ProvidersView {
                                 locale,
                                 Key::SettingsProvidersDefaultNoneSelected,
                             ))
-                            .disabled(any_configuring),
+                            .disabled(any_configuring || model_saving),
                         )
                     },
                     cx,
@@ -2287,6 +2405,17 @@ impl ProvidersView {
                         i18n::t_in(locale, Key::SettingsProvidersSaving),
                         cx,
                     ))
+                })
+                .when(!any_configuring, |el| {
+                    el.when_some(self.prefer_notice.clone(), |el, outcome_result| {
+                        let (kind, msg) = outcome(outcome_result);
+                        el.child(kit::status_line(
+                            "provider-default-prefer-result",
+                            kind,
+                            msg,
+                            cx,
+                        ))
+                    })
                 })
                 .when(none_selected, |el| {
                     el.child(kit::status_line(
@@ -2307,7 +2436,6 @@ impl ProvidersView {
                     .as_ref()
                     .filter(|(k, _)| k == &key)
                     .map(|(_, e)| e.clone());
-                let model_saving = self.model_saving.as_deref() == Some(provider.id.as_str());
                 let other_open = self
                     .other_model
                     .as_ref()
@@ -2427,7 +2555,9 @@ impl ProvidersView {
                         .outline()
                         .disabled(saving)
                         .label(i18n::t_in(locale, Key::SettingsProvidersModelUseAction))
-                        .on_click(cx.listener(|this, _, _, cx| this.submit_other_model(cx)));
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.submit_other_model(window, cx)),
+                        );
                     let cancel_btn = Button::new("provider-default-other-cancel")
                         .small()
                         .ghost()
@@ -2456,12 +2586,9 @@ impl ProvidersView {
                                     row()
                                         .gap(kit::SPACE_1)
                                         .flex_wrap()
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w(gpui::rems(12.))
-                                                .child(Input::new(&input).aria_label(label)),
-                                        )
+                                        .child(div().flex_1().min_w(gpui::rems(12.)).child(
+                                            Input::new(&input).aria_label(label).disabled(saving),
+                                        ))
                                         .child(use_btn)
                                         .child(cancel_btn)
                                 },
@@ -2497,15 +2624,17 @@ impl ProvidersView {
                         |this, _, cx| this.refresh_default_models(cx),
                     ));
                 } else if let Some(l) = &list {
-                    let last_run = match resolved_last_run_model(config, &provider, l) {
-                        Some(model) => i18n::fmt_in(
-                            locale,
-                            Key::SettingsProvidersLastRunModel,
-                            &[("model", model)],
-                        ),
-                        None => i18n::t_in(locale, Key::SettingsProvidersLastRunNever).to_owned(),
-                    };
-                    row_el = row_el.child(muted("provider-default-last-run", last_run, cx));
+                    if let Some(model) = resolved_last_run_model(config, &provider, l) {
+                        row_el = row_el.child(muted(
+                            "provider-default-last-run",
+                            i18n::fmt_in(
+                                locale,
+                                Key::SettingsProvidersLastRunModel,
+                                &[("model", model)],
+                            ),
+                            cx,
+                        ));
+                    }
                     if l.source == MODEL_SOURCE_NONE {
                         row_el = row_el.child(muted(
                             "provider-default-models-source-note",
@@ -4065,7 +4194,7 @@ pub(crate) mod tests {
     ) {
         let dir = tempfile::tempdir().unwrap();
         let state = providers_state(cx, dir.path());
-        let summary = cx.new(|cx| ProvidersView::new(state.clone(), ProviderScope::Summaries, cx));
+        let summary = cx.new(|cx| ProvidersView::new(state.clone(), ProviderScope::All, cx));
         let search = cx.new(|cx| ProvidersView::new(state.clone(), ProviderScope::Search, cx));
 
         // Loading while neither view finished reloading.
@@ -4390,7 +4519,7 @@ pub(crate) mod tests {
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
             assert_eq!(
                 tree.read(tree.find("provider-default-none-hint")).1,
-                "Automatic summaries won’t run until a default provider is chosen."
+                "Automatic summaries won't run until a default provider is chosen."
             );
             let snapshots = gpui::base::test_support::snapshots(window);
             let model_combo = snapshots
@@ -4438,10 +4567,7 @@ pub(crate) mod tests {
         assert!(args_log(dir.path()).contains("providers set-model cli-a --model beta"));
         visual.update(|window, cx| {
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
-            assert_eq!(
-                tree.read(tree.find("provider-default-last-run")).1,
-                "Not run yet."
-            );
+            assert!(tree.all("provider-default-last-run").is_empty());
         });
 
         // Selecting Provider default runs `--default`.
@@ -4469,7 +4595,7 @@ pub(crate) mod tests {
             assert_eq!(
                 tree.read(tree.find("provider-default-models-source-note"))
                     .1,
-                "This provider doesn’t list models here; type a model name if you want to pin one."
+                "This provider doesn't list models here; type a model name if you want to pin one."
             );
         });
 
@@ -4672,17 +4798,77 @@ pub(crate) mod tests {
             );
         });
 
-        // Clear failure -> succeeds and closes draft.
+        // Clear failure -> succeeds, closes draft, and returns focus to the model picker.
         std::fs::remove_file(&fail_set_model).unwrap();
         click(&mut visual, "provider-default-other-use", Role::Button);
         visual.run_until_parked();
         assert!(args_log(dir.path()).contains("providers set-model cli-a --model custom-v2"));
-        view.read_with(cx, |this, _| {
+        visual.update(|window, cx| {
+            let this = view.read(cx);
             assert!(this.other_model.is_none());
             assert_eq!(
                 this.model_notice.as_ref(),
                 Some(&("cli-a".to_owned(), Ok("Model updated.".to_owned())))
             );
+            assert!(
+                this.default_model_picker_focus
+                    .borrow()
+                    .as_ref()
+                    .expect("model picker focus captured")
+                    .is_focused(window)
+            );
+        });
+
+        // Mid-save input edit is preserved across Ok(_) and input renders disabled while saving.
+        view.update_in(&mut visual, |this, window, cx| {
+            this.open_other_model("cli-a".into(), window, cx);
+            this.other_model
+                .as_ref()
+                .unwrap()
+                .input
+                .update(cx, |i, cx| i.set_value("custom-v3", window, cx));
+            this.submit_other_model(window, cx);
+        });
+        draw(&mut visual);
+        visual.update(|window, cx| {
+            let input = {
+                let draft = view
+                    .read(cx)
+                    .other_model
+                    .as_ref()
+                    .expect("draft while saving");
+                assert!(draft.saving);
+                draft.input.clone()
+            };
+            let snapshots = gpui::base::test_support::snapshots(window);
+            let use_btn = snapshots
+                .iter()
+                .find(|n| {
+                    n.path()
+                        .last()
+                        .is_some_and(|p| p.to_string() == "provider-default-other-use")
+                })
+                .expect("use button snapshot");
+            assert_eq!(use_btn.disabled(), Some(true));
+            let cancel_btn = snapshots
+                .iter()
+                .find(|n| {
+                    n.path()
+                        .last()
+                        .is_some_and(|p| p.to_string() == "provider-default-other-cancel")
+                })
+                .expect("cancel button snapshot");
+            assert_eq!(cancel_btn.disabled(), Some(true));
+            input.update(cx, |i, cx| i.set_value("custom-v4", window, cx));
+        });
+        visual.run_until_parked();
+        view.read_with(cx, |this, cx| {
+            let draft = this
+                .other_model
+                .as_ref()
+                .expect("draft with mid-save edits must stay open");
+            assert!(!draft.saving);
+            assert_eq!(draft.input.read(cx).value(), "custom-v4");
         });
 
         // Switching provider while Other… is open reconciles & drops stale draft.
@@ -4782,5 +4968,289 @@ pub(crate) mod tests {
             Config::default(),
         );
         assert!(ids.contains(&format!("provider-name-{GEMINI_CLI_ID}")));
+    }
+
+    #[gpui::test]
+    fn http_key_change_invalidates_model_cache_and_error_and_list_error_hides_default_card(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::ui::kit::dialog_gate::draw;
+
+        let dir = tempfile::tempdir().unwrap();
+        let consented_at = Some("2026-11-14T00:00:00+00:00".parse().unwrap());
+        let mut config = Config::default();
+        config.providers.insert(
+            "http-b".into(),
+            ProviderConfig {
+                enabled: true,
+                consented_at,
+                base_url: Some("http://127.0.0.1:11434/v1".into()),
+                model: Some("gpt-4o-mini".into()),
+            },
+        );
+        config.profile.llm = vec!["http-b".into()];
+
+        let list_payload = serde_json::json!({"providers": [
+            {"id": "http-b", "name": "HTTP Beta", "runtime": "openai-compatible-http",
+             "purpose": "llm", "enabled": true, "consented": true,
+             "origin": "http://127.0.0.1:11434", "consent_text": "Terms B.",
+             "has_key": true, "detection": {"status": "ready"}}
+        ]});
+
+        let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+        let list_path = dir.path().join("providers.json");
+        let models_path = dir.path().join("models.json");
+        let fail_list = dir.path().join("fail-list");
+        let fail_models = dir.path().join("fail-models");
+        std::fs::write(&list_path, list_payload.to_string()).unwrap();
+        std::fs::write(&fail_list, b"1").unwrap();
+        write_models_file(
+            dir.path(),
+            serde_json::json!({"source": "api", "models": [{"id": "old-key-model"}]}),
+        );
+        config.save(&paths.data_dir).unwrap();
+
+        let cli = super::super::tests::TestCli::fake({
+            let list_path = list_path.clone();
+            let models_path = models_path.clone();
+            let fail_list = fail_list.clone();
+            let fail_models = fail_models.clone();
+            move |req, _| {
+                let words = req.words();
+                let second = words.get(1).map(|w| w.as_ref()).unwrap_or("");
+                if second == "list" && fail_list.is_file() {
+                    return Err(crate::jobs::CliError::answered(
+                        "io",
+                        "synthetic list error",
+                    ));
+                }
+                if second == "models" {
+                    if fail_models.is_file() {
+                        return Err(crate::jobs::CliError::answered("io", "401 invalid API key"));
+                    }
+                    let bytes = std::fs::read(&models_path).unwrap();
+                    return crate::test_support::cli_result_raw(0, &bytes);
+                }
+                let bytes = std::fs::read(&list_path).unwrap();
+                crate::test_support::cli_result_raw(0, &bytes)
+            }
+        });
+        let library = Library::open(dir.path().join("lib")).unwrap();
+        let state = cx.new(|cx| AppState::new(cli.into_init(paths, config, library), cx));
+
+        let (view, window) = providers_root(cx, state.clone());
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        draw(&mut visual);
+
+        // Failed initial `providers list` hides Default for summaries (avoids false "turn on below" flash).
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            tree.find("providers-error");
+            assert!(tree.all("provider-default-heading").is_empty());
+        });
+
+        // Recover `providers list` -> loads `old-key-model`.
+        std::fs::remove_file(&fail_list).unwrap();
+        view.update_in(&mut visual, |this, _, cx| {
+            this.reload(cx);
+        });
+        visual.run_until_parked();
+        view.read_with(cx, |this, cx| {
+            let key = model_cache_key("http-b", this.state.read(cx).config());
+            assert_eq!(
+                this.state.read(cx).model_list(&key).unwrap().models[0].id,
+                "old-key-model"
+            );
+        });
+
+        // Update API key via `save_api_key` with unchanged base_url & model -> invalidates cache & fetches new list.
+        write_models_file(
+            dir.path(),
+            serde_json::json!({"source": "api", "models": [{"id": "new-key-model"}]}),
+        );
+        view.update_in(&mut visual, |this, window, cx| {
+            this.open_key_form("http-b".into(), window, cx);
+            this.key_form
+                .as_ref()
+                .unwrap()
+                .input
+                .update(cx, |i, cx| i.set_value("sk-fresh-123", window, cx));
+            this.save_api_key("http-b".into(), cx);
+        });
+        visual.run_until_parked();
+        view.read_with(cx, |this, cx| {
+            let key = model_cache_key("http-b", this.state.read(cx).config());
+            assert!(this.models_error.is_none());
+            assert_eq!(
+                this.state.read(cx).model_list(&key).unwrap().models[0].id,
+                "new-key-model"
+            );
+        });
+
+        // Auth failure caches models_error -> `save_http_form` with a new key clears error & reloads.
+        std::fs::write(&fail_models, b"1").unwrap();
+        view.update_in(&mut visual, |this, _, cx| {
+            this.refresh_default_models(cx);
+        });
+        visual.run_until_parked();
+        view.read_with(cx, |this, _| {
+            assert!(this.models_error.is_some());
+        });
+
+        std::fs::remove_file(&fail_models).unwrap();
+        write_models_file(
+            dir.path(),
+            serde_json::json!({"source": "api", "models": [{"id": "recovered-model"}]}),
+        );
+        view.update_in(&mut visual, |this, window, cx| {
+            let row = this.rows[0].clone();
+            this.open_http_form(&row, cx.focus_handle(), window, cx);
+            this.http_form
+                .as_ref()
+                .unwrap()
+                .key
+                .update(cx, |i, cx| i.set_value("sk-recovered", window, cx));
+            this.save_http_form(window, cx);
+        });
+        visual.run_until_parked();
+        view.read_with(cx, |this, cx| {
+            let key = model_cache_key("http-b", this.state.read(cx).config());
+            assert!(this.models_error.is_none());
+            assert_eq!(
+                this.state.read(cx).model_list(&key).unwrap().models[0].id,
+                "recovered-model"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn model_saving_blocks_provider_switch_and_other_submit_and_prefer_shows_card_feedback(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::ui::kit::dialog_gate::draw;
+
+        let dir = tempfile::tempdir().unwrap();
+        let consented_at = Some("2026-11-14T00:00:00+00:00".parse().unwrap());
+        let mut config = Config::default();
+        config.providers.insert(
+            "cli-a".into(),
+            ProviderConfig {
+                enabled: true,
+                consented_at,
+                ..Default::default()
+            },
+        );
+        config.providers.insert(
+            "cli-b".into(),
+            ProviderConfig {
+                enabled: true,
+                consented_at,
+                ..Default::default()
+            },
+        );
+        config.profile.llm = vec!["cli-a".into(), "cli-b".into()];
+
+        let list_payload = serde_json::json!({"providers": [
+            {"id": "cli-a", "name": "CLI Alpha", "runtime": "agent-cli", "purpose": "llm",
+             "enabled": true, "consented": true, "detection": {"status": "ready"},
+             "consent_text": "Terms A.", "has_key": null},
+            {"id": "cli-b", "name": "CLI Beta", "runtime": "agent-cli", "purpose": "llm",
+             "enabled": true, "consented": true, "detection": {"status": "ready"},
+             "consent_text": "Terms B.", "has_key": null}
+        ]});
+
+        let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+        let cli = synthetic_providers_cli(dir.path(), &paths.data_dir);
+        std::fs::write(dir.path().join("providers.json"), list_payload.to_string()).unwrap();
+        write_models_file(
+            dir.path(),
+            serde_json::json!({"source": "cli", "models": [{"id": "alpha"}, {"id": "beta"}]}),
+        );
+        config.save(&paths.data_dir).unwrap();
+        let library = Library::open(dir.path().join("lib")).unwrap();
+        let state = cx.new(|cx| AppState::new(cli.into_init(paths, config, library), cx));
+
+        let (view, window) = providers_root(cx, state.clone());
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        draw(&mut visual);
+
+        // `prefer()` reports its outcome directly inside Default for summaries.
+        view.update_in(&mut visual, |this, _, cx| {
+            this.prefer("cli-b".into(), cx);
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("provider-default-prefer-result")).1,
+                "CLI Beta is now used for automatic summaries."
+            );
+        });
+
+        // Switch active back to cli-a, then start a model save and inspect in-flight gating.
+        state.update(cx, |s, cx| {
+            let mut cfg = s.config().clone();
+            cfg.profile.llm = vec!["cli-a".into(), "cli-b".into()];
+            s.set_config(cfg, cx);
+        });
+        visual.run_until_parked();
+
+        view.update_in(&mut visual, |this, window, cx| {
+            this.select_default_model("cli-a", "alpha", window, cx);
+            assert!(this.model_saving.is_some());
+        });
+        draw(&mut visual);
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("provider-default-model-saving")).1,
+                "Saving…"
+            );
+            let snapshots = gpui::base::test_support::snapshots(window);
+            for id in [
+                "provider-default-provider",
+                "provider-default-model",
+                "provider-default-models-refresh",
+            ] {
+                let snap = snapshots
+                    .iter()
+                    .find(|n| n.path().last().is_some_and(|p| p.to_string() == id))
+                    .unwrap_or_else(|| panic!("missing snapshot for {id}"));
+                assert_eq!(
+                    snap.disabled(),
+                    Some(true),
+                    "{id} must be disabled while saving"
+                );
+            }
+        });
+
+        // External switch to cli-b during cli-a's in-flight save keeps controls gated and drops B's picks.
+        state.update(cx, |s, cx| {
+            let mut cfg = s.config().clone();
+            cfg.profile.llm = vec!["cli-b".into(), "cli-a".into()];
+            s.set_config(cfg, cx);
+        });
+        draw(&mut visual);
+        view.update_in(&mut visual, |this, window, cx| {
+            this.select_default_model("cli-b", "beta", window, cx);
+            this.open_other_model("cli-b".into(), window, cx);
+            assert!(this.other_model.is_none());
+        });
+
+        visual.run_until_parked();
+        let log = args_log(dir.path());
+        assert!(log.contains("providers set-model cli-a --model alpha"));
+        assert!(!log.contains("set-model cli-b"));
+        visual.update(|window, cx| {
+            assert!(view.read(cx).model_saving.is_none());
+            let snapshots = gpui::base::test_support::snapshots(window);
+            for id in ["provider-default-provider", "provider-default-model"] {
+                let snap = snapshots
+                    .iter()
+                    .find(|n| n.path().last().is_some_and(|p| p.to_string() == id))
+                    .unwrap();
+                assert_ne!(snap.disabled(), Some(true), "{id} should unlock after save");
+            }
+        });
     }
 }

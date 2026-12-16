@@ -2063,6 +2063,13 @@ impl SettingsView {
                     this.words.update(cx, |input, cx| {
                         input.set_placeholder(placeholder, window, cx);
                     });
+                    let instructions_placeholder = crate::i18n::t(
+                        crate::i18n::Key::SettingsSummariesInstructionsPlaceholder,
+                        cx,
+                    );
+                    this.summary_instructions.update(cx, |input, cx| {
+                        input.set_placeholder(instructions_placeholder, window, cx);
+                    });
                     this.speaker_grouping.refresh_locale(window, cx);
                     cx.notify();
                 }),
@@ -8803,7 +8810,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
             window.draw(cx).clear(cx);
             gpui::base::test_support::snapshots(window)
                 .into_iter()
-                .find(|node| node.label() == Some("Don’t save"))
+                .find(|node| node.label() == Some("Don't save"))
                 .expect("discard button")
                 .bounds()
                 .center()

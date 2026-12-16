@@ -3135,6 +3135,10 @@ impl ModelLists {
     pub fn remove(&mut self, key: &ModelCacheKey) {
         self.0.remove(key);
     }
+
+    pub fn remove_provider(&mut self, provider: &str) {
+        self.0.retain(|k, _| k.0 != provider);
+    }
 }
 
 #[cfg(test)]

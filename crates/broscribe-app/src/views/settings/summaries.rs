@@ -210,7 +210,7 @@ impl SettingsView {
         let config = self.state.read(cx).config();
         let disabled = if self.maintenance.is_busy(operation, cx) {
             Some(i18n::t_in(locale, Key::SettingsSummariesBulkBusy))
-        } else if self.providers.read(cx).summary_rows(config).is_empty() {
+        } else if !self.providers.read(cx).has_active_summary_provider(config) {
             Some(i18n::t_in(locale, Key::SettingsSummariesBulkNoProvider))
         } else {
             None
@@ -258,6 +258,29 @@ mod tests {
         visual.update(|window, cx| {
             view.update(cx, |this, cx| {
                 this.set_page(SettingsPage::SummariesAndAi, window, cx);
+            });
+        });
+        for locale in [Locale::PtBr, Locale::FrFr, Locale::EnUs] {
+            visual.update(|window, cx| {
+                i18n::apply_locale(locale, cx);
+                window.refresh();
+            });
+            visual.run_until_parked();
+            visual.update(|window, cx| {
+                let expected_placeholder =
+                    i18n::t_in(locale, Key::SettingsSummariesInstructionsPlaceholder);
+                window.draw(cx).clear(cx);
+                let snapshots = gpui::base::test_support::snapshots(window);
+                assert!(
+                    snapshots
+                        .iter()
+                        .any(|n| n.placeholder() == Some(expected_placeholder)),
+                    "expected live-updated summary instructions placeholder {expected_placeholder:?}"
+                );
+            });
+        }
+        visual.update(|window, cx| {
+            view.update(cx, |this, cx| {
                 this.summary_instructions
                     .update(cx, |input, cx| input.set_value("Éco", window, cx));
             });
@@ -365,8 +388,9 @@ mod tests {
         cx.update(crate::ui::theme::init);
         let view_slot: Rc<RefCell<Option<Entity<SettingsView>>>> = Rc::default();
         let slot = view_slot.clone();
+        let view_state = state.clone();
         let (_, visual) = cx.add_window_view(move |window, cx| {
-            let view = cx.new(|cx| SettingsView::new(state, deps, window, cx));
+            let view = cx.new(|cx| SettingsView::new(view_state, deps, window, cx));
             *slot.borrow_mut() = Some(view.clone());
             gpui::component::Root::new(view, window, cx)
         });
@@ -390,6 +414,29 @@ mod tests {
                 tree.all("summary-no-provider").is_empty(),
                 "no warning when a consented LLM provider exists"
             );
+        });
+
+        // Excluding the consented provider via profile.llm shows summary-no-provider and disables Bulk summary.
+        visual.update(|_, cx| {
+            state.update(cx, |s, cx| {
+                let mut cfg = s.config().clone();
+                cfg.profile.llm = vec!["other-disabled".into()];
+                s.set_config(cfg, cx);
+            });
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            tree.find("summary-no-provider");
+            let bulk = gpui::base::test_support::snapshots(window)
+                .into_iter()
+                .find(|n| {
+                    n.path()
+                        .last()
+                        .is_some_and(|p| p.to_string() == "settings-batch-summary")
+                })
+                .expect("bulk summary button snapshot");
+            assert_eq!(bulk.disabled(), Some(true));
         });
     }
 }

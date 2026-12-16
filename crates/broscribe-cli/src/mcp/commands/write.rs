@@ -1868,7 +1868,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Set a provider's model.",
+        description = "Set a provider's model (null resets CLI providers to default).",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
