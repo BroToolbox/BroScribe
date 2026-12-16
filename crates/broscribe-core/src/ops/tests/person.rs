@@ -411,3 +411,274 @@ fn an_edit_never_overwrites_an_undo_history_it_cannot_read() {
     fs::rename(&history, lib.root().join("set-aside.json")).unwrap();
     assert!(edit(&lib, &rename("Ana Costa")).unwrap().changed);
 }
+
+#[test]
+fn company_and_role_validate_edit_clear_and_undo() {
+    use crate::names::validate_optional_person_field;
+    assert_eq!(
+        validate_optional_person_field("company", None).unwrap(),
+        None
+    );
+    assert_eq!(
+        validate_optional_person_field("company", Some("   ")).unwrap(),
+        None
+    );
+    assert_eq!(
+        validate_optional_person_field("company", Some("  Northstar Labs  ")).unwrap(),
+        Some("Northstar Labs".into())
+    );
+    assert_eq!(
+        code(validate_optional_person_field(
+            "company",
+            Some("Line1\nLine2")
+        )),
+        "invalid_input"
+    );
+    assert_eq!(
+        code(validate_optional_person_field(
+            "company",
+            Some("Acme\u{202E}Corp")
+        )),
+        "invalid_input"
+    );
+    assert_eq!(
+        code(validate_optional_person_field("role", Some("Lead\x1b[31m"))),
+        "invalid_input"
+    );
+    let too_long = "x".repeat(crate::names::NAME_MAX_CHARS + 1);
+    assert_eq!(
+        code(validate_optional_person_field("role", Some(&too_long))),
+        "invalid_input"
+    );
+
+    let (_tmp, lib) = library();
+    let created = lib
+        .write(|tx| {
+            let mut index = crate::index::Index::open(tx.library().root())?;
+            add_person(
+                tx,
+                &mut index,
+                &NewPersonSpec {
+                    name: "Clara Fiction".into(),
+                    aliases: vec!["  CF  ".into()],
+                    emails: vec!["clara@example.invalid".into()],
+                    company: Some("  Northstar Labs  ".into()),
+                    role: Some("  Staff Engineer  ".into()),
+                    notes: String::new(),
+                },
+            )
+        })
+        .unwrap();
+    assert_eq!(created.aliases, vec!["CF"]);
+    assert_eq!(created.company.as_deref(), Some("Northstar Labs"));
+    assert_eq!(created.role.as_deref(), Some("Staff Engineer"));
+    let listed = crate::index::Index::open_readonly(lib.root())
+        .unwrap()
+        .list_people()
+        .unwrap();
+    let clara_row = listed.iter().find(|p| p.id == created.id).unwrap();
+    assert_eq!(clara_row.company.as_deref(), Some("Northstar Labs"));
+    assert_eq!(clara_row.role.as_deref(), Some("Staff Engineer"));
+
+    // None -> Some("Acme") -> Undo -> None, then Some("Beta") -> clear "" -> Undo -> Some("Beta").
+    let bare = lib
+        .write(|tx| {
+            let mut index = crate::index::Index::open(tx.library().root())?;
+            add_person(
+                tx,
+                &mut index,
+                &NewPersonSpec {
+                    name: "Dara Fiction".into(),
+                    ..NewPersonSpec::default()
+                },
+            )
+        })
+        .unwrap();
+    let set_crm = lib
+        .write(|tx| {
+            let mut index = crate::index::Index::open(tx.library().root())?;
+            edit_person(
+                tx,
+                &mut index,
+                &bare.id,
+                &PersonEditSpec {
+                    company: Some("  Acme Corp  ".into()),
+                    role: Some("Director".into()),
+                    ..PersonEditSpec::default()
+                },
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        set_crm.fields,
+        vec![PersonField::Company, PersonField::Role]
+    );
+    assert_eq!(set_crm.person.company.as_deref(), Some("Acme Corp"));
+    assert_eq!(set_crm.person.role.as_deref(), Some("Director"));
+
+    let undone = lib
+        .write(|tx| {
+            let mut index = crate::index::Index::open(tx.library().root())?;
+            undo_person_edit(
+                tx,
+                &mut index,
+                &bare.id,
+                set_crm.undo_id.as_deref().unwrap(),
+            )
+        })
+        .unwrap();
+    assert_eq!(undone.person.company, None);
+    assert_eq!(undone.person.role, None);
+
+    lib.write(|tx| {
+        let mut index = crate::index::Index::open(tx.library().root())?;
+        edit_person(
+            tx,
+            &mut index,
+            &bare.id,
+            &PersonEditSpec {
+                company: Some("Beta Inc".into()),
+                ..PersonEditSpec::default()
+            },
+        )
+    })
+    .unwrap();
+    let cleared = lib
+        .write(|tx| {
+            let mut index = crate::index::Index::open(tx.library().root())?;
+            edit_person(
+                tx,
+                &mut index,
+                &bare.id,
+                &PersonEditSpec {
+                    company: Some("   ".into()),
+                    ..PersonEditSpec::default()
+                },
+            )
+        })
+        .unwrap();
+    assert_eq!(cleared.person.company, None);
+    let restored = lib
+        .write(|tx| {
+            let mut index = crate::index::Index::open(tx.library().root())?;
+            undo_person_edit(
+                tx,
+                &mut index,
+                &bare.id,
+                cleared.undo_id.as_deref().unwrap(),
+            )
+        })
+        .unwrap();
+    assert_eq!(restored.person.company.as_deref(), Some("Beta Inc"));
+
+    // An unrelated undo (only changing `name`) must leave `company` untouched.
+    let renamed = lib
+        .write(|tx| {
+            let mut index = crate::index::Index::open(tx.library().root())?;
+            edit_person(
+                tx,
+                &mut index,
+                &bare.id,
+                &PersonEditSpec {
+                    name: Some("Dara Renamed".into()),
+                    ..PersonEditSpec::default()
+                },
+            )
+        })
+        .unwrap();
+    let rename_undone = lib
+        .write(|tx| {
+            let mut index = crate::index::Index::open(tx.library().root())?;
+            undo_person_edit(
+                tx,
+                &mut index,
+                &bare.id,
+                renamed.undo_id.as_deref().unwrap(),
+            )
+        })
+        .unwrap();
+    assert_eq!(rename_undone.person.name, "Dara Fiction");
+    assert_eq!(rename_undone.person.company.as_deref(), Some("Beta Inc"));
+
+    // Legacy 5-field PersonRevision (without company/role) passes unrelated field fences and
+    // fails closed with `stale_person` when editing company/role against a populated field.
+    let current = person_state(&lib, &bare.id).unwrap().revision;
+    let legacy: PersonRevision = serde_json::from_value(serde_json::json!({
+        "revision": current.revision,
+        "name": current.name,
+        "aliases": current.aliases,
+        "emails": current.emails,
+        "notes": current.notes,
+    }))
+    .unwrap();
+    assert_eq!(legacy.company, "");
+    assert_eq!(legacy.role, "");
+    let stale_company = lib.write(|tx| {
+        let mut index = crate::index::Index::open(tx.library().root())?;
+        edit_person(
+            tx,
+            &mut index,
+            &bare.id,
+            &PersonEditSpec {
+                expected: Some(legacy.clone()),
+                company: Some("Gamma".into()),
+                ..PersonEditSpec::default()
+            },
+        )
+    });
+    assert_eq!(code(stale_company), "stale_person");
+    let stale_unset_role = lib.write(|tx| {
+        let mut index = crate::index::Index::open(tx.library().root())?;
+        edit_person(
+            tx,
+            &mut index,
+            &bare.id,
+            &PersonEditSpec {
+                expected: Some(legacy.clone()),
+                role: Some("Advisor".into()),
+                ..PersonEditSpec::default()
+            },
+        )
+    });
+    assert_eq!(code(stale_unset_role), "stale_person");
+    let ok_notes = lib
+        .write(|tx| {
+            let mut index = crate::index::Index::open(tx.library().root())?;
+            edit_person(
+                tx,
+                &mut index,
+                &bare.id,
+                &PersonEditSpec {
+                    expected: Some(legacy),
+                    notes: Some("Unrelated note".into()),
+                    ..PersonEditSpec::default()
+                },
+            )
+        })
+        .unwrap();
+    assert_eq!(ok_notes.person.company.as_deref(), Some("Beta Inc"));
+
+    // Explicit legacy pre-E6 `.edit-undo.json` entry (without company/role) restores name
+    // cleanly without touching existing CRM fields.
+    let name_hash = crate::schema::sha256_hex(ok_notes.person.name.as_bytes());
+    let pre_e6_history = serde_json::json!({
+        "schema_version": 1,
+        "entries": [{
+            "id": "legacy-pre-e6",
+            "at": chrono::Utc::now().to_rfc3339(),
+            "before": { "name": "Pre-E6 Name" },
+            "after": { "name": name_hash }
+        }]
+    });
+    let history_path = lib.person_dir(&bare.id).join(PERSON_UNDO_FILE);
+    fs::write(&history_path, serde_json::to_vec(&pre_e6_history).unwrap()).unwrap();
+    let legacy_undone = lib
+        .write(|tx| {
+            let mut index = crate::index::Index::open(tx.library().root())?;
+            undo_person_edit(tx, &mut index, &bare.id, "legacy-pre-e6")
+        })
+        .unwrap();
+    assert_eq!(legacy_undone.person.name, "Pre-E6 Name");
+    assert_eq!(legacy_undone.person.company.as_deref(), Some("Beta Inc"));
+    assert_eq!(legacy_undone.person.role, None);
+}

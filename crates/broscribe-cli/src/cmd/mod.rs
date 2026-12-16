@@ -303,8 +303,25 @@ pub(crate) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<()> {
             Some(PeopleCmd::MergePreview { a, b }) => identity_review::merge_preview(ctx, &a, &b),
             Some(PeopleCmd::Merge { resume, .. }) => identity_review::merge(ctx, resume),
             Some(PeopleCmd::NotSame { a, b }) => identity_review::not_same(ctx, &a, &b),
-            Some(PeopleCmd::Add { .. }) => {
-                let spec = ctx.input_json("people add")?;
+            Some(PeopleCmd::Add(a)) => {
+                let spec = if a.spec_stdin {
+                    ctx.input_json("people add")?
+                } else {
+                    let notes = a
+                        .notes_file
+                        .as_deref()
+                        .map(|p| std::fs::read_to_string(p).map_err(|e| Error::io_at(p, e)))
+                        .transpose()?
+                        .unwrap_or_default();
+                    broscribe_core::ops::NewPersonSpec {
+                        name: a.name.unwrap_or_default(),
+                        aliases: a.aliases,
+                        emails: a.emails,
+                        company: a.company,
+                        role: a.role,
+                        notes,
+                    }
+                };
                 meeting_edits::add_person(ctx, spec)
             }
             Some(PeopleCmd::Show { person }) => read::person(ctx, &person),

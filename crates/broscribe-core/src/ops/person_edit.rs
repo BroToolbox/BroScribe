@@ -52,6 +52,8 @@ pub enum PersonField {
     Name,
     Aliases,
     Emails,
+    Company,
+    Role,
     Notes,
 }
 
@@ -61,6 +63,8 @@ impl PersonField {
             Self::Name => "name",
             Self::Aliases => "aliases",
             Self::Emails => "emails",
+            Self::Company => "company",
+            Self::Role => "role",
             Self::Notes => "notes",
         }
     }
@@ -76,6 +80,10 @@ pub struct PersonRevision {
     pub name: String,
     pub aliases: String,
     pub emails: String,
+    #[serde(default)]
+    pub company: String,
+    #[serde(default)]
+    pub role: String,
     pub notes: String,
 }
 
@@ -87,6 +95,8 @@ impl PersonRevision {
             name: sha256_hex(person.name.as_bytes()),
             aliases: list_hash(&person.aliases)?,
             emails: list_hash(&person.emails)?,
+            company: sha256_hex(person.company.as_deref().unwrap_or("").as_bytes()),
+            role: sha256_hex(person.role.as_deref().unwrap_or("").as_bytes()),
             notes: sha256_hex(notes.as_bytes()),
         })
     }
@@ -97,6 +107,8 @@ impl PersonRevision {
             PersonField::Name => &self.name,
             PersonField::Aliases => &self.aliases,
             PersonField::Emails => &self.emails,
+            PersonField::Company => &self.company,
+            PersonField::Role => &self.role,
             PersonField::Notes => &self.notes,
         }
     }
@@ -155,6 +167,12 @@ pub struct PersonEditSpec {
     pub add_emails: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub remove_emails: Vec<String>,
+    /// The new company; empty clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub company: Option<String>,
+    /// The new role; empty clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
     /// The new notes; empty clears them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
@@ -173,6 +191,12 @@ impl PersonEditSpec {
         }
         if self.emails.is_some() || !self.add_emails.is_empty() || !self.remove_emails.is_empty() {
             out.insert(PersonField::Emails);
+        }
+        if self.company.is_some() {
+            out.insert(PersonField::Company);
+        }
+        if self.role.is_some() {
+            out.insert(PersonField::Role);
         }
         if self.notes.is_some() {
             out.insert(PersonField::Notes);
@@ -198,12 +222,18 @@ pub struct PersonEditOutcome {
 }
 
 /// Input for a manual, name-only person without a voiceprint.
-#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+#[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct NewPersonSpec {
     pub name: String,
     #[serde(default)]
+    pub aliases: Vec<String>,
+    #[serde(default)]
     pub emails: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub company: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
     #[serde(default)]
     pub notes: String,
 }
@@ -213,16 +243,24 @@ pub fn add_person(tx: &mut WriteTx<'_>, index: &mut Index, spec: &NewPersonSpec)
         tx.library().new_person_id(),
         names::validate_name(&spec.name)?,
     );
+    let aliases = edit_list(&[], Some(&spec.aliases), &[], &[], |a| {
+        names::validate_name(a).map(str::to_owned)
+    })?;
     let emails = edit_list(&[], Some(&spec.emails), &[], &[], |e| {
         validate_email(e).map(str::to_owned)
     })?;
     check_emails_free(tx.library(), &person.id, &person, &emails)?;
+    let company = names::validate_optional_person_field("company", spec.company.as_deref())?;
+    let role = names::validate_optional_person_field("role", spec.role.as_deref())?;
     if spec.notes.len() > PERSON_NOTES_MAX_BYTES {
         return Err(Error::InvalidInput(format!(
             "notes longer than {PERSON_NOTES_MAX_BYTES} bytes"
         )));
     }
+    person.aliases = aliases;
     person.emails = emails;
+    person.company = company;
+    person.role = role;
     tx.save_person_with_notes(&person, &spec.notes)?;
     let person = tx.library().load_person(&person.id)?;
     index.upsert_person(tx, &person)?;
@@ -290,6 +328,12 @@ pub fn edit_person(
         &spec.remove_emails,
         |e| validate_email(e).map(str::to_owned),
     )?;
+    if let Some(company) = &spec.company {
+        next.company = names::validate_optional_person_field("company", Some(company))?;
+    }
+    if let Some(role) = &spec.role {
+        next.role = names::validate_optional_person_field("role", Some(role))?;
+    }
     if let Some(n) = &spec.notes {
         if n.len() > PERSON_NOTES_MAX_BYTES {
             return Err(Error::InvalidInput(format!(
@@ -377,7 +421,7 @@ pub fn undo_person_edit(
 
     let mut next = state.person.clone();
     let mut notes = state.notes.clone();
-    entry.before.restore(&mut next, &mut notes);
+    entry.before.restore(&entry.after, &mut next, &mut notes);
     match check_emails_free(&lib, id, &state.person, &next.emails) {
         Ok(()) => {}
         Err(Error::InvalidInput(_)) => return Err(undo_unavailable(id, undo_id)),
@@ -462,6 +506,12 @@ fn changed_fields(
     }
     if after.emails != before.emails {
         out.push(PersonField::Emails);
+    }
+    if after.company != before.company {
+        out.push(PersonField::Company);
+    }
+    if after.role != before.role {
+        out.push(PersonField::Role);
     }
     if notes != before_notes {
         out.push(PersonField::Notes);
@@ -616,6 +666,10 @@ struct FieldValues {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     emails: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    company: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     notes: Option<String>,
 }
 
@@ -627,13 +681,20 @@ impl FieldValues {
                 PersonField::Name => out.name = Some(person.name.clone()),
                 PersonField::Aliases => out.aliases = Some(person.aliases.clone()),
                 PersonField::Emails => out.emails = Some(person.emails.clone()),
+                PersonField::Company => out.company = person.company.clone(),
+                PersonField::Role => out.role = person.role.clone(),
                 PersonField::Notes => out.notes = Some(notes.to_owned()),
             }
         }
         out
     }
 
-    fn restore(&self, person: &mut Person, notes: &mut String) {
+    fn restore(
+        &self,
+        after: &BTreeMap<PersonField, String>,
+        person: &mut Person,
+        notes: &mut String,
+    ) {
         if let Some(n) = &self.name {
             person.name.clone_from(n);
         }
@@ -642,6 +703,14 @@ impl FieldValues {
         }
         if let Some(e) = &self.emails {
             person.emails.clone_from(e);
+        }
+        // Key optional text restoration off `entry.after` so `None → Some(v) → Undo`
+        // accurately restores `None`, while older `.edit-undo.json` entries stay untouched.
+        if after.contains_key(&PersonField::Company) {
+            person.company = self.company.clone().filter(|s| !s.trim().is_empty());
+        }
+        if after.contains_key(&PersonField::Role) {
+            person.role = self.role.clone().filter(|s| !s.trim().is_empty());
         }
         if let Some(n) = &self.notes {
             notes.clone_from(n);

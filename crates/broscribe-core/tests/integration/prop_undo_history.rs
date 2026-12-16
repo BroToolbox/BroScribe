@@ -332,6 +332,7 @@ fn run_review_history_sequence(actions: &[ReviewAction]) -> std::result::Result<
                     name: (*name).to_owned(),
                     emails: vec![format!("user{i}@example.invalid")],
                     notes: String::new(),
+                    ..NewPersonSpec::default()
                 },
             )?;
             people.push(p.id);
@@ -656,6 +657,7 @@ proptest! {
                         name: "Seed Example".into(),
                         emails: vec!["seed@example.invalid".into()],
                         notes: "Seed notes".into(),
+                        ..NewPersonSpec::default()
                     },
                 )
             })
@@ -724,6 +726,7 @@ fn prop_review_edit_preserves_independent_edits_and_refuses_conflicts() {
                                 name: (*name).to_owned(),
                                 emails: vec![format!("ind{i}@example.invalid")],
                                 notes: String::new(),
+                                ..NewPersonSpec::default()
                             },
                         )?;
                         people.push(p.id);

@@ -45,6 +45,30 @@ pub fn validate_name(name: &str) -> Result<&str> {
     Ok(name)
 }
 
+/// Optional single-line person text field (`company` or `role`), trimmed:
+/// empty becomes `None`; rejects [`is_name_control`] characters and values
+/// over [`NAME_MAX_CHARS`].
+pub fn validate_optional_person_field(field: &str, value: Option<&str>) -> Result<Option<String>> {
+    let Some(raw) = value else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().any(is_name_control) {
+        return Err(Error::InvalidInput(format!(
+            "{field} must be one line of text without control characters"
+        )));
+    }
+    if trimmed.chars().count() > NAME_MAX_CHARS {
+        return Err(Error::InvalidInput(format!(
+            "{field} has at most {NAME_MAX_CHARS} characters"
+        )));
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
 /// Longest UI-observed speaker display name accepted after cleaning.
 pub const UI_NAME_MAX_CHARS: usize = 80;
 

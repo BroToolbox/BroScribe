@@ -215,6 +215,11 @@ pub struct IndexHealth {
     /// whose folders were removed by hand after a damaged-ledger refusal.
     pub meetings: BTreeSet<MeetingId>,
     pub people: BTreeSet<PersonId>,
+    /// True when an additive in-place schema upgrade left targeted backfill work
+    /// (re-reading canonical files into new columns/tables) while keeping
+    /// existing searches readable without a repair banner.
+    #[serde(skip_serializing_if = "schema::PendingBackfill::is_empty")]
+    backfill: schema::PendingBackfill,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub unreadable_folders: Vec<SkippedFile>,
     #[serde(skip)]
@@ -222,13 +227,25 @@ pub struct IndexHealth {
 }
 
 impl IndexHealth {
-    /// Every write reached a database that serves searches (or there is
-    /// nothing to index): nothing to repair.
+    /// Existing searches are current. Additive upgrades can still need maintenance.
     pub fn is_current(&self) -> bool {
         !self.rebuild
             && self.meetings.is_empty()
             && self.people.is_empty()
             && self.unreadable_folders.is_empty()
+    }
+
+    /// True when an additive in-place schema upgrade left targeted backfill work
+    /// (re-reading canonical files into new columns/tables) while keeping
+    /// existing searches readable without a repair banner.
+    pub fn backfill_pending(&self) -> bool {
+        self.backfill.any()
+    }
+
+    /// Whether [`Index::repair_pending`] or background index maintenance has
+    /// work to run, including additive schema backfills.
+    pub fn needs_maintenance(&self) -> bool {
+        !self.is_current() || self.backfill.any()
     }
 }
 
@@ -242,12 +259,23 @@ pub struct IndexRepairScope {
 }
 
 impl IndexRepairScope {
+    /// Number of person profiles covered by a pending additive backfill.
+    pub fn backfill_people(&self) -> usize {
+        if self.health.rebuild || !self.health.backfill_pending() {
+            return 0;
+        }
+        self.files
+            .keys()
+            .filter(|path| path.file_name().and_then(|n| n.to_str()) == Some(paths::PERSON_MD))
+            .count()
+    }
+
     /// Earlier phases or another repair may have completed some work while
     /// the writer was released. Allow a narrower plan, and report when it
     /// narrows. Refuse new work or revisions of files still in scope.
     pub fn check(&self, current: &Self) -> Result<bool> {
-        if current.health.is_current() {
-            return Ok(!self.health.is_current());
+        if !current.health.needs_maintenance() {
+            return Ok(self.health.needs_maintenance());
         }
         let changed = |message: &str| Error::Service {
             code: crate::confirmation::CHANGED_CODE,
@@ -255,6 +283,12 @@ impl IndexRepairScope {
         };
         if !self.health.rebuild && current.health.rebuild {
             return Err(changed("The search index now needs a full rebuild."));
+        }
+        if !self.health.rebuild
+            && !self.health.backfill_pending()
+            && current.health.backfill_pending()
+        {
+            return Err(changed("The search index now needs an upgrade backfill."));
         }
         if !self.health.rebuild
             && !(current.health.people.is_subset(&self.health.people)
@@ -288,6 +322,7 @@ impl IndexRepairScope {
             (false, true) => "Person files changed since the preview.",
             (false, false) => {
                 return Ok((self.health.rebuild && !current.health.rebuild)
+                    || (self.health.backfill_pending() && !current.health.backfill_pending())
                     || current.files.len() < self.files.len()
                     || (!self.health.rebuild
                         && (current.health.meetings.len() < self.health.meetings.len()
@@ -632,6 +667,33 @@ impl Index {
         Ok(())
     }
 
+    /// Gives CLI/MCP people reads a lock-gated chance to populate CRM columns
+    /// before reading. A busy or read-only library still serves fallback reads.
+    pub fn try_backfill_people_crm(lib: &Library, check: impl Fn() -> Result<()>) -> Result<()> {
+        check()?;
+        if !Self::path(lib.root()).is_file() || !Self::health(lib.root())?.backfill.people_crm {
+            return Ok(());
+        }
+        let writer = lib.clone().with_lock_wait(Duration::ZERO);
+        if let Err(error) = writer.write_checked(&check, |tx| {
+            // Another writer may already have finished the upgrade.
+            if !Self::health(tx.root())?.backfill.people_crm {
+                return Ok(());
+            }
+            let mut index = Self::open(tx.root())?;
+            backfill_people_crm_rows(
+                tx.library(),
+                &mut index,
+                &BTreeSet::new(),
+                &mut RepairReport::default(),
+            )
+        }) {
+            check()?;
+            tracing::debug!(%error, "People CRM backfill deferred during read");
+        }
+        Ok(())
+    }
+
     /// Whether the index is current with the library files and answers
     /// searches, and what must be repaired when it is not. Reads only, takes
     /// no lock, creates nothing: a missing database is never created, and
@@ -651,14 +713,21 @@ impl Index {
     pub fn health(lib_root: &Path) -> Result<IndexHealth> {
         // Skipped inputs are recorded before a rebuild publishes a ready database.
         // Never combine that new database with an older empty repair list.
-        let database = database_state(lib_root)?;
+        let (database, detected_backfill) = database_state(lib_root)?;
         let pending = read_pending(lib_root)?;
+        let rebuild = pending.rebuild || database.needs_rebuild();
+        let backfill = if rebuild {
+            schema::PendingBackfill::default()
+        } else {
+            detected_backfill
+        };
         Ok(IndexHealth {
             database,
-            rebuild: pending.rebuild || database.needs_rebuild(),
+            rebuild,
             meetings: pending.meetings,
             people: pending.people,
             unreadable_folders: Vec::new(),
+            backfill,
             manually_removed: BTreeSet::new(),
         })
     }
@@ -689,6 +758,10 @@ impl Index {
             };
             (person_ids_on_disk(lib)?, dirs)
         } else {
+            let mut people = health.people.clone();
+            if health.backfill.people_crm {
+                people.extend(person_ids_on_disk(lib)?);
+            }
             let dirs = lookup
                 .iter()
                 .flat_map(|lookup| {
@@ -698,7 +771,7 @@ impl Index {
                         .flat_map(|id| lookup.candidate_dirs(id).map(Path::to_owned))
                 })
                 .collect();
-            (health.people.iter().cloned().collect(), dirs)
+            (people.into_iter().collect(), dirs)
         };
         let files = people
             .into_iter()
@@ -752,7 +825,7 @@ impl Index {
         let root = lib.root();
         let health = Self::health_for(&lib)?;
         let mut report = RepairReport::default();
-        if health.is_current() {
+        if !health.needs_maintenance() {
             return Ok(report);
         }
         if health.rebuild {
@@ -797,6 +870,9 @@ impl Index {
                 }
             }
             repaired.insert(IndexItem::Person(id.clone()));
+        }
+        if health.backfill.people_crm {
+            backfill_people_crm_rows(&lib, &mut index, &health.people, &mut report)?;
         }
         let meetings = health
             .meetings
@@ -1176,7 +1252,7 @@ fn manually_removed_meetings(
 /// upgrades or writes it: a reader connection with `query_only` reads the
 /// layout marks. Without a database, a library with nothing to index needs
 /// none.
-fn database_state(lib_root: &Path) -> Result<IndexDatabase> {
+fn database_state(lib_root: &Path) -> Result<(IndexDatabase, schema::PendingBackfill)> {
     let path = Index::path(lib_root);
     if !path.is_file() {
         let indexable = match Library::open_existing(lib_root) {
@@ -1185,30 +1261,94 @@ fn database_state(lib_root: &Path) -> Result<IndexDatabase> {
             Err(Error::NotFound(_)) => false,
             Err(e) => return Err(e),
         };
-        return Ok(if indexable {
+        let state = if indexable {
             IndexDatabase::Missing
         } else {
             IndexDatabase::NotNeeded
-        });
+        };
+        return Ok((state, schema::PendingBackfill::default()));
     }
     let conn = open_reader(&path)?;
     conn.execute_batch("PRAGMA query_only = ON").map_err(db)?;
     Ok(match schema::stored_version(&conn)? {
-        None => IndexDatabase::Incomplete,
-        Some(v) if schema::is_migratable(v) => IndexDatabase::Outdated,
-        Some(INDEX_SCHEMA_VERSION) if !schema::is_complete(&conn)? => IndexDatabase::Incomplete,
-        Some(INDEX_SCHEMA_VERSION) if schema::rebuild_required(&conn)? => IndexDatabase::Outdated,
-        Some(INDEX_SCHEMA_VERSION) => IndexDatabase::Ready,
-        Some(_) => IndexDatabase::Incompatible,
+        None => (
+            IndexDatabase::Incomplete,
+            schema::PendingBackfill::default(),
+        ),
+        Some(v) if v < schema::REVIEW_EVIDENCE_VERSION && schema::is_migratable(v) => {
+            (IndexDatabase::Outdated, schema::PendingBackfill::default())
+        }
+        Some(v) if (schema::REVIEW_EVIDENCE_VERSION..=INDEX_SCHEMA_VERSION).contains(&v) => {
+            if !schema::is_complete(&conn)? {
+                (
+                    IndexDatabase::Incomplete,
+                    schema::PendingBackfill::default(),
+                )
+            } else if schema::rebuild_required(&conn)? {
+                (IndexDatabase::Outdated, schema::PendingBackfill::default())
+            } else {
+                let backfill = schema::PendingBackfill {
+                    people_crm: v < schema::PERSON_CRM_VERSION
+                        || schema::has_mark(&conn, schema::PEOPLE_CRM_BACKFILL)?,
+                };
+                (IndexDatabase::Ready, backfill)
+            }
+        }
+        Some(_) => (
+            IndexDatabase::Incompatible,
+            schema::PendingBackfill::default(),
+        ),
     })
 }
 
 fn review_upgrade_pending(conn: &Connection) -> Result<bool> {
     match schema::stored_version(conn)? {
         Some(INDEX_SCHEMA_VERSION) => schema::review_rebuild_required(conn),
-        Some(version) => Ok(schema::is_migratable(version)),
-        None => Ok(false),
+        Some(v) if schema::is_migratable(v) => {
+            Ok(v < schema::REVIEW_EVIDENCE_VERSION || schema::review_rebuild_required(conn)?)
+        }
+        _ => Ok(false),
     }
+}
+
+fn backfill_people_crm_rows(
+    lib: &Library,
+    index: &mut Index,
+    handled_people: &BTreeSet<PersonId>,
+    report: &mut RepairReport,
+) -> Result<()> {
+    let mut to_write = Vec::new();
+    let mut still_pending = BTreeSet::new();
+    for id in person_ids_on_disk(lib)? {
+        if handled_people.contains(&id) {
+            continue;
+        }
+        match lib.load_person(&id) {
+            Ok(person) => to_write.push(person),
+            Err(e) => {
+                report.skipped.push(SkippedFile {
+                    path: lib.person_dir(&id).join(paths::PERSON_MD),
+                    error: e.to_string(),
+                });
+                still_pending.insert(IndexItem::Person(id));
+            }
+        }
+    }
+    let t = index.write_tx()?;
+    for person in &to_write {
+        write_person(&t, person)?;
+        report.people += 1;
+    }
+    schema::clear_backfill(&t, schema::PEOPLE_CRM_BACKFILL)?;
+    if !to_write.is_empty() {
+        schema::bump_revision(&t)?;
+    }
+    // Persist unreadable people before SQLite commits away `people_crm_backfill`.
+    for item in still_pending {
+        mark_pending(lib.root(), &item)?;
+    }
+    t.commit().map_err(db)?;
+    Ok(())
 }
 
 /// Whether the library holds a meeting folder or a person the index must
@@ -1899,14 +2039,19 @@ fn delete_person_rows(conn: &Connection, id: &str) -> Result<bool> {
 
 fn write_person(conn: &Connection, p: &Person) -> Result<()> {
     let id = p.id.as_str();
+    fn non_blank(s: Option<&str>) -> Option<&str> {
+        s.map(str::trim).filter(|v| !v.is_empty())
+    }
     delete_person_rows(conn, id)?;
     conn.execute(
-        "INSERT INTO people(id, name, name_fold, is_self, needs_review, hue)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        "INSERT INTO people(id, name, name_fold, company, role, is_self, needs_review, hue)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
             id,
             p.name,
             fold(&p.name),
+            non_blank(p.company.as_deref()),
+            non_blank(p.role.as_deref()),
             p.is_self,
             p.needs_review,
             p.hue()

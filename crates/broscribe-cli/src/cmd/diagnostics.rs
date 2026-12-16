@@ -480,6 +480,8 @@ pub(crate) struct IndexCounts {
     pub rebuild_needed: bool,
     pub pending_meetings: usize,
     pub pending_people: usize,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub backfill_pending: bool,
 }
 
 fn index(lib: &Library) -> Result<IndexCounts> {
@@ -489,6 +491,7 @@ fn index(lib: &Library) -> Result<IndexCounts> {
         rebuild_needed: health.rebuild,
         pending_meetings: health.meetings.len(),
         pending_people: health.people.len(),
+        backfill_pending: health.backfill_pending(),
     })
 }
 
@@ -1504,11 +1507,18 @@ fn human(out: &mut dyn Write, r: &DiagnosticsReport) -> std::io::Result<()> {
                 part => writeln!(out, "Meetings: {}", unavailable(part).unwrap_or_default())?,
             }
             match &lib.index {
-                Part::Available(i) => writeln!(
-                    out,
-                    "Index: database {}, rebuild needed {}, pending {} meetings and {} people",
-                    i.database, i.rebuild_needed, i.pending_meetings, i.pending_people
-                )?,
+                Part::Available(i) => {
+                    let backfill = if i.backfill_pending {
+                        " (profile backfill pending)"
+                    } else {
+                        ""
+                    };
+                    writeln!(
+                        out,
+                        "Index: database {}, rebuild needed {}, pending {} meetings and {} people{backfill}",
+                        i.database, i.rebuild_needed, i.pending_meetings, i.pending_people
+                    )?;
+                }
                 part => writeln!(out, "Index: {}", unavailable(part).unwrap_or_default())?,
             }
             match &lib.queue {

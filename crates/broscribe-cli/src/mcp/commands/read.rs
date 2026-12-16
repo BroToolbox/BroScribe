@@ -1085,7 +1085,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Find local profiles by name, alias, e-mail or ID.",
+        description = "Find local profiles by name, alias, e-mail, company, role or ID.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn search_people(

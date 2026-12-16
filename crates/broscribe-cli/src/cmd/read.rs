@@ -781,9 +781,16 @@ pub(super) fn transcript(ctx: &mut Ctx<'_>, a: TranscriptArgs) -> Result<()> {
     })
 }
 
+fn profile_text(value: Option<&str>) -> Option<String> {
+    let text = NameStyle::Plain.apply(value?);
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
 pub(super) fn people(ctx: &mut Ctx<'_>, query: Option<&str>) -> Result<()> {
     let config = ctx.config()?;
     let lib = ctx.library_existing(&config)?;
+    Index::try_backfill_people_crm(&lib, || ctx.check_request_cancelled())?;
     let fold = broscribe_core::names::fold_search_text;
     let query = fold(query.unwrap_or("").trim());
     let people = Index::open_readonly(lib.root())?
@@ -793,6 +800,8 @@ pub(super) fn people(ctx: &mut Ctx<'_>, query: Option<&str>) -> Result<()> {
             std::iter::once(p.name.as_str())
                 .chain(std::iter::once(p.id.as_str()))
                 .chain(p.aliases.iter().chain(&p.emails).map(String::as_str))
+                .chain(p.company.as_deref())
+                .chain(p.role.as_deref())
                 .any(|value| fold(value).contains(&query))
         })
         .collect::<Vec<_>>();
@@ -805,6 +814,15 @@ pub(super) fn people(ctx: &mut Ctx<'_>, query: Option<&str>) -> Result<()> {
         }
         for (p, count) in people.iter().zip(&counts) {
             let me = if p.is_self { " (me)" } else { "" };
+            let crm = match (
+                profile_text(p.role.as_deref()),
+                profile_text(p.company.as_deref()),
+            ) {
+                (Some(r), Some(c)) => format!("  [{r}, {c}]"),
+                (Some(r), None) => format!("  [{r}]"),
+                (None, Some(c)) => format!("  [{c}]"),
+                (None, None) => String::new(),
+            };
             let emails = if p.emails.is_empty() {
                 String::new()
             } else {
@@ -812,7 +830,7 @@ pub(super) fn people(ctx: &mut Ctx<'_>, query: Option<&str>) -> Result<()> {
             };
             writeln!(
                 out,
-                "{}  {}{me}{emails}  {} meetings, talk {}, {count} voice samples",
+                "{}  {}{me}{crm}{emails}  {} meetings, talk {}, {count} voice samples",
                 p.id,
                 p.name,
                 p.meetings,
@@ -1049,6 +1067,12 @@ pub(super) fn person(ctx: &mut Ctx<'_>, reference: &str) -> Result<()> {
         }
         if !p.emails.is_empty() {
             writeln!(out, "e-mails: {}", p.emails.join(", "))?;
+        }
+        if let Some(company) = profile_text(p.company.as_deref()) {
+            writeln!(out, "company: {company}")?;
+        }
+        if let Some(role) = profile_text(p.role.as_deref()) {
+            writeln!(out, "role: {role}")?;
         }
         writeln!(out, "voiceprints:")?;
         if view.voiceprints.is_empty() {

@@ -651,6 +651,16 @@
   "settings.general.setup_open": "Ouvrir l’assistant",
   "settings.general.setup_open_a11y": "Ouvrir l’assistant de configuration",
   "settings.general.setup_open_failed": "Impossible d’ouvrir l’assistant de configuration.",
+  "settings.repair.profile_index": "Vérifier les entrées de l’index pour {profiles} et {meetings}. Mettre à jour l’entreprise et le poste à partir des profils et supprimer les entrées des fichiers manquants. Si une reconstruction est nécessaire, elle remplace l’index et supprime les vecteurs de recherche inutilisés.",
+  "settings.repair.profiles_pending": "L’index de recherche doit mettre à jour l’entreprise et le poste à partir des profils enregistrés.",
+  "settings.repair.profiles": {
+    "one": "{n} profil",
+    "other": "{n} profils"
+  },
+  "settings.repair.meetings": {
+    "one": "{n} réunion",
+    "other": "{n} réunions"
+  },
   "settings.agent.heading": "BroScribe Agent",
   "settings.agent.help": "Enregistre et transcrit en arrière-plan, même lorsque vous fermez la fenêtre de l’application.",
   "settings.agent.restart": "Redémarrer l’agent",

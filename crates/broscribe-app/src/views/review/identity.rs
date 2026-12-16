@@ -1174,6 +1174,8 @@ mod tests {
         let duplicate = PersonDuplicate {
             pair,
             names,
+            companies: [None, None],
+            roles: [None, None],
             keep: fixture.ana.clone(),
             keep_locked: false,
             samples: [None, None],

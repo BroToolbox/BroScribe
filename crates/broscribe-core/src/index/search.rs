@@ -15,7 +15,7 @@ use super::page::{
     CURSOR_MISMATCH, CURSOR_STALE, CursorRequest, Dir, IndexRevision, MAX_PAGE_SIZE, Page, PageKey,
     PageKind, QueryFingerprint, after_sql, invalid_key, real, unpaged_limit,
 };
-use super::schema::REVIEW_EVIDENCE_VERSION;
+use super::schema::{PERSON_CRM_VERSION, REVIEW_EVIDENCE_VERSION};
 use super::vectors::{dot_blob, normalize};
 use super::windows::window_text;
 use super::{Index, db, enum_str, fold, projection_json, text_hashes};
@@ -289,6 +289,10 @@ pub struct PersonSummary {
     pub is_self: bool,
     pub aliases: Vec<String>,
     pub emails: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub company: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
     /// The person's hue, 1 to [`crate::schema::PERSON_HUES`] (see
     /// [`crate::schema::Person::hue`]).
     pub hue: u8,
@@ -1628,8 +1632,8 @@ impl Index {
             .map_err(db)
     }
 
-    /// Searches the name, aliases and emails of indexed people. Each folded
-    /// word must appear in at least one field. Returns only display fields.
+    /// Searches the name, aliases, emails, company and role of indexed people.
+    /// Each folded word must appear in at least one field. Returns only display fields.
     pub fn search_people_page(
         &self,
         text: &str,
@@ -1647,6 +1651,12 @@ impl Index {
             } else {
                 "0"
             };
+            let crm_match = if self.version >= PERSON_CRM_VERSION {
+                "AND (p.company IS NULL OR NOT search_has_word(p.company, term.value))
+                 AND (p.role IS NULL OR NOT search_has_word(p.role, term.value))"
+            } else {
+                ""
+            };
             let mut stmt = self
                 .conn
                 .prepare(&format!(
@@ -1660,6 +1670,7 @@ impl Index {
                              WHERE a.person_id = p.id AND search_has_word(a.alias, term.value))
                          AND NOT EXISTS (SELECT 1 FROM person_emails e
                              WHERE e.person_id = p.id AND search_has_word(e.email, term.value))
+                         {crm_match}
                    )
                  ORDER BY p.name_fold, p.id LIMIT ?4",
                 ))
@@ -2293,11 +2304,25 @@ impl Index {
     }
 
     fn list_people_in_snapshot(&self) -> Result<Vec<PersonSummary>> {
-        type Raw = (String, String, bool, i64, f64, i64);
+        type Raw = (
+            String,
+            String,
+            bool,
+            i64,
+            f64,
+            i64,
+            Option<String>,
+            Option<String>,
+        );
         let hue = if self.version >= PERSON_HUES_VERSION {
             "p.hue"
         } else {
             "0"
+        };
+        let (company, role) = if self.version >= PERSON_CRM_VERSION {
+            ("p.company", "p.role")
+        } else {
+            ("NULL", "NULL")
         };
         let rows: Vec<Raw> = {
             let mut stmt = self
@@ -2308,7 +2333,7 @@ impl Index {
                              WHERE s.person_id = p.id AND s.assignment IN ('confirmed', 'auto')),
                             (SELECT coalesce(sum(s.talk_s), 0.0) FROM speakers s
                              WHERE s.person_id = p.id AND s.assignment IN ('confirmed', 'auto')),
-                            {hue}
+                            {hue}, {company}, {role}
                      FROM people p ORDER BY p.name_fold, p.id",
                 ))
                 .map_err(db)?;
@@ -2320,6 +2345,8 @@ impl Index {
                     r.get(3)?,
                     r.get(4)?,
                     r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
                 ))
             })
             .map_err(db)?
@@ -2335,30 +2362,34 @@ impl Index {
             .prepare("SELECT email FROM person_emails WHERE person_id = ?1 ORDER BY rowid")
             .map_err(db)?;
         rows.into_iter()
-            .map(|(id, name, is_self, meetings, talk_s, hue)| {
-                let aliases = aliases
-                    .query_map([&id], |r| r.get(0))
-                    .map_err(db)?
-                    .collect::<rusqlite::Result<_>>()
-                    .map_err(db)?;
-                let emails = emails
-                    .query_map([&id], |r| r.get(0))
-                    .map_err(db)?
-                    .collect::<rusqlite::Result<_>>()
-                    .map_err(db)?;
-                let id = PersonId::parse(&id).map_err(|e| bad_row("person ID", e))?;
-                let hue = person_hue(&id, hue);
-                Ok(PersonSummary {
-                    id,
-                    name,
-                    is_self,
-                    aliases,
-                    emails,
-                    hue,
-                    meetings: as_u32(meetings)?,
-                    talk_s,
-                })
-            })
+            .map(
+                |(id, name, is_self, meetings, talk_s, hue, company, role)| {
+                    let aliases = aliases
+                        .query_map([&id], |r| r.get(0))
+                        .map_err(db)?
+                        .collect::<rusqlite::Result<_>>()
+                        .map_err(db)?;
+                    let emails = emails
+                        .query_map([&id], |r| r.get(0))
+                        .map_err(db)?
+                        .collect::<rusqlite::Result<_>>()
+                        .map_err(db)?;
+                    let id = PersonId::parse(&id).map_err(|e| bad_row("person ID", e))?;
+                    let hue = person_hue(&id, hue);
+                    Ok(PersonSummary {
+                        id,
+                        name,
+                        is_self,
+                        aliases,
+                        emails,
+                        company,
+                        role,
+                        hue,
+                        meetings: as_u32(meetings)?,
+                        talk_s,
+                    })
+                },
+            )
             .collect()
     }
 

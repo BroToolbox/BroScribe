@@ -50,6 +50,10 @@ impl PersonPair {
 pub struct PersonDuplicate {
     pub pair: PersonPair,
     pub names: [String; 2],
+    #[serde(default)]
+    pub companies: [Option<String>; 2],
+    #[serde(default)]
+    pub roles: [Option<String>; 2],
     pub samples: [Option<VoiceprintSource>; 2],
     /// Where each sample plays ([`super::clip_of_sample`]), read with it.
     #[serde(skip)]
@@ -66,6 +70,8 @@ pub struct PersonDuplicate {
 pub struct PersonMergePreview {
     pub pair: PersonPair,
     pub names: [String; 2],
+    pub companies: [Option<String>; 2],
+    pub roles: [Option<String>; 2],
     pub samples: [Option<VoiceprintSource>; 2],
     /// Where each sample plays ([`super::clip_of_sample`]), read with it.
     #[serde(skip)]
@@ -80,6 +86,8 @@ impl From<&PersonDuplicate> for PersonMergePreview {
         Self {
             pair: suggestion.pair.clone(),
             names: suggestion.names.clone(),
+            companies: suggestion.companies.clone(),
+            roles: suggestion.roles.clone(),
             samples: suggestion.samples.clone(),
             sample_clips: suggestion.sample_clips.clone(),
             keep: suggestion.keep.clone(),
@@ -134,14 +142,14 @@ fn preview_person_merge_with_clips(
             "Two profiles marked as you cannot be merged.".into(),
         ));
     }
-    let keep = if b.is_self
+    let keep_id = if b.is_self
         || (!a.is_self
             && ((a.needs_review && !b.needs_review)
                 || (a.needs_review == b.needs_review && b_meetings > a_meetings)))
     {
-        &b
+        b.id.clone()
     } else {
-        &a
+        a.id.clone()
     };
     let revision = review_revision(&(model, a_revision, b_revision))?;
     let clip = |id: &PersonId, sample: &Option<VoiceprintSource>| {
@@ -152,9 +160,11 @@ fn preview_person_merge_with_clips(
     Ok(PersonMergePreview {
         sample_clips: [clip(&pair.0, &a_sample), clip(&pair.1, &b_sample)],
         names: [super::review_person_name(&a), super::review_person_name(&b)],
+        companies: [a.company, b.company],
+        roles: [a.role, b.role],
         samples: [a_sample, b_sample],
         pair,
-        keep: keep.id.clone(),
+        keep: keep_id,
         keep_locked: a.is_self || b.is_self,
         revision: format!("{MANUAL_REVISION}{revision}"),
     })
@@ -298,6 +308,8 @@ fn duplicates_using(
                     super::review_person_name(a_person),
                     super::review_person_name(b_person),
                 ],
+                companies: [a_person.company.clone(), b_person.company.clone()],
+                roles: [a_person.role.clone(), b_person.role.clone()],
                 samples: [a_voice.sample.clone(), b_voice.sample.clone()],
                 sample_clips: [(a_person, a_voice), (b_person, b_voice)].map(|(person, voice)| {
                     clips
@@ -660,6 +672,12 @@ pub fn merge_people(
             &keep.name,
         );
         append_unique(&mut keep.emails, source.emails, "");
+        if keep.company.as_deref().is_none_or(|s| s.trim().is_empty()) {
+            keep.company = source.company.filter(|s| !s.trim().is_empty());
+        }
+        if keep.role.as_deref().is_none_or(|s| s.trim().is_empty()) {
+            keep.role = source.role.filter(|s| !s.trim().is_empty());
+        }
         keep.needs_review &= source.needs_review;
         let notes = if source_notes.trim().is_empty() || keep_notes.ends_with(&source_notes) {
             keep_notes

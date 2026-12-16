@@ -1066,8 +1066,10 @@ pub fn parse_person_md(text: &str) -> Result<(Person, String)> {
         offset += line.len();
     }
     let (yaml_end, body_start) = end.ok_or_else(|| bad("unterminated frontmatter"))?;
-    let person: Person =
+    let mut person: Person =
         serde_saphyr::from_str(&rest[..yaml_end]).map_err(|e| bad(&e.to_string()))?;
+    person.company = person.company.filter(|s| !s.trim().is_empty());
+    person.role = person.role.filter(|s| !s.trim().is_empty());
     let body = &rest[body_start..];
     let notes = body
         .strip_prefix("\r\n")
@@ -1791,5 +1793,35 @@ mod name_safety_tests {
         );
         let md = render_meeting_md(&m, &people).unwrap();
         assert!(md.contains("[01:01:01] Voice 2: Yes."), "{md}");
+    }
+
+    #[test]
+    fn person_md_round_trips_yaml_like_crm_values_and_normalizes_blank_or_legacy() {
+        let id = PersonId::parse("p-d4d4d4").unwrap();
+        for (company, role) in [
+            ("null", "true"),
+            ("~", "123"),
+            ("false", "yes"),
+            ("  Quoted: Value  ", "Director"),
+        ] {
+            let mut person = Person::new(id.clone(), "Robin Synthetic");
+            person.company = Some(company.into());
+            person.role = Some(role.into());
+            let rendered = render_person_md(&person, "Synthetic note").unwrap();
+            let (parsed, notes) = parse_person_md(&rendered).unwrap();
+            assert_eq!(parsed.company.as_deref(), Some(company));
+            assert_eq!(parsed.role.as_deref(), Some(role));
+            assert_eq!(notes, "Synthetic note");
+        }
+
+        let legacy = "---\nid: p-d4d4d4\nname: Robin Synthetic\nis_self: false\ncreated_at: 2026-11-18T12:00:00Z\n---\n";
+        let (parsed_legacy, _) = parse_person_md(legacy).unwrap();
+        assert_eq!(parsed_legacy.company, None);
+        assert_eq!(parsed_legacy.role, None);
+
+        let blank = "---\nid: p-d4d4d4\nname: Robin Synthetic\ncompany: \"\"\nrole: \"   \"\nis_self: false\ncreated_at: 2026-11-18T12:00:00Z\n---\n";
+        let (parsed_blank, _) = parse_person_md(blank).unwrap();
+        assert_eq!(parsed_blank.company, None);
+        assert_eq!(parsed_blank.role, None);
     }
 }

@@ -807,6 +807,16 @@
   "settings.general.setup_open": "Open assistant",
   "settings.general.setup_open_a11y": "Open setup assistant",
   "settings.general.setup_open_failed": "Couldn't open the setup assistant.",
+  "settings.repair.profile_index": "Check index entries for {profiles} and {meetings}. Update company and role from profile files and remove entries for missing files. If a rebuild is needed, it replaces the index and removes unused search vectors.",
+  "settings.repair.profiles_pending": "The search index needs to update company and role from saved profiles.",
+  "settings.repair.profiles": {
+    "one": "{n} profile",
+    "other": "{n} profiles"
+  },
+  "settings.repair.meetings": {
+    "one": "{n} meeting",
+    "other": "{n} meetings"
+  },
   "settings.agent.heading": "BroScribe Agent",
   "settings.agent.help": "Records and transcribes in the background, even when you close the app window.",
   "settings.agent.restart": "Restart agent",

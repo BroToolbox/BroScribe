@@ -308,6 +308,10 @@ pub(super) struct PersonRevisionInput {
     pub(super) name: String,
     pub(super) aliases: String,
     pub(super) emails: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) company: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) role: Option<String>,
     pub(super) notes: String,
 }
 

@@ -759,7 +759,8 @@ struct EditPersonParams {
     add_aliases: Vec<String>,
     #[serde(default)]
     remove_aliases: Vec<String>,
-    /// Replace notes (`""` clears).
+    company: Option<String>,
+    role: Option<String>,
     notes: Option<String>,
     /// Field hashes from `get_person` for revision fencing.
     #[schemars(with = "Option<BTreeMap<String, String>>")]
@@ -770,7 +771,11 @@ struct EditPersonParams {
 struct AddPersonParams {
     name: String,
     #[serde(default)]
+    aliases: Vec<String>,
+    #[serde(default)]
     emails: Vec<String>,
+    company: Option<String>,
+    role: Option<String>,
     #[serde(default)]
     notes: String,
 }
@@ -1254,12 +1259,14 @@ impl Server {
     }
 
     #[tool(
-        description = "List all known people with aliases, emails, meeting count, talk time and voice sample count.",
+        description = "List profiles with aliases, emails, company, role, talk time, meeting and voice sample counts.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn list_people(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
+        let cancel = Cancel::of(&ctx);
         reply(
             self.gated(&ctx, move |lib, _| {
+                Index::try_backfill_people_crm(&lib, || cancel.check())?;
                 let people = Index::open_readonly(lib.root())?.list_people()?;
                 let rows: Vec<Value> = crate::query::people_rows(&lib, &people)?
                     .into_iter()
@@ -1635,7 +1642,7 @@ impl Server {
 #[tool_router(router = library_writes)]
 impl Server {
     #[tool(
-        description = "Edit a person's name, aliases, emails or notes (optionally fenced by get_person revision). Returns an undo receipt.",
+        description = "Edit a profile. Empty strings clear company, role or notes. Returns an undo receipt.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -1659,6 +1666,8 @@ impl Server {
                     aliases: p.aliases,
                     add_aliases: p.add_aliases,
                     remove_aliases: p.remove_aliases,
+                    company: p.company,
+                    role: p.role,
                     notes: p.notes,
                 };
                 let outcome = ops::with_index_checked(
@@ -1819,7 +1828,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Create a local person with optional emails and notes.",
+        description = "Create a local profile without voice data.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -1835,7 +1844,10 @@ impl Server {
             self.gated_write(&ctx, move |lib, _, cancel| {
                 let spec = ops::NewPersonSpec {
                     name: p.name,
+                    aliases: p.aliases,
                     emails: p.emails,
+                    company: p.company,
+                    role: p.role,
                     notes: p.notes,
                 };
                 let person = ops::with_index_checked(

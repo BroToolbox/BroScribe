@@ -2197,6 +2197,220 @@ fn add_person_and_edit_actions_are_available_in_cli_and_mcp() {
 }
 
 #[test]
+fn people_company_and_role_cli_and_mcp_parity() {
+    let f = Fixture::new_small();
+    let clara = f.cli_ok(&[
+        "people",
+        "add",
+        "--name",
+        "Clara Fiction",
+        "--alias",
+        "CF",
+        "--email",
+        "clara@example.invalid",
+        "--company",
+        "Northstar Labs",
+        "--role",
+        "Product Lead",
+    ]);
+    let clara_id = clara["person"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(clara["person"]["aliases"], json!(["CF"]));
+    assert_eq!(clara["person"]["company"], "Northstar Labs");
+    assert_eq!(clara["person"]["role"], "Product Lead");
+
+    let dara = f.cli_stdin_ok(
+        &["people", "add", "--spec-stdin"],
+        r#"{"name":"Dara Fiction","aliases":["DF"],"company":"Solstice Co","role":"Staff Researcher","notes":"Synthetic note"}"#,
+    );
+    let dara_id = dara["person"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(dara["person"]["company"], "Solstice Co");
+    assert_eq!(dara["person"]["role"], "Staff Researcher");
+
+    let by_company = f.cli_ok(&["people", "list", "northstar"]);
+    assert_eq!(rows(&by_company, "people").len(), 1);
+    assert_eq!(rows(&by_company, "people")[0]["id"], clara_id);
+    assert_eq!(rows(&by_company, "people")[0]["company"], "Northstar Labs");
+
+    let by_role = f.cli_ok(&["people", "list", "researcher"]);
+    assert_eq!(rows(&by_role, "people").len(), 1);
+    assert_eq!(rows(&by_role, "people")[0]["id"], dara_id);
+
+    let shown = f.cli_ok(&["people", "show", &clara_id]);
+    assert_eq!(shown["company"], "Northstar Labs");
+    assert_eq!(shown["role"], "Product Lead");
+
+    let mcp_read = f.mcp(vec![
+        ("list_people", json!({})),
+        ("get_person", json!({"person": &clara_id})),
+        ("search_people", json!({"query": "northstar"})),
+    ]);
+    assert_eq!(mcp_read[1], shown);
+    assert_eq!(f.cli_ok(&["people"])["people"], mcp_read[0]["people"]);
+    assert_eq!(rows(&mcp_read[2], "people")[0]["id"], clara_id);
+
+    let edited = f.cli_ok(&[
+        "people",
+        "edit",
+        &clara_id,
+        "--company",
+        "",
+        "--role",
+        "Principal Lead",
+    ]);
+    assert!(edited["person"].get("company").is_none());
+    assert_eq!(edited["person"]["role"], "Principal Lead");
+
+    let mcp_cycle = f.mcp(vec![(
+        "add_person",
+        json!({"name": "Elena Invented", "aliases": ["EI"]}),
+    )]);
+    let elena_id = mcp_cycle[0]["person"]["id"].as_str().unwrap().to_owned();
+    let mcp_edit = f.mcp(vec![(
+        "edit_person",
+        json!({"person_id": &elena_id, "company": "Acme Corp", "role": "Director"}),
+    )]);
+    let undo_id = mcp_edit[0]["undo_id"].as_str().unwrap().to_owned();
+    let after_edit = f.mcp(vec![("get_person", json!({"person": &elena_id}))]);
+    assert_eq!(after_edit[0]["company"], "Acme Corp");
+    assert_eq!(after_edit[0]["role"], "Director");
+
+    f.mcp(vec![(
+        "undo_person_edit",
+        json!({"person": &elena_id, "undo_id": &undo_id}),
+    )]);
+    let after_undo = f.mcp(vec![("get_person", json!({"person": &elena_id}))]);
+    assert_eq!(after_undo[0]["company"], Value::Null);
+    assert_eq!(after_undo[0]["role"], Value::Null);
+
+    // `--notes-file` parity on `people add`.
+    let notes_path = f.root.join("notes.txt");
+    std::fs::write(&notes_path, "Initial file notes").unwrap();
+    let with_notes = f.cli_ok(&[
+        "people",
+        "add",
+        "--name",
+        "Frankie Fiction",
+        "--notes-file",
+        notes_path.to_str().unwrap(),
+    ]);
+    let frankie_id = with_notes["person"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        f.cli_ok(&["people", "show", &frankie_id])["notes"],
+        "Initial file notes"
+    );
+
+    // Hand-edited control characters & blank values are sanitized/omitted in human output.
+    let lib = Library::open(f.lib()).unwrap();
+    let dara_pid = broscribe_core::PersonId::parse(&dara_id).unwrap();
+    let dara_md = lib.person_dir(&dara_pid).join("person.md");
+    let mut dara_p = lib.load_person(&dara_pid).unwrap();
+    dara_p.company = Some("Solstice\x1b[31m\u{202E}Co".into());
+    dara_p.role = Some("\x1b \u{202E}".into());
+    let rendered = broscribe_core::render::render_person_md(&dara_p, "").unwrap();
+    std::fs::write(&dara_md, rendered).unwrap();
+    let loaded_dara = lib.load_person(&dara_pid).unwrap();
+    assert_eq!(
+        loaded_dara.company.as_deref(),
+        Some("Solstice\x1b[31m\u{202E}Co")
+    );
+    f.cli_ok(&["index", "rebuild"]);
+    let list_txt = f.cli_text(&["people", "list", "Dara"]);
+    assert!(!list_txt.contains('\x1b'), "{list_txt:?}");
+    assert!(!list_txt.contains('\u{202e}'), "{list_txt:?}");
+    assert!(!list_txt.contains("[]"), "{list_txt:?}");
+    assert!(!list_txt.contains(", ]"), "{list_txt:?}");
+    assert!(list_txt.contains("[Solstice [31m Co]"), "{list_txt:?}");
+    let show_txt = f.cli_text(&["people", "show", &dara_id]);
+    assert!(!show_txt.contains('\x1b'), "{show_txt:?}");
+    assert!(!show_txt.contains('\u{202e}'), "{show_txt:?}");
+    assert!(!show_txt.contains("role:"), "{show_txt:?}");
+    assert!(
+        show_txt.contains("company: Solstice [31m Co"),
+        "{show_txt:?}"
+    );
+}
+
+// As in make_legacy_review_index, use Python's SQLite module on Unix.
+#[cfg(unix)]
+#[test]
+fn v13_crm_backfill_surfaces_in_doctor_and_runs_on_cli_or_mcp_read() {
+    let f = Fixture::new_small();
+    let added = f.cli_ok(&[
+        "people",
+        "add",
+        "--name",
+        "Grace Fiction",
+        "--company",
+        "Vanguard Labs",
+        "--role",
+        "Researcher",
+    ]);
+    let grace_id = added["person"]["id"].as_str().unwrap().to_owned();
+
+    let downgrade = |lib_dir: &Path| {
+        let status = std::process::Command::new("python3")
+            .arg("-c")
+            .arg(
+                r#"
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute('PRAGMA journal_mode = DELETE').fetchall()
+    db.executescript('''
+        ALTER TABLE people DROP COLUMN company;
+        ALTER TABLE people DROP COLUMN role;
+        UPDATE meta SET value = '13' WHERE key = 'schema_version';
+    ''')
+"#,
+            )
+            .arg(Index::path(lib_dir))
+            .status()
+            .unwrap();
+        assert!(status.success());
+    };
+
+    // Pending CRM backfill surfaces cleanly in `library check` and `library repair --dry-run`,
+    // and the first CLI `people list` read without a daemon completes the backfill.
+    downgrade(&f.lib());
+    let (_code, check) = f.cli(&["library", "check"]);
+    assert_eq!(check["clean"], json!(false));
+    assert_eq!(check["index"]["backfill_pending"], json!(true));
+    assert!(check["index"]["repair"].as_str().is_some());
+
+    let preview = f.cli_ok(&["library", "repair", "--only", "index", "--dry-run"]);
+    assert_eq!(
+        preview["scopes"]["index"]["pending"]["rebuild"],
+        json!(false)
+    );
+    assert_eq!(
+        preview["scopes"]["index"]["pending"]["backfill_pending"],
+        json!(true)
+    );
+    assert!(
+        preview["scopes"]["index"]["pending"]["backfill_people"]
+            .as_u64()
+            .is_some_and(|n| n >= 1)
+    );
+
+    let cli_hit = f.cli_ok(&["people", "list", "vanguard"]);
+    assert_eq!(rows(&cli_hit, "people").len(), 1);
+    assert_eq!(rows(&cli_hit, "people")[0]["id"], grace_id);
+    assert_eq!(rows(&cli_hit, "people")[0]["company"], "Vanguard Labs");
+    assert_eq!(f.cli_ok(&["library", "check"])["clean"], json!(true));
+
+    // Also verify the first MCP `list_people` read after v13 downgrade without a daemon
+    // triggers the targeted backfill and returns CRM fields.
+    downgrade(&f.lib());
+    let listed = f.mcp(vec![("list_people", json!({}))]);
+    let grace = rows(&listed[0], "people")
+        .iter()
+        .find(|p| p["id"] == grace_id)
+        .unwrap()
+        .clone();
+    assert_eq!(grace["company"], "Vanguard Labs");
+    assert_eq!(grace["role"], "Researcher");
+}
+
+#[test]
 fn speaker_naming_refuses_a_stale_suggestion_in_cli_and_mcp() {
     use broscribe_core::schema::{Assignment, Person, Suggestion};
     let f = Fixture::new_small();
