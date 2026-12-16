@@ -484,6 +484,25 @@ pub fn plain_snippet(snippet: &str) -> String {
     snippet.replace("**", "")
 }
 
+pub(crate) fn snippet_position(speaker: &str, start: f64) -> String {
+    let time = crate::ui::format::format_clock(start);
+    if speaker.is_empty() {
+        time
+    } else {
+        format!("{speaker} · {time}")
+    }
+}
+
+pub(crate) fn spoken_snippet(speaker: &str, start: f64, snippet: &str) -> String {
+    let time = crate::ui::format::spoken_position(start);
+    let text = plain_snippet(snippet);
+    if speaker.is_empty() {
+        format!("{time}, {text}")
+    } else {
+        format!("{speaker} at {time}, {text}")
+    }
+}
+
 pub(crate) fn highlighted_snippet(prefix: &str, snippet: &str, cx: &App) -> StyledText {
     let hit = crate::ui::rich_text::find_hit_style(cx);
     let mut text = prefix.to_owned();

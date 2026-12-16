@@ -22,7 +22,7 @@ use super::{Index, db, enum_str, fold, projection_json, text_hashes};
 use crate::names::fold_search_text;
 use crate::ops::{CheckEvidence, GroupEvidence, ReviewAudio, ReviewEvidence};
 use crate::render::{NameStyle, display_speaker_label, machine_unnamed_speaker_label, voice_label};
-use crate::schema::{Assignment, ProcessingStatus, Source, sha256_hex};
+use crate::schema::{Assignment, ImportKind, ProcessingStatus, Source, sha256_hex};
 use crate::{Error, Library, MeetingId, PersonId, Result, SpeakerId};
 
 /// Marks around matched terms in snippets.
@@ -130,7 +130,7 @@ pub struct SearchHit {
     pub speaker_id: Option<SpeakerId>,
     /// The attributed person (line correction, else named
     /// speaker), else the shown speaker's unnamed label (`Unknown (mic)`,
-    /// `Speaker N`), or `Unknown` without a speaker.
+    /// `Speaker N`), or `Unknown` without a speaker. Empty for other audio.
     pub speaker_name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     speaker_display_name: Option<String>,
@@ -558,7 +558,11 @@ fn meeting_hit(
         .map_err(db)?
         .collect::<rusqlite::Result<_>>()
         .map_err(db)?;
-    let (row, _, provisional_session_id) = details.read(&id)?;
+    let MeetingDetails {
+        row,
+        provisional_session_id,
+        ..
+    } = details.read(&id)?;
     Ok(MeetingHit {
         meeting_id: meeting_id(&id)?,
         title,
@@ -651,6 +655,14 @@ struct MeetingDetailStatements<'a> {
     voices: &'a MeetingVoices,
 }
 
+struct MeetingDetails {
+    row: MeetingRowDetails,
+    status: ProcessingStatus,
+    provisional_session_id: Option<String>,
+    /// Only imports can need a file lookup while their kind is being indexed.
+    import_kind: Option<ImportKind>,
+}
+
 impl<'a> MeetingDetailStatements<'a> {
     fn new(index: &'a Index, voices: &'a MeetingVoices) -> Result<Self> {
         let provisional = if voices.counts.is_some() {
@@ -664,6 +676,11 @@ impl<'a> MeetingDetailStatements<'a> {
             "0"
         };
         let name = display_name_sql("p");
+        let kind = if index.version >= super::schema::IMPORT_KIND_VERSION {
+            "m.import_kind"
+        } else {
+            "'meeting'"
+        };
         let attendees = if index.version >= RELATIONS_VERSION
             && !super::schema::relations_rebuild_required(&index.conn)?
         {
@@ -677,24 +694,39 @@ impl<'a> MeetingDetailStatements<'a> {
              SELECT person_id FROM utterances WHERE meeting_id = ?1"
         };
         Ok(Self {
-            facts: index.conn.prepare(&format!(
-                "SELECT {HAS_SUMMARY}, m.processing_status, {provisional} FROM meetings m WHERE m.id = ?1"
-            )).map_err(db)?,
-            participants: index.conn.prepare(&format!(
-                "WITH attendees AS ({attendees})
+            facts: index
+                .conn
+                .prepare(&format!(
+                    "SELECT {HAS_SUMMARY}, m.processing_status, {provisional},
+                            CASE WHEN m.source = 'import' THEN {kind} END
+                     FROM meetings m WHERE m.id = ?1"
+                ))
+                .map_err(db)?,
+            participants: index
+                .conn
+                .prepare(&format!(
+                    "WITH attendees AS ({attendees})
                  SELECT p.id, {name}, p.is_self, {hue}, count(*) OVER ()
                  FROM attendees a JOIN people p ON p.id = a.person_id
                  WHERE {name} IS NOT NULL
                  ORDER BY p.is_self DESC, p.name_fold, p.id LIMIT {ROW_PARTICIPANT_LIMIT}"
-            )).map_err(db)?,
+                ))
+                .map_err(db)?,
             voices,
         })
     }
 
-    fn read(&mut self, id: &str) -> Result<(MeetingRowDetails, ProcessingStatus, Option<String>)> {
-        let (has_summary, status, provisional_session) = self
+    fn read(&mut self, id: &str) -> Result<MeetingDetails> {
+        let (has_summary, status, provisional_session_id, kind) = self
             .facts
-            .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .query_row([id], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                ))
+            })
             .map_err(db)?;
         let voices = self.voices.count(id);
         let mut participants = Vec::new();
@@ -717,17 +749,18 @@ impl<'a> MeetingDetailStatements<'a> {
             });
             people_count = row.get(4).map_err(db)?;
         }
-        Ok((
-            MeetingRowDetails {
+        Ok(MeetingDetails {
+            row: MeetingRowDetails {
                 participants,
                 people_count,
                 unnamed_voice_count: voices.map(|count| count.actionable),
                 short_voice_count: voices.map(|count| count.short),
                 has_summary,
             },
-            parse_enum(status)?,
-            provisional_session,
-        ))
+            status: parse_enum(status)?,
+            provisional_session_id,
+            import_kind: kind.map(parse_enum).transpose()?,
+        })
     }
 }
 
@@ -1043,14 +1076,20 @@ fn fingerprint_filters(fp: &mut QueryFingerprint, q: &SearchQuery) -> Result<()>
 }
 
 impl Index {
-    /// Uses the Meetings filter's definition of a saved summary.
-    pub fn count_meetings_without_summary(&self) -> Result<usize> {
-        // Old read-only databases and a re-upgrade can still have other
-        // audio indexed as a meeting. Resolve just those imports from disk.
+    /// Old read-only databases and a re-upgrade can still have other
+    /// audio indexed as a meeting. Resolve just those imports from disk.
+    fn import_kind_fallback(&self) -> Result<Option<crate::Library>> {
         if self.version < super::schema::IMPORT_KIND_VERSION
             || super::schema::has_mark(&self.conn, super::schema::IMPORT_KIND_BACKFILL)?
         {
-            let lib = crate::Library::open_existing(&self.lib_root)?;
+            return crate::Library::open_existing(&self.lib_root).map(Some);
+        }
+        Ok(None)
+    }
+
+    /// Uses the Meetings filter's definition of a saved summary.
+    pub fn count_meetings_without_summary(&self) -> Result<usize> {
+        if let Some(lib) = self.import_kind_fallback()? {
             // Use the migration default for inaccessible imports. An
             // unrelated damaged file must not hide the rest of Actions.
             let lookup = lib.meeting_lookup_tolerant().ok();
@@ -1182,16 +1221,31 @@ impl Index {
         voices: &MeetingVoices,
     ) -> Result<()> {
         let mut details = MeetingDetailStatements::new(self, voices)?;
+        let fallback = self.import_kind_fallback()?;
+        let lookup = std::cell::OnceCell::new();
         let mut cache = HashMap::new();
         for hit in hits {
             let details = match cache.entry(hit.meeting_id.clone()) {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
-                    entry.insert(details.read(hit.meeting_id.as_str())?)
+                    let mut row = details.read(hit.meeting_id.as_str())?;
+                    if let (Some(kind), Some(lib)) = (&mut row.import_kind, &fallback)
+                        && let Some(meeting) = lookup
+                            .get_or_init(|| lib.meeting_lookup_tolerant().ok())
+                            .as_ref()
+                            .and_then(|lookup| lookup.load(&hit.meeting_id).ok())
+                    {
+                        *kind = meeting.import_kind;
+                    }
+                    entry.insert(row)
                 }
             };
-            hit.meeting_details = details.0.clone();
-            hit.meeting_processing_status = details.1;
+            if details.import_kind == Some(ImportKind::OtherAudio) {
+                hit.speaker_name.clear();
+                hit.speaker_display_name = None;
+            }
+            hit.meeting_details = details.row.clone();
+            hit.meeting_processing_status = details.status;
         }
         Ok(())
     }

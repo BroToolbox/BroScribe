@@ -127,13 +127,16 @@ pub(super) fn search(ctx: &mut Ctx<'_>, mut a: SearchArgs) -> Result<()> {
         for h in &hits {
             writeln!(
                 out,
-                "{}  {}  {}  [{}] {}: {}",
+                "{}  {}  {}  {}",
                 h.meeting_id,
                 h.started_at.format("%Y-%m-%d %H:%M"),
                 NameStyle::Plain.apply(h.meeting_title.as_deref().unwrap_or("(untitled)")),
-                format_hms(h.start),
-                h.display_speaker_name(),
-                h.snippet
+                transcript::format_line(
+                    h.start,
+                    &h.display_speaker_name(),
+                    &h.snippet,
+                    NameStyle::Plain
+                )
             )?;
         }
         write_next_page(out, next.as_deref())

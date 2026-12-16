@@ -5787,6 +5787,13 @@ fn saved_other_audio_keeps_timed_lines_and_refuses_speaker_splits() {
     let hits = f.json_stdin(&["transcript", id, "--find-stdin"], "pricing");
     assert_eq!(hits["matches"][1]["start"], segments[1]["start"]);
     assert_eq!(hits["matches"][1]["speaker_name"], "");
+    let search = f.json(&["search", "pricing", "--mode", "keyword"]);
+    let results = search["results"].as_array().unwrap();
+    assert_eq!(results.len(), segments.len());
+    for (hit, segment) in results.iter().zip(segments) {
+        assert_eq!(hit["start"], segment["start"]);
+        assert_eq!(hit["speaker_name"], "");
+    }
 
     let (code, out, _) = f.run(&[
         "--json",

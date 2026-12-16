@@ -5,6 +5,7 @@ use broscribe_core::{
     queue::{
         DEFAULT_RETRY_BACKOFF, Job, JobId, JobState, MAX_ATTEMPTS, Queue, QueueSnapshot,
         RECORD_FINAL_KIND, RECORD_PROVISIONAL_KIND, StoppedRelease, default_retry_delay,
+        is_import_kind,
     },
     schema,
 };
@@ -848,7 +849,8 @@ fn reconcile(s: &Shared, old: &Job, success: bool) -> Result<Reconciled> {
     if success {
         // A clean recovery can put the source back. The worker succeeded
         // but the import failed, with nothing left for a worker to retry.
-        if current.state == JobState::Failed
+        if is_import_kind(&current.kind)
+            && current.state == JobState::Failed
             && !current.claimable_state()
             && !queue.has_pending_move_recovery(&current)
         {

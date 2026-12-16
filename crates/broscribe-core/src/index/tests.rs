@@ -2538,13 +2538,13 @@ fn import_kind_backfills_legacy_rows_from_files_and_fences_drift() {
     let preview = Index::repair_scope(&lib).unwrap();
     assert!(preview.health.needs_import_kind_backfill());
     assert!(preview.health.meetings.contains(&m.id));
-    assert_eq!(
-        Index::open_unmigrated(lib.root())
-            .unwrap()
-            .count_meetings_without_summary()
-            .unwrap(),
-        expected
-    );
+    {
+        let legacy = Index::open_unmigrated(lib.root()).unwrap();
+        assert_eq!(legacy.count_meetings_without_summary().unwrap(), expected);
+        let hits = legacy.search(&text("começa")).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].display_speaker_name(), "");
+    }
     let path = lib.meeting_dir(&m.id).unwrap().join(paths::MEETING_JSON);
     let bytes = std::fs::read(&path).unwrap();
     std::fs::write(&path, b"broken").unwrap();

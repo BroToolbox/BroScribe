@@ -2,10 +2,7 @@
 
 use super::*;
 
-use crate::ui::format::{
-    format_clock, length, local_date_time, local_time, spoken_date_time, spoken_length,
-    spoken_position,
-};
+use crate::ui::format::{length, local_date_time, local_time, spoken_date_time, spoken_length};
 use crate::ui::kit::Button;
 use crate::ui::kit::Checkbox;
 use crate::ui::kit::Input;
@@ -1141,10 +1138,8 @@ impl LibraryView {
         let match_label = transcript
             .map(|hit| {
                 format!(
-                    "match in transcript: {} at {}, {}",
-                    hit.speaker,
-                    spoken_position(hit.start),
-                    plain_snippet(&hit.snippet)
+                    "match in transcript: {}",
+                    spoken_snippet(&hit.speaker, hit.start, &hit.snippet)
                 )
             })
             .or_else(|| metadata_label.clone());
@@ -1246,7 +1241,7 @@ impl LibraryView {
                         .text_color(kit::row_metadata_colour(selected, cx));
                     column.child(if let Some(hit) = transcript {
                         line.child(highlighted_snippet(
-                            &format!("{} · {} · “", hit.speaker, format_clock(hit.start)),
+                            &format!("{} · “", snippet_position(&hit.speaker, hit.start)),
                             &format!("{}”", hit.snippet),
                             cx,
                         ))
