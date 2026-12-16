@@ -191,6 +191,50 @@ pub(super) fn configure(ctx: &mut Ctx<'_>, id: &str, address: &str, model: &str)
     )
 }
 
+pub(super) fn set_model(ctx: &mut Ctx<'_>, id: &str, model: Option<&str>) -> Result<()> {
+    let reg = registry(ctx)?;
+    let entry = reg.require(id)?;
+    entry.require_llm()?;
+    let model = match model {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            broscribe_core::config::validate_model_name(trimmed)?;
+            Some(trimmed)
+        }
+        None => {
+            if entry.runtime == ProviderRuntime::OpenaiCompatibleHttp {
+                return Err(Error::InvalidInput(
+                    "HTTP providers require a model name.".into(),
+                ));
+            }
+            None
+        }
+    };
+    Config::update(ctx.data_dir(), |config| {
+        ctx.check_request_cancelled()?;
+        match entry.runtime {
+            ProviderRuntime::OpenaiCompatibleHttp => {
+                http_origin(config, id)?;
+                let provider = config.providers.entry(id.to_owned()).or_default();
+                provider.model = model.map(str::to_owned);
+            }
+            ProviderRuntime::AgentCli => {
+                if let Some(m) = model {
+                    let provider = config.providers.entry(id.to_owned()).or_default();
+                    provider.model = Some(m.to_owned());
+                } else if let Some(provider) = config.providers.get_mut(id) {
+                    provider.model = None;
+                }
+            }
+        }
+        Ok(())
+    })?;
+    ctx.emit(json!({"id": id, "model": model}), |out| match model {
+        Some(model) => writeln!(out, "{id} now uses model {model}."),
+        None => writeln!(out, "{id} now uses its provider default."),
+    })
+}
+
 pub(super) fn prefer(ctx: &mut Ctx<'_>, id: &str) -> Result<()> {
     let registry = registry(ctx)?;
     registry.require(id)?.require_llm()?;
@@ -383,20 +427,38 @@ pub(super) fn read_secret(
     Ok(secret.to_owned())
 }
 
-pub(super) fn set_key(ctx: &mut Ctx<'_>, id: &str) -> Result<()> {
+pub(super) fn set_key(ctx: &mut Ctx<'_>, id: &str, expected_origin: Option<&str>) -> Result<()> {
     if let Some(input) = ctx.request_input.clone() {
-        return set_key_from(ctx, id, &mut std::io::Cursor::new(input.as_bytes()), false);
+        return set_key_from(
+            ctx,
+            id,
+            expected_origin,
+            &mut std::io::Cursor::new(input.as_bytes()),
+            false,
+        );
     }
     let stdin = std::io::stdin();
     let terminal = stdin.is_terminal();
-    set_key_from(ctx, id, &mut stdin.lock(), terminal)
+    set_key_from(ctx, id, expected_origin, &mut stdin.lock(), terminal)
 }
 
 /// [`set_key`] with the input given; the provider is checked before
 /// anything is read.
-fn set_key_from(ctx: &mut Ctx<'_>, id: &str, input: &mut dyn Read, terminal: bool) -> Result<()> {
+fn set_key_from(
+    ctx: &mut Ctx<'_>,
+    id: &str,
+    expected_origin: Option<&str>,
+    input: &mut dyn Read,
+    terminal: bool,
+) -> Result<()> {
     http_provider(&registry(ctx)?, id)?;
-    let origin = http_origin(&ctx.config()?, id)?;
+    let origin = match expected_origin {
+        Some(expected) => {
+            check_http_origin(&ctx.config()?, id, expected)?;
+            expected.to_owned()
+        }
+        None => http_origin(&ctx.config()?, id)?,
+    };
     let key = read_secret(
         input,
         terminal,
@@ -699,6 +761,16 @@ mod tests {
 
     /// `--json providers set-key <id>` with `input` as stdin.
     fn set_key_json(deps: &Deps, id: &str, input: &str, terminal: bool) -> (Result<()>, String) {
+        set_key_json_with_origin(deps, id, None, input, terminal)
+    }
+
+    fn set_key_json_with_origin(
+        deps: &Deps,
+        id: &str,
+        expected_origin: Option<&str>,
+        input: &str,
+        terminal: bool,
+    ) -> (Result<()>, String) {
         let mut out = Vec::new();
         let mut err = Vec::new();
         let result = Ctx::scoped(
@@ -709,7 +781,7 @@ mod tests {
             None,
             &mut out,
             &mut err,
-            |ctx| set_key_from(ctx, id, &mut input.as_bytes(), terminal),
+            |ctx| set_key_from(ctx, id, expected_origin, &mut input.as_bytes(), terminal),
         );
         let mut text = String::from_utf8(out).unwrap();
         text.push_str(&String::from_utf8(err).unwrap());
@@ -905,5 +977,171 @@ mod tests {
         assert_eq!(code, 0, "{v}");
         assert_eq!(Config::load(&data).unwrap().revision(), c.revision());
         assert!(!typo.exists(), "a config-only command created the library");
+    }
+
+    #[test]
+    fn set_model_updates_llm_providers_and_preserves_consent_and_key() {
+        let tmp = tempfile::tempdir().unwrap();
+        let secrets = Arc::new(FakeSecretStore::default());
+        let deps = deps(tmp.path(), secrets.clone());
+        let data = resolve_paths(deps.paths.as_ref()).unwrap().data_dir;
+
+        // Unconfigured HTTP provider is rejected before mutating config.
+        let (code, response) = run_json(
+            &deps,
+            &[
+                "providers",
+                "set-model",
+                "openai-http",
+                "--model",
+                "gpt-4.1",
+            ],
+        );
+        assert_ne!(code, 0);
+        assert!(
+            response.to_string().contains("server address first"),
+            "{response}"
+        );
+
+        // Configure HTTP provider, grant consent, and store key.
+        set_fixture_address(&deps);
+        let (code, _) = run_json(&deps, &["providers", "enable", "openai-http", "--accept"]);
+        assert_eq!(code, 0);
+        set_key_json(&deps, "openai-http", KEY, false).0.unwrap();
+
+        // HTTP provider rejects `--default` and invalid model names.
+        let (code, _) = run_json(
+            &deps,
+            &["providers", "set-model", "openai-http", "--default"],
+        );
+        assert_ne!(code, 0);
+        let (code, _) = run_json(
+            &deps,
+            &["providers", "set-model", "openai-http", "--model", "-bad"],
+        );
+        assert_ne!(code, 0);
+
+        // Changing model on HTTP provider preserves base_url, consent, and API key.
+        let (code, response) = run_json(
+            &deps,
+            &[
+                "providers",
+                "set-model",
+                "openai-http",
+                "--model",
+                "gpt-4.1",
+            ],
+        );
+        assert_eq!(code, 0, "{response}");
+        assert_eq!(response, json!({"id": "openai-http", "model": "gpt-4.1"}));
+        let cfg = Config::load(&data).unwrap();
+        let http = cfg.provider("openai-http").unwrap();
+        assert_eq!(http.model.as_deref(), Some("gpt-4.1"));
+        assert_eq!(
+            http.base_url.as_deref(),
+            Some("https://first.example.invalid/v1")
+        );
+        assert!(http.is_consented());
+        assert_eq!(
+            secrets
+                .get(&api_key_secret("openai-http"))
+                .unwrap()
+                .as_deref(),
+            Some(KEY)
+        );
+
+        // CLI provider sets and clears model while preserving consent.
+        assert_eq!(
+            run_json(&deps, &["providers", "enable", "claude-cli", "--accept"]).0,
+            0
+        );
+        let (code, response) = run_json(
+            &deps,
+            &["providers", "set-model", "claude-cli", "--model", "sonnet"],
+        );
+        assert_eq!(code, 0, "{response}");
+        assert_eq!(response, json!({"id": "claude-cli", "model": "sonnet"}));
+        let cfg = Config::load(&data).unwrap();
+        let claude = cfg.provider("claude-cli").unwrap();
+        assert_eq!(claude.model.as_deref(), Some("sonnet"));
+        assert!(claude.is_consented());
+
+        let (code, response) = run_json(
+            &deps,
+            &["providers", "set-model", "claude-cli", "--default"],
+        );
+        assert_eq!(code, 0, "{response}");
+        assert_eq!(response, json!({"id": "claude-cli", "model": null}));
+        let cfg = Config::load(&data).unwrap();
+        let claude = cfg.provider("claude-cli").unwrap();
+        assert!(claude.model.is_none());
+        assert!(claude.is_consented());
+
+        // Embedding provider and unknown IDs are rejected.
+        assert_ne!(
+            run_json(
+                &deps,
+                &[
+                    "providers",
+                    "set-model",
+                    "openai-embeddings",
+                    "--model",
+                    "bge-m3"
+                ]
+            )
+            .0,
+            0
+        );
+        assert_ne!(
+            run_json(
+                &deps,
+                &["providers", "set-model", "no-such-provider", "--model", "m"]
+            )
+            .0,
+            0
+        );
+    }
+
+    #[test]
+    fn set_key_rejects_mismatched_expect_origin_without_storing_secret() {
+        let tmp = tempfile::tempdir().unwrap();
+        let secrets = Arc::new(FakeSecretStore::default());
+        let deps = deps(tmp.path(), secrets.clone());
+        set_fixture_address(&deps);
+
+        let (err, _) = set_key_json_with_origin(
+            &deps,
+            "openai-http",
+            Some("https://other.example.invalid"),
+            &format!("{KEY}\n"),
+            false,
+        );
+        assert!(matches!(err, Err(Error::InvalidInput(_))), "{err:?}");
+        assert!(
+            secrets
+                .get(&api_key_secret("openai-http"))
+                .unwrap()
+                .is_none()
+        );
+
+        let (ok, output) = set_key_json_with_origin(
+            &deps,
+            "openai-http",
+            Some("https://first.example.invalid"),
+            &format!("{KEY}\n"),
+            false,
+        );
+        ok.unwrap();
+        assert_eq!(
+            secrets
+                .get(&api_key_secret("openai-http"))
+                .unwrap()
+                .as_deref(),
+            Some(KEY)
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&output).unwrap(),
+            json!({ "provider": "openai-http", "stored": true })
+        );
     }
 }

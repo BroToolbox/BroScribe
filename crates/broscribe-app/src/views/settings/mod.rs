@@ -35,7 +35,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::ui::kit::Button;
 use crate::ui::kit::Switch;
-use crate::ui::kit::Textarea;
 use broscribe_core::config::{AutoEnrich, Config, ReadingSize, Retention, ThemeChoice};
 use broscribe_core::retention::PreviewFailure;
 use broscribe_core::schema::Handling;
@@ -84,6 +83,7 @@ mod speaker_naming;
 mod speech_and_voices;
 mod speech_models;
 mod storage;
+mod summaries;
 mod uninstall;
 use general::LoginError;
 use speaker_grouping::SpeakerGroupingEditor;
@@ -1590,7 +1590,10 @@ impl SettingsView {
         let last_observed_instructions = seen_instructions.clone();
         let summary_instructions = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .placeholder("Keep it short and focus on budget decisions")
+                .placeholder(crate::i18n::t(
+                    crate::i18n::Key::SettingsSummariesInstructionsPlaceholder,
+                    cx,
+                ))
                 .default_value(seen_instructions.clone())
         });
         let calendar_lead_last = config.notifications.calendar_lead_minutes.unwrap_or(1);
@@ -1665,6 +1668,12 @@ impl SettingsView {
                     }
                     if this.window_page == Some(SettingsPage::Calendars) {
                         this.integrations.update(cx, |view, cx| view.reload(cx));
+                    }
+                    if matches!(
+                        this.window_page,
+                        Some(SettingsPage::SummariesAndAi | SettingsPage::SummaryTemplates)
+                    ) {
+                        this.providers.update(cx, |view, cx| view.reload(cx));
                     }
                     if this.window_page == Some(SettingsPage::Privacy) {
                         this.providers.update(cx, |view, cx| view.reload(cx));
@@ -1851,8 +1860,11 @@ impl SettingsView {
             search_model_focus: cx.focus_handle(),
             enrollment: EnrollmentModel::default(),
             enrollment_delete_focus: cx.focus_handle(),
-            providers: cx.new(|_| ProvidersView::new(state.clone(), ProviderScope::Summaries)),
-            search_providers: cx.new(|_| ProvidersView::new(state.clone(), ProviderScope::Search)),
+            providers: cx.new(|cx| {
+                ProvidersView::new(state.clone(), ProviderScope::All, cx).defer_default_models()
+            }),
+            search_providers: cx
+                .new(|cx| ProvidersView::new(state.clone(), ProviderScope::Search, cx)),
             agents: cx.new(|_| AgentsView::new(state.clone())),
             login: LoginModel::default(),
             mics: MicsModel::default(),
@@ -2052,6 +2064,13 @@ impl SettingsView {
                         crate::i18n::t(crate::i18n::Key::SettingsSpeechWordPlaceholder, cx);
                     this.words.update(cx, |input, cx| {
                         input.set_placeholder(placeholder, window, cx);
+                    });
+                    let instructions_placeholder = crate::i18n::t(
+                        crate::i18n::Key::SettingsSummariesInstructionsPlaceholder,
+                        cx,
+                    );
+                    this.summary_instructions.update(cx, |input, cx| {
+                        input.set_placeholder(instructions_placeholder, window, cx);
                     });
                     this.speaker_grouping.refresh_locale(window, cx);
                     cx.notify();
@@ -2342,8 +2361,11 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) {
         self.active = true;
-        self.entered_settings(cx);
         let target = page.unwrap_or_else(|| self.current_page());
+        self.providers.update(cx, |p, cx| {
+            p.set_default_models_enabled(target == SettingsPage::SummariesAndAi, cx);
+        });
+        self.entered_settings(cx);
         if self.window_page == Some(target) {
             self.refresh_page_data(target, cx);
             crate::ui_state::remember_settings_page(target, cx);
@@ -2356,6 +2378,8 @@ impl SettingsView {
 
     pub(crate) fn on_leave_embedded(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.active = false;
+        self.providers
+            .update(cx, |p, cx| p.set_default_models_enabled(false, cx));
         self.reset_page_transient_state(self.window_page, window, cx);
         self.discard_speaker_grouping_failure_and_draft(window, cx);
     }
@@ -2427,6 +2451,10 @@ impl SettingsView {
             }
             SettingsPage::Storage => self.measure_disk_use(cx),
             SettingsPage::SummariesAndAi => self.providers.update(cx, |view, cx| view.reload(cx)),
+            SettingsPage::SummaryTemplates => {
+                self.providers.update(cx, |view, cx| view.reload(cx));
+                self.templates.update(cx, |view, cx| view.load(cx));
+            }
             SettingsPage::AiTools => self.agents.update(cx, |view, cx| view.reload(cx)),
             SettingsPage::Calendars => self
                 .integrations
@@ -2549,6 +2577,9 @@ impl SettingsView {
             return;
         }
         self.reset_page_transient_state(self.window_page, window, cx);
+        self.providers.update(cx, |p, cx| {
+            p.set_default_models_enabled(page == SettingsPage::SummariesAndAi, cx);
+        });
         self.refresh_page_data(page, cx);
         self.window_page = Some(page);
         self.page_scroll.set_offset(gpui::point(px(0.), px(0.)));
@@ -3586,6 +3617,7 @@ impl SettingsView {
             self.summary_instructions.read(cx).value().as_ref(),
         )
         .is_err();
+        let locale = crate::i18n::locale(cx);
         window.open_alert_dialog(cx, move |alert, window, cx| {
             // BroScribe's dialogs stand on the popover ground, not the desk.
             let alert = alert.bg(cx.theme().popover);
@@ -3597,7 +3629,7 @@ impl SettingsView {
             alert
                 .title(kit::dialog_heading(
                     "summary-instructions-save-title",
-                    "Save the summary instructions?",
+                    crate::i18n::t_in(locale, crate::i18n::Key::SettingsSummariesDraftDialogTitle),
                 ))
                 .width(window.rem_size() * 27.5)
                 .entrance(gpui::component::dialog::DialogEntrance::None)
@@ -3613,7 +3645,10 @@ impl SettingsView {
                         .gap(kit::CONTROL_GAP)
                         .child(
                             Button::new("summary-close-discard")
-                                .label("Don’t save")
+                                .label(crate::i18n::t_in(
+                                    locale,
+                                    crate::i18n::Key::SettingsSummariesDraftDontSave,
+                                ))
                                 .ghost()
                                 .on_click(move |_, window, cx| {
                                     let can_exit = discard
@@ -3634,7 +3669,7 @@ impl SettingsView {
                         )
                         .child(kit::confirm_actions(
                             Button::new("summary-close-cancel")
-                                .label("Cancel")
+                                .label(crate::i18n::t_in(locale, crate::i18n::Key::CommonCancel))
                                 .outline()
                                 .track_focus(&cancel_focus)
                                 .on_click(|_, window, cx| {
@@ -3642,7 +3677,10 @@ impl SettingsView {
                                     window.close_dialog(cx);
                                 }),
                             Button::new("summary-close-save")
-                                .label("Save")
+                                .label(crate::i18n::t_in(
+                                    locale,
+                                    crate::i18n::Key::SettingsSummariesDraftSave,
+                                ))
                                 .map(|button| kit::primary(button, invalid, cx))
                                 .disabled(invalid)
                                 .on_click(move |_, window, cx| {
@@ -3702,16 +3740,35 @@ impl SettingsView {
                     if result.is_err() && had_exit {
                         clear_pending_transitions(cx);
                     }
+                    let locale = crate::i18n::locale(cx);
                     this.instructions_notice = Some(match &result {
-                        Ok(_) if text.trim().is_empty() => {
-                            ("Summaries use no extra instructions.".to_owned(), false)
-                        }
-                        Ok(_) => ("Saved.".to_owned(), false),
+                        Ok(_) if text.trim().is_empty() => (
+                            crate::i18n::t_in(
+                                locale,
+                                crate::i18n::Key::SettingsSummariesInstructionsCleared,
+                            )
+                            .to_owned(),
+                            false,
+                        ),
+                        Ok(_) => (
+                            crate::i18n::t_in(
+                                locale,
+                                crate::i18n::Key::SettingsSummariesInstructionsSaved,
+                            )
+                            .to_owned(),
+                            false,
+                        ),
                         Err(e) => (
                             failure_text(
-                                "Couldn't save the instructions.",
+                                crate::i18n::t_in(
+                                    locale,
+                                    crate::i18n::Key::SettingsSummariesInstructionsSaveFailed,
+                                ),
                                 &e.user_text(),
-                                "Your text is kept.",
+                                crate::i18n::t_in(
+                                    locale,
+                                    crate::i18n::Key::SettingsSummariesInstructionsTextKept,
+                                ),
                             ),
                             true,
                         ),
@@ -6111,7 +6168,7 @@ mod tests {
             (
                 "settings-auto-enrich-title",
                 Role::Label,
-                "Summarise imported recordings automatically",
+                "Summarize imported recordings automatically",
             ),
             (
                 "settings-summary-instructions-title",
@@ -7590,14 +7647,14 @@ mod tests {
                             tree.read(tree.find("settings-templates-heading")),
                             ("Heading", "Templates"),
                         );
-                        let more = gpui::base::test_support::snapshots(window)
+                        let duplicate = gpui::base::test_support::snapshots(window)
                             .into_iter()
-                            .find(|node| node.label() == Some("More actions for Meeting notes"))
-                            .expect("More is still labelled with its template");
-                        let size = more.bounds().size;
+                            .find(|node| node.label() == Some("Duplicate Meeting notes"))
+                            .expect("Duplicate is labelled with its template");
+                        let size = duplicate.bounds().size;
                         assert!(
                             size.width > size.height,
-                            "More has space for its text and glyph"
+                            "Duplicate button has space for its label"
                         );
                     });
                 }
@@ -7610,7 +7667,7 @@ mod tests {
                     SettingsPage::SummariesAndAi => &["Preview summaries"],
                     SettingsPage::SummaryTemplates => &[
                         "Edit Meeting notes",
-                        "More actions for Meeting notes",
+                        "Duplicate Meeting notes",
                         "Run after automatic summaries: Meeting notes",
                         "New template…",
                     ],
@@ -8763,7 +8820,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
             window.draw(cx).clear(cx);
             gpui::base::test_support::snapshots(window)
                 .into_iter()
-                .find(|node| node.label() == Some("Don’t save"))
+                .find(|node| node.label() == Some("Don't save"))
                 .expect("discard button")
                 .bounds()
                 .center()

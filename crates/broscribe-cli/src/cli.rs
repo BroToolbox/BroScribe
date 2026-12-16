@@ -1323,6 +1323,21 @@ pub(crate) enum ProvidersCmd {
         #[arg(long)]
         model: String,
     },
+    /// Set or clear an LLM provider's default model (keeps consent and API key).
+    SetModel {
+        id: String,
+        /// Model name to use by default for this provider.
+        #[arg(
+            long,
+            value_name = "MODEL",
+            conflicts_with = "default",
+            required_unless_present = "default"
+        )]
+        model: Option<String>,
+        /// Clear the configured model override and use the provider's own default (CLI providers only).
+        #[arg(long, conflicts_with = "model", required_unless_present = "model")]
+        default: bool,
+    },
     /// Put an enabled summary provider first in the active profile.
     Prefer { id: String },
     /// Enable a provider after showing what it receives.
@@ -1341,7 +1356,12 @@ pub(crate) enum ProvidersCmd {
     Test { id: String },
     /// Store an HTTP provider's API key, read from stdin (pipe or redirect
     /// it; never an argument), in the system secret store.
-    SetKey { id: String },
+    SetKey {
+        id: String,
+        /// Require the server origin shown when the key was entered.
+        #[arg(long)]
+        expect_origin: Option<String>,
+    },
     /// Remove an HTTP provider's stored API key.
     DeleteKey { id: String },
     /// The provider's models, listed live by the provider itself (no

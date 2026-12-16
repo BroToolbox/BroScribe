@@ -17,7 +17,7 @@ use super::render::settings_group;
 use super::*;
 
 impl SettingsView {
-    fn maintenance_button(
+    pub(super) fn maintenance_button(
         &self,
         op: Operation,
         label: &'static str,
@@ -495,32 +495,6 @@ impl SettingsView {
             .child(self.maintenance_feedback(op, cx))
     }
 
-    pub(super) fn render_bulk_summary(&self, cx: &Context<Self>) -> impl IntoElement {
-        let operation = Operation::Summarise;
-        let config = self.state.read(cx).config();
-        let disabled = if self.maintenance.is_busy(operation, cx) {
-            Some("Summaries are being generated.")
-        } else if self.providers.read(cx).summary_rows(config).is_empty() {
-            Some("Turn on an AI provider first.")
-        } else {
-            None
-        };
-        self.maintenance_card(
-            "Meetings without a summary",
-            "Preview eligible meetings that have no summary, then summarise them in one batch.",
-            operation,
-            self.maintenance_button(
-                operation,
-                "Preview summaries",
-                kit::ActionVariant::Primary,
-                disabled,
-                cx,
-                |this, window, cx| this.request_maintenance(Request::Summarise, window, cx),
-            ),
-            cx,
-        )
-    }
-
     pub(super) fn render_apply_retention(&self, cx: &Context<Self>) -> impl IntoElement {
         let locale = crate::i18n::locale(cx);
         let operation = Operation::Retention;
@@ -568,7 +542,7 @@ impl SettingsView {
             )
     }
 
-    fn maintenance_card(
+    pub(super) fn maintenance_card(
         &self,
         title: &'static str,
         help: &'static str,

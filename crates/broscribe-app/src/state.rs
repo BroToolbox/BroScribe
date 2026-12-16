@@ -8,7 +8,7 @@
 //! request (generation counters); UI and platform updates stay on the main
 //! thread. Views observe the entity and repaint only when it notifies.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -554,6 +554,11 @@ pub struct AppState {
     browser: Option<Arc<dyn BrowserLauncher>>,
     /// Model lists fetched by `providers models`, for the app session.
     model_lists: ModelLists,
+    /// Bumped whenever an HTTP provider API key changes or is deleted.
+    provider_key_revision: u64,
+    /// Providers currently undergoing a configuration, key, enable, disable,
+    /// preference or default-model write in any window.
+    provider_writes: BTreeSet<String>,
     generation_providers: Option<(String, ProviderLookup)>,
     pub(crate) last_generation: Option<GenerationSelection>,
     model_downloads: Entity<crate::views::setup::ModelDownloads>,
@@ -716,6 +721,8 @@ impl AppState {
             player_owner: 0,
             browser: None,
             model_lists: ModelLists::default(),
+            provider_key_revision: 0,
+            provider_writes: BTreeSet::new(),
             generation_providers: None,
             last_generation: None,
             model_downloads,
@@ -1754,12 +1761,65 @@ impl AppState {
         self.model_lists.get(key)
     }
 
-    pub fn cache_model_list(&mut self, key: ModelCacheKey, list: ModelList) {
-        self.model_lists.insert(key, list);
+    pub fn cache_model_list(
+        &mut self,
+        key: ModelCacheKey,
+        list: ModelList,
+        cx: &mut Context<Self>,
+    ) {
+        if self.model_lists.insert(key, list) {
+            cx.notify();
+        }
     }
 
     pub fn forget_model_list(&mut self, key: &ModelCacheKey) {
         self.model_lists.remove(key);
+    }
+
+    pub fn model_list_revision(&self, provider: &str) -> u64 {
+        self.model_lists.revision(provider)
+    }
+
+    pub fn model_list_cache_revision(&self, provider: &str) -> u64 {
+        self.model_lists.cache_revision(provider)
+    }
+
+    pub fn provider_key_revision(&self) -> u64 {
+        self.provider_key_revision
+    }
+
+    pub fn invalidate_model_lists_for_provider(
+        &mut self,
+        provider: &str,
+        cx: &mut Context<Self>,
+    ) -> u64 {
+        let rev = self.model_lists.invalidate_provider(provider);
+        self.provider_key_revision += 1;
+        cx.notify();
+        rev
+    }
+
+    pub fn try_begin_provider_write(&mut self, provider: &str, cx: &mut Context<Self>) -> bool {
+        if self.provider_writes.insert(provider.to_owned()) {
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn end_provider_write(&mut self, provider: &str, cx: &mut Context<Self>) {
+        if self.provider_writes.remove(provider) {
+            cx.notify();
+        }
+    }
+
+    pub fn is_provider_writing(&self, provider: &str) -> bool {
+        self.provider_writes.contains(provider)
+    }
+
+    pub fn writing_providers(&self) -> &BTreeSet<String> {
+        &self.provider_writes
     }
 
     /// Every person's voice samples for the active speaker-embedding model,

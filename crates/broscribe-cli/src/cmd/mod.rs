@@ -641,6 +641,9 @@ pub(crate) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<()> {
                 base_url,
                 model,
             } => providers::configure(ctx, &id, &base_url, &model),
+            ProvidersCmd::SetModel { id, model, default } => {
+                providers::set_model(ctx, &id, if default { None } else { model.as_deref() })
+            }
             ProvidersCmd::Prefer { id } => providers::prefer(ctx, &id),
             ProvidersCmd::Enable {
                 id,
@@ -649,7 +652,9 @@ pub(crate) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<()> {
             } => providers::enable(ctx, &id, accept, expect_origin.as_deref()),
             ProvidersCmd::Disable { id } => providers::disable(ctx, &id),
             ProvidersCmd::Test { id } => providers::test(ctx, &id),
-            ProvidersCmd::SetKey { id } => providers::set_key(ctx, &id),
+            ProvidersCmd::SetKey { id, expect_origin } => {
+                providers::set_key(ctx, &id, expect_origin.as_deref())
+            }
             ProvidersCmd::DeleteKey { id } => providers::delete_key(ctx, &id),
             ProvidersCmd::Models { id } => providers::models(ctx, &id),
         },

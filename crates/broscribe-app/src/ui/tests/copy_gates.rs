@@ -774,6 +774,7 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
     LocalizedScope::WholeFile("views/settings/speech_and_voices.rs"),
     LocalizedScope::WholeFile("views/settings/speech_models.rs"),
     LocalizedScope::WholeFile("views/settings/storage.rs"),
+    LocalizedScope::WholeFile("views/settings/summaries.rs"),
     LocalizedScope::WholeFile("views/settings/window.rs"),
     LocalizedScope::WholeFile("ui/record_control.rs"),
     LocalizedScope::Items(
@@ -952,7 +953,57 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
     ),
     LocalizedScope::Items(
         "views/settings/mod.rs",
-        &["SettingsView::setting_notice", "SettingsView::set_page"],
+        &[
+            "SettingsView::setting_notice",
+            "SettingsView::set_page",
+            "SettingsView::resolve_exit_draft",
+            "SettingsView::save_summary_instructions",
+        ],
+    ),
+    LocalizedScope::Items(
+        "views/settings/providers.rs",
+        &[
+            "ProvidersView::render",
+            "ProvidersView::render_default_summary_card",
+            "ProvidersView::provider_row",
+            "ProvidersView::show_terms",
+            "ProvidersView::ask_to_remove_key",
+            "ProvidersView::open_http_form",
+            "ProvidersView::save_http_form",
+            "ProvidersView::prefer",
+            "ProvidersView::accept_consent",
+            "ProvidersView::save_api_key",
+            "ProvidersView::set_default_model",
+            "ProvidersView::open_other_model",
+            "ProvidersView::submit_other_model",
+            "ProvidersView::control_line",
+            "ProviderOp::waiting",
+            "ProviderOp::failed",
+            "key_store_note",
+            "masked_key_input",
+            "set_key_command",
+            "Tested::failure",
+            "test_failure_cause",
+            "provider_summary",
+            "list_failure",
+        ],
+    ),
+    LocalizedScope::Items(
+        "views/settings/templates.rs",
+        &[
+            "TemplatesSettings::render",
+            "TemplatesSettings::render_editor",
+            "TemplatesSettings::open_editor",
+            "TemplatesSettings::mount_editor",
+            "TemplatesSettings::request_editor_close",
+            "TemplatesSettings::duplicate",
+            "TemplatesSettings::save",
+            "TemplatesSettings::run_write",
+            "TemplatesSettings::confirm_template_change",
+            "TemplatesSettings::remove_definition",
+            "TemplatesSettings::set_auto",
+            "save_failure_in",
+        ],
     ),
     LocalizedScope::Items(
         "views/settings/update.rs",
@@ -2277,6 +2328,7 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                             | "Picker::add_language"
                             | "PreferredLanguagesEditor::new"
                             | "Button::new"
+                            | "Checkbox::new"
                             | "OptionItem::new"
                             | "MenuItemSpec::new"
                             | "Command::new"

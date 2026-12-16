@@ -1144,92 +1144,6 @@ impl SettingsView {
         self.render_privacy_sections(cx)
     }
 
-    fn render_summaries(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let config = self.state.read(cx).config();
-        let providers = self.providers.read(cx);
-        let rows = providers.summary_rows(config);
-        let current = rows
-            .iter()
-            .find(|row| config.profile.llm.is_empty() || config.profile.llm.contains(&row.id));
-        let saving = rows.iter().any(|row| providers.is_configuring(&row.id));
-        let selected = current.map_or("", |row| row.id.as_str());
-        let enabled = config.auto_enrich == AutoEnrich::New;
-        let control = Switch::new("settings-auto-enrich")
-            .when(self.use_vertical_fields(cx), |switch| switch.large())
-            .checked(enabled)
-            .disabled(self.saving.contains("summary-mode"))
-            .on_change(cx.listener(|this, checked, _, cx| {
-                this.set_auto_enrich(
-                    if *checked {
-                        AutoEnrich::New
-                    } else {
-                        AutoEnrich::Off
-                    },
-                    cx,
-                );
-            }));
-        kit::stack().w_full()
-            .child(switch_setting(
-                "settings-auto-enrich-title",
-                "settings-auto-enrich-state",
-                "Summarise imported recordings automatically",
-                ("settings-auto-enrich-note", "When you import a single recording, your AI provider summarises it. Meetings you record, and folder imports, are summarised when you ask."),
-                enabled,
-                control,
-                cx,
-            ))
-            .children(self.setting_notice("summary-mode", cx))
-            .when(rows.is_empty(), |el| el.child(kit::status_line("summary-no-provider", StatusKind::Attention,
-                "No AI provider is turned on, so nothing is summarised automatically.", cx)))
-            .child(kit::field_row("summary-provider-label", "Summarise with",
-                Some(("summary-provider-note".into(), "Used for automatic summaries and the templates that run after them. In a meeting you can choose another provider for any run.".into())),
-                self.use_vertical_fields(cx), |label| crate::ui::select::Picker::new("summary-provider", label,
-                    if rows.is_empty() {
-                        vec![crate::ui::select::OptionItem::new("", "Turn on an AI provider first.")]
-                    } else {
-                        rows.iter().map(|row| crate::ui::select::OptionItem::new(&row.id, row.name.clone())).collect()
-                    }, selected, cx,
-                    |this, id, _, cx| this.providers.update(cx, |view, cx| view.prefer(id.to_owned(), cx)))
-                    .disabled(rows.is_empty() || saving), cx))
-            .when(current.is_none(), |el| el.child(Button::new("summary-open-providers").label("Open AI providers").ghost()
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.focus_summary_section(SummarySettingsSection::Providers, window, cx);
-                }))))
-            .when(saving, |el| el.child(kit::status_line("summary-provider-pending", StatusKind::Pending, "Saving…", cx)))
-            .children(rows.iter().filter_map(|row| providers.result(&row.id, super::providers::ProviderControl::Consent))
-                .filter_map(|result| result.as_ref().err())
-                .enumerate().map(|(i, cause)| kit::status_line(("summary-provider-error", i), StatusKind::Failed, cause.clone(), cx)))
-    }
-
-    fn render_summary_instructions(&self, cx: &Context<Self>) -> impl IntoElement {
-        let length = self.summary_instructions.read(cx).value().chars().count();
-        let dirty = self.instructions_dirty(cx);
-        let invalid = length > broscribe_core::config::INSTRUCTIONS_MAX_CHARS;
-        kit::stack().w_full()
-            .child(heading("settings-summary-instructions-heading", "Summary instructions"))
-            .child(kit::field("settings-summary-instructions-title", "What should summaries focus on?",
-                Some(("settings-summary-instructions-note".into(),
-                    "Used for every summary unless you change it for one run in the meeting. It can set emphasis, language and length. The summary keeps its sections.".into())),
-                |label| Textarea::new(&self.summary_instructions).h(gpui::rems(6.)).aria_label(label)
-                    .disabled(self.instructions_saving), cx))
-            .child(div().w_full().flex().justify_between().items_center()
-                .child(row().child(Button::new("summary-instructions-save").label("Save")
-                    .outline()
-                    .disabled(self.instructions_saving || !dirty || invalid)
-                    .on_click(cx.listener(|this, _, _, cx| this.save_summary_instructions(cx))))
-                    .when(dirty, |row| row
-                        .child(Button::new("summary-instructions-revert").label("Revert").ghost().disabled(self.instructions_saving)
-                            .on_click(cx.listener(|this, _, window, cx| this.revert_instructions(window, cx))))
-                        .child(muted("summary-instructions-unsaved", "Unsaved changes", cx))))
-                .child(if invalid {
-                    kit::status_line("summary-instructions-count", StatusKind::Failed, format!("{length} / 4,000"), cx)
-                } else {
-                    muted("summary-instructions-count", format!("{length} / 4,000"), cx)
-                }))
-            .when_some(self.instructions_notice.clone(), |el, (text, error)| el.child(kit::status_line(
-                "settings-summary-instructions-notice", if error { StatusKind::Failed } else { StatusKind::Done }, text, cx)))
-    }
-
     fn render_search_model(&self, cx: &mut Context<Self>) -> impl IntoElement {
         use crate::ui::select::{OptionItem, Picker};
         use broscribe_core::config::{TEXT_EMBEDDING_OFF, is_text_embedding_off};
@@ -1713,7 +1627,7 @@ impl SettingsView {
                     }
                 }))
                 .child(group(cx).child(self.render_search_model(cx)))
-                .child(group(cx).child(self.search_providers.clone()))
+                .child(self.search_providers.clone())
                 .child(
                     group(cx)
                         .child(heading(
@@ -1758,33 +1672,12 @@ impl SettingsView {
                 ),
             ),
             SettingsPage::Storage => self.append_storage_pane(content, cx),
-            SettingsPage::SummariesAndAi => content
-                .child(
-                    group(cx)
-                        .id("summary-settings-providers")
-                        .track_focus(&self.summary_section_focus[0])
-                        .child(self.providers.clone()),
-                )
-                .child(
-                    group(cx)
-                        .id("summary-settings-automatic")
-                        .track_focus(&self.summary_section_focus[1])
-                        .child(heading(
-                            "settings-automatic-summaries",
-                            "Automatic summaries",
-                        ))
-                        .child(self.render_summaries(cx)),
-                )
-                .child(group(cx).child(self.render_summary_instructions(cx)))
-                .child(self.render_bulk_summary(cx)),
+            SettingsPage::SummariesAndAi => self.append_summaries_and_ai_pane(content, cx),
             SettingsPage::SummaryTemplates => content.child(
-                group(cx)
+                kit::stack()
+                    .items_stretch()
                     .id("summary-settings-templates")
                     .track_focus(&self.summary_section_focus[2])
-                    .child(heading(
-                        "settings-templates-heading",
-                        crate::i18n::t_in(locale, crate::i18n::Key::SettingsTemplatesHeading),
-                    ))
                     .child(self.templates.clone()),
             ),
             SettingsPage::Calendars => content
@@ -1913,10 +1806,17 @@ impl SettingsView {
             .child(self.render_privacy(cx))
             .child(self.render_your_voice(cx))
             .child(self.providers.clone())
-            .child(heading("settings-summaries", "Summaries"))
-            .child(self.render_summaries(cx))
-            .child(self.render_summary_instructions(cx))
-            .child(heading("settings-templates-heading", "Templates").mt_3())
+            .child(self.render_summaries_section(cx))
+            .child(
+                heading(
+                    "settings-templates-heading",
+                    crate::i18n::t_in(
+                        crate::i18n::Locale::EnUs,
+                        crate::i18n::Key::SettingsTemplatesHeading,
+                    ),
+                )
+                .mt_3(),
+            )
             .child(self.templates.clone())
             .child(muted(
                 "settings-integrations-hint",
