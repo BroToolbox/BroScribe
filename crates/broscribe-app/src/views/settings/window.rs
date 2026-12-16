@@ -490,8 +490,19 @@ mod tests {
         let vcx = &mut VisualTestContext::from_window(handle.into(), cx);
         settle(vcx);
         in_pane(vcx);
-        // The loaded config supplies the switch while its CLI read is pending.
-        assert_eq!(focused_id(vcx), "Name(\"settings-login\")");
+        // App language is General's first focusable control; the settings-login
+        // switch further down also renders from config while its CLI read is pending.
+        assert_eq!(focused_id(vcx), "Name(\"app-language\")");
+        vcx.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            let switch = &tree.nodes[tree.find("settings-login")];
+            assert_eq!(switch.role, "Switch");
+            assert!(
+                switch.actions.iter().any(|action| action == "Focus"),
+                "settings-login switch should support Focus while CLI read is pending: {:?}",
+                switch.actions
+            );
+        });
         vcx.simulate_resize(windows::px_size((720., 600.)));
         vcx.update(|_, cx| {
             let size = broscribe_core::config::ReadingSize::Largest;
@@ -520,7 +531,7 @@ mod tests {
             let switch = bounds("settings-login");
             assert!(note.right() <= window.viewport_size().width, "{note:?}");
             assert!(switch.right() <= window.viewport_size().width, "{switch:?}");
-            assert!(switch.right() <= note.left(), "{switch:?}, {note:?}");
+            assert!(note.right() <= switch.left(), "{note:?}, {switch:?}");
         });
         // Focus the Settings sidebar list, move to About, and open its first control.
         vcx.update(|window, cx| {

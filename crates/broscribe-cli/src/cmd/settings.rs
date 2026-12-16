@@ -610,208 +610,6 @@ fn speaker_grouping(ctx: &mut Ctx<'_>, preset: Option<SpeakerGroupingCmd>) -> Re
     )
 }
 
-/// Library files by kind, from one walk that never follows links,
-/// symlinks or Windows junctions (no cycles, no other volumes).
-#[derive(Debug, Default, PartialEq, Eq)]
-struct LibraryBreakdown {
-    /// Every file under the library root (the pre-breakdown `library_bytes`).
-    all_bytes: u64,
-    audio_bytes: u64,
-    /// Meeting records, transcripts and notes inside the meeting folders
-    /// (`YYYY/MM/<meeting>`), and the index.
-    transcripts_bytes: u64,
-    /// Files of the models folder when it sits inside the library.
-    nested_models_bytes: u64,
-    /// The models folder is inside the library: the walk counted it.
-    models_nested: bool,
-}
-
-impl LibraryBreakdown {
-    /// The library's own files: everything but a nested models folder.
-    fn library_total_bytes(&self) -> u64 {
-        self.all_bytes.saturating_sub(self.nested_models_bytes)
-    }
-
-    /// What is neither audio nor transcripts (people records, the queue,
-    /// anything else); the three always sum to [`Self::library_total_bytes`].
-    fn other_bytes(&self) -> u64 {
-        self.library_total_bytes()
-            .saturating_sub(self.audio_bytes)
-            .saturating_sub(self.transcripts_bytes)
-    }
-}
-
-const AUDIO_EXTENSIONS: &[&str] = &[
-    "aac", "aif", "aiff", "caf", "f32", "flac", "m4a", "m4v", "mkv", "mov", "mp3", "mp4", "oga",
-    "ogg", "opus", "pcm", "raw", "wav", "webm", "wma",
-];
-const TRANSCRIPT_EXTENSIONS: &[&str] = &["csv", "json", "jsonl", "md", "srt", "txt", "vtt"];
-
-/// Where a folder sits in the library, inherited by everything below it.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Area {
-    Root,
-    Index,
-    /// A year folder (`YYYY`). Only 2-digit month subfolders beneath it hold meetings.
-    Year,
-    /// A month folder (`YYYY/MM`) and its `<meeting>` subfolders.
-    Meetings,
-    Models,
-    Other,
-}
-
-fn is_ascii_digits(name: &std::ffi::OsStr, len: usize) -> bool {
-    name.to_str()
-        .is_some_and(|s| s.len() == len && s.bytes().all(|b| b.is_ascii_digit()))
-}
-
-/// One walk of `root`. A file or folder that disappears during the walk
-/// is skipped; `cancelled` runs once per folder.
-fn library_breakdown(
-    root: &std::path::Path,
-    models: &std::path::Path,
-    cancelled: &mut dyn FnMut() -> Result<()>,
-) -> Result<LibraryBreakdown> {
-    // Normalized once; the walk descends from the normalized root, so each
-    // folder compares as is.
-    let root = broscribe_core::fsutil::stable_path(root);
-    let models = broscribe_core::fsutil::stable_path(models);
-    let mut out = LibraryBreakdown::default();
-    let root_is_models = root == models;
-    if root_is_models {
-        out.models_nested = true;
-    }
-    let mut dirs = vec![(
-        root.clone(),
-        if root_is_models {
-            Area::Models
-        } else {
-            Area::Root
-        },
-    )];
-    while let Some((dir, area)) = dirs.pop() {
-        cancelled()?;
-        let entries = match std::fs::read_dir(&dir) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && dir != root => continue,
-            Err(e) => return Err(Error::io_at(&dir, e)),
-        };
-        for entry in entries {
-            let entry = entry.map_err(|e| Error::io_at(&dir, e))?;
-            let path = entry.path();
-            // Never traverses a link: lstat on Unix, the entry's own
-            // attributes on Windows.
-            let meta = match entry.metadata() {
-                Ok(meta) => meta,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(Error::io_at(&path, e)),
-            };
-            if broscribe_platform::release_layout::is_reparse(&meta) {
-                continue;
-            }
-            if meta.is_dir() {
-                let name = entry.file_name();
-                let child = if area == Area::Models || path == models {
-                    out.models_nested = true;
-                    Area::Models
-                } else {
-                    match area {
-                        Area::Root => {
-                            if name == broscribe_core::paths::INDEX_DIR {
-                                Area::Index
-                            } else if is_ascii_digits(&name, 4) {
-                                Area::Year
-                            } else {
-                                Area::Other
-                            }
-                        }
-                        Area::Year => {
-                            if is_ascii_digits(&name, 2) {
-                                Area::Meetings
-                            } else {
-                                Area::Other
-                            }
-                        }
-                        Area::Index | Area::Meetings | Area::Models | Area::Other => area,
-                    }
-                };
-                dirs.push((path, child));
-                continue;
-            }
-            if !meta.is_file() {
-                continue;
-            }
-            let bytes = meta.len();
-            out.all_bytes = out.all_bytes.saturating_add(bytes);
-            let extension = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(str::to_ascii_lowercase)
-                .unwrap_or_default();
-            let slot = if area == Area::Models {
-                &mut out.nested_models_bytes
-            } else if area == Area::Index
-                || (area == Area::Meetings && TRANSCRIPT_EXTENSIONS.contains(&extension.as_str()))
-            {
-                &mut out.transcripts_bytes
-            } else if AUDIO_EXTENSIONS.contains(&extension.as_str()) {
-                &mut out.audio_bytes
-            } else {
-                continue;
-            };
-            *slot = slot.saturating_add(bytes);
-        }
-    }
-    Ok(out)
-}
-
-/// Total regular-file bytes in `models` when it sits outside the library.
-/// Returns `0` when `models` does not exist or is a link; skips symlinks,
-/// junctions, and entries that disappear mid-walk, and checks `cancelled` once
-/// per folder.
-fn models_dir_bytes(
-    models: &std::path::Path,
-    cancelled: &mut dyn FnMut() -> Result<()>,
-) -> Result<u64> {
-    let root_meta = match std::fs::symlink_metadata(models) {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-        Err(e) => return Err(Error::io_at(models, e)),
-    };
-    if broscribe_platform::release_layout::is_reparse(&root_meta) || !root_meta.is_dir() {
-        return Ok(0);
-    }
-    let models = broscribe_core::fsutil::stable_path(models);
-    let mut total = 0_u64;
-    let mut dirs = vec![models];
-    while let Some(dir) = dirs.pop() {
-        cancelled()?;
-        let entries = match std::fs::read_dir(&dir) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(Error::io_at(&dir, e)),
-        };
-        for entry in entries {
-            let entry = entry.map_err(|e| Error::io_at(&dir, e))?;
-            let path = entry.path();
-            let meta = match entry.metadata() {
-                Ok(meta) => meta,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(Error::io_at(&path, e)),
-            };
-            if broscribe_platform::release_layout::is_reparse(&meta) {
-                continue;
-            }
-            if meta.is_dir() {
-                dirs.push(path);
-            } else if meta.is_file() {
-                total = total.saturating_add(meta.len());
-            }
-        }
-    }
-    Ok(total)
-}
-
 /// `library disk-usage`: the library's bytes by kind and the models folder,
 /// each with the free space of its own volume. Separate volumes are never
 /// summed into one free-space figure.
@@ -821,12 +619,25 @@ pub(super) fn disk_usage(ctx: &mut Ctx<'_>) -> Result<()> {
     let models = broscribe_models::ModelStore::new(ctx.data_dir())
         .root()
         .to_owned();
-    let breakdown = library_breakdown(&path, &models, &mut || ctx.check_request_cancelled())?;
+    let breakdown = broscribe_core::fsutil::library_breakdown(
+        &path,
+        &models,
+        &broscribe_platform::release_layout::is_reparse,
+        &mut || ctx.check_request_cancelled(),
+    )?;
     // A models folder inside the library was counted by that walk.
     let models_bytes = if breakdown.models_nested {
         breakdown.nested_models_bytes
     } else {
-        models_dir_bytes(&models, &mut || ctx.check_request_cancelled())?
+        // Keep `models_bytes: u64` in the CLI JSON contract (reporting 0 when
+        // the models root is skipped as a link or non-directory).
+        broscribe_core::fsutil::models_dir_bytes(
+            &models,
+            Some(&path),
+            &broscribe_platform::release_layout::is_reparse,
+            &mut || ctx.check_request_cancelled(),
+        )?
+        .unwrap_or(0)
     };
     let system = broscribe_platform_native::NativePlatform::system_info();
     let free_bytes = system.free_disk_bytes(&path)?;
@@ -1126,6 +937,32 @@ fn library_switch_busy(state: &serde_json::Value) -> bool {
 mod tests {
     use super::*;
 
+    fn library_breakdown(
+        root: &std::path::Path,
+        models: &std::path::Path,
+        cancelled: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<broscribe_core::fsutil::LibraryBreakdown> {
+        broscribe_core::fsutil::library_breakdown(
+            root,
+            models,
+            &broscribe_platform::release_layout::is_reparse,
+            cancelled,
+        )
+    }
+
+    fn models_dir_bytes(
+        models: &std::path::Path,
+        exclude: Option<&std::path::Path>,
+        cancelled: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Option<u64>> {
+        broscribe_core::fsutil::models_dir_bytes(
+            models,
+            exclude,
+            &broscribe_platform::release_layout::is_reparse,
+            cancelled,
+        )
+    }
+
     #[test]
     fn library_breakdown_sorts_files_by_kind_and_sums_exactly() {
         let dir = tempfile::tempdir().unwrap();
@@ -1174,15 +1011,35 @@ mod tests {
         assert_eq!(same_root.all_bytes, 5000);
         assert_eq!(same_root.library_total_bytes(), 0);
 
-        // Hardened non-nested models walk: sums regular files, returns 0 when missing,
-        // and propagates cancellation.
-        assert_eq!(models_dir_bytes(&models, never).unwrap(), 5000);
+        // Hardened non-nested models walk: sums regular files, returns Some(0) when
+        // missing, excludes a nested library root, and propagates cancellation.
+        assert_eq!(models_dir_bytes(&models, None, never).unwrap(), Some(5000));
         assert_eq!(
-            models_dir_bytes(&dir.path().join("missing-models"), never).unwrap(),
-            0
+            models_dir_bytes(&dir.path().join("missing-models"), None, never).unwrap(),
+            Some(0)
         );
         assert!(
-            models_dir_bytes(&models, &mut || Err(Error::InvalidInput("cancel".into()))).is_err()
+            models_dir_bytes(&models, None, &mut || Err(Error::InvalidInput(
+                "cancel".into()
+            )))
+            .is_err()
+        );
+
+        let outer_models = dir.path().join("outer-models");
+        let nested_library = outer_models.join("meetings");
+        let nested_audio = nested_library.join("2026/03/m-0000aa/audio.m4a");
+        std::fs::create_dir_all(nested_audio.parent().unwrap()).unwrap();
+        std::fs::write(&nested_audio, vec![0_u8; 1000]).unwrap();
+        let outer_model = outer_models.join("synthetic/model.onnx");
+        std::fs::create_dir_all(outer_model.parent().unwrap()).unwrap();
+        std::fs::write(&outer_model, vec![0_u8; 5000]).unwrap();
+        let nested_lib_breakdown =
+            library_breakdown(&nested_library, &outer_models, never).unwrap();
+        assert!(!nested_lib_breakdown.models_nested);
+        assert_eq!(nested_lib_breakdown.library_total_bytes(), 1000);
+        assert_eq!(
+            models_dir_bytes(&outer_models, Some(&nested_library), never).unwrap(),
+            Some(5000)
         );
 
         // A cancelled request stops the walk.
@@ -1212,12 +1069,15 @@ mod tests {
         let breakdown = library_breakdown(&root, &models, &mut || Ok(())).unwrap();
         assert_eq!(breakdown.all_bytes, 10);
         assert_eq!(breakdown.transcripts_bytes, 10);
-        assert_eq!(models_dir_bytes(&models, &mut || Ok(())).unwrap(), 25);
+        assert_eq!(
+            models_dir_bytes(&models, None, &mut || Ok(())).unwrap(),
+            Some(25)
+        );
         let symlink_models = dir.path().join("models-link");
         std::os::unix::fs::symlink(&outside, &symlink_models).unwrap();
         assert_eq!(
-            models_dir_bytes(&symlink_models, &mut || Ok(())).unwrap(),
-            0
+            models_dir_bytes(&symlink_models, None, &mut || Ok(())).unwrap(),
+            None
         );
     }
 }

@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 
 use crate::registry::{ModelEntry, Registry, validate_model_id};
 
-pub const MODELS_DIR: &str = "models";
+pub const MODELS_DIR: &str = broscribe_core::paths::MODELS_DIR;
 pub const VERIFIED_MARKER: &str = ".verified";
 /// Download and extraction staging folder inside a model folder.
 pub const PARTIAL_DIR: &str = ".partial";

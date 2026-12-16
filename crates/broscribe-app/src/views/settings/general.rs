@@ -7,7 +7,7 @@ use crate::i18n::{self, Key, Locale};
 use crate::ui::preferred_languages::{PreferredLanguageAction, PreferredLanguagesEditor};
 use crate::ui::select::{OptionItem, Picker};
 
-use super::render::{settings_group, switch_setting};
+use super::render::{settings_card, settings_card_row, switch_setting};
 use super::*;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -80,49 +80,27 @@ impl SettingsView {
     pub(super) fn append_general_pane(
         &self,
         content: kit::ScrollArea,
-        narrow: bool,
+        _narrow: bool,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> kit::ScrollArea {
         let locale = i18n::locale(cx);
-        content
-            .child(
-                settings_group(cx)
-                    .child(heading(
-                        "settings-starting",
-                        i18n::t_in(locale, Key::SettingsGeneralStartingHeading),
-                    ))
-                    .child(self.render_login(cx))
-                    .when(
-                        NativePlatform::host_platform() == broscribe_platform::HostPlatform::MacOs,
-                        |el| el.child(self.render_status_item(cx)),
-                    ),
-            )
-            .child(
-                settings_group(cx)
-                    .child(heading(
-                        "settings-text-and-appearance",
-                        i18n::t_in(locale, Key::SettingsGeneralAppearanceHeading),
-                    ))
-                    .child(self.render_reading_size(!narrow && self.use_vertical_fields(cx), cx))
-                    .child(self.render_text_size_shortcuts(window, cx))
-                    .child(self.render_theme_choice(cx)),
-            )
-            .child(
-                settings_group(cx)
-                    .child(heading(
-                        "settings-app-language-group",
-                        i18n::t_in(locale, Key::SettingsGeneralLanguageHeading),
-                    ))
-                    .child(self.render_app_language(cx))
-                    .child(self.render_your_languages(cx)),
-            )
-            .child(
-                settings_group(cx)
-                    .child(heading(
-                        "settings-setup-group",
-                        i18n::t_in(locale, Key::SettingsGeneralSetupHeading),
-                    ))
+        let macos_menu_bar =
+            NativePlatform::host_platform() == broscribe_platform::HostPlatform::MacOs;
+        let main_card = settings_card(cx)
+            .child(settings_card_row(false, cx).child(self.render_app_language(cx)))
+            .child(settings_card_row(true, cx).child(self.render_your_languages(cx)))
+            .child(settings_card_row(true, cx).child(self.render_theme_choice(cx)))
+            .child(settings_card_row(true, cx).child(self.render_reading_size(Some(window), cx)))
+            .child(settings_card_row(true, cx).child(self.render_login(cx)))
+            .when(macos_menu_bar, |card| {
+                card.child(settings_card_row(true, cx).child(self.render_status_item(cx)))
+            });
+        let setup_card = settings_card(cx).child(
+            settings_card_row(false, cx).child(
+                kit::stack()
+                    .id("settings-setup-group")
+                    .items_stretch()
                     .child(kit::field_row(
                         "settings-setup",
                         i18n::t_in(locale, Key::SettingsGeneralSetupLabel),
@@ -134,6 +112,11 @@ impl SettingsView {
                         |_| {
                             Button::new("open-setup")
                                 .label(i18n::t_in(locale, Key::SettingsGeneralSetupOpen))
+                                .accessibility_label(i18n::t_in(
+                                    locale,
+                                    Key::SettingsGeneralSetupOpenA11y,
+                                ))
+                                .outline()
                                 .on_click(
                                     cx.listener(|this, _, window, cx| this.open_setup(window, cx)),
                                 )
@@ -141,7 +124,11 @@ impl SettingsView {
                         cx,
                     ))
                     .children(self.setting_notice("setup", cx)),
-            )
+            ),
+        );
+        content
+            .child(main_card)
+            .child(setup_card)
             .child(self.render_agent_maintenance(cx))
     }
 
@@ -260,133 +247,153 @@ impl SettingsView {
             .children(self.setting_notice(PREFERRED_LANGUAGES_CONTROL, cx))
     }
 
-    fn render_text_size_shortcuts(&self, window: &Window, cx: &App) -> Div {
+    fn render_text_size_shortcuts(&self, window: &Window, cx: &App) -> Option<Div> {
         let locale = i18n::locale(cx);
-        row()
-            .children(
-                gpui::component::kbd::Kbd::binding_for_action(
-                    &crate::menu::LargerText,
-                    None,
-                    window,
-                )
-                .map(|key| {
-                    row()
-                        .child(muted(
-                            "settings-text-size-Larger",
-                            i18n::t_in(locale, Key::SettingsGeneralTextSizeShortcutLarger),
-                            cx,
-                        ))
-                        .child(key)
-                }),
-            )
-            .children(
-                gpui::component::kbd::Kbd::binding_for_action(
-                    &crate::menu::SmallerText,
-                    None,
-                    window,
-                )
-                .map(|key| {
-                    row()
-                        .child(muted(
-                            "settings-text-size-Smaller",
-                            i18n::t_in(locale, Key::SettingsGeneralTextSizeShortcutSmaller),
-                            cx,
-                        ))
-                        .child(key)
-                }),
-            )
-            .children(
-                gpui::component::kbd::Kbd::binding_for_action(
-                    &crate::menu::StandardTextSize,
-                    None,
-                    window,
-                )
-                .map(|key| {
-                    row()
-                        .child(muted(
-                            "settings-text-size-Standard",
-                            i18n::t_in(locale, Key::SettingsGeneralTextSizeShortcutStandard),
-                            cx,
-                        ))
-                        .child(key)
-                }),
-            )
+        let mut shortcuts = Vec::new();
+        if let Some(key) =
+            gpui::component::kbd::Kbd::binding_for_action(&crate::menu::LargerText, None, window)
+        {
+            shortcuts.push(
+                row()
+                    .child(muted(
+                        "settings-text-size-Larger",
+                        i18n::t_in(locale, Key::SettingsGeneralTextSizeShortcutLarger),
+                        cx,
+                    ))
+                    .child(key),
+            );
+        }
+        if let Some(key) =
+            gpui::component::kbd::Kbd::binding_for_action(&crate::menu::SmallerText, None, window)
+        {
+            shortcuts.push(
+                row()
+                    .child(muted(
+                        "settings-text-size-Smaller",
+                        i18n::t_in(locale, Key::SettingsGeneralTextSizeShortcutSmaller),
+                        cx,
+                    ))
+                    .child(key),
+            );
+        }
+        if let Some(key) = gpui::component::kbd::Kbd::binding_for_action(
+            &crate::menu::StandardTextSize,
+            None,
+            window,
+        ) {
+            shortcuts.push(
+                row()
+                    .child(muted(
+                        "settings-text-size-Standard",
+                        i18n::t_in(locale, Key::SettingsGeneralTextSizeShortcutStandard),
+                        cx,
+                    ))
+                    .child(key),
+            );
+        }
+        (!shortcuts.is_empty()).then(|| row().children(shortcuts))
     }
 
-    /// Appearance (`[appearance] theme`): System (the default), Light or
-    /// Dark, one radio each.
+    /// Theme (`[appearance] theme`): System (the default), Light or Dark as
+    /// a segmented control, showing the active host mode while on System.
     pub(super) fn render_theme_choice(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let locale = i18n::locale(cx);
         let current = self.state.read(cx).config().appearance.theme;
+        let saving = self.saving.contains("theme");
         let title_text = i18n::t_in(locale, Key::SettingsGeneralThemeTitle);
-        let mut group = ChoiceGroup::new(kit::choice_row(), "settings-theme", title_text);
+        let note_text = if current == ThemeChoice::System {
+            let mode_label = match cx.theme().mode {
+                gpui::component::ThemeMode::Light => {
+                    i18n::t_in(locale, Key::SettingsGeneralThemeModeLight)
+                }
+                gpui::component::ThemeMode::Dark => {
+                    i18n::t_in(locale, Key::SettingsGeneralThemeModeDark)
+                }
+            };
+            let sys_key = match NativePlatform::host_platform() {
+                broscribe_platform::HostPlatform::MacOs => Key::SettingsGeneralThemeNoteSystemMacos,
+                broscribe_platform::HostPlatform::Windows => {
+                    Key::SettingsGeneralThemeNoteSystemWindows
+                }
+                broscribe_platform::HostPlatform::Linux => Key::SettingsGeneralThemeNoteSystemLinux,
+            };
+            i18n::fmt_in(locale, sys_key, &[("mode", mode_label)])
+        } else {
+            i18n::t_in(locale, Key::SettingsGeneralThemeNoteFixed).into()
+        };
+        let mut group =
+            ChoiceGroup::new(kit::choice_row(), "settings-theme", title_text).segmented();
         for (ix, choice) in ThemeChoice::ALL.into_iter().enumerate() {
             group = group.option(kit::radio_option(
                 ("theme", ix),
                 theme_choice_label_in(locale, choice),
                 choice == current,
-                true,
+                !saving,
                 cx,
                 move |this, _, cx| this.set_theme_choice(choice, cx),
             ));
         }
-        kit::field_heading(
-            "settings-theme-title",
-            title_text,
-            Some((
-                "settings-theme-note".into(),
-                i18n::t_in(locale, Key::SettingsGeneralThemeNote).into(),
-            )),
-            |_| group,
-            cx,
-        )
-        .children(self.setting_notice("theme", cx))
+        kit::stack()
+            .items_stretch()
+            .child(kit::field_row(
+                "settings-theme-title",
+                title_text,
+                Some(("settings-theme-note".into(), note_text.into())),
+                self.use_vertical_fields(cx),
+                |_| group,
+                cx,
+            ))
+            .children(self.setting_notice("theme", cx))
     }
 
-    /// Reading size (`[appearance] reading_size`): one radio per step,
-    /// smallest first. The app applies it to the theme's text sizes;
-    /// colours and theme stay as they are.
+    /// Reading size (`[appearance] reading_size`): a non-searchable picker
+    /// for all 5 size steps; keyboard shortcuts stay accessible below.
     pub(super) fn render_reading_size(
         &self,
-        inline: bool,
+        window: Option<&Window>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let locale = i18n::locale(cx);
         let current = self.state.read(cx).config().appearance.reading_size;
-        let layout = if inline {
-            kit::choice_row()
-        } else {
-            div().flex().flex_col().items_start().gap(kit::SPACE_1)
-        };
         let title_text = i18n::t_in(locale, Key::SettingsGeneralTextSizeTitle);
-        let mut group = ChoiceGroup::new(
-            layout.debug_selector(|| "settings-reading-size".into()),
-            "settings-reading-size",
-            title_text,
-        );
-        for (ix, size) in ReadingSize::ALL.into_iter().enumerate() {
-            let selected = size == current;
-            let label = reading_size_label_in(locale, size);
-            group = group.option(kit::radio_option(
-                ("reading-size", ix),
-                label,
-                selected,
-                true,
+        let options = ReadingSize::ALL
+            .into_iter()
+            .map(|size| OptionItem::new(size.as_str(), reading_size_label_in(locale, size)))
+            .collect();
+        let selected = current.as_str().to_owned();
+        let saving = self.saving.contains("reading-size");
+        kit::stack()
+            .items_stretch()
+            .child(kit::field_row(
+                "settings-reading-size-title",
+                title_text,
+                Some((
+                    "settings-reading-size-note".into(),
+                    i18n::t_in(locale, Key::SettingsGeneralTextSizeNote).into(),
+                )),
+                self.use_vertical_fields(cx),
+                |label| {
+                    div().min_w_0().w(gpui::rems(18.)).max_w_full().child(
+                        Picker::new(
+                            "settings-reading-size",
+                            label,
+                            options,
+                            selected,
+                            cx,
+                            |this, value, _, cx| {
+                                if let Some(size) = ReadingSize::parse(value) {
+                                    this.set_reading_size(size, cx);
+                                }
+                            },
+                        )
+                        .searchable(false)
+                        .disabled(saving),
+                    )
+                },
                 cx,
-                move |this, _, cx| this.set_reading_size(size, cx),
-            ));
-        }
-        kit::field_heading(
-            "settings-reading-size-title",
-            title_text,
-            Some((
-                "settings-reading-size-note".into(),
-                i18n::t_in(locale, Key::SettingsGeneralTextSizeNote).into(),
-            )),
-            |_| group,
-            cx,
-        )
-        .children(self.setting_notice("reading-size", cx))
+            ))
+            .children(window.and_then(|window| self.render_text_size_shortcuts(window, cx)))
+            .children(self.setting_notice("reading-size", cx))
     }
 
     pub(super) fn render_status_item(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -913,7 +920,19 @@ mod tests {
                 }
             });
             let content = visual.debug_bounds("settings-page-content").unwrap();
-            let reading_size = visual.debug_bounds("settings-reading-size").unwrap();
+            let reading_size = visual.update(|window, _| {
+                gpui::base::test_support::snapshots(window)
+                    .into_iter()
+                    .find(|node| {
+                        node.role() == Some(Role::ComboBox)
+                            && node
+                                .path()
+                                .last()
+                                .is_some_and(|part| part.to_string() == "settings-reading-size")
+                    })
+                    .expect("settings-reading-size combo box")
+                    .bounds()
+            });
             let sidebar = visual.debug_bounds("settings-sidebar-pages").unwrap();
             assert!(
                 reading_size.left() >= content.left() && reading_size.right() <= content.right(),
@@ -922,6 +941,23 @@ mod tests {
             assert!(
                 reading_size.size.width > px(0.) && reading_size.size.height > px(0.),
                 "{locale:?}: empty reading size bounds {reading_size:?}"
+            );
+            let theme = visual.update(|window, _| {
+                gpui::base::test_support::snapshots(window)
+                    .into_iter()
+                    .find(|node| {
+                        node.role() == Some(Role::RadioGroup)
+                            && node
+                                .path()
+                                .last()
+                                .is_some_and(|part| part.to_string() == "settings-theme")
+                    })
+                    .expect("settings-theme segmented group")
+                    .bounds()
+            });
+            assert!(
+                theme.left() >= content.left() && theme.right() <= content.right(),
+                "{locale:?}: theme {theme:?} exceeds {content:?}"
             );
             let combo = visual.update(|window, _| {
                 gpui::base::test_support::snapshots(window)
@@ -1434,5 +1470,122 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[gpui::test]
+    fn theme_segmented_control_shows_host_mode_and_updates_note(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, view, visual) = settings_root_window_with(
+            cx,
+            dir.path(),
+            Config::default(),
+            dir.path().join("synthetic-cli"),
+        );
+        let data_dir = state.read_with(visual, |state, _| state.paths().data_dir.clone());
+        visual.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.set_page(SettingsPage::General, window, cx);
+            });
+        });
+        visual.run_until_parked();
+
+        let click_theme = |visual: &mut gpui::VisualTestContext, label: &str| {
+            crate::views::settings::tests::draw_twice(visual);
+            let center = visual.update(|window, _| {
+                gpui::base::test_support::snapshots(window)
+                    .into_iter()
+                    .find(|node| {
+                        node.role() == Some(Role::RadioButton) && node.label() == Some(label)
+                    })
+                    .unwrap_or_else(|| panic!("missing theme option {label}"))
+                    .bounds()
+                    .center()
+            });
+            visual.simulate_click(center, gpui::Modifiers::none());
+            visual.run_until_parked();
+        };
+
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            let group = &tree.nodes[tree.find("settings-theme")];
+            assert_eq!(group.role, "RadioGroup");
+            assert_eq!(group.children.len(), ThemeChoice::ALL.len());
+            let note = tree.read(tree.find("settings-theme-note")).1;
+            let expected_mode = match cx.theme().mode {
+                gpui::component::ThemeMode::Light => {
+                    i18n::t_in(Locale::EnUs, Key::SettingsGeneralThemeModeLight)
+                }
+                gpui::component::ThemeMode::Dark => {
+                    i18n::t_in(Locale::EnUs, Key::SettingsGeneralThemeModeDark)
+                }
+            };
+            assert!(note.contains(expected_mode), "{note}");
+        });
+
+        click_theme(visual, "Dark");
+        assert_eq!(
+            Config::load(&data_dir).unwrap().appearance.theme,
+            ThemeChoice::Dark
+        );
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("settings-theme-note")).1,
+                i18n::t_in(Locale::EnUs, Key::SettingsGeneralThemeNoteFixed)
+            );
+        });
+
+        click_theme(visual, "System");
+        assert_eq!(
+            Config::load(&data_dir).unwrap().appearance.theme,
+            ThemeChoice::System
+        );
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            let note = tree.read(tree.find("settings-theme-note")).1;
+            assert!(note.contains("now:"), "{note}");
+        });
+    }
+
+    #[gpui::test]
+    fn reading_size_picker_switches_scale_and_persists_config(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, view, visual) = settings_root_window_with(
+            cx,
+            dir.path(),
+            Config::default(),
+            dir.path().join("synthetic-cli"),
+        );
+        let data_dir = state.read_with(visual, |state, _| state.paths().data_dir.clone());
+        visual.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.set_page(SettingsPage::General, window, cx);
+            });
+        });
+        visual.run_until_parked();
+
+        kit::dialog_gate::click(visual, "settings-reading-size", Role::ComboBox);
+        visual.simulate_keystrokes("down");
+        visual.simulate_keystrokes("enter");
+        visual.run_until_parked();
+
+        assert_eq!(
+            Config::load(&data_dir).unwrap().appearance.reading_size,
+            ReadingSize::Large
+        );
+        visual.update(|window, cx| {
+            crate::ui::a11y_tree::draw_and_read(window, cx);
+            let value = gpui::base::test_support::snapshots(window)
+                .into_iter()
+                .find(|node| {
+                    node.role() == Some(Role::ComboBox)
+                        && node
+                            .path()
+                            .last()
+                            .is_some_and(|part| part.to_string() == "settings-reading-size")
+                })
+                .and_then(|node| node.value().map(str::to_owned));
+            assert_eq!(value.as_deref(), Some("Large"));
+        });
     }
 }

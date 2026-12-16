@@ -10,6 +10,7 @@ pub const INDEX_DIR: &str = ".index";
 /// Relative to the library root.
 pub const INDEX_DB: &str = ".index/broscribe.sqlite";
 pub const QUEUE_DIR: &str = ".queue";
+pub const MODELS_DIR: &str = "models";
 pub const LOCK_FILE: &str = ".lock";
 pub const PEOPLE_DIR: &str = "people";
 pub const MEETING_JSON: &str = "meeting.json";

@@ -11,76 +11,6 @@ fn saved_word_tooltip(word: String) -> gpui::component::tooltip::Tooltip {
 impl SettingsView {
     // ---- rendering ----
 
-    fn render_library_setting(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let state = self.state.read(cx);
-        let root = state.library().root().display().to_string();
-        let env_locked = state.paths().library_from_env.is_some();
-        let capacity = if self.use_vertical_fields(cx) { 32 } else { 48 };
-        let shown = if root.chars().count() > capacity {
-            let left: String = root.chars().take(capacity / 3).collect();
-            let right: String = root
-                .chars()
-                .skip(root.chars().count() - (capacity * 2 / 3))
-                .collect();
-            format!("{left}…{right}")
-        } else {
-            root.clone()
-        };
-        let label = "Library folder";
-        let folder = div()
-            .id("settings-library-folder")
-            .spoken(Role::Label, format!("{label}: {root}"))
-            .tooltip(kit::title_tooltip(root))
-            .flex()
-            .flex_col()
-            .gap(kit::SPACE_HALF)
-            .when_else(
-                self.use_vertical_fields(cx),
-                |folder| folder.w_full(),
-                |folder| folder.flex_1().min_w(gpui::rems(12.)),
-            )
-            .child(div().text_role(TextRole::Label).child(label))
-            .child(
-                div()
-                    .text_role(TextRole::Mono)
-                    .font_family(cx.theme().mono_font_family.clone())
-                    .child(shown),
-            );
-        kit::stack()
-            .items_stretch()
-            .child(
-                row().child(folder).child(
-                    row()
-                        .max_w_full()
-                        .child(
-                            Button::new("reveal-library")
-                                .label(NativePlatform::host_platform().reveal_label())
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    let path = this.state.read(cx).library().root().to_owned();
-                                    cx.reveal_path(&path);
-                                })),
-                        )
-                        .child(
-                            Button::new("choose-library")
-                                .label("Change…")
-                                .track_focus(&self.library_change_focus)
-                                .disabled(env_locked || self.library_switch != LibrarySwitch::Idle)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.choose_library(window, cx)
-                                })),
-                        ),
-                ),
-            )
-            .when(env_locked, |el| {
-                el.child(muted(
-                    "settings-library-env",
-                    "This library was chosen when BroScribe started, so you can't change it here.",
-                    cx,
-                ))
-            })
-            .children(self.setting_notice("library", cx))
-    }
-
     fn library_switch_status(&self, cx: &App) -> Option<Stateful<Div>> {
         let text = match &self.library_switch {
             LibrarySwitch::Idle => return None,
@@ -109,22 +39,6 @@ impl SettingsView {
             text,
             cx,
         ))
-    }
-
-    fn render_disk_use(&self, cx: &App) -> impl IntoElement {
-        kit::stack()
-            .child(heading("storage-disk-use", "Disk use"))
-            .child(match self.disk_use {
-                None => kit::status_line(
-                    "storage-disk-use-value",
-                    StatusKind::Pending,
-                    "Measuring…",
-                    cx,
-                ),
-                Some((library, free)) => {
-                    muted("storage-disk-use-value", disk_usage_text(library, free), cx)
-                }
-            })
     }
 
     fn render_default_language(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -178,31 +92,6 @@ impl SettingsView {
         )
     }
 
-    fn render_consent_reminder(&self, cx: &Context<Self>) -> impl IntoElement {
-        let enabled = self.state.read(cx).config().consent_reminder;
-        let control = Switch::new("consent-reminder")
-            .when(self.use_vertical_fields(cx), |switch| switch.large())
-            .checked(enabled)
-            .disabled(self.saving.contains("consent-reminder"))
-            .on_change(cx.listener(|this, checked, _, cx| {
-                let enabled = *checked;
-                this.apply_setting(
-                    "consent-reminder",
-                    move |config| config.consent_reminder = enabled,
-                    cx,
-                );
-            }));
-        switch_setting(
-            "consent-reminder-label",
-            "consent-reminder-state",
-            "Consent reminder",
-            ("consent-reminder-help", "Shows “Let everyone know this meeting is being recorded.” in the recording controls."),
-            enabled,
-            control,
-            cx,
-        ).children(self.setting_notice("consent-reminder", cx))
-    }
-
     #[cfg(test)]
     fn render_general(&self, cx: &mut Context<Self>) -> impl IntoElement {
         kit::section(
@@ -224,7 +113,7 @@ impl SettingsView {
                 )
                 .child(self.render_consent_reminder(cx))
                 .child(self.render_theme_choice(cx))
-                .child(self.render_reading_size(false, cx))
+                .child(self.render_reading_size(None, cx))
                 .child(self.render_live_identity(cx))
                 .child(self.render_speaker_activity(cx))
                 .child(self.render_visual_fallback(cx))
@@ -242,505 +131,6 @@ impl SettingsView {
                         })),
                 ),
         )
-    }
-
-    /// `[live] identity`, read by the recording agent while it records.
-    fn render_live_identity(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let on = self.state.read(cx).config().live_identity_enabled();
-        let control = Switch::new("live-identity")
-            .when(self.use_vertical_fields(cx), |switch| switch.large())
-            .checked(on)
-            .disabled(self.saving.contains("live-identity"))
-            .on_change(cx.listener(|this, checked, _, cx| this.set_live_identity(*checked, cx)));
-        switch_setting(
-            "settings-live-identity-title",
-            "settings-live-identity-state",
-            "Live speaker recognition",
-            ("settings-live-identity-note", "While recording, the live transcript shows provisional voices and suggested names. Turning it off leaves recording, live transcription and final speaker recognition active."),
-            on,
-            control,
-            cx,
-        ).children(self.setting_notice("live-identity", cx))
-    }
-
-    /// `[readers] speaker_activity` (`auto` | `suggest` | `off`).
-    fn render_speaker_activity(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        use broscribe_core::config::UiSpeakerNaming;
-        let current = self.state.read(cx).config().readers.speaker_activity_mode();
-        let saving = self.saving.contains("speaker-activity");
-        let mut group = ChoiceGroup::new(
-            kit::choice_row(),
-            "settings-speaker-activity",
-            "Name speakers from meeting app",
-        );
-        for (ix, (choice, label)) in [
-            (UiSpeakerNaming::Auto, "Automatic"),
-            (UiSpeakerNaming::Suggest, "Suggest only"),
-            (UiSpeakerNaming::Off, "Off"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            group = group.option(kit::radio_option(
-                ("speaker-activity", ix),
-                label,
-                choice == current,
-                !saving,
-                cx,
-                move |this, _, cx| this.set_speaker_activity(choice, cx),
-            ));
-        }
-        kit::field_heading(
-            "settings-speaker-activity-title",
-            "Name speakers from meeting app",
-            Some((
-                "settings-speaker-activity-note".into(),
-                "Uses who is shown speaking in Zoom, Meet, Teams or Slack when live captions are off. Confirmed names and rejections always win.".into(),
-            )),
-            |_| group,
-            cx,
-        )
-        .children(self.setting_notice("speaker-activity", cx))
-    }
-
-    /// `[readers] visual_fallback` (`true` | `false`).
-    fn render_visual_fallback(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let on = self
-            .state
-            .read(cx)
-            .config()
-            .readers
-            .visual_fallback_enabled();
-        let host = broscribe_platform_native::NativePlatform::host_platform();
-        let note = match host {
-            broscribe_platform::HostPlatform::MacOs => {
-                "When Screen Recording is already granted and a meeting app does not expose speaking cues over Accessibility, BroScribe inspects tile badges and nameplates in memory only (never prompts or writes images to disk)."
-            }
-            broscribe_platform::HostPlatform::Windows => {
-                "When a meeting app does not expose speaking cues or tile names over Accessibility, BroScribe inspects tile badges and runs local Windows OCR in memory only (never prompts or writes images to disk)."
-            }
-            broscribe_platform::HostPlatform::Linux => {
-                "On X11, when a meeting app does not expose speaking cues or tile names over Accessibility, BroScribe inspects tile badges in memory and uses the optional local OCR model for unnamed tiles (Wayland uses Accessibility only; never writes images to disk)."
-            }
-        };
-        let control = Switch::new("visual-fallback")
-            .when(self.use_vertical_fields(cx), |switch| switch.large())
-            .checked(on)
-            .disabled(self.saving.contains("visual-fallback"))
-            .on_change(cx.listener(|this, checked, _, cx| this.set_visual_fallback(*checked, cx)));
-        switch_setting(
-            "settings-visual-fallback-title",
-            "settings-visual-fallback-state",
-            "Visual speaker fallback",
-            ("settings-visual-fallback-note", note),
-            on,
-            control,
-            cx,
-        )
-        .children(self.setting_notice("visual-fallback", cx))
-        .when(host == broscribe_platform::HostPlatform::Linux, |el| {
-            el.child(self.render_linux_ocr_install(cx))
-        })
-    }
-
-    /// Optional local OCR model install status & action on Linux.
-    fn render_linux_ocr_install(&self, cx: &mut Context<Self>) -> Div {
-        use broscribe_platform::visual::{LINUX_OCR_MODEL_BYTES, LINUX_OCR_MODEL_ID};
-        let catalog = self.state.read(cx).model_catalog().read(cx);
-        let row = catalog
-            .list()
-            .rows
-            .iter()
-            .find(|r| r.id == LINUX_OCR_MODEL_ID);
-        let installed = row.is_some_and(ModelRow::installed);
-        let size = row.map_or(LINUX_OCR_MODEL_BYTES, |r| r.bytes);
-        let pull = catalog.pulls().get(LINUX_OCR_MODEL_ID);
-        let busy = self.model_actions_busy(cx);
-        let mut box_el = div().flex().flex_col().gap_1().pt_1();
-        match pull {
-            Some(PullState::Running(pct)) => {
-                let label = match pct {
-                    Some(p) => format!(
-                        "Downloading Linux tile OCR model… {}",
-                        crate::ui::format::percent(*p)
-                    ),
-                    None => "Downloading Linux tile OCR model…".into(),
-                };
-                box_el = box_el.child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_2()
-                        .child(kit::status_line(
-                            "settings-linux-ocr-status",
-                            kit::StatusKind::Pending,
-                            label,
-                            cx,
-                        ))
-                        .child(
-                            Button::new("settings-linux-ocr-cancel")
-                                .label("Cancel")
-                                .outline()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.cancel_pull(LINUX_OCR_MODEL_ID, cx);
-                                })),
-                        ),
-                );
-            }
-            Some(PullState::Cancelling) => {
-                box_el = box_el.child(kit::status_line(
-                    "settings-linux-ocr-status",
-                    kit::StatusKind::Pending,
-                    "Cancelling OCR download…",
-                    cx,
-                ));
-            }
-            _ if installed => {
-                box_el = box_el.child(kit::status_line(
-                    "settings-linux-ocr-status",
-                    kit::StatusKind::Done,
-                    "Linux tile OCR model installed",
-                    cx,
-                ));
-            }
-            _ if !broscribe_platform_native::NativePlatform::window_titles_available() => {
-                box_el = box_el.child(kit::status_line(
-                    "settings-linux-ocr-status",
-                    kit::StatusKind::Attention,
-                    "Tile OCR is unavailable on Wayland or headless sessions (Accessibility only).",
-                    cx,
-                ));
-            }
-            _ => {
-                let bytes = crate::ui::format::bytes(size);
-                box_el = box_el.child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_2()
-                        .child(kit::status_line(
-                            "settings-linux-ocr-status",
-                            kit::StatusKind::Attention,
-                            format!(
-                                "Optional tile OCR model not installed ({bytes}, CC-BY-SA-4.0)"
-                            ),
-                            cx,
-                        ))
-                        .child(
-                            Button::new("settings-linux-ocr-download")
-                                .label("Download OCR model")
-                                .outline()
-                                .disabled(busy)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.pull_model(
-                                        LINUX_OCR_MODEL_ID.into(),
-                                        false,
-                                        None,
-                                        false,
-                                        cx,
-                                    );
-                                })),
-                        ),
-                );
-                if let Some(PullState::Failed(err)) = pull {
-                    box_el = box_el.child(kit::status_line(
-                        "settings-linux-ocr-error",
-                        kit::StatusKind::Failed,
-                        err.clone(),
-                        cx,
-                    ));
-                }
-            }
-        }
-        box_el
-    }
-
-    fn mic_choices(&self, label: SharedString, cx: &Context<Self>) -> crate::ui::select::Picker {
-        let pinned = self.state.read(cx).config().audio.pinned_mic.as_deref();
-        let options = mic_options(self.mics.devices.as_deref(), pinned)
-            .into_iter()
-            .map(|option| {
-                crate::ui::select::OptionItem::new(option.target.unwrap_or_default(), option.label)
-            })
-            .collect();
-        crate::ui::select::Picker::new(
-            "settings-mic-options",
-            label,
-            options,
-            pinned.unwrap_or_default(),
-            cx,
-            |this, id, _, cx| this.pin_mic((!id.is_empty()).then(|| id.to_owned()), cx),
-        )
-        .disabled(self.mics.pinning)
-    }
-
-    fn render_mic(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let m = &self.mics;
-        kit::stack()
-            .id("settings-mic")
-            .w_full()
-            .child(kit::stack().items_stretch().gap(kit::SPACE_2)
-                .w_full().max_w(gpui::rems(26.))
-                .child(crate::ui::subheading("settings-mic-title", "Microphone")
-                    .text_role(TextRole::Section))
-                .child(self.mic_choices("Microphone".into(), cx))
-                .child(muted("settings-mic-note",
-                    "Used for the Me track. A chosen microphone is used only while it’s connected. The Others track uses the call’s audio.",
-                    cx)))
-            .when(m.pinning, |el| {
-                el.child(kit::status_line(
-                    "settings-mic-changing",
-                    StatusKind::Pending,
-                    "Switching microphone…",
-                    cx,
-                ))
-            })
-            .when_some(
-                self.state
-                    .read(cx)
-                    .config()
-                    .audio
-                    .pinned_mic
-                    .as_deref()
-                    .filter(|id| {
-                        m.devices
-                            .as_ref()
-                            .is_some_and(|devices| devices.iter().all(|d| d.id != *id))
-                    }),
-                |el, id| {
-                    el.child(kit::status_line(
-                        "settings-mic-disconnected",
-                        StatusKind::Attention,
-                        format!("{id} isn’t connected, so recordings use the system default."),
-                        cx,
-                    ))
-                },
-            )
-            .when(m.loading && m.devices.is_none(), |el| {
-                el.child(kit::status_line(
-                    "settings-mic-loading",
-                    StatusKind::Pending,
-                    "Looking for microphones…",
-                    cx,
-                ))
-            })
-            .when_some(m.error.clone(), |el, e| {
-                el.child(kit::retry_line(
-                    "settings-mic-error",
-                    e,
-                    cx,
-                    |this, _, cx| this.load_mics(cx),
-                ))
-            })
-            .when_some(m.result.clone(), |el, result| {
-                let (kind, text) = outcome(result);
-                el.child(kit::status_line("settings-mic-result", kind, text, cx))
-            })
-    }
-
-    fn render_meeting_apps(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut group = kit::stack()
-            .items_stretch()
-            .child(heading("recording-meeting-apps", "Meeting apps"))
-            .child(muted(
-                "recording-meeting-apps-help",
-                "What BroScribe does when a meeting starts in each app.",
-                cx,
-            ));
-        let apps = match &self.meeting_apps {
-            None => {
-                return group.child(kit::status_line(
-                    "meeting-apps-loading",
-                    StatusKind::Pending,
-                    "Checking meeting apps…",
-                    cx,
-                ));
-            }
-            Some(Err(cause)) => {
-                return group.child(kit::retry_line(
-                    "meeting-apps-error",
-                    cause.clone(),
-                    cx,
-                    |this, _, cx| this.load_meeting_apps(cx),
-                ));
-            }
-            Some(Ok(apps)) => apps,
-        };
-        group = group.when_some(
-            setup::meeting_apps_notice(apps, self.detection_off),
-            |group, text| {
-                group.child(kit::status_line(
-                    "meeting-apps-attention",
-                    StatusKind::Attention,
-                    text,
-                    cx,
-                ))
-            },
-        );
-        let mut app_rows = settings_row_list(cx);
-        for (index, app) in apps.iter().enumerate() {
-            let id = app.id.clone();
-            let status = self.detection_results.get(&id);
-            let picker = crate::ui::select::Picker::new(
-                format!("meeting-policy-{id}"),
-                format!("{} meetings", app.name),
-                [
-                    ("auto", "Record automatically"),
-                    ("ask", "Ask me"),
-                    ("off", "Don’t record"),
-                ]
-                .into_iter()
-                .map(|(id, label)| crate::ui::select::OptionItem::new(id, label))
-                .collect(),
-                app.policy.as_deref().unwrap_or_default(),
-                cx,
-                move |this, policy, _, cx| {
-                    this.change_meeting_policy(id.clone(), policy.to_owned(), cx)
-                },
-            )
-            .disabled(status.is_some_and(|(kind, _)| *kind == StatusKind::Pending));
-            let installed = match app.installed {
-                Some(true) => "Installed",
-                Some(false) => "Not installed",
-                None => "Installation status unavailable",
-            };
-            app_rows = app_rows.child(
-                settings_list_row(index != 0, cx)
-                    .child(kit::field_row(
-                        format!("meeting-app-{}", app.id),
-                        app.name.clone(),
-                        Some((
-                            format!("meeting-app-status-{}", app.id).into(),
-                            installed.into(),
-                        )),
-                        self.use_vertical_fields(cx),
-                        |_| div().w(gpui::rems(11.5)).max_w_full().child(picker),
-                        cx,
-                    ))
-                    .children(status.map(|(kind, text)| {
-                        kit::status_line(
-                            format!("meeting-app-result-{}", app.id),
-                            *kind,
-                            text.clone(),
-                            cx,
-                        )
-                    })),
-            );
-        }
-        group.child(app_rows)
-    }
-
-    fn render_system_checks(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        use broscribe_platform::{HostPlatform, SettingsPane, SystemSettingsOpener as _};
-        let opener = NativePlatform::system_settings();
-        let platform = opener.host_platform();
-        let mut group = kit::stack().child(heading("recording-system-checks", "System checks"));
-        for (id, label, pane) in [
-            ("microphone", "Microphone", SettingsPane::Microphone),
-            ("system_audio", "System audio", SettingsPane::SystemAudio),
-            (
-                "accessibility",
-                "Accessibility (optional)",
-                SettingsPane::Accessibility,
-            ),
-            (
-                "notifications",
-                "Notifications",
-                SettingsPane::Notifications,
-            ),
-        ] {
-            if !opener.supports(pane) {
-                continue;
-            }
-            let value = self
-                .permissions
-                .as_ref()
-                .and_then(|result| result.as_ref().ok());
-            let words = if pane == SettingsPane::Accessibility {
-                if NativePlatform::app_ui_reader().is_trusted() {
-                    "Allowed"
-                } else {
-                    "Not allowed"
-                }
-            } else {
-                match if pane == SettingsPane::Notifications {
-                    self.notifications_permission
-                } else {
-                    value.and_then(|v| v[id].as_str())
-                } {
-                    Some("granted") => "Allowed",
-                    Some("denied" | "restricted") => "Not allowed",
-                    Some("not_determined") => "Not asked yet",
-                    _ => "Unknown",
-                }
-            };
-            group = group.child(kit::field_row(
-                format!("system-check-{id}"),
-                label,
-                Some((format!("system-check-{id}-state").into(), words.into())),
-                self.use_vertical_fields(cx),
-                |_| {
-                    Button::new(format!("system-check-{id}-open"))
-                        .label(if platform == HostPlatform::Windows {
-                            "Open privacy settings"
-                        } else {
-                            "Open System Settings"
-                        })
-                        .tooltip(format!("System permissions for {label}"))
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            let task = cx
-                                .background_executor()
-                                .spawn(async move { NativePlatform::system_settings().open(pane) });
-                            cx.spawn(async move |this, cx| {
-                                if let Err(e) = task.await {
-                                    let _ = this.update(cx, |this, cx| {
-                                        this.report_setting(
-                                            "system-checks",
-                                            Err(failure_text(
-                                                "Couldn’t open system settings.",
-                                                &core_user_text(&e),
-                                                "",
-                                            )),
-                                            cx,
-                                        )
-                                    });
-                                }
-                            })
-                            .detach();
-                        }))
-                },
-                cx,
-            ));
-        }
-        let audio = match &self.audio_check_names {
-            Some((mic, output)) => format!("Measured with {mic} and {output}"),
-            None if !self.state.read(cx).config().audio_checks.is_empty() => {
-                "Measured on a device pair whose names are unavailable.".into()
-            }
-            None => "Not run".into(),
-        };
-        group
-            .child(kit::field_row(
-                "recording-audio-check",
-                "Audio check",
-                Some(("recording-audio-check-state".into(), audio.into())),
-                self.use_vertical_fields(cx),
-                |_| {
-                    kit::primary(
-                        Button::new("recording-run-audio-check").label("Run audio check"),
-                        false,
-                        cx,
-                    )
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_setup_step(Step::AudioCheck, window, cx)
-                    }))
-                },
-                cx,
-            ))
-            .children(self.setting_notice("system-checks", cx))
-            .children(self.setting_notice("setup", cx))
     }
 
     fn render_word_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2248,12 +1638,14 @@ pub(super) fn switch_with_words(
 pub(super) fn switch_setting(
     label_id: &'static str,
     state_id: &'static str,
-    label: &'static str,
-    note: (&'static str, &'static str),
+    label: impl Into<SharedString>,
+    note: (&'static str, impl Into<SharedString>),
     enabled: bool,
     control: Switch,
     cx: &App,
 ) -> Div {
+    let label: SharedString = label.into();
+    let note_text: SharedString = note.1.into();
     let words = crate::i18n::t(
         if enabled {
             crate::i18n::Key::CommonOn
@@ -2262,20 +1654,15 @@ pub(super) fn switch_setting(
         },
         cx,
     );
-    let help = muted(note.0, note.1, cx);
+    let help = muted(note.0, note_text, cx);
     #[cfg(test)]
     let help = gpui::base::TestSupportExt::test_support(help);
     kit::stack().items_stretch().w_full().child(
         div()
             .flex()
-            .gap(kit::SPACE_2)
+            .justify_between()
+            .gap(kit::SPACE_3)
             .items_start()
-            .child(
-                div()
-                    .flex_none()
-                    .pt(kit::SPACE_HALF)
-                    .child(kit::focus_target(control.accessibility_label(label))),
-            )
             .child(
                 kit::stack()
                     .items_stretch()
@@ -2286,7 +1673,8 @@ pub(super) fn switch_setting(
                         row()
                             .gap(kit::SPACE_1)
                             .child(
-                                text_line(label_id, Role::Label, label).text_role(TextRole::Label),
+                                text_line(label_id, Role::Label, label.clone())
+                                    .text_role(TextRole::Label),
                             )
                             .child(
                                 div()
@@ -2298,6 +1686,12 @@ pub(super) fn switch_setting(
                             ),
                     )
                     .child(help),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .pt(kit::SPACE_HALF)
+                    .child(kit::focus_target(control.accessibility_label(label))),
             ),
     )
 }
@@ -2311,6 +1705,50 @@ pub(super) fn settings_group(cx: &App) -> Div {
         .gap(kit::SPACE_3)
         .p(kit::SPACE_4)
         .min_w_0()
+}
+
+/// A padded-row card on the settings pane's desk without inner padding,
+/// keeping outer focus halos unclipped.
+pub(super) fn settings_card(cx: &App) -> Div {
+    kit::as_card(div(), cx)
+        .flex()
+        .flex_col()
+        .flex_none()
+        .gap_0()
+        .p_0()
+        .min_w_0()
+}
+
+pub(super) fn settings_card_row(divided: bool, cx: &App) -> Div {
+    kit::stack()
+        .items_stretch()
+        .px(kit::SPACE_4)
+        .py(kit::SPACE_3)
+        .min_w_0()
+        .when(divided, |el| {
+            el.border_t_1().border_color(cx.theme().border)
+        })
+}
+
+pub(super) fn settings_section(
+    heading_id: &'static str,
+    title: impl Into<SharedString>,
+    subtitle: Option<(&'static str, SharedString)>,
+    card: Div,
+    cx: &App,
+) -> Div {
+    kit::stack()
+        .flex_none()
+        .items_stretch()
+        .gap(kit::SPACE_2)
+        .child(
+            kit::stack()
+                .items_stretch()
+                .gap(kit::SPACE_HALF)
+                .child(heading(heading_id, title))
+                .when_some(subtitle, |el, (id, text)| el.child(muted(id, text, cx))),
+        )
+        .child(card)
 }
 
 pub(super) fn settings_row_list(cx: &App) -> Div {
@@ -2418,18 +1856,7 @@ impl SettingsView {
         let group = settings_group;
         content = match page {
             SettingsPage::General => self.append_general_pane(content, false, window, cx),
-            SettingsPage::Recording => content
-                .child(group(cx).child(self.render_mic(cx)))
-                .child(group(cx).child(self.render_meeting_apps(cx)))
-                .child(
-                    group(cx)
-                        .child(heading("settings-while-recording", "While recording"))
-                        .child(self.render_consent_reminder(cx))
-                        .child(self.render_live_identity(cx))
-                        .child(self.render_speaker_activity(cx))
-                        .child(self.render_visual_fallback(cx)),
-                )
-                .child(group(cx).child(self.render_system_checks(cx))),
+            SettingsPage::Recording => self.append_recording_pane(content, cx),
             SettingsPage::SpeechAndVoices => content
                 .children(SpeechAndVoicesCard::ORDER.map(|card| {
                     let card_group = group(cx);
@@ -2519,43 +1946,7 @@ impl SettingsView {
                     .text_role(TextRole::Body),
                 ),
             ),
-            SettingsPage::Storage => {
-                let config = self.state.read(cx).config().clone();
-                let handling_status = self.setting_notice("import-handling", cx);
-                content
-                    .child(
-                        group(cx)
-                            .child(heading("settings-library-group", "Library"))
-                            .child(self.render_library_setting(cx)),
-                    )
-                    .child(group(cx).child(self.render_disk_use(cx)))
-                    .child(
-                        group(cx)
-                            .child(heading("settings-imports-group", "Imports"))
-                            .child(storage_imports(
-                                config.import_handling,
-                                cx,
-                                |this: &mut Self, handling, cx| this.set_handling(handling, cx),
-                                handling_status,
-                            )),
-                    )
-                    .child(
-                        group(cx)
-                            .debug_selector(|| "settings-retention-card".into())
-                            .child(storage_retention(
-                                config.retention,
-                                &self.retention_days,
-                                &self.retention,
-                                cx,
-                                |this: &mut Self, rule, trigger, window, cx| {
-                                    this.set_retention(rule, trigger, window, cx)
-                                },
-                            ))
-                            .children(self.setting_notice("retention-days", cx))
-                            .children(self.setting_notice("retention", cx))
-                            .child(self.render_apply_retention(cx)),
-                    )
-            }
+            SettingsPage::Storage => self.append_storage_pane(content, cx),
             SettingsPage::SummariesAndAi => content
                 .child(
                     group(cx)

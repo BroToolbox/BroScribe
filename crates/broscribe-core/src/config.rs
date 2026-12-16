@@ -833,6 +833,22 @@ impl ReadingSize {
         ReadingSize::Largest,
     ];
 
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ReadingSize::Small => "small",
+            ReadingSize::Standard => "standard",
+            ReadingSize::Large => "large",
+            ReadingSize::Larger => "larger",
+            ReadingSize::Largest => "largest",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|size| size.as_str() == value.trim())
+    }
+
     /// Factor applied to the theme's base text size: 87.5, 100, 125, 150
     /// and 200 % (ACC-31: the largest step reaches 200 %). The saved names
     /// never changed, so a `config.toml` written before the 200 % steps

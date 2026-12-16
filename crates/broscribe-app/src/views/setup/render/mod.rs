@@ -179,14 +179,16 @@ impl SetupAssistant {
                             ))
                         }),
                 )
-                .child(if matches!(step, Step::Languages | Step::Models) {
-                    content
-                } else {
-                    kit::card("setup-card", cx)
-                        .min_w_0()
-                        .child(content)
-                        .into_any_element()
-                })
+                .child(
+                    if matches!(step, Step::Languages | Step::Models | Step::Storage) {
+                        content
+                    } else {
+                        kit::card("setup-card", cx)
+                            .min_w_0()
+                            .child(content)
+                            .into_any_element()
+                    },
+                )
         };
         kit::stack()
             .relative()

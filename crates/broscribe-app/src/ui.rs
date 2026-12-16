@@ -14577,10 +14577,10 @@ mod tests {
                 // Setup's footer advance and safe discard action, and its contextual action builder.
                 "views/setup/render/chrome.rs" => 2,
                 "views/setup/render/mod.rs" => 1,
-                // The Settings close guard has a Save action. Recording,
-                // Transcription and Search have one primary action apiece.
+                // The Settings close guard has a Save action. Transcription
+                // and Search have one primary action apiece.
                 "views/settings/mod.rs" => 1,
-                "views/settings/render.rs" => 3,
+                "views/settings/render.rs" => 2,
                 "views/settings/providers.rs" | "views/settings/templates.rs" => 1,
                 // A confirmation's affirmative action and an empty state's action.
                 "ui/kit.rs" => 2,
