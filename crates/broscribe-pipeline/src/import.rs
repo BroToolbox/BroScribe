@@ -1133,16 +1133,13 @@ fn resume_import(
             } else {
                 publication
             };
-            // An earlier Move carries no proof of the original Search grant.
-            let use_configured_search = !finalized
-                && current
-                    .recording
-                    .as_ref()
-                    .is_some_and(|r| r.handling != Handling::Move);
+            // A retry can publish for the first time, regardless of how
+            // the audio was stored. Move recovery uses its own local-only
+            // follow-up and never takes the retry's Search selection.
             Ok((
                 publication,
                 !finalized && current.import_kind.is_meeting(),
-                use_configured_search,
+                !finalized,
             ))
         })?;
     let saved = env.lib.load_meeting(id)?;
@@ -5024,6 +5021,7 @@ mod tests {
                 let published = matches!(step, Committed | SourceDeleted);
                 assert!(!out.already_exists, "{copy} {step:?}");
                 assert_eq!(out.recovered, published, "{copy} {step:?}");
+                assert_eq!(out.use_configured_search, !published, "{copy} {step:?}");
                 assert_moved(&fx, &out.meeting_id, &source, &sha);
 
                 // Recovery is idempotent.
