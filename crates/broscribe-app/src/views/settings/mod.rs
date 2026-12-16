@@ -2357,6 +2357,7 @@ impl SettingsView {
     pub(crate) fn on_leave_embedded(&mut self, cx: &mut Context<Self>) {
         self.active = false;
         self.reset_page_transient_state(self.window_page, cx);
+        self.clear_speaker_grouping_unresolved_failure(cx);
     }
 
     fn reset_page_transient_state(&mut self, page: Option<SettingsPage>, cx: &mut Context<Self>) {
@@ -2365,6 +2366,7 @@ impl SettingsView {
         match page {
             Some(SettingsPage::SpeechAndVoices) => {
                 self.flush_or_cancel_speaker_grouping_debounce(cx);
+                self.clear_speaker_grouping_unresolved_failure(cx);
             }
             Some(SettingsPage::SummariesAndAi) => {
                 self.providers.update(cx, |view, cx| view.reset_drafts(cx))
