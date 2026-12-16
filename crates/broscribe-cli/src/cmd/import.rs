@@ -692,12 +692,10 @@ pub(super) fn import(ctx: &mut Ctx<'_>, mut a: ImportArgs) -> Result<()> {
             &participants,
         )?;
     }
-    if outcome.recovered || !outcome.enrichment_allowed {
-        if let Some(publication) = &outcome.publication {
-            refresh_recovered_search(ctx, &lib, &config, publication);
-        }
-    } else {
+    if outcome.use_configured_search {
         refresh_import_search(ctx, &lib, &config, outcome.publication.as_slice());
+    } else if let Some(publication) = &outcome.publication {
+        refresh_recovered_search(ctx, &lib, &config, publication);
     }
     super::retain_publications(ctx, &lib, outcome.publication.as_slice());
     let moved = follow_up_completed_moves(ctx, &lib, &config, &completed);
@@ -748,13 +746,13 @@ fn finish_folder(
     let publications: Vec<_> = report
         .imported
         .iter()
-        .filter(|outcome| !outcome.recovered && outcome.enrichment_allowed)
+        .filter(|outcome| outcome.use_configured_search)
         .filter_map(|outcome| outcome.publication.clone())
         .collect();
     for publication in report
         .imported
         .iter()
-        .filter(|outcome| outcome.recovered || !outcome.enrichment_allowed)
+        .filter(|outcome| !outcome.use_configured_search)
         .filter_map(|outcome| outcome.publication.as_ref())
     {
         refresh_recovered_search(ctx, lib, config, publication);

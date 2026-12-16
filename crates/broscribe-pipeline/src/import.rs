@@ -119,6 +119,10 @@ pub struct ImportOutcome {
     pub publication: Option<TranscriptRevision>,
     #[serde(skip)]
     pub enrichment_allowed: bool,
+    /// A fresh publication can use the initiating Search selection, even
+    /// for Other Audio. Recovered Moves and index repairs stay local.
+    #[serde(skip)]
+    pub use_configured_search: bool,
     pub source_path: PathBuf,
     /// The file was already in the library (same SHA-256): nothing changed.
     pub already_exists: bool,
@@ -149,6 +153,7 @@ impl ImportOutcome {
             meeting_id: meeting.id.clone(),
             publication: None,
             enrichment_allowed: false,
+            use_configured_search: false,
             source_path: path.to_owned(),
             already_exists: true,
             copied_from_managed_storage: false,
@@ -1107,34 +1112,46 @@ fn resume_import(
         "{}: finishing the earlier import",
         path.display()
     ));
-    let (publication, enrichment_allowed) = lease.commit(env.lib, JobState::Done, |tx, _| {
-        let model = env.config.profile.speaker_embedding.clone();
-        let thresholds = env.thresholds(&model);
-        let mut index = Index::open(tx.root())?;
-        let current = tx.load_meeting(id)?;
-        let finalized = current.processing.status == ProcessingStatus::Done;
-        if finalized && published_move {
-            // The journal proves this move already finished identity and sample work.
-            index.upsert_meeting(tx, &current)?;
-        } else {
-            finish_meeting(tx, &mut index, id, &model, thresholds.as_ref())?;
-        }
-        let publication = crate::vectors::indexed_publication(tx, &index, id)?;
-        // A recovery that found an already-final transcript can repair the
-        // index. Retention needs the original publication from its journal.
-        let publication = if finalized {
-            publication.map(TranscriptRevision::search_only)
-        } else {
-            publication
-        };
-        Ok((publication, !finalized && current.import_kind.is_meeting()))
-    })?;
+    let (publication, enrichment_allowed, use_configured_search) =
+        lease.commit(env.lib, JobState::Done, |tx, _| {
+            let model = env.config.profile.speaker_embedding.clone();
+            let thresholds = env.thresholds(&model);
+            let mut index = Index::open(tx.root())?;
+            let current = tx.load_meeting(id)?;
+            let finalized = current.processing.status == ProcessingStatus::Done;
+            if finalized && published_move {
+                // The journal proves this move already finished identity and sample work.
+                index.upsert_meeting(tx, &current)?;
+            } else {
+                finish_meeting(tx, &mut index, id, &model, thresholds.as_ref())?;
+            }
+            let publication = crate::vectors::indexed_publication(tx, &index, id)?;
+            // A recovery that found an already-final transcript can repair the
+            // index. Retention needs the original publication from its journal.
+            let publication = if finalized {
+                publication.map(TranscriptRevision::search_only)
+            } else {
+                publication
+            };
+            // An earlier Move carries no proof of the original Search grant.
+            let use_configured_search = !finalized
+                && current
+                    .recording
+                    .as_ref()
+                    .is_some_and(|r| r.handling != Handling::Move);
+            Ok((
+                publication,
+                !finalized && current.import_kind.is_meeting(),
+                use_configured_search,
+            ))
+        })?;
     let saved = env.lib.load_meeting(id)?;
     env.say(format_args!("{}: imported as {}", path.display(), saved.id));
     Ok(ImportOutcome {
         already_exists: false,
         publication,
         enrichment_allowed,
+        use_configured_search,
         ..ImportOutcome::existing(&saved, path)
     })
 }
@@ -1324,6 +1341,7 @@ fn run_import(
         already_exists: false,
         publication: finished.ok().flatten(),
         enrichment_allowed: saved.import_kind.is_meeting(),
+        use_configured_search: true,
         copied_from_managed_storage: copied_from_managed_storage || source_kept,
         ..ImportOutcome::existing(&saved, path)
     })

@@ -1114,10 +1114,10 @@ fn import_job(
                     Err(e) => message.push_str(&format!("; enrichment not queued: {e}")),
                 }
             }
-            summary.published_for_search(if outcome.recovered || !outcome.enrichment_allowed {
-                DeferredSearch::local(publication)
-            } else {
+            summary.published_for_search(if outcome.use_configured_search {
                 DeferredSearch::from_publish(publication, env.config, &opts.data_dir)
+            } else {
+                DeferredSearch::local(publication)
             });
         }
         message
@@ -5634,7 +5634,7 @@ mod follow_up_tests {
                     base_url: Some("http://127.0.0.1:9/v1".into()),
                 },
             );
-            fx.config.save(fx._tmp.path()).unwrap();
+            let _search = remote_search(&mut fx);
             let import = ImportOptions {
                 kind: schema::ImportKind::OtherAudio,
                 handling: Some(schema::Handling::Move),
@@ -5691,6 +5691,11 @@ mod follow_up_tests {
                 .unwrap();
             let mixed = run();
             assert_eq!((mixed.done, mixed.failed), (1, 0), "{mixed:?}");
+            assert_eq!(mixed.search.len(), 1);
+            assert_eq!(
+                mixed.search[0].confirmation,
+                crate::vectors::search_confirmation(&fx.config, &opts.data_dir).unwrap()
+            );
             assert_eq!(provider.0.load(Ordering::Relaxed), 2);
             assert!(journal.is_file());
             assert!(queue.list(ENRICH_KIND).unwrap().is_empty());
@@ -5720,6 +5725,7 @@ mod follow_up_tests {
                 assert_eq!(done.kind.as_deref(), Some(IMPORT_OTHER_AUDIO_KIND));
                 assert_eq!(done.meeting_id.as_ref(), settled.imported.first());
                 assert_eq!(settled.search.len(), 1);
+                assert!(settled.search[0].confirmation.is_empty());
                 assert_eq!(
                     fx.lib
                         .load_meeting(&settled.imported[0])

@@ -3276,6 +3276,9 @@ license_verified = false
 #[test]
 fn mcp_preview_and_import_agree_on_other_audio_and_refuse_conflicts() {
     with_parity_client(|client, root, _| async move {
+        let (base, embedded) = embedding_server();
+        let data = root.join("data");
+        use_embedding_server(&data, base);
         let source = root.join("other.wav");
         std::fs::write(&source, super::cli::conversation_wav_bytes()).unwrap();
         let manifest = json!({
@@ -3302,6 +3305,7 @@ fn mcp_preview_and_import_agree_on_other_audio_and_refuse_conflicts() {
         assert_eq!(preview["kind"], "file");
         assert_eq!(preview["import_kind"], "other_audio");
         assert_eq!(preview["diarize"], false);
+        assert!(embedded.lock().unwrap().is_empty());
         let result = ok(
             &client,
             "import_recording",
@@ -3312,6 +3316,9 @@ fn mcp_preview_and_import_agree_on_other_audio_and_refuse_conflicts() {
         assert_eq!(result["already_exists"], false);
         assert_eq!(result["speakers"], 0);
         assert!(result["segments"].as_u64().unwrap() > 0);
+        let id = MeetingId::parse(result["meeting_id"].as_str().unwrap()).unwrap();
+        assert!(!embedded.lock().unwrap().is_empty());
+        assert_eq!(pending(&root.join("library"), &data, &id), 0);
         let meeting = ok(
             &client,
             "get_meeting",
