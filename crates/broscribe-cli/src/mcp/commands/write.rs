@@ -1868,6 +1868,34 @@ impl Server {
     }
 
     #[tool(
+        description = "Set a provider's model.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn set_provider_model(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(p): Parameters<ProviderModelInput>,
+    ) -> CallToolResult {
+        let default = p.model.0.is_none();
+        self.command_write(
+            &ctx,
+            Command::Providers {
+                action: ProvidersCmd::SetModel {
+                    id: p.id,
+                    model: p.model.0,
+                    default,
+                },
+            },
+            None,
+        )
+        .await
+    }
+
+    #[tool(
         description = "Disable a provider and withdraw its existing consent.",
         annotations(
             read_only_hint = false,

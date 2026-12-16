@@ -257,6 +257,7 @@ const CATALOG: &[(&str, Group, Access)] = &[
     ("list_providers", Models, Reads),
     ("prefer_provider", Models, Changes),
     ("pull_model", Models, Changes),
+    ("set_provider_model", Models, Changes),
     ("test_provider", Models, Changes),
     ("use_model", Models, Changes),
     // Settings

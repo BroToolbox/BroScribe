@@ -735,6 +735,29 @@ pub(crate) fn seconds_in(locale: Locale, value: u64) -> String {
     }
 }
 
+/// Format a non-negative integer with locale thousands grouping (`,` in en-US,
+/// `.` in pt-BR, `U+00A0` in fr-FR).
+pub fn integer_in(locale: Locale, value: usize) -> String {
+    let sep = match locale {
+        Locale::EnUs => ',',
+        Locale::PtBr => '.',
+        Locale::FrFr => '\u{00a0}',
+    };
+    let digits = value.to_string();
+    if digits.len() <= 3 {
+        return digits;
+    }
+    let mut out = String::with_capacity(digits.len() + (digits.len() - 1) / 3);
+    for (idx, ch) in digits.chars().enumerate() {
+        let remaining = digits.len() - idx;
+        if idx > 0 && remaining.is_multiple_of(3) {
+            out.push(sep);
+        }
+        out.push(ch);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -809,6 +832,16 @@ mod tests {
         assert_eq!(progress_percent(0.425).as_deref(), Some("43%"));
         assert_eq!(progress_percent(1.2).as_deref(), Some("100%"));
         assert_eq!(progress_percent(f64::NAN), None);
+        for (value, en, pt, fr) in [
+            (0, "0", "0", "0"),
+            (999, "999", "999", "999"),
+            (4000, "4,000", "4.000", "4\u{00a0}000"),
+            (8000, "8,000", "8.000", "8\u{00a0}000"),
+        ] {
+            assert_eq!(integer_in(Locale::EnUs, value), en);
+            assert_eq!(integer_in(Locale::PtBr, value), pt);
+            assert_eq!(integer_in(Locale::FrFr, value), fr);
+        }
     }
 }
 

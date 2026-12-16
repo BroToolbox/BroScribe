@@ -2503,6 +2503,16 @@ fn mcp_writes_share_cli_validation_and_persist_expected_changes() {
                 ],
             ),
             (
+                "set_provider_model",
+                json!({"id":"claude-cli","model":"sonnet"}),
+                vec!["providers", "set-model", "claude-cli", "--model", "sonnet"],
+            ),
+            (
+                "set_provider_model",
+                json!({"id":"claude-cli","model":null}),
+                vec!["providers", "set-model", "claude-cli", "--default"],
+            ),
+            (
                 "disable_provider",
                 json!({"id":"openai-http"}),
                 vec!["providers", "disable", "openai-http"],

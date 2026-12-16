@@ -1019,6 +1019,14 @@ pub(super) struct ProviderConfigurationInput {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub(super) struct ProviderModelInput {
+    pub(super) id: String,
+    #[serde(deserialize_with = "required_nullable")]
+    pub(super) model: RequiredNullableString,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub(super) struct PersonPhotoInput {
     /// Person ID/name/alias/email.
     pub(super) person: String,

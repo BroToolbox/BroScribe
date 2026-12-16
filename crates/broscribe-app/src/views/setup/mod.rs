@@ -2788,7 +2788,7 @@ impl SetupAssistant {
         let accessibility: Arc<dyn broscribe_platform::AppUiReader> =
             Arc::from(NativePlatform::app_ui_reader());
         let providers =
-            cx.new(|_| ProvidersView::new(state.clone(), ProviderScope::Llm).in_setup());
+            cx.new(|cx| ProvidersView::new(state.clone(), ProviderScope::Llm, cx).in_setup());
         let agents = cx.new(|_| AgentsView::new(state.clone()).in_setup());
         let mut retention = RetentionGuard::new(cx);
         retention.bind_days_input(&retention_days, cx);

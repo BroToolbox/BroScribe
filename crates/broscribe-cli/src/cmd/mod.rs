@@ -641,6 +641,9 @@ pub(crate) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<()> {
                 base_url,
                 model,
             } => providers::configure(ctx, &id, &base_url, &model),
+            ProvidersCmd::SetModel { id, model, default } => {
+                providers::set_model(ctx, &id, if default { None } else { model.as_deref() })
+            }
             ProvidersCmd::Prefer { id } => providers::prefer(ctx, &id),
             ProvidersCmd::Enable {
                 id,
