@@ -2458,11 +2458,20 @@ with sqlite3.connect(sys.argv[1]) as db:
     f.cli_ok(&["library", "repair", "--only", "index", "--yes"]);
     assert_eq!(f.cli_ok(&["people", "list", "vanguard"]), cli_hit);
 
-    // A rebuild for a skipped meeting alone doesn't make profile results partial.
-    let ledger = f.lib().join(".index/pending.json");
-    std::fs::write(&ledger, r#"{"rebuild":true}"#).unwrap();
-    assert_eq!(f.cli_ok(&["people", "list", "vanguard"]), cli_hit);
-    std::fs::remove_file(ledger).unwrap();
+    // A rebuild covers later profile writes without listing their IDs.
+    // Stop after saving the file, before updating the index.
+    std::fs::write(f.lib().join(".index/pending.json"), r#"{"rebuild":true}"#).unwrap();
+    let lib = Library::open_existing(f.lib()).unwrap();
+    let mut taylor = lib
+        .load_person(&broscribe_core::PersonId::parse(other_id).unwrap())
+        .unwrap();
+    taylor.role = Some("Archivist".into());
+    lib.write(|tx| tx.save_person(&taylor)).unwrap();
+    assert_eq!(f.cli_ok(&["people", "list", "archivist"]), partial);
+    f.cli_ok(&["library", "repair", "--only", "index", "--yes"]);
+    let repaired = f.cli_ok(&["people", "list", "archivist"]);
+    assert_eq!(repaired["people"][0]["id"], other_id);
+    assert!(repaired.get("backfill_pending").is_none());
 
     // Also verify the first MCP `list_people` read after v13 downgrade without a daemon
     // triggers the targeted backfill and returns CRM fields.

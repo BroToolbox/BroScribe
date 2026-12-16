@@ -814,7 +814,7 @@ pub(super) fn people(ctx: &mut Ctx<'_>, query: Option<&str>) -> Result<()> {
         if backfill_pending {
             writeln!(
                 out,
-                "Company and role indexing is pending. Results may be incomplete."
+                "The index needs updating. People results may be incomplete."
             )?;
         } else if people.is_empty() {
             writeln!(out, "No people yet.")?;

@@ -163,11 +163,20 @@ impl PendingRepair {
         };
     }
 
-    /// Also lists everything `other` lists.
-    fn extend(&mut self, other: &PendingRepair) {
-        self.rebuild |= other.rebuild;
-        self.meetings.extend(other.meetings.iter().cloned());
-        self.people.extend(other.people.iter().cloned());
+    /// Record all skipped inputs together before publishing the new SQLite rows.
+    fn record_skipped(&self, root: &Path) -> Result<()> {
+        if self.is_empty() {
+            return Ok(());
+        }
+        let before = read_pending(root)?;
+        let mut listed = before.clone();
+        listed.rebuild |= self.rebuild;
+        listed.meetings.extend(self.meetings.iter().cloned());
+        listed.people.extend(self.people.iter().cloned());
+        if listed != before {
+            write_pending(root, &listed)?;
+        }
+        Ok(())
     }
 }
 
@@ -606,14 +615,7 @@ impl Index {
         // current are committed: interrupted in between, the list still
         // names what was skipped (and an unreadable one still asks for a
         // rebuild).
-        if !unindexed.is_empty() {
-            let before = read_pending(lib.root())?;
-            let mut listed = before.clone();
-            listed.extend(&unindexed);
-            if listed != before {
-                write_pending(lib.root(), &listed)?;
-            }
-        }
+        unindexed.record_skipped(lib.root())?;
         schema::clear_rebuild_required(&t)?;
         if review_upgrade && !report.skipped.is_empty() {
             schema::mark_review_rebuild_required(&t).map_err(db)?;
@@ -696,9 +698,14 @@ impl Index {
         // Repair can then clear the file while this reader still sees older rows.
         // Check both in order before the snapshot and again inside it.
         let incomplete = || -> Result<bool> {
-            Ok(index.version < schema::PERSON_CRM_VERSION
+            if index.version < schema::PERSON_CRM_VERSION
                 || schema::has_mark(&index.conn, schema::PEOPLE_CRM_BACKFILL)?
-                || pending_list(lib.root())?.is_none_or(|list| !list.people.is_empty()))
+            {
+                return Ok(true);
+            }
+            // A rebuild covers subsequent writes without recording each ID.
+            let pending = read_pending(lib.root())?;
+            Ok(pending.rebuild || !pending.people.is_empty())
         };
         let before = incomplete()?;
         index.read_snapshot(|| {
@@ -1351,7 +1358,7 @@ fn backfill_people_crm_rows(
     report: &mut RepairReport,
 ) -> Result<()> {
     let mut to_write = Vec::new();
-    let mut still_pending = BTreeSet::new();
+    let mut unindexed = PendingRepair::default();
     for id in person_ids_on_disk(lib)? {
         if handled_people.contains(&id) {
             continue;
@@ -1363,7 +1370,7 @@ fn backfill_people_crm_rows(
                     path: lib.person_dir(&id).join(paths::PERSON_MD),
                     error: e.to_string(),
                 });
-                still_pending.insert(IndexItem::Person(id));
+                unindexed.people.insert(id);
             }
         }
     }
@@ -1376,10 +1383,8 @@ fn backfill_people_crm_rows(
     if !to_write.is_empty() {
         schema::bump_revision(&t)?;
     }
-    // Persist unreadable people before SQLite commits away `people_crm_backfill`.
-    for item in still_pending {
-        mark_pending(lib.root(), &item)?;
-    }
+    // Readers need the skipped IDs before SQLite clears the backfill mark.
+    unindexed.record_skipped(lib.root())?;
     t.commit().map_err(db)?;
     Ok(())
 }
@@ -1485,19 +1490,13 @@ fn pending_path(lib_root: &Path) -> PathBuf {
 
 /// `.index/pending.json`; empty when missing, a full rebuild when unreadable.
 fn read_pending(lib_root: &Path) -> Result<PendingRepair> {
-    Ok(pending_list(lib_root)?.unwrap_or_else(|| PendingRepair {
-        rebuild: true,
-        ..PendingRepair::default()
-    }))
-}
-
-/// A damaged list (`None`) cannot rule out pending people. A valid list
-/// can request a rebuild for a skipped meeting alone.
-fn pending_list(lib_root: &Path) -> Result<Option<PendingRepair>> {
     match fsutil::read_json::<PendingRepair>(&pending_path(lib_root)) {
-        Ok(p) => Ok(Some(p)),
-        Err(Error::NotFound(_)) => Ok(Some(PendingRepair::default())),
-        Err(Error::Schema(_)) => Ok(None),
+        Ok(p) => Ok(p),
+        Err(Error::NotFound(_)) => Ok(PendingRepair::default()),
+        Err(Error::Schema(_)) => Ok(PendingRepair {
+            rebuild: true,
+            ..PendingRepair::default()
+        }),
         Err(e) => Err(e),
     }
 }
