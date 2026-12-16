@@ -211,7 +211,7 @@ impl SettingsView {
             Some(PullState::Running(pct)) => {
                 let label = match pct {
                     Some(p) => {
-                        let pct = crate::ui::format::percent(*p);
+                        let pct = crate::ui::format::percent_in(locale, *p);
                         i18n::fmt_in(
                             locale,
                             Key::SettingsRecordingLinuxOcrDownloadingPct,
@@ -572,7 +572,6 @@ impl SettingsView {
         let locale = i18n::locale(cx);
         let opener = NativePlatform::system_settings();
         let platform = opener.host_platform();
-        let accessibility_trusted = NativePlatform::app_ui_reader().is_trusted();
         let value = self
             .permissions
             .as_ref()
@@ -590,7 +589,7 @@ impl SettingsView {
                 self.notifications_permission,
                 spec.id,
                 spec.pane,
-                accessibility_trusted,
+                self.accessibility_trusted,
             );
             let (tone, badge_key) = match status {
                 PermissionStatusBadge::Allowed => {
@@ -607,10 +606,11 @@ impl SettingsView {
                     (kit::BadgeTone::Quiet, Key::SettingsRecordingPermUnknown)
                 }
             };
-            let open_key = if platform == HostPlatform::Windows {
-                Key::SettingsRecordingOpenPrivacySettings
-            } else {
-                Key::SettingsRecordingOpenSystemSettings
+            let open_key = match platform {
+                HostPlatform::MacOs => Key::SettingsRecordingOpenSystemSettings,
+                HostPlatform::Windows | HostPlatform::Linux => {
+                    Key::SettingsRecordingOpenPrivacySettings
+                }
             };
             let check_id = spec.id;
             let label_text = i18n::t_in(locale, spec.label);
@@ -798,7 +798,7 @@ mod tests {
                 Some("not_determined"),
                 "microphone",
                 SettingsPane::Microphone,
-                false,
+                None,
             ),
             PermissionStatusBadge::Allowed
         );
@@ -808,7 +808,7 @@ mod tests {
                 None,
                 "system_audio",
                 SettingsPane::SystemAudio,
-                false,
+                None,
             ),
             PermissionStatusBadge::NotAllowed
         );
@@ -818,9 +818,39 @@ mod tests {
                 Some("not_determined"),
                 "notifications",
                 SettingsPane::Notifications,
-                false,
+                None,
             ),
             PermissionStatusBadge::NotAsked
+        );
+        assert_eq!(
+            permission_status_badge(
+                None,
+                None,
+                "accessibility",
+                SettingsPane::Accessibility,
+                Some(true),
+            ),
+            PermissionStatusBadge::Allowed
+        );
+        assert_eq!(
+            permission_status_badge(
+                None,
+                None,
+                "accessibility",
+                SettingsPane::Accessibility,
+                Some(false),
+            ),
+            PermissionStatusBadge::NotAllowed
+        );
+        assert_eq!(
+            permission_status_badge(
+                None,
+                None,
+                "accessibility",
+                SettingsPane::Accessibility,
+                None,
+            ),
+            PermissionStatusBadge::Unknown
         );
 
         if !NativePlatform::system_settings().supports(SettingsPane::Microphone) {
@@ -836,11 +866,14 @@ mod tests {
         visual.update(|window, cx| {
             view.update(cx, |view, cx| {
                 view.set_page(SettingsPage::Recording, window, cx);
+                // Prevent the async `load_permissions` task from overwriting injected test states.
+                view.permission_generation += 1;
                 view.permissions = Some(Ok(serde_json::json!({
                     "microphone": "granted",
                     "system_audio": "denied",
                 })));
                 view.notifications_permission = Some("not_determined");
+                view.accessibility_trusted = Some(false);
                 cx.notify();
             });
         });
@@ -862,6 +895,12 @@ mod tests {
                 assert_eq!(
                     tree.read(tree.find("system-check-notifications-state")),
                     ("Label", "Not asked yet")
+                );
+            }
+            if NativePlatform::system_settings().supports(SettingsPane::Accessibility) {
+                assert_eq!(
+                    tree.read(tree.find("system-check-accessibility-state")),
+                    ("Label", "Not allowed")
                 );
             }
         });

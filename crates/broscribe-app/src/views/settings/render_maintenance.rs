@@ -499,13 +499,17 @@ impl SettingsView {
     }
 
     pub(super) fn render_apply_retention(&self, cx: &Context<Self>) -> impl IntoElement {
+        let locale = crate::i18n::locale(cx);
         let operation = Operation::Retention;
         let policy = self.state.read(cx).config().retention;
         let disabled = if self.maintenance.is_busy(operation, cx)
             || self.retention.status().is_some_and(|status| {
                 matches!(status, RetentionStatus::Pending | RetentionStatus::Saving)
             }) {
-            Some("Wait for the current retention action to finish.")
+            Some(crate::i18n::t_in(
+                locale,
+                crate::i18n::Key::SettingsStorageRetentionApplyBusy,
+            ))
         } else {
             None
         };
@@ -515,13 +519,16 @@ impl SettingsView {
             .anchor_scroll(Some(self.retention_receipt_anchor.clone()))
             .child(muted(
                 "settings-retention-apply-help",
-                "Preview what is due under the saved rule and per-meeting choices, then apply it now.",
+                crate::i18n::t_in(locale, crate::i18n::Key::SettingsStorageRetentionApplyHelp),
                 cx,
             ))
             .child(
                 self.maintenance_button(
                     operation,
-                    "Preview retention",
+                    crate::i18n::t_in(
+                        locale,
+                        crate::i18n::Key::SettingsStorageRetentionApplyButton,
+                    ),
                     kit::ActionVariant::Primary,
                     disabled,
                     cx,
@@ -531,7 +538,11 @@ impl SettingsView {
                 )
                 .self_start(),
             )
-            .child(self.maintenance_feedback(operation, cx).w_full().items_stretch())
+            .child(
+                self.maintenance_feedback(operation, cx)
+                    .w_full()
+                    .items_stretch(),
+            )
     }
 
     fn maintenance_card(

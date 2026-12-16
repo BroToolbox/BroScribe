@@ -20,7 +20,7 @@ pub(super) struct DiskUseSnapshot {
     pub library_free: Option<u64>,
     pub models: Option<u64>,
     pub models_free: Option<u64>,
-    pub models_same_volume: bool,
+    pub models_same_volume: Option<bool>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -127,35 +127,38 @@ fn disk_bar_segments(
     snapshot: &DiskUseSnapshot,
     cx: &App,
 ) -> Vec<(DiskSegment, Hsla, String, u64)> {
-    let mut segments = Vec::new();
-    let has_library = snapshot.library_total.is_some();
-    if has_library {
-        let audio = snapshot.audio.unwrap_or(0);
-        let audio_size = bytes_in(locale, audio);
-        segments.push((
-            DiskSegment::Audio,
-            brand(cx).primary,
-            i18n::fmt_in(
-                locale,
-                Key::SettingsStorageDiskLegendAudio,
-                &[("size", &audio_size)],
-            ),
-            audio,
-        ));
-        let transcripts = snapshot.transcripts.unwrap_or(0);
-        let transcripts_size = bytes_in(locale, transcripts);
-        segments.push((
-            DiskSegment::Transcripts,
-            brand(cx).success,
-            i18n::fmt_in(
-                locale,
-                Key::SettingsStorageDiskLegendTranscripts,
-                &[("size", &transcripts_size)],
-            ),
-            transcripts,
-        ));
+    if snapshot.library_total.is_none() {
+        return Vec::new();
     }
-    if snapshot.models_same_volume
+    let mut segments = Vec::new();
+    // Always include Audio and Transcripts once library measurement succeeds so
+    // an empty library keeps explicit "0 B" baselines; omit Other unless
+    // non-zero so clean libraries don't add noise.
+    let audio = snapshot.audio.unwrap_or(0);
+    let audio_size = bytes_in(locale, audio);
+    segments.push((
+        DiskSegment::Audio,
+        brand(cx).primary,
+        i18n::fmt_in(
+            locale,
+            Key::SettingsStorageDiskLegendAudio,
+            &[("size", &audio_size)],
+        ),
+        audio,
+    ));
+    let transcripts = snapshot.transcripts.unwrap_or(0);
+    let transcripts_size = bytes_in(locale, transcripts);
+    segments.push((
+        DiskSegment::Transcripts,
+        brand(cx).info,
+        i18n::fmt_in(
+            locale,
+            Key::SettingsStorageDiskLegendTranscripts,
+            &[("size", &transcripts_size)],
+        ),
+        transcripts,
+    ));
+    if snapshot.models_same_volume == Some(true)
         && let Some(models) = snapshot.models
     {
         let models_size = bytes_in(locale, models);
@@ -174,7 +177,7 @@ fn disk_bar_segments(
         let other_size = bytes_in(locale, other);
         segments.push((
             DiskSegment::Other,
-            brand(cx).info,
+            brand(cx).me,
             i18n::fmt_in(
                 locale,
                 Key::SettingsStorageDiskLegendOther,
@@ -321,19 +324,23 @@ impl SettingsView {
                     cx,
                 ));
         };
-        let displayed_total = if snapshot.models_same_volume {
-            match (snapshot.library_total, snapshot.models) {
-                (Some(lib), Some(models)) => Some(lib.saturating_add(models)),
-                (Some(lib), None) => Some(lib),
-                _ => None,
+        let total_text = match (
+            snapshot.models_same_volume,
+            snapshot.library_total,
+            snapshot.models,
+        ) {
+            (Some(true), Some(lib), Some(models)) => bytes_in(locale, lib.saturating_add(models)),
+            (Some(true), Some(lib), None) => {
+                let library = bytes_in(locale, lib);
+                i18n::fmt_in(
+                    locale,
+                    Key::SettingsStorageDiskPartialTotal,
+                    &[("library", &library)],
+                )
             }
-        } else {
-            snapshot.library_total
+            (Some(false) | None, Some(lib), _) => bytes_in(locale, lib),
+            (_, None, _) => i18n::t_in(locale, Key::SettingsStorageDiskUnknown).to_owned(),
         };
-        let total_text = displayed_total.map_or_else(
-            || i18n::t_in(locale, Key::SettingsStorageDiskUnknown).to_owned(),
-            |total| bytes_in(locale, total),
-        );
         let summary_text =
             disk_usage_summary_in(locale, snapshot.library_total, snapshot.library_free);
         let segments = disk_bar_segments(locale, snapshot, cx);
@@ -342,7 +349,7 @@ impl SettingsView {
             .map(|(_, _, label, _)| label.as_str())
             .collect::<Vec<_>>()
             .join(", ");
-        let models_other_disk = (!snapshot.models_same_volume).then(|| {
+        let format_models_and_free = |key: Key| {
             let models = snapshot.models.map_or_else(
                 || i18n::t_in(locale, Key::SettingsStorageDiskUnknown).to_owned(),
                 |value| bytes_in(locale, value),
@@ -358,12 +365,36 @@ impl SettingsView {
                     )
                 },
             );
-            i18n::fmt_in(
-                locale,
+            i18n::fmt_in(locale, key, &[("models", &models), ("free", &free)])
+        };
+        let models_note = match snapshot.models_same_volume {
+            Some(true) => match (snapshot.library_total, snapshot.models) {
+                (Some(_), Some(_)) => None,
+                (Some(_), None) | (None, None) => {
+                    Some(i18n::t_in(locale, Key::SettingsStorageDiskModelsUnavailable).to_owned())
+                }
+                (None, Some(models)) => {
+                    let formatted = bytes_in(locale, models);
+                    Some(i18n::fmt_in(
+                        locale,
+                        Key::SettingsStorageDiskModelsSameOnly,
+                        &[("models", &formatted)],
+                    ))
+                }
+            },
+            Some(false) => Some(format_models_and_free(
                 Key::SettingsStorageDiskModelsOtherDisk,
-                &[("models", &models), ("free", &free)],
-            )
-        });
+            )),
+            None => {
+                if snapshot.models.is_none() && snapshot.models_free.is_none() {
+                    Some(i18n::t_in(locale, Key::SettingsStorageDiskModelsUnavailable).to_owned())
+                } else {
+                    Some(format_models_and_free(
+                        Key::SettingsStorageDiskModelsSeparate,
+                    ))
+                }
+            }
+        };
         let has_segments = !segments.is_empty();
         let non_zero_bar = segments.iter().any(|(_, _, _, bytes)| *bytes > 0);
         kit::stack()
@@ -447,7 +478,7 @@ impl SettingsView {
                             })),
                     )
             })
-            .when_some(models_other_disk, |stack, text| {
+            .when_some(models_note, |stack, text| {
                 stack.child(
                     div()
                         .id("storage-disk-use-models")
@@ -609,14 +640,15 @@ pub(crate) fn handling_choices<V: 'static>(
     cx: &mut Context<V>,
     on_handling: impl Fn(&mut V, Handling, &mut Context<V>) + Clone + 'static,
 ) -> ChoiceGroup {
+    let locale = i18n::locale(cx);
     let group = ChoiceGroup::new(
         div().flex().flex_col().items_stretch().gap(rems(0.)),
         "storage-handling",
-        i18n::t(Key::SettingsStorageHandlingHeading, cx),
+        i18n::t_in(locale, Key::SettingsStorageHandlingHeading),
     )
     .divided_rows()
     .fit_options();
-    add_recording_file_options(group, handling, true, true, cx, on_handling)
+    add_recording_file_options(group, locale, handling, true, true, cx, on_handling)
 }
 
 pub(crate) fn recording_file_choices<V: 'static>(
@@ -636,18 +668,28 @@ pub(crate) fn recording_file_choices<V: 'static>(
         id,
         label,
     );
-    add_recording_file_options(group, handling, allow_move, false, cx, on_handling)
+    // Keep shared import-sheet choices in English to match `recording_file_consequence`
+    // while `import_sheet.rs` remains unlocalized.
+    add_recording_file_options(
+        group,
+        Locale::EnUs,
+        handling,
+        allow_move,
+        false,
+        cx,
+        on_handling,
+    )
 }
 
 fn add_recording_file_options<V: 'static>(
     mut group: ChoiceGroup,
+    locale: Locale,
     handling: Handling,
     allow_move: bool,
     card_layout: bool,
     cx: &Context<V>,
     on_handling: impl Fn(&mut V, Handling, &mut Context<V>) + Clone + 'static,
 ) -> ChoiceGroup {
-    let locale = i18n::locale(cx);
     let append = |group: ChoiceGroup,
                   opt: kit::ChoiceOption,
                   detail: Option<Stateful<Div>>,
@@ -761,7 +803,17 @@ fn retention_choices_with_guard<V: 'static>(
                 button = button.track_focus(guard.focus_for(trigger));
             }
             if trigger == RetentionTrigger::Days {
-                let days_str = days.to_string();
+                let day_count = i18n::fmt_plural_in(
+                    locale,
+                    PluralKey::SettingsStorageRetentionDayCount,
+                    u64::from(days),
+                    &[],
+                );
+                let unit_key = if days == 1 {
+                    Key::SettingsStorageRetentionDaysUnitOne
+                } else {
+                    Key::SettingsStorageRetentionDaysUnit
+                };
                 button = button.footnote(detail);
                 if let Some(input) = days_input {
                     use gpui::component::input::NumberInput;
@@ -769,7 +821,7 @@ fn retention_choices_with_guard<V: 'static>(
                         .accessibility_label(i18n::fmt_in(
                             locale,
                             Key::SettingsStorageRetentionDaysA11y,
-                            &[("days", &days_str)],
+                            &[("count", &day_count)],
                         ))
                         .trailing(
                             row()
@@ -787,7 +839,7 @@ fn retention_choices_with_guard<V: 'static>(
                                 .child(text_line(
                                     "storage-retention-days-unit",
                                     Role::Label,
-                                    i18n::t_in(locale, Key::SettingsStorageRetentionDaysUnit),
+                                    i18n::t_in(locale, unit_key),
                                 )),
                         );
                 }
@@ -943,7 +995,7 @@ mod tests {
                 library_free: Some(10_000_000_000),
                 models: Some(500_000_000),
                 models_free: Some(10_000_000_000),
-                models_same_volume: true,
+                models_same_volume: Some(true),
             },
         );
         visual.update(|window, cx| {
@@ -962,7 +1014,7 @@ mod tests {
             assert!(tree.all("storage-disk-use-models-label").is_empty());
         });
 
-        // 2. Same-volume with models measurement unavailable (None) never fabricates `Models 0 B`.
+        // 2. Same-volume with models measurement unavailable (None) marks total partial and never fabricates `Models 0 B`.
         apply_snapshot(
             visual,
             DiskUseSnapshot {
@@ -973,13 +1025,47 @@ mod tests {
                 library_free: Some(10_000_000_000),
                 models: None,
                 models_free: None,
-                models_same_volume: true,
+                models_same_volume: Some(true),
             },
         );
         visual.update(|window, cx| {
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
-            assert_eq!(tree.read(tree.find("storage-disk-use-total")).1, "1.5 GB");
+            assert_eq!(
+                tree.read(tree.find("storage-disk-use-total")).1,
+                "1.5 GB (partial)"
+            );
+            assert_eq!(
+                tree.read(tree.find("storage-disk-use-models-label")).1,
+                i18n::t_in(Locale::EnUs, Key::SettingsStorageDiskModelsUnavailable)
+            );
             assert!(tree.all("storage-disk-legend-models").is_empty());
+        });
+
+        // 2b. Same-volume with library measurement failed hides the bar and shows measured Models separately.
+        apply_snapshot(
+            visual,
+            DiskUseSnapshot {
+                library_total: None,
+                audio: None,
+                transcripts: None,
+                other: Some(128),
+                library_free: Some(10_000_000_000),
+                models: Some(500_000_000),
+                models_free: Some(10_000_000_000),
+                models_same_volume: Some(true),
+            },
+        );
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("storage-disk-use-total")).1,
+                i18n::t_in(Locale::EnUs, Key::SettingsStorageDiskUnknown)
+            );
+            assert!(tree.all("storage-disk-use-bar").is_empty());
+            assert_eq!(
+                tree.read(tree.find("storage-disk-use-models-label")).1,
+                "Models: 500 MB"
+            );
         });
 
         // 3. Separate-volume models keeps library total and shows Models (other disk) separately.
@@ -993,7 +1079,7 @@ mod tests {
                 library_free: Some(5_000_000_000),
                 models: Some(2_000_000_000),
                 models_free: Some(20_000_000_000),
-                models_same_volume: false,
+                models_same_volume: Some(false),
             },
         );
         visual.update(|window, cx| {
@@ -1014,6 +1100,29 @@ mod tests {
             assert!(tree.all("storage-disk-legend-other").is_empty());
         });
 
+        // 3b. Unknown volume relationship (`None`) avoids summing models and uses neutral wording.
+        apply_snapshot(
+            visual,
+            DiskUseSnapshot {
+                library_total: Some(1_000_000_000),
+                audio: Some(800_000_000),
+                transcripts: Some(200_000_000),
+                other: Some(0),
+                library_free: Some(5_000_000_000),
+                models: Some(2_000_000_000),
+                models_free: Some(20_000_000_000),
+                models_same_volume: None,
+            },
+        );
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(tree.read(tree.find("storage-disk-use-total")).1, "1.0 GB");
+            let models_line = tree.read(tree.find("storage-disk-use-models-label")).1;
+            assert_eq!(models_line, "Models: 2.0 GB · 20 GB free on its disk");
+            assert!(!models_line.contains("other disk"), "{models_line}");
+            assert!(tree.all("storage-disk-legend-models").is_empty());
+        });
+
         // 4. Unknown (None) and zero (Some(0)) snapshots render cleanly without panicking.
         apply_snapshot(
             visual,
@@ -1025,7 +1134,7 @@ mod tests {
                 library_free: None,
                 models: None,
                 models_free: None,
-                models_same_volume: false,
+                models_same_volume: Some(false),
             },
         );
         visual.update(|window, cx| {
@@ -1047,7 +1156,7 @@ mod tests {
                 library_free: Some(1_000_000_000),
                 models: Some(0),
                 models_free: Some(1_000_000_000),
-                models_same_volume: true,
+                models_same_volume: Some(true),
             },
         );
         visual.update(|window, cx| {
@@ -1108,5 +1217,184 @@ mod tests {
                 "unexpected Default badge on uncarded import choices"
             );
         });
+    }
+
+    #[gpui::test]
+    fn recording_file_choices_stay_english_under_fr_locale(cx: &mut TestAppContext) {
+        struct Probe;
+        impl Render for Probe {
+            fn render(&mut self, _: &mut gpui::Window, cx: &mut Context<Self>) -> impl IntoElement {
+                div().w_full().child(recording_file_choices(
+                    "import-handling",
+                    "Imported files",
+                    Handling::Copy,
+                    true,
+                    cx,
+                    |_, _, _| {},
+                ))
+            }
+        }
+
+        cx.update(|cx| {
+            crate::ui::theme::init(cx);
+            let _ = crate::i18n::apply_locale(Locale::FrFr, cx);
+        });
+        let win = cx.add_window(|_, _| Probe);
+        let vcx = &mut gpui::VisualTestContext::from_window(win.into(), cx);
+        draw_twice(vcx);
+        vcx.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("handling-copy")).1,
+                i18n::t_in(Locale::EnUs, Key::SettingsStorageHandlingCopy)
+            );
+            assert_eq!(
+                tree.read(tree.find("handling-move")).1,
+                i18n::t_in(Locale::EnUs, Key::SettingsStorageHandlingMove)
+            );
+            assert_eq!(
+                tree.read(tree.find("handling-reference")).1,
+                i18n::t_in(Locale::EnUs, Key::SettingsStorageHandlingReference)
+            );
+            assert_eq!(
+                recording_file_consequence(Handling::Copy),
+                i18n::t_in(Locale::EnUs, Key::SettingsStorageHandlingCopyConsequence)
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn retention_days_unit_and_a11y_respect_singular_and_plural_locales(cx: &mut TestAppContext) {
+        struct Probe {
+            days: u32,
+            input: Entity<InputState>,
+        }
+        impl Render for Probe {
+            fn render(&mut self, _: &mut gpui::Window, cx: &mut Context<Self>) -> impl IntoElement {
+                div().w_full().child(retention_choices_with_guard(
+                    Retention::DeleteAfterDays { days: self.days },
+                    None,
+                    Some(&self.input),
+                    cx,
+                    |_, _, _, _, _| {},
+                ))
+            }
+        }
+
+        cx.update(crate::ui::theme::init);
+        let cases = [
+            (Locale::EnUs, 1, "day", "Delete after 1 day"),
+            (Locale::EnUs, 30, "days", "Delete after 30 days"),
+            (Locale::FrFr, 1, "jour", "Supprimer après 1 jour"),
+            (Locale::FrFr, 30, "jours", "Supprimer après 30 jours"),
+            (Locale::PtBr, 1, "dia", "Excluir após 1 dia"),
+            (Locale::PtBr, 30, "dias", "Excluir após 30 dias"),
+        ];
+        for (locale, days, expected_unit, expected_a11y) in cases {
+            cx.update(|cx| {
+                let _ = crate::i18n::apply_locale(locale, cx);
+            });
+            let win = cx.add_window(|window, cx| Probe {
+                days,
+                input: cx.new(|cx| InputState::new(window, cx)),
+            });
+            let vcx = &mut gpui::VisualTestContext::from_window(win.into(), cx);
+            draw_twice(vcx);
+            vcx.update(|window, cx| {
+                let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                assert_eq!(
+                    tree.read(tree.find("storage-retention-days-unit")).1,
+                    expected_unit,
+                    "{locale:?} days={days}"
+                );
+                assert_eq!(
+                    tree.read(tree.find("retention-days")).1,
+                    expected_a11y,
+                    "{locale:?} days={days}"
+                );
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn measure_disk_use_cancels_when_superseded_left_or_dropped(cx: &mut TestAppContext) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingSystemInfo {
+            free_calls: AtomicUsize,
+        }
+        impl broscribe_platform::SystemInfo for CountingSystemInfo {
+            fn application_installed(&self, _: &[String]) -> Option<bool> {
+                None
+            }
+            fn preferred_locales(&self) -> Vec<String> {
+                Vec::new()
+            }
+            fn chip(&self) -> String {
+                "Fake".into()
+            }
+            fn memory_bytes(&self) -> u64 {
+                16 << 30
+            }
+            fn free_disk_bytes(&self, _: &std::path::Path) -> broscribe_core::Result<u64> {
+                self.free_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(10 << 30)
+            }
+            fn cpu_cores(&self) -> usize {
+                4
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let models = dir.path().join("models");
+        std::fs::create_dir_all(dir.path().join("2026/01/m1")).unwrap();
+        std::fs::write(dir.path().join("2026/01/m1/audio.m4a"), b"1234").unwrap();
+        std::fs::create_dir_all(&models).unwrap();
+
+        let system = CountingSystemInfo {
+            free_calls: AtomicUsize::new(0),
+        };
+        let superseded = AtomicU64::new(2);
+        assert_eq!(
+            measure_disk_use_snapshot(dir.path(), &models, &system, 1, &superseded),
+            None
+        );
+        assert_eq!(system.free_calls.load(Ordering::SeqCst), 0);
+
+        let current = AtomicU64::new(2);
+        let measured = measure_disk_use_snapshot(dir.path(), &models, &system, 2, &current)
+            .expect("matching generation completes");
+        assert_eq!(measured.audio, Some(4));
+        assert!(system.free_calls.load(Ordering::SeqCst) > 0);
+
+        let (_, view, visual) = settings_root_window_with(
+            cx,
+            dir.path(),
+            Config::default(),
+            dir.path().join("synthetic-cli"),
+        );
+        let gen_counter = visual.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.set_page(SettingsPage::Storage, window, cx);
+                let after_open = view.disk_use_generation.load(Ordering::Acquire);
+                assert!(after_open >= 1);
+                view.disk_use = Some(measured);
+                view.set_page(SettingsPage::General, window, cx);
+                assert!(view.disk_use.is_none());
+                assert_eq!(
+                    view.disk_use_generation.load(Ordering::Acquire),
+                    after_open + 1
+                );
+                Arc::clone(&view.disk_use_generation)
+            })
+        });
+        let before_drop = gen_counter.load(Ordering::Acquire);
+        visual.update(|window, _| window.remove_window());
+        drop(view);
+        visual.run_until_parked();
+        assert!(
+            gen_counter.load(Ordering::Acquire) > before_drop,
+            "dropping SettingsView should bump disk_use_generation"
+        );
     }
 }

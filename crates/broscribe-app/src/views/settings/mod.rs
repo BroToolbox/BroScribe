@@ -1471,7 +1471,7 @@ pub struct SettingsView {
     library_switch_quit_prompt: bool,
     library_change_focus: FocusHandle,
     disk_use: Option<storage::DiskUseSnapshot>,
-    disk_use_generation: u64,
+    disk_use_generation: Arc<AtomicU64>,
     models: ModelsModel,
     download_all_focus: FocusHandle,
     models_reveal_focus: FocusHandle,
@@ -1492,6 +1492,7 @@ pub struct SettingsView {
     permission_generation: u64,
     audio_check_names: Option<(String, String)>,
     notifications_permission: Option<&'static str>,
+    accessibility_trusted: Option<bool>,
     words: Entity<TextareaState>,
     setup: Option<Entity<SetupAssistant>>,
     /// The assistant is cancelling its work before it closes.
@@ -1762,7 +1763,7 @@ impl SettingsView {
             library_switch_quit_prompt: false,
             library_change_focus: cx.focus_handle(),
             disk_use: None,
-            disk_use_generation: 0,
+            disk_use_generation: Arc::new(AtomicU64::new(0)),
             models: ModelsModel {
                 seen_profile_fingerprint,
                 seen_text_embedding,
@@ -1785,6 +1786,7 @@ impl SettingsView {
             permission_generation: 0,
             audio_check_names: None,
             notifications_permission: None,
+            accessibility_trusted: None,
             words,
             setup: None,
             integrations: cx.new(|cx| {
@@ -2244,7 +2246,11 @@ impl SettingsView {
             Some(SettingsPage::Calendars) => {
                 self.integrations.update(cx, |view, cx| view.deactivate(cx))
             }
-            Some(SettingsPage::Storage) => self.retention.invalidate(),
+            Some(SettingsPage::Storage) => {
+                self.retention.invalidate();
+                self.disk_use_generation.fetch_add(1, Ordering::Release);
+                self.disk_use = None;
+            }
             _ => {}
         }
     }
@@ -2629,7 +2635,10 @@ impl SettingsView {
                     this.report_setting(
                         "system-checks",
                         Err(failure_text(
-                            "Couldn’t open system settings.",
+                            crate::i18n::t_in(
+                                crate::i18n::locale(cx),
+                                crate::i18n::Key::SettingsRecordingOpenSystemSettingsFailed,
+                            ),
                             &core_user_text(&e),
                             "",
                         )),
@@ -2673,20 +2682,30 @@ impl SettingsView {
                 })?;
                 Some((mic, output))
             });
-            (permissions, audio, opener.notifications_permission())
+            let accessibility = opener
+                .supports(SettingsPane::Accessibility)
+                .then(|| NativePlatform::app_ui_reader().is_trusted());
+            (
+                permissions,
+                audio,
+                opener.notifications_permission(),
+                accessibility,
+            )
         });
         cx.spawn(async move |this, cx| {
-            let (permissions, audio, notifications) = task.await;
+            let (permissions, audio, notifications, accessibility) = task.await;
             let _ = this.update(cx, |this, cx| {
                 if this.window_page == Some(SettingsPage::Recording)
                     && this.permission_generation == generation
                     && (this.permissions.as_ref() != Some(&permissions)
                         || this.audio_check_names != audio
-                        || this.notifications_permission != notifications)
+                        || this.notifications_permission != notifications
+                        || this.accessibility_trusted != accessibility)
                 {
                     this.permissions = Some(permissions);
                     this.audio_check_names = audio;
                     this.notifications_permission = notifications;
+                    this.accessibility_trusted = accessibility;
                     cx.notify();
                 }
             });
@@ -2820,8 +2839,8 @@ impl SettingsView {
     }
 
     fn measure_disk_use(&mut self, cx: &mut Context<Self>) {
-        self.disk_use_generation += 1;
-        let generation = self.disk_use_generation;
+        let generation = self.disk_use_generation.fetch_add(1, Ordering::Release) + 1;
+        let current_generation = Arc::clone(&self.disk_use_generation);
         self.disk_use = None;
         let state = self.state.read(cx);
         let root = state.library().root().to_owned();
@@ -2831,44 +2850,20 @@ impl SettingsView {
             .join(broscribe_core::paths::MODELS_DIR);
         let system = self.deps.system.clone();
         let task = cx.background_executor().spawn(async move {
-            let never = &mut || Ok(());
-            let breakdown = broscribe_core::fsutil::library_breakdown(
+            measure_disk_use_snapshot(
                 &root,
                 &models_root,
-                &broscribe_platform::release_layout::is_reparse,
-                never,
+                system.as_ref(),
+                generation,
+                &current_generation,
             )
-            .ok();
-            let models = breakdown
-                .filter(|b| b.models_nested)
-                .map(|b| b.nested_models_bytes)
-                .or_else(|| {
-                    broscribe_core::fsutil::models_dir_bytes(
-                        &models_root,
-                        &broscribe_platform::release_layout::is_reparse,
-                        never,
-                    )
-                    .ok()
-                });
-            let library_free = system.free_disk_bytes(&root).ok();
-            let models_free = system.free_disk_bytes(&models_root).ok();
-            let models_same_volume =
-                broscribe_platform::same_volume(&root, &models_root).unwrap_or(false);
-            storage::DiskUseSnapshot {
-                library_total: breakdown.map(|b| b.library_total_bytes()),
-                audio: breakdown.map(|b| b.audio_bytes),
-                transcripts: breakdown.map(|b| b.transcripts_bytes),
-                other: breakdown.map(|b| b.other_bytes()),
-                library_free,
-                models,
-                models_free,
-                models_same_volume,
-            }
         });
         cx.spawn(async move |this, cx| {
-            let measured = task.await;
+            let Some(measured) = task.await else {
+                return;
+            };
             let _ = this.update(cx, |this, cx| {
-                if this.disk_use_generation == generation {
+                if this.disk_use_generation.load(Ordering::Acquire) == generation {
                     this.disk_use = Some(measured);
                     cx.notify();
                 }
@@ -4069,6 +4064,69 @@ impl SettingsView {
     }
 }
 
+impl Drop for SettingsView {
+    fn drop(&mut self) {
+        self.disk_use_generation.fetch_add(1, Ordering::Release);
+    }
+}
+
+fn measure_disk_use_snapshot(
+    root: &std::path::Path,
+    models_root: &std::path::Path,
+    system: &dyn broscribe_platform::SystemInfo,
+    generation: u64,
+    current_generation: &AtomicU64,
+) -> Option<storage::DiskUseSnapshot> {
+    let is_cancelled = || current_generation.load(Ordering::Acquire) != generation;
+    let mut check_cancelled = || {
+        if is_cancelled() {
+            Err(broscribe_core::Error::Service {
+                code: "cancelled",
+                message: "superseded".into(),
+            })
+        } else {
+            Ok(())
+        }
+    };
+    let breakdown = broscribe_core::fsutil::library_breakdown(
+        root,
+        models_root,
+        &broscribe_platform::release_layout::is_reparse,
+        &mut check_cancelled,
+    )
+    .ok();
+    if is_cancelled() {
+        return None;
+    }
+    let models = breakdown
+        .filter(|b| b.models_nested)
+        .map(|b| b.nested_models_bytes)
+        .or_else(|| {
+            broscribe_core::fsutil::models_dir_bytes(
+                models_root,
+                &broscribe_platform::release_layout::is_reparse,
+                &mut check_cancelled,
+            )
+            .ok()
+        });
+    if is_cancelled() {
+        return None;
+    }
+    let library_free = system.free_disk_bytes(root).ok();
+    let models_free = system.free_disk_bytes(models_root).ok();
+    let models_same_volume = broscribe_platform::same_volume(root, models_root);
+    Some(storage::DiskUseSnapshot {
+        library_total: breakdown.map(|b| b.library_total_bytes()),
+        audio: breakdown.map(|b| b.audio_bytes),
+        transcripts: breakdown.map(|b| b.transcripts_bytes),
+        other: breakdown.map(|b| b.other_bytes()),
+        library_free,
+        models,
+        models_free,
+        models_same_volume,
+    })
+}
+
 /// The Default language field's text for `config`.
 fn language_text(config: &Config) -> String {
     config.default_language.clone().unwrap_or_default()
@@ -4497,13 +4555,13 @@ pub(super) fn permission_status_badge(
     notifications: Option<&'static str>,
     id: &str,
     pane: broscribe_platform::SettingsPane,
-    accessibility_trusted: bool,
+    accessibility_trusted: Option<bool>,
 ) -> PermissionStatusBadge {
     if pane == broscribe_platform::SettingsPane::Accessibility {
-        if accessibility_trusted {
-            PermissionStatusBadge::Allowed
-        } else {
-            PermissionStatusBadge::NotAllowed
+        match accessibility_trusted {
+            Some(true) => PermissionStatusBadge::Allowed,
+            Some(false) => PermissionStatusBadge::NotAllowed,
+            None => PermissionStatusBadge::Unknown,
         }
     } else {
         let raw = if pane == broscribe_platform::SettingsPane::Notifications {
@@ -5598,7 +5656,7 @@ mod tests {
                     );
                     assert_eq!(
                         tree.read(tree.find("open-setup")),
-                        ("Button", "Open assistant")
+                        ("Button", "Open setup assistant")
                     );
                 }
                 if page == SettingsPage::SummariesAndAi {
@@ -7478,9 +7536,19 @@ mod tests {
                 .map(|size| super::general::reading_size_label_in(crate::i18n::Locale::EnUs, size))
                 .collect();
             assert_eq!(options, expected);
+            let list_ix = tree
+                .nodes
+                .iter()
+                .position(|node| node.role == "List")
+                .expect("text-size list should open");
+            let subtree = tree.subtree(list_ix);
             assert!(
-                !tree.nodes.iter().any(|node| node.role == "TextBox"),
+                !subtree.iter().any(|&ix| tree.nodes[ix].role == "TextInput"),
                 "text-size picker should not be searchable"
+            );
+            assert!(
+                !tree.nodes.iter().any(|node| node.role == "TextInput"),
+                "text-size picker should not render a search box"
             );
         });
     }

@@ -490,7 +490,7 @@ pub fn directory_bytes(path: &Path) -> std::io::Result<u64> {
 }
 
 /// Library files by kind, from one walk that skips links reported by `skip_link`
-/// (no cycles, no other volumes).
+/// (avoiding cycles; may traverse nested directories on the same filesystem).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct LibraryBreakdown {
     /// Every file under the library root (the pre-breakdown `library_bytes`).

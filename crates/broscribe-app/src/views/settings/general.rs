@@ -112,6 +112,10 @@ impl SettingsView {
                         |_| {
                             Button::new("open-setup")
                                 .label(i18n::t_in(locale, Key::SettingsGeneralSetupOpen))
+                                .accessibility_label(i18n::t_in(
+                                    locale,
+                                    Key::SettingsGeneralSetupOpenA11y,
+                                ))
                                 .outline()
                                 .on_click(
                                     cx.listener(|this, _, window, cx| this.open_setup(window, cx)),
@@ -295,6 +299,7 @@ impl SettingsView {
     pub(super) fn render_theme_choice(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let locale = i18n::locale(cx);
         let current = self.state.read(cx).config().appearance.theme;
+        let saving = self.saving.contains("theme");
         let title_text = i18n::t_in(locale, Key::SettingsGeneralThemeTitle);
         let note_text = if current == ThemeChoice::System {
             let mode_label = match cx.theme().mode {
@@ -323,7 +328,7 @@ impl SettingsView {
                 ("theme", ix),
                 theme_choice_label_in(locale, choice),
                 choice == current,
-                true,
+                !saving,
                 cx,
                 move |this, _, cx| this.set_theme_choice(choice, cx),
             ));
