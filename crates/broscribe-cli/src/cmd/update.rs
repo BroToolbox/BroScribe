@@ -1378,7 +1378,7 @@ fn settle_failed_step(
 fn hand_off(
     ctx: &mut Ctx<'_>,
     lease: &AgentLease,
-    mut record: InstallRecord,
+    record: InstallRecord,
     action: HandoffAction,
     mut protected_paths: Vec<PathBuf>,
     contained_paths: Vec<PathBuf>,
@@ -1386,6 +1386,13 @@ fn hand_off(
 ) -> Result<()> {
     let data_dir = ctx.data_dir().to_path_buf();
     protected_paths.extend(profiles.paths.iter().cloned());
+    // The runner can still refuse a rollback. Keep the original confirmation
+    // proof until it has actually taken the journal into recovery.
+    let install = if matches!(action, HandoffAction::Rollback { .. }) {
+        InstallRecord::load(&data_dir)?
+    } else {
+        None
+    };
     // Durable before this process (and its connection) goes away.
     lease.confirm()?;
     let started = start_runner(
@@ -1411,6 +1418,7 @@ fn hand_off(
             return Err(error);
         }
     };
+    let mut record = install.unwrap_or(record);
     record.runner_pid = Some(pid);
     record.save(&data_dir)?;
     ctx.note(
@@ -1735,33 +1743,32 @@ fn rollback(ctx: &mut Ctx<'_>, expected: Option<UpdateExpectation>) -> Result<()
     let paths = protected_paths(ctx, &config, Some(&before))?;
     updater.protect_paths(paths.iter().cloned())?;
     updater.awaiting_expected(&expected)?;
-    let record = InstallRecord {
-        schema: InstallRecord::SCHEMA,
-        fence: lease.fence,
-        agent_pid: before.pid,
-        agent_library: Some(PathBuf::from(&before.library)),
-        expected: from.clone(),
-        unchanged: to.clone(),
-        runner_pid: None,
-    };
+    let record = InstallRecord::for_rollback(
+        &expected,
+        lease.fence,
+        before.pid,
+        Some(PathBuf::from(&before.library)),
+    );
     let registration = (deps.updates.platform.replacement() == Replacement::InPlace)
         .then(|| prepare_restart(ctx, &before))
         .transpose()?;
-    record.save(&data_dir)?;
     if deps.updates.platform.replacement() == Replacement::AfterExit {
         drop(updater);
         return hand_off(
             ctx,
             &lease,
             record,
-            HandoffAction::Rollback { expected },
+            HandoffAction::Rollback {
+                expected,
+                agent_pid: Some(before.pid),
+            },
             paths,
             home,
             profiles,
         );
     }
     match with_inventory_warnings(ctx, &mut updater, |updater| {
-        updater.rollback(&expected, &lease)
+        updater.rollback_with(&expected, &lease, || record.save(&data_dir))
     }) {
         Ok(restored) => {
             drop(lease);

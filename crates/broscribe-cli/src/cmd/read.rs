@@ -1060,7 +1060,7 @@ pub(super) fn person(ctx: &mut Ctx<'_>, reference: &str) -> Result<()> {
     let lib = ctx.library_existing(&config)?;
     let p = ops::find_person(&lib, reference)?
         .ok_or_else(|| Error::NotFound(format!("person {}", reference.trim())))?;
-    let view = ops::person_view(&lib, &Index::open_readonly(lib.root())?, &p.id)?;
+    let view = ops::person_view(&lib, &Index::open_unmigrated(lib.root())?, &p.id)?;
     ctx.emit(to_value(&view)?, |out| {
         let p = &view.person;
         let me = if p.is_self { " (me)" } else { "" };

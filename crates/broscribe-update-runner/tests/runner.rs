@@ -351,6 +351,7 @@ fn a_handed_off_install_replaces_after_exit_and_restarts_the_agent() {
     // Rolling back is handed over the same way.
     let handoff = world.handoff(HandoffAction::Rollback {
         expected: world.awaiting_expectation(),
+        agent_pid: Some(123),
     });
     let report = world.run(&handoff, &listening);
     assert_eq!(

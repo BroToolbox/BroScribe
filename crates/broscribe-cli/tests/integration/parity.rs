@@ -2403,6 +2403,7 @@ with sqlite3.connect(sys.argv[1]) as db:
     let results = f.mcp(vec![
         ("list_people", json!({})),
         ("search_people", json!({"query":"vanguard"})),
+        ("get_person", json!({"person": &grace_id})),
     ]);
     assert_eq!(results[0]["backfill_pending"], true);
     assert!(
@@ -2411,6 +2412,9 @@ with sqlite3.connect(sys.argv[1]) as db:
             .any(|p| p["id"] == grace_id)
     );
     assert_eq!(results[1], partial);
+    let detail = f.cli_ok(&["people", "show", &grace_id]);
+    assert_eq!(detail["company"], "Vanguard Labs");
+    assert_eq!(results[2], detail);
     assert!(std::fs::read(db).unwrap() == before);
     drop(guard);
 
@@ -2420,6 +2424,19 @@ with sqlite3.connect(sys.argv[1]) as db:
     assert_eq!(rows(&cli_hit, "people")[0]["id"], grace_id);
     assert_eq!(rows(&cli_hit, "people")[0]["company"], "Vanguard Labs");
     assert_eq!(f.cli_ok(&["library", "check"])["clean"], json!(true));
+
+    // The global marker clears even if an unreadable profile needs repair.
+    // The warning survives subsequent reads until the profile is indexed.
+    downgrade(&f.lib());
+    let path = f.lib().join("people").join(&grace_id).join("person.md");
+    let original = std::fs::read(&path).unwrap();
+    std::fs::write(&path, "unreadable profile").unwrap();
+    assert_eq!(f.cli_ok(&["people", "list", "vanguard"]), partial);
+    std::fs::write(path, original).unwrap();
+    let pending = f.mcp(vec![("search_people", json!({"query":"vanguard"}))]);
+    assert_eq!(pending[0], partial);
+    f.cli_ok(&["library", "repair", "--only", "index", "--yes"]);
+    assert_eq!(f.cli_ok(&["people", "list", "vanguard"]), cli_hit);
 
     // Also verify the first MCP `list_people` read after v13 downgrade without a daemon
     // triggers the targeted backfill and returns CRM fields.

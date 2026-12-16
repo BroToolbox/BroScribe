@@ -2509,6 +2509,63 @@ fn confirmation_retries_after_the_old_agent_stopped_and_start_failed() {
 }
 
 #[test]
+fn refused_legacy_rollback_preserves_confirmation_and_releases_recording_on_confirm() {
+    for detached in [false, true] {
+        let mut world = if detached {
+            World::after_exit()
+        } else {
+            World::new()
+        };
+        let old = PayloadIdentity {
+            version: "0.5.1".into(),
+            ..identity(10)
+        };
+        FakeUpdatePlatform::write_payload(&world.root, &old, SIGNER).unwrap();
+        let probe = FakeProcessProbe::new(RUNNER_PID);
+        let fence = if detached {
+            let fence = world.handed_off_install();
+            assert!(matches!(
+                world.run_runner(&probe).0.outcome,
+                RunnerOutcome::Installed { .. }
+            ));
+            // Simulate profile edits after the CLI has handed rollback off.
+            assert_eq!(world.run(&["update", "rollback", "--yes"]).0, 0);
+            fence
+        } else {
+            world.enable();
+            world.start_agent();
+            world.stage(11);
+            let (status, value) = world.run(&["update", "install", "--yes"]);
+            assert_eq!(status, 0, "{value}");
+            value["fence"].as_u64().unwrap()
+        };
+        let library = broscribe_core::Library::open(world.agent().model().library.clone()).unwrap();
+        let mut person =
+            broscribe_core::schema::Person::new(library.new_person_id(), "Avery Example");
+        person.company = Some("Example Studio".into());
+        library.write(|tx| tx.save_person(&person)).unwrap();
+        if detached {
+            let (report, runner) = world.run_runner(&probe);
+            assert_eq!(runner_failure(&report), broscribe_updates::codes::DOWNGRADE);
+            assert_eq!(runner.stops.load(Ordering::SeqCst), 0);
+        } else {
+            let (status, value) = world.run(&["update", "rollback", "--yes"]);
+            assert_eq!(status, 1, "{value}");
+            assert_eq!(code(&value), broscribe_updates::codes::DOWNGRADE);
+        }
+        world.assert_held(fence);
+        let (status, value) = world.run(&["update", "confirm"]);
+        assert_eq!(status, 0, "{value}");
+        assert_eq!(world.installed(), identity(11));
+        assert_eq!(world.agent().model().start_capture(), Ok(()));
+        assert_eq!(
+            library.load_person(&person.id).unwrap().company,
+            person.company
+        );
+    }
+}
+
+#[test]
 fn rollback_restores_the_previous_build_on_the_same_admission() {
     let mut world = World::new();
     world.enable();

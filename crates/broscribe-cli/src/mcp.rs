@@ -1271,7 +1271,7 @@ impl Server {
             self.gated(&ctx, move |lib, _| {
                 let person = ops::find_person(&lib, &p.person)?
                     .ok_or_else(|| Error::NotFound(format!("person {}", p.person.trim())))?;
-                ops::person_view(&lib, &Index::open_readonly(lib.root())?, &person.id)
+                ops::person_view(&lib, &Index::open_unmigrated(lib.root())?, &person.id)
             })
             .await,
         )

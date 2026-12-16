@@ -683,14 +683,16 @@ impl Index {
         let index = Self::open_unmigrated(lib.root())?;
         index.read_snapshot(|| {
             let pending = index.version < schema::PERSON_CRM_VERSION
-                || schema::has_mark(&index.conn, schema::PEOPLE_CRM_BACKFILL)?;
+                || schema::has_mark(&index.conn, schema::PEOPLE_CRM_BACKFILL)?
+                // Skipped profiles outlive the schema marker in pending.json.
+                || !read_pending(lib.root())?.people.is_empty();
             Ok((index.list_people()?, pending))
         })
     }
 
     fn backfill_for_people_read(lib: &Library, check: impl Fn() -> Result<()>) -> Result<()> {
         // A normal library write also recovers interrupted merges and migrates
-        // ledgers. A read must neither do that work nor index half-edited profiles.
+        // ledgers. A read must neither do that work nor index a half-published transcript merge.
         let _guard = crate::lock::LibraryLock::acquire(lib.root(), Duration::ZERO)?;
         check()?;
         if Library::transcript_merge_pending(lib.root())?
