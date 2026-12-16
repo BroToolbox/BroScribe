@@ -1149,6 +1149,18 @@ fn manual_action_owner_follows_merge_undo_and_forget_chain() {
             Some(current.revision().as_str())
         );
     };
+    // A damaged unrelated owner must not strand a merge or its Undo.
+    let path = lib.person_dir(&pid(ANA)).join(crate::paths::PERSON_MD);
+    let bytes = std::fs::read(&path).unwrap();
+    std::fs::write(&path, "broken").unwrap();
+    let mut unrelated = merge(BIA, CAI);
+    assert!(pending_person_merge(&lib).unwrap().is_none());
+    check(Some(ANA));
+    unrelated.replay(&lib, false).unwrap();
+    assert!(lib.load_person(&pid(BIA)).is_ok());
+    check(Some(ANA));
+    std::fs::write(&path, bytes).unwrap();
+
     let mut edit = merge(ANA, BIA);
     check(Some(BIA));
     edit.replay(&lib, false).unwrap();

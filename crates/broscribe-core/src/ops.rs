@@ -4424,10 +4424,8 @@ fn plan_forget(
             let Some(owner) = &action.owner_person_id else {
                 continue;
             };
-            let (terminal, profile) = person_merge::owner_redirects(lib, owner, Some(id))?;
-            if &terminal == id
-                || (profile.is_none() && saved.is_some_and(|ids| ids.contains(&action.id)))
-            {
+            let (terminal, present) = person_merge::owner_redirects(lib, owner)?;
+            if &terminal == id || (!present && saved.is_some_and(|ids| ids.contains(&action.id))) {
                 removal.forget_action_ids.push(action.id);
             }
         }
@@ -4559,13 +4557,13 @@ fn forget(
             if !actions.is_empty() {
                 let mut items = crate::manual_actions::load(&lib)?;
                 for item in &mut items {
-                    if actions.contains(&item.id) {
+                    if item.owner_person_id.is_some() && actions.contains(&item.id) {
                         item.owner_person_id = None;
                         item.touch();
                     }
                 }
                 crate::manual_actions::save(tx, &items)?;
-                index.refresh_manual_actions(tx)?;
+                crate::manual_actions::after_owner_change(tx, index);
             }
             let mut outcome = forget_records(tx, index, id, &keys, anonymise, meetings, models)?;
             settle_scrub(&root, &keys, &at, &outcome.hints_unscrubbed)?;

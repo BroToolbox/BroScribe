@@ -112,6 +112,8 @@
   "actions.empty_body": "Les actions manuelles apparaissent ici même sans réunion. Pour y ajouter les actions et décisions des réunions, générez un résumé ou activez les résumés automatiques.",
   "actions.summary_settings": "Réglages des résumés",
   "actions.open_meetings": "Ouvrir Réunions",
+  "actions.saved_pending": "Statut enregistré. Si la liste reste obsolète, réparez l’index de la bibliothèque.",
+  "actions.sync_uncertain": "Le statut a changé, mais une panne de courant pourrait annuler la modification. Vérifiez la liste avant de réessayer.",
   "actions.source_manual": {
     "one": "{n} action manuelle",
     "other": "{n} actions manuelles"

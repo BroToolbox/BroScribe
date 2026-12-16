@@ -249,8 +249,13 @@ pub struct IndexHealth {
 impl IndexHealth {
     /// Existing searches are current. Additive upgrades can still need maintenance.
     pub fn is_current(&self) -> bool {
+        self.meetings_and_people_current() && !self.manual_actions
+    }
+
+    /// Today can still show recent meetings and review work while
+    /// manual actions are being refreshed separately.
+    pub fn meetings_and_people_current(&self) -> bool {
         !self.rebuild
-            && !self.manual_actions
             && self.meetings.is_empty()
             && self.people.is_empty()
             && self.unreadable_folders.is_empty()

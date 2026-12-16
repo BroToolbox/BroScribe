@@ -94,15 +94,25 @@ impl LibraryRows {
         if health.database == IndexDatabase::Missing {
             return Err(IndexProblem::Missing);
         }
-        if !health.is_current() {
+        if !health.meetings_and_people_current() {
             return Err(IndexProblem::NeedsRepair);
         }
         if health.database == IndexDatabase::NotNeeded {
             return Ok(Self::default());
         }
-        let index = Index::open_for_actions(lib)
-            .map_err(IndexProblem::unreadable)?
-            .with_review_config(config);
+        // An interrupted manual write can be repaired on this read. If it
+        // can't, leave recent meetings and review work available.
+        let (index, actions) = match Index::open_for_actions(lib) {
+            Ok(index) => {
+                let actions = read_actions(lib, &index);
+                (index, actions)
+            }
+            Err(error) => (
+                Index::open_unmigrated(lib.root()).map_err(IndexProblem::unreadable)?,
+                Err(error),
+            ),
+        };
+        let index = index.with_review_config(config);
         let hits = recent_hits(&index).map_err(IndexProblem::unreadable)?;
         let people = PeopleLookup::new(lib.list_people().unwrap_or_default());
         let recent = hits
@@ -141,7 +151,6 @@ impl LibraryRows {
                 }
             })
             .collect();
-        let actions = read_actions(lib, &index);
         let action_error = actions.is_err();
         let review = if include_review {
             ops::review_work(lib, config).map_or_else(|_| Vec::new(), review_needs)

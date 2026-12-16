@@ -112,6 +112,8 @@
   "actions.empty_body": "As ações manuais aparecem aqui mesmo sem uma reunião. Para incluir ações e decisões das reuniões, gere um resumo ou ative os resumos automáticos.",
   "actions.summary_settings": "Configurações de resumo",
   "actions.open_meetings": "Abrir Reuniões",
+  "actions.saved_pending": "Status salvo. Se a lista continuar desatualizada, repare o índice da biblioteca.",
+  "actions.sync_uncertain": "O status mudou, mas uma queda de energia pode desfazer a alteração. Confira a lista antes de tentar de novo.",
   "actions.source_manual": {
     "one": "{n} ação manual",
     "other": "{n} ações manuais"

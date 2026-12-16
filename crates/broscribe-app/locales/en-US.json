@@ -118,6 +118,8 @@
   "actions.empty_body": "Manual actions appear here even without a meeting. To include action items and decisions from meetings, generate a summary or turn on automatic summaries.",
   "actions.summary_settings": "Summary settings",
   "actions.open_meetings": "Open Meetings",
+  "actions.saved_pending": "Status saved. Repair the library index if the list stays out of date.",
+  "actions.sync_uncertain": "The status changed, but a power loss could undo it. Check the list before trying again.",
   "actions.source_manual": {
     "one": "{n} manual action",
     "other": "{n} manual actions"

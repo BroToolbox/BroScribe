@@ -639,6 +639,26 @@ impl ActionsView {
                             );
                         });
                     }
+                    Err(error)
+                        if matches!(
+                            error.code(),
+                            "action_saved_index_pending" | "action_sync_uncertain"
+                        ) =>
+                    {
+                        // The file changed, so the previous Undo and visible rows are stale.
+                        this.undo = None;
+                        this.results = None;
+                        let key = if error.code() == "action_saved_index_pending" {
+                            crate::i18n::Key::ActionsSavedPending
+                        } else {
+                            crate::i18n::Key::ActionsSyncUncertain
+                        };
+                        this.outcome =
+                            Some((kit::StatusKind::Attention, crate::i18n::t(key, cx).into()));
+                        if this.active {
+                            this.read(true, false, cx);
+                        }
+                    }
                     Err(error) => {
                         if error.code() == "action_changed" && undoing {
                             this.undo = None;

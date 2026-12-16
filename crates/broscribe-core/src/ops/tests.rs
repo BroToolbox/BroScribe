@@ -1979,8 +1979,8 @@ fn forget_person_deletes_unreadable_person_and_writes_tombstones() {
     let md = lib.person_dir(&pid(BIA)).join(paths::PERSON_MD);
     let good = fs::read(&md).unwrap();
     fs::write(&md, "---\nnot: [valid\n").unwrap();
-    // Reject the new action before touching the file. Retrying a failed
-    // create after restoring the bad profile must not leave duplicates.
+    // A new assignment requires a readable profile. Existing assignments
+    // keep their IDs so unrelated actions can still be saved and indexed.
     let saved = fs::read(lib.root().join(paths::ACTIONS_JSON)).unwrap();
     assert!(
         with_index(&lib, |tx, idx| crate::manual_actions::create(
@@ -1988,6 +1988,7 @@ fn forget_person_deletes_unreadable_person_and_writes_tombstones() {
             idx,
             crate::manual_actions::Create {
                 text: "Confirm the venue".into(),
+                owner: Some(pid(BIA)),
                 ..Default::default()
             }
         ))
@@ -1997,6 +1998,18 @@ fn forget_person_deletes_unreadable_person_and_writes_tombstones() {
         fs::read(lib.root().join(paths::ACTIONS_JSON)).unwrap(),
         saved
     );
+    with_index(&lib, |tx, idx| {
+        crate::manual_actions::create(
+            tx,
+            idx,
+            crate::manual_actions::Create {
+                text: "Confirm the venue".into(),
+                ..Default::default()
+            },
+        )
+    })
+    .unwrap();
+    assert_eq!(crate::manual_actions::load(&lib).unwrap().len(), 2);
     let refused = with_index(&lib, |tx, idx| forget_person(tx, idx, BIA)).unwrap_err();
     assert_eq!(refused.code(), crate::cleanup::PENDING, "{refused}");
     let entry =

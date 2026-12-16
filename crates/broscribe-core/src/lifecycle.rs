@@ -3021,7 +3021,7 @@ pub fn deletion_pending(lib: &Library, id: &MeetingId) -> Result<bool> {
 }
 
 fn admitted_manual_actions(entry: &PendingEntry) -> Option<&AdmittedManualActions> {
-    if !entry.preview_only && matches!(entry.target, Target::Meeting(_)) {
+    if !entry.is_meeting_preview() && matches!(entry.target, Target::Meeting(_)) {
         entry.identity.manual_actions.as_ref()
     } else {
         None
@@ -3401,6 +3401,12 @@ impl DeleteReport {
         if self.manual_actions == 0 && !self.manual_actions_changed {
             return Ok(None);
         }
+        if self.deletion_started && choice == Some(MeetingDeleteActions::Delete) {
+            return Err(Error::Service {
+                code: "manual_action_choice_conflict",
+                message: "Deletion already started without a choice for manual actions. Retry with Keep to preserve them.".into(),
+            });
+        }
         let disposition = if self.deletion_started || self.manual_actions == 0 {
             MeetingDeleteActions::Keep
         } else {
@@ -3447,6 +3453,7 @@ impl DeleteReport {
                 self.files_removed = files;
                 self.state = DeleteState::CleanupPending;
                 self.deletion_started = !entry.untouched;
+                self.manual_actions_admitted = admitted_manual_actions(&entry).is_some();
                 self.cleanup_failures = vec![entry.summary()];
                 self.pending = Some(entry);
             }
@@ -3727,7 +3734,8 @@ impl AdmittedManualActions {
             crate::manual_actions::save(tx, &actions)?;
         }
         // A previous attempt could have saved the file before its index update failed.
-        index.refresh_manual_actions(tx)
+        crate::manual_actions::after_owner_change(tx, index);
+        Ok(())
     }
 }
 

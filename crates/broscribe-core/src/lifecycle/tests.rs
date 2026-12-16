@@ -605,19 +605,42 @@ fn pending_meeting_delete_removes_only_the_confirmed_manual_action_revisions() {
     assert!(preview.pending.unwrap().preview_only);
     assert!(!manual_action_deletion_pending(&fx.lib, &changed.id).unwrap());
 
-    let pending = delete_meeting_with_actions(
-        &fx.lib,
-        &fx.probe,
-        &fx.opts(),
-        &m.id,
-        None,
-        DeleteActionChoice {
-            choice: Some(MeetingDeleteActions::Delete),
-            ..Default::default()
-        },
-        || Ok(()),
+    let request = || {
+        delete_meeting_with_actions(
+            &fx.lib,
+            &fx.probe,
+            &fx.opts(),
+            &m.id,
+            None,
+            DeleteActionChoice {
+                choice: Some(MeetingDeleteActions::Delete),
+                ..Default::default()
+            },
+            || Ok(()),
+        )
+        .unwrap()
+    };
+    let pending = request();
+    assert_eq!(pending.state, DeleteState::CleanupPending);
+    assert!(!pending.manual_actions_admitted);
+    assert!(pending.pending.as_ref().unwrap().is_meeting_preview());
+    fs::write(&file, saved).unwrap();
+    let preview = recheck_delete_preview(&fx.lib, &fx.probe, &fx.opts(), &m.id, || Ok(())).unwrap();
+    assert!(preview.preview_confirmation.is_some());
+    assert!(!preview.manual_actions_admitted);
+    assert!(fx.lib.meeting_exists(&m.id).unwrap());
+
+    // A non-ledger refusal can retain an admitted choice across retries.
+    let first = fx.dir(&m.id);
+    let duplicate = first.with_file_name(format!("zz-copy-{}", &m.id.as_str()[2..]));
+    fs::create_dir(&duplicate).unwrap();
+    fs::copy(
+        first.join(crate::paths::MEETING_JSON),
+        duplicate.join(crate::paths::MEETING_JSON),
     )
     .unwrap();
+    let pending = request();
+    fs::remove_dir_all(duplicate).unwrap();
     assert_eq!(pending.state, DeleteState::CleanupPending);
     assert!(pending.manual_actions_admitted);
     assert!(!pending.pending.as_ref().unwrap().is_meeting_preview());
@@ -629,7 +652,6 @@ fn pending_meeting_delete_removes_only_the_confirmed_manual_action_revisions() {
     assert_eq!(refusal.code(), "deletion_pending");
 
     // Outside changes after admission must not turn a retry into broader consent.
-    fs::write(&file, saved).unwrap();
     let keep = delete_meeting_with_actions(
         &fx.lib,
         &fx.probe,

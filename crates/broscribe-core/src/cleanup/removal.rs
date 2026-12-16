@@ -421,11 +421,10 @@ impl PendingEntry {
         matches!(self.target, Target::Meeting(_))
             && self.untouched
             && (self.preview_only
-                || (self.identity.manual_actions.is_none()
-                    && self
-                        .items
-                        .iter()
-                        .any(|item| item.reason == Doubt::RestoreLedger)))
+                || self
+                    .items
+                    .iter()
+                    .any(|item| item.reason == Doubt::RestoreLedger))
     }
 
     fn inherit_bindings(&mut self, old: &Self) {
@@ -433,8 +432,8 @@ impl PendingEntry {
             self.identity.discard_digest = old.identity.discard_digest;
         }
         // An untouched request may have been confirmed again against a new preview.
-        if !self.preview_only
-            && !old.preview_only
+        if !self.is_meeting_preview()
+            && !old.is_meeting_preview()
             && old.identity.manual_actions.is_some()
             && (!old.untouched || self.identity.manual_actions.is_none())
         {
@@ -3251,7 +3250,7 @@ pub fn put_pending_batch(tx: &WriteTx<'_>, entries: &[PendingEntry]) -> Result<V
 
 fn normalize_pending_entry(tx: &WriteTx<'_>, raw: &PendingEntry) -> Result<PendingEntry> {
     let mut entry = raw.clone();
-    if entry.preview_only {
+    if entry.is_meeting_preview() {
         entry.identity.manual_actions = None;
     }
     // The ledger's repair outlives this request (ledger::repair_file).

@@ -3335,7 +3335,7 @@ impl ReviewEdit {
             index.remove_person(tx, &id)?;
         }
         if refresh_actions {
-            index.refresh_manual_actions(tx)?;
+            crate::manual_actions::after_owner_change(tx, index);
         }
         if let Some(merge) = &self.merge
             && !redo

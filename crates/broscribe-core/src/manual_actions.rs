@@ -183,6 +183,14 @@ pub(crate) fn before_owner_change(tx: &WriteTx<'_>) -> Result<bool> {
     Ok(items.is_ok())
 }
 
+/// A failed refresh must not strand completed cleanup or cost a merge
+/// its Undo receipt. The durable mark stays until a refresh succeeds.
+pub(crate) fn after_owner_change(tx: &WriteTx<'_>, index: &mut Index) {
+    if let Err(error) = index.refresh_manual_actions(tx) {
+        tracing::warn!(code = error.code(), "manual actions need index repair");
+    }
+}
+
 pub fn load(lib: &Library) -> Result<Vec<ManualAction>> {
     let path = lib.root().join(paths::ACTIONS_JSON);
     let file: File<Vec<ManualAction>> = match fsutil::read_json(&path) {
@@ -220,7 +228,14 @@ pub(crate) fn save(tx: &WriteTx<'_>, items: &[ManualAction]) -> Result<()> {
         },
     )?;
     tx.index_changed(IndexItem::ManualActions)?;
-    fsutil::write_atomic_with_mode(&path, &bytes, Some(0o600))
+    let mut published = false;
+    match fsutil::write_atomic_tracked_with_mode(&path, &bytes, Some(0o600), &mut published) {
+        Err(_) if published => Err(Error::Service {
+            code: "action_sync_uncertain",
+            message: "The action change is visible, but may not survive a power loss. Check the action list before retrying.".into(),
+        }),
+        result => result,
+    }
 }
 
 pub(crate) fn load_resolved(lib: &Library) -> Result<Vec<ManualAction>> {
@@ -228,7 +243,7 @@ pub(crate) fn load_resolved(lib: &Library) -> Result<Vec<ManualAction>> {
 }
 
 fn publish(tx: &WriteTx<'_>, index: &mut Index, items: &[ManualAction]) -> Result<()> {
-    // Resolve every owner before replacing the file. A bad profile must
+    // Resolve every owner before replacing the file. A bad redirect must
     // never turn an apparently failed create into a duplicate on retry.
     let rows = items
         .iter()
@@ -454,6 +469,35 @@ mod tests {
             assert!(Index::open_for_actions(&lib).is_err());
             assert_eq!(std::fs::read_to_string(&path).unwrap(), bad);
         }
+    }
+
+    #[test]
+    fn post_rename_sync_failure_reports_the_visible_action_and_leaves_repair_pending() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = Library::open(tmp.path()).unwrap();
+        fsutil::fail_next_dir_sync_for(Some(paths::ACTIONS_JSON));
+        let error = ops::with_index(&lib, |tx, index| {
+            create(
+                tx,
+                index,
+                Create {
+                    text: "Check invoice".into(),
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap_err();
+        assert_eq!(error.code(), "action_sync_uncertain");
+        assert_eq!(load(&lib).unwrap().len(), 1);
+        assert!(Index::health(lib.root()).unwrap().manual_actions);
+        assert_eq!(
+            Index::open_for_actions(&lib)
+                .unwrap()
+                .list_actions(&ActionQuery::default())
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]
