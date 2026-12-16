@@ -414,6 +414,8 @@ jobs:
 
       - name: Workspace build and tests in the pinned image
         env:
+          # Pull the pinned public images without inheriting the runner's registry login.
+          DOCKER_CONFIG: ${{ runner.temp }}/docker-public
           # Hosted runners have 4 vCPUs and 16 GiB without a Docker VM;
           # local Docker Desktop runs keep the script's lower guidance.
           CARGO_BUILD_JOBS: "4"

@@ -111,6 +111,8 @@ jobs:
 
       - name: Capture the screenshots from invented data
         env:
+          # Pull the pinned public image without inheriting the runner's registry login.
+          DOCKER_CONFIG: ${{ runner.temp }}/docker-public
           CARGO_BUILD_JOBS: "2"
           BROSCRIBE_SHOT_COMMIT: ${{ github.sha }}
         run: scripts/linux-desktop/screenshots.sh "$RUNNER_TEMP/screenshots" "$RUNNER_TEMP/screenshots-diagnostics"
