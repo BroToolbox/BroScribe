@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc b006b20b28d958cac20dff1a8b843814d495b9b3294faeb471b7fabeba34b3c2 # shrinks to actions = [NameSpeaker { speaker_slot: 0, person_idx: 1 }, NameSpeaker { speaker_slot: 1, person_idx: 1 }, NameSpeaker { speaker_slot: 0, person_idx: 2 }]
+cc ef97bc3ec2b76d25dbdba6c6cf34ad020b0f62265ee8d15686e6cb4d1ed63b28 # shrinks to actions = [AttributeLine { seg_slot: 0, person_idx: Some(1) }, NameSpeaker { speaker_slot: 0, person_idx: 0 }]
