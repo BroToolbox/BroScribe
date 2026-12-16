@@ -256,6 +256,8 @@ pub struct IndexRepairScope {
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub skipped_meetings: BTreeSet<MeetingId>,
     files: BTreeMap<PathBuf, Option<String>>,
+    #[serde(skip)]
+    people_dir: PathBuf,
 }
 
 impl IndexRepairScope {
@@ -290,9 +292,18 @@ impl IndexRepairScope {
         {
             return Err(changed("The search index now needs an upgrade backfill."));
         }
+        // A backfill can leave a skipped profile pending. Require a previewed
+        // hash here and compare it with the current file below.
+        let covered = |id: &PersonId| {
+            if self.health.people.contains(id) {
+                return true;
+            }
+            let path = self.people_dir.join(id.as_str()).join(paths::PERSON_MD);
+            self.health.backfill.people_crm && matches!(self.files.get(&path), Some(Some(_)))
+        };
         if !self.health.rebuild
-            && !(current.health.people.is_subset(&self.health.people)
-                && current.health.meetings.is_subset(&self.health.meetings))
+            && (!current.health.meetings.is_subset(&self.health.meetings)
+                || !current.health.people.iter().all(covered))
         {
             return Err(changed(
                 "More meetings or people need index repair since the preview.",
@@ -687,7 +698,7 @@ impl Index {
         let incomplete = || -> Result<bool> {
             Ok(index.version < schema::PERSON_CRM_VERSION
                 || schema::has_mark(&index.conn, schema::PEOPLE_CRM_BACKFILL)?
-                || !read_pending(lib.root())?.people.is_empty())
+                || pending_list(lib.root())?.is_none_or(|list| !list.people.is_empty()))
         };
         let before = incomplete()?;
         index.read_snapshot(|| {
@@ -825,6 +836,7 @@ impl Index {
             health,
             skipped_meetings,
             files,
+            people_dir: lib.people_dir(),
         })
     }
 
@@ -1473,13 +1485,19 @@ fn pending_path(lib_root: &Path) -> PathBuf {
 
 /// `.index/pending.json`; empty when missing, a full rebuild when unreadable.
 fn read_pending(lib_root: &Path) -> Result<PendingRepair> {
+    Ok(pending_list(lib_root)?.unwrap_or_else(|| PendingRepair {
+        rebuild: true,
+        ..PendingRepair::default()
+    }))
+}
+
+/// A damaged list (`None`) cannot rule out pending people. A valid list
+/// can request a rebuild for a skipped meeting alone.
+fn pending_list(lib_root: &Path) -> Result<Option<PendingRepair>> {
     match fsutil::read_json::<PendingRepair>(&pending_path(lib_root)) {
-        Ok(p) => Ok(p),
-        Err(Error::NotFound(_)) => Ok(PendingRepair::default()),
-        Err(Error::Schema(_)) => Ok(PendingRepair {
-            rebuild: true,
-            ..PendingRepair::default()
-        }),
+        Ok(p) => Ok(Some(p)),
+        Err(Error::NotFound(_)) => Ok(Some(PendingRepair::default())),
+        Err(Error::Schema(_)) => Ok(None),
         Err(e) => Err(e),
     }
 }

@@ -122,7 +122,7 @@ fn preview_person_merge_with_clips(
     if pair.0 == pair.1 {
         return Err(Error::InvalidInput("Select two different people.".into()));
     }
-    let index = Index::open_readonly(lib.root())?;
+    let index = Index::open_unmigrated(lib.root())?;
     let read_profile = |id: &PersonId| -> Result<_> {
         let (person, notes) = lib.load_person_with_notes(id)?;
         let prints = lib.load_voiceprints(id)?;

@@ -2259,6 +2259,17 @@ fn people_company_and_role_cli_and_mcp_parity() {
     ]);
     assert!(edited["person"].get("company").is_none());
     assert_eq!(edited["person"]["role"], "Principal Lead");
+    let stale = json!({"expected": shown["revision"], "company": "Old Co"});
+    assert_eq!(
+        f.cli_stdin_error(
+            &["people", "edit", &clara_id, "--spec-stdin"],
+            &stale.to_string()
+        ),
+        "stale_person"
+    );
+    let stale_mcp =
+        json!({"person_id": clara_id, "expected": shown["revision"], "role": "Old Role"});
+    assert_eq!(f.mcp_error("edit_person", stale_mcp), "stale_person");
 
     let mcp_cycle = f.mcp(vec![(
         "add_person",
@@ -2346,6 +2357,8 @@ fn v13_crm_backfill_surfaces_in_doctor_and_runs_on_cli_or_mcp_read() {
         "Researcher",
     ]);
     let grace_id = added["person"]["id"].as_str().unwrap().to_owned();
+    let other = f.cli_ok(&["people", "add", "--name", "Taylor Fiction"]);
+    let other_id = other["person"]["id"].as_str().unwrap();
 
     let downgrade = |lib_dir: &Path| {
         let status = std::process::Command::new("python3")
@@ -2415,6 +2428,7 @@ with sqlite3.connect(sys.argv[1]) as db:
     let detail = f.cli_ok(&["people", "show", &grace_id]);
     assert_eq!(detail["company"], "Vanguard Labs");
     assert_eq!(results[2], detail);
+    f.cli_ok(&["people", "merge-preview", &grace_id, other_id]);
     assert!(std::fs::read(db).unwrap() == before);
     drop(guard);
 
@@ -2435,8 +2449,20 @@ with sqlite3.connect(sys.argv[1]) as db:
     std::fs::write(path, original).unwrap();
     let pending = f.mcp(vec![("search_people", json!({"query":"vanguard"}))]);
     assert_eq!(pending[0], partial);
+    std::fs::write(f.lib().join(".index/pending.json"), "{broken").unwrap();
+    assert_eq!(f.cli_ok(&["people", "list", "vanguard"]), partial);
+    assert_eq!(
+        f.mcp(vec![("search_people", json!({"query":"vanguard"}))])[0],
+        partial
+    );
     f.cli_ok(&["library", "repair", "--only", "index", "--yes"]);
     assert_eq!(f.cli_ok(&["people", "list", "vanguard"]), cli_hit);
+
+    // A rebuild for a skipped meeting alone doesn't make profile results partial.
+    let ledger = f.lib().join(".index/pending.json");
+    std::fs::write(&ledger, r#"{"rebuild":true}"#).unwrap();
+    assert_eq!(f.cli_ok(&["people", "list", "vanguard"]), cli_hit);
+    std::fs::remove_file(ledger).unwrap();
 
     // Also verify the first MCP `list_people` read after v13 downgrade without a daemon
     // triggers the targeted backfill and returns CRM fields.
