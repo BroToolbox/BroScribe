@@ -444,6 +444,14 @@ fn import(
         && let Some(id) = completed[i].meeting_id.clone()
     {
         let m = env.lib.load_meeting(&id)?;
+        // Recovery can remove the original before we hash it below. A path
+        // match alone must not claim another recording's completed Move.
+        if let ImportAnalysis::Prepared(_, transcript) = &analysis {
+            let recording = m.recording.as_ref().ok_or_else(|| {
+                Error::InvalidInput("The recovered import has no recording to verify.".into())
+            })?;
+            transcript.verify_source(&recording.sha256, recording.bytes)?;
+        }
         // This file's own recovery: its outcome is this call's result.
         let r = completed.remove(i);
         if is_unfinished(env, &m)?
@@ -5214,6 +5222,52 @@ mod tests {
             assert_eq!(file_sha256(&source).unwrap(), original_hash);
             assert!(!dir.join(MOVE_JOURNAL).exists() && !journal.staged.exists());
         }
+    }
+
+    #[test]
+    fn prepared_save_checks_the_recording_before_claiming_a_recovered_move() {
+        let fx = Fixture::new();
+        let original = fx.wav("transcribed.wav", &[(Some(0), 6.0)]);
+        let moved = fx.wav("moved.wav", &[(Some(1), 6.0)]);
+        let source = absolute(&moved).unwrap();
+        let (sha, bytes) = file_sha256(&moved).unwrap();
+        let provider = broscribe_models::fakes::FakeModelProvider::default();
+        let prepared =
+            transcribe_file_ephemeral(&fx.config, &fx.chain, &provider, &original, &move_opts())
+                .unwrap();
+        assert_eq!(prepared.bytes, bytes);
+        assert_ne!(prepared.sha256, sha);
+
+        FORCE_COPY.set(true);
+        MOVE_FAIL_AT.set(Some(MoveStep::Committed));
+        let result = import_file(&fx.env(), &mut models(), &moved, &move_opts());
+        MOVE_FAIL_AT.set(None);
+        FORCE_COPY.set(false);
+        assert!(is_move_failpoint(&result.unwrap_err()));
+        assert!(moved.is_file());
+
+        let mut completed = Vec::new();
+        let result = save_transcript(
+            &fx.env(),
+            &provider,
+            &moved,
+            &move_opts(),
+            prepared,
+            &mut completed,
+        );
+        let err = result.unwrap_err();
+        assert_eq!(err.code(), "invalid_input");
+        assert!(err.to_string().contains("recording changed"), "{err}");
+        assert_eq!(completed.len(), 1);
+        assert_eq!(completed[0].outcome, MoveOutcome::Completed);
+        assert!(completed[0].publication.is_some());
+        assert_moved(
+            &fx,
+            completed[0].meeting_id.as_ref().unwrap(),
+            &source,
+            &sha,
+        );
+        assert!(original.is_file());
     }
 
     #[test]
