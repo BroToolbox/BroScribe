@@ -681,10 +681,13 @@ impl Index {
             check()?;
         }
         let index = Self::open_unmigrated(lib.root())?;
+        // A repair may clear pending.json after this read pins older rows.
+        // A backfill can also add skipped profiles as it clears the SQLite mark.
+        let repairing = !read_pending(lib.root())?.people.is_empty();
         index.read_snapshot(|| {
-            let pending = index.version < schema::PERSON_CRM_VERSION
+            let pending = repairing
+                || index.version < schema::PERSON_CRM_VERSION
                 || schema::has_mark(&index.conn, schema::PEOPLE_CRM_BACKFILL)?
-                // Skipped profiles outlive the schema marker in pending.json.
                 || !read_pending(lib.root())?.people.is_empty();
             Ok((index.list_people()?, pending))
         })
@@ -1536,7 +1539,7 @@ fn rel_dir(lib: &Library, dir: &Path) -> String {
 }
 
 /// IDs of `people/<id>/` folders holding a `person.md`, sorted.
-fn person_ids_on_disk(lib: &Library) -> Result<Vec<PersonId>> {
+pub fn person_ids_on_disk(lib: &Library) -> Result<Vec<PersonId>> {
     let dir = lib.people_dir();
     let entries = match fs::read_dir(&dir) {
         Ok(e) => e,

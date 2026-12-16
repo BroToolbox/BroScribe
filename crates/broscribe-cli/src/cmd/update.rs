@@ -1389,7 +1389,13 @@ fn hand_off(
     // The runner can still refuse a rollback. Keep the original confirmation
     // proof until it has actually taken the journal into recovery.
     let install = if matches!(action, HandoffAction::Rollback { .. }) {
-        InstallRecord::load(&data_dir)?
+        match InstallRecord::load(&data_dir) {
+            Ok(record) => record,
+            // A malformed record cannot confirm the update. A checked rollback
+            // can still create its own proof, just as when the record is absent.
+            Err(Error::Schema(_)) => None,
+            Err(error) => return Err(error),
+        }
     } else {
         None
     };

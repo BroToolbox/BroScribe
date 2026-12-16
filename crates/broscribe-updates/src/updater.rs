@@ -1237,21 +1237,18 @@ impl<'a> Updater<'a> {
                     continue;
                 }
                 let library = broscribe_core::Library::open_existing(root)?;
-                let (people, skipped) = library.list_people_with_skipped()?;
-                if !skipped.is_empty() {
-                    return Err(fail(
+                // Include every profile the index reads, even linked directories.
+                for id in broscribe_core::index::person_ids_on_disk(&library)? {
+                    let person = library.load_person(&id).map_err(|_| fail(
                         codes::DOWNGRADE,
                         "Some profiles could not be checked for compatibility. Repair them before restoring the previous version.",
-                    ));
-                }
-                if people
-                    .iter()
-                    .any(|p| p.company.is_some() || p.role.is_some())
-                {
-                    return Err(fail(
-                        codes::DOWNGRADE,
-                        "The previous version would erase saved company or role information when editing profiles. Keep this version to preserve it.",
-                    ));
+                    ))?;
+                    if person.company.is_some() || person.role.is_some() {
+                        return Err(fail(
+                            codes::DOWNGRADE,
+                            "The previous version would erase saved company or role information when editing profiles. Keep this version to preserve it.",
+                        ));
+                    }
                 }
             }
         }

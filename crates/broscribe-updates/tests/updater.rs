@@ -1503,6 +1503,13 @@ fn legacy_rollback_checks_profile_files_even_without_the_index() {
     person.role = Some("Researcher".into());
     library.write(|tx| tx.save_person(&person)).unwrap();
     std::fs::remove_dir_all(library.root().join(broscribe_core::paths::INDEX_DIR)).unwrap();
+    #[cfg(unix)]
+    {
+        let path = library.person_dir(&person.id);
+        let linked = folder.path().join("linked-profile");
+        std::fs::rename(&path, &linked).unwrap();
+        std::os::unix::fs::symlink(linked, path).unwrap();
+    }
     let error = updater.rollback(&expect(&staged), &*lease).unwrap_err();
     assert_eq!(error.code(), codes::DOWNGRADE);
     assert!(error.to_string().contains("company or role"));

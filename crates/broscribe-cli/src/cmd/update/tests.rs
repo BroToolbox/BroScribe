@@ -2566,6 +2566,30 @@ fn refused_legacy_rollback_preserves_confirmation_and_releases_recording_on_conf
 }
 
 #[test]
+fn detached_rollback_can_recover_an_unusable_confirmation_record() {
+    let mut world = World::after_exit();
+    let fence = world.handed_off_install();
+    let probe = FakeProcessProbe::new(RUNNER_PID);
+    assert!(matches!(
+        world.run_runner(&probe).0.outcome,
+        RunnerOutcome::Installed { .. }
+    ));
+    let record = state_dir(&world.data_dir()).join("install-record.json");
+    std::fs::write(record, b"{").unwrap();
+    let (status, value) = world.run(&["update", "rollback", "--yes"]);
+    assert_eq!(status, 0, "{value}");
+    assert!(matches!(
+        world.run_runner(&probe).0.outcome,
+        RunnerOutcome::RolledBack { .. }
+    ));
+    world.assert_held(fence);
+    let (status, value) = world.run(&["update", "recover"]);
+    assert_eq!(status, 0, "{value}");
+    assert_eq!(world.installed(), identity(10));
+    assert_eq!(world.agent().model().start_capture(), Ok(()));
+}
+
+#[test]
 fn rollback_restores_the_previous_build_on_the_same_admission() {
     let mut world = World::new();
     world.enable();
