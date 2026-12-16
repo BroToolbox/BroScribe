@@ -2276,9 +2276,6 @@ impl SettingsView {
     ) -> Self {
         let mut this = Self::new_inner(state, deps, false, window, cx);
         this.window_page = Some(page);
-        this.providers.update(cx, |p, cx| {
-            p.set_default_models_enabled(false, cx);
-        });
         this
     }
 

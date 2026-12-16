@@ -641,6 +641,7 @@ pub struct GeneratePanel {
     other_error: Option<String>,
     preselected_other: Option<String>,
     models: ModelFetch,
+    seen_model_revision: Option<(String, u64)>,
     phase: Phase,
     /// The followed job as last read (queue position, start, provider).
     pending: Option<PendingJob>,
@@ -737,6 +738,7 @@ impl GeneratePanel {
             other_error: None,
             preselected_other: None,
             models: ModelFetch::default(),
+            seen_model_revision: None,
             phase: Phase::Idle,
             pending: None,
             ticker: None,
@@ -993,6 +995,9 @@ impl GeneratePanel {
             && self.choice.is_some()
             && !self.refreshed_choice
             && self.pending_choice.is_none()
+            && !(self.models.loading
+                && self.models.previous.is_none()
+                && matches!(self.choice, Some(ModelChoice::Listed(_))))
     }
 
     /// Whether the meeting has a result for the target (Regenerate).
@@ -1078,6 +1083,7 @@ impl GeneratePanel {
                     .is_some_and(|id| this.row(id).is_none())
                 {
                     this.provider = None;
+                    this.seen_model_revision = None;
                     this.choice = None;
                     this.pending_choice = None;
                     this.models.invalidate();
@@ -1181,12 +1187,15 @@ impl GeneratePanel {
             return;
         };
         if self.provider.as_deref() != Some(id.as_str()) {
-            let config = self.state.read(cx).config();
+            let state = self.state.read(cx);
+            let config = state.config();
+            let revision = state.model_list_revision(&id);
             self.choice = default_option(config, &row).map(|_| ModelChoice::Default);
             self.pending_choice = preferred;
             self.other_error = None;
             self.preselected_other = None;
             self.refreshed_choice = false;
+            self.seen_model_revision = Some((id.clone(), revision));
             self.provider = Some(id);
             self.models.invalidate();
         } else if preferred.is_some() {
@@ -1194,6 +1203,31 @@ impl GeneratePanel {
         }
         self.apply_preferred_model(cx);
         self.fetch_models(Fetch::IfMissing, cx);
+        cx.notify();
+    }
+
+    fn reconcile_choice_with_list(&mut self, list: &ModelList, cx: &App) {
+        // A model the provider no longer lists is not kept.
+        if let Some(ModelChoice::Listed(id)) = &self.choice
+            && !list.models.iter().any(|m| &m.id == id)
+        {
+            self.choice = None;
+            self.refreshed_choice = true;
+        }
+        self.apply_preferred_model(cx);
+    }
+
+    fn handle_model_revision_change(
+        &mut self,
+        provider: &str,
+        revision: u64,
+        cx: &mut Context<Self>,
+    ) {
+        self.seen_model_revision = Some((provider.to_owned(), revision));
+        self.models.invalidate();
+        if self.selected_row().is_some() {
+            self.fetch_models(Fetch::IfMissing, cx);
+        }
         cx.notify();
     }
 
@@ -1261,11 +1295,16 @@ impl GeneratePanel {
                 state.model_list_revision(&provider),
             )
         };
+        self.seen_model_revision = Some((provider.clone(), start_revision));
         match mode {
             Fetch::IfMissing => {
-                if self.state.read(cx).model_list(&key).is_some()
-                    || (self.models.loading && self.models.key.as_ref() == Some(&key))
-                {
+                if let Some(list) = self.state.read(cx).model_list(&key).cloned() {
+                    self.models.previous = None;
+                    self.models.error = None;
+                    self.reconcile_choice_with_list(&list, cx);
+                    return;
+                }
+                if self.models.loading && self.models.key.as_ref() == Some(&key) {
                     return;
                 }
                 self.models.previous = None;
@@ -1298,9 +1337,14 @@ impl GeneratePanel {
                 if this.models.generation != generation {
                     return;
                 }
-                if this.state.read(cx).model_list_revision(&provider) != start_revision {
-                    this.models.loading = false;
-                    cx.notify();
+                let current_revision = this.state.read(cx).model_list_revision(&provider);
+                if current_revision != start_revision {
+                    if this.provider.as_deref() == Some(provider.as_str()) {
+                        this.handle_model_revision_change(&provider, current_revision, cx);
+                    } else {
+                        this.models.loading = false;
+                        cx.notify();
+                    }
                     return;
                 }
                 this.models.loading = false;
@@ -1310,16 +1354,9 @@ impl GeneratePanel {
                 {
                     Ok(list) => {
                         this.models.previous = None;
-                        // A model the provider no longer lists is not kept.
-                        if let Some(ModelChoice::Listed(id)) = &this.choice
-                            && !list.models.iter().any(|m| &m.id == id)
-                        {
-                            this.choice = None;
-                            this.refreshed_choice = true;
-                        }
                         this.state
-                            .update(cx, |s, _| s.cache_model_list(key.clone(), list));
-                        this.apply_preferred_model(cx);
+                            .update(cx, |s, _| s.cache_model_list(key.clone(), list.clone()));
+                        this.reconcile_choice_with_list(&list, cx);
                     }
                     Err(cause) => {
                         this.pending_choice = None;
@@ -1538,11 +1575,20 @@ impl GeneratePanel {
         let fingerprint = providers_fingerprint(self.state.read(cx).config());
         if fingerprint != self.seen_providers {
             self.seen_providers = fingerprint;
+            self.seen_model_revision = self
+                .provider
+                .as_ref()
+                .map(|p| (p.clone(), self.state.read(cx).model_list_revision(p)));
             self.models.invalidate();
             if self.providers.is_some() || self.providers_loading {
                 self.load_providers(cx);
             }
             // A refreshed catalog and model list will reconcile the selection.
+        } else if let Some(provider) = self.provider.clone() {
+            let current_rev = self.state.read(cx).model_list_revision(&provider);
+            if self.seen_model_revision.as_ref() != Some(&(provider.clone(), current_rev)) {
+                self.handle_model_revision_change(&provider, current_rev, cx);
+            }
         }
         let Some(job) = self.phase.job().cloned() else {
             // A CLI or automatic template run may start while its row is already shown.
@@ -2017,7 +2063,11 @@ impl GeneratePanel {
         } else if self.providers.is_none() {
             "Listing AI providers…".into()
         } else if let Some(row) = self.selected_row() {
-            if self.pending_choice.is_some() {
+            if self.pending_choice.is_some()
+                || (self.models.loading
+                    && self.models.previous.is_none()
+                    && matches!(self.choice, Some(ModelChoice::Listed(_))))
+            {
                 "Listing models…".into()
             } else if self.refreshed_choice {
                 "Choose a model again: the model list was refreshed.".into()
@@ -5185,6 +5235,90 @@ mod tests {
             assert_eq!(p.model_error(), None, "agent-a's failure is not remote's");
             assert!(!p.models_loading());
             assert_eq!(p.choice(), Some(&ModelChoice::Listed("beta-2".into())));
+        });
+    }
+
+    #[gpui::test]
+    fn key_invalidation_clears_stale_error_previous_and_refetches_and_reconciles_choice(
+        cx: &mut TestAppContext,
+    ) {
+        let f = open(cx);
+        f.panel.update(cx, |p, cx| {
+            p.choose_model(ModelChoice::Listed("alpha-1".into()), cx)
+        });
+
+        // Cache a model-list error (e.g. pre-key 401 failure) on `agent-a`.
+        std::fs::write(f.dir.path().join("models-fail"), "").unwrap();
+        f.panel.update(cx, |p, cx| p.refresh_models(cx));
+        cx.run_until_parked();
+        f.panel.read_with(cx, |p, cx| {
+            assert!(p.model_error().is_some());
+            assert!(p.model_list(cx).is_none());
+        });
+
+        // Key invalidation without changing provider config fingerprint clears the cached error,
+        // automatically refetches, and clears/flags the removed listed selection.
+        std::fs::remove_file(f.dir.path().join("models-fail")).unwrap();
+        std::fs::write(
+            f.dir.path().join("models.json"),
+            json!({"provider": "agent-a", "source": "cli", "configured_model": null,
+                   "models": [{"id": "old-only"}, {"id": "shared"}]})
+            .to_string(),
+        )
+        .unwrap();
+        f.app.update(cx, |s, cx| {
+            s.invalidate_model_lists_for_provider("agent-a", cx);
+        });
+        cx.run_until_parked();
+        f.panel.read_with(cx, |p, cx| {
+            assert_eq!(p.model_error(), None);
+            let list = p
+                .model_list(cx)
+                .expect("fresh list fetched after invalidation");
+            let ids: Vec<&str> = list.models.iter().map(|m| m.id.as_str()).collect();
+            assert_eq!(ids, ["old-only", "shared"]);
+            assert_eq!(p.choice(), None);
+            assert!(p.refreshed_choice);
+        });
+
+        // Select `old-only`, start a Revalidate fetch (which populates `models.previous`),
+        // then invalidate the key before the fetch answers -> drops `previous`, blocks stale
+        // `can_generate()`, refetches the new account's list, and reconciles `old-only` away.
+        f.panel.update(cx, |p, cx| {
+            p.choose_model(ModelChoice::Listed("old-only".into()), cx);
+            assert!(p.can_generate());
+            p.models_after_generation("agent-a", cx);
+            assert!(p.models_loading());
+            assert!(p.models.previous.is_some());
+        });
+        std::fs::write(
+            f.dir.path().join("models.json"),
+            json!({"provider": "agent-a", "source": "cli", "configured_model": null,
+                   "models": [{"id": "new-only"}, {"id": "shared"}]})
+            .to_string(),
+        )
+        .unwrap();
+        f.app.update(cx, |s, cx| {
+            s.invalidate_model_lists_for_provider("agent-a", cx);
+        });
+        f.panel.read_with(cx, |p, _| {
+            assert!(p.models.previous.is_none());
+            assert!(p.models_loading());
+            assert!(!p.can_generate());
+        });
+        cx.run_until_parked();
+        f.panel.read_with(cx, |p, cx| {
+            assert!(!p.models_loading());
+            let list = p.model_list(cx).expect("fresh account models");
+            let ids: Vec<&str> = list.models.iter().map(|m| m.id.as_str()).collect();
+            assert_eq!(ids, ["new-only", "shared"]);
+            assert_eq!(p.choice(), None);
+            assert!(p.refreshed_choice);
+            assert!(!p.can_generate());
+        });
+        f.panel.update(cx, |p, cx| {
+            p.choose_model(ModelChoice::Listed("shared".into()), cx);
+            assert!(p.can_generate());
         });
     }
 }

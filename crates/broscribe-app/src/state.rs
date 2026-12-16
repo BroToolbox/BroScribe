@@ -8,7 +8,7 @@
 //! request (generation counters); UI and platform updates stay on the main
 //! thread. Views observe the entity and repaint only when it notifies.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -554,6 +554,9 @@ pub struct AppState {
     browser: Option<Arc<dyn BrowserLauncher>>,
     /// Model lists fetched by `providers models`, for the app session.
     model_lists: ModelLists,
+    /// Providers currently undergoing a configuration, key, enable, disable,
+    /// preference or default-model write in any window.
+    provider_writes: BTreeSet<String>,
     generation_providers: Option<(String, ProviderLookup)>,
     pub(crate) last_generation: Option<GenerationSelection>,
     model_downloads: Entity<crate::views::setup::ModelDownloads>,
@@ -716,6 +719,7 @@ impl AppState {
             player_owner: 0,
             browser: None,
             model_lists: ModelLists::default(),
+            provider_writes: BTreeSet::new(),
             generation_providers: None,
             last_generation: None,
             model_downloads,
@@ -1774,6 +1778,29 @@ impl AppState {
         let rev = self.model_lists.invalidate_provider(provider);
         cx.notify();
         rev
+    }
+
+    pub fn try_begin_provider_write(&mut self, provider: &str, cx: &mut Context<Self>) -> bool {
+        if self.provider_writes.insert(provider.to_owned()) {
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn end_provider_write(&mut self, provider: &str, cx: &mut Context<Self>) {
+        if self.provider_writes.remove(provider) {
+            cx.notify();
+        }
+    }
+
+    pub fn is_provider_writing(&self, provider: &str) -> bool {
+        self.provider_writes.contains(provider)
+    }
+
+    pub fn writing_providers(&self) -> &BTreeSet<String> {
+        &self.provider_writes
     }
 
     /// Every person's voice samples for the active speaker-embedding model,
