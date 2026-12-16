@@ -1140,7 +1140,7 @@
   "settings.notifications.voices_waiting_title": "Há vozes esperando um nome",
   "settings.notifications.voices_waiting_note": "No máximo uma vez por dia.",
   "settings.notifications.summary_ready_title": "Um resumo ficou pronto",
-  "settings.notifications.summary_ready_note": "Mostrado quando a geração de um resumo termina.",
+  "settings.notifications.summary_ready_note": "Mostrado quando a geração de um resumo ou modelo termina.",
   "settings.notifications.actions_due_title": "Uma ação sua vence hoje",
   "settings.notifications.actions_due_note": "A partir das 9:00, só para ações atribuídas a você.",
   "settings.notifications.recording_heading": "Durante a gravação",

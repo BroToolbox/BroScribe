@@ -1296,7 +1296,7 @@
   "settings.notifications.voices_waiting_title": "Voices are waiting for a name",
   "settings.notifications.voices_waiting_note": "At most once a day.",
   "settings.notifications.summary_ready_title": "A summary is ready",
-  "settings.notifications.summary_ready_note": "Shown when a summary finishes generating.",
+  "settings.notifications.summary_ready_note": "Shown when a summary or template finishes generating.",
   "settings.notifications.actions_due_title": "One of your actions is due today",
   "settings.notifications.actions_due_note": "From 9:00 AM, only for actions assigned to you.",
   "settings.notifications.recording_heading": "While recording",

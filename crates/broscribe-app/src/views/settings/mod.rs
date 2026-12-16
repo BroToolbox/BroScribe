@@ -3495,6 +3495,7 @@ impl SettingsView {
         self.instructions_saving
             || self.instructions_dirty(cx)
             || self.templates.read(cx).has_unsaved_edits(cx)
+            || self.speaker_grouping_busy()
     }
 
     fn revert_instructions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3605,11 +3606,20 @@ impl SettingsView {
                                 .label("Don’t save")
                                 .ghost()
                                 .on_click(move |_, window, cx| {
-                                    let _ = discard.update(cx, |this, cx| {
-                                        this.revert_instructions(window, cx)
-                                    });
+                                    let can_exit = discard
+                                        .update(cx, |this, cx| {
+                                            this.revert_instructions(window, cx);
+                                            this.defer_exit_if_speaker_grouping_saving(
+                                                window,
+                                                cx,
+                                                on_resolved,
+                                            )
+                                        })
+                                        .unwrap_or(true);
                                     window.close_dialog(cx);
-                                    on_resolved(window, cx);
+                                    if can_exit {
+                                        on_resolved(window, cx);
+                                    }
                                 }),
                         )
                         .child(kit::confirm_actions(
@@ -3707,7 +3717,14 @@ impl SettingsView {
                 reload.await;
                 if let Some((handle, on_resolved)) = exit {
                     let _ = cx.update_window(handle, |_, window, cx| {
-                        on_resolved(window, cx);
+                        let can_exit = this
+                            .update(cx, |this, cx| {
+                                this.defer_exit_if_speaker_grouping_saving(window, cx, on_resolved)
+                            })
+                            .unwrap_or(true);
+                        if can_exit {
+                            on_resolved(window, cx);
+                        }
                     });
                 }
             }

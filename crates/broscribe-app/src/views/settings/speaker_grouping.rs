@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use crate::i18n::{self, Key, Locale};
@@ -32,7 +33,7 @@ pub(super) struct SpeakerGroupingEditor {
     draft_revision: u64,
     in_flight_model: Option<String>,
     in_flight_revision: Option<u64>,
-    pending_save: Option<(String, SpeakerGrouping, u64)>,
+    pending_saves: BTreeMap<String, (SpeakerGrouping, u64)>,
     last_dispatched: Option<SpeakerGrouping>,
 }
 
@@ -58,7 +59,7 @@ impl SpeakerGroupingEditor {
             draft_revision: 0,
             in_flight_model: None,
             in_flight_revision: None,
-            pending_save: None,
+            pending_saves: BTreeMap::new(),
             last_dispatched: None,
         }
     }
@@ -95,7 +96,6 @@ impl SpeakerGroupingEditor {
             self.debounce_generation += 1;
             self.debounce = None;
             self.draft_revision += 1;
-            self.pending_save = None;
             self.model = model;
             self.saved = saved;
             self.reset(window, cx);
@@ -105,10 +105,7 @@ impl SpeakerGroupingEditor {
             return;
         }
         let same_model_in_flight = self.same_model_in_flight();
-        let has_pending_for_model = self
-            .pending_save
-            .as_ref()
-            .is_some_and(|(pending_model, _, _)| pending_model == &self.model);
+        let has_pending_for_model = self.pending_saves.contains_key(&self.model);
         let has_local_draft = self.debounce.is_some()
             || has_pending_for_model
             || (same_model_in_flight
@@ -141,9 +138,8 @@ impl SpeakerGroupingEditor {
 
     pub(super) fn refresh_locale(&mut self, window: &mut Window, cx: &mut Context<SettingsView>) {
         if self.debounce.is_some()
-            || self.pending_save.is_some()
+            || self.pending_saves.contains_key(&self.model)
             || self.same_model_in_flight()
-            || self.last_dispatched.is_some()
         {
             return;
         }
@@ -151,7 +147,13 @@ impl SpeakerGroupingEditor {
             || (is_unedited_value(&self.suggest.read(cx).value(), self.saved.merge)
                 && is_unedited_value(&self.automatic.read(cx).value(), self.saved.auto_merge))
         {
-            self.reset(window, cx);
+            let locale = i18n::locale(cx);
+            self.suggest.update(cx, |input, cx| {
+                input.set_value(percent_in(locale, self.saved.merge), window, cx)
+            });
+            self.automatic.update(cx, |input, cx| {
+                input.set_value(percent_in(locale, self.saved.auto_merge), window, cx);
+            });
         }
     }
 
@@ -223,7 +225,7 @@ impl SettingsView {
     pub(super) fn speaker_grouping_busy(&self) -> bool {
         self.saving.contains(CONTROL)
             || self.speaker_grouping.debounce.is_some()
-            || self.speaker_grouping.pending_save.is_some()
+            || !self.speaker_grouping.pending_saves.is_empty()
     }
 
     pub(super) fn defer_exit_if_speaker_grouping_saving(
@@ -232,7 +234,7 @@ impl SettingsView {
         _cx: &mut Context<Self>,
         on_resolved: super::SettingsExit,
     ) -> bool {
-        if self.saving.contains(CONTROL) || self.speaker_grouping.pending_save.is_some() {
+        if self.saving.contains(CONTROL) || !self.speaker_grouping.pending_saves.is_empty() {
             self.exit_on_speaker_grouping_save = Some((window.window_handle(), on_resolved));
             return false;
         }
@@ -257,19 +259,24 @@ impl SettingsView {
         self.speaker_grouping.draft_revision += 1;
         cx.notify();
         if !self.speaker_grouping.custom_open {
+            if !self.speaker_grouping_busy() {
+                self.maybe_switch_library(cx);
+            }
             return;
         }
         let locale = i18n::locale(cx);
         let Ok(grouping) = self.speaker_grouping.custom(locale, cx) else {
+            if !self.speaker_grouping_busy() {
+                self.maybe_switch_library(cx);
+            }
             return;
         };
         let model = &self.speaker_grouping.model;
         let effective = self
             .speaker_grouping
-            .pending_save
-            .as_ref()
-            .filter(|(pending_model, _, _)| pending_model == model)
-            .map(|(_, saved, _)| *saved)
+            .pending_saves
+            .get(model)
+            .map(|(saved, _)| *saved)
             .or_else(|| {
                 self.speaker_grouping
                     .same_model_in_flight()
@@ -278,6 +285,9 @@ impl SettingsView {
             })
             .unwrap_or(self.speaker_grouping.saved);
         if grouping == effective {
+            if !self.speaker_grouping_busy() {
+                self.maybe_switch_library(cx);
+            }
             return;
         }
         let generation = self.speaker_grouping.debounce_generation;
@@ -322,9 +332,8 @@ impl SettingsView {
         if !self.speaker_grouping.same_model_in_flight()
             && !self
                 .speaker_grouping
-                .pending_save
-                .as_ref()
-                .is_some_and(|(m, _, _)| m == &self.speaker_grouping.model)
+                .pending_saves
+                .contains_key(&self.speaker_grouping.model)
             && self.speaker_grouping.saved == grouping
         {
             self.speaker_grouping.reset(window, cx);
@@ -350,13 +359,18 @@ impl SettingsView {
             if self.speaker_grouping.same_model_in_flight()
                 && self.speaker_grouping.last_dispatched == Some(grouping)
             {
-                self.speaker_grouping.pending_save = None;
+                self.speaker_grouping.pending_saves.remove(&model);
             } else {
-                self.speaker_grouping.pending_save = Some((model, grouping, revision));
+                self.speaker_grouping
+                    .pending_saves
+                    .insert(model, (grouping, revision));
             }
             return;
         }
         if grouping == self.speaker_grouping.saved {
+            if !self.speaker_grouping_busy() {
+                self.maybe_switch_library(cx);
+            }
             return;
         }
         self.dispatch_speaker_grouping_save(model, grouping, revision, cx);
@@ -370,7 +384,9 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) {
         if !self.begin_save(CONTROL, cx) {
-            self.speaker_grouping.pending_save = Some((model, grouping, revision));
+            self.speaker_grouping
+                .pending_saves
+                .insert(model, (grouping, revision));
             return;
         }
         let state_model = model.clone();
@@ -387,37 +403,61 @@ impl SettingsView {
         );
         cx.spawn(async move |this, cx| {
             let result = task.await;
-            let _ = this.update(cx, |this, cx| {
-                this.speaker_grouping.in_flight_model = None;
-                this.speaker_grouping.last_dispatched = None;
-                this.speaker_grouping.in_flight_revision = None;
-                let ok = result.is_ok();
-                this.finish_save_cause(CONTROL, result, cx);
-                if let Some((next_model, next_grouping, next_rev)) =
-                    this.speaker_grouping.pending_save.take()
-                {
-                    let current = this.state.read(cx).config().speaker_grouping(&next_model);
-                    if this.speaker_grouping.model == next_model && next_grouping != current {
-                        this.dispatch_speaker_grouping_save(
-                            next_model,
-                            next_grouping,
-                            next_rev,
-                            cx,
-                        );
-                        return;
+            let exit = this
+                .update(cx, |this, cx| {
+                    this.speaker_grouping.in_flight_model = None;
+                    this.speaker_grouping.last_dispatched = None;
+                    this.speaker_grouping.in_flight_revision = None;
+                    let ok = result.is_ok();
+                    this.finish_save_cause(CONTROL, result, cx);
+                    loop {
+                        let active_model = this.speaker_grouping.model.clone();
+                        let next = this
+                            .speaker_grouping
+                            .pending_saves
+                            .remove(&active_model)
+                            .map(|(next_grouping, next_rev)| {
+                                (active_model, next_grouping, next_rev)
+                            })
+                            .or_else(|| {
+                                this.speaker_grouping.pending_saves.pop_first().map(
+                                    |(m, (next_grouping, next_rev))| (m, next_grouping, next_rev),
+                                )
+                            });
+                        let Some((next_model, next_grouping, next_rev)) = next else {
+                            break;
+                        };
+                        let current = this.state.read(cx).config().speaker_grouping(&next_model);
+                        if next_grouping != current {
+                            this.dispatch_speaker_grouping_save(
+                                next_model,
+                                next_grouping,
+                                next_rev,
+                                cx,
+                            );
+                            return None;
+                        }
                     }
-                }
-                if !this.saving.contains(CONTROL)
-                    && this.speaker_grouping.pending_save.is_none()
-                    && let Some((handle, on_resolved)) = this.exit_on_speaker_grouping_save.take()
-                {
-                    if ok {
-                        let _ = cx.update_window(handle, |_, window, cx| on_resolved(window, cx));
-                    } else {
-                        super::clear_pending_transitions(cx);
+                    if !this.saving.contains(CONTROL)
+                        && this.speaker_grouping.pending_saves.is_empty()
+                    {
+                        this.maybe_switch_library(cx);
+                        if let Some((handle, on_resolved)) =
+                            this.exit_on_speaker_grouping_save.take()
+                        {
+                            if ok {
+                                return Some((handle, on_resolved));
+                            }
+                            super::clear_pending_transitions(cx);
+                        }
                     }
-                }
-            });
+                    None
+                })
+                .ok()
+                .flatten();
+            if let Some((handle, on_resolved)) = exit {
+                let _ = cx.update_window(handle, |_, window, cx| on_resolved(window, cx));
+            }
         })
         .detach();
     }
@@ -430,14 +470,21 @@ impl SettingsView {
             }
         } else {
             self.speaker_grouping.draft_revision += 1;
-            self.speaker_grouping.last_dispatched = None;
+            if !self.saving.contains(CONTROL) {
+                self.speaker_grouping.last_dispatched = None;
+            }
         }
-        self.speaker_grouping.pending_save = None;
+        self.speaker_grouping
+            .pending_saves
+            .remove(&self.speaker_grouping.model);
         let editor = &mut self.speaker_grouping;
         editor.reset(window, cx);
         editor.custom_focus.focus(window, cx);
         self.setting_notices.remove(CONTROL);
         self.localized_notices.remove(CONTROL);
+        if !self.speaker_grouping_busy() {
+            self.maybe_switch_library(cx);
+        }
         cx.notify();
     }
 
@@ -445,10 +492,9 @@ impl SettingsView {
         let locale = i18n::locale(cx);
         let editor = &self.speaker_grouping;
         let effective = editor
-            .pending_save
-            .as_ref()
-            .filter(|(pending_model, _, _)| pending_model == &editor.model)
-            .map(|(_, saved, _)| *saved)
+            .pending_saves
+            .get(&editor.model)
+            .map(|(saved, _)| *saved)
             .or_else(|| {
                 editor
                     .same_model_in_flight()
@@ -935,7 +981,20 @@ mod tests {
     ) {
         let (_dir, _model, _state, view, visual) =
             custom_open_in_speech_and_voices(cx, SpeakerGrouping::CONSERVATIVE);
+        // Neon Minor #1: live locale switch keeps unedited Custom editor open and updates decimal separator.
         visual.update(|window, cx| {
+            let suggest = view.read(cx).speaker_grouping.suggest.clone();
+            suggest.update(cx, |input, cx| input.set_value("54.01943", window, cx));
+            crate::i18n::apply_locale(crate::i18n::Locale::FrFr, cx);
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            assert!(view.read(cx).speaker_grouping.custom_open);
+            assert_eq!(
+                &*view.read(cx).speaker_grouping.suggest.read(cx).value(),
+                "54,01943"
+            );
+            crate::i18n::apply_locale(crate::i18n::Locale::EnUs, cx);
             view.update(cx, |v, _| v.speaker_grouping.custom_open = false);
             view.read(cx)
                 .page_scroll
@@ -1016,6 +1075,7 @@ mod tests {
         visual.update(|window, cx| {
             let ready = view.update(cx, |v, cx| {
                 assert!(v.needs_quit_guard(cx));
+                assert!(v.has_unsaved_edits(cx));
                 v.prepare_to_quit(window, cx, record_exit)
             });
             assert!(
@@ -1031,6 +1091,7 @@ mod tests {
                 Config::load(data_dir).unwrap().speaker_grouping(&model),
                 SpeakerGrouping::custom(Some(65.0), Some(80.0)).unwrap()
             );
+            assert!(!view.read(cx).has_unsaved_edits(cx));
             assert_eq!(EXIT_COUNT.load(std::sync::atomic::Ordering::SeqCst), 1);
 
             let suggest = view.read(cx).speaker_grouping.suggest.clone();
@@ -1040,22 +1101,54 @@ mod tests {
         super::super::tests::draw_twice(visual);
         visual.simulate_input("68");
         visual.run_until_parked();
+        // Astra B1: real production page-switch callback (complete_pending_page) must not panic on reentrant SettingsView update.
         visual.update(|window, cx| {
-            let ready = view.update(cx, |v, cx| v.should_close(window, cx, record_exit));
-            assert!(
-                !ready,
-                "should_close must flush debounce and defer close until save completes"
+            let switched = view.update(cx, |v, cx| {
+                assert!(v.has_unsaved_edits(cx));
+                v.request_page(SettingsPage::General, true, window, cx)
+            });
+            assert!(!switched);
+            assert_eq!(
+                view.read(cx).window_page,
+                Some(SettingsPage::SpeechAndVoices)
             );
         });
         visual.run_until_parked();
-        visual.update(|_, cx| {
+        visual.update(|window, cx| {
             let data_dir = &state.read(cx).paths().data_dir;
             assert_eq!(
                 Config::load(data_dir).unwrap().speaker_grouping(&model),
                 SpeakerGrouping::custom(Some(68.0), Some(80.0)).unwrap()
             );
-            assert_eq!(EXIT_COUNT.load(std::sync::atomic::Ordering::SeqCst), 2);
+            assert_eq!(view.read(cx).window_page, Some(SettingsPage::General));
+            assert!(!view.read(cx).has_unsaved_edits(cx));
+
+            view.update(cx, |v, cx| {
+                v.set_page(SettingsPage::SpeechAndVoices, window, cx);
+                v.speaker_grouping.custom_open = true;
+            });
+            let suggest = view.read(cx).speaker_grouping.suggest.clone();
+            suggest.focus_handle(cx).focus(window, cx);
+            suggest.update(cx, |input, cx| input.set_value("", window, cx));
         });
+        super::super::tests::draw_twice(visual);
+        visual.simulate_input("72");
+        visual.run_until_parked();
+        let data_dir = state.read_with(visual, |s, _| s.paths().data_dir.clone());
+        visual.update(|window, cx| {
+            let ready = view.update(cx, |v, cx| {
+                v.should_close(window, cx, crate::ui::windows::close_window_checked)
+            });
+            assert!(
+                !ready,
+                "should_close must flush debounce and defer close until save completes"
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            Config::load(&data_dir).unwrap().speaker_grouping(&model),
+            SpeakerGrouping::custom(Some(72.0), Some(80.0)).unwrap()
+        );
     }
 
     #[gpui::test]
@@ -1085,7 +1178,8 @@ mod tests {
             );
         });
 
-        // Astra M3: switching models while A is saving must still dispatch B's selected preset.
+        // Astra M3 & R3 M1: switching models while A has both an in-flight save and a queued edit must persist BOTH A's queued edit and B's selection.
+        let edited_70 = SpeakerGrouping::custom(Some(70.0), Some(80.0)).unwrap();
         let (_dir2, model_a, state2, view2, visual2) =
             custom_open_in_speech_and_voices(cx, SpeakerGrouping::STANDARD);
         let model_b = "synthetic-model-b".to_owned();
@@ -1095,6 +1189,7 @@ mod tests {
                 view.speaker_grouping.draft_revision = 1;
                 view.dispatch_speaker_grouping_save(model_a.clone(), edited_65, 1, cx);
                 assert!(view.saving.contains(CONTROL));
+                view.save_speaker_grouping(edited_70, cx);
             });
             let (switched_cfg, ()) = Config::update(&data_dir2, |cfg| {
                 cfg.profile.speaker_embedding = model_b.clone();
@@ -1112,7 +1207,7 @@ mod tests {
         visual2.run_until_parked();
         visual2.update(|_, cx| {
             let saved = Config::load(&state2.read(cx).paths().data_dir).unwrap();
-            assert_eq!(saved.speaker_grouping(&model_a), edited_65);
+            assert_eq!(saved.speaker_grouping(&model_a), edited_70);
             assert_eq!(
                 saved.speaker_grouping(&model_b),
                 SpeakerGrouping::CONSERVATIVE
