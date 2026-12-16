@@ -42,6 +42,7 @@ pub(super) struct SpeakerGroupingEditor {
     last_dispatched: Option<SpeakerGrouping>,
     drain_error: Option<String>,
     unresolved_failure: bool,
+    failed_revision: Option<u64>,
 }
 
 impl SpeakerGroupingEditor {
@@ -72,6 +73,7 @@ impl SpeakerGroupingEditor {
             last_dispatched: None,
             drain_error: None,
             unresolved_failure: false,
+            failed_revision: None,
         }
     }
 
@@ -82,9 +84,8 @@ impl SpeakerGroupingEditor {
     ) -> [Subscription; 2] {
         [&self.suggest, &self.automatic].map(|input| {
             cx.subscribe_in(input, window, |view, _, event, _, cx| match event {
-                InputEvent::PressEnter { .. } | InputEvent::Blur => {
-                    view.flush_custom_speaker_grouping(cx)
-                }
+                InputEvent::PressEnter { .. } => view.flush_custom_speaker_grouping(cx),
+                InputEvent::Blur => view.flush_custom_speaker_grouping_on_blur(cx),
                 InputEvent::Change => view.schedule_custom_speaker_grouping_save(cx),
                 _ => {}
             })
@@ -107,6 +108,7 @@ impl SpeakerGroupingEditor {
             self.debounce_generation += 1;
             self.debounce = None;
             self.draft_revision += 1;
+            self.failed_revision = None;
             self.model = model;
             self.saved = saved;
             self.reset(window, cx);
@@ -307,6 +309,7 @@ impl SettingsView {
 
     fn clear_speaker_grouping_failure_state(&mut self) {
         self.speaker_grouping.unresolved_failure = false;
+        self.speaker_grouping.failed_revision = None;
         if !self.saving.contains(CONTROL) {
             self.speaker_grouping.drain_error = None;
         }
@@ -404,6 +407,7 @@ impl SettingsView {
     fn schedule_custom_speaker_grouping_save(&mut self, cx: &mut Context<Self>) {
         self.cancel_speaker_grouping_debounce();
         self.speaker_grouping.draft_revision += 1;
+        self.speaker_grouping.failed_revision = None;
         cx.notify();
         if !self.speaker_grouping.custom_open {
             if !self.speaker_grouping_busy() && !self.speaker_grouping.unresolved_failure {
@@ -447,6 +451,13 @@ impl SettingsView {
                 }
             });
         }));
+    }
+
+    fn flush_custom_speaker_grouping_on_blur(&mut self, cx: &mut Context<Self>) {
+        if self.speaker_grouping.failed_revision == Some(self.speaker_grouping.draft_revision) {
+            return;
+        }
+        self.flush_custom_speaker_grouping(cx);
     }
 
     fn flush_custom_speaker_grouping(&mut self, cx: &mut Context<Self>) {
@@ -544,6 +555,9 @@ impl SettingsView {
             return;
         }
         let state_model = model.clone();
+        if model == self.speaker_grouping.model {
+            self.speaker_grouping.failed_revision = None;
+        }
         self.speaker_grouping.in_flight_model = Some(model.clone());
         self.speaker_grouping.last_dispatched = Some(grouping);
         self.speaker_grouping.in_flight_revision = Some(revision);
@@ -575,15 +589,21 @@ impl SettingsView {
         result: Result<(), String>,
         cx: &mut Context<Self>,
     ) -> Option<(gpui::AnyWindowHandle, super::SettingsExit)> {
+        let finished_same_model = self.speaker_grouping.same_model_in_flight();
+        let finished_revision = self.speaker_grouping.in_flight_revision;
         self.speaker_grouping.in_flight_model = None;
         self.speaker_grouping.last_dispatched = None;
         self.speaker_grouping.in_flight_revision = None;
         let err_cause = result.as_ref().err().cloned();
         self.finish_save_cause(CONTROL, result, cx);
-        if let Some(cause) = err_cause
-            && self.speaker_grouping.drain_error.is_none()
-        {
-            self.speaker_grouping.drain_error = Some(cause);
+        if let Some(cause) = err_cause {
+            if finished_same_model {
+                self.speaker_grouping.failed_revision =
+                    finished_revision.or(Some(self.speaker_grouping.draft_revision));
+            }
+            if self.speaker_grouping.drain_error.is_none() {
+                self.speaker_grouping.drain_error = Some(cause);
+            }
         }
         loop {
             let active_model = self.speaker_grouping.model.clone();
@@ -622,6 +642,7 @@ impl SettingsView {
                 return None;
             }
             self.speaker_grouping.unresolved_failure = false;
+            self.speaker_grouping.failed_revision = None;
             self.maybe_switch_library(cx);
             return self.exit_on_speaker_grouping_save.take();
         }
@@ -646,6 +667,7 @@ impl SettingsView {
         }
         self.speaker_grouping.drain_error = None;
         self.speaker_grouping.unresolved_failure = false;
+        self.speaker_grouping.failed_revision = None;
         self.speaker_grouping
             .pending_saves
             .remove(&self.speaker_grouping.model);
@@ -1918,6 +1940,7 @@ mod tests {
             );
             let suggest = &view.read(cx).speaker_grouping.suggest;
             assert_eq!(&*suggest.read(cx).value(), "5.");
+            assert_eq!(suggest.read(cx).cursor(), 2);
             assert!(suggest.focus_handle(cx).is_focused(window));
         });
         visual.simulate_input("5");
@@ -1954,6 +1977,7 @@ mod tests {
             );
             let suggest = &view2.read(cx).speaker_grouping.suggest;
             assert_eq!(&*suggest.read(cx).value(), "5,");
+            assert_eq!(suggest.read(cx).cursor(), 2);
             assert!(suggest.focus_handle(cx).is_focused(window));
         });
         visual2.simulate_input("5");
@@ -1984,6 +2008,7 @@ mod tests {
             );
             let automatic = &view2.read(cx).speaker_grouping.automatic;
             assert_eq!(&*automatic.read(cx).value(), "85,");
+            assert_eq!(automatic.read(cx).cursor(), 3);
             assert!(automatic.focus_handle(cx).is_focused(window));
         });
         visual2.simulate_input("5");
@@ -1998,6 +2023,148 @@ mod tests {
                 SpeakerGrouping::custom(Some(5.5), Some(85.5)).unwrap()
             );
             crate::i18n::apply_locale(crate::i18n::Locale::EnUs, cx);
+        });
+    }
+
+    #[gpui::test]
+    fn blur_does_not_resubmit_unchanged_failed_custom_draft_while_enter_and_edits_do(
+        cx: &mut TestAppContext,
+    ) {
+        // R8 Astra M1: focus transfer / Blur must not resubmit an unchanged failed Custom revision.
+        let saved_custom = SpeakerGrouping::custom(Some(50.0), Some(80.0)).unwrap();
+        let (dir, model, state, view, visual) = custom_open_in_speech_and_voices(cx, saved_custom);
+
+        visual.update(|window, cx| {
+            let suggest = view.read(cx).speaker_grouping.suggest.clone();
+            suggest.focus_handle(cx).focus(window, cx);
+            suggest.update(cx, |input, cx| input.set_value("", window, cx));
+        });
+        super::super::tests::draw_twice(visual);
+        visual.simulate_input("65");
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let suggest = view.read(cx).speaker_grouping.suggest.clone();
+            assert!(suggest.focus_handle(cx).is_focused(window));
+            view.update(cx, |v, cx| {
+                v.cancel_speaker_grouping_debounce();
+                let rev = v.speaker_grouping.draft_revision;
+                v.library_switch =
+                    super::super::LibrarySwitch::Waiting(dir.path().join("switch-on-blur"));
+                assert!(v.begin_save(CONTROL, cx));
+                v.speaker_grouping.in_flight_model = Some(model.clone());
+                v.speaker_grouping.in_flight_revision = Some(rev);
+                v.on_speaker_grouping_save_finished(Err("synthetic transient error".into()), cx);
+                assert!(v.speaker_grouping_has_unresolved_failure());
+                assert_eq!(v.speaker_grouping.failed_revision, Some(rev));
+            });
+
+            // Move focus away from the focused field (triggers InputEvent::Blur) before navigation.
+            let other = view.read(cx).pane_focus.clone();
+            other.focus(window, cx);
+        });
+        super::super::tests::draw_twice(visual);
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let v = view.read(cx);
+            assert!(
+                !v.speaker_grouping
+                    .suggest
+                    .focus_handle(cx)
+                    .is_focused(window)
+            );
+            assert!(!v.saving.contains(CONTROL));
+            assert_eq!(&*v.speaker_grouping.suggest.read(cx).value(), "65");
+            let data_dir = &state.read(cx).paths().data_dir;
+            assert_eq!(
+                Config::load(data_dir).unwrap().speaker_grouping(&model),
+                saved_custom
+            );
+
+            let switched = view.update(cx, |v, cx| {
+                v.request_page(SettingsPage::General, true, window, cx)
+            });
+            assert!(switched);
+            assert_eq!(view.read(cx).window_page, Some(SettingsPage::General));
+            assert!(!view.read(cx).speaker_grouping_has_unresolved_failure());
+            assert!(!matches!(
+                view.read(cx).library_switch,
+                super::super::LibrarySwitch::Waiting(_)
+            ));
+            let returned = view.update(cx, |v, cx| {
+                v.request_page(SettingsPage::SpeechAndVoices, true, window, cx)
+            });
+            assert!(returned);
+            assert_eq!(
+                &*view.read(cx).speaker_grouping.suggest.read(cx).value(),
+                "50"
+            );
+        });
+
+        // Explicit PressEnter retries an unchanged failed revision.
+        visual.update(|window, cx| {
+            let suggest = view.read(cx).speaker_grouping.suggest.clone();
+            suggest.focus_handle(cx).focus(window, cx);
+            suggest.update(cx, |input, cx| input.set_value("", window, cx));
+        });
+        super::super::tests::draw_twice(visual);
+        visual.simulate_input("65");
+        visual.run_until_parked();
+        visual.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.cancel_speaker_grouping_debounce();
+                let rev = v.speaker_grouping.draft_revision;
+                assert!(v.begin_save(CONTROL, cx));
+                v.speaker_grouping.in_flight_model = Some(model.clone());
+                v.speaker_grouping.in_flight_revision = Some(rev);
+                v.on_speaker_grouping_save_finished(Err("synthetic transient error".into()), cx);
+                assert_eq!(v.speaker_grouping.failed_revision, Some(rev));
+            });
+        });
+        visual.simulate_keystrokes("enter");
+        visual.run_until_parked();
+        let saved_65 = SpeakerGrouping::custom(Some(65.0), Some(80.0)).unwrap();
+        visual.update(|_, cx| {
+            let data_dir = &state.read(cx).paths().data_dir;
+            assert_eq!(
+                Config::load(data_dir).unwrap().speaker_grouping(&model),
+                saved_65
+            );
+            assert!(!view.read(cx).speaker_grouping_has_unresolved_failure());
+            assert!(view.read(cx).speaker_grouping.failed_revision.is_none());
+        });
+
+        // A subsequent edit after failure clears failed_revision and autosaves normally.
+        visual.update(|window, cx| {
+            let suggest = view.read(cx).speaker_grouping.suggest.clone();
+            suggest.focus_handle(cx).focus(window, cx);
+            suggest.update(cx, |input, cx| input.set_value("", window, cx));
+        });
+        super::super::tests::draw_twice(visual);
+        visual.simulate_input("70");
+        visual.run_until_parked();
+        visual.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.cancel_speaker_grouping_debounce();
+                let rev = v.speaker_grouping.draft_revision;
+                assert!(v.begin_save(CONTROL, cx));
+                v.speaker_grouping.in_flight_model = Some(model.clone());
+                v.speaker_grouping.in_flight_revision = Some(rev);
+                v.on_speaker_grouping_save_finished(Err("synthetic transient error".into()), cx);
+                assert_eq!(v.speaker_grouping.failed_revision, Some(rev));
+            });
+        });
+        visual.simulate_keystrokes("backspace");
+        visual.simulate_input("2");
+        visual.executor().advance_clock(AUTOSAVE_DEBOUNCE);
+        visual.run_until_parked();
+        visual.update(|_, cx| {
+            let data_dir = &state.read(cx).paths().data_dir;
+            assert_eq!(
+                Config::load(data_dir).unwrap().speaker_grouping(&model),
+                SpeakerGrouping::custom(Some(72.0), Some(80.0)).unwrap()
+            );
+            assert!(!view.read(cx).speaker_grouping_has_unresolved_failure());
+            assert!(view.read(cx).speaker_grouping.failed_revision.is_none());
         });
     }
 }
