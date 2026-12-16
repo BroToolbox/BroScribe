@@ -1006,6 +1006,29 @@ const LOCALIZED_SOURCES: &[LocalizedScope] = &[
         ],
     ),
     LocalizedScope::Items(
+        "views/settings/agents.rs",
+        &[
+            "AgentsView::open_tools_picker",
+            "AgentsView::load_tools_picker",
+            "AgentsView::ensure_tools_search",
+            "AgentsView::drain_tools_save",
+            "AgentsView::spawn_status_fetch",
+            "AgentsView::format_agent_cli_error",
+            "AgentsView::item_display_label",
+            "AgentsView::skill_status_line",
+            "AgentsView::skill_conflict_lines",
+            "AgentsView::skill_target_badge",
+            "AgentsView::canonical_reader_badge",
+            "AgentsView::render_skill_details",
+            "AgentsView::format_tools_summary",
+            "AgentsView::render_skill_section",
+            "AgentsView::render_mcp_section",
+            "AgentsView::render_choose_tools",
+            "AgentsView::render_main",
+            "AgentsView::render",
+        ],
+    ),
+    LocalizedScope::Items(
         "views/settings/update.rs",
         &["UpdateView::available_banner", "UpdateBanner::render"],
     ),
@@ -2329,6 +2352,7 @@ impl<'ast> Visit<'ast> for HardcodedUiVisitor<'_> {
                             | "PreferredLanguagesEditor::new"
                             | "Button::new"
                             | "Checkbox::new"
+                            | "SelectableText::new"
                             | "OptionItem::new"
                             | "MenuItemSpec::new"
                             | "Command::new"

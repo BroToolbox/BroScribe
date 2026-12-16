@@ -131,6 +131,7 @@ const SURFACES: &[Surface] = &[
     ("views/review/identity.rs", "confirm_merge", Confirm, 1, SharedConfirmation),
     ("views/review/mod.rs", "open_row_menu", Menu, 1, Component),
     ("views/review/short_reviews.rs", "confirm_short_dismissal", Confirm, 1, SharedConfirmation),
+    ("views/settings/agents.rs", "ensure_tools_search", Field, 1, In("MCP tools picker")),
     ("views/settings/maintenance.rs", "confirm_maintenance", Confirm, 1, SharedConfirmation),
     ("views/settings/mod.rs", "confirm_enrollment_delete", Confirm, 1, SharedConfirmation),
     ("views/settings/mod.rs", "confirm_library", Confirm, 1, SharedConfirmation),

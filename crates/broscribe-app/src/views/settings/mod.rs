@@ -2411,6 +2411,9 @@ impl SettingsView {
                 self.disk_use_generation.fetch_add(1, Ordering::Release);
                 self.disk_use = None;
             }
+            Some(SettingsPage::AiTools) => {
+                self.agents.update(cx, |view, cx| view.reset_subview(cx));
+            }
             _ => {}
         }
     }
@@ -11433,7 +11436,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
                 .as_str()
                 .expect("AI tools should focus its first control");
             assert_eq!(
-                json["nodes"][focus]["element_id"], "Name(\"agents-install\")",
+                json["nodes"][focus]["element_id"], "Name(\"agents-skill-switch\")",
                 "{tree:?}"
             );
             let install = gpui::base::test_support::snapshots(window)
@@ -11441,9 +11444,9 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
                 .find(|node| {
                     node.path()
                         .last()
-                        .is_some_and(|part| part.to_string() == "agents-install")
+                        .is_some_and(|part| part.to_string() == "agents-skill-switch")
                 })
-                .expect("agents-install laid out")
+                .expect("agents-skill-switch laid out")
                 .bounds();
             assert!(
                 pane.top() <= install.top() && install.bottom() <= pane.bottom(),
@@ -11454,8 +11457,96 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
             visual,
             "AI tools at Largest",
             "settings-page-content",
-            &["Install command and skill"],
+            &["Use the skill in this computer's agents"],
         );
+    }
+
+    #[gpui::test]
+    fn p4_8_ai_tools_choose_tools_escape_returns_to_ai_tools_before_leaving_settings(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::views::agents::tests::synthetic_agents_fake;
+        let dir = tempfile::tempdir().unwrap();
+        let handler = synthetic_agents_fake(dir.path());
+        let mut status: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join("status.json")).unwrap())
+                .unwrap();
+        status["mcp"]["enabled"] = true.into();
+        std::fs::write(dir.path().join("status.json"), status.to_string()).unwrap();
+
+        let state = cx.new(|cx| {
+            AppState::new(
+                crate::test_support::app_init_fake(
+                    resolve_paths(&FakePaths::new(dir.path())).unwrap(),
+                    Config::default(),
+                    Library::open(dir.path().join("lib")).unwrap(),
+                    handler,
+                ),
+                cx,
+            )
+        });
+        let deps = SetupDeps {
+            mic: Arc::new(FakeMicCapture::new(16_000)),
+            system: Arc::new(FakeSystemInfo::default()),
+        };
+        let (handle, main_window, settings) = cx.update(|cx| {
+            crate::ui::theme::init(cx);
+            crate::menu::install_app_menu(Some(&state), |_, _| {}, cx);
+            crate::ui::settings_window::show(&state, &deps, Some(SettingsPage::AiTools), cx)
+                .unwrap();
+            let handle = cx.windows()[0];
+            let (main_window, settings) = handle
+                .update(cx, |root, window, cx| {
+                    window.activate_window();
+                    let main_window = root
+                        .downcast::<gpui::component::Root>()
+                        .unwrap()
+                        .read(cx)
+                        .view()
+                        .clone()
+                        .downcast::<crate::ui::MainWindow>()
+                        .unwrap();
+                    let settings = main_window.read(cx).settings_entity().unwrap();
+                    (main_window, settings)
+                })
+                .unwrap();
+            (handle, main_window, settings)
+        });
+        cx.run_until_parked();
+
+        let mut visual = gpui::VisualTestContext::from_window(handle, cx);
+        kit::resize(&mut visual, 1000., 900.);
+        draw_twice(&mut visual);
+        let choose_center = visual
+            .debug_bounds("mcp-choose-tools")
+            .expect("mcp-choose-tools laid out")
+            .center();
+        visual.simulate_click(choose_center, Default::default());
+        visual.run_until_parked();
+
+        assert!(visual.update(|_, cx| settings.read(cx).agents.read(cx).is_choosing_tools()));
+        assert!(visual.update(|_, cx| main_window.read(cx).is_settings_open()));
+
+        // First Escape leaves Choose tools back to AI tools and restores focus on Choose tools.
+        visual.simulate_keystrokes("escape");
+        visual.run_until_parked();
+        assert!(visual.update(|_, cx| !settings.read(cx).agents.read(cx).is_choosing_tools()));
+        assert!(visual.update(|_, cx| main_window.read(cx).is_settings_open()));
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            let json: Value =
+                serde_json::from_str(&window.debug_a11y_tree_json().unwrap()).unwrap();
+            let focus = json["gpui_focus"].as_str().expect("focused element");
+            assert_eq!(
+                json["nodes"][focus]["element_id"], "Name(\"mcp-choose-tools\")",
+                "{tree:?}"
+            );
+        });
+
+        // Second Escape leaves Settings altogether.
+        visual.simulate_keystrokes("escape");
+        visual.run_until_parked();
+        assert!(visual.update(|_, cx| !main_window.read(cx).is_settings_open()));
     }
 
     #[gpui::test]

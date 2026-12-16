@@ -233,7 +233,7 @@ impl SetupAssistant {
             .into_any_element()
     }
 
-    fn render_agents(&mut self, _cx: &mut Context<Self>) -> AnyElement {
+    fn render_agents(&mut self, cx: &mut Context<Self>) -> AnyElement {
         div()
             .flex()
             .flex_col()
@@ -241,8 +241,7 @@ impl SetupAssistant {
             .child(text_line(
                 "setup-intro",
                 Role::Label,
-                "AI tools (Claude Code, Codex, Gemini CLI…) can search your meetings with \
-                 BroScribe: through its command-line skill, or through its MCP server.",
+                crate::i18n::t(crate::i18n::Key::SetupAgentsIntro, cx),
             ))
             .child(self.agents.clone())
             .into_any_element()

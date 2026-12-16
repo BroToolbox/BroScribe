@@ -758,6 +758,32 @@ pub fn integer_in(locale: Locale, value: usize) -> String {
     out
 }
 
+/// Format an estimated MCP token budget (`695 tokens`, `1.5k tokens`, `16k tokens`)
+/// according to `locale`.
+pub fn token_count_in(locale: Locale, tokens: usize) -> String {
+    if tokens >= 1000 {
+        let tenths_total = (tokens + 50) / 100;
+        let whole = tenths_total / 10;
+        let frac = tenths_total % 10;
+        let sep = match locale {
+            Locale::EnUs => '.',
+            Locale::PtBr | Locale::FrFr => ',',
+        };
+        let num = if frac == 0 {
+            integer_in(locale, whole)
+        } else {
+            format!("{}{sep}{frac}", integer_in(locale, whole))
+        };
+        i18n::fmt_in(locale, Key::SettingsAiToolsChooseTokensK, &[("n", &num)])
+    } else {
+        i18n::plural_in(
+            locale,
+            i18n::PluralKey::SettingsAiToolsChooseTokensSmall,
+            tokens as u64,
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1220,5 +1246,36 @@ mod localized_tests {
         assert_eq!(language_display_name("fr-CA"), "Français · French (fr-CA)");
         assert_eq!(language_display_name("yue-hant"), "yue-Hant");
         assert_eq!(language_display_name("yue-Hant"), "yue-Hant");
+    }
+
+    #[test]
+    fn token_count_formats_per_locale() {
+        assert_eq!(token_count_in(Locale::EnUs, 0), "0 tokens");
+        assert_eq!(token_count_in(Locale::PtBr, 0), "0 tokens");
+        assert_eq!(token_count_in(Locale::FrFr, 0), "0 jeton");
+
+        assert_eq!(token_count_in(Locale::EnUs, 1), "1 token");
+        assert_eq!(token_count_in(Locale::PtBr, 1), "1 token");
+        assert_eq!(token_count_in(Locale::FrFr, 1), "1 jeton");
+
+        assert_eq!(token_count_in(Locale::EnUs, 695), "695 tokens");
+        assert_eq!(token_count_in(Locale::PtBr, 695), "695 tokens");
+        assert_eq!(token_count_in(Locale::FrFr, 695), "695 jetons");
+
+        assert_eq!(token_count_in(Locale::EnUs, 1000), "1k tokens");
+        assert_eq!(token_count_in(Locale::PtBr, 1000), "1 mil tokens");
+        assert_eq!(token_count_in(Locale::FrFr, 1000), "1\u{00a0}k jetons");
+
+        assert_eq!(token_count_in(Locale::EnUs, 1540), "1.5k tokens");
+        assert_eq!(token_count_in(Locale::PtBr, 1540), "1,5 mil tokens");
+        assert_eq!(token_count_in(Locale::FrFr, 1540), "1,5\u{00a0}k jetons");
+
+        assert_eq!(token_count_in(Locale::EnUs, 2100), "2.1k tokens");
+        assert_eq!(token_count_in(Locale::PtBr, 2100), "2,1 mil tokens");
+        assert_eq!(token_count_in(Locale::FrFr, 2100), "2,1\u{00a0}k jetons");
+
+        assert_eq!(token_count_in(Locale::EnUs, 16000), "16k tokens");
+        assert_eq!(token_count_in(Locale::PtBr, 16000), "16 mil tokens");
+        assert_eq!(token_count_in(Locale::FrFr, 16000), "16\u{00a0}k jetons");
     }
 }

@@ -2643,7 +2643,17 @@ const OPERATIONS: &[(&str, &[&str])] = &[
     ),
     ("library", &["check", "repair"]),
     ("maintenance", &["status", "enable", "disable"]),
-    ("mcp", &["enable", "disable", "status"]),
+    (
+        "mcp",
+        &[
+            "enable",
+            "disable",
+            "status",
+            "tools",
+            "register",
+            "unregister",
+        ],
+    ),
     ("meetings", &[]),
     ("models", &["list", "pull", "use", "doctor"]),
     (
