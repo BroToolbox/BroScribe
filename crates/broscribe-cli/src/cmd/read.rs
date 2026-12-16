@@ -783,8 +783,7 @@ pub(super) fn transcript(ctx: &mut Ctx<'_>, a: TranscriptArgs) -> Result<()> {
 
 fn profile_text(value: Option<&str>) -> Option<String> {
     let text = NameStyle::Plain.apply(value?);
-    let text = text.trim();
-    (!text.is_empty()).then(|| text.to_owned())
+    (!text.is_empty()).then_some(text)
 }
 
 pub(super) fn people(ctx: &mut Ctx<'_>, query: Option<&str>) -> Result<()> {
@@ -815,7 +814,7 @@ pub(super) fn people(ctx: &mut Ctx<'_>, query: Option<&str>) -> Result<()> {
         if backfill_pending {
             writeln!(
                 out,
-                "Company and role indexing is pending. Results may be incomplete."
+                "The index needs updating. People results may be incomplete."
             )?;
         } else if people.is_empty() {
             writeln!(out, "No people yet.")?;

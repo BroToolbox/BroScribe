@@ -2302,12 +2302,22 @@ fn version_13_index_upgrades_to_14_and_backfills_without_full_rebuild_even_after
     let caio_md = lib.person_dir(&pid(CAIO)).join("person.md");
     let caio_bytes = std::fs::read(&caio_md).unwrap();
     std::fs::write(&caio_md, b"{ broken").unwrap();
+    let admitted = Index::repair_scope(&lib).unwrap();
     let partial = lib.write(Index::repair_pending).unwrap();
     assert!(partial.rebuilt.is_none());
     assert_eq!(partial.skipped.len(), 1);
     assert_eq!(pending(&lib).people, BTreeSet::from([pid(CAIO)]));
+    // The remaining profile was already covered by the admitted backfill.
+    assert!(admitted.check(&Index::repair_scope(&lib).unwrap()).unwrap());
 
     std::fs::write(&caio_md, caio_bytes).unwrap();
+    assert_eq!(
+        admitted
+            .check(&Index::repair_scope(&lib).unwrap())
+            .unwrap_err()
+            .code(),
+        crate::confirmation::CHANGED_CODE
+    );
     let second = lib.write(Index::repair_pending).unwrap();
     assert!(second.rebuilt.is_none());
     assert!(second.skipped.is_empty());

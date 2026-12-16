@@ -163,11 +163,20 @@ impl PendingRepair {
         };
     }
 
-    /// Also lists everything `other` lists.
-    fn extend(&mut self, other: &PendingRepair) {
-        self.rebuild |= other.rebuild;
-        self.meetings.extend(other.meetings.iter().cloned());
-        self.people.extend(other.people.iter().cloned());
+    /// Record all skipped inputs together before publishing the new SQLite rows.
+    fn record_skipped(&self, root: &Path) -> Result<()> {
+        if self.is_empty() {
+            return Ok(());
+        }
+        let before = read_pending(root)?;
+        let mut listed = before.clone();
+        listed.rebuild |= self.rebuild;
+        listed.meetings.extend(self.meetings.iter().cloned());
+        listed.people.extend(self.people.iter().cloned());
+        if listed != before {
+            write_pending(root, &listed)?;
+        }
+        Ok(())
     }
 }
 
@@ -256,6 +265,8 @@ pub struct IndexRepairScope {
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub skipped_meetings: BTreeSet<MeetingId>,
     files: BTreeMap<PathBuf, Option<String>>,
+    #[serde(skip)]
+    people_dir: PathBuf,
 }
 
 impl IndexRepairScope {
@@ -290,9 +301,18 @@ impl IndexRepairScope {
         {
             return Err(changed("The search index now needs an upgrade backfill."));
         }
+        // A backfill can leave a skipped profile pending. Require a previewed
+        // hash here and compare it with the current file below.
+        let covered = |id: &PersonId| {
+            if self.health.people.contains(id) {
+                return true;
+            }
+            let path = self.people_dir.join(id.as_str()).join(paths::PERSON_MD);
+            self.health.backfill.people_crm && matches!(self.files.get(&path), Some(Some(_)))
+        };
         if !self.health.rebuild
-            && !(current.health.people.is_subset(&self.health.people)
-                && current.health.meetings.is_subset(&self.health.meetings))
+            && (!current.health.meetings.is_subset(&self.health.meetings)
+                || !current.health.people.iter().all(covered))
         {
             return Err(changed(
                 "More meetings or people need index repair since the preview.",
@@ -595,14 +615,7 @@ impl Index {
         // current are committed: interrupted in between, the list still
         // names what was skipped (and an unreadable one still asks for a
         // rebuild).
-        if !unindexed.is_empty() {
-            let before = read_pending(lib.root())?;
-            let mut listed = before.clone();
-            listed.extend(&unindexed);
-            if listed != before {
-                write_pending(lib.root(), &listed)?;
-            }
-        }
+        unindexed.record_skipped(lib.root())?;
         schema::clear_rebuild_required(&t)?;
         if review_upgrade && !report.skipped.is_empty() {
             schema::mark_review_rebuild_required(&t).map_err(db)?;
@@ -685,9 +698,14 @@ impl Index {
         // Repair can then clear the file while this reader still sees older rows.
         // Check both in order before the snapshot and again inside it.
         let incomplete = || -> Result<bool> {
-            Ok(index.version < schema::PERSON_CRM_VERSION
+            if index.version < schema::PERSON_CRM_VERSION
                 || schema::has_mark(&index.conn, schema::PEOPLE_CRM_BACKFILL)?
-                || !read_pending(lib.root())?.people.is_empty())
+            {
+                return Ok(true);
+            }
+            // A rebuild covers subsequent writes without recording each ID.
+            let pending = read_pending(lib.root())?;
+            Ok(pending.rebuild || !pending.people.is_empty())
         };
         let before = incomplete()?;
         index.read_snapshot(|| {
@@ -825,6 +843,7 @@ impl Index {
             health,
             skipped_meetings,
             files,
+            people_dir: lib.people_dir(),
         })
     }
 
@@ -1339,7 +1358,7 @@ fn backfill_people_crm_rows(
     report: &mut RepairReport,
 ) -> Result<()> {
     let mut to_write = Vec::new();
-    let mut still_pending = BTreeSet::new();
+    let mut unindexed = PendingRepair::default();
     for id in person_ids_on_disk(lib)? {
         if handled_people.contains(&id) {
             continue;
@@ -1351,7 +1370,7 @@ fn backfill_people_crm_rows(
                     path: lib.person_dir(&id).join(paths::PERSON_MD),
                     error: e.to_string(),
                 });
-                still_pending.insert(IndexItem::Person(id));
+                unindexed.people.insert(id);
             }
         }
     }
@@ -1364,10 +1383,8 @@ fn backfill_people_crm_rows(
     if !to_write.is_empty() {
         schema::bump_revision(&t)?;
     }
-    // Persist unreadable people before SQLite commits away `people_crm_backfill`.
-    for item in still_pending {
-        mark_pending(lib.root(), &item)?;
-    }
+    // Readers need the skipped IDs before SQLite clears the backfill mark.
+    unindexed.record_skipped(lib.root())?;
     t.commit().map_err(db)?;
     Ok(())
 }
