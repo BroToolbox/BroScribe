@@ -1089,3 +1089,111 @@ fn person_merge_treats_blank_crm_values_as_empty() {
     assert_eq!(kept.company.as_deref(), Some("Inherited Co"));
     assert_eq!(kept.role.as_deref(), Some("Lead"));
 }
+
+#[test]
+fn manual_action_owner_follows_merge_undo_and_forget_chain() {
+    use crate::index::ActionQuery;
+    use crate::manual_actions::{self, Create};
+    let (_tmp, lib) = setup(
+        vec![
+            (Person::new(pid(ANA), "Ana Example"), vec![]),
+            (Person::new(pid(BIA), "Bia Example"), vec![]),
+            (Person::new(pid(CAI), "Cai Example"), vec![]),
+        ],
+        vec![],
+    );
+    let action = with_index(&lib, |tx, index| {
+        manual_actions::create(
+            tx,
+            index,
+            Create {
+                text: "Check the plans".into(),
+                owner: Some(pid(ANA)),
+                ..Default::default()
+            },
+        )
+    })
+    .unwrap();
+    let merge = |source: &str, keep: &str| {
+        let pair = PersonPair::new(pid(source), pid(keep));
+        let preview = preview_person_merge(&lib, &pair, MODEL).unwrap();
+        let request = MergePeople {
+            source: pid(source),
+            keep: pid(keep),
+            revision: preview.revision,
+        };
+        with_index(&lib, |tx, index| {
+            record_review_edit(tx, index, MODEL, |tx, index| {
+                merge_people(tx, index, &request, MODEL, None)
+            })
+        })
+        .unwrap()
+        .1
+        .unwrap()
+    };
+    let check = |owner: Option<&str>| {
+        let expected = owner.map(pid);
+        let current = manual_actions::get(&lib, &action.id).unwrap();
+        assert_eq!(current.owner_person_id, expected);
+        let index = Index::open_unmigrated(lib.root()).unwrap();
+        let rows = index
+            .list_actions(&ActionQuery {
+                owner: expected.clone(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].owner_person_id, expected);
+        assert_eq!(
+            rows[0].revision.as_deref(),
+            Some(current.revision().as_str())
+        );
+    };
+    // A damaged unrelated owner must not strand a merge or its Undo.
+    let path = lib.person_dir(&pid(ANA)).join(crate::paths::PERSON_MD);
+    let bytes = std::fs::read(&path).unwrap();
+    std::fs::write(&path, "broken").unwrap();
+    let mut unrelated = merge(BIA, CAI);
+    assert!(pending_person_merge(&lib).unwrap().is_none());
+    check(Some(ANA));
+    unrelated.replay(&lib, false).unwrap();
+    assert!(lib.load_person(&pid(BIA)).is_ok());
+    check(Some(ANA));
+    std::fs::write(&path, bytes).unwrap();
+
+    let mut edit = merge(ANA, BIA);
+    check(Some(BIA));
+    edit.replay(&lib, false).unwrap();
+    check(Some(ANA));
+    edit.replay(&lib, true).unwrap();
+    merge(BIA, CAI);
+    check(Some(CAI));
+    #[cfg(unix)]
+    {
+        // A lookup error for a redirected profile must not hide an assignment
+        // from Forget. A symlink loop fails even when tests run as root.
+        let source = lib.person_dir(&pid(ANA));
+        fs::create_dir_all(&source).unwrap();
+        let profile = source.join(crate::paths::PERSON_MD);
+        std::os::unix::fs::symlink(crate::paths::PERSON_MD, &profile).unwrap();
+        assert!(manual_actions::get(&lib, &action.id).is_err());
+        assert!(preview_forget(&lib, CAI, true, |_, _| {}).is_err());
+        fs::remove_file(profile).unwrap();
+    }
+    with_index(&lib, |tx, index| forget_voice(tx, index, CAI)).unwrap();
+    with_index(&lib, |tx, index| forget_person(tx, index, ANA)).unwrap();
+    check(Some(CAI));
+    assert_eq!(
+        manual_actions::load(&lib).unwrap()[0].owner_person_id,
+        Some(pid(ANA))
+    );
+    assert_eq!(
+        preview_forget(&lib, CAI, true, |_, _| {})
+            .unwrap()
+            .manual_actions,
+        1
+    );
+    with_index(&lib, |tx, index| forget_person(tx, index, CAI)).unwrap();
+    check(None);
+    assert_eq!(manual_actions::load(&lib).unwrap()[0].owner_person_id, None);
+}

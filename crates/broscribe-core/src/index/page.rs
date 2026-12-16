@@ -49,8 +49,8 @@ pub const CURSOR_MISMATCH: &str = "cursor_mismatch";
 /// Error code: the cursor is not one this index issued.
 pub const INVALID_CURSOR: &str = "invalid_cursor";
 
-/// Version of the encoded cursor record (3: precise meeting dates).
-const CURSOR_FORMAT: u8 = 3;
+/// Version 4 adds the final action ID and permits actions without a meeting.
+const CURSOR_FORMAT: u8 = 4;
 /// Hex digits of an index or vector-cache instance.
 const INSTANCE_HEX: usize = 32;
 /// Hex digits of a query fingerprint.
@@ -245,8 +245,10 @@ pub(super) enum PageKey {
     Action {
         #[serde(default, rename = "started_key")]
         started: String,
-        meeting: MeetingId,
+        meeting: Option<MeetingId>,
         ord: i64,
+        #[serde(default)]
+        action: String,
     },
 }
 
@@ -286,7 +288,12 @@ impl PageKey {
                 window,
                 ..
             } => finite(score) && *best >= 1 && is_hex(window, WINDOW_HEX),
-            PageKey::Action { started, ord, .. } => date(started) && *ord >= 0,
+            PageKey::Action {
+                started,
+                ord,
+                action,
+                ..
+            } => date(started) && *ord >= 0 && !action.is_empty(),
         }
     }
 }
@@ -327,7 +334,7 @@ impl CursorState {
             .map_err(|_| invalid("it is not URL-safe base64"))?;
         let state: Self =
             serde_json::from_slice(&bytes).map_err(|_| invalid("it is not a page cursor"))?;
-        if state.v == 2 {
+        if matches!(state.v, 2 | 3) {
             return Err(stale());
         }
         let identity_ok =

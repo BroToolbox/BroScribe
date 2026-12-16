@@ -274,8 +274,23 @@ pub(super) fn retry(
     let mut left_in_place = Vec::new();
     let outcome = match &target {
         Target::Meeting(id) => {
-            if entry.preview_only || entry.is_meeting_preview() {
-                let report = lifecycle::recheck_delete_preview(&lib, probe, &opts, id, check)?;
+            let retry = if entry.preview_only || entry.is_meeting_preview() {
+                None
+            } else {
+                match lifecycle::delete_meeting_checked(&lib, probe, &opts, id, check) {
+                    // Activity needs a fresh choice if linked items changed before removal.
+                    Err(error)
+                        if entry.untouched
+                            && error.code() == broscribe_core::confirmation::CHANGED_CODE =>
+                    {
+                        None
+                    }
+                    result => Some(result?),
+                }
+            };
+            let Some(report) = retry else {
+                let mut report = lifecycle::recheck_delete_preview(&lib, probe, &opts, id, check)?;
+                report.apply_action_preference(config.actions.on_meeting_delete)?;
                 let mut value = to_value(&report)?;
                 super::lifecycle::add_left_in_place(&mut value, &report.left_in_place)?;
                 if let Some(pending) = &report.pending {
@@ -285,19 +300,16 @@ pub(super) fn retry(
                     json!({"target": target.key(), "state": "confirm_meeting", "meeting_preview": value}),
                     |out| {
                         if let Some(token) = &report.preview_confirmation {
-                            let confirm = super::format_bound_removal_command(
-                                &cli,
-                                &library_fp,
-                                &["delete", id.as_str(), "--yes", "--expect-preview", token],
-                            );
+                            let confirm = super::lifecycle::confirmation_command(
+                                out, &cli, &library_fp, &report, token,
+                            )?;
                             writeln!(out, "Review with {cli} delete {id} --dry-run. Confirm the plan with {confirm}.")
                         } else {
                             writeln!(out, "{target}: {}", value["pending_summary"].as_str().unwrap_or("Still pending."))
                         }
                     },
                 );
-            }
-            let report = lifecycle::delete_meeting_checked(&lib, probe, &opts, id, check)?;
+            };
             match report.state {
                 DeleteState::Deleted => RetryOutcome::DeletedWithItems(report.left_in_place),
                 _ => {

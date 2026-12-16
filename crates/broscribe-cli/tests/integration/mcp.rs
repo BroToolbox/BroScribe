@@ -747,6 +747,8 @@ fn maintenance_mcp_retains_admission_and_rejects_migrating_reads_without_bootstr
                     ("get_person", json!({"person":"synthetic"})),
                     ("speaker_duplicates", json!({"meeting_id":id})),
                     ("list_action_items", json!({})),
+                    ("add_action_item", json!({"text":"Book the room"})),
+                    ("delete_action_item", json!({"action_id":"ma-0123456789ab"})),
                     ("list_decisions", json!({})),
                     ("search_templates", json!({"query":"budget"})),
                     ("get_live_preview", json!({})),

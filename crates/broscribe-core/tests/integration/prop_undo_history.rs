@@ -24,7 +24,7 @@ use broscribe_core::{
     },
     schema::{
         Action, ActionStatus, Assignment, Centroid, Decision, Enrichment, GroupOrigin, Meeting,
-        Person, ProcessingStatus, Segment, Source, Speaker, StatusSource, Suggestion, Voiceprints,
+        Person, ProcessingStatus, Segment, Source, Speaker, StatusSource, Suggestion,
     },
 };
 use chrono::{DateTime, FixedOffset, TimeDelta};
@@ -183,7 +183,7 @@ struct TrackedState {
     not_same: Vec<[SpeakerId; 2]>,
     participants: Vec<broscribe_core::schema::Participant>,
     utterance_people: Vec<broscribe_core::schema::UtterancePerson>,
-    people_voiceprints: BTreeMap<PersonId, Voiceprints>,
+    people_voiceprints: BTreeMap<PersonId, serde_json::Value>,
     people_details: BTreeMap<PersonId, (Person, String)>,
     exclusions: BTreeSet<PersonPair>,
 }
@@ -201,7 +201,15 @@ fn capture_tracked(lib: &Library, meeting_id: &MeetingId, people: &[PersonId]) -
     let mut people_voiceprints = BTreeMap::new();
     let mut people_details = BTreeMap::new();
     for pid in people {
-        people_voiceprints.insert(pid.clone(), lib.load_voiceprints(pid).unwrap());
+        let mut prints = serde_json::to_value(lib.load_voiceprints(pid).unwrap()).unwrap();
+        // Replay gives each removal a fresh stamp to invalidate older queued jobs.
+        // Keep the decision, speech scope and embeddings in the comparison.
+        if let Some(removals) = prints.get_mut("removed_confirmations") {
+            for removal in removals.as_object_mut().unwrap().values_mut() {
+                removal.as_object_mut().unwrap().remove("stamp");
+            }
+        }
+        people_voiceprints.insert(pid.clone(), prints);
         if let Ok((mut p, notes)) = lib.load_person_with_notes(pid) {
             p.hue = Some(p.hue());
             people_details.insert(pid.clone(), (p, notes));

@@ -1,7 +1,7 @@
 //! `broscribe mcp`: the MCP server on stdio (design §11, rmcp 3.9.0).
 //!
 //! The read tools are `search_meetings`, `search_utterances`, `get_meeting`, `generation_status`, `get_transcript`, `list_people`, `get_person`, `list_action_items`, `list_decisions`, `list_speaker_reviews`, `preview_short_speaker_reviews`, `people_review`, `speaker_voice_matches`, `recheck_identifications`, `speaker_duplicates`, `list_templates`, `get_template_result`, `search_templates`, `export_meeting`, `get_live_preview`, `get_diagnostics`, `get_recording_status`, `get_daemon_status`, `list_recording_prompts`, `get_queue_status`, `list_activity`, `get_identity_status`, `list_live_speaker_reviews`, `get_speaker_samples`, `list_person_samples`, `get_library_filters`, `get_library_disk_usage`, `check_library`, `get_meeting_timeline`, `list_meeting_review_notes`, `show_meeting_record`, `find_transcript`, `get_about`, `get_version`, `get_maintenance_status`, `get_app_permissions`, `get_detection_status`, `dump_reader_structure`, `list_audio_devices`, `get_microphone_pin`, `get_audio_check_status`, `list_models`, `check_models`, `get_setup_model_check`, `get_voice_enrollment_status`, `get_setup_status`, `get_voice_passage`, `get_setup_diagnostics`, `list_providers`, `list_provider_models`, `get_summary_instructions`, `get_template_definition`, `get_calendar_status`, `list_upcoming_calendar_events`, `list_calendar_accounts`, `list_calendars`, `get_calendar_login_attempt`, `search_directory`, `get_agent_tools_status`, `get_mcp_status`, `get_app_setting`, `get_app_language`, `get_text_size`, `get_theme`, `get_speaker_grouping`, `get_speaker_naming`, `get_library_folder`, `get_default_language`, `get_preferred_languages`, `get_word_list`, `get_window_settings`, `get_import_handling`, `get_consent_reminder`, `get_automatic_summaries`, `get_notification_settings`, `get_calendar_settings`, `preview_import`, `preview_index_repair`, `search_people`, `list_library_meetings`, `poll_daemon_events`, `preview_identity_reresolution`.
-//! The write tools are `edit_person`, `keep_identification`, `keep_sample_outlier`, `reopen_identification`, `remove_voice_sample`, `add_person`, `check_review_note`, `edit_action`, `cancel_generation`, `restore_generation`, `forget_person`, `forget_voice`, `reject_speaker`, `unconfirm_speaker`, `dismiss_speaker_review`, `restore_speaker_review`, `name_speaker`, `undo_live_speaker_name`, `tag_meeting`, `set_meeting_title`, `update_action_status`, `start_recording`, `pause_recording`, `resume_recording`, `stop_recording`, `process_recording_now`, `bookmark_recording`, `note_recording`, `set_recording_language`, `tag_recording`, `set_recording_participant`, `set_recording_title`, `set_recording_auto_stop`, `retry_recording`, `answer_recording_prompt`, `attribute_live_turn`, `dismiss_live_speaker_review`, `attribute_transcript_lines`, `edit_transcript_text`, `split_transcript_line`, `merge_transcript_lines`, `queue_reprocess_meeting`, `import_recording`, `repair_library_index`, `check_recording_file`, `prepare_meeting_audio`, `export_meeting_clip`, `export_person_clip`, `undo_person_edit`, `start_daemon`, `install_daemon`, `show_app`, `request_app_permission`, `set_app_setting`, `set_app_language`, `set_text_size`, `set_theme`, `set_speaker_grouping`, `set_speaker_naming`, `set_default_language`, `set_preferred_languages`, `add_words`, `replace_words`, `remove_word`, `set_import_handling`, `enable_consent_reminder`, `set_automatic_summaries`, `set_notification_settings`, `set_calendar_invitee_suggestions`, `set_microphone_pin`, `pull_model`, `use_model`, `configure_model_profile`, `import_contacts`, `set_self_person`, `enroll_voice`, `check_microphone`, `try_setup_transcription`, `set_setup_deferred`, `setup_recording_access`, `run_audio_check`, `complete_setup_step`, `create_template`, `edit_template`, `set_template_automatic`, `set_summary_instructions`, `clear_summary_instructions`, `set_default_summary_template`, `configure_provider`, `set_provider_model`, `disable_provider`, `test_provider`, `prefer_provider`, `cache_person_photo`, `configure_google_calendar`, `select_system_calendars`, `select_calendars`, `remove_selected_calendar`, `sync_calendars`, `sync_calendar_account`, `cancel_calendar_login`, `apply_directory_email`, `connect_system_calendar`, `answer_agent_notice`, `stop_daemon`, `export_meeting_file`, `edit_meeting_session`, `dismiss_failed_job`.
+//! The write tools are `edit_person`, `keep_identification`, `keep_sample_outlier`, `reopen_identification`, `remove_voice_sample`, `add_person`, `check_review_note`, `add_action_item`, `edit_action`, `delete_action_item`, `cancel_generation`, `restore_generation`, `forget_person`, `forget_voice`, `reject_speaker`, `unconfirm_speaker`, `dismiss_speaker_review`, `restore_speaker_review`, `name_speaker`, `undo_live_speaker_name`, `tag_meeting`, `set_meeting_title`, `update_action_status`, `start_recording`, `pause_recording`, `resume_recording`, `stop_recording`, `process_recording_now`, `bookmark_recording`, `note_recording`, `set_recording_language`, `tag_recording`, `set_recording_participant`, `set_recording_title`, `set_recording_auto_stop`, `retry_recording`, `answer_recording_prompt`, `attribute_live_turn`, `dismiss_live_speaker_review`, `attribute_transcript_lines`, `edit_transcript_text`, `split_transcript_line`, `merge_transcript_lines`, `queue_reprocess_meeting`, `import_recording`, `repair_library_index`, `check_recording_file`, `prepare_meeting_audio`, `export_meeting_clip`, `export_person_clip`, `undo_person_edit`, `start_daemon`, `install_daemon`, `show_app`, `request_app_permission`, `set_app_setting`, `set_app_language`, `set_text_size`, `set_theme`, `set_speaker_grouping`, `set_speaker_naming`, `set_default_language`, `set_preferred_languages`, `add_words`, `replace_words`, `remove_word`, `set_import_handling`, `enable_consent_reminder`, `set_automatic_summaries`, `set_notification_settings`, `set_calendar_invitee_suggestions`, `set_microphone_pin`, `pull_model`, `use_model`, `configure_model_profile`, `import_contacts`, `set_self_person`, `enroll_voice`, `check_microphone`, `try_setup_transcription`, `set_setup_deferred`, `setup_recording_access`, `run_audio_check`, `complete_setup_step`, `create_template`, `edit_template`, `set_template_automatic`, `set_summary_instructions`, `clear_summary_instructions`, `set_default_summary_template`, `configure_provider`, `set_provider_model`, `disable_provider`, `test_provider`, `prefer_provider`, `cache_person_photo`, `configure_google_calendar`, `select_system_calendars`, `select_calendars`, `remove_selected_calendar`, `sync_calendars`, `sync_calendar_account`, `cancel_calendar_login`, `apply_directory_email`, `connect_system_calendar`, `answer_agent_notice`, `stop_daemon`, `export_meeting_file`, `edit_meeting_session`, `dismiss_failed_job`.
 //!
 //! The resource template `meeting://<id>/transcript.md` returns the rendered
 //! `meeting.md`. See design §11 for the scope of these tools.
@@ -55,6 +55,7 @@ use broscribe_core::index::{
     CURSOR_MISMATCH, CursorRequest, Index, MAX_PAGE_SIZE, MeetingHit, PageCursor, QueryVector,
     SearchHit, SearchMode, SearchQuery,
 };
+use broscribe_core::manual_actions::{self, ActionKey};
 use broscribe_core::ops::{self, ConfirmationSample};
 use broscribe_core::publication::RetentionTarget;
 use broscribe_core::render::{self, PeopleLookup};
@@ -88,7 +89,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::Deps;
 use crate::cmd::diagnostics::{self, DiagnosticsReport};
-use crate::cmd::{meeting_id, speaker_id};
+use crate::cmd::{actions, meeting_id, speaker_id};
 use crate::query::{self, ActionFilters, DecisionFilters};
 
 pub(crate) mod catalog;
@@ -533,13 +534,10 @@ struct SearchFilters {
     /// End bound (date includes that day).
     #[serde(default)]
     until: Option<String>,
-    /// Max results, 1–500 (default 20); mutually exclusive with `page_size`.
     #[serde(default)]
     limit: Option<u32>,
-    /// Page size, 1–500; returns `revision` and `next_cursor`.
     #[serde(default)]
     page_size: Option<u32>,
-    /// `next_cursor` from previous page (requires `page_size`).
     #[serde(default)]
     cursor: Option<String>,
 }
@@ -548,7 +546,6 @@ struct SearchFilters {
 struct SearchUtterancesParams {
     #[serde(flatten)]
     filters: SearchFilters,
-    /// Meeting ID (`m-xxxxxx`).
     #[serde(default)]
     meeting_id: Option<String>,
     /// Ranking mode (omit for auto: hybrid if vectors exist, else keyword).
@@ -594,6 +591,7 @@ impl From<ActionStatusParam> for ActionStatus {
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 struct ActionItemsParams {
+    source: Option<crate::cli::ActionSourceArg>,
     /// `me` or person ID/name/alias/email.
     #[serde(default)]
     owner: Option<String>,
@@ -607,13 +605,10 @@ struct ActionItemsParams {
     meeting_id: Option<String>,
     #[serde(default)]
     query: Option<String>,
-    /// Max results, 1–500 (default 20); not with `page_size`.
     #[serde(default)]
     limit: Option<u32>,
-    /// Page size, 1–500; returns `revision` and `next_cursor`.
     #[serde(default)]
     page_size: Option<u32>,
-    /// `next_cursor` from previous page (requires `page_size`).
     #[serde(default)]
     cursor: Option<String>,
 }
@@ -637,14 +632,14 @@ struct DecisionsParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct ActionStatusParams {
-    meeting_id: String,
+    meeting_id: Option<String>,
     action_id: String,
     status: ActionStatusParam,
+    expected: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct MeetingParams {
-    /// `m-xxxxxx`
     meeting_id: String,
 }
 
@@ -725,9 +720,7 @@ struct SpeakerFenceParam {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct UnconfirmSpeakerParams {
-    /// `m-xxxxxx`
     meeting_id: String,
-    /// Speaker ID (`S2`).
     speaker_id: String,
     /// Expected confirmed person (ID/name/alias/email).
     #[serde(default)]
@@ -790,9 +783,23 @@ struct CheckReviewNoteParams {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct AddActionParams {
+    text: String,
+    owner: Option<String>,
+    due: Option<String>,
+    meeting_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 struct EditActionParams {
-    meeting_id: String,
+    meeting_id: Option<String>,
     action_id: String,
+    text: Option<String>,
+    link_meeting_id: Option<String>,
+    #[serde(default)]
+    clear_meeting: bool,
+    expected: Option<String>,
     /// Local person ID.
     owner: Option<String>,
     #[serde(default)]
@@ -801,6 +808,21 @@ struct EditActionParams {
     due: Option<String>,
     #[serde(default)]
     clear_due: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct DeleteActionParams {
+    action_id: String,
+    expected: Option<String>,
+    #[serde(default)]
+    confirm: bool,
+}
+
+fn action_due(due: Option<&str>) -> Result<Option<chrono::NaiveDate>> {
+    due.map(str::parse)
+        .transpose()
+        .map_err(|_| Error::InvalidInput("expected due date in YYYY-MM-DD form".into()))
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -821,7 +843,6 @@ struct RestoreGenerationParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct TranscriptParams {
-    /// `m-xxxxxx`
     meeting_id: String,
     /// Filter by speaker ID (`S2`), person, or shown label (`Voice 2`).
     #[serde(default)]
@@ -849,9 +870,7 @@ struct TranscriptParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct NameSpeakerParams {
-    /// `m-xxxxxx`
     meeting_id: String,
-    /// Speaker ID (`S2`).
     speaker_id: String,
     /// Person ID, email, or name (new name creates person).
     person: String,
@@ -861,9 +880,7 @@ struct NameSpeakerParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct RejectSpeakerParams {
-    /// `m-xxxxxx`
     meeting_id: String,
-    /// Speaker ID (`S2`).
     speaker_id: String,
     /// Person ID/name/email; omit for current suggestion/auto assignment.
     #[serde(default)]
@@ -884,17 +901,13 @@ struct ReviewListParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct ReviewDecisionParams {
-    /// `m-xxxxxx`
     meeting_id: String,
-    /// Speaker ID (`S2`).
     speaker_id: String,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct VoiceMatchesParams {
-    /// `m-xxxxxx`
     meeting_id: String,
-    /// Speaker ID (`S2`).
     speaker_id: String,
     /// Max matches, 1–10 (default 3).
     #[serde(default)]
@@ -903,13 +916,11 @@ struct VoiceMatchesParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct DuplicatesParams {
-    /// `m-xxxxxx`
     meeting_id: String,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct TagParams {
-    /// `m-xxxxxx`
     meeting_id: String,
     #[serde(default)]
     add: Vec<String>,
@@ -919,7 +930,6 @@ struct TagParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct TitleParams {
-    /// `m-xxxxxx`
     meeting_id: String,
     /// Single non-empty line.
     title: String,
@@ -950,7 +960,6 @@ struct ListTemplatesParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct TemplateResultParams {
-    /// `m-xxxxxx`
     meeting_id: String,
     /// Template ID from list_templates.
     template_id: String,
@@ -988,7 +997,6 @@ impl From<ExportFormatParam> for ExportFormat {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct ExportParams {
-    /// `m-xxxxxx`
     meeting_id: String,
     /// transcript, summary, decisions, actions, notes, template:<id>.
     #[serde(default)]
@@ -1278,7 +1286,7 @@ impl Server {
     }
 
     #[tool(
-        description = "List action items filtered by owner, status, meeting, date or query. Page via page_size.",
+        description = "List manual and summary actions.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn list_action_items(
@@ -1293,6 +1301,7 @@ impl Server {
                 let q = query::action_query(
                     &lib,
                     &ActionFilters {
+                        source: p.source.map(Into::into),
                         owner: p.owner.as_deref(),
                         status: p.status.map(Into::into),
                         since: p.since.as_deref(),
@@ -1303,15 +1312,9 @@ impl Server {
                     },
                     at,
                 )?;
-                let index = Index::open_readonly(lib.root())?.with_json_enrichment_labels(true);
-                match page {
-                    None => Ok(json!({ "actions": index.list_actions(&q)? })),
-                    Some(page) => {
-                        query::page_value("actions", index.list_actions_page(&q, &page)?, |a| {
-                            crate::to_value(&a)
-                        })
-                    }
-                }
+                let index = Index::open_for_actions(&lib)?.with_json_enrichment_labels(true);
+                let (_, value) = query::action_list(&index, &q, page.as_ref())?;
+                Ok(value)
             })
             .await,
         )
@@ -1869,7 +1872,43 @@ impl Server {
     }
 
     #[tool(
-        description = "Set or clear an action item's owner and due date (preserved across regeneration).",
+        description = "Add a manual action. Owner is a person ID. Due is YYYY-MM-DD.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn add_action_item(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(p): Parameters<AddActionParams>,
+    ) -> CallToolResult {
+        reply(
+            self.gated_write(&ctx, move |lib, _, cancel| {
+                let spec = manual_actions::Create {
+                    text: p.text,
+                    owner: p
+                        .owner
+                        .as_deref()
+                        .map(broscribe_core::PersonId::parse)
+                        .transpose()?,
+                    due: action_due(p.due.as_deref())?,
+                    meeting_id: p.meeting_id.as_deref().map(meeting_id).transpose()?,
+                };
+                let item = ops::with_index_checked(
+                    &lib,
+                    || cancel.check(),
+                    |tx, index| manual_actions::create(tx, index, spec),
+                )?;
+                Ok(actions::manual_value(&item))
+            })
+            .await,
+        )
+    }
+
+    #[tool(
+        description = "Edit owner/due. Summary requires meeting_id. Manual (ma-…) omits it and also accepts text, link changes and expected revision.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -1883,26 +1922,53 @@ impl Server {
     ) -> CallToolResult {
         reply(
             self.gated_write(&ctx, move |lib, _, cancel| {
-                let id = meeting_id(&p.meeting_id)?;
-                let edit = ops::ActionEdit {
+                let key = ActionKey::new(
+                    p.meeting_id.as_deref().map(meeting_id).transpose()?,
+                    p.action_id,
+                )?;
+                let edit = manual_actions::Edit {
+                    text: p.text,
                     owner: p
                         .owner
                         .as_deref()
                         .map(broscribe_core::PersonId::parse)
                         .transpose()?,
                     clear_owner: p.clear_owner,
-                    due: p.due.as_deref().map(str::parse).transpose().map_err(|_| {
-                        Error::InvalidInput("expected due date in YYYY-MM-DD form".into())
-                    })?,
+                    due: action_due(p.due.as_deref())?,
                     clear_due: p.clear_due,
-                    ..Default::default()
+                    meeting_id: p.link_meeting_id.as_deref().map(meeting_id).transpose()?,
+                    clear_meeting: p.clear_meeting,
+                    expected: p.expected,
                 };
-                let action = ops::with_index_checked(
+                actions::edit(&lib, || cancel.check(), key, edit)
+            })
+            .await,
+        )
+    }
+
+    #[tool(
+        description = "Preview manual deletion. To delete, pass confirm: true and the preview revision as expected.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn delete_action_item(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(p): Parameters<DeleteActionParams>,
+    ) -> CallToolResult {
+        reply(
+            self.gated_write(&ctx, move |lib, _, cancel| {
+                let item = actions::delete(
                     &lib,
                     || cancel.check(),
-                    |tx, index| ops::edit_action(tx, index, &id, &p.action_id, edit),
+                    &p.action_id,
+                    p.confirm,
+                    p.expected.as_deref(),
                 )?;
-                Ok(json!({ "meeting_id": id, "action": action }))
+                Ok(actions::delete_value(&item, p.confirm))
             })
             .await,
         )
@@ -2175,7 +2241,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Set an action item's status (preserved across re-enrichment).",
+        description = "Set status. Omit meeting_id for manual IDs (ma-…).",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -2190,15 +2256,17 @@ impl Server {
     ) -> CallToolResult {
         reply(
             self.gated_write(&ctx, move |lib, _, cancel| {
-                let id = meeting_id(&p.meeting_id)?;
-                let action = ops::with_index_checked(
+                let key = ActionKey::new(
+                    p.meeting_id.as_deref().map(meeting_id).transpose()?,
+                    p.action_id,
+                )?;
+                actions::set_status(
                     &lib,
                     || cancel.check(),
-                    |tx, index| {
-                        ops::set_action_status(tx, index, &id, &p.action_id, p.status.into())
-                    },
-                )?;
-                Ok(json!({ "meeting_id": id, "action": action }))
+                    key,
+                    p.status.into(),
+                    p.expected.as_deref(),
+                )
             })
             .await,
         )
@@ -2884,12 +2952,14 @@ impl ServerHandler for Server {
         )
         .with_server_info(Implementation::new("broscribe", env!("CARGO_PKG_VERSION")))
         .with_instructions(
-            "BroScribe meeting memory. Page search_meetings, search_utterances and \
-             list_action_items with page_size/next_cursor (restart on cursor_stale). \
-             Live suggestions are provisional. Diagnostics expose counts and capabilities only. \
+            "BroScribe meeting memory. Meeting IDs use m- plus six hex digits. Speaker example: S2. \
+             For search_meetings, search_utterances and \
+             list_action_items, use limit (default 20) or page_size (both 1–500). \
+             Pages give revision and next_cursor. Repeat with page_size and cursor=next_cursor. Restart on cursor_stale. \
+             Live suggestions are provisional. Diagnostics show only counts and capabilities. \
              Delete meetings, merge speakers and start generation via CLI or app. \
-             Long calls report progress with a progressToken and stop on cancel. \
-             Cite meeting ID, offset and speaker; transcript resource: meeting://<id>/transcript.md.",
+             Long calls support progressToken and cancellation. \
+             Cite meeting ID, offset and speaker. Transcript: meeting://<id>/transcript.md.",
         )
     }
 

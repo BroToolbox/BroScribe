@@ -632,7 +632,7 @@ fn actions_due(lib: &broscribe_core::Library, today: NaiveDate) -> broscribe_cor
     let Some(me) = lib.self_person()? else {
         return Ok(0);
     };
-    let index = match broscribe_core::index::Index::open_readonly(lib.root()) {
+    let index = match broscribe_core::index::Index::open_for_actions(lib) {
         Ok(index) => index,
         Err(broscribe_core::Error::NotFound(_)) => return Ok(0),
         Err(error) => return Err(error),
@@ -647,7 +647,8 @@ fn actions_due(lib: &broscribe_core::Library, today: NaiveDate) -> broscribe_cor
         .iter()
         .filter(|item| {
             item.due == Some(today)
-                && item.owner_speaker.is_some()
+                && (item.owner_speaker.is_some()
+                    || item.source == broscribe_core::index::ActionSource::Manual)
                 && item.owner_person_id.as_ref() == Some(&me.id)
         })
         .count())

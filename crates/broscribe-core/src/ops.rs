@@ -106,7 +106,7 @@ pub use person_edit::{
 pub use person_merge::{
     MergePeople, MergePeopleOutcome, PersonDuplicate, PersonMergePreview, PersonPair,
     dismiss_person_duplicate, merge_people, pending_person_merge, person_duplicates,
-    preview_person_merge, resolve_merged_person,
+    preview_person_merge, resolve_merged_person, resolve_merged_person_id,
 };
 pub(crate) use person_merge::{check_meeting_write, check_profile_write, merge_redirect_path};
 pub use person_view::{PersonMeeting, PersonView, VoiceSampleCount, person_view};
@@ -4345,6 +4345,7 @@ pub struct ForgetPreview {
     pub voice_samples: usize,
     pub kept_readings: usize,
     pub named_meetings: usize,
+    pub manual_actions: usize,
 }
 
 /// Uses the same subject resolution and plan as the write: a forget whose
@@ -4380,6 +4381,7 @@ pub fn preview_forget(
         voice_samples,
         kept_readings,
         named_meetings,
+        manual_actions: plan.removal.forget_action_ids.len(),
     })
 }
 
@@ -4416,6 +4418,18 @@ fn plan_forget(
         entry.check_profile(lib)?;
     }
     let mut removal = Removal::new(target, person.map(|p| p.name.clone()), &dir);
+    if anonymise {
+        let saved = previous.as_ref().map(|p| &p.identity.forget_action_ids);
+        for action in crate::manual_actions::load(lib)? {
+            let Some(owner) = &action.owner_person_id else {
+                continue;
+            };
+            let (terminal, present) = person_merge::owner_redirects(lib, owner)?;
+            if &terminal == id || (!present && saved.is_some_and(|ids| ids.contains(&action.id))) {
+                removal.forget_action_ids.push(action.id);
+            }
+        }
+    }
     let profile = dir.join(paths::PERSON_MD);
     if person.is_none()
         && (crate::cleanup::present_or_unknown(&profile)
@@ -4512,9 +4526,10 @@ fn forget(
                 voiceprints,
                 folder,
             } = plan;
-            (removal, (meetings, models, voiceprints, folder))
+            let actions = removal.forget_action_ids.clone();
+            (removal, (meetings, models, voiceprints, folder, actions))
         });
-        let (meetings, models, voiceprints, folder) = rest.into_plan();
+        let (meetings, models, voiceprints, folder, actions) = rest.into_plan();
         // Fence the identity while its profile can still supply names and
         // aliases. Keep the same keys until every record rewrite finishes.
         let mut keys = HintKeys::new(id, person);
@@ -4539,6 +4554,17 @@ fn forget(
         };
         let record = |tx: &mut WriteTx<'_>, at: String| {
             write_tombstones(&root, &keys, &at)?;
+            if !actions.is_empty() {
+                let mut items = crate::manual_actions::load(&lib)?;
+                for item in &mut items {
+                    if item.owner_person_id.is_some() && actions.contains(&item.id) {
+                        item.owner_person_id = None;
+                        item.touch();
+                    }
+                }
+                crate::manual_actions::save(tx, &items)?;
+                crate::manual_actions::after_owner_change(tx, index);
+            }
             let mut outcome = forget_records(tx, index, id, &keys, anonymise, meetings, models)?;
             settle_scrub(&root, &keys, &at, &outcome.hints_unscrubbed)?;
             outcome.voiceprints_deleted = voiceprints;

@@ -3822,7 +3822,7 @@ impl PeopleView {
             return;
         };
         let target = detail.person.id.clone();
-        let spec = self.forget_spec(kind, detail);
+        let spec = self.forget_spec(kind, detail, cx);
         self.message = None;
         self.record_after_forget = false;
         self.confirm = Some(kind);
@@ -4262,16 +4262,24 @@ impl PeopleView {
         cx.notify();
     }
 
-    fn forget_spec(&self, kind: ForgetKind, detail: &PersonDetail) -> kit::ConfirmSpec {
+    fn forget_spec(&self, kind: ForgetKind, detail: &PersonDetail, cx: &App) -> kit::ConfirmSpec {
+        use crate::i18n::{self, Key, PluralKey};
         use kit::confirm_line as line;
         let name = display_name(&detail.person);
+        let named = [("name", name.as_str())];
         let samples = detail.samples.len();
         let is_self = detail.person.is_self;
         let (title, action) = match (kind, is_self) {
             (ForgetKind::Voice, true) => ("Forget your voice?".into(), "Forget voice"),
-            (ForgetKind::Person, true) => ("Forget yourself?".into(), "Forget person"),
             (ForgetKind::Voice, false) => (format!("Forget {name}'s voice?"), "Forget voice"),
-            (ForgetKind::Person, false) => (format!("Forget {name}?"), "Forget person"),
+            (ForgetKind::Person, _) => (
+                if is_self {
+                    i18n::t(Key::ForgetSelfTitle, cx).into()
+                } else {
+                    i18n::fmt(Key::ForgetTitle, &named, cx)
+                },
+                i18n::t(Key::ShortcutsLabelForgetPerson, cx),
+            ),
         };
         let mut spec = kit::ConfirmSpec::new(
             line("forget-confirm-title", title),
@@ -4283,10 +4291,14 @@ impl PeopleView {
         let sample_line = (samples > 0).then(|| {
             line(
                 "forget-goes-samples",
-                format!(
-                    "{}{}",
-                    if is_self { "Your " } else { "" },
-                    count(samples as u64, "voice sample", "voice samples")
+                i18n::plural(
+                    if is_self {
+                        PluralKey::ForgetSelfSamples
+                    } else {
+                        PluralKey::ForgetSamples
+                    },
+                    samples as u64,
+                    cx,
                 ),
             )
         });
@@ -4343,43 +4355,44 @@ impl PeopleView {
                 spec.goes.push(line(
                     "forget-goes-person",
                     if is_self {
-                        "Your person and notes".into()
+                        i18n::t(Key::ForgetSelfProfile, cx).into()
                     } else {
-                        format!("{name} and their notes")
+                        i18n::fmt(Key::ForgetProfile, &named, cx)
                     },
                 ));
                 spec.goes.extend(sample_line);
                 spec.goes
-                    .push(line("forget-goes-photos", "Any cached directory photos"));
+                    .push(line("forget-goes-photos", i18n::t(Key::ForgetPhotos, cx)));
                 let meetings = self
                     .people
                     .iter()
                     .find(|row| row.summary.id == detail.person.id)
                     .map_or(0, |row| row.summary.meetings);
                 if meetings > 0 {
-                    let count = crate::ui::format::count(meetings as u64, "meeting", "meetings");
                     spec.changes.push(line(
                         "forget-changes-speakers",
-                        format!("Speakers named {name} in {count} become unnamed"),
+                        i18n::fmt_plural(PluralKey::ForgetSpeakers, meetings as u64, &named, cx),
                     ));
                 }
                 spec.changes.push(line(
                     "forget-changes-attendance",
                     if is_self {
-                        "You leave participant lists".into()
+                        i18n::t(Key::ForgetSelfAttendance, cx).into()
                     } else {
-                        format!("{name} leaves participant lists")
+                        i18n::fmt(Key::ForgetAttendance, &named, cx)
                     },
+                ));
+                spec.changes.push(line(
+                    "forget-manual-actions",
+                    i18n::t(Key::ForgetManualActions, cx),
                 ));
                 spec.stays.push(line(
                     "forget-stays-meetings",
-                    "The meetings, their transcripts and recordings are left in place",
+                    i18n::t(Key::ForgetMeetings, cx),
                 ));
                 if is_self {
-                    spec.stays.push(line(
-                        "forget-stays-mic",
-                        "New recordings still mark your microphone track as Me",
-                    ));
+                    spec.stays
+                        .push(line("forget-stays-mic", i18n::t(Key::ForgetMicrophone, cx)));
                 }
             }
         }
@@ -5812,6 +5825,10 @@ mod tests {
                     (
                         "forget-changes-attendance",
                         format!("{} leaves participant lists", display_name(&person)),
+                    ),
+                    (
+                        "forget-manual-actions",
+                        "Manual actions assigned to this person stay without an owner.".to_owned(),
                     ),
                     (
                         "forget-stays-meetings",

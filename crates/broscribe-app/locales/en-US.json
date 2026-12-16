@@ -113,6 +113,97 @@
   "confirm.what_changes": "What changes",
   "confirm.what_stays": "What stays",
   "confirm.irreversible": "This can't be undone.",
+  "actions.region": "Action items and decisions",
+  "actions.empty_title": "No action items or decisions yet",
+  "actions.empty_body": "Manual actions appear here even without a meeting. To include action items and decisions from meetings, generate a summary or turn on automatic summaries.",
+  "actions.summary_settings": "Summary settings",
+  "actions.open_meetings": "Open Meetings",
+  "actions.saved_pending": "Status saved. Repair the library index if the list stays out of date.",
+  "actions.sync_uncertain": "The status changed, but a power loss could undo it. Check the list before trying again.",
+  "actions.source_manual": {
+    "one": "{n} manual action",
+    "other": "{n} manual actions"
+  },
+  "actions.source_summaries": {
+    "one": "{n} meeting summary",
+    "other": "{n} meeting summaries"
+  },
+  "delete.meeting.title": "Delete meeting permanently?",
+  "delete.meeting.named": "Delete “{title}” permanently?",
+  "delete.meeting.content": "Removes this meeting’s transcript, summary and its action items, decisions, template results, bookmarks, notes and search entries.",
+  "delete.meeting.files": {
+    "one": "Removes {n} stored recording file.",
+    "other": "Removes {n} stored recording files."
+  },
+  "delete.meeting.samples": {
+    "one": "Removes {n} voice sample learned from this meeting.",
+    "other": "Removes {n} voice samples learned from this meeting."
+  },
+  "delete.meeting.caches": {
+    "one": "Removes {n} playback cache file.",
+    "other": "Removes {n} playback cache files."
+  },
+  "delete.meeting.jobs": {
+    "one": "Removes {n} background job record and its files.",
+    "other": "Removes {n} background job records and their files."
+  },
+  "delete.meeting.people": {
+    "one": "Rechecks the voices of {n} person.",
+    "other": "Rechecks the voices of {n} people."
+  },
+  "delete.meeting.keep_people": "The people and their other voice samples stay.",
+  "delete.meeting.keep_exports": "Files you exported stay where you saved them.",
+  "delete.meeting.originals": {
+    "one": "Keeps {n} original file that BroScribe only referenced.",
+    "other": "Keeps {n} original files that BroScribe only referenced."
+  },
+  "delete.meeting.only_copy": "This recording is your only copy. It was moved into the library at import, so deleting the meeting deletes it for good.",
+  "delete.meeting.checking": "Checking what deleting removes…",
+  "delete.meeting.deleting": "Deleting the meeting…",
+  "delete.meeting.changed": "The deletion plan changed. Review it before confirming again.",
+  "delete.manual.linked": {
+    "one": "{n} linked manual action",
+    "other": "{n} linked manual actions"
+  },
+  "delete.manual.remove": {
+    "one": "Deletes {n} manual action linked to this meeting.",
+    "other": "Deletes {n} manual actions linked to this meeting."
+  },
+  "delete.manual.retain": {
+    "one": "Keeps {n} manual action without the meeting link.",
+    "other": "Keeps {n} manual actions without the meeting link."
+  },
+  "delete.manual.keep": "Keep and unlink",
+  "delete.manual.delete": "Delete",
+  "delete.manual.remember": "Remember my choice",
+  "delete.manual.save_failed": "Couldn't save your choice. Try again in Storage settings.",
+  "settings.storage.manual_actions": "Manual actions",
+  "settings.storage.manual_note": "When you delete a meeting, what happens to manual actions linked to it?",
+  "settings.storage.manual_ask": "Ask every time",
+  "settings.storage.manual_keep": "Keep actions without the meeting link",
+  "settings.storage.manual_delete": "Delete actions with the meeting",
+  "forget.title": "Forget {name}?",
+  "forget.self_title": "Forget yourself?",
+  "forget.profile": "{name} and their notes",
+  "forget.self_profile": "Your profile and notes",
+  "forget.samples": {
+    "one": "{n} voice sample",
+    "other": "{n} voice samples"
+  },
+  "forget.self_samples": {
+    "one": "Your {n} voice sample",
+    "other": "Your {n} voice samples"
+  },
+  "forget.photos": "Any cached directory photos",
+  "forget.speakers": {
+    "one": "Speakers named {name} in {n} meeting become unnamed",
+    "other": "Speakers named {name} in {n} meetings become unnamed"
+  },
+  "forget.attendance": "{name} leaves participant lists",
+  "forget.self_attendance": "You leave participant lists",
+  "forget.meetings": "The meetings, their transcripts and recordings are left in place",
+  "forget.microphone": "New recordings still mark your microphone track as Me",
+  "forget.manual_actions": "Manual actions assigned to this person stay without an owner.",
   "record.recovery.storage": "Open Storage settings",
   "record.recovery.setup": "Show setup assistant",
   "record.recovery.updates": "Open update settings",
@@ -811,6 +902,7 @@
   "settings.repair.accept": "Repair library",
   "settings.repair.current": "Each repair step checks the previewed items before it runs.",
   "settings.repair.current_identity": "Each repair step checks the previewed items before it runs. Background rechecks use the settings in effect when they run.",
+  "settings.repair.manual_actions": "The search index needs to refresh manual actions from the library.",
   "settings.repair.profile_index": "Check index entries for {profiles} and {meetings}. Update company and role from profile files and remove entries for missing files. If a rebuild is needed, it replaces the index and removes unused search vectors.",
   "settings.repair.profiles_pending": "The search index needs to update company and role from saved profiles.",
   "settings.repair.profiles": {

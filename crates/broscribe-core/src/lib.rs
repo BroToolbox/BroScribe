@@ -24,6 +24,7 @@ pub mod lifecycle;
 pub mod live_identity;
 pub mod lock;
 pub mod maintenance;
+pub mod manual_actions;
 pub mod names;
 pub mod ops;
 pub mod paths;

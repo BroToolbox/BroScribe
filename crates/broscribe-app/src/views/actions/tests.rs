@@ -33,7 +33,11 @@ fn due_filter_precedes_first_group_and_item_at_both_text_sizes(cx: &mut TestAppC
             let results = view.results.as_mut().unwrap();
             results.today = chrono::NaiveDate::from_ymd_opt(2000, 1, 1).unwrap();
             let first = &results.actions[0];
-            let id = format!("action-item-row-{}-{}", first.meeting_id, first.action_id);
+            let id = format!(
+                "action-item-row-{}-{}",
+                first.meeting_id.as_ref().unwrap(),
+                first.action_id
+            );
             view.rebuild();
             cx.notify();
             id
@@ -382,7 +386,7 @@ fn filters_use_index_semantics_and_only_their_own_list() {
     };
     let result = data::read(&lib, &filter, None).unwrap();
     assert_eq!(result.actions.len(), 1);
-    assert_eq!(result.actions[0].meeting_id, first);
+    assert_eq!(result.actions[0].meeting_id.as_ref(), Some(&first));
     assert_eq!(result.actions[0].owner.as_deref(), Some("Rivo Example"));
     assert_eq!(result.decisions.len(), 1);
     assert_eq!(result.decisions[0].by.as_deref(), Some("Rivo Example"));
@@ -439,13 +443,13 @@ fn updates_and_undo_are_fenced_by_meeting_and_shown_status() {
     let actions = items(&lib);
     let item = actions
         .iter()
-        .find(|item| item.meeting_id == first)
+        .find(|item| item.meeting_id.as_ref() == Some(&first))
         .unwrap();
     let shown = Edit::toggle(item);
     let undo = data::write(&lib, shown.clone()).unwrap();
     let done = items(&lib)
         .into_iter()
-        .find(|item| item.meeting_id == first)
+        .find(|item| item.meeting_id.as_ref() == Some(&first))
         .unwrap();
     assert_eq!(done.status, ActionStatus::Done);
     assert_eq!(done.status_source, StatusSource::User);
@@ -457,7 +461,8 @@ fn updates_and_undo_are_fenced_by_meeting_and_shown_status() {
     assert!(
         items(&lib)
             .iter()
-            .any(|item| item.meeting_id == second && item.status == ActionStatus::Open)
+            .any(|item| item.meeting_id.as_ref() == Some(&second)
+                && item.status == ActionStatus::Open)
     );
     data::write(&lib, undo.clone()).unwrap();
     assert!(
@@ -481,6 +486,133 @@ fn updates_and_undo_are_fenced_by_meeting_and_shown_status() {
     );
 }
 
+#[gpui::test]
+fn a_standalone_action_shows_its_status_control_without_any_meetings(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().join("lib")).unwrap();
+    ops::with_index(&lib, |tx, index| {
+        broscribe_core::manual_actions::create(
+            tx,
+            index,
+            broscribe_core::manual_actions::Create {
+                text: "Send the revised agenda".into(),
+                ..Default::default()
+            },
+        )
+    })
+    .unwrap();
+    let (_, visual) = mount(state(cx, dir.path(), lib), cx);
+    visual.update(|window, cx| {
+        let tree = draw_and_read(window, cx);
+        assert!(tree.all("actions-empty-heading").is_empty());
+        assert_eq!(tree.read(tree.find("actions-source")).1, "1 manual action");
+        tree.assert_button_label("actions-source-settings", "Summary settings");
+        assert_eq!(
+            tree.read(tree.find("action-item-done-0")),
+            ("CheckBox", "Done: Send the revised agenda")
+        );
+    });
+}
+
+#[gpui::test]
+fn filtering_keeps_manual_actions_distinct_from_meeting_summaries(cx: &mut TestAppContext) {
+    use broscribe_core::manual_actions::{self, Create};
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().join("lib")).unwrap();
+    seed(&lib, 0);
+    let id = MeetingId::random();
+    ops::with_index(&lib, |tx, index| {
+        let meeting = Meeting::new(
+            id.clone(),
+            MeetingSource::Import,
+            chrono::Local::now().fixed_offset(),
+        );
+        tx.create_meeting_dir(&meeting)?;
+        tx.save_meeting(&meeting)?;
+        index.upsert_meeting(tx, &meeting)?;
+        for meeting_id in [Some(id.clone()), None] {
+            manual_actions::create(
+                tx,
+                index,
+                Create {
+                    text: "Recheck the agenda".into(),
+                    meeting_id,
+                    ..Default::default()
+                },
+            )?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let (view, visual) = mount(state(cx, dir.path(), lib), cx);
+    visual.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            assert_eq!(view.results.as_ref().unwrap().catalog.meetings.len(), 3);
+            view.filters.meeting = Some(id);
+            view.filter_changed(false, cx);
+        });
+    });
+    visual.run_until_parked();
+    visual.update(|window, cx| {
+        let tree = draw_and_read(window, cx);
+        assert_eq!(view.read(cx).results.as_ref().unwrap().actions.len(), 1);
+        assert_eq!(
+            tree.read(tree.find("actions-source")).1,
+            "2 manual actions · 2 meeting summaries"
+        );
+    });
+}
+
+#[test]
+fn manual_status_undo_respects_revisions_with_and_without_a_meeting() {
+    use broscribe_core::manual_actions::{self, Create};
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path()).unwrap();
+    let (meeting, _, _) = seed(&lib, 0);
+    for link in [None, Some(meeting.clone())] {
+        let created = ops::with_index(&lib, |tx, index| {
+            manual_actions::create(
+                tx,
+                index,
+                Create {
+                    text: "Check the venue".into(),
+                    meeting_id: link.clone(),
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap();
+        let item = items(&lib)
+            .into_iter()
+            .find(|row| row.action_id == created.id)
+            .unwrap();
+        let edit = Edit::toggle(&item);
+        let undo = data::write(&lib, edit.clone()).unwrap();
+        assert_eq!(
+            manual_actions::get(&lib, &created.id).unwrap().status,
+            ActionStatus::Done
+        );
+        assert_eq!(
+            data::write(&lib, edit).err().unwrap().code(),
+            "action_changed"
+        );
+        data::write(&lib, undo).unwrap();
+        let restored = manual_actions::get(&lib, &created.id).unwrap();
+        assert_eq!(restored.status, ActionStatus::Open);
+        assert_eq!(restored.status_updated_at, None);
+        assert_eq!(restored.meeting_id, link);
+    }
+    assert_eq!(
+        lib.load_meeting(&meeting)
+            .unwrap()
+            .enrichment
+            .unwrap()
+            .actions[0]
+            .status_source,
+        StatusSource::Llm
+    );
+}
+
 #[test]
 fn undo_restores_the_previous_user_status_and_timestamp() {
     let dir = tempfile::tempdir().unwrap();
@@ -492,7 +624,7 @@ fn undo_restores_the_previous_user_status_and_timestamp() {
     .unwrap();
     let done = items(&lib)
         .into_iter()
-        .find(|item| item.meeting_id == first)
+        .find(|item| item.meeting_id.as_ref() == Some(&first))
         .unwrap();
     let undo = data::write(&lib, Edit::toggle(&done)).unwrap();
     data::write(&lib, undo).unwrap();
@@ -501,7 +633,7 @@ fn undo_restores_the_previous_user_status_and_timestamp() {
     assert_eq!(meeting.enrichment.unwrap().actions, vec![previous]);
     let restored = items(&lib)
         .into_iter()
-        .find(|item| item.meeting_id == first)
+        .find(|item| item.meeting_id.as_ref() == Some(&first))
         .unwrap();
     assert_eq!(restored.status, ActionStatus::Done);
     assert_eq!(restored.status_source, StatusSource::User);
@@ -878,7 +1010,7 @@ fn actions_structure_keyboard_status_and_undo(cx: &mut TestAppContext) {
     assert_eq!(
         items(&lib)
             .into_iter()
-            .find(|item| item.meeting_id == first)
+            .find(|item| item.meeting_id.as_ref() == Some(&first))
             .unwrap()
             .status,
         ActionStatus::Done
@@ -962,7 +1094,7 @@ fn r21_neon_actions_undo_shortcut_reverses_the_last_status_edit(cx: &mut TestApp
     let status = || {
         items(&lib)
             .into_iter()
-            .find(|item| item.meeting_id == first)
+            .find(|item| item.meeting_id.as_ref() == Some(&first))
             .unwrap()
             .status
     };
@@ -1017,7 +1149,7 @@ fn r21_neon_actions_edit_menu_is_bound_to_the_shown_edit(cx: &mut TestAppContext
     let status = || {
         items(&lib)
             .into_iter()
-            .find(|item| item.meeting_id == first)
+            .find(|item| item.meeting_id.as_ref() == Some(&first))
             .unwrap()
             .status
     };

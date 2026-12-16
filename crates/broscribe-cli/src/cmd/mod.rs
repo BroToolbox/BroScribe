@@ -15,10 +15,9 @@ use broscribe_pipeline::vectors;
 
 use crate::Ctx;
 use crate::cli::{
-    ActionsCmd, AgentsCmd, AppCmd, AudioCmd, CleanupCmd, Command, EnrichCmd, ExportSpec,
-    IdentityCmd, IdentitySpec, ImportArgs, ImportSpec, IndexCmd, LibraryCmd, LookupSpec, McpCmd,
-    MeetingCmd, PeopleCmd, ProvidersCmd, QueueCmd, RetentionCmd, SetupCmd, SetupSpec,
-    TranscriptCmd,
+    AgentsCmd, AppCmd, AudioCmd, CleanupCmd, Command, EnrichCmd, ExportSpec, IdentityCmd,
+    IdentitySpec, ImportArgs, ImportSpec, IndexCmd, LibraryCmd, LookupSpec, McpCmd, MeetingCmd,
+    PeopleCmd, ProvidersCmd, QueueCmd, RetentionCmd, SetupCmd, SetupSpec, TranscriptCmd,
 };
 
 pub(crate) mod actions;
@@ -359,6 +358,7 @@ pub(crate) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<()> {
             meeting,
             dry_run,
             record_refusal,
+            manual_actions,
             expect_preview,
             expect_library,
             ..
@@ -367,6 +367,7 @@ pub(crate) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<()> {
             &meeting,
             dry_run,
             record_refusal,
+            manual_actions,
             expect_preview.as_deref(),
             expect_library.as_deref(),
         ),
@@ -608,30 +609,7 @@ pub(crate) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<()> {
         }
         Command::Actions { action, args } => match action {
             None => actions::list(ctx, args),
-            Some(ActionsCmd::Set {
-                meeting,
-                action,
-                owner,
-                clear_owner,
-                due,
-                clear_due,
-            }) => meeting_edits::edit_action(
-                ctx,
-                &meeting,
-                &action,
-                broscribe_core::ops::ActionEdit {
-                    owner,
-                    clear_owner,
-                    due,
-                    clear_due,
-                    ..Default::default()
-                },
-            ),
-            Some(ActionsCmd::SetStatus {
-                meeting,
-                action,
-                status,
-            }) => actions::set_status(ctx, &meeting, &action, status),
+            Some(action) => actions::change(ctx, action),
         },
         Command::Decisions(a) => actions::decisions(ctx, a),
         Command::Providers { action } => match action {

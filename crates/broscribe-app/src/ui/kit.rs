@@ -2155,6 +2155,8 @@ pub struct ConfirmSpec {
     pub irreversible_id: &'static str,
     pub status: Option<(ConfirmLine, StatusKind)>,
     pub status_wait_clock: bool,
+    /// Choices required before confirming, kept outside the scrolling explanation.
+    pub footer_controls: Option<gpui::AnyView>,
     pub recovery: Vec<(ConfirmLine, ConfirmRecovery)>,
     pub copy_details: Option<SharedString>,
     pub action_enabled: bool,
@@ -2190,6 +2192,7 @@ impl ConfirmSpec {
             irreversible_id: "confirmation-irreversible",
             status: None,
             status_wait_clock: true,
+            footer_controls: None,
             recovery: Vec::new(),
             copy_details: None,
             action_enabled: true,
@@ -2498,6 +2501,7 @@ pub fn confirm_dialog(
                     .flex_col()
                     .gap(SPACE_2)
                     .on_key_down(cancel_on_secondary_dot)
+                    .children(spec.footer_controls)
                     // Keep the recovery action reachable when the explanation scrolls.
                     .when(
                         !spec.recovery.is_empty() || spec.copy_details.is_some(),

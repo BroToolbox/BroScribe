@@ -193,9 +193,36 @@ fn search_pages_equal_keyword_listing_and_fused_rankings() {
 #[test]
 fn action_pages_equal_the_unpaged_order_and_filters() {
     let (_tmp, lib) = paging_library();
+    use crate::manual_actions::{Create, create};
+    crate::ops::with_index(&lib, |tx, index| {
+        for meeting_id in [Some(mid("m-000004")), None, Some(mid("m-000004"))] {
+            create(
+                tx,
+                index,
+                Create {
+                    text: "Follow up budget item {{S1}}".into(),
+                    meeting_id,
+                    owner: Some(pid(ANA)),
+                    ..Default::default()
+                },
+            )?;
+        }
+        Ok(())
+    })
+    .unwrap();
     let r = reader(&lib);
     let queries = [
         ActionQuery::default(),
+        ActionQuery {
+            source: Some(ActionSource::Summary),
+            ..Default::default()
+        },
+        ActionQuery {
+            source: Some(ActionSource::Manual),
+            owner: Some(pid(ANA)),
+            text: Some("budget item".into()),
+            ..Default::default()
+        },
         ActionQuery {
             status: Some(ActionStatus::Open),
             ..ActionQuery::default()
@@ -221,7 +248,37 @@ fn action_pages_equal_the_unpaged_order_and_filters() {
             );
         }
     }
-    assert_eq!(r.list_actions(&ActionQuery::default()).unwrap().len(), 18);
+    assert_eq!(r.list_actions(&queries[0]).unwrap().len(), 21);
+    assert_eq!(r.list_actions(&queries[1]).unwrap().len(), 18);
+    let manual = r.list_actions(&queries[2]).unwrap();
+    assert_eq!(manual.len(), 3);
+    assert!(manual.iter().all(|a| a.text.ends_with("{{S1}}")));
+    assert_eq!(manual.iter().filter(|a| a.meeting_id.is_none()).count(), 1);
+    let cursor = r
+        .list_actions_page(&queries[0], &CursorRequest::first(1))
+        .unwrap()
+        .next_cursor
+        .unwrap();
+    assert_eq!(
+        r.list_actions_page(&queries[1], &CursorRequest::after(cursor, 1))
+            .unwrap_err()
+            .code(),
+        CURSOR_MISMATCH
+    );
+    // Recovering a missing folder may remove its rows from the index.
+    // Suppress stale navigation without changing the saved action's link.
+    crate::ops::with_index(&lib, |tx, index| index.remove_meeting(tx, &mid("m-000004"))).unwrap();
+    let remaining = r.list_actions(&queries[2]).unwrap();
+    assert_eq!(remaining.len(), 3);
+    assert!(remaining.iter().all(|row| row.meeting_id.is_none()));
+    let saved = crate::manual_actions::load(&lib).unwrap();
+    assert_eq!(
+        saved
+            .iter()
+            .filter(|item| item.meeting_id.is_some())
+            .count(),
+        2
+    );
 }
 
 #[test]

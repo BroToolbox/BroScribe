@@ -501,17 +501,53 @@ pub fn pending_person_merge(lib: &Library) -> Result<Option<MergePeople>> {
 /// Resolves attendance recorded before a merge. A restored profile (Undo)
 /// takes precedence over its saved redirect, and a missing target is unlinked.
 pub fn resolve_merged_person(lib: &Library, source: &PersonId) -> Result<Option<Person>> {
+    // Attendance needs the full profile and leaves cycles unresolved.
+    Ok(walk_redirects(lib, source, |id| match lib.load_person(id) {
+        Ok(person) => Ok(Some(person)),
+        Err(Error::NotFound(_)) => Ok(None),
+        Err(error) => Err(error),
+    })?
+    .and_then(|(_, person)| person))
+}
+
+pub fn resolve_merged_person_id(lib: &Library, source: &PersonId) -> Result<Option<PersonId>> {
+    let (terminal, present) = owner_redirects(lib, source)?;
+    Ok(present.then_some(terminal))
+}
+
+/// Keep the ID of an unreadable owner. A new assignment still requires
+/// a readable profile, and forgetting one still requires RestoreProfile.
+pub(super) fn owner_redirects(lib: &Library, source: &PersonId) -> Result<(PersonId, bool)> {
+    let (id, present) = walk_redirects(lib, source, |id| {
+        let path = lib.person_dir(id).join(crate::paths::PERSON_MD);
+        match path.try_exists() {
+            Ok(present) => Ok(present.then_some(())),
+            // Without a redirect this ID is terminal either way. With one,
+            // we must distinguish a merged profile from a restored one.
+            Err(error) if crate::cleanup::present(&merge_redirect_path(lib.root(), id))? => {
+                Err(Error::io_at(&path, error))
+            }
+            Err(_) => Ok(Some(())),
+        }
+    })?
+    .ok_or_else(|| Error::Schema("Profile redirects form a cycle.".into()))?;
+    Ok((id, present.is_some()))
+}
+
+fn walk_redirects<T>(
+    lib: &Library,
+    source: &PersonId,
+    profile: impl Fn(&PersonId) -> Result<Option<T>>,
+) -> Result<Option<(PersonId, Option<T>)>> {
     let mut id = source.clone();
     let mut visited = HashSet::new();
     while visited.insert(id.clone()) {
-        match lib.load_person(&id) {
-            Ok(person) => return Ok(Some(person)),
-            Err(Error::NotFound(_)) => {}
-            Err(error) => return Err(error),
+        if let Some(person) = profile(&id)? {
+            return Ok(Some((id, Some(person))));
         }
         id = match fsutil::read_json(&merge_redirect_path(lib.root(), &id)) {
             Ok(keep) => keep,
-            Err(Error::NotFound(_)) => return Ok(None),
+            Err(Error::NotFound(_)) => return Ok(Some((id, None))),
             Err(error) => return Err(error),
         };
     }
@@ -745,6 +781,7 @@ pub fn merge_people(
             return Err(enrollment_conflict(&dest));
         }
     }
+    let refresh = crate::manual_actions::before_owner_change(tx)?;
     save_merge_redirect(tx, &request.source, &request.keep)?;
     let listed: Vec<_> = pending
         .verified_enrollment
@@ -773,6 +810,9 @@ pub fn merge_people(
     let people = lib.root().join(crate::paths::PEOPLE_DIR);
     fsutil::sync_dir(&people)?;
     index.remove_person(tx, &request.source)?;
+    if refresh {
+        crate::manual_actions::after_owner_change(tx, index);
+    }
     fs::remove_file(&path).map_err(|e| Error::io_at(&path, e))?;
     fsutil::sync_dir(&people)?;
     Ok(MergePeopleOutcome {

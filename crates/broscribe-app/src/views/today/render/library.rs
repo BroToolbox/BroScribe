@@ -304,21 +304,22 @@ impl TodayView {
                     .role(Role::List)
                     .aria_label("Your open action items")
                     .children(rows.actions.items.iter().enumerate().map(|(i, item)| {
-                        let id = item.meeting_id.clone();
-                        let title = meeting_title(item.meeting_title.as_deref());
-                        let meeting = kit::design_button(
-                            ("today-action-meeting", i),
-                            title.to_owned(),
-                            ActionStyle {
-                                variant: ActionVariant::Link,
-                                size: ActionSize::Small,
-                                ..ActionStyle::default()
-                            },
-                            cx,
-                            move |view, _, cx| view.open_meeting(id.clone(), cx),
-                        )
-                        .text_color(cx.theme().muted_foreground)
-                        .tooltip("Open meeting");
+                        let meeting = item.meeting_id.clone().map(|id| {
+                            let title = meeting_title(item.meeting_title.as_deref());
+                            kit::design_button(
+                                ("today-action-meeting", i),
+                                title.to_owned(),
+                                ActionStyle {
+                                    variant: ActionVariant::Link,
+                                    size: ActionSize::Small,
+                                    ..ActionStyle::default()
+                                },
+                                cx,
+                                move |view, _, cx| view.open_meeting(id.clone(), cx),
+                            )
+                            .text_color(cx.theme().muted_foreground)
+                            .tooltip("Open meeting")
+                        });
                         row(("today-action-row", i), i != 0, cx)
                             .role(Role::ListItem)
                             .flex_col()
@@ -355,7 +356,7 @@ impl TodayView {
                                                 format!("Due {shown}")
                                             })
                                     }))
-                                    .child(kit::focus_target(meeting)),
+                                    .children(meeting.map(kit::focus_target)),
                             )
                     })),
             ),

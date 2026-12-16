@@ -76,7 +76,16 @@ pub fn write_atomic_with_mode(path: &Path, bytes: &[u8], mode: Option<u32>) -> R
 /// Replaces `path` with `bytes`, setting `*published = true` once the new
 /// file is in place (before the durability folder sync runs).
 pub fn write_atomic_tracked(path: &Path, bytes: &[u8], published: &mut bool) -> Result<()> {
-    replace(path, bytes, None, true, Some(published), || Ok(true))
+    write_atomic_tracked_with_mode(path, bytes, None, published)
+}
+
+pub(crate) fn write_atomic_tracked_with_mode(
+    path: &Path,
+    bytes: &[u8],
+    mode: Option<u32>,
+    published: &mut bool,
+) -> Result<()> {
+    replace(path, bytes, mode, true, Some(published), || Ok(true))
 }
 
 /// Checks the destination at publication time. A missing destination is

@@ -503,11 +503,11 @@ impl ActionsView {
             Row::Action(i) => {
                 let item = &results.actions[i];
                 Some(Source {
-                    meeting: item.meeting_id.clone(),
+                    meeting: item.meeting_id.clone()?,
                     action: true,
                     id: item.action_id.clone(),
                     at: item.at_s,
-                    stale: item.stale || item.enrichment_stale,
+                    stale: item.revision.is_some() || item.stale || item.enrichment_stale,
                 })
             }
             Row::Decision(i) => {
@@ -528,7 +528,7 @@ impl ActionsView {
         // Remember the source row even if it was opened by pointer or AT.
         self.panes[pane.slot()].selected = Some(if source.action {
             Selection::Action(Key {
-                meeting: source.meeting.clone(),
+                meeting: Some(source.meeting.clone()),
                 id: source.id.clone(),
             })
         } else {
@@ -638,6 +638,26 @@ impl ActionsView {
                                 cx,
                             );
                         });
+                    }
+                    Err(error)
+                        if matches!(
+                            error.code(),
+                            "action_saved_index_pending" | "action_sync_uncertain"
+                        ) =>
+                    {
+                        // The file changed, so the previous Undo and visible rows are stale.
+                        this.undo = None;
+                        this.results = None;
+                        let key = if error.code() == "action_saved_index_pending" {
+                            crate::i18n::Key::ActionsSavedPending
+                        } else {
+                            crate::i18n::Key::ActionsSyncUncertain
+                        };
+                        this.outcome =
+                            Some((kit::StatusKind::Attention, crate::i18n::t(key, cx).into()));
+                        if this.active {
+                            this.read(true, false, cx);
+                        }
                     }
                     Err(error) => {
                         if error.code() == "action_changed" && undoing {

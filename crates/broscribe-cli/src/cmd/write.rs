@@ -139,6 +139,12 @@ pub(crate) fn forget_preview(
         stays.push("The person, their notes and saved speaker names".to_owned());
     } else {
         goes.push("The person, their notes and any cached directory photos".to_owned());
+        if plan.manual_actions > 0 {
+            changes.push(format!(
+                "{} manual action(s) will be kept without an owner",
+                plan.manual_actions
+            ));
+        }
         if plan.named_meetings > 0 {
             changes.push(format!(
                 "Their speakers become unnamed in {} meeting(s)",

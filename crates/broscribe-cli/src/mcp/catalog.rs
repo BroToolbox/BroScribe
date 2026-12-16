@@ -146,6 +146,8 @@ const CATALOG: &[(&str, Group, Access)] = &[
     ("set_self_person", People, Changes),
     ("undo_person_edit", People, Changes),
     // Actions
+    ("add_action_item", Actions, Changes),
+    ("delete_action_item", Actions, Deletes),
     ("edit_action", Actions, Changes),
     ("list_action_items", Actions, Reads),
     ("list_decisions", Actions, Reads),

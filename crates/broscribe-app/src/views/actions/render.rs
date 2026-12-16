@@ -13,6 +13,7 @@ use gpui::{
 
 use super::filter_picker::FilterPicker;
 use super::{ActionsView, Due, Filters, Group, Pane, Row, Status, data};
+use crate::i18n::{self, Key, PluralKey};
 use crate::ui::brand::brand;
 use crate::ui::format::{format_clock, local_date};
 use crate::ui::icons::{SEARCH, icon};
@@ -50,10 +51,7 @@ impl gpui::Render for ActionsView {
                 window.defer(cx, move |window, cx| target.focus(window, cx));
             }
         }
-        let no_items = self
-            .results
-            .as_ref()
-            .is_some_and(|r| r.catalog.meetings.is_empty());
+        let no_items = self.results.as_ref().is_some_and(|r| r.catalog.is_empty());
         // The page scrolls when the window is too short for its filters
         // and lists: in the app's window at Largest, the toolbar leaves a
         // short window a strip of the page, and the filters were drawn
@@ -63,7 +61,7 @@ impl gpui::Render for ActionsView {
         let page = div()
             .id("actions-page")
             .role(Role::Group)
-            .aria_label("Actions across meetings")
+            .aria_label(i18n::t(Key::ActionsRegion, cx))
             .size_full()
             .min_w_0()
             .min_h_0()
@@ -76,21 +74,27 @@ impl gpui::Render for ActionsView {
             .when(no_items, |page| {
                 page.child(kit::empty_state(
                     "actions-empty-heading",
-                    "No action items yet",
+                    i18n::t(Key::ActionsEmptyTitle, cx),
                     text_line(
                         "actions-empty-body",
                         Role::Label,
-                        "Action items and decisions come from meeting summaries. Generate a summary in a meeting, or let BroScribe summarise meetings automatically.",
+                        i18n::t(Key::ActionsEmptyBody, cx),
                     )
                     .whitespace_normal(),
                     true,
                     Some(kit::design_button(
-                        "actions-summary-settings", "Summary settings",
-                        ActionStyle::default(), cx, Self::summary_settings,
+                        "actions-summary-settings",
+                        i18n::t(Key::ActionsSummarySettings, cx),
+                        ActionStyle::default(),
+                        cx,
+                        Self::summary_settings,
                     )),
                     Some(kit::design_button(
-                        "actions-open-meetings", "Open Meetings",
-                        ActionStyle::default(), cx, Self::open_meetings,
+                        "actions-open-meetings",
+                        i18n::t(Key::ActionsOpenMeetings, cx),
+                        ActionStyle::default(),
+                        cx,
+                        Self::open_meetings,
                     )),
                     cx,
                 ))
@@ -196,26 +200,27 @@ impl ActionsView {
             .flex_col()
             .gap(kit::SPACE_1)
             .when_some(self.results.as_ref(), |el, results| {
-                let meetings = results.catalog.meetings.len();
-                el.when(meetings != 0, |el| {
+                let catalog = &results.catalog;
+                el.when(!catalog.is_empty(), |el| {
+                    let sources = [
+                        (catalog.manual_actions, PluralKey::ActionsSourceManual),
+                        (catalog.summary_meetings, PluralKey::ActionsSourceSummaries),
+                    ]
+                    .into_iter()
+                    .filter(|(count, _)| *count > 0)
+                    .map(|(count, key)| i18n::plural(key, count as u64, cx))
+                    .collect::<Vec<_>>()
+                    .join(" · ");
                     el.child(
                         div()
                             .flex()
                             .flex_wrap()
                             .items_center()
                             .gap_x(kit::SPACE_2)
-                            .child(metadata(
-                                "actions-source",
-                                format!(
-                                    "From meeting summaries · {}",
-                                    count_words(meetings, "meeting")
-                                ),
-                                false,
-                                cx,
-                            ))
+                            .child(metadata("actions-source", sources, false, cx))
                             .child(caption_link(
                                 "actions-source-settings",
-                                "Summary settings",
+                                i18n::t(Key::ActionsSummarySettings, cx),
                                 false,
                                 cx,
                                 Self::summary_settings,
@@ -410,7 +415,14 @@ impl ActionsView {
                 let (id, spoken) = if matches!(row, Row::Action(_)) {
                     let action = &results.actions[item];
                     (
-                        format!("action-item-row-{}-{}", action.meeting_id, action.action_id),
+                        format!(
+                            "action-item-row-{}-{}",
+                            action
+                                .meeting_id
+                                .as_ref()
+                                .map_or("", broscribe_core::MeetingId::as_str),
+                            action.action_id
+                        ),
                         format!(
                             "Action item · {} · {}",
                             action.text,
@@ -771,14 +783,16 @@ impl ActionsView {
                     )
                 },
             )
-            .child(self.source_link(
-                Row::Action(index),
-                pane,
-                data::meeting_title(item.meeting_title.as_deref()).to_owned(),
-                None,
-                selected,
-                cx,
-            ));
+            .when(item.meeting_id.is_some(), |facts| {
+                facts.child(self.source_link(
+                    Row::Action(index),
+                    pane,
+                    data::meeting_title(item.meeting_title.as_deref()).to_owned(),
+                    None,
+                    selected,
+                    cx,
+                ))
+            });
         [title.into_any_element(), facts.into_any_element()]
     }
 

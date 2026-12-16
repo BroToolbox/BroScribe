@@ -1,4 +1,4 @@
-use broscribe_core::ops::{self, ActionEdit, NewPersonSpec};
+use broscribe_core::ops::{self, NewPersonSpec};
 use broscribe_core::queue::{JobId, Queue};
 use broscribe_core::{Error, Result};
 use chrono::{DateTime, FixedOffset};
@@ -102,22 +102,6 @@ pub(super) fn add_person(ctx: &mut Ctx<'_>, spec: NewPersonSpec) -> Result<()> {
     let person = ops::with_index(&lib, |tx, index| ops::add_person(tx, index, &spec))?;
     ctx.emit(json!({ "person": person }), |out| {
         writeln!(out, "Added {}.", person.name)
-    })
-}
-
-pub(super) fn edit_action(
-    ctx: &mut Ctx<'_>,
-    meeting: &str,
-    action: &str,
-    edit: ActionEdit,
-) -> Result<()> {
-    let lib = ctx.library_existing(&ctx.config()?)?;
-    let id = meeting_id(meeting)?;
-    let action = ops::with_index(&lib, |tx, index| {
-        ops::edit_action(tx, index, &id, action, edit)
-    })?;
-    ctx.emit(json!({ "meeting_id": id, "action": action }), |out| {
-        writeln!(out, "Updated action {}.", action.id)
     })
 }
 

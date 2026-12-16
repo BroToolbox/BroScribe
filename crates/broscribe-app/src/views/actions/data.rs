@@ -4,7 +4,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use broscribe_core::index::{
-    ActionItem, ActionQuery, DecisionItem, DecisionQuery, Index, IndexDatabase, PersonSummary,
+    ActionItem, ActionQuery, ActionSource, DecisionItem, DecisionQuery, Index, IndexDatabase,
+    PersonSummary,
 };
 use broscribe_core::library::Library;
 use broscribe_core::schema::{Action, ActionStatus, StatusSource};
@@ -144,6 +145,8 @@ pub(super) fn meeting_title(title: Option<&str>) -> &str {
 pub(super) struct Catalog {
     actions: Vec<ActionItem>,
     decisions: Vec<DecisionItem>,
+    pub manual_actions: usize,
+    pub summary_meetings: usize,
     pub people: Vec<PersonSummary>,
     pub by_person: HashMap<PersonId, usize>,
     pub owners: Arc<[OptionItem]>,
@@ -152,6 +155,10 @@ pub(super) struct Catalog {
 }
 
 impl Catalog {
+    pub(super) fn is_empty(&self) -> bool {
+        self.actions.is_empty() && self.decisions.is_empty()
+    }
+
     fn read(index: &Index) -> Result<Self> {
         let actions = index.list_actions(&ActionQuery::default())?;
         let decisions = index.list_decisions(&DecisionQuery::default())?;
@@ -179,18 +186,32 @@ impl Catalog {
         let mut meetings = BTreeMap::new();
         for (id, title) in actions
             .iter()
-            .map(|item| (&item.meeting_id, &item.meeting_title))
+            .filter(|item| item.source == ActionSource::Summary)
+            .filter_map(|item| Some((item.meeting_id.as_ref()?, &item.meeting_title)))
             .chain(
                 decisions
                     .iter()
                     .map(|item| (&item.meeting_id, &item.meeting_title)),
             )
         {
-            meetings
-                .entry(id.clone())
-                .or_insert_with(|| meeting_title(title.as_deref()).to_owned());
+            meetings.entry(id).or_insert(title);
         }
-        let mut meetings: Vec<_> = meetings.into_iter().collect();
+        // A linked manual action adds a meeting to the filter, not a summary.
+        let summary_meetings = meetings.len();
+        let mut manual_actions = 0;
+        for item in actions
+            .iter()
+            .filter(|item| item.source == ActionSource::Manual)
+        {
+            manual_actions += 1;
+            if let Some(id) = &item.meeting_id {
+                meetings.entry(id).or_insert(&item.meeting_title);
+            }
+        }
+        let mut meetings: Vec<_> = meetings
+            .into_iter()
+            .map(|(id, title)| (id.clone(), meeting_title(title.as_deref()).to_owned()))
+            .collect();
         meetings.sort_by_key(|(id, title)| (title.to_lowercase(), id.clone()));
         let meetings = meetings
             .into_iter()
@@ -206,6 +227,8 @@ impl Catalog {
         Ok(Self {
             actions,
             decisions,
+            manual_actions,
+            summary_meetings,
             people,
             by_person,
             owners,
@@ -228,7 +251,7 @@ pub(super) fn read(
     catalog: Option<Arc<Catalog>>,
 ) -> Result<Results> {
     let today = Local::now().date_naive();
-    let index = match Index::open_readonly(lib.root()) {
+    let index = match Index::open_for_actions(lib) {
         Ok(index) => index,
         Err(Error::NotFound(_)) => {
             let health = Index::health(lib.root())?;
@@ -311,7 +334,7 @@ pub(super) fn read(
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Key {
-    pub meeting: MeetingId,
+    pub meeting: Option<MeetingId>,
     pub id: String,
 }
 
@@ -383,6 +406,7 @@ pub(super) struct Edit {
     pub key: Key,
     pub text: String,
     pub shown: StatusVersion,
+    revision: Option<String>,
     next: StatusChange,
 }
 
@@ -403,6 +427,7 @@ impl Edit {
             key: Key::from(item),
             text: item.text.clone(),
             shown: item.into(),
+            revision: item.revision.clone(),
             next: StatusChange::Set(next),
         }
     }
@@ -417,19 +442,51 @@ impl Edit {
 
 pub(super) fn write(lib: &Library, edit: Edit) -> Result<Edit> {
     let key = &edit.key;
+    if let Some(revision) = &edit.revision {
+        let updated = ops::with_index(lib, |tx, index| {
+            use broscribe_core::manual_actions;
+            match edit.next {
+                StatusChange::Set(status) => {
+                    manual_actions::set_status(tx, index, &key.id, status, Some(revision))
+                }
+                StatusChange::Restore(previous) => manual_actions::restore_status(
+                    tx,
+                    index,
+                    &key.id,
+                    previous.status,
+                    revision,
+                    previous.updated,
+                ),
+            }
+        })?;
+        return Ok(Edit {
+            next: StatusChange::Restore(edit.shown),
+            revision: Some(updated.revision()),
+            shown: StatusVersion {
+                status: updated.status,
+                updated: updated.status_updated_at,
+                ..edit.shown
+            },
+            ..edit
+        });
+    }
+    let meeting = key
+        .meeting
+        .as_ref()
+        .ok_or_else(|| Error::InvalidInput("Missing action meeting.".into()))?;
     // Check the status the person actually saw under the same writer lock
     // as the canonical write. Applies to Undo as well as the original edit.
     let updated = ops::with_index_checked(
         lib,
-        || edit.shown.check(lib, &key.meeting, &key.id),
+        || edit.shown.check(lib, meeting, &key.id),
         |tx, index| match edit.next {
             StatusChange::Set(status) => {
-                ops::set_action_status(tx, index, &key.meeting, &key.id, status)
+                ops::set_action_status(tx, index, meeting, &key.id, status)
             }
             StatusChange::Restore(previous) => ops::restore_action_status(
                 tx,
                 index,
-                &key.meeting,
+                meeting,
                 &key.id,
                 previous.status,
                 previous.source,
@@ -441,6 +498,7 @@ pub(super) fn write(lib: &Library, edit: Edit) -> Result<Edit> {
         key: edit.key,
         text: edit.text,
         shown: (&updated).into(),
+        revision: None,
         next: StatusChange::Restore(edit.shown),
     })
 }

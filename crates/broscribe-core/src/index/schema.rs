@@ -10,7 +10,9 @@ use crate::{Error, Result};
 /// Version of the SQL layout below; a mismatch requires `index rebuild`,
 /// except the versions [`is_migratable`] accepts, which [`migrate`]
 /// upgrades in place.
-pub const INDEX_SCHEMA_VERSION: u32 = 14;
+pub const INDEX_SCHEMA_VERSION: u32 = 15;
+pub(super) const MANUAL_ACTIONS_VERSION: u32 = 15;
+pub(super) const MANUAL_ACTIONS_BACKFILL: &str = "manual_actions_backfill";
 pub(super) const PRECISE_START_VERSION: u32 = 12;
 /// The first layout with Review placement evidence that accounts for visible conflicts.
 pub(super) const REVIEW_EVIDENCE_VERSION: u32 = 13;
@@ -314,9 +316,20 @@ pub(super) fn stored_version(conn: &Connection) -> Result<Option<u32>> {
     Ok(Some(value.and_then(|v| v.parse().ok()).unwrap_or(0)))
 }
 
+const MANUAL_TABLES: &str = "
+CREATE TABLE IF NOT EXISTS manual_actions(
+    action_id TEXT PRIMARY KEY, text TEXT NOT NULL, owner_person_id TEXT,
+    due TEXT, meeting_id TEXT, status TEXT NOT NULL, status_updated_at TEXT,
+    created_at TEXT NOT NULL, created_key TEXT NOT NULL, revision TEXT NOT NULL
+) WITHOUT ROWID;
+CREATE VIRTUAL TABLE IF NOT EXISTS manual_actions_fts USING fts5(
+    action_id UNINDEXED, text, tokenize='unicode61 remove_diacritics 2'
+);";
+
 /// Creates every table in an empty database and records the version.
 pub(super) fn create(conn: &Connection) -> Result<()> {
     conn.execute_batch(DDL).map_err(db)?;
+    conn.execute_batch(MANUAL_TABLES).map_err(db)?;
     conn.execute(
         "INSERT INTO meta(key, value) VALUES ('schema_version', ?1)",
         [INDEX_SCHEMA_VERSION.to_string()],
@@ -522,6 +535,13 @@ pub(super) fn migrate(conn: &Connection, from: u32) -> rusqlite::Result<()> {
             [PEOPLE_CRM_BACKFILL],
         )?;
     }
+    if from < MANUAL_ACTIONS_VERSION {
+        conn.execute_batch(MANUAL_TABLES)?;
+        conn.execute(
+            "INSERT OR REPLACE INTO meta(key,value) VALUES (?1,'1')",
+            [MANUAL_ACTIONS_BACKFILL],
+        )?;
+    }
     conn.execute(
         "UPDATE meta SET value = ?1 WHERE key = 'schema_version'",
         [INDEX_SCHEMA_VERSION.to_string()],
@@ -557,11 +577,13 @@ pub(super) fn mark_review_rebuild_required(conn: &Connection) -> rusqlite::Resul
 pub(super) struct PendingBackfill {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub people_crm: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub manual_actions: bool,
 }
 
 impl PendingBackfill {
     pub(super) fn any(self) -> bool {
-        self.people_crm
+        self.people_crm || self.manual_actions
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -586,7 +608,7 @@ pub(super) fn has_mark(conn: &Connection, key: &str) -> Result<bool> {
 /// Clears the mark of [`rebuild_required`] (inside a rebuild).
 pub(super) fn clear_rebuild_required(conn: &Connection) -> Result<()> {
     conn.execute(
-        "DELETE FROM meta WHERE key IN ('rebuild_required', 'review_rebuild_required', 'people_crm_backfill')",
+        "DELETE FROM meta WHERE key IN ('rebuild_required', 'review_rebuild_required', 'people_crm_backfill', 'manual_actions_backfill')",
         [],
     )
     .map_err(db)?;
@@ -655,6 +677,9 @@ pub(super) fn clear(conn: &Connection) -> Result<()> {
     .map_err(db)?;
     conn.execute("DELETE FROM meetings_fts", []).map_err(db)?;
     conn.execute("DELETE FROM enrichment_fts", []).map_err(db)?;
+    conn.execute("DELETE FROM manual_actions_fts", [])
+        .map_err(db)?;
+    conn.execute("DELETE FROM manual_actions", []).map_err(db)?;
     for table in DATA_TABLES {
         conn.execute(&format!("DELETE FROM {table}"), [])
             .map_err(db)?;

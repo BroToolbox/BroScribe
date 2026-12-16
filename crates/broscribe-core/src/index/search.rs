@@ -340,7 +340,7 @@ pub fn fts_query(text: &str) -> Option<String> {
 
 /// SQL display name of person alias `p` (NULL when unnamed), as
 /// `PeopleLookup::display_name`.
-fn display_name_sql(p: &str) -> String {
+pub(super) fn display_name_sql(p: &str) -> String {
     format!("CASE WHEN trim({p}.name) <> '' THEN {p}.name WHEN {p}.is_self = 1 THEN 'Me' END")
 }
 
@@ -1043,6 +1043,18 @@ fn fingerprint_filters(fp: &mut QueryFingerprint, q: &SearchQuery) -> Result<()>
 }
 
 impl Index {
+    /// Uses the Meetings filter's definition of a saved summary.
+    pub fn count_meetings_without_summary(&self) -> Result<usize> {
+        self.conn
+            .query_row(
+                &format!("SELECT count(*) FROM meetings m WHERE NOT {HAS_SUMMARY}"),
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|n| n as usize)
+            .map_err(db)
+    }
+
     /// Searches utterances.
     ///
     /// - [`SearchMode::Keyword`]: utterances matching the text, best match

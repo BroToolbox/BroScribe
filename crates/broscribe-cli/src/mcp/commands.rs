@@ -186,6 +186,7 @@ fn check_command(command: &Command) -> Result<()> {
             }
             | Command::Settings {
                 action: SettingsCmd::LibraryFolder { path: Some(_) }
+                    | SettingsCmd::ManualActionsOnDelete { value: Some(_) }
                     | SettingsCmd::ImportHandling {
                         value: Some(HandlingArg::Move)
                     }

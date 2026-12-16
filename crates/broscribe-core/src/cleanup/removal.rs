@@ -386,6 +386,10 @@ pub struct PendingEntry {
 /// Durable bindings kept together so a pending entry remains compact.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingIdentity {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) forget_action_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) manual_actions: Option<crate::lifecycle::AdmittedManualActions>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     profile_id: Option<Box<str>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -421,6 +425,25 @@ impl PendingEntry {
                     .items
                     .iter()
                     .any(|item| item.reason == Doubt::RestoreLedger))
+    }
+
+    fn inherit_bindings(&mut self, old: &Self) {
+        if self.identity.discard_digest.is_none() {
+            self.identity.discard_digest = old.identity.discard_digest;
+        }
+        // An untouched request may have been confirmed again against a new preview.
+        if !self.is_meeting_preview()
+            && !old.is_meeting_preview()
+            && old.identity.manual_actions.is_some()
+            && (!old.untouched || self.identity.manual_actions.is_none())
+        {
+            self.identity
+                .manual_actions
+                .clone_from(&old.identity.manual_actions);
+        }
+        if self.capture_files.is_none() && self.discard_digest() == old.discard_digest() {
+            self.capture_files.clone_from(&old.capture_files);
+        }
     }
 
     pub fn can_keep_discard(&self) -> bool {
@@ -1349,6 +1372,7 @@ struct Item {
 /// carried out only by [`remove`].
 #[derive(Clone, Debug)]
 pub struct Removal {
+    pub(crate) forget_action_ids: Vec<String>,
     target: Target,
     title: Option<String>,
     /// What a failed record change names.
@@ -1356,6 +1380,7 @@ pub struct Removal {
     items: Vec<Item>,
     record_after: Option<usize>,
     meeting_index: Vec<MeetingId>,
+    pub(crate) manual_actions: Option<crate::lifecycle::AdmittedManualActions>,
     pub delete_now: bool,
     untouched: bool,
     left: Vec<(PathBuf, Left)>,
@@ -1450,6 +1475,8 @@ impl Removal {
             items: Vec::new(),
             record_after: None,
             meeting_index: Vec::new(),
+            manual_actions: None,
+            forget_action_ids: Vec::new(),
             delete_now: false,
             untouched: true,
             left: Vec::new(),
@@ -2025,6 +2052,14 @@ impl Removal {
             untouched: self.untouched,
             preview_only: false,
         };
+        entry
+            .identity
+            .forget_action_ids
+            .clone_from(&self.forget_action_ids);
+        entry
+            .identity
+            .manual_actions
+            .clone_from(&self.manual_actions);
         entry.set_advice_in(self.library_root.as_deref());
         entry
     }
@@ -3191,12 +3226,7 @@ pub fn put_pending_batch(tx: &WriteTx<'_>, entries: &[PendingEntry]) -> Result<V
             let old = &list[idx];
             old.check_profile(tx.library())?;
             entry.untouched &= old.untouched;
-            if entry.identity.discard_digest.is_none() {
-                entry.identity.discard_digest = old.identity.discard_digest;
-            }
-            if entry.capture_files.is_none() && entry.discard_digest() == old.discard_digest() {
-                entry.capture_files.clone_from(&old.capture_files);
-            }
+            entry.inherit_bindings(old);
             if pending_entry_unchanged(old, &entry) {
                 results.push(old.clone());
                 continue;
@@ -3220,6 +3250,9 @@ pub fn put_pending_batch(tx: &WriteTx<'_>, entries: &[PendingEntry]) -> Result<V
 
 fn normalize_pending_entry(tx: &WriteTx<'_>, raw: &PendingEntry) -> Result<PendingEntry> {
     let mut entry = raw.clone();
+    if entry.is_meeting_preview() {
+        entry.identity.manual_actions = None;
+    }
     // The ledger's repair outlives this request (ledger::repair_file).
     let mut has_ledger_repair = false;
     for item in entry
@@ -3278,12 +3311,7 @@ fn store_pending(
         if !rollback_untouched {
             entry.untouched &= old.untouched;
         }
-        if entry.identity.discard_digest.is_none() {
-            entry.identity.discard_digest = old.identity.discard_digest;
-        }
-        if entry.capture_files.is_none() && entry.discard_digest() == old.discard_digest() {
-            entry.capture_files.clone_from(&old.capture_files);
-        }
+        entry.inherit_bindings(old);
         if !rewrite && pending_entry_unchanged(old, &entry) {
             return Ok(old.clone());
         }

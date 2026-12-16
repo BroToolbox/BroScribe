@@ -318,7 +318,6 @@ pub(super) struct PersonRevisionInput {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct MeetingInput {
-    /// `m-xxxxxx`
     pub(super) meeting_id: String,
 }
 
@@ -332,7 +331,6 @@ pub(super) struct PersonInput {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct SpeakerInput {
-    /// `m-xxxxxx`
     pub(super) meeting_id: String,
     /// `S1`, `S2`, …
     pub(super) speaker_id: String,
@@ -384,7 +382,6 @@ pub(super) struct ModelHealthInput {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct FindTranscriptInput {
-    /// `m-xxxxxx`
     pub(super) meeting_id: String,
     /// Literal text or speaker label.
     pub(super) query: String,

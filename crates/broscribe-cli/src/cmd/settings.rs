@@ -16,6 +16,32 @@ use crate::cli::{
 
 pub(super) fn run(ctx: &mut Ctx<'_>, action: SettingsCmd) -> Result<()> {
     match action {
+        SettingsCmd::ManualActionsOnDelete { value } => {
+            use broscribe_core::config::MeetingDeleteActions;
+            let config = if let Some(value) = value {
+                Config::update(ctx.data_dir(), |config| {
+                    ctx.check_request_cancelled()?;
+                    config.actions.on_meeting_delete = value;
+                    Ok(())
+                })?
+                .0
+            } else {
+                ctx.config()?
+            };
+            let choice = config.actions.on_meeting_delete;
+            let text = match choice {
+                MeetingDeleteActions::Ask => {
+                    "Ask what to do with linked manual actions when deleting a meeting."
+                }
+                MeetingDeleteActions::Keep => {
+                    "Keep manual actions and unlink them from the deleted meeting."
+                }
+                MeetingDeleteActions::Delete => "Delete linked manual actions with the meeting.",
+            };
+            ctx.emit(json!({"on_meeting_delete": choice}), |out| {
+                writeln!(out, "{text}")
+            })
+        }
         SettingsCmd::TextSize { value } => {
             let config = if let Some(value) = value {
                 Config::update(ctx.data_dir(), |config| {
