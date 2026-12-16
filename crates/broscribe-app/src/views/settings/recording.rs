@@ -1,0 +1,869 @@
+//! Settings › Recording pane: microphone, in-call recognition, meeting
+//! app detection policies, and system checks.
+
+use broscribe_core::config::UiSpeakerNaming;
+use broscribe_platform::{HostPlatform, SystemSettingsOpener as _};
+
+use crate::i18n::{self, Key, Locale};
+
+use super::render::{settings_card, settings_card_row, settings_section, switch_setting};
+use super::*;
+
+fn meeting_apps_notice_in(
+    locale: Locale,
+    apps: &[MeetingApp],
+    detection_off: bool,
+) -> Option<&'static str> {
+    if detection_off {
+        Some(i18n::t_in(
+            locale,
+            Key::SettingsRecordingMeetingAppsDetectionOff,
+        ))
+    } else if apps.is_empty() {
+        Some(i18n::t_in(locale, Key::SettingsRecordingMeetingAppsEmpty))
+    } else {
+        None
+    }
+}
+
+impl SettingsView {
+    pub(super) fn append_recording_pane(
+        &self,
+        content: kit::ScrollArea,
+        cx: &mut Context<Self>,
+    ) -> kit::ScrollArea {
+        let recording_card = settings_card(cx)
+            .child(settings_card_row(false, cx).child(self.render_mic(cx)))
+            .child(settings_card_row(true, cx).child(self.render_live_identity(cx)))
+            .child(settings_card_row(true, cx).child(self.render_speaker_activity(cx)))
+            .child(settings_card_row(true, cx).child(self.render_visual_fallback(cx)))
+            .child(settings_card_row(true, cx).child(self.render_consent_reminder(cx)));
+        content
+            .child(recording_card)
+            .child(self.render_meeting_apps(cx))
+            .child(self.render_system_checks(cx))
+    }
+
+    pub(super) fn render_consent_reminder(&self, cx: &Context<Self>) -> impl IntoElement {
+        let locale = i18n::locale(cx);
+        let enabled = self.state.read(cx).config().consent_reminder;
+        let control = Switch::new("consent-reminder")
+            .when(self.use_vertical_fields(cx), |switch| switch.large())
+            .checked(enabled)
+            .disabled(self.saving.contains("consent-reminder"))
+            .on_change(cx.listener(|this, checked, _, cx| {
+                let enabled = *checked;
+                this.apply_setting(
+                    "consent-reminder",
+                    move |config| config.consent_reminder = enabled,
+                    cx,
+                );
+            }));
+        switch_setting(
+            "consent-reminder-label",
+            "consent-reminder-state",
+            i18n::t_in(locale, Key::SettingsRecordingConsentTitle),
+            (
+                "consent-reminder-help",
+                i18n::t_in(locale, Key::SettingsRecordingConsentNote),
+            ),
+            enabled,
+            control,
+            cx,
+        )
+        .children(self.setting_notice("consent-reminder", cx))
+    }
+
+    /// `[live] identity`, read by the recording agent while it records.
+    pub(super) fn render_live_identity(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let locale = i18n::locale(cx);
+        let on = self.state.read(cx).config().live_identity_enabled();
+        let control = Switch::new("live-identity")
+            .when(self.use_vertical_fields(cx), |switch| switch.large())
+            .checked(on)
+            .disabled(self.saving.contains("live-identity"))
+            .on_change(cx.listener(|this, checked, _, cx| this.set_live_identity(*checked, cx)));
+        switch_setting(
+            "settings-live-identity-title",
+            "settings-live-identity-state",
+            i18n::t_in(locale, Key::SettingsRecordingLiveIdentityTitle),
+            (
+                "settings-live-identity-note",
+                i18n::t_in(locale, Key::SettingsRecordingLiveIdentityNote),
+            ),
+            on,
+            control,
+            cx,
+        )
+        .children(self.setting_notice("live-identity", cx))
+    }
+
+    /// `[readers] speaker_activity` (`auto` | `suggest` | `off`).
+    pub(super) fn render_speaker_activity(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let locale = i18n::locale(cx);
+        let current = self.state.read(cx).config().readers.speaker_activity_mode();
+        let saving = self.saving.contains("speaker-activity");
+        let title_text = i18n::t_in(locale, Key::SettingsRecordingSpeakerActivityTitle);
+        let note_key = match current {
+            UiSpeakerNaming::Auto => Key::SettingsRecordingSpeakerActivityNoteAuto,
+            UiSpeakerNaming::Suggest => Key::SettingsRecordingSpeakerActivityNoteSuggest,
+            UiSpeakerNaming::Off => Key::SettingsRecordingSpeakerActivityNoteOff,
+        };
+        let mut group =
+            ChoiceGroup::new(kit::choice_row(), "settings-speaker-activity", title_text)
+                .segmented();
+        for (ix, (choice, label_key)) in [
+            (
+                UiSpeakerNaming::Auto,
+                Key::SettingsRecordingSpeakerActivityAuto,
+            ),
+            (
+                UiSpeakerNaming::Suggest,
+                Key::SettingsRecordingSpeakerActivitySuggest,
+            ),
+            (
+                UiSpeakerNaming::Off,
+                Key::SettingsRecordingSpeakerActivityOff,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            group = group.option(kit::radio_option(
+                ("speaker-activity", ix),
+                i18n::t_in(locale, label_key),
+                choice == current,
+                !saving,
+                cx,
+                move |this, _, cx| this.set_speaker_activity(choice, cx),
+            ));
+        }
+        kit::stack()
+            .items_stretch()
+            .child(kit::field_row(
+                "settings-speaker-activity-title",
+                title_text,
+                Some((
+                    "settings-speaker-activity-note".into(),
+                    i18n::t_in(locale, note_key).into(),
+                )),
+                self.use_vertical_fields(cx),
+                |_| group,
+                cx,
+            ))
+            .children(self.setting_notice("speaker-activity", cx))
+    }
+
+    /// `[readers] visual_fallback` (`true` | `false`).
+    pub(super) fn render_visual_fallback(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let locale = i18n::locale(cx);
+        let on = self
+            .state
+            .read(cx)
+            .config()
+            .readers
+            .visual_fallback_enabled();
+        let host = NativePlatform::host_platform();
+        let note_key = match host {
+            HostPlatform::MacOs => Key::SettingsRecordingVisualFallbackNoteMacos,
+            HostPlatform::Windows => Key::SettingsRecordingVisualFallbackNoteWindows,
+            HostPlatform::Linux => Key::SettingsRecordingVisualFallbackNoteLinux,
+        };
+        let control = Switch::new("visual-fallback")
+            .when(self.use_vertical_fields(cx), |switch| switch.large())
+            .checked(on)
+            .disabled(self.saving.contains("visual-fallback"))
+            .on_change(cx.listener(|this, checked, _, cx| this.set_visual_fallback(*checked, cx)));
+        switch_setting(
+            "settings-visual-fallback-title",
+            "settings-visual-fallback-state",
+            i18n::t_in(locale, Key::SettingsRecordingVisualFallbackTitle),
+            (
+                "settings-visual-fallback-note",
+                i18n::t_in(locale, note_key),
+            ),
+            on,
+            control,
+            cx,
+        )
+        .children(self.setting_notice("visual-fallback", cx))
+        .when(host == HostPlatform::Linux, |el| {
+            el.child(self.render_linux_ocr_install(cx))
+        })
+    }
+
+    /// Optional local OCR model install status & action on Linux.
+    fn render_linux_ocr_install(&self, cx: &mut Context<Self>) -> Div {
+        use broscribe_platform::visual::{LINUX_OCR_MODEL_BYTES, LINUX_OCR_MODEL_ID};
+        let locale = i18n::locale(cx);
+        let catalog = self.state.read(cx).model_catalog().read(cx);
+        let row = catalog
+            .list()
+            .rows
+            .iter()
+            .find(|r| r.id == LINUX_OCR_MODEL_ID);
+        let installed = row.is_some_and(ModelRow::installed);
+        let size = row.map_or(LINUX_OCR_MODEL_BYTES, |r| r.bytes);
+        let pull = catalog.pulls().get(LINUX_OCR_MODEL_ID);
+        let busy = self.model_actions_busy(cx);
+        let mut box_el = div().flex().flex_col().gap_1().pt_1();
+        match pull {
+            Some(PullState::Running(pct)) => {
+                let label = match pct {
+                    Some(p) => {
+                        let pct = crate::ui::format::percent(*p);
+                        i18n::fmt_in(
+                            locale,
+                            Key::SettingsRecordingLinuxOcrDownloadingPct,
+                            &[("pct", &pct)],
+                        )
+                    }
+                    None => i18n::t_in(locale, Key::SettingsRecordingLinuxOcrDownloading).into(),
+                };
+                box_el = box_el.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(kit::status_line(
+                            "settings-linux-ocr-status",
+                            kit::StatusKind::Pending,
+                            label,
+                            cx,
+                        ))
+                        .child(
+                            Button::new("settings-linux-ocr-cancel")
+                                .label(i18n::t_in(locale, Key::CommonCancel))
+                                .outline()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.cancel_pull(LINUX_OCR_MODEL_ID, cx);
+                                })),
+                        ),
+                );
+            }
+            Some(PullState::Cancelling) => {
+                box_el = box_el.child(kit::status_line(
+                    "settings-linux-ocr-status",
+                    kit::StatusKind::Pending,
+                    i18n::t_in(locale, Key::SettingsRecordingLinuxOcrCanceling),
+                    cx,
+                ));
+            }
+            _ if installed => {
+                box_el = box_el.child(kit::status_line(
+                    "settings-linux-ocr-status",
+                    kit::StatusKind::Done,
+                    i18n::t_in(locale, Key::SettingsRecordingLinuxOcrInstalled),
+                    cx,
+                ));
+            }
+            _ if !NativePlatform::window_titles_available() => {
+                box_el = box_el.child(kit::status_line(
+                    "settings-linux-ocr-status",
+                    kit::StatusKind::Attention,
+                    i18n::t_in(locale, Key::SettingsRecordingLinuxOcrUnavailable),
+                    cx,
+                ));
+            }
+            _ => {
+                let bytes = crate::ui::format::bytes_in(locale, size);
+                box_el = box_el.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(kit::status_line(
+                            "settings-linux-ocr-status",
+                            kit::StatusKind::Attention,
+                            i18n::fmt_in(
+                                locale,
+                                Key::SettingsRecordingLinuxOcrNotInstalled,
+                                &[("bytes", &bytes)],
+                            ),
+                            cx,
+                        ))
+                        .child(
+                            Button::new("settings-linux-ocr-download")
+                                .label(i18n::t_in(locale, Key::SettingsRecordingLinuxOcrDownload))
+                                .outline()
+                                .disabled(busy)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.pull_model(
+                                        LINUX_OCR_MODEL_ID.into(),
+                                        false,
+                                        None,
+                                        false,
+                                        cx,
+                                    );
+                                })),
+                        ),
+                );
+                if let Some(PullState::Failed(err)) = pull {
+                    box_el = box_el.child(kit::status_line(
+                        "settings-linux-ocr-error",
+                        kit::StatusKind::Failed,
+                        err.clone(),
+                        cx,
+                    ));
+                }
+            }
+        }
+        box_el
+    }
+
+    fn mic_choices(&self, label: SharedString, cx: &Context<Self>) -> crate::ui::select::Picker {
+        let locale = i18n::locale(cx);
+        let pinned = self.state.read(cx).config().audio.pinned_mic.as_deref();
+        let options = mic_options_in(locale, self.mics.devices.as_deref(), pinned)
+            .into_iter()
+            .map(|option| {
+                crate::ui::select::OptionItem::new(option.target.unwrap_or_default(), option.label)
+            })
+            .collect();
+        crate::ui::select::Picker::new(
+            "settings-mic-options",
+            label,
+            options,
+            pinned.unwrap_or_default(),
+            cx,
+            |this, id, _, cx| this.pin_mic((!id.is_empty()).then(|| id.to_owned()), cx),
+        )
+        .searchable(false)
+        .disabled(self.mics.pinning)
+    }
+
+    pub(super) fn render_mic(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let locale = i18n::locale(cx);
+        let m = &self.mics;
+        let vertical = self.use_vertical_fields(cx);
+        let label = i18n::t_in(locale, Key::SettingsRecordingMicTitle);
+        let leading = kit::stack()
+            .items_stretch()
+            .gap_1()
+            .when_else(
+                vertical,
+                |el| el.w_full().min_w_0().flex_none(),
+                |el| el.flex_1().min_w(gpui::rems(15.)),
+            )
+            .child(crate::ui::subheading("settings-mic-title", label).text_role(TextRole::Label))
+            .child(muted(
+                "settings-mic-note",
+                i18n::t_in(locale, Key::SettingsRecordingMicNote),
+                cx,
+            ));
+        let picker = div()
+            .min_w_0()
+            .when_else(
+                vertical,
+                |el| el.w_full().max_w(gpui::rems(26.)),
+                |el| el.w(gpui::rems(18.)).max_w_full(),
+            )
+            .child(kit::focus_target(self.mic_choices(label.into(), cx)));
+        kit::stack()
+            .id("settings-mic")
+            .items_stretch()
+            .w_full()
+            .child(
+                div()
+                    .flex()
+                    .gap(kit::CONTROL_GAP)
+                    .w_full()
+                    .when(vertical, |row| row.flex_col().items_start())
+                    .when(!vertical, |row| row.flex_wrap().items_center())
+                    .child(leading)
+                    .child(picker),
+            )
+            .when(m.pinning, |el| {
+                el.child(kit::status_line(
+                    "settings-mic-changing",
+                    StatusKind::Pending,
+                    i18n::t_in(locale, Key::SettingsRecordingMicSwitching),
+                    cx,
+                ))
+            })
+            .when_some(
+                self.state
+                    .read(cx)
+                    .config()
+                    .audio
+                    .pinned_mic
+                    .as_deref()
+                    .filter(|id| {
+                        m.devices
+                            .as_ref()
+                            .is_some_and(|devices| devices.iter().all(|d| d.id != *id))
+                    }),
+                |el, id| {
+                    el.child(kit::status_line(
+                        "settings-mic-disconnected",
+                        StatusKind::Attention,
+                        i18n::fmt_in(locale, Key::SettingsRecordingMicDisconnected, &[("id", id)]),
+                        cx,
+                    ))
+                },
+            )
+            .when(m.loading && m.devices.is_none(), |el| {
+                el.child(kit::status_line(
+                    "settings-mic-loading",
+                    StatusKind::Pending,
+                    i18n::t_in(locale, Key::SettingsRecordingMicLoading),
+                    cx,
+                ))
+            })
+            .when_some(m.error.clone(), |el, e| {
+                el.child(kit::retry_line(
+                    "settings-mic-error",
+                    e,
+                    cx,
+                    |this, _, cx| this.load_mics(cx),
+                ))
+            })
+            .when_some(m.result.clone(), |el, result| {
+                let (kind, text) = outcome(result);
+                el.child(kit::status_line("settings-mic-result", kind, text, cx))
+            })
+    }
+
+    pub(super) fn render_meeting_apps(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let locale = i18n::locale(cx);
+        let apps = match &self.meeting_apps {
+            None => {
+                let card =
+                    settings_card(cx).child(settings_card_row(false, cx).child(kit::status_line(
+                        "meeting-apps-loading",
+                        StatusKind::Pending,
+                        i18n::t_in(locale, Key::SettingsRecordingMeetingAppsLoading),
+                        cx,
+                    )));
+                return settings_section(
+                    "recording-meeting-apps",
+                    i18n::t_in(locale, Key::SettingsRecordingMeetingAppsHeading),
+                    Some((
+                        "recording-meeting-apps-help",
+                        i18n::t_in(locale, Key::SettingsRecordingMeetingAppsHelp).into(),
+                    )),
+                    card,
+                    cx,
+                );
+            }
+            Some(Err(cause)) => {
+                let card = settings_card(cx).child(settings_card_row(false, cx).child(
+                    kit::retry_line("meeting-apps-error", cause.clone(), cx, |this, _, cx| {
+                        this.load_meeting_apps(cx)
+                    }),
+                ));
+                return settings_section(
+                    "recording-meeting-apps",
+                    i18n::t_in(locale, Key::SettingsRecordingMeetingAppsHeading),
+                    Some((
+                        "recording-meeting-apps-help",
+                        i18n::t_in(locale, Key::SettingsRecordingMeetingAppsHelp).into(),
+                    )),
+                    card,
+                    cx,
+                );
+            }
+            Some(Ok(apps)) => apps,
+        };
+        let notice = meeting_apps_notice_in(locale, apps, self.detection_off);
+        let mut card = settings_card(cx);
+        for (index, app) in apps.iter().enumerate() {
+            let id = app.id.clone();
+            let status = self.detection_results.get(&id);
+            let picker = crate::ui::select::Picker::new(
+                format!("meeting-policy-{id}"),
+                i18n::fmt_in(
+                    locale,
+                    Key::SettingsRecordingMeetingAppsPickerAria,
+                    &[("name", &app.name)],
+                ),
+                vec![
+                    crate::ui::select::OptionItem::new(
+                        "auto",
+                        i18n::t_in(locale, Key::SettingsRecordingPolicyAuto),
+                    ),
+                    crate::ui::select::OptionItem::new(
+                        "ask",
+                        i18n::t_in(locale, Key::SettingsRecordingPolicyAsk),
+                    ),
+                    crate::ui::select::OptionItem::new(
+                        "off",
+                        i18n::t_in(locale, Key::SettingsRecordingPolicyOff),
+                    ),
+                ],
+                app.policy.as_deref().unwrap_or_default(),
+                cx,
+                move |this, policy, _, cx| {
+                    this.change_meeting_policy(id.clone(), policy.to_owned(), cx)
+                },
+            )
+            .searchable(false)
+            .disabled(status.is_some_and(|(kind, _)| *kind == StatusKind::Pending));
+            let installed_key = match app.installed {
+                Some(true) => Key::SettingsRecordingAppInstalled,
+                Some(false) => Key::SettingsRecordingAppNotInstalled,
+                None => Key::SettingsRecordingAppStatusUnknown,
+            };
+            card = card.child(
+                settings_card_row(index != 0, cx)
+                    .child(kit::field_row(
+                        format!("meeting-app-{}", app.id),
+                        app.name.clone(),
+                        Some((
+                            format!("meeting-app-status-{}", app.id).into(),
+                            i18n::t_in(locale, installed_key).into(),
+                        )),
+                        self.use_vertical_fields(cx),
+                        |_| {
+                            div()
+                                .min_w_0()
+                                .w(gpui::rems(13.5))
+                                .max_w_full()
+                                .child(picker)
+                        },
+                        cx,
+                    ))
+                    .children(status.map(|(kind, text)| {
+                        kit::status_line(
+                            format!("meeting-app-result-{}", app.id),
+                            *kind,
+                            text.clone(),
+                            cx,
+                        )
+                    })),
+            );
+        }
+        let body = kit::stack()
+            .items_stretch()
+            .gap(kit::SPACE_2)
+            .when_some(notice, |stack, text| {
+                stack.child(kit::status_line(
+                    "meeting-apps-attention",
+                    StatusKind::Attention,
+                    text,
+                    cx,
+                ))
+            })
+            .when(!apps.is_empty(), |stack| stack.child(card));
+        kit::stack()
+            .flex_none()
+            .items_stretch()
+            .gap(kit::SPACE_2)
+            .child(
+                kit::stack()
+                    .items_stretch()
+                    .gap(kit::SPACE_HALF)
+                    .child(heading(
+                        "recording-meeting-apps",
+                        i18n::t_in(locale, Key::SettingsRecordingMeetingAppsHeading),
+                    ))
+                    .child(muted(
+                        "recording-meeting-apps-help",
+                        i18n::t_in(locale, Key::SettingsRecordingMeetingAppsHelp),
+                        cx,
+                    )),
+            )
+            .child(body)
+    }
+
+    pub(super) fn render_system_checks(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let locale = i18n::locale(cx);
+        let opener = NativePlatform::system_settings();
+        let platform = opener.host_platform();
+        let accessibility_trusted = NativePlatform::app_ui_reader().is_trusted();
+        let value = self
+            .permissions
+            .as_ref()
+            .and_then(|result| result.as_ref().ok());
+        let mut card = settings_card(cx);
+        let mut row_count = 0usize;
+        for spec in SYSTEM_CHECKS {
+            if !opener.supports(spec.pane) {
+                continue;
+            }
+            let divided = row_count > 0;
+            row_count += 1;
+            let status = permission_status_badge(
+                value,
+                self.notifications_permission,
+                spec.id,
+                spec.pane,
+                accessibility_trusted,
+            );
+            let (tone, badge_key) = match status {
+                PermissionStatusBadge::Allowed => {
+                    (kit::BadgeTone::Strong, Key::SettingsRecordingPermAllowed)
+                }
+                PermissionStatusBadge::NotAllowed => (
+                    kit::BadgeTone::Attention,
+                    Key::SettingsRecordingPermNotAllowed,
+                ),
+                PermissionStatusBadge::NotAsked => {
+                    (kit::BadgeTone::Quiet, Key::SettingsRecordingPermNotAsked)
+                }
+                PermissionStatusBadge::Unknown => {
+                    (kit::BadgeTone::Quiet, Key::SettingsRecordingPermUnknown)
+                }
+            };
+            let open_key = if platform == HostPlatform::Windows {
+                Key::SettingsRecordingOpenPrivacySettings
+            } else {
+                Key::SettingsRecordingOpenSystemSettings
+            };
+            let check_id = spec.id;
+            let label_text = i18n::t_in(locale, spec.label);
+            let badge_words = i18n::t_in(locale, badge_key);
+            let open_label = i18n::t_in(locale, open_key);
+            let tooltip_text = i18n::fmt_in(
+                locale,
+                Key::SettingsRecordingOpenSystemSettingsTooltip,
+                &[("label", label_text)],
+            );
+            let pane = spec.pane;
+            card = card.child(settings_card_row(divided, cx).child(kit::field_row(
+                format!("system-check-{check_id}"),
+                label_text,
+                Some((
+                    format!("system-check-{check_id}-help").into(),
+                    i18n::t_in(locale, spec.help).into(),
+                )),
+                self.use_vertical_fields(cx),
+                |_| {
+                    row()
+                        .child(
+                            kit::badge(tone, badge_words, cx)
+                                .id(format!("system-check-{check_id}-state"))
+                                .spoken(Role::Label, badge_words),
+                        )
+                        .child(
+                            Button::new(format!("system-check-{check_id}-open"))
+                                .label(open_label)
+                                .small()
+                                .outline()
+                                .tooltip(tooltip_text)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open_system_settings_pane(pane, cx);
+                                })),
+                        )
+                },
+                cx,
+            )));
+        }
+        let audio = match &self.audio_check_names {
+            Some((mic, output)) => i18n::fmt_in(
+                locale,
+                Key::SettingsRecordingAudioCheckMeasured,
+                &[("mic", mic), ("output", output)],
+            ),
+            None if !self.state.read(cx).config().audio_checks.is_empty() => {
+                i18n::t_in(locale, Key::SettingsRecordingAudioCheckMeasuredUnnamed).to_owned()
+            }
+            None => i18n::t_in(locale, Key::SettingsRecordingAudioCheckNotRun).to_owned(),
+        };
+        card = card.child(settings_card_row(row_count > 0, cx).child(kit::field_row(
+            "recording-audio-check",
+            i18n::t_in(locale, Key::SettingsRecordingAudioCheckTitle),
+            Some(("recording-audio-check-state".into(), audio.into())),
+            self.use_vertical_fields(cx),
+            |_| {
+                Button::new("recording-run-audio-check")
+                    .label(i18n::t_in(locale, Key::SettingsRecordingAudioCheckRun))
+                    .outline()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_setup_step(Step::AudioCheck, window, cx)
+                    }))
+            },
+            cx,
+        )));
+        kit::stack()
+            .flex_none()
+            .items_stretch()
+            .gap(kit::SPACE_2)
+            .child(settings_section(
+                "recording-system-checks",
+                i18n::t_in(locale, Key::SettingsRecordingSystemChecksHeading),
+                None,
+                card,
+                cx,
+            ))
+            .children(self.setting_notice("system-checks", cx))
+            .children(self.setting_notice("setup", cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::views::settings::tests::{draw_twice, settings_root_window_with};
+    use gpui::{Modifiers, Role, TestAppContext};
+
+    #[test]
+    fn macos_screen_recording_fallback_copy_preserved() {
+        let en = i18n::t_in(Locale::EnUs, Key::SettingsRecordingVisualFallbackNoteMacos);
+        assert!(en.contains("Screen Recording"), "{en}");
+        assert!(
+            !i18n::t_in(Locale::FrFr, Key::SettingsRecordingVisualFallbackNoteMacos).is_empty()
+        );
+        assert!(
+            !i18n::t_in(Locale::PtBr, Key::SettingsRecordingVisualFallbackNoteMacos).is_empty()
+        );
+    }
+
+    #[gpui::test]
+    fn speaker_activity_segmented_control_updates_dynamic_note_and_config(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, view, visual) = settings_root_window_with(
+            cx,
+            dir.path(),
+            Config::default(),
+            dir.path().join("synthetic-cli"),
+        );
+        let data_dir = state.read_with(visual, |state, _| state.paths().data_dir.clone());
+        visual.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.set_page(SettingsPage::Recording, window, cx);
+            });
+        });
+        visual.run_until_parked();
+
+        let click_choice = |visual: &mut gpui::VisualTestContext, label: &str| {
+            draw_twice(visual);
+            let center = visual.update(|window, _| {
+                gpui::base::test_support::snapshots(window)
+                    .into_iter()
+                    .find(|node| {
+                        node.role() == Some(Role::RadioButton) && node.label() == Some(label)
+                    })
+                    .unwrap_or_else(|| panic!("missing speaker-activity option {label}"))
+                    .bounds()
+                    .center()
+            });
+            visual.simulate_click(center, Modifiers::none());
+            visual.run_until_parked();
+        };
+
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            let group = &tree.nodes[tree.find("settings-speaker-activity")];
+            assert_eq!(group.role, "RadioGroup");
+            assert_eq!(group.children.len(), 3);
+            assert_eq!(
+                tree.read(tree.find("settings-speaker-activity-note")).1,
+                i18n::t_in(Locale::EnUs, Key::SettingsRecordingSpeakerActivityNoteAuto)
+            );
+        });
+
+        click_choice(visual, "Suggest only");
+        assert_eq!(
+            Config::load(&data_dir).unwrap().readers.speaker_activity,
+            Some(UiSpeakerNaming::Suggest)
+        );
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("settings-speaker-activity-note")).1,
+                i18n::t_in(
+                    Locale::EnUs,
+                    Key::SettingsRecordingSpeakerActivityNoteSuggest
+                )
+            );
+        });
+
+        click_choice(visual, "Off");
+        assert_eq!(
+            Config::load(&data_dir).unwrap().readers.speaker_activity,
+            Some(UiSpeakerNaming::Off)
+        );
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("settings-speaker-activity-note")).1,
+                i18n::t_in(Locale::EnUs, Key::SettingsRecordingSpeakerActivityNoteOff)
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn system_checks_render_status_badges_with_open_button(cx: &mut TestAppContext) {
+        use broscribe_platform::SettingsPane;
+
+        assert_eq!(
+            permission_status_badge(
+                Some(&serde_json::json!({
+                    "microphone": "granted",
+                    "system_audio": "denied",
+                })),
+                Some("not_determined"),
+                "microphone",
+                SettingsPane::Microphone,
+                false,
+            ),
+            PermissionStatusBadge::Allowed
+        );
+        assert_eq!(
+            permission_status_badge(
+                Some(&serde_json::json!({"system_audio": "denied"})),
+                None,
+                "system_audio",
+                SettingsPane::SystemAudio,
+                false,
+            ),
+            PermissionStatusBadge::NotAllowed
+        );
+        assert_eq!(
+            permission_status_badge(
+                None,
+                Some("not_determined"),
+                "notifications",
+                SettingsPane::Notifications,
+                false,
+            ),
+            PermissionStatusBadge::NotAsked
+        );
+
+        if !NativePlatform::system_settings().supports(SettingsPane::Microphone) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (_, view, visual) = settings_root_window_with(
+            cx,
+            dir.path(),
+            Config::default(),
+            dir.path().join("synthetic-cli"),
+        );
+        visual.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.set_page(SettingsPage::Recording, window, cx);
+                view.permissions = Some(Ok(serde_json::json!({
+                    "microphone": "granted",
+                    "system_audio": "denied",
+                })));
+                view.notifications_permission = Some("not_determined");
+                cx.notify();
+            });
+        });
+        draw_twice(visual);
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("system-check-microphone-state")),
+                ("Label", "Allowed")
+            );
+            assert!(!tree.all("system-check-microphone-open").is_empty());
+            if NativePlatform::system_settings().supports(SettingsPane::SystemAudio) {
+                assert_eq!(
+                    tree.read(tree.find("system-check-system_audio-state")),
+                    ("Label", "Not allowed")
+                );
+            }
+            if NativePlatform::system_settings().supports(SettingsPane::Notifications) {
+                assert_eq!(
+                    tree.read(tree.find("system-check-notifications-state")),
+                    ("Label", "Not asked yet")
+                );
+            }
+        });
+    }
+}

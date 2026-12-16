@@ -22,7 +22,9 @@ pub mod providers;
 pub mod templates;
 pub mod update;
 
-use broscribe_core::{fsutil::directory_bytes, ops::enrollment_files};
+#[cfg(test)]
+use broscribe_core::fsutil::directory_bytes;
+use broscribe_core::ops::enrollment_files;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -69,15 +71,20 @@ use crate::views::update::UpdateView;
 
 mod general;
 mod maintenance;
+mod recording;
 mod render;
 mod render_maintenance;
 mod speaker_grouping;
 mod speaker_naming;
 mod speech_models;
+mod storage;
 mod uninstall;
 use general::LoginError;
 use speaker_grouping::SpeakerGroupingEditor;
 use speaker_naming::SpeakerNamingEditor;
+#[cfg(test)]
+pub(crate) use storage::{handling_choices, retention_choices};
+pub(crate) use storage::{recording_file_choices, recording_file_consequence, storage_section};
 
 /// Roles shown in the Models section, in this order; other roles a model
 /// declares are listed after them.
@@ -88,16 +95,7 @@ fn ssd_caveat() -> String {
 }
 
 fn ssd_caveat_for(host: broscribe_platform::HostPlatform) -> String {
-    use broscribe_platform::HostPlatform;
-    let backups = match host {
-        HostPlatform::MacOs => "Time Machine or synced backups",
-        HostPlatform::Windows => "File History or synced backups",
-        HostPlatform::Linux => "your backups",
-    };
-    format!(
-        "On SSDs the data can stay recoverable until the space is reused. \
-         Copies may remain in {backups}."
-    )
+    storage::ssd_caveat_for_in(crate::i18n::Locale::EnUs, host).to_owned()
 }
 
 // ---------------------------------------------------------------------------
@@ -310,6 +308,7 @@ pub(crate) enum RetentionStatus {
 
 /// Shown under the retention group when a save found other saved settings
 /// than the choice was checked against, and checked it again.
+#[cfg(test)]
 const RETENTION_CHANGED_ELSEWHERE: &str =
     "Keep recordings changed elsewhere, so BroScribe checked your choice again.";
 
@@ -1471,7 +1470,7 @@ pub struct SettingsView {
     library_before_switch: Option<PathBuf>,
     library_switch_quit_prompt: bool,
     library_change_focus: FocusHandle,
-    disk_use: Option<(Option<u64>, Option<u64>)>,
+    disk_use: Option<storage::DiskUseSnapshot>,
     disk_use_generation: u64,
     models: ModelsModel,
     download_all_focus: FocusHandle,
@@ -2614,6 +2613,34 @@ impl SettingsView {
         .detach();
     }
 
+    /// Opens a platform system settings pane, reporting failures under `"system-checks"`.
+    pub(super) fn open_system_settings_pane(
+        &mut self,
+        pane: broscribe_platform::SettingsPane,
+        cx: &mut Context<Self>,
+    ) {
+        use broscribe_platform::SystemSettingsOpener as _;
+        let task = cx
+            .background_executor()
+            .spawn(async move { NativePlatform::system_settings().open(pane) });
+        cx.spawn(async move |this, cx| {
+            if let Err(e) = task.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.report_setting(
+                        "system-checks",
+                        Err(failure_text(
+                            "Couldn’t open system settings.",
+                            &core_user_text(&e),
+                            "",
+                        )),
+                        cx,
+                    )
+                });
+            }
+        })
+        .detach();
+    }
+
     fn load_permissions(&mut self, cx: &mut Context<Self>) {
         use broscribe_platform::{SettingsPane, SystemSettingsOpener as _};
         self.permission_generation += 1;
@@ -2796,13 +2823,47 @@ impl SettingsView {
         self.disk_use_generation += 1;
         let generation = self.disk_use_generation;
         self.disk_use = None;
-        let root = self.state.read(cx).library().root().to_owned();
+        let state = self.state.read(cx);
+        let root = state.library().root().to_owned();
+        let models_root = state
+            .paths()
+            .data_dir
+            .join(broscribe_core::paths::MODELS_DIR);
         let system = self.deps.system.clone();
         let task = cx.background_executor().spawn(async move {
-            (
-                directory_bytes(&root).ok(),
-                system.free_disk_bytes(&root).ok(),
+            let never = &mut || Ok(());
+            let breakdown = broscribe_core::fsutil::library_breakdown(
+                &root,
+                &models_root,
+                &broscribe_platform::release_layout::is_reparse,
+                never,
             )
+            .ok();
+            let models = breakdown
+                .filter(|b| b.models_nested)
+                .map(|b| b.nested_models_bytes)
+                .or_else(|| {
+                    broscribe_core::fsutil::models_dir_bytes(
+                        &models_root,
+                        &broscribe_platform::release_layout::is_reparse,
+                        never,
+                    )
+                    .ok()
+                });
+            let library_free = system.free_disk_bytes(&root).ok();
+            let models_free = system.free_disk_bytes(&models_root).ok();
+            let models_same_volume =
+                broscribe_platform::same_volume(&root, &models_root).unwrap_or(false);
+            storage::DiskUseSnapshot {
+                library_total: breakdown.map(|b| b.library_total_bytes()),
+                audio: breakdown.map(|b| b.audio_bytes),
+                transcripts: breakdown.map(|b| b.transcripts_bytes),
+                other: breakdown.map(|b| b.other_bytes()),
+                library_free,
+                models,
+                models_free,
+                models_same_volume,
+            }
         });
         cx.spawn(async move |this, cx| {
             let measured = task.await;
@@ -4008,299 +4069,6 @@ impl SettingsView {
     }
 }
 
-/// Storage & retention, shared with the setup assistant's Storage step.
-/// `on_handling`/`on_retention`/`on_days` receive the user's choice.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn storage_section<V: 'static>(
-    config: &Config,
-    days_input: &Entity<InputState>,
-    retention_guard: &RetentionGuard,
-    cx: &mut Context<V>,
-    on_handling: impl Fn(&mut V, Handling, &mut Context<V>) + Clone + 'static,
-    on_retention: impl Fn(&mut V, Retention, RetentionTrigger, &mut Window, &mut Context<V>)
-    + Clone
-    + 'static,
-    handling_status: Option<Stateful<Div>>,
-) -> AnyElement {
-    kit::stack()
-        .child(storage_imports(
-            config.import_handling,
-            cx,
-            on_handling,
-            handling_status,
-        ))
-        .child(storage_retention(
-            config.retention,
-            days_input,
-            retention_guard,
-            cx,
-            on_retention,
-        ))
-        .into_any_element()
-}
-
-fn storage_imports<V: 'static>(
-    handling: Handling,
-    cx: &mut Context<V>,
-    on_handling: impl Fn(&mut V, Handling, &mut Context<V>) + Clone + 'static,
-    handling_status: Option<Stateful<Div>>,
-) -> Div {
-    kit::section(
-        "storage-handling-title",
-        "Imported recordings",
-        true,
-        div()
-            .child(handling_choices(handling, cx, on_handling))
-            .child(muted(
-                "storage-handling-note",
-                recording_file_consequence(handling),
-                cx,
-            ))
-            .children(handling_status),
-    )
-}
-
-fn storage_retention<V: 'static>(
-    retention: Retention,
-    days_input: &Entity<InputState>,
-    retention_guard: &RetentionGuard,
-    cx: &mut Context<V>,
-    on_retention: impl Fn(&mut V, Retention, RetentionTrigger, &mut Window, &mut Context<V>)
-    + Clone
-    + 'static,
-) -> AnyElement {
-    let consequence = match retention {
-        Retention::KeepForever => {
-            "Recordings stay in the library until you delete them; you can always replay them and \
-             re-run transcription or speaker recognition with other models."
-                .to_owned()
-        }
-        Retention::DeleteImmediately { wait_until_named } => format!(
-            "The library's copy of each eligible recording is deleted as soon as its transcript \
-             and speaker recognition are done{}. Transcripts, names and voice data stay. You can no longer replay the \
-             recording, transcribe it again or use it to learn voices. BroScribe deletes your \
-             voice reading after learning your voice.",
-            if wait_until_named {
-                " and every speaker is named"
-            } else {
-                ""
-            },
-        ),
-        Retention::DeleteAfterDays { days } => format!(
-            "The library's copy of each eligible recording is deleted {} after the meeting starts. \
-             The same period applies from the day you record your voice reading. After that, \
-             the audio is unavailable for playback, transcription and learning voices.",
-            crate::ui::format::count(u64::from(days), "day", "days"),
-        ),
-    };
-    let mut el = kit::stack()
-        .child(heading("storage-retention-title", "Keep recordings").mt_2())
-        .child(retention_choices_with_guard(
-            retention,
-            Some(retention_guard),
-            Some(days_input),
-            cx,
-            on_retention,
-        ));
-    if retention_guard.changed_elsewhere() {
-        el = el.child(kit::status_line(
-            "storage-retention-changed",
-            kit::StatusKind::Attention,
-            RETENTION_CHANGED_ELSEWHERE,
-            cx,
-        ));
-    }
-    if let Some(status) = retention_guard.status() {
-        el = el.child(match status {
-            RetentionStatus::Pending => kit::status_line(
-                "storage-retention-status",
-                kit::StatusKind::Pending,
-                "Checking which recordings this deletes…",
-                cx,
-            ),
-            RetentionStatus::Saving => kit::status_line(
-                "storage-retention-status",
-                kit::StatusKind::Pending,
-                "Saving…",
-                cx,
-            ),
-            RetentionStatus::Failed(text) => kit::status_line(
-                "storage-retention-status",
-                kit::StatusKind::Failed,
-                text.clone(),
-                cx,
-            ),
-        });
-    }
-    el.child(muted("storage-consequence", consequence, cx))
-        .child(muted(
-            "storage-older-note",
-            broscribe_core::ledger::older::STORAGE_NOTE,
-            cx,
-        ))
-        .child(muted("storage-ssd-caveat", ssd_caveat(), cx))
-        .into_any_element()
-}
-
-/// How imported recordings are handled, as one radio group.
-pub(crate) fn handling_choices<V: 'static>(
-    handling: Handling,
-    cx: &mut Context<V>,
-    on_handling: impl Fn(&mut V, Handling, &mut Context<V>) + Clone + 'static,
-) -> ChoiceGroup {
-    recording_file_choices(
-        "storage-handling",
-        "Imported recordings",
-        handling,
-        true,
-        cx,
-        on_handling,
-    )
-}
-
-pub(crate) fn recording_file_choices<V: 'static>(
-    id: &'static str,
-    label: &'static str,
-    handling: Handling,
-    allow_move: bool,
-    cx: &Context<V>,
-    on_handling: impl Fn(&mut V, Handling, &mut Context<V>) + Clone + 'static,
-) -> ChoiceGroup {
-    let mut group = ChoiceGroup::new(
-        div().flex().flex_col().items_start().gap(kit::CONTROL_GAP),
-        id,
-        label,
-    );
-    for (id, label, value) in [
-        ("handling-copy", "Copy into the library", Handling::Copy),
-        ("handling-move", "Move into the library", Handling::Move),
-        ("handling-reference", "Keep in place", Handling::Reference),
-    ]
-    .into_iter()
-    .filter(|(_, _, value)| *value != Handling::Move || allow_move)
-    {
-        let f = on_handling.clone();
-        group = group.option(choice(
-            id,
-            label,
-            handling == value,
-            cx.listener(move |this, _: &bool, _, cx| f(this, value, cx)),
-        ));
-    }
-    group
-}
-
-pub(crate) fn recording_file_consequence(handling: Handling) -> &'static str {
-    match handling {
-        Handling::Copy => {
-            "The library keeps its own copy. The original stays untouched. This uses extra disk space."
-        }
-        Handling::Move => {
-            "The file moves into the library and leaves its folder. The library then holds your only copy. Deleting the meeting deletes the recording."
-        }
-        Handling::Reference => {
-            "The library points at the file where it is. If you move, rename or delete it, playback and reprocessing stop working. Retention never deletes files kept in place."
-        }
-    }
-}
-
-/// How long recordings are kept, as one radio group. Choosing "after a
-/// number of days" keeps the current number (30 when there is none).
-#[cfg(test)]
-pub(crate) fn retention_choices<V: 'static>(
-    retention: Retention,
-    cx: &mut Context<V>,
-    on_retention: impl Fn(&mut V, Retention, &mut Context<V>) + Clone + 'static,
-) -> ChoiceGroup {
-    retention_choices_with_guard(retention, None, None, cx, move |this, value, _, _, cx| {
-        on_retention(this, value, cx)
-    })
-}
-
-fn retention_choices_with_guard<V: 'static>(
-    retention: Retention,
-    guard: Option<&RetentionGuard>,
-    days_input: Option<&Entity<InputState>>,
-    cx: &mut Context<V>,
-    on_retention: impl Fn(&mut V, Retention, RetentionTrigger, &mut Window, &mut Context<V>)
-    + Clone
-    + 'static,
-) -> ChoiceGroup {
-    let days = match retention {
-        Retention::DeleteAfterDays { days } => days,
-        _ => 30,
-    };
-    let mut group = ChoiceGroup::new(
-        kit::stack().items_start(),
-        "storage-retention",
-        "Keep recordings",
-    );
-    for (id, label, value, trigger) in [
-        (
-            "retention-keep",
-            "Forever",
-            Retention::KeepForever,
-            RetentionTrigger::Keep,
-        ),
-        (
-            "retention-immediate",
-            "Until transcribed",
-            Retention::DeleteImmediately {
-                wait_until_named: false,
-            },
-            RetentionTrigger::Immediate,
-        ),
-        (
-            "retention-named",
-            "Until transcribed and every speaker is named",
-            Retention::DeleteImmediately {
-                wait_until_named: true,
-            },
-            RetentionTrigger::Named,
-        ),
-        (
-            "retention-days",
-            "Delete after",
-            Retention::DeleteAfterDays { days },
-            RetentionTrigger::Days,
-        ),
-    ] {
-        let f = on_retention.clone();
-        let mut button = choice(
-            id,
-            label,
-            retention == value,
-            cx.listener(move |this, _: &bool, window, cx| f(this, value, trigger, window, cx)),
-        );
-        if let Some(guard) = guard {
-            button = button.track_focus(guard.focus_for(trigger));
-        }
-        if let Some(input) = days_input.filter(|_| trigger == RetentionTrigger::Days) {
-            use gpui::component::input::NumberInput;
-            button = button
-                .accessibility_label(format!("Delete after {days} days"))
-                .trailing(
-                    row()
-                        .child(kit::focus_target(
-                            // As wide in rems: its digits and padding
-                            // grow with the text.
-                            NumberInput::new(input)
-                                .w(gpui::rems(4.5))
-                                .stepper(false)
-                                .accessibility_label("Days to keep recordings"),
-                        ))
-                        .child(text_line(
-                            "storage-retention-days-unit",
-                            Role::Label,
-                            "days",
-                        )),
-                );
-        }
-        group = group.option(button);
-    }
-    group
-}
-
 /// The Default language field's text for `config`.
 fn language_text(config: &Config) -> String {
     config.default_language.clone().unwrap_or_default()
@@ -4459,13 +4227,9 @@ fn folder_name(path: &Path) -> String {
         .into_owned()
 }
 
+#[cfg(test)]
 fn disk_usage_text(library: Option<u64>, free: Option<u64>) -> String {
-    let library = library.map_or_else(|| "Unknown".into(), bytes);
-    let free = free.map_or_else(
-        || "Unknown free space".into(),
-        |value| format!("{} free on this disk", bytes(value)),
-    );
-    format!("Library: {library} · {free}")
+    storage::disk_usage_summary_in(crate::i18n::Locale::EnUs, library, free)
 }
 
 pub(crate) fn parse_retention_days(text: &str) -> Option<u32> {
@@ -4686,18 +4450,99 @@ pub(super) fn parse_input_devices(v: &Value) -> Vec<InputDevice> {
         .unwrap_or_default()
 }
 
+pub(super) struct SystemCheckSpec {
+    pub(super) id: &'static str,
+    pub(super) label: crate::i18n::Key,
+    pub(super) help: crate::i18n::Key,
+    pub(super) pane: broscribe_platform::SettingsPane,
+}
+
+pub(super) const SYSTEM_CHECKS: [SystemCheckSpec; 4] = [
+    SystemCheckSpec {
+        id: "microphone",
+        label: crate::i18n::Key::SettingsRecordingPermMicLabel,
+        help: crate::i18n::Key::SettingsRecordingPermMicSub,
+        pane: broscribe_platform::SettingsPane::Microphone,
+    },
+    SystemCheckSpec {
+        id: "system_audio",
+        label: crate::i18n::Key::SettingsRecordingPermSystemAudioLabel,
+        help: crate::i18n::Key::SettingsRecordingPermSystemAudioSub,
+        pane: broscribe_platform::SettingsPane::SystemAudio,
+    },
+    SystemCheckSpec {
+        id: "accessibility",
+        label: crate::i18n::Key::SettingsRecordingPermAccessibilityLabel,
+        help: crate::i18n::Key::SettingsRecordingPermAccessibilitySub,
+        pane: broscribe_platform::SettingsPane::Accessibility,
+    },
+    SystemCheckSpec {
+        id: "notifications",
+        label: crate::i18n::Key::SettingsRecordingPermNotificationsLabel,
+        help: crate::i18n::Key::SettingsRecordingPermNotificationsSub,
+        pane: broscribe_platform::SettingsPane::Notifications,
+    },
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PermissionStatusBadge {
+    Allowed,
+    NotAllowed,
+    NotAsked,
+    Unknown,
+}
+
+pub(super) fn permission_status_badge(
+    permissions: Option<&Value>,
+    notifications: Option<&'static str>,
+    id: &str,
+    pane: broscribe_platform::SettingsPane,
+    accessibility_trusted: bool,
+) -> PermissionStatusBadge {
+    if pane == broscribe_platform::SettingsPane::Accessibility {
+        if accessibility_trusted {
+            PermissionStatusBadge::Allowed
+        } else {
+            PermissionStatusBadge::NotAllowed
+        }
+    } else {
+        let raw = if pane == broscribe_platform::SettingsPane::Notifications {
+            notifications
+        } else {
+            permissions.and_then(|v| v[id].as_str())
+        };
+        match raw {
+            Some("granted") => PermissionStatusBadge::Allowed,
+            Some("denied" | "restricted") => PermissionStatusBadge::NotAllowed,
+            Some("not_determined") => PermissionStatusBadge::NotAsked,
+            _ => PermissionStatusBadge::Unknown,
+        }
+    }
+}
+
 /// The microphone options: "System default", then each device. A pinned
 /// device missing from a loaded list is kept (selected) so the user sees it
 /// is not used and can switch back to the default; `devices` is `None` when
 /// no list is known.
-fn mic_options(devices: Option<&[InputDevice]>, pinned: Option<&str>) -> Vec<MicOption> {
+fn mic_options_in(
+    locale: crate::i18n::Locale,
+    devices: Option<&[InputDevice]>,
+    pinned: Option<&str>,
+) -> Vec<MicOption> {
+    use crate::i18n::{self, Key};
     let mut options = vec![MicOption {
         target: None,
         label: devices
             .and_then(|devices| devices.iter().find(|device| device.is_default))
             .map_or_else(
-                || "System default".into(),
-                |device| format!("System default ({})", device.name),
+                || i18n::t_in(locale, Key::SettingsRecordingMicDefault).to_owned(),
+                |device| {
+                    i18n::fmt_in(
+                        locale,
+                        Key::SettingsRecordingMicDefaultNamed,
+                        &[("name", &device.name)],
+                    )
+                },
             ),
         #[cfg(test)]
         selected: pinned.is_none(),
@@ -4718,7 +4563,7 @@ fn mic_options(devices: Option<&[InputDevice]>, pinned: Option<&str>) -> Vec<Mic
         options.push(MicOption {
             target: Some(id.to_owned()),
             label: if devices.is_some() {
-                format!("{id} (not connected)")
+                i18n::fmt_in(locale, Key::SettingsRecordingMicNotConnected, &[("id", id)])
             } else {
                 id.to_owned()
             },
@@ -4727,6 +4572,11 @@ fn mic_options(devices: Option<&[InputDevice]>, pinned: Option<&str>) -> Vec<Mic
         });
     }
     options
+}
+
+#[cfg(test)]
+fn mic_options(devices: Option<&[InputDevice]>, pinned: Option<&str>) -> Vec<MicOption> {
+    mic_options_in(crate::i18n::Locale::EnUs, devices, pinned)
 }
 
 /// `audio pin -- <id>`, or `audio pin --clear` for the system default.
@@ -5630,6 +5480,12 @@ mod tests {
                 this.set_page(SettingsPage::Storage, window, cx);
             })
         });
+        vcx.run_until_parked();
+        draw_twice(vcx);
+        vcx.update(|window, cx| {
+            view.read(cx).page_scroll.scroll_to_bottom();
+            window.refresh();
+        });
         draw_twice(vcx);
         let preview = |vcx: &mut gpui::VisualTestContext| {
             click_button(vcx, Operation::Retention.id());
@@ -5736,10 +5592,13 @@ mod tests {
                     2,
                 );
                 if page == SettingsPage::General {
-                    tree.assert_heading("settings-reading-size-title", 3);
+                    assert_eq!(
+                        tree.read(tree.find("settings-reading-size-title")),
+                        ("Label", "Text size")
+                    );
                     assert_eq!(
                         tree.read(tree.find("open-setup")),
-                        ("Button", "Open setup assistant")
+                        ("Button", "Open assistant")
                     );
                 }
                 if page == SettingsPage::SummariesAndAi {
@@ -5820,7 +5679,7 @@ mod tests {
             ("settings-summaries", Role::Heading, "Summaries"),
             ("settings-mic-title", Role::Heading, "Microphone"),
             ("settings-language-title", Role::Label, "Meeting language"),
-            ("settings-reading-size-title", Role::Heading, "Text size"),
+            ("settings-reading-size-title", Role::Label, "Text size"),
             (
                 "settings-live-identity-title",
                 Role::Label,
@@ -7450,70 +7309,71 @@ mod tests {
         }
     }
 
-    /// Round 15, council (Fable #3): in a row of radios, each radio sat
-    /// closer to the previous option's label than to its own (Text size
-    /// at Largest: 11 px after "Small", 16 px before "Standard"), so a
-    /// circle read as the other option's. Options in a row stand clearly
-    /// further apart than a circle from its label, at both sizes, in Text
-    /// size and Appearance.
+    /// Options in a horizontal `ChoiceGroup` stand clearly further apart
+    /// than a circle from its label, at both Standard and Largest text sizes.
     #[gpui::test]
     fn r15_radios_in_a_row_stand_apart_from_the_previous_option(cx: &mut TestAppContext) {
-        let groups = [
-            &["Small", "Standard", "Large", "Larger", "Largest"][..],
-            &["System", "Light", "Dark"][..],
-        ];
-        let mut in_a_row = [0; 2];
+        struct HorizontalRadios {
+            labels: &'static [&'static str],
+        }
+        impl gpui::Render for HorizontalRadios {
+            fn render(
+                &mut self,
+                _window: &mut gpui::Window,
+                _cx: &mut gpui::Context<Self>,
+            ) -> impl IntoElement {
+                let mut group = kit::ChoiceGroup::new(kit::choice_row(), "r15-radios", "Text size");
+                for &label in self.labels {
+                    group =
+                        group.option(kit::choice(label, label, label == "Standard", |_, _, _| {}));
+                }
+                div().w_full().p_4().child(group)
+            }
+        }
+
+        const LABELS: &[&str] = &["Small", "Standard", "Large", "Larger", "Largest"];
+        cx.update(crate::ui::theme::init);
+        let mut in_a_row = 0usize;
         for size in [ReadingSize::Standard, ReadingSize::Largest] {
-            // The page lays its fields out for the size chosen in Settings.
-            let dir = tempfile::tempdir().unwrap();
-            let mut config = Config::default();
-            config.appearance.reading_size = size;
-            let (_, view, vcx) =
-                settings_root_window_with(cx, dir.path(), config, dir.path().join("no-such-cli"));
+            let window = cx.add_window(|_, _| HorizontalRadios { labels: LABELS });
+            let vcx = &mut gpui::VisualTestContext::from_window(window.into(), cx);
             crate::ui::kit::resize(vcx, 1440., 900.);
-            view.update_in(vcx, |view, window, cx| {
-                view.set_page(SettingsPage::General, window, cx)
-            });
             crate::ui::kit::use_text_size(vcx, size);
             let rem = vcx.update(|window, _| window.rem_size());
-            for (group, labels) in groups.into_iter().enumerate() {
-                let radios: Vec<_> = vcx.update(|window, _| {
-                    let nodes = gpui::base::test_support::snapshots(window);
-                    labels
-                        .iter()
-                        .map(|label| {
-                            nodes
-                                .iter()
-                                .find(|node| {
-                                    node.role() == Some(Role::RadioButton)
-                                        && node.label() == Some(*label)
-                                })
-                                .unwrap_or_else(|| panic!("{size:?}: the {label} radio"))
-                                .bounds()
-                        })
-                        .collect()
-                });
-                for (pair, bounds) in labels.windows(2).zip(radios.windows(2)) {
-                    // Another line starts at least a line further down.
-                    if (bounds[0].top() - bounds[1].top()).abs() * 2. > rem {
-                        continue;
-                    }
-                    in_a_row[group] += 1;
-                    let apart = bounds[1].left() - bounds[0].right();
-                    // A circle is half a rem of gap from its own label.
-                    assert!(
-                        apart >= rem,
-                        "{size:?}: {:?} starts {apart:?} after {:?}, no further than a circle \
-                         from its label",
-                        pair[1],
-                        pair[0]
-                    );
+            let radios: Vec<_> = vcx.update(|window, _| {
+                let nodes = gpui::base::test_support::snapshots(window);
+                LABELS
+                    .iter()
+                    .map(|label| {
+                        nodes
+                            .iter()
+                            .find(|node| {
+                                node.role() == Some(Role::RadioButton)
+                                    && node.label() == Some(*label)
+                            })
+                            .unwrap_or_else(|| panic!("{size:?}: the {label} radio"))
+                            .bounds()
+                    })
+                    .collect()
+            });
+            for (pair, bounds) in LABELS.windows(2).zip(radios.windows(2)) {
+                if (bounds[0].top() - bounds[1].top()).abs() * 2. > rem {
+                    continue;
                 }
+                in_a_row += 1;
+                let apart = bounds[1].left() - bounds[0].right();
+                assert!(
+                    apart >= rem,
+                    "{size:?}: {:?} starts {apart:?} after {:?}, no further than a circle \
+                     from its label",
+                    pair[1],
+                    pair[0]
+                );
             }
         }
         assert!(
-            in_a_row.iter().all(|pairs| *pairs > 0),
-            "both groups have options side by side at some size: {in_a_row:?}"
+            in_a_row > 0,
+            "horizontal ChoiceGroup has options side by side at some size: {in_a_row}"
         );
     }
 
@@ -7575,23 +7435,54 @@ mod tests {
             settings_root_window_with(cx, dir.path(), config, dir.path().join("synthetic-cli"));
         let [width, height] = [1440., 900.].map(gpui::Pixels::from);
         visual.simulate_resize(gpui::size(width, height));
-        visual.update(|window, cx| {
+        let choices = visual.update(|window, cx| {
             window.set_rem_size(gpui::Pixels::from(32.));
             view.update(cx, |view, cx| {
                 view.set_page(SettingsPage::General, window, cx);
                 view.login.value = Some(false);
             });
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
-            let group = &tree.nodes[tree.find("settings-reading-size")];
-            assert_eq!(group.children.len(), ReadingSize::ALL.len());
+            let picker = &tree.nodes[tree.find("settings-reading-size")];
+            assert_eq!(picker.role, "ComboBox");
+            assert_eq!(picker.name, "Text size");
+            let snapshot = gpui::base::test_support::snapshots(window)
+                .into_iter()
+                .find(|node| {
+                    node.role() == Some(Role::ComboBox)
+                        && node
+                            .path()
+                            .last()
+                            .is_some_and(|part| part.to_string() == "settings-reading-size")
+                })
+                .expect("settings-reading-size picker");
+            assert_eq!(snapshot.value(), Some("Largest"));
+            snapshot.bounds()
         });
-        let choices = visual.debug_bounds("settings-reading-size").unwrap();
         let viewport = visual.debug_bounds("settings-page-content").unwrap();
         assert!(choices.right() <= viewport.right() && choices.left() >= viewport.left());
         assert!(
             choices.bottom() + gpui::Pixels::from(32.) <= viewport.bottom(),
             "{choices:?}, {viewport:?}"
         );
+        kit::dialog_gate::click(visual, "settings-reading-size", Role::ComboBox);
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            let options: Vec<_> = tree
+                .nodes
+                .iter()
+                .filter(|node| node.role == "ListItem")
+                .map(|node| node.name.as_str())
+                .collect();
+            let expected: Vec<_> = ReadingSize::ALL
+                .into_iter()
+                .map(|size| super::general::reading_size_label_in(crate::i18n::Locale::EnUs, size))
+                .collect();
+            assert_eq!(options, expected);
+            assert!(
+                !tree.nodes.iter().any(|node| node.role == "TextBox"),
+                "text-size picker should not be searchable"
+            );
+        });
     }
 
     #[gpui::test]

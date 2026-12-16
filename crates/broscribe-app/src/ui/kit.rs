@@ -186,11 +186,17 @@ pub(crate) struct ChoiceOption {
     choose: ChooseRadio,
     trailing: Option<AnyElement>,
     details: Option<AnyElement>,
+    footnote: Option<AnyElement>,
 }
 
 impl ChoiceOption {
     pub(crate) fn details(mut self, element: impl IntoElement) -> Self {
         self.details = Some(element.into_any_element());
+        self
+    }
+
+    pub(crate) fn footnote(mut self, element: impl IntoElement) -> Self {
+        self.footnote = Some(element.into_any_element());
         self
     }
 
@@ -237,6 +243,7 @@ pub(crate) fn choice(
         choose: std::rc::Rc::new(move |window, cx| choose(&true, window, cx)),
         trailing: None,
         details: None,
+        footnote: None,
     }
 }
 
@@ -285,6 +292,7 @@ pub(crate) struct ChoiceGroup {
     fit_options: bool,
     segmented: bool,
     always_radios: bool,
+    divided_rows: bool,
 }
 
 impl ChoiceGroup {
@@ -306,6 +314,7 @@ impl ChoiceGroup {
             fit_options: false,
             segmented: false,
             always_radios: false,
+            divided_rows: false,
         }
     }
 
@@ -326,6 +335,13 @@ impl ChoiceGroup {
     /// preserving rich details, trailing badges, accessibility labels, and dimming.
     pub(crate) fn always_radios(mut self) -> Self {
         self.always_radios = true;
+        self
+    }
+
+    /// Render each option as a padded row separated by horizontal borders inside
+    /// a settings card.
+    pub(crate) fn divided_rows(mut self) -> Self {
+        self.divided_rows = true;
         self
     }
 
@@ -366,6 +382,7 @@ impl RenderOnce for ChoiceGroup {
                         return segmented_choice(option, &focus, index, size, tab_stop, cx);
                     }
                     let dimmed = option.dimmed;
+                    let footnote = option.footnote.take();
                     let radio = choice_radio(
                         option.id.clone(),
                         &mut option,
@@ -385,18 +402,51 @@ impl RenderOnce for ChoiceGroup {
                             .gap(CONTROL_GAP)
                             .w_full()
                             .min_w_0()
-                            .child(div().min_w_0().flex_shrink(1.).child(radio))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .when(self.fit_options, |el| el.flex_1())
+                                    .when(!self.fit_options, |el| el.flex_shrink(1.))
+                                    .child(radio),
+                            )
                             .child(trailing)
                             .into_any_element()
                     } else {
                         radio
                     };
-                    if dimmed {
+                    let row = if let Some(footnote) = footnote {
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(SPACE_1)
+                            .w_full()
+                            .min_w_0()
+                            .child(row)
+                            .child(div().pl(rems(1.5)).min_w_0().child(footnote))
+                            .into_any_element()
+                    } else {
+                        row
+                    };
+                    let row = if dimmed {
                         div()
                             .w_full()
                             .min_w_0()
                             .max_w_full()
                             .opacity(0.75)
+                            .child(row)
+                            .into_any_element()
+                    } else {
+                        row
+                    };
+                    if self.divided_rows {
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .px(SPACE_4)
+                            .py(SPACE_3)
+                            .when(index > 0, |el| {
+                                el.border_t_1().border_color(cx.theme().border)
+                            })
                             .child(row)
                             .into_any_element()
                     } else {

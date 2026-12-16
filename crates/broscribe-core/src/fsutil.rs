@@ -489,6 +489,213 @@ pub fn directory_bytes(path: &Path) -> std::io::Result<u64> {
     Ok(total)
 }
 
+/// Library files by kind, from one walk that skips links reported by `skip_link`
+/// (no cycles, no other volumes).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct LibraryBreakdown {
+    /// Every file under the library root (the pre-breakdown `library_bytes`).
+    pub all_bytes: u64,
+    pub audio_bytes: u64,
+    /// Meeting records, transcripts and notes inside the meeting folders
+    /// (`YYYY/MM/<meeting>`), and the index.
+    pub transcripts_bytes: u64,
+    /// Files of the models folder when it sits inside the library.
+    pub nested_models_bytes: u64,
+    /// The models folder is inside the library: the walk counted it.
+    pub models_nested: bool,
+}
+
+impl LibraryBreakdown {
+    /// The library's own files: everything but a nested models folder.
+    pub fn library_total_bytes(&self) -> u64 {
+        self.all_bytes.saturating_sub(self.nested_models_bytes)
+    }
+
+    /// What is neither audio nor transcripts (people records, the queue,
+    /// anything else); the three always sum to [`Self::library_total_bytes`].
+    pub fn other_bytes(&self) -> u64 {
+        self.library_total_bytes()
+            .saturating_sub(self.audio_bytes)
+            .saturating_sub(self.transcripts_bytes)
+    }
+}
+
+const AUDIO_EXTENSIONS: &[&str] = &[
+    "aac", "aif", "aiff", "caf", "f32", "flac", "m4a", "m4v", "mkv", "mov", "mp3", "mp4", "oga",
+    "ogg", "opus", "pcm", "raw", "wav", "webm", "wma",
+];
+const TRANSCRIPT_EXTENSIONS: &[&str] = &["csv", "json", "jsonl", "md", "srt", "txt", "vtt"];
+
+/// Where a folder sits in the library, inherited by everything below it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BreakdownArea {
+    Root,
+    Index,
+    /// A year folder (`YYYY`). Only 2-digit month subfolders beneath it hold meetings.
+    Year,
+    /// A month folder (`YYYY/MM`) and its `<meeting>` subfolders.
+    Meetings,
+    Models,
+    Other,
+}
+
+fn is_ascii_digits(name: &std::ffi::OsStr, len: usize) -> bool {
+    name.to_str()
+        .is_some_and(|s| s.len() == len && s.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// One walk of `root` sorting regular files by kind. A file or folder that
+/// disappears during the walk is skipped; `cancelled` runs once per folder.
+pub fn library_breakdown(
+    root: &Path,
+    models: &Path,
+    skip_link: &dyn Fn(&fs::Metadata) -> bool,
+    cancelled: &mut dyn FnMut() -> Result<()>,
+) -> Result<LibraryBreakdown> {
+    // Normalized once; the walk descends from the normalized root, so each
+    // folder compares as is.
+    let root = stable_path(root);
+    let models = stable_path(models);
+    let mut out = LibraryBreakdown::default();
+    let root_is_models = root == models;
+    if root_is_models {
+        out.models_nested = true;
+    }
+    let mut dirs = vec![(
+        root.clone(),
+        if root_is_models {
+            BreakdownArea::Models
+        } else {
+            BreakdownArea::Root
+        },
+    )];
+    while let Some((dir, area)) = dirs.pop() {
+        cancelled()?;
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == ErrorKind::NotFound && dir != root => continue,
+            Err(e) => return Err(Error::io_at(&dir, e)),
+        };
+        for entry in entries {
+            let entry = entry.map_err(|e| Error::io_at(&dir, e))?;
+            let path = entry.path();
+            // Never traverses a link: lstat on Unix, the entry's own
+            // attributes on Windows.
+            let meta = match entry.metadata() {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) => return Err(Error::io_at(&path, e)),
+            };
+            if skip_link(&meta) {
+                continue;
+            }
+            if meta.is_dir() {
+                let name = entry.file_name();
+                let child = if area == BreakdownArea::Models || path == models {
+                    out.models_nested = true;
+                    BreakdownArea::Models
+                } else {
+                    match area {
+                        BreakdownArea::Root => {
+                            if name == crate::paths::INDEX_DIR {
+                                BreakdownArea::Index
+                            } else if is_ascii_digits(&name, 4) {
+                                BreakdownArea::Year
+                            } else {
+                                BreakdownArea::Other
+                            }
+                        }
+                        BreakdownArea::Year => {
+                            if is_ascii_digits(&name, 2) {
+                                BreakdownArea::Meetings
+                            } else {
+                                BreakdownArea::Other
+                            }
+                        }
+                        BreakdownArea::Index
+                        | BreakdownArea::Meetings
+                        | BreakdownArea::Models
+                        | BreakdownArea::Other => area,
+                    }
+                };
+                dirs.push((path, child));
+                continue;
+            }
+            if !meta.is_file() {
+                continue;
+            }
+            let bytes = meta.len();
+            out.all_bytes = out.all_bytes.saturating_add(bytes);
+            let extension = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_default();
+            let slot = if area == BreakdownArea::Models {
+                &mut out.nested_models_bytes
+            } else if area == BreakdownArea::Index
+                || (area == BreakdownArea::Meetings
+                    && TRANSCRIPT_EXTENSIONS.contains(&extension.as_str()))
+            {
+                &mut out.transcripts_bytes
+            } else if AUDIO_EXTENSIONS.contains(&extension.as_str()) {
+                &mut out.audio_bytes
+            } else {
+                continue;
+            };
+            *slot = slot.saturating_add(bytes);
+        }
+    }
+    Ok(out)
+}
+
+/// Total regular-file bytes in `models` when it sits outside the library.
+/// Returns `0` when `models` does not exist or is a link; skips links and
+/// entries that disappear mid-walk, and checks `cancelled` once per folder.
+pub fn models_dir_bytes(
+    models: &Path,
+    skip_link: &dyn Fn(&fs::Metadata) -> bool,
+    cancelled: &mut dyn FnMut() -> Result<()>,
+) -> Result<u64> {
+    let root_meta = match fs::symlink_metadata(models) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(Error::io_at(models, e)),
+    };
+    if skip_link(&root_meta) || !root_meta.is_dir() {
+        return Ok(0);
+    }
+    let models = stable_path(models);
+    let mut total = 0_u64;
+    let mut dirs = vec![models];
+    while let Some(dir) = dirs.pop() {
+        cancelled()?;
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(Error::io_at(&dir, e)),
+        };
+        for entry in entries {
+            let entry = entry.map_err(|e| Error::io_at(&dir, e))?;
+            let path = entry.path();
+            let meta = match entry.metadata() {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) => return Err(Error::io_at(&path, e)),
+            };
+            if skip_link(&meta) {
+                continue;
+            }
+            if meta.is_dir() {
+                dirs.push(path);
+            } else if meta.is_file() {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    Ok(total)
+}
+
 /// The example audio inside an installed ASR model folder: the Parakeet
 /// archive's `…/test_wavs/en.wav` (else the first WAV there), or a WAV the
 /// registry installs next to the model file (Whisper's pinned example).

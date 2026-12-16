@@ -491,7 +491,7 @@ mod tests {
         settle(vcx);
         in_pane(vcx);
         // The loaded config supplies the switch while its CLI read is pending.
-        assert_eq!(focused_id(vcx), "Name(\"settings-login\")");
+        assert_eq!(focused_id(vcx), "Name(\"app-language\")");
         vcx.simulate_resize(windows::px_size((720., 600.)));
         vcx.update(|_, cx| {
             let size = broscribe_core::config::ReadingSize::Largest;
@@ -520,7 +520,7 @@ mod tests {
             let switch = bounds("settings-login");
             assert!(note.right() <= window.viewport_size().width, "{note:?}");
             assert!(switch.right() <= window.viewport_size().width, "{switch:?}");
-            assert!(switch.right() <= note.left(), "{switch:?}, {note:?}");
+            assert!(note.right() <= switch.left(), "{note:?}, {switch:?}");
         });
         // Focus the Settings sidebar list, move to About, and open its first control.
         vcx.update(|window, cx| {

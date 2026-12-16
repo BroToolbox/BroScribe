@@ -1,0 +1,1112 @@
+//! Settings › Storage pane: library location, multi-root disk usage breakdown,
+//! imported recording handling, and retention policy.
+
+use broscribe_platform::HostPlatform;
+use gpui::{FontWeight, Hsla, rems};
+
+use crate::i18n::{self, Key, Locale, PluralKey};
+use crate::ui::brand::brand;
+use crate::ui::format::bytes_in;
+
+use super::render::{settings_card, settings_card_row, settings_group, settings_section};
+use super::*;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct DiskUseSnapshot {
+    pub library_total: Option<u64>,
+    pub audio: Option<u64>,
+    pub transcripts: Option<u64>,
+    pub other: Option<u64>,
+    pub library_free: Option<u64>,
+    pub models: Option<u64>,
+    pub models_free: Option<u64>,
+    pub models_same_volume: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DiskSegment {
+    Audio,
+    Transcripts,
+    Models,
+    Other,
+}
+
+pub(super) fn disk_usage_summary_in(
+    locale: Locale,
+    library: Option<u64>,
+    free: Option<u64>,
+) -> String {
+    let library = library.map_or_else(
+        || i18n::t_in(locale, Key::SettingsStorageDiskUnknown).to_owned(),
+        |value| bytes_in(locale, value),
+    );
+    let free = free.map_or_else(
+        || i18n::t_in(locale, Key::SettingsStorageDiskUnknownFree).to_owned(),
+        |value| {
+            let formatted = bytes_in(locale, value);
+            i18n::fmt_in(
+                locale,
+                Key::SettingsStorageDiskFreeOnDisk,
+                &[("free", &formatted)],
+            )
+        },
+    );
+    i18n::fmt_in(
+        locale,
+        Key::SettingsStorageDiskSummary,
+        &[("library", &library), ("free", &free)],
+    )
+}
+
+pub(super) fn ssd_caveat_for_in(locale: Locale, host: HostPlatform) -> &'static str {
+    let key = match host {
+        HostPlatform::MacOs => Key::SettingsStorageSsdCaveatMacos,
+        HostPlatform::Windows => Key::SettingsStorageSsdCaveatWindows,
+        HostPlatform::Linux => Key::SettingsStorageSsdCaveatLinux,
+    };
+    i18n::t_in(locale, key)
+}
+
+fn reveal_label_in(locale: Locale, host: HostPlatform) -> &'static str {
+    let key = match host {
+        HostPlatform::MacOs => Key::SettingsStorageRevealMacos,
+        HostPlatform::Windows => Key::SettingsStorageRevealWindows,
+        HostPlatform::Linux => Key::SettingsStorageRevealLinux,
+    };
+    i18n::t_in(locale, key)
+}
+
+pub(crate) fn recording_file_consequence_in(locale: Locale, handling: Handling) -> &'static str {
+    let key = match handling {
+        Handling::Copy => Key::SettingsStorageHandlingCopyConsequence,
+        Handling::Move => Key::SettingsStorageHandlingMoveConsequence,
+        Handling::Reference => Key::SettingsStorageHandlingReferenceConsequence,
+    };
+    i18n::t_in(locale, key)
+}
+
+pub(crate) fn recording_file_consequence(handling: Handling) -> &'static str {
+    recording_file_consequence_in(Locale::EnUs, handling)
+}
+
+fn retention_consequence_in(locale: Locale, retention: Retention) -> String {
+    match retention {
+        Retention::KeepForever => {
+            i18n::t_in(locale, Key::SettingsStorageRetentionForeverConsequence).to_owned()
+        }
+        Retention::DeleteImmediately { wait_until_named } => {
+            let when_named = if wait_until_named {
+                i18n::t_in(locale, Key::SettingsStorageRetentionWhenNamed)
+            } else {
+                ""
+            };
+            i18n::fmt_in(
+                locale,
+                Key::SettingsStorageRetentionImmediateConsequence,
+                &[("when_named", when_named)],
+            )
+        }
+        Retention::DeleteAfterDays { days } => {
+            let count = i18n::fmt_plural_in(
+                locale,
+                PluralKey::SettingsStorageRetentionDayCount,
+                u64::from(days),
+                &[],
+            );
+            i18n::fmt_in(
+                locale,
+                Key::SettingsStorageRetentionDaysConsequence,
+                &[("count", &count)],
+            )
+        }
+    }
+}
+
+fn disk_bar_segments(
+    locale: Locale,
+    snapshot: &DiskUseSnapshot,
+    cx: &App,
+) -> Vec<(DiskSegment, Hsla, String, u64)> {
+    let mut segments = Vec::new();
+    let has_library = snapshot.library_total.is_some();
+    if has_library {
+        let audio = snapshot.audio.unwrap_or(0);
+        let audio_size = bytes_in(locale, audio);
+        segments.push((
+            DiskSegment::Audio,
+            brand(cx).primary,
+            i18n::fmt_in(
+                locale,
+                Key::SettingsStorageDiskLegendAudio,
+                &[("size", &audio_size)],
+            ),
+            audio,
+        ));
+        let transcripts = snapshot.transcripts.unwrap_or(0);
+        let transcripts_size = bytes_in(locale, transcripts);
+        segments.push((
+            DiskSegment::Transcripts,
+            brand(cx).success,
+            i18n::fmt_in(
+                locale,
+                Key::SettingsStorageDiskLegendTranscripts,
+                &[("size", &transcripts_size)],
+            ),
+            transcripts,
+        ));
+    }
+    if snapshot.models_same_volume
+        && let Some(models) = snapshot.models
+    {
+        let models_size = bytes_in(locale, models);
+        segments.push((
+            DiskSegment::Models,
+            cx.theme().muted_foreground,
+            i18n::fmt_in(
+                locale,
+                Key::SettingsStorageDiskLegendModels,
+                &[("size", &models_size)],
+            ),
+            models,
+        ));
+    }
+    if let Some(other) = snapshot.other.filter(|&other| other > 0) {
+        let other_size = bytes_in(locale, other);
+        segments.push((
+            DiskSegment::Other,
+            brand(cx).info,
+            i18n::fmt_in(
+                locale,
+                Key::SettingsStorageDiskLegendOther,
+                &[("size", &other_size)],
+            ),
+            other,
+        ));
+    }
+    segments
+}
+
+impl SettingsView {
+    pub(super) fn append_storage_pane(
+        &self,
+        content: kit::ScrollArea,
+        cx: &mut Context<Self>,
+    ) -> kit::ScrollArea {
+        let config = self.state.read(cx).config().clone();
+        let handling_status = self.setting_notice("import-handling", cx);
+        let library_card = settings_card(cx)
+            .child(settings_card_row(false, cx).child(self.render_library_setting(cx)))
+            .child(settings_card_row(true, cx).child(self.render_disk_use(cx)));
+        let retention_section = kit::stack()
+            .flex_none()
+            .items_stretch()
+            .gap(kit::SPACE_2)
+            .debug_selector(|| "settings-retention-card".into())
+            .child(storage_retention(
+                config.retention,
+                &self.retention_days,
+                &self.retention,
+                cx,
+                |this: &mut Self, rule, trigger, window, cx| {
+                    this.set_retention(rule, trigger, window, cx)
+                },
+            ))
+            .children(self.setting_notice("retention-days", cx))
+            .children(self.setting_notice("retention", cx))
+            .child(settings_group(cx).child(self.render_apply_retention(cx)));
+        content
+            .child(library_card)
+            .child(storage_imports(
+                config.import_handling,
+                cx,
+                |this: &mut Self, handling, cx| this.set_handling(handling, cx),
+                handling_status,
+            ))
+            .child(retention_section)
+    }
+
+    pub(super) fn render_library_setting(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let locale = i18n::locale(cx);
+        let state = self.state.read(cx);
+        let root = state.library().root().display().to_string();
+        let env_locked = state.paths().library_from_env.is_some();
+        let capacity = if self.use_vertical_fields(cx) { 32 } else { 48 };
+        let shown = if root.chars().count() > capacity {
+            let left: String = root.chars().take(capacity / 3).collect();
+            let right: String = root
+                .chars()
+                .skip(root.chars().count() - (capacity * 2 / 3))
+                .collect();
+            format!("{left}…{right}")
+        } else {
+            root.clone()
+        };
+        let label = i18n::t_in(locale, Key::SettingsStorageLibraryFolderLabel);
+        let folder = div()
+            .id("settings-library-folder")
+            .spoken(
+                Role::Label,
+                i18n::fmt_in(
+                    locale,
+                    Key::SettingsStorageLibrarySpoken,
+                    &[("label", label), ("path", &root)],
+                ),
+            )
+            .tooltip(kit::title_tooltip(root))
+            .flex()
+            .flex_col()
+            .gap(kit::SPACE_HALF)
+            .when_else(
+                self.use_vertical_fields(cx),
+                |folder| folder.w_full(),
+                |folder| folder.flex_1().min_w(gpui::rems(12.)),
+            )
+            .child(div().text_role(TextRole::Label).child(label))
+            .child(
+                div()
+                    .text_role(TextRole::Mono)
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .child(shown),
+            );
+        kit::stack()
+            .items_stretch()
+            .child(
+                row().child(folder).child(
+                    row()
+                        .max_w_full()
+                        .child(
+                            Button::new("reveal-library")
+                                .label(reveal_label_in(locale, NativePlatform::host_platform()))
+                                .outline()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let path = this.state.read(cx).library().root().to_owned();
+                                    cx.reveal_path(&path);
+                                })),
+                        )
+                        .child(
+                            Button::new("choose-library")
+                                .label(i18n::t_in(locale, Key::SettingsStorageChangeFolder))
+                                .outline()
+                                .track_focus(&self.library_change_focus)
+                                .disabled(env_locked || self.library_switch != LibrarySwitch::Idle)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.choose_library(window, cx)
+                                })),
+                        ),
+                ),
+            )
+            .when(env_locked, |el| {
+                el.child(muted(
+                    "settings-library-env",
+                    i18n::t_in(locale, Key::SettingsStorageLibraryEnvLocked),
+                    cx,
+                ))
+            })
+            .children(self.setting_notice("library", cx))
+    }
+
+    pub(super) fn render_disk_use(&self, cx: &App) -> impl IntoElement {
+        let locale = i18n::locale(cx);
+        let Some(snapshot) = self.disk_use.as_ref() else {
+            return kit::stack()
+                .items_stretch()
+                .child(heading(
+                    "storage-disk-use",
+                    i18n::t_in(locale, Key::SettingsStorageDiskUseHeading),
+                ))
+                .child(kit::status_line(
+                    "storage-disk-use-value",
+                    StatusKind::Pending,
+                    i18n::t_in(locale, Key::SettingsStorageDiskMeasuring),
+                    cx,
+                ));
+        };
+        let displayed_total = if snapshot.models_same_volume {
+            match (snapshot.library_total, snapshot.models) {
+                (Some(lib), Some(models)) => Some(lib.saturating_add(models)),
+                (Some(lib), None) => Some(lib),
+                _ => None,
+            }
+        } else {
+            snapshot.library_total
+        };
+        let total_text = displayed_total.map_or_else(
+            || i18n::t_in(locale, Key::SettingsStorageDiskUnknown).to_owned(),
+            |total| bytes_in(locale, total),
+        );
+        let summary_text =
+            disk_usage_summary_in(locale, snapshot.library_total, snapshot.library_free);
+        let segments = disk_bar_segments(locale, snapshot, cx);
+        let aria_parts = segments
+            .iter()
+            .map(|(_, _, label, _)| label.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let models_other_disk = (!snapshot.models_same_volume).then(|| {
+            let models = snapshot.models.map_or_else(
+                || i18n::t_in(locale, Key::SettingsStorageDiskUnknown).to_owned(),
+                |value| bytes_in(locale, value),
+            );
+            let free = snapshot.models_free.map_or_else(
+                || i18n::t_in(locale, Key::SettingsStorageDiskUnknownFree).to_owned(),
+                |value| {
+                    let formatted = bytes_in(locale, value);
+                    i18n::fmt_in(
+                        locale,
+                        Key::SettingsStorageDiskModelsFree,
+                        &[("free", &formatted)],
+                    )
+                },
+            );
+            i18n::fmt_in(
+                locale,
+                Key::SettingsStorageDiskModelsOtherDisk,
+                &[("models", &models), ("free", &free)],
+            )
+        });
+        let has_segments = !segments.is_empty();
+        let non_zero_bar = segments.iter().any(|(_, _, _, bytes)| *bytes > 0);
+        kit::stack()
+            .items_stretch()
+            .gap(kit::SPACE_2)
+            .child(
+                div()
+                    .flex()
+                    .items_baseline()
+                    .justify_between()
+                    .gap(kit::SPACE_2)
+                    .w_full()
+                    .child(heading(
+                        "storage-disk-use",
+                        i18n::t_in(locale, Key::SettingsStorageDiskUseHeading),
+                    ))
+                    .child(
+                        text_line("storage-disk-use-total", Role::Label, total_text)
+                            .font_weight(FontWeight::SEMIBOLD),
+                    ),
+            )
+            .child(muted("storage-disk-use-value", summary_text, cx))
+            .when(has_segments, |stack| {
+                stack
+                    .child(
+                        div()
+                            .id("storage-disk-use-bar")
+                            .spoken(
+                                Role::Image,
+                                i18n::fmt_in(
+                                    locale,
+                                    Key::SettingsStorageDiskBarAria,
+                                    &[("parts", &aria_parts)],
+                                ),
+                            )
+                            .flex()
+                            .gap(px(2.))
+                            .h(rems(0.5))
+                            .w_full()
+                            .rounded_full()
+                            .bg(cx.theme().muted)
+                            .overflow_hidden()
+                            .when(non_zero_bar, |bar| {
+                                bar.children(segments.iter().filter(|(_, _, _, b)| *b > 0).map(
+                                    |(_, color, _, bytes)| {
+                                        div()
+                                            .flex_grow(*bytes as f32)
+                                            .flex_basis(px(0.))
+                                            .min_w(px(4.))
+                                            .h_full()
+                                            .bg(*color)
+                                    },
+                                ))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("storage-disk-use-legend")
+                            .flex()
+                            .flex_wrap()
+                            .gap_x(kit::SPACE_4)
+                            .gap_y(kit::SPACE_1)
+                            .children(segments.into_iter().map(|(kind, color, label, _)| {
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(kit::SPACE_1)
+                                    .child(div().size(px(8.)).rounded_full().bg(color).flex_none())
+                                    .child(muted(
+                                        match kind {
+                                            DiskSegment::Audio => "storage-disk-legend-audio",
+                                            DiskSegment::Transcripts => {
+                                                "storage-disk-legend-transcripts"
+                                            }
+                                            DiskSegment::Models => "storage-disk-legend-models",
+                                            DiskSegment::Other => "storage-disk-legend-other",
+                                        },
+                                        label,
+                                        cx,
+                                    ))
+                            })),
+                    )
+            })
+            .when_some(models_other_disk, |stack, text| {
+                stack.child(
+                    div()
+                        .id("storage-disk-use-models")
+                        .flex()
+                        .items_center()
+                        .gap(kit::SPACE_1)
+                        .child(
+                            div()
+                                .size(px(8.))
+                                .rounded_full()
+                                .bg(cx.theme().muted_foreground)
+                                .flex_none(),
+                        )
+                        .child(muted("storage-disk-use-models-label", text, cx)),
+                )
+            })
+    }
+}
+
+/// Storage & retention, shared with the setup assistant's Storage step.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn storage_section<V: 'static>(
+    config: &Config,
+    days_input: &Entity<InputState>,
+    retention_guard: &RetentionGuard,
+    cx: &mut Context<V>,
+    on_handling: impl Fn(&mut V, Handling, &mut Context<V>) + Clone + 'static,
+    on_retention: impl Fn(&mut V, Retention, RetentionTrigger, &mut Window, &mut Context<V>)
+    + Clone
+    + 'static,
+    handling_status: Option<Stateful<Div>>,
+) -> AnyElement {
+    kit::stack()
+        .flex_none()
+        .items_stretch()
+        .gap(kit::SPACE_3)
+        .child(storage_imports(
+            config.import_handling,
+            cx,
+            on_handling,
+            handling_status,
+        ))
+        .child(storage_retention(
+            config.retention,
+            days_input,
+            retention_guard,
+            cx,
+            on_retention,
+        ))
+        .into_any_element()
+}
+
+pub(super) fn storage_imports<V: 'static>(
+    handling: Handling,
+    cx: &mut Context<V>,
+    on_handling: impl Fn(&mut V, Handling, &mut Context<V>) + Clone + 'static,
+    handling_status: Option<Stateful<Div>>,
+) -> Div {
+    let locale = i18n::locale(cx);
+    let card = settings_card(cx).child(handling_choices(handling, cx, on_handling));
+    kit::stack()
+        .flex_none()
+        .items_stretch()
+        .gap(kit::SPACE_2)
+        .child(settings_section(
+            "storage-handling-title",
+            i18n::t_in(locale, Key::SettingsStorageHandlingHeading),
+            None,
+            card,
+            cx,
+        ))
+        .child(muted(
+            "storage-handling-note",
+            recording_file_consequence_in(locale, handling),
+            cx,
+        ))
+        .children(handling_status)
+}
+
+pub(super) fn storage_retention<V: 'static>(
+    retention: Retention,
+    days_input: &Entity<InputState>,
+    retention_guard: &RetentionGuard,
+    cx: &mut Context<V>,
+    on_retention: impl Fn(&mut V, Retention, RetentionTrigger, &mut Window, &mut Context<V>)
+    + Clone
+    + 'static,
+) -> AnyElement {
+    let locale = i18n::locale(cx);
+    let consequence = retention_consequence_in(locale, retention);
+    let card = settings_card(cx).child(retention_choices_with_guard(
+        retention,
+        Some(retention_guard),
+        Some(days_input),
+        cx,
+        on_retention,
+    ));
+    let mut el = kit::stack()
+        .flex_none()
+        .items_stretch()
+        .gap(kit::SPACE_2)
+        .child(settings_section(
+            "storage-retention-title",
+            i18n::t_in(locale, Key::SettingsStorageRetentionHeading),
+            Some((
+                "storage-retention-sub",
+                i18n::t_in(locale, Key::SettingsStorageRetentionSub).into(),
+            )),
+            card,
+            cx,
+        ));
+    if retention_guard.changed_elsewhere() {
+        el = el.child(kit::status_line(
+            "storage-retention-changed",
+            kit::StatusKind::Attention,
+            i18n::t_in(locale, Key::SettingsStorageRetentionChangedElsewhere),
+            cx,
+        ));
+    }
+    if let Some(status) = retention_guard.status() {
+        el = el.child(match status {
+            RetentionStatus::Pending => kit::status_line(
+                "storage-retention-status",
+                kit::StatusKind::Pending,
+                i18n::t_in(locale, Key::SettingsStorageRetentionChecking),
+                cx,
+            ),
+            RetentionStatus::Saving => kit::status_line(
+                "storage-retention-status",
+                kit::StatusKind::Pending,
+                i18n::t_in(locale, Key::CommonSaving),
+                cx,
+            ),
+            RetentionStatus::Failed(text) => kit::status_line(
+                "storage-retention-status",
+                kit::StatusKind::Failed,
+                text.clone(),
+                cx,
+            ),
+        });
+    }
+    el.child(muted("storage-consequence", consequence, cx))
+        .child(muted(
+            "storage-older-note",
+            i18n::t_in(locale, Key::SettingsStorageOlderNote),
+            cx,
+        ))
+        .child(muted(
+            "storage-ssd-caveat",
+            ssd_caveat_for_in(locale, NativePlatform::host_platform()),
+            cx,
+        ))
+        .into_any_element()
+}
+
+/// How imported recordings are handled, as one divided card radio group.
+pub(crate) fn handling_choices<V: 'static>(
+    handling: Handling,
+    cx: &mut Context<V>,
+    on_handling: impl Fn(&mut V, Handling, &mut Context<V>) + Clone + 'static,
+) -> ChoiceGroup {
+    let group = ChoiceGroup::new(
+        div().flex().flex_col().items_stretch().gap(rems(0.)),
+        "storage-handling",
+        i18n::t(Key::SettingsStorageHandlingHeading, cx),
+    )
+    .divided_rows()
+    .fit_options();
+    add_recording_file_options(group, handling, true, true, cx, on_handling)
+}
+
+pub(crate) fn recording_file_choices<V: 'static>(
+    id: &'static str,
+    label: impl Into<SharedString>,
+    handling: Handling,
+    allow_move: bool,
+    cx: &Context<V>,
+    on_handling: impl Fn(&mut V, Handling, &mut Context<V>) + Clone + 'static,
+) -> ChoiceGroup {
+    let group = ChoiceGroup::new(
+        div()
+            .flex()
+            .flex_col()
+            .items_stretch()
+            .gap(kit::CONTROL_GAP),
+        id,
+        label,
+    );
+    add_recording_file_options(group, handling, allow_move, false, cx, on_handling)
+}
+
+fn add_recording_file_options<V: 'static>(
+    mut group: ChoiceGroup,
+    handling: Handling,
+    allow_move: bool,
+    card_layout: bool,
+    cx: &Context<V>,
+    on_handling: impl Fn(&mut V, Handling, &mut Context<V>) + Clone + 'static,
+) -> ChoiceGroup {
+    let locale = i18n::locale(cx);
+    let append = |group: ChoiceGroup,
+                  opt: kit::ChoiceOption,
+                  detail: Option<Stateful<Div>>,
+                  is_copy: bool| {
+        let mut opt = opt;
+        if let Some(detail) = detail {
+            opt = opt.details(detail);
+            if is_copy {
+                let badge_label = i18n::t_in(locale, Key::SettingsStorageDefaultBadge);
+                opt = opt.trailing(
+                    kit::badge(kit::BadgeTone::Quiet, badge_label, cx)
+                        .id("handling-copy-default")
+                        .spoken(Role::Label, badge_label),
+                );
+            }
+        }
+        group.option(opt)
+    };
+    let on_copy = on_handling.clone();
+    group = append(
+        group,
+        choice(
+            "handling-copy",
+            i18n::t_in(locale, Key::SettingsStorageHandlingCopy),
+            handling == Handling::Copy,
+            cx.listener(move |this, _: &bool, _, cx| on_copy(this, Handling::Copy, cx)),
+        ),
+        card_layout.then(|| {
+            muted(
+                "handling-copy-detail",
+                i18n::t_in(locale, Key::SettingsStorageHandlingCopyDetail),
+                cx,
+            )
+        }),
+        true,
+    );
+    if allow_move {
+        let on_move = on_handling.clone();
+        group = append(
+            group,
+            choice(
+                "handling-move",
+                i18n::t_in(locale, Key::SettingsStorageHandlingMove),
+                handling == Handling::Move,
+                cx.listener(move |this, _: &bool, _, cx| on_move(this, Handling::Move, cx)),
+            ),
+            card_layout.then(|| {
+                muted(
+                    "handling-move-detail",
+                    i18n::t_in(locale, Key::SettingsStorageHandlingMoveDetail),
+                    cx,
+                )
+            }),
+            false,
+        );
+    }
+    append(
+        group,
+        choice(
+            "handling-reference",
+            i18n::t_in(locale, Key::SettingsStorageHandlingReference),
+            handling == Handling::Reference,
+            cx.listener(move |this, _: &bool, _, cx| on_handling(this, Handling::Reference, cx)),
+        ),
+        card_layout.then(|| {
+            muted(
+                "handling-reference-detail",
+                i18n::t_in(locale, Key::SettingsStorageHandlingReferenceDetail),
+                cx,
+            )
+        }),
+        false,
+    )
+}
+
+/// How long recordings are kept, as one radio group.
+#[cfg(test)]
+pub(crate) fn retention_choices<V: 'static>(
+    retention: Retention,
+    cx: &mut Context<V>,
+    on_retention: impl Fn(&mut V, Retention, &mut Context<V>) + Clone + 'static,
+) -> ChoiceGroup {
+    retention_choices_with_guard(retention, None, None, cx, move |this, value, _, _, cx| {
+        on_retention(this, value, cx)
+    })
+}
+
+fn retention_choices_with_guard<V: 'static>(
+    retention: Retention,
+    guard: Option<&RetentionGuard>,
+    days_input: Option<&Entity<InputState>>,
+    cx: &mut Context<V>,
+    on_retention: impl Fn(&mut V, Retention, RetentionTrigger, &mut Window, &mut Context<V>)
+    + Clone
+    + 'static,
+) -> ChoiceGroup {
+    let locale = i18n::locale(cx);
+    let days = match retention {
+        Retention::DeleteAfterDays { days } => days,
+        _ => 30,
+    };
+    let group = ChoiceGroup::new(
+        kit::stack().items_stretch().gap(px(0.)),
+        "storage-retention",
+        i18n::t_in(locale, Key::SettingsStorageRetentionHeading),
+    )
+    .divided_rows();
+    let build_opt =
+        |mut button: kit::ChoiceOption, trigger: RetentionTrigger, detail: Stateful<Div>| {
+            if let Some(guard) = guard {
+                button = button.track_focus(guard.focus_for(trigger));
+            }
+            if trigger == RetentionTrigger::Days {
+                let days_str = days.to_string();
+                button = button.footnote(detail);
+                if let Some(input) = days_input {
+                    use gpui::component::input::NumberInput;
+                    button = button
+                        .accessibility_label(i18n::fmt_in(
+                            locale,
+                            Key::SettingsStorageRetentionDaysA11y,
+                            &[("days", &days_str)],
+                        ))
+                        .trailing(
+                            row()
+                                .child(kit::focus_target(
+                                    // As wide in rems: its digits and padding
+                                    // grow with the text.
+                                    NumberInput::new(input)
+                                        .w(gpui::rems(4.5))
+                                        .stepper(false)
+                                        .accessibility_label(i18n::t_in(
+                                            locale,
+                                            Key::SettingsStorageRetentionDaysInputA11y,
+                                        )),
+                                ))
+                                .child(text_line(
+                                    "storage-retention-days-unit",
+                                    Role::Label,
+                                    i18n::t_in(locale, Key::SettingsStorageRetentionDaysUnit),
+                                )),
+                        );
+                }
+            } else {
+                button = button.details(detail);
+            }
+            button
+        };
+    let on_keep = on_retention.clone();
+    let on_immediate = on_retention.clone();
+    let on_named = on_retention.clone();
+    group
+        .option(build_opt(
+            choice(
+                "retention-keep",
+                i18n::t_in(locale, Key::SettingsStorageRetentionForever),
+                retention == Retention::KeepForever,
+                cx.listener(move |this, _: &bool, window, cx| {
+                    on_keep(
+                        this,
+                        Retention::KeepForever,
+                        RetentionTrigger::Keep,
+                        window,
+                        cx,
+                    )
+                }),
+            ),
+            RetentionTrigger::Keep,
+            muted(
+                "retention-keep-detail",
+                i18n::t_in(locale, Key::SettingsStorageRetentionForeverDetail),
+                cx,
+            ),
+        ))
+        .option(build_opt(
+            choice(
+                "retention-immediate",
+                i18n::t_in(locale, Key::SettingsStorageRetentionImmediate),
+                retention
+                    == Retention::DeleteImmediately {
+                        wait_until_named: false,
+                    },
+                cx.listener(move |this, _: &bool, window, cx| {
+                    on_immediate(
+                        this,
+                        Retention::DeleteImmediately {
+                            wait_until_named: false,
+                        },
+                        RetentionTrigger::Immediate,
+                        window,
+                        cx,
+                    )
+                }),
+            ),
+            RetentionTrigger::Immediate,
+            muted(
+                "retention-immediate-detail",
+                i18n::t_in(locale, Key::SettingsStorageRetentionImmediateDetail),
+                cx,
+            ),
+        ))
+        .option(build_opt(
+            choice(
+                "retention-named",
+                i18n::t_in(locale, Key::SettingsStorageRetentionNamed),
+                retention
+                    == Retention::DeleteImmediately {
+                        wait_until_named: true,
+                    },
+                cx.listener(move |this, _: &bool, window, cx| {
+                    on_named(
+                        this,
+                        Retention::DeleteImmediately {
+                            wait_until_named: true,
+                        },
+                        RetentionTrigger::Named,
+                        window,
+                        cx,
+                    )
+                }),
+            ),
+            RetentionTrigger::Named,
+            muted(
+                "retention-named-detail",
+                i18n::t_in(locale, Key::SettingsStorageRetentionNamedDetail),
+                cx,
+            ),
+        ))
+        .option(build_opt(
+            choice(
+                "retention-days",
+                i18n::t_in(locale, Key::SettingsStorageRetentionDays),
+                retention == Retention::DeleteAfterDays { days },
+                cx.listener(move |this, _: &bool, window, cx| {
+                    on_retention(
+                        this,
+                        Retention::DeleteAfterDays { days },
+                        RetentionTrigger::Days,
+                        window,
+                        cx,
+                    )
+                }),
+            ),
+            RetentionTrigger::Days,
+            muted(
+                "retention-days-detail",
+                i18n::t_in(locale, Key::SettingsStorageRetentionDaysDetail),
+                cx,
+            ),
+        ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::views::settings::tests::{draw_twice, settings_root_window_with};
+    use gpui::{Render, TestAppContext};
+
+    #[gpui::test]
+    fn disk_use_renders_multi_root_same_and_separate_volume_breakdowns(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, view, visual) = settings_root_window_with(
+            cx,
+            dir.path(),
+            Config::default(),
+            dir.path().join("synthetic-cli"),
+        );
+        visual.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.set_page(SettingsPage::Storage, window, cx);
+            });
+        });
+        visual.run_until_parked();
+
+        let apply_snapshot = |visual: &mut gpui::VisualTestContext, snapshot: DiskUseSnapshot| {
+            visual.update(|_, cx| {
+                view.update(cx, |view, cx| {
+                    view.disk_use = Some(snapshot);
+                    cx.notify();
+                });
+            });
+            draw_twice(visual);
+        };
+
+        // 1. Same-volume breakdown includes Audio, Transcripts, Models, Other and sums library + models.
+        apply_snapshot(
+            visual,
+            DiskUseSnapshot {
+                library_total: Some(1_500_000_000),
+                audio: Some(1_000_000_000),
+                transcripts: Some(400_000_000),
+                other: Some(100_000_000),
+                library_free: Some(10_000_000_000),
+                models: Some(500_000_000),
+                models_free: Some(10_000_000_000),
+                models_same_volume: true,
+            },
+        );
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(tree.read(tree.find("storage-disk-use-total")).1, "2.0 GB");
+            let bar = &tree.nodes[tree.find("storage-disk-use-bar")];
+            assert_eq!(bar.role, "Image");
+            assert!(bar.name.contains("Audio 1.0 GB"), "{}", bar.name);
+            assert!(bar.name.contains("Transcripts 400 MB"), "{}", bar.name);
+            assert!(bar.name.contains("Models 500 MB"), "{}", bar.name);
+            assert!(bar.name.contains("Other 100 MB"), "{}", bar.name);
+            assert!(!tree.all("storage-disk-legend-audio").is_empty());
+            assert!(!tree.all("storage-disk-legend-transcripts").is_empty());
+            assert!(!tree.all("storage-disk-legend-models").is_empty());
+            assert!(!tree.all("storage-disk-legend-other").is_empty());
+            assert!(tree.all("storage-disk-use-models-label").is_empty());
+        });
+
+        // 2. Same-volume with models measurement unavailable (None) never fabricates `Models 0 B`.
+        apply_snapshot(
+            visual,
+            DiskUseSnapshot {
+                library_total: Some(1_500_000_000),
+                audio: Some(1_500_000_000),
+                transcripts: Some(0),
+                other: Some(0),
+                library_free: Some(10_000_000_000),
+                models: None,
+                models_free: None,
+                models_same_volume: true,
+            },
+        );
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(tree.read(tree.find("storage-disk-use-total")).1, "1.5 GB");
+            assert!(tree.all("storage-disk-legend-models").is_empty());
+        });
+
+        // 3. Separate-volume models keeps library total and shows Models (other disk) separately.
+        apply_snapshot(
+            visual,
+            DiskUseSnapshot {
+                library_total: Some(1_000_000_000),
+                audio: Some(800_000_000),
+                transcripts: Some(200_000_000),
+                other: Some(0),
+                library_free: Some(5_000_000_000),
+                models: Some(2_000_000_000),
+                models_free: Some(20_000_000_000),
+                models_same_volume: false,
+            },
+        );
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(tree.read(tree.find("storage-disk-use-total")).1, "1.0 GB");
+            let lib_line = tree.read(tree.find("storage-disk-use-value")).1;
+            assert!(lib_line.contains("1.0 GB"), "{lib_line}");
+            assert!(lib_line.contains("5.0 GB free on this disk"), "{lib_line}");
+            assert!(!lib_line.contains("25 GB"), "{lib_line}");
+            let models_line = tree.read(tree.find("storage-disk-use-models-label")).1;
+            assert!(models_line.contains("2.0 GB"), "{models_line}");
+            assert!(
+                models_line.contains("20 GB free on its disk"),
+                "{models_line}"
+            );
+            assert!(!models_line.contains("25 GB"), "{models_line}");
+            assert!(tree.all("storage-disk-legend-models").is_empty());
+            assert!(tree.all("storage-disk-legend-other").is_empty());
+        });
+
+        // 4. Unknown (None) and zero (Some(0)) snapshots render cleanly without panicking.
+        apply_snapshot(
+            visual,
+            DiskUseSnapshot {
+                library_total: None,
+                audio: None,
+                transcripts: None,
+                other: None,
+                library_free: None,
+                models: None,
+                models_free: None,
+                models_same_volume: false,
+            },
+        );
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("storage-disk-use-total")).1,
+                i18n::t_in(Locale::EnUs, Key::SettingsStorageDiskUnknown)
+            );
+            assert!(tree.all("storage-disk-use-bar").is_empty());
+        });
+
+        apply_snapshot(
+            visual,
+            DiskUseSnapshot {
+                library_total: Some(0),
+                audio: Some(0),
+                transcripts: Some(0),
+                other: Some(0),
+                library_free: Some(1_000_000_000),
+                models: Some(0),
+                models_free: Some(1_000_000_000),
+                models_same_volume: true,
+            },
+        );
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(tree.read(tree.find("storage-disk-use-total")).1, "0 B");
+            assert!(!tree.all("storage-disk-use-bar").is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn handling_choices_shows_default_badge_while_shared_import_choices_stay_uncarded(
+        cx: &mut TestAppContext,
+    ) {
+        struct Probe {
+            card_mode: bool,
+        }
+        impl Render for Probe {
+            fn render(&mut self, _: &mut gpui::Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let el = if self.card_mode {
+                    handling_choices(Handling::Copy, cx, |_, _, _| {})
+                } else {
+                    recording_file_choices(
+                        "import-handling",
+                        "Imported files",
+                        Handling::Copy,
+                        true,
+                        cx,
+                        |_, _, _| {},
+                    )
+                };
+                div().w_full().child(el)
+            }
+        }
+
+        cx.update(crate::ui::theme::init);
+        let default_label = i18n::t_in(Locale::EnUs, Key::SettingsStorageDefaultBadge);
+
+        let card_win = cx.add_window(|_, _| Probe { card_mode: true });
+        let card_vcx = &mut gpui::VisualTestContext::from_window(card_win.into(), cx);
+        draw_twice(card_vcx);
+        card_vcx.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert!(!tree.all("handling-copy-detail").is_empty());
+            assert!(
+                tree.nodes.iter().any(|n| n.name == default_label),
+                "missing Default badge on card handling choices"
+            );
+        });
+
+        let plain_win = cx.add_window(|_, _| Probe { card_mode: false });
+        let plain_vcx = &mut gpui::VisualTestContext::from_window(plain_win.into(), cx);
+        draw_twice(plain_vcx);
+        plain_vcx.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert!(tree.all("handling-copy-detail").is_empty());
+            assert!(
+                !tree.nodes.iter().any(|n| n.name == default_label),
+                "unexpected Default badge on uncarded import choices"
+            );
+        });
+    }
+}
