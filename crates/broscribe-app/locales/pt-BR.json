@@ -1329,6 +1329,7 @@
   "settings.providers.setup_save": "Salvar",
   "settings.providers.setup_saved": "Configurações do servidor salvas.",
   "settings.providers.setup_model_invalid": "Digite um nome de modelo válido como o servidor o lista.",
+  "settings.providers.setup_address_changed": "O endereço do servidor foi alterado em outra janela. Revise o endereço atualizado e salve novamente.",
   "settings.providers.setup_save_failed": "Não foi possível salvar a configuração do provedor.",
   "settings.providers.setup_configure_first": "Configure o servidor do provedor antes de ativá-lo.",
   "settings.providers.key_empty": "Digite a chave de API de {provider} primeiro.",

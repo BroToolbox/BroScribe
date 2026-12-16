@@ -1485,6 +1485,7 @@
   "settings.providers.setup_save": "Save",
   "settings.providers.setup_saved": "Server settings saved.",
   "settings.providers.setup_model_invalid": "Enter a valid model name as the server lists it.",
+  "settings.providers.setup_address_changed": "The server address changed in another window. Review the updated address and save again.",
   "settings.providers.setup_save_failed": "Couldn't save the provider setup.",
   "settings.providers.setup_configure_first": "Configure the provider server before turning it on.",
   "settings.providers.key_empty": "Type the API key for {provider} first.",

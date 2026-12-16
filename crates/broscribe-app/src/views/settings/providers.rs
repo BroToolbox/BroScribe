@@ -299,6 +299,7 @@ struct ProvidersStateSnapshot {
     reading_size: broscribe_core::config::ReadingSize,
     active_model_list: Option<(ModelCacheKey, Option<ModelList>)>,
     active_model_revision: Option<u64>,
+    provider_key_revision: u64,
     writing_providers: std::collections::BTreeSet<String>,
 }
 
@@ -481,6 +482,7 @@ pub struct ProvidersView {
     prefer_notice: Option<(String, std::result::Result<String, String>)>,
     other_model: Option<OtherModelDraft>,
     default_model_picker_focus: std::rc::Rc<std::cell::RefCell<Option<FocusHandle>>>,
+    last_reloaded_key_revision: u64,
     last_state_snapshot: ProvidersStateSnapshot,
     /// The provider whose consent text is shown, awaiting an explicit answer.
     consent_for: Option<String>,
@@ -588,27 +590,35 @@ pub(crate) fn cloud_ai_privacy_target(
 impl ProvidersView {
     /// An empty view; [`Self::reload`] lists the providers.
     pub fn new(state: Entity<AppState>, scope: ProviderScope, cx: &mut Context<Self>) -> Self {
-        let last_state_snapshot = {
+        let (last_reloaded_key_revision, last_state_snapshot) = {
             let state = state.read(cx);
             let config = state.config();
-            ProvidersStateSnapshot {
-                providers: providers_fingerprint(config),
-                profile_llm: config.profile.llm.clone(),
-                reading_size: config.appearance.reading_size,
-                active_model_list: None,
-                active_model_revision: None,
-                writing_providers: state.writing_providers().clone(),
-            }
+            let key_rev = state.provider_key_revision();
+            (
+                key_rev,
+                ProvidersStateSnapshot {
+                    providers: providers_fingerprint(config),
+                    profile_llm: config.profile.llm.clone(),
+                    reading_size: config.appearance.reading_size,
+                    active_model_list: None,
+                    active_model_revision: None,
+                    provider_key_revision: key_rev,
+                    writing_providers: state.writing_providers().clone(),
+                },
+            )
         };
         let _state_observer = cx.observe(&state, |this, _, cx| {
             let snapshot = this.state_snapshot(cx);
             if snapshot == this.last_state_snapshot {
                 return;
             }
-            this.last_state_snapshot = snapshot;
+            this.last_state_snapshot = snapshot.clone();
             this.prune_stale_model_state(cx);
             this.reconcile_other_draft(cx);
             this.ensure_default_models_loaded(cx);
+            if this.loaded && this.last_reloaded_key_revision < snapshot.provider_key_revision {
+                this.reload(cx);
+            }
             cx.notify();
             if this.http_form.is_some() {
                 cx.refresh_windows();
@@ -638,6 +648,7 @@ impl ProvidersView {
             prefer_notice: None,
             other_model: None,
             default_model_picker_focus: std::rc::Rc::new(std::cell::RefCell::new(None)),
+            last_reloaded_key_revision,
             last_state_snapshot,
             consent_for: None,
             consent_origin: None,
@@ -753,6 +764,7 @@ impl ProvidersView {
             reading_size: config.appearance.reading_size,
             active_model_list,
             active_model_revision,
+            provider_key_revision: state.provider_key_revision(),
             writing_providers: state.writing_providers().clone(),
         }
     }
@@ -945,7 +957,7 @@ impl ProvidersView {
                 match parsed {
                     Ok(list) => {
                         this.models_error = None;
-                        state.update(cx, |s, _| s.cache_model_list(key, list));
+                        state.update(cx, |s, cx| s.cache_model_list(key, list, cx));
                     }
                     Err(err) => {
                         this.models_error = Some((key, start_revision, err));
@@ -1239,8 +1251,7 @@ impl ProvidersView {
 
     pub(crate) fn prefer(&mut self, id: String, cx: &mut Context<Self>) {
         if self.model_saving.is_some()
-            || self.is_configuring(&id)
-            || !ProviderOp::Disable.may_start(self.running(&id))
+            || self.is_provider_busy_for_model(&id, cx)
             || !self
                 .state
                 .update(cx, |s, cx| s.try_begin_provider_write(&id, cx))
@@ -1691,11 +1702,38 @@ impl ProvidersView {
                 .map(|m| m.trim().to_owned());
             (live_address, live_model)
         };
-        let effective_address = if address_changed {
-            address
-        } else {
-            live_address.clone().unwrap_or(address)
-        };
+        if !address_changed
+            && let Some(updated_address) = live_address
+                .as_ref()
+                .filter(|live| live.as_str() != address.as_str())
+        {
+            let updated_address = updated_address.clone();
+            let updated_model = (!model_changed)
+                .then(|| live_model.clone())
+                .flatten()
+                .filter(|live| live.as_str() != model.as_str());
+            if let Some(form) = &mut self.http_form {
+                form.address.update(cx, |input, cx| {
+                    input.set_value(updated_address.clone(), window, cx)
+                });
+                form.baseline_address = updated_address;
+                form.invalid_address = false;
+                if let Some(updated_model) = updated_model {
+                    form.model.update(cx, |input, cx| {
+                        input.set_value(updated_model.clone(), window, cx)
+                    });
+                    form.baseline_model = updated_model;
+                }
+            }
+            self.tell(
+                id,
+                ProviderControl::Key,
+                Err(i18n::t_in(locale, Key::SettingsProvidersSetupAddressChanged).into()),
+            );
+            cx.refresh_windows();
+            return;
+        }
+        let effective_address = address;
         let effective_model = if model_changed {
             model
         } else {
@@ -1755,7 +1793,8 @@ impl ProvidersView {
             let _ = this.update(cx, |this, cx| {
                 let locale = i18n::locale(cx);
                 this.configuring.remove(&id);
-                if key_changed && result.is_ok() {
+                let key_invalidated = key_changed && result.is_ok();
+                if key_invalidated {
                     this.prune_stale_model_state(cx);
                 }
                 this.tell(
@@ -1771,7 +1810,12 @@ impl ProvidersView {
                             )
                         }),
                 );
-                this.reload(cx);
+                let already_reloaded = key_invalidated
+                    && this.last_reloaded_key_revision
+                        == this.state.read(cx).provider_key_revision();
+                if !already_reloaded {
+                    this.reload(cx);
+                }
                 cx.notify();
             });
         })
@@ -1780,6 +1824,7 @@ impl ProvidersView {
 
     /// Lists the providers again (detection, consent and key state).
     pub fn reload(&mut self, cx: &mut Context<Self>) {
+        self.last_reloaded_key_revision = self.state.read(cx).provider_key_revision();
         self.generation += 1;
         let generation = self.generation;
         if self.error.take().is_some() {
@@ -1997,7 +2042,12 @@ impl ProvidersView {
                     this.prune_stale_model_state(cx);
                 }
                 this.tell(id, op.control(), text);
-                this.reload(cx);
+                let already_reloaded = key_invalidated
+                    && this.last_reloaded_key_revision
+                        == this.state.read(cx).provider_key_revision();
+                if !already_reloaded {
+                    this.reload(cx);
+                }
                 cx.notify();
             })
             .ok();
@@ -6187,5 +6237,183 @@ pub(crate) mod tests {
 
         cx.run_until_parked();
         assert!(!args_log(dir.path()).contains("providers set-model cli-a"));
+    }
+
+    #[gpui::test]
+    fn stale_http_form_rejects_key_save_after_server_change_and_cross_window_key_refreshes_badges(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::ui::kit::dialog_gate::draw;
+
+        let dir = tempfile::tempdir().unwrap();
+        let consented_at = Some("2026-11-14T00:00:00+00:00".parse().unwrap());
+        let mut config = Config::default();
+        config.providers.insert(
+            "http-b".into(),
+            ProviderConfig {
+                enabled: true,
+                consented_at,
+                base_url: Some("http://127.0.0.1:11434/v1".into()),
+                model: Some("model-a".into()),
+            },
+        );
+        config.profile.llm = vec!["http-b".into()];
+
+        let list_payload = |has_key: bool| {
+            serde_json::json!({"providers": [
+                {"id": "http-b", "name": "HTTP Beta", "runtime": "openai-compatible-http",
+                 "purpose": "llm", "enabled": true, "consented": true,
+                 "origin": "http://127.0.0.1:11434", "consent_text": "Terms B.",
+                 "has_key": has_key, "detection": {"status": "ready"}}
+            ]})
+        };
+
+        let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+        let data_dir = paths.data_dir.clone();
+        let list_path = dir.path().join("providers.json");
+        let models_path = dir.path().join("models.json");
+        let log_path = dir.path().join("args.log");
+        let stdin_path = dir.path().join("stdin.bin");
+        std::fs::write(&list_path, list_payload(false).to_string()).unwrap();
+        write_models_file(
+            dir.path(),
+            serde_json::json!({"source": "api", "models": [{"id": "model-a"}, {"id": "model-b"}]}),
+        );
+        config.save(&data_dir).unwrap();
+
+        let cli = super::super::tests::TestCli::fake({
+            let list_path = list_path.clone();
+            let models_path = models_path.clone();
+            let log_path = log_path.clone();
+            let stdin_path = stdin_path.clone();
+            let data_dir = data_dir.clone();
+            move |req, _| {
+                crate::test_support::append_log_line(&log_path, &req.full_joined());
+                let words = req.words();
+                let second = words.get(1).map(|w| w.as_ref()).unwrap_or("");
+                match second {
+                    "models" => {
+                        let bytes = std::fs::read(&models_path).unwrap();
+                        crate::test_support::cli_result_raw(0, &bytes)
+                    }
+                    "configure" => {
+                        let id = words[2].to_string();
+                        let url_ix = words
+                            .iter()
+                            .position(|w| w.as_ref() == "--base-url")
+                            .expect("--base-url flag");
+                        let model_ix = words
+                            .iter()
+                            .position(|w| w.as_ref() == "--model")
+                            .expect("--model flag");
+                        let mut cfg = Config::load(&data_dir).unwrap();
+                        let entry = cfg.providers.entry(id).or_default();
+                        entry.base_url = Some(words[url_ix + 1].to_string());
+                        entry.model = Some(words[model_ix + 1].to_string());
+                        cfg.save(&data_dir).unwrap();
+                        crate::test_support::cli_result_raw(0, b"{}")
+                    }
+                    "set-key" => {
+                        std::fs::write(&stdin_path, req.stdin.unwrap_or_default()).unwrap();
+                        std::fs::write(&list_path, list_payload(true).to_string()).unwrap();
+                        crate::test_support::cli_result_raw(0, b"{}")
+                    }
+                    _ => {
+                        let bytes = std::fs::read(&list_path).unwrap();
+                        crate::test_support::cli_result_raw(0, &bytes)
+                    }
+                }
+            }
+        });
+        let library = Library::open(dir.path().join("lib")).unwrap();
+        let state = cx.new(|cx| AppState::new(cli.into_init(paths, config, library), cx));
+
+        let (settings_view, settings_window) = providers_root(cx, state.clone());
+        let mut settings_visual = gpui::VisualTestContext::from_window(settings_window.into(), cx);
+        let mut setup_entity = None;
+        let setup_window = cx.add_window(|window, cx| {
+            let view =
+                cx.new(|cx| ProvidersView::new(state.clone(), ProviderScope::Llm, cx).in_setup());
+            setup_entity = Some(view.clone());
+            gpui::component::Root::new(view, window, cx)
+        });
+        let setup_view = setup_entity.unwrap();
+        setup_view.update(cx, |v, cx| v.reload(cx));
+        cx.run_until_parked();
+        let mut setup_visual = gpui::VisualTestContext::from_window(setup_window.into(), cx);
+        draw(&mut settings_visual);
+        draw(&mut setup_visual);
+
+        // Open HTTP setup dialog in Setup window capturing baseline address `11434` and `model-a`.
+        setup_view.update_in(&mut setup_visual, |this, window, cx| {
+            let row = this.rows[0].clone();
+            this.open_http_form(&row, cx.focus_handle(), window, cx);
+        });
+        draw(&mut setup_visual);
+
+        // Meanwhile in Settings window, change server address to `11435` and model to `model-b`.
+        settings_view.update_in(&mut settings_visual, |this, window, cx| {
+            let row = this.rows[0].clone();
+            this.open_http_form(&row, cx.focus_handle(), window, cx);
+            let form = this.http_form.as_ref().unwrap();
+            form.address.update(cx, |i, cx| {
+                i.set_value("http://127.0.0.1:11435/v1".to_owned(), window, cx)
+            });
+            form.model
+                .update(cx, |i, cx| i.set_value("model-b".to_owned(), window, cx));
+            this.save_http_form(window, cx);
+        });
+        cx.run_until_parked();
+
+        // Return to Setup's stale dialog (still showing `11434`), type an API key, and attempt Save.
+        // Must reject saving against the stale address, refresh the displayed address/model, keep the
+        // dialog open and typed key intact, and announce the changed address.
+        setup_view.update_in(&mut setup_visual, |this, window, cx| {
+            this.http_form.as_ref().unwrap().key.update(cx, |i, cx| {
+                i.set_value("sk-review-first".to_owned(), window, cx)
+            });
+            this.save_http_form(window, cx);
+        });
+        assert!(!args_log(dir.path()).contains("providers set-key"));
+        setup_visual.update(|window, cx| {
+            let this = setup_view.read(cx);
+            let form = this.http_form.as_ref().expect("dialog stays open for review");
+            assert_eq!(form.address.read(cx).value(), "http://127.0.0.1:11435/v1");
+            assert_eq!(form.baseline_address, "http://127.0.0.1:11435/v1");
+            assert_eq!(form.model.read(cx).value(), "model-b");
+            assert_eq!(form.baseline_model, "model-b");
+            assert_eq!(form.key.read(cx).value(), "sk-review-first");
+
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            let alerts = tree.all("provider-key-result-http-b");
+            assert!(!alerts.is_empty());
+            for node in alerts {
+                assert_eq!(
+                    tree.read(node),
+                    (
+                        "Alert",
+                        "The server address changed in another window. Review the updated address and save again."
+                    )
+                );
+            }
+        });
+
+        // After reviewing the updated address, saving again stores the key without re-configuring
+        // and updates key badges/controls in Settings automatically.
+        setup_view.update_in(&mut setup_visual, |this, window, cx| {
+            this.save_http_form(window, cx);
+        });
+        cx.run_until_parked();
+        let log = args_log(dir.path());
+        assert!(log.contains("providers set-key http-b"));
+        assert_eq!(log.matches("providers configure ").count(), 1);
+        setup_view.read_with(cx, |this, _| {
+            assert!(this.http_form.is_none());
+        });
+        settings_visual.update(|window, cx| {
+            assert_eq!(settings_view.read(cx).rows[0].has_key, Some(true));
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            tree.find("provider-key-delete-http-b");
+        });
     }
 }

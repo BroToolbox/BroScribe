@@ -1329,6 +1329,7 @@
   "settings.providers.setup_save": "Enregistrer",
   "settings.providers.setup_saved": "Paramètres du serveur enregistrés.",
   "settings.providers.setup_model_invalid": "Saisissez un nom de modèle valide tel que le serveur le liste.",
+  "settings.providers.setup_address_changed": "L’adresse du serveur a été modifiée dans une autre fenêtre. Vérifiez l’adresse mise à jour, puis enregistrez de nouveau.",
   "settings.providers.setup_save_failed": "Impossible d’enregistrer la configuration du fournisseur.",
   "settings.providers.setup_configure_first": "Configurez le serveur du fournisseur avant de l’activer.",
   "settings.providers.key_empty": "Saisissez d’abord la clé API pour {provider}.",

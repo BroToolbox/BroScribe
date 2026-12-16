@@ -554,6 +554,8 @@ pub struct AppState {
     browser: Option<Arc<dyn BrowserLauncher>>,
     /// Model lists fetched by `providers models`, for the app session.
     model_lists: ModelLists,
+    /// Bumped whenever an HTTP provider API key changes or is deleted.
+    provider_key_revision: u64,
     /// Providers currently undergoing a configuration, key, enable, disable,
     /// preference or default-model write in any window.
     provider_writes: BTreeSet<String>,
@@ -719,6 +721,7 @@ impl AppState {
             player_owner: 0,
             browser: None,
             model_lists: ModelLists::default(),
+            provider_key_revision: 0,
             provider_writes: BTreeSet::new(),
             generation_providers: None,
             last_generation: None,
@@ -1758,8 +1761,15 @@ impl AppState {
         self.model_lists.get(key)
     }
 
-    pub fn cache_model_list(&mut self, key: ModelCacheKey, list: ModelList) {
-        self.model_lists.insert(key, list);
+    pub fn cache_model_list(
+        &mut self,
+        key: ModelCacheKey,
+        list: ModelList,
+        cx: &mut Context<Self>,
+    ) {
+        if self.model_lists.insert(key, list) {
+            cx.notify();
+        }
     }
 
     pub fn forget_model_list(&mut self, key: &ModelCacheKey) {
@@ -1770,12 +1780,21 @@ impl AppState {
         self.model_lists.revision(provider)
     }
 
+    pub fn model_list_cache_revision(&self, provider: &str) -> u64 {
+        self.model_lists.cache_revision(provider)
+    }
+
+    pub fn provider_key_revision(&self) -> u64 {
+        self.provider_key_revision
+    }
+
     pub fn invalidate_model_lists_for_provider(
         &mut self,
         provider: &str,
         cx: &mut Context<Self>,
     ) -> u64 {
         let rev = self.model_lists.invalidate_provider(provider);
+        self.provider_key_revision += 1;
         cx.notify();
         rev
     }
