@@ -992,6 +992,12 @@ fn open_retention_confirm_dialog<V: 'static>(
     use kit::confirm_line as line;
     let text = retention_confirm_text(preview);
     let rule = retention_rule_name(request.proposed);
+    let wait_until_named = matches!(
+        request.proposed,
+        Retention::DeleteImmediately {
+            wait_until_named: true
+        }
+    );
     let hours = broscribe_core::retention::SWEEP_INTERVAL.as_secs() / 3600;
     let acted = Rc::new(Cell::new(false));
     let cancel_view = view.clone();
@@ -1035,8 +1041,17 @@ fn open_retention_confirm_dialog<V: 'static>(
                     "Recordings made before you updated BroScribe",
                 ),
             ];
-            spec.changes = vec![
-                line("retention-confirm-rule", format!("New rule is “{rule}”.")),
+            spec.changes = vec![line(
+                "retention-confirm-rule",
+                format!("New rule is “{rule}”."),
+            )];
+            if wait_until_named {
+                spec.changes.push(line(
+                    "retention-confirm-dismissed",
+                    "Speakers dismissed from review count as named after 10 minutes.",
+                ));
+            }
+            spec.changes.extend([
                 line(
                     "retention-confirm-scope",
                     broscribe_core::ledger::older::SCOPE_WORDS,
@@ -1045,7 +1060,7 @@ fn open_retention_confirm_dialog<V: 'static>(
                     "retention-confirm-schedule",
                     format!("BroScribe checks the rule at startup and about every {hours} hours."),
                 ),
-            ];
+            ]);
             if text.recordings_kept > 0 {
                 spec.changes.push(line(
                     "retention-confirm-kept",
@@ -2575,8 +2590,14 @@ impl SettingsView {
         {
             return;
         }
-        self.detection_results
-            .insert(id.clone(), (StatusKind::Pending, "Saving…".into()));
+        self.detection_results.insert(
+            id.clone(),
+            (
+                StatusKind::Pending,
+                crate::i18n::t_in(crate::i18n::locale(cx), crate::i18n::Key::CommonSaving)
+                    .to_owned(),
+            ),
+        );
         cx.notify();
         let task = self.state.read(cx).run_cli(
             setup::detect_policy_args(&id, &policy),
@@ -2586,6 +2607,7 @@ impl SettingsView {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
+                let locale = crate::i18n::locale(cx);
                 let message = match result {
                     Ok(v) => {
                         if let Some(Ok(apps)) = &mut this.meeting_apps
@@ -2596,8 +2618,11 @@ impl SettingsView {
                         if v["daemon_reloaded"] == false {
                             Some((
                                 StatusKind::Attention,
-                                "Saved. BroScribe Agent applies this change when it next starts."
-                                    .into(),
+                                crate::i18n::t_in(
+                                    locale,
+                                    crate::i18n::Key::SettingsRecordingMeetingPolicySavedRestart,
+                                )
+                                .to_owned(),
                             ))
                         } else {
                             None
@@ -2605,7 +2630,14 @@ impl SettingsView {
                     }
                     Err(e) => Some((
                         StatusKind::Failed,
-                        failure_text("Couldn’t save the meeting policy.", &e.user_text(), ""),
+                        failure_text(
+                            crate::i18n::t_in(
+                                locale,
+                                crate::i18n::Key::SettingsRecordingMeetingPolicySaveFailed,
+                            ),
+                            &e.user_text(),
+                            "",
+                        ),
                     )),
                 };
                 if let Some(message) = message {
@@ -3131,13 +3163,23 @@ impl SettingsView {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let Ok(reload) = this.update(cx, |this, cx| {
+                let locale = crate::i18n::locale(cx);
                 this.mics.result = Some(match (result, name) {
-                    (Ok(_), Some(name)) => {
-                        Ok(format!("Recording with {name} while it is connected."))
-                    }
-                    (Ok(_), None) => Ok("Recording with the system default microphone.".into()),
+                    (Ok(_), Some(name)) => Ok(crate::i18n::fmt_in(
+                        locale,
+                        crate::i18n::Key::SettingsRecordingMicPinned,
+                        &[("name", &name)],
+                    )),
+                    (Ok(_), None) => Ok(crate::i18n::t_in(
+                        locale,
+                        crate::i18n::Key::SettingsRecordingMicDefaultSaved,
+                    )
+                    .to_owned()),
                     (Err(e), _) => Err(failure_text(
-                        "Couldn't change the microphone.",
+                        crate::i18n::t_in(
+                            locale,
+                            crate::i18n::Key::SettingsRecordingMicChangeFailed,
+                        ),
                         &e.user_text(),
                         "",
                     )),
@@ -3204,7 +3246,11 @@ impl SettingsView {
             }
             _ => self.report_setting(
                 "retention-days",
-                Err("Use a whole number of days from 1 to 3,650.".into()),
+                Err(crate::i18n::t_in(
+                    crate::i18n::locale(cx),
+                    crate::i18n::Key::SettingsStorageRetentionDaysInvalid,
+                )
+                .to_owned()),
                 cx,
             ),
         }
@@ -9947,6 +9993,10 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
         );
         assert!(
             said(Role::Label, "Until transcribed and every speaker is named")
+                && said(
+                    Role::Label,
+                    "dismissed from review count as named after 10 minutes"
+                )
                 && said(Role::Label, "about every 6 hours")
                 && said(
                     Role::Label,

@@ -809,10 +809,9 @@ fn retention_choices_with_guard<V: 'static>(
                     u64::from(days),
                     &[],
                 );
-                let unit_key = if days == 1 {
-                    Key::SettingsStorageRetentionDaysUnitOne
-                } else {
-                    Key::SettingsStorageRetentionDaysUnit
+                let unit_key = match i18n::plural_form(locale, u64::from(days)) {
+                    i18n::PluralForm::One => Key::SettingsStorageRetentionDaysUnitOne,
+                    i18n::PluralForm::Other => Key::SettingsStorageRetentionDaysUnit,
                 };
                 button = button.footnote(detail);
                 if let Some(input) = days_input {
@@ -1287,8 +1286,8 @@ mod tests {
             (Locale::EnUs, 30, "days", "Delete after 30 days"),
             (Locale::FrFr, 1, "jour", "Supprimer après 1 jour"),
             (Locale::FrFr, 30, "jours", "Supprimer après 30 jours"),
-            (Locale::PtBr, 1, "dia", "Excluir após 1 dia"),
-            (Locale::PtBr, 30, "dias", "Excluir após 30 dias"),
+            (Locale::PtBr, 1, "dia", "Apagar depois de 1 dia"),
+            (Locale::PtBr, 30, "dias", "Apagar depois de 30 dias"),
         ];
         for (locale, days, expected_unit, expected_a11y) in cases {
             cx.update(|cx| {
