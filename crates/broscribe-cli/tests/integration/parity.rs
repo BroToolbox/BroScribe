@@ -2391,7 +2391,31 @@ with sqlite3.connect(sys.argv[1]) as db:
             .is_some_and(|n| n >= 1)
     );
 
+    // A competing writer prevents migration. All three entry points disclose
+    // incomplete results and serve the old schema without changing it.
+    let guard =
+        broscribe_core::lock::LibraryLock::acquire(&f.lib(), std::time::Duration::ZERO).unwrap();
+    let db = Index::path(&f.lib());
+    let before = std::fs::read(&db).unwrap();
+    let partial = f.cli_ok(&["people", "list", "vanguard"]);
+    assert_eq!(partial["backfill_pending"], true);
+    assert!(rows(&partial, "people").is_empty());
+    let results = f.mcp(vec![
+        ("list_people", json!({})),
+        ("search_people", json!({"query":"vanguard"})),
+    ]);
+    assert_eq!(results[0]["backfill_pending"], true);
+    assert!(
+        rows(&results[0], "people")
+            .iter()
+            .any(|p| p["id"] == grace_id)
+    );
+    assert_eq!(results[1], partial);
+    assert!(std::fs::read(db).unwrap() == before);
+    drop(guard);
+
     let cli_hit = f.cli_ok(&["people", "list", "vanguard"]);
+    assert!(cli_hit.get("backfill_pending").is_none());
     assert_eq!(rows(&cli_hit, "people").len(), 1);
     assert_eq!(rows(&cli_hit, "people")[0]["id"], grace_id);
     assert_eq!(rows(&cli_hit, "people")[0]["company"], "Vanguard Labs");

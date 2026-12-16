@@ -672,12 +672,8 @@ pub fn merge_people(
             &keep.name,
         );
         append_unique(&mut keep.emails, source.emails, "");
-        if keep.company.as_deref().is_none_or(|s| s.trim().is_empty()) {
-            keep.company = source.company.filter(|s| !s.trim().is_empty());
-        }
-        if keep.role.as_deref().is_none_or(|s| s.trim().is_empty()) {
-            keep.role = source.role.filter(|s| !s.trim().is_empty());
-        }
+        keep.company = keep.company.or(source.company);
+        keep.role = keep.role.or(source.role);
         keep.needs_review &= source.needs_review;
         let notes = if source_notes.trim().is_empty() || keep_notes.ends_with(&source_notes) {
             keep_notes

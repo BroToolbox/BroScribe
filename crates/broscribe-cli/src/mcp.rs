@@ -1259,26 +1259,6 @@ impl Server {
     }
 
     #[tool(
-        description = "List profiles with aliases, emails, company, role, talk time, meeting and voice sample counts.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
-    async fn list_people(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
-        let cancel = Cancel::of(&ctx);
-        reply(
-            self.gated(&ctx, move |lib, _| {
-                Index::try_backfill_people_crm(&lib, || cancel.check())?;
-                let people = Index::open_readonly(lib.root())?.list_people()?;
-                let rows: Vec<Value> = crate::query::people_rows(&lib, &people)?
-                    .into_iter()
-                    .map(|(row, _)| row)
-                    .collect();
-                Ok(json!({ "people": rows }))
-            })
-            .await,
-        )
-    }
-
-    #[tool(
         description = "Read one person's profile, edit revision, voiceprint sample counts (no vectors) and meetings, newest first.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]

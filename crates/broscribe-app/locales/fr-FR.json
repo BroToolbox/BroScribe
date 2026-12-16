@@ -651,6 +651,10 @@
   "settings.general.setup_open": "Ouvrir l’assistant",
   "settings.general.setup_open_a11y": "Ouvrir l’assistant de configuration",
   "settings.general.setup_open_failed": "Impossible d’ouvrir l’assistant de configuration.",
+  "settings.repair.title": "Réparer la bibliothèque ?",
+  "settings.repair.accept": "Réparer",
+  "settings.repair.current": "Avant chaque étape, BroScribe vérifie les éléments de l’aperçu.",
+  "settings.repair.current_identity": "Avant chaque étape, BroScribe vérifie les éléments de l’aperçu. Les vérifications en arrière-plan utilisent les réglages en vigueur au moment où elles s’exécutent.",
   "settings.repair.profile_index": "Vérifier les entrées de l’index pour {profiles} et {meetings}. Mettre à jour l’entreprise et le poste à partir des profils et supprimer les entrées des fichiers manquants. Si une reconstruction est nécessaire, elle remplace l’index et supprime les vecteurs de recherche inutilisés.",
   "settings.repair.profiles_pending": "L’index de recherche doit mettre à jour l’entreprise et le poste à partir des profils enregistrés.",
   "settings.repair.profiles": {

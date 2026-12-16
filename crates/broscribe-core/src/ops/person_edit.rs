@@ -1,11 +1,10 @@
 //! Ordinary person edits and their short Undo (design §4 People, UI31).
 //!
-//! An edit changes only what the user typed — the name, aliases, e-mails and
-//! notes of `person.md` — and is fenced by the persisted values it was made
-//! against: [`PersonRevision`] holds one SHA-256 per field, and an edit that
-//! carries one refuses (`stale_person`) when a field it changes was changed
-//! by someone else since. Fields it does not change are never compared, so
-//! two editors of different fields both succeed.
+//! An edit changes only the supplied fields of `person.md` (name, aliases,
+//! e-mails, company, role and notes). [`PersonRevision`] holds one SHA-256
+//! per field. An edit with a revision fails with `stale_person` if another
+//! writer has since changed one of those fields. Two editors of different
+//! fields can both succeed.
 //!
 //! Each change records one Undo entry in `people/<id>/.edit-undo.json`
 //! (mode 0600): the previous values of the changed fields only and the
@@ -141,8 +140,8 @@ pub fn person_state(lib: &Library, id: &PersonId) -> Result<PersonState> {
     })
 }
 
-/// One edit of a person's name, aliases, e-mails and notes (the JSON the
-/// app sends on stdin; unknown fields are refused). A list is either
+/// One edit of a person's name, aliases, e-mails, company, role and notes
+/// sent as JSON on stdin. Unknown fields are refused. A list is either
 /// replaced whole (`aliases`, `emails`) or changed by `add_*` / `remove_*`
 /// (case-insensitive), never both. Absent fields are left alone and are
 /// not compared with `expected`.
@@ -269,7 +268,8 @@ pub fn add_person(tx: &mut WriteTx<'_>, index: &mut Index, spec: &NewPersonSpec)
 
 /// Applies `spec` to person `id` in this write: the name (validated as
 /// [`names::validate_name`]), aliases (each new one validated), e-mails (a
-/// new one must look like an address and belong to nobody else) and notes.
+/// new one must look like an address and belong to nobody else), company,
+/// role and notes.
 /// Voice evidence, "Me" and review flags are never touched. A changed
 /// name or alias re-renders every meeting that refers to the person.
 ///

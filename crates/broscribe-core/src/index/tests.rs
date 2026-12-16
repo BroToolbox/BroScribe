@@ -2412,8 +2412,13 @@ fn repair_scope_handles_crm_backfill_narrowing_and_drift() {
     // Editing a person.md between backfill preview and confirmation fails closed.
     let mut edited = lib.load_person(&pid(ANA)).unwrap();
     edited.company = Some("Changed Mid-Preview".into());
-    lib.write(|tx| tx.save_person(&edited)).unwrap();
+    std::fs::write(
+        lib.person_dir(&edited.id).join(paths::PERSON_MD),
+        crate::render::render_person_md(&edited, "").unwrap(),
+    )
+    .unwrap();
     let after_edit = Index::repair_scope(&lib).unwrap();
+    assert_eq!(backfill_scope.health.people, after_edit.health.people);
     assert_eq!(
         backfill_scope.check(&after_edit).unwrap_err().code(),
         crate::confirmation::CHANGED_CODE
@@ -2423,6 +2428,20 @@ fn repair_scope_handles_crm_backfill_narrowing_and_drift() {
     lib.write(Index::repair_pending).unwrap();
     let clean_after = Index::repair_scope(&lib).unwrap();
     assert!(backfill_scope.check(&clean_after).unwrap());
+}
+
+#[test]
+fn people_read_leaves_interrupted_merge_for_a_real_writer() {
+    let (_tmp, lib) = setup();
+    rebuild(&lib);
+    downgrade_to_v13(&lib);
+    let receipt = lib.root().join(".pending-line-merge.json");
+    let pending = br#"{"meeting":"m-abc123","original":"synthetic","writes":[]}"#;
+    std::fs::write(&receipt, pending).unwrap();
+    let (people, deferred) = Index::read_people(&lib, || Ok(())).unwrap();
+    assert!(deferred);
+    assert!(!people.is_empty());
+    assert_eq!(std::fs::read(receipt).unwrap(), pending);
 }
 
 #[test]

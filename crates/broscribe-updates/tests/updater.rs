@@ -1483,6 +1483,43 @@ fn updaters_of_other_state_folders_never_share_an_installation() {
 }
 
 #[test]
+fn legacy_rollback_checks_profile_files_even_without_the_index() {
+    let world = World::new();
+    let old = identity("0.6.0", 10);
+    FakeUpdatePlatform::write_payload(&world.root, &old, SIGNER).unwrap();
+    let new = identity("1.1.0", 11);
+    world.publish("1.1.0", 11, &payload(&new, SIGNER));
+    let mut updater = world.updater();
+    let staged = stage(&world, &mut updater);
+    let lease = world.admission.acquire().unwrap();
+    updater
+        .install(&expect(&staged), &*lease, &Cancel::new())
+        .unwrap();
+
+    let folder = tempfile::tempdir().unwrap();
+    let library = broscribe_core::Library::open(folder.path()).unwrap();
+    updater.protect_paths([library.root().to_owned()]).unwrap();
+    let mut person = broscribe_core::schema::Person::new(library.new_person_id(), "Avery Example");
+    person.role = Some("Researcher".into());
+    library.write(|tx| tx.save_person(&person)).unwrap();
+    std::fs::remove_dir_all(library.root().join(broscribe_core::paths::INDEX_DIR)).unwrap();
+    let error = updater.rollback(&expect(&staged), &*lease).unwrap_err();
+    assert_eq!(error.code(), codes::DOWNGRADE);
+    assert!(error.to_string().contains("company or role"));
+    assert_eq!(world.installed(), new);
+    assert!(matches!(
+        updater.status().unwrap(),
+        UpdateStatus::AwaitingConfirmation { .. }
+    ));
+    assert_eq!(library.load_person(&person.id).unwrap().role, person.role);
+
+    // Old releases can still be restored for libraries with ordinary profiles.
+    person.role = None;
+    library.write(|tx| tx.save_person(&person)).unwrap();
+    assert_eq!(updater.rollback(&expect(&staged), &*lease).unwrap(), old);
+}
+
+#[test]
 fn an_installed_update_can_be_rolled_back_until_confirmed() {
     let world = World::new();
     world.publish("1.1.0", 11, &payload(&identity("1.1.0", 11), SIGNER));

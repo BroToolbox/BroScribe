@@ -1217,6 +1217,37 @@ impl<'a> Updater<'a> {
             .iter()
             .map(|p| broscribe_core::Library::guard_rollback(p))
             .collect::<Result<Vec<_>>>()?;
+        // Releases through 0.6.0 silently discard company and role on save.
+        // Fence a requested rollback before touching the journal. Interrupted
+        // swaps must still be able to restore a working installation.
+        if journal.phase == Phase::Committed
+            && release_version(&journal.from.version)
+                .is_none_or(|v| v <= semver::Version::new(0, 6, 0))
+        {
+            for root in &roots {
+                let dir = root.join(broscribe_core::paths::PEOPLE_DIR);
+                if !dir.try_exists().map_err(|e| Error::io_at(&dir, e))? {
+                    continue;
+                }
+                let library = broscribe_core::Library::open_existing(root)?;
+                let (people, skipped) = library.list_people_with_skipped()?;
+                if !skipped.is_empty() {
+                    return Err(fail(
+                        codes::DOWNGRADE,
+                        "Some profiles could not be checked for compatibility. Repair them before restoring the previous version.",
+                    ));
+                }
+                if people
+                    .iter()
+                    .any(|p| p.company.is_some() || p.role.is_some())
+                {
+                    return Err(fail(
+                        codes::DOWNGRADE,
+                        "The previous version would erase saved company or role information when editing profiles. Keep this version to preserve it.",
+                    ));
+                }
+            }
+        }
         journal.phase = Phase::RollingBack;
         journal.owner_pid = std::process::id();
         journal.updated_at = Utc::now();

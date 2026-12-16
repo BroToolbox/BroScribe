@@ -790,11 +790,10 @@ fn profile_text(value: Option<&str>) -> Option<String> {
 pub(super) fn people(ctx: &mut Ctx<'_>, query: Option<&str>) -> Result<()> {
     let config = ctx.config()?;
     let lib = ctx.library_existing(&config)?;
-    Index::try_backfill_people_crm(&lib, || ctx.check_request_cancelled())?;
+    let (people, backfill_pending) = Index::read_people(&lib, || ctx.check_request_cancelled())?;
     let fold = broscribe_core::names::fold_search_text;
     let query = fold(query.unwrap_or("").trim());
-    let people = Index::open_readonly(lib.root())?
-        .list_people()?
+    let people = people
         .into_iter()
         .filter(|p| {
             std::iter::once(p.name.as_str())
@@ -808,8 +807,17 @@ pub(super) fn people(ctx: &mut Ctx<'_>, query: Option<&str>) -> Result<()> {
     let (rows, counts): (Vec<Value>, Vec<usize>) = crate::query::people_rows(&lib, &people)?
         .into_iter()
         .unzip();
-    ctx.emit(json!({ "people": rows }), |out| {
-        if people.is_empty() {
+    let mut result = json!({ "people": rows });
+    if backfill_pending {
+        result["backfill_pending"] = json!(true);
+    }
+    ctx.emit(result, |out| {
+        if backfill_pending {
+            writeln!(
+                out,
+                "Company and role indexing is pending. Results may be incomplete."
+            )?;
+        } else if people.is_empty() {
             writeln!(out, "No people yet.")?;
         }
         for (p, count) in people.iter().zip(&counts) {

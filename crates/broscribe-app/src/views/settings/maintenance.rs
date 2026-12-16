@@ -955,11 +955,16 @@ fn preview_spec_in(
             spec
         }
         Request::Repair(scopes) => {
+            use crate::i18n::{Key, PluralKey, fmt_in, plural_in, t_in};
             require_dry_run(answer)?;
             let irreversible = scopes
                 .iter()
                 .any(|scope| matches!(scope, RepairScope::Temps | RepairScope::Identity));
-            let mut spec = confirmation("Repair the library?", "Repair library", irreversible);
+            let mut spec = confirmation(
+                t_in(locale, Key::SettingsRepairTitle),
+                t_in(locale, Key::SettingsRepairAccept),
+                irreversible,
+            );
             for &scope in scopes {
                 let finding = &answer["scopes"][scope.key()];
                 let n = |key: &str| finding[key].as_u64().ok_or_else(missing_answer);
@@ -979,7 +984,6 @@ fn preview_spec_in(
                                 .ok_or_else(missing_answer)?
                                 .len() as u64;
                             if pending["backfill_pending"] == true {
-                                use crate::i18n::{Key, PluralKey, fmt_in, plural_in};
                                 // The preview already includes pending profiles in this count.
                                 let profiles = pending["backfill_people"]
                                     .as_u64()
@@ -1054,12 +1058,13 @@ fn preview_spec_in(
                 spec.caveat = Some(line("settings-repair-backups", ssd_caveat()));
             }
             if scopes.as_slice() != [RepairScope::Deletions] {
-                let words = if scopes.contains(&RepairScope::Identity) {
-                    "Each repair step checks the previewed items before it runs. Background rechecks use the settings in effect when they run."
+                let key = if scopes.contains(&RepairScope::Identity) {
+                    Key::SettingsRepairCurrentIdentity
                 } else {
-                    "Each repair step checks the previewed items before it runs."
+                    Key::SettingsRepairCurrent
                 };
-                spec.changes.push(line("settings-repair-current", words));
+                spec.changes
+                    .push(line("settings-repair-current", t_in(locale, key)));
             }
             spec
         }

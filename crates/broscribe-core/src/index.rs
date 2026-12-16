@@ -667,31 +667,44 @@ impl Index {
         Ok(())
     }
 
-    /// Gives CLI/MCP people reads a lock-gated chance to populate CRM columns
-    /// before reading. A busy or read-only library still serves fallback reads.
-    pub fn try_backfill_people_crm(lib: &Library, check: impl Fn() -> Result<()>) -> Result<()> {
+    /// List people for CLI/MCP and report whether company and role may be
+    /// missing. Only the optional backfill may upgrade the schema.
+    pub fn read_people(
+        lib: &Library,
+        check: impl Fn() -> Result<()>,
+    ) -> Result<(Vec<PersonSummary>, bool)> {
         check()?;
-        if !Self::path(lib.root()).is_file() || !Self::health(lib.root())?.backfill.people_crm {
+        if Self::path(lib.root()).is_file() && Self::health(lib.root())?.backfill.people_crm {
+            if let Err(error) = Self::backfill_for_people_read(lib, &check) {
+                tracing::debug!(%error, "People CRM backfill deferred during read");
+            }
+            check()?;
+        }
+        let index = Self::open_unmigrated(lib.root())?;
+        index.read_snapshot(|| {
+            let pending = index.version < schema::PERSON_CRM_VERSION
+                || schema::has_mark(&index.conn, schema::PEOPLE_CRM_BACKFILL)?;
+            Ok((index.list_people()?, pending))
+        })
+    }
+
+    fn backfill_for_people_read(lib: &Library, check: impl Fn() -> Result<()>) -> Result<()> {
+        // A normal library write also recovers interrupted merges and migrates
+        // ledgers. A read must neither do that work nor index half-edited profiles.
+        let _guard = crate::lock::LibraryLock::acquire(lib.root(), Duration::ZERO)?;
+        check()?;
+        if Library::transcript_merge_pending(lib.root())?
+            || !Self::health(lib.root())?.backfill.people_crm
+        {
             return Ok(());
         }
-        let writer = lib.clone().with_lock_wait(Duration::ZERO);
-        if let Err(error) = writer.write_checked(&check, |tx| {
-            // Another writer may already have finished the upgrade.
-            if !Self::health(tx.root())?.backfill.people_crm {
-                return Ok(());
-            }
-            let mut index = Self::open(tx.root())?;
-            backfill_people_crm_rows(
-                tx.library(),
-                &mut index,
-                &BTreeSet::new(),
-                &mut RepairReport::default(),
-            )
-        }) {
-            check()?;
-            tracing::debug!(%error, "People CRM backfill deferred during read");
-        }
-        Ok(())
+        let mut index = Self::open(lib.root())?;
+        backfill_people_crm_rows(
+            lib,
+            &mut index,
+            &BTreeSet::new(),
+            &mut RepairReport::default(),
+        )
     }
 
     /// Whether the index is current with the library files and answers
