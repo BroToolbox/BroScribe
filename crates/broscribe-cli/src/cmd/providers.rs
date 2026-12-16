@@ -427,20 +427,38 @@ pub(super) fn read_secret(
     Ok(secret.to_owned())
 }
 
-pub(super) fn set_key(ctx: &mut Ctx<'_>, id: &str) -> Result<()> {
+pub(super) fn set_key(ctx: &mut Ctx<'_>, id: &str, expected_origin: Option<&str>) -> Result<()> {
     if let Some(input) = ctx.request_input.clone() {
-        return set_key_from(ctx, id, &mut std::io::Cursor::new(input.as_bytes()), false);
+        return set_key_from(
+            ctx,
+            id,
+            expected_origin,
+            &mut std::io::Cursor::new(input.as_bytes()),
+            false,
+        );
     }
     let stdin = std::io::stdin();
     let terminal = stdin.is_terminal();
-    set_key_from(ctx, id, &mut stdin.lock(), terminal)
+    set_key_from(ctx, id, expected_origin, &mut stdin.lock(), terminal)
 }
 
 /// [`set_key`] with the input given; the provider is checked before
 /// anything is read.
-fn set_key_from(ctx: &mut Ctx<'_>, id: &str, input: &mut dyn Read, terminal: bool) -> Result<()> {
+fn set_key_from(
+    ctx: &mut Ctx<'_>,
+    id: &str,
+    expected_origin: Option<&str>,
+    input: &mut dyn Read,
+    terminal: bool,
+) -> Result<()> {
     http_provider(&registry(ctx)?, id)?;
-    let origin = http_origin(&ctx.config()?, id)?;
+    let origin = match expected_origin {
+        Some(expected) => {
+            check_http_origin(&ctx.config()?, id, expected)?;
+            expected.to_owned()
+        }
+        None => http_origin(&ctx.config()?, id)?,
+    };
     let key = read_secret(
         input,
         terminal,
@@ -743,6 +761,16 @@ mod tests {
 
     /// `--json providers set-key <id>` with `input` as stdin.
     fn set_key_json(deps: &Deps, id: &str, input: &str, terminal: bool) -> (Result<()>, String) {
+        set_key_json_with_origin(deps, id, None, input, terminal)
+    }
+
+    fn set_key_json_with_origin(
+        deps: &Deps,
+        id: &str,
+        expected_origin: Option<&str>,
+        input: &str,
+        terminal: bool,
+    ) -> (Result<()>, String) {
         let mut out = Vec::new();
         let mut err = Vec::new();
         let result = Ctx::scoped(
@@ -753,7 +781,7 @@ mod tests {
             None,
             &mut out,
             &mut err,
-            |ctx| set_key_from(ctx, id, &mut input.as_bytes(), terminal),
+            |ctx| set_key_from(ctx, id, expected_origin, &mut input.as_bytes(), terminal),
         );
         let mut text = String::from_utf8(out).unwrap();
         text.push_str(&String::from_utf8(err).unwrap());
@@ -1071,6 +1099,49 @@ mod tests {
             )
             .0,
             0
+        );
+    }
+
+    #[test]
+    fn set_key_rejects_mismatched_expect_origin_without_storing_secret() {
+        let tmp = tempfile::tempdir().unwrap();
+        let secrets = Arc::new(FakeSecretStore::default());
+        let deps = deps(tmp.path(), secrets.clone());
+        set_fixture_address(&deps);
+
+        let (err, _) = set_key_json_with_origin(
+            &deps,
+            "openai-http",
+            Some("https://other.example.invalid"),
+            &format!("{KEY}\n"),
+            false,
+        );
+        assert!(matches!(err, Err(Error::InvalidInput(_))), "{err:?}");
+        assert!(
+            secrets
+                .get(&api_key_secret("openai-http"))
+                .unwrap()
+                .is_none()
+        );
+
+        let (ok, output) = set_key_json_with_origin(
+            &deps,
+            "openai-http",
+            Some("https://first.example.invalid"),
+            &format!("{KEY}\n"),
+            false,
+        );
+        ok.unwrap();
+        assert_eq!(
+            secrets
+                .get(&api_key_secret("openai-http"))
+                .unwrap()
+                .as_deref(),
+            Some(KEY)
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&output).unwrap(),
+            json!({ "provider": "openai-http", "stored": true })
         );
     }
 }

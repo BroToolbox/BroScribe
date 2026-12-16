@@ -1356,7 +1356,12 @@ pub(crate) enum ProvidersCmd {
     Test { id: String },
     /// Store an HTTP provider's API key, read from stdin (pipe or redirect
     /// it; never an argument), in the system secret store.
-    SetKey { id: String },
+    SetKey {
+        id: String,
+        /// Require the server origin shown when the key was entered.
+        #[arg(long)]
+        expect_origin: Option<String>,
+    },
     /// Remove an HTTP provider's stored API key.
     DeleteKey { id: String },
     /// The provider's models, listed live by the provider itself (no
