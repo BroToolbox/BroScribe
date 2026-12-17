@@ -671,10 +671,6 @@ impl ReviewView {
     }
 }
 
-pub(crate) fn outlier_sample_label(sample: &SampleOutlier) -> String {
-    outlier_sample_label_in(sample, Locale::EnUs)
-}
-
 fn outlier_sample_label_in(sample: &SampleOutlier, locale: Locale) -> String {
     let kind = match sample.source.kind {
         VoiceprintKind::Enrollment => i18n::t_in(locale, Key::ReviewReading),
