@@ -304,12 +304,13 @@ impl TodayView {
                 "",
                 self.action_undo.as_ref().map(|edit| {
                     let edit = edit.clone();
+                    let shown = self.library_version.clone();
                     let label = i18n::fmt(Key::ActionsUndoNamed, &[("text", &edit.text)], cx);
                     kit::text_action(
                         "today-action-undo",
                         t(Key::ActionsUndo),
                         cx,
-                        move |view, _, cx| view.save_action(edit.clone(), true, cx),
+                        move |view, _, cx| view.save_action(shown.as_ref(), edit.clone(), true, cx),
                     )
                     .accessibility_label(label)
                     .into_any_element()
@@ -413,6 +414,7 @@ impl TodayView {
         let locale = i18n::locale(cx);
         let today = Local::now().date_naive();
         let edit = data::Edit::toggle(item);
+        let shown = self.library_version.clone();
         let checkbox = kit::Checkbox::new(("today-action-done", i))
             .checked(false)
             .disabled(self.action_write.is_some())
@@ -421,9 +423,9 @@ impl TodayView {
                 &[("text", &item.text)],
                 cx,
             ))
-            .on_change(
-                cx.listener(move |view, _, _, cx| view.save_action(edit.clone(), false, cx)),
-            );
+            .on_change(cx.listener(move |view, _, _, cx| {
+                view.save_action(shown.as_ref(), edit.clone(), false, cx)
+            }));
         let meeting = item.meeting_id.clone().map(|id| {
             let title = item
                 .meeting_title

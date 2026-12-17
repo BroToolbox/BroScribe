@@ -679,14 +679,18 @@ impl TodayView {
         }
     }
 
-    fn reset_action_day(&mut self) {
+    fn has_action_warning(&self) -> bool {
         use crate::i18n::Key;
-        self.action_undo = None;
-        // A write that crossed midnight can still need index repair.
-        if !matches!(
+        matches!(
             self.action_feedback,
             Some((_, Key::ActionsSavedPending | Key::ActionsSyncUncertain))
-        ) {
+        )
+    }
+
+    fn reset_action_day(&mut self) {
+        self.action_undo = None;
+        // A write that crossed midnight can still need index repair.
+        if !self.has_action_warning() {
             self.action_feedback = None;
         }
     }
@@ -741,11 +745,8 @@ impl TodayView {
                 view.library_read = None;
                 match result {
                     Ok(rows) => {
-                        // Wait for a healthy read. A repair can succeed only in part.
-                        let recovered = view.index_problem.is_some()
-                            || view.rows.as_ref().is_some_and(|prior| prior.action_error);
-                        if recovered
-                            && !rows.action_error
+                        // Opening the index can itself repair pending manual actions.
+                        if !rows.action_error
                             && matches!(
                                 view.action_feedback,
                                 Some((_, crate::i18n::Key::ActionsSavedPending))
@@ -768,25 +769,27 @@ impl TodayView {
 
     fn save_action(
         &mut self,
+        shown: Option<&LibraryVersion>,
         edit: super::actions::data::Edit,
         undo: bool,
         cx: &mut Context<Self>,
     ) {
         use super::actions::data;
         use crate::i18n::Key;
-        if self.action_write.is_some() {
+        if !self.active || self.action_write.is_some() {
             return;
         }
         let lib = self.state.read(cx).library().clone();
         let root = lib.root().to_path_buf();
         let day = chrono::Local::now().date_naive();
-        if self
-            .library_version
-            .as_ref()
-            .is_none_or(|v| v.root != root || v.day != day)
+        // An input event from the previous frame can outlive a complete refresh.
+        if shown != self.library_version.as_ref()
+            || shown.is_none_or(|v| v.root != root || v.day != day)
         {
             self.sync_library(cx);
-            self.action_feedback = Some((StatusKind::Attention, Key::ActionsListRefreshed));
+            if !self.has_action_warning() {
+                self.action_feedback = Some((StatusKind::Attention, Key::ActionsListRefreshed));
+            }
             cx.notify();
             return;
         }
@@ -805,6 +808,9 @@ impl TodayView {
                     cx.notify();
                     return;
                 }
+                // Discard any pre-write read even if Today is now hidden. The
+                // revision bump below schedules a fresh read on the next visit.
+                view.library_read = None;
                 view.action_feedback = Some(match result {
                     Ok(reverse) => {
                         view.action_undo = (!undo).then_some(reverse);

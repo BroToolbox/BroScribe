@@ -472,22 +472,28 @@ mod cases {
         let item = view.read_with(visual, |v, _| {
             v.rows.as_ref().unwrap().actions.today[0].clone()
         });
-        view.update(visual, |view, cx| {
+        let yesterday = view.update(visual, |view, cx| {
             view.library_version.as_mut().unwrap().day = now.date_naive().pred_opt().unwrap();
-            view.save_action(Edit::toggle(&item), false, cx);
+            let shown = view.library_version.clone();
+            view.save_action(shown.as_ref(), Edit::toggle(&item), false, cx);
             assert!(view.action_write.is_none());
             assert_eq!(
                 view.action_feedback.unwrap().1,
                 crate::i18n::Key::ActionsListRefreshed
             );
             // The refresh started, but the new day's rows haven't arrived yet.
-            view.save_action(Edit::toggle(&item), false, cx);
+            view.save_action(shown.as_ref(), Edit::toggle(&item), false, cx);
             assert!(view.action_write.is_none());
+            shown
         });
         visual.run_until_parked();
         crate::test_support::reject_meeting_index_updates(&lib);
         view.update(visual, |view, cx| {
-            view.save_action(Edit::toggle(&item), false, cx)
+            // A queued click from yesterday can arrive after the new read.
+            view.save_action(yesterday.as_ref(), Edit::toggle(&item), false, cx);
+            assert!(view.action_write.is_none());
+            let shown = view.library_version.clone();
+            view.save_action(shown.as_ref(), Edit::toggle(&item), false, cx);
         });
         visual.run_until_parked();
         let saved = lib.load_meeting(&meeting.id).unwrap();
@@ -524,6 +530,66 @@ mod cases {
         let tree = visual.update(a11y_tree::draw_and_read);
         assert!(tree.all("today-index-attention").is_empty());
         assert!(tree.all("today-action-status").is_empty());
+    }
+
+    #[gpui::test]
+    fn returning_to_today_repairs_manual_actions_and_clears_the_warning(cx: &mut TestAppContext) {
+        use crate::views::actions::data::Edit;
+        use broscribe_core::{index::Index, manual_actions, ops};
+
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(cx, dir.path());
+        let lib = state.read_with(cx, |state, _| state.library().clone());
+        ops::with_index(&lib, |tx, index| {
+            manual_actions::create(
+                tx,
+                index,
+                manual_actions::Create {
+                    text: "Check the schedule".into(),
+                    due: Some(chrono::Local::now().date_naive()),
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap();
+        let (view, visual) = cx.add_window_view(|window, cx| {
+            let mut view = TodayView::new(state, cx);
+            view.set_active(true, window, cx);
+            view
+        });
+        visual.run_until_parked();
+        let db = rusqlite::Connection::open(Index::path(lib.root())).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER reject_update BEFORE INSERT ON manual_actions
+            BEGIN SELECT RAISE(FAIL, 'temporary index failure'); END;",
+        )
+        .unwrap();
+        visual.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                let edit = Edit::toggle(&view.rows.as_ref().unwrap().actions.today[0]);
+                let shown = view.library_version.clone();
+                view.save_action(shown.as_ref(), edit, false, cx);
+                view.set_active(false, window, cx);
+            })
+        });
+        visual.run_until_parked();
+        db.execute_batch("DROP TRIGGER reject_update").unwrap();
+        visual.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                assert_eq!(
+                    view.action_feedback.unwrap().1,
+                    crate::i18n::Key::ActionsSavedPending
+                );
+                view.set_active(true, window, cx);
+            })
+        });
+        visual.run_until_parked();
+        view.read_with(visual, |view, _| {
+            let rows = view.rows.as_ref().unwrap();
+            assert!(!rows.action_error && rows.actions.today.is_empty());
+            assert!(view.action_feedback.is_none());
+        });
     }
 
     struct TestAgent {
