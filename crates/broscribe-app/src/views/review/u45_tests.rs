@@ -108,6 +108,16 @@ fn duplicate_review_and_undo_redo_work_across_tabs(cx: &mut TestAppContext) {
         assert!(!dismissed_at(&lib, &seed, 1));
         check(&mut visual, ReviewTab::Identify, 0);
     }
+
+    // The header explicitly replays identity history. Its status must not
+    // offer to undo the unrelated dismissal.
+    visual.simulate_keystrokes("d");
+    visual.run_until_parked();
+    click(&mut visual, "review-identity-undo", Role::Button);
+    assert!(dismissed_at(&lib, &seed, 1));
+    let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+    assert_eq!(tree.read(tree.find("tab-2")).1, "Possible duplicates (1)");
+    assert!(tree.all("review-undo").is_empty());
 }
 
 #[cfg(test)]
@@ -1475,6 +1485,13 @@ fn dismissed_section_plays_and_restores_with_focus_on_dismissed(cx: &mut TestApp
         app.update(&mut visual, |state, _| state.player_mut().unwrap().poll()),
         PlayerState::Playing { .. }
     ));
+    // The first keystroke must play the new voice without another click.
+    visual.simulate_keystrokes("space");
+    visual.run_until_parked();
+    assert_eq!(
+        app.update(&mut visual, |state, _| state.player_mut().unwrap().poll()),
+        PlayerState::Playing { position_s: 10.0 }
+    );
     app.update(&mut visual, |state, cx| {
         state.open_review_tab(ReviewTab::Dismissed, cx)
     });
@@ -1819,6 +1836,10 @@ fn to_double_check_supports_change_to_closer_unconfirm_keep_reopen_and_outlier_r
     visual.simulate_resize(gpui::size(1280.0.into(), 1200.0.into()));
     visual.run_until_parked();
 
+    click(&mut visual, "review-dismiss-0", Role::Button);
+    visual
+        .update(crate::ui::a11y_tree::draw_and_read)
+        .find("review-undo");
     let toggle_id = format!("identity-check-toggle/{}", s.ana);
     click(&mut visual, &toggle_id, Role::Button);
     visual.run_until_parked();
@@ -1838,6 +1859,8 @@ fn to_double_check_supports_change_to_closer_unconfirm_keep_reopen_and_outlier_r
     let change_id = format!("identity-check/{m_outlier_1}/S1/change-closer");
     click(&mut visual, &change_id, Role::Button);
     visual.run_until_parked();
+    let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+    assert!(tree.all("review-undo").is_empty());
     assert_eq!(
         lib.load_meeting(&m_outlier_1)
             .unwrap()

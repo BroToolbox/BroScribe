@@ -113,10 +113,8 @@ impl ReviewView {
         let route = self.route_generation;
         self.clear_identity_preview();
         self.end_naming(cx);
-        self.playback.stop(&self.state, cx);
-        self.undo = None;
+        self.begin_identity_edit(cx);
         self.message = None;
-        self.identity.saving = true;
         cx.notify();
 
         let locale = i18n::locale(cx);

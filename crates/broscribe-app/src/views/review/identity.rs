@@ -483,10 +483,8 @@ impl ReviewView {
             self.wait_for_write(cx);
             return;
         }
-        self.identity.saving = true;
+        self.begin_identity_edit(cx);
         self.message = None;
-        self.undo = None;
-        self.playback.stop(&self.state, cx);
         let app = self.state.read(cx);
         let lib = app.library().clone();
         let config = app.config().clone();
@@ -716,10 +714,9 @@ impl ReviewView {
             self.replay_short(receipt, entry.label, redo, cx);
             return;
         }
-        self.identity.saving = true;
+        self.begin_identity_edit(cx);
         self.clear_identity_preview();
         self.end_naming(cx);
-        self.playback.stop(&self.state, cx);
         self.message_kind = StatusKind::Pending;
         self.message = Some(
             if redo {
@@ -798,10 +795,8 @@ impl ReviewView {
         redo: bool,
         cx: &mut Context<Self>,
     ) {
-        self.identity.saving = true;
-        self.undo = None;
+        self.begin_identity_edit(cx);
         self.end_naming(cx);
-        self.playback.stop(&self.state, cx);
         self.message_kind = StatusKind::Pending;
         self.message = Some(if redo {
             i18n::t(Key::ReviewRedoing, cx).into()
@@ -867,7 +862,7 @@ impl ReviewView {
     }
 
     fn undo_recording_name(&mut self, entry: super::RecordedSpeakerNaming, cx: &mut Context<Self>) {
-        self.identity.saving = true;
+        self.begin_identity_edit(cx);
         self.message_kind = StatusKind::Pending;
         self.message = Some(i18n::t(Key::ReviewUndoing, cx).into());
         let lib = self.state.read(cx).library().clone();

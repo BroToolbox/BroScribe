@@ -580,10 +580,9 @@ impl ReviewView {
                 ..Default::default()
             },
             cx,
-            |this: &mut Self, window, cx| {
+            |this: &mut Self, _, cx| {
                 this.state
                     .update(cx, |state, cx| state.open_identify(None, cx));
-                this.focus_selected_list(window, cx);
             },
         );
         div()

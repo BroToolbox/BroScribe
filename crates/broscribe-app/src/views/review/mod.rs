@@ -780,7 +780,11 @@ impl ReviewView {
                     if *route != last_route {
                         last_route = route.clone();
                         match route {
-                            Route::Identify { meeting } => this.enter_focus(meeting.clone(), cx),
+                            Route::Identify { meeting } => {
+                                this.enter_focus(meeting.clone(), cx);
+                                // The outgoing tab may have owned a different focus handle.
+                                this.focus_handle.focus(window, cx);
+                            }
                             Route::Review => this.clear_focus(cx),
                             _ => {}
                         }
@@ -1373,6 +1377,14 @@ impl ReviewView {
         self.message_kind = StatusKind::Info;
         self.message = Some(i18n::t(Key::ReviewWait, cx).into());
         cx.notify();
+    }
+
+    // A new decision or history replay supersedes the dismissal shown in
+    // the activity line. Restoring that dismissal keeps its own retry state.
+    fn begin_identity_edit(&mut self, cx: &mut Context<Self>) {
+        self.identity.saving = true;
+        self.undo = None;
+        self.playback.stop(&self.state, cx);
     }
 
     fn accept_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {

@@ -325,11 +325,10 @@ impl ReviewView {
             self.wait_for_write(cx);
             return;
         }
-        self.identity.saving = true;
+        self.begin_identity_edit(cx);
         self.cancel_naming(window, cx);
         self.message = Some(pending_message.into());
         self.message_kind = StatusKind::Pending;
-        self.playback.stop(&self.state, cx);
         let locale = i18n::locale(cx);
         let task = cx.background_executor().spawn(async move { work(locale) });
         cx.spawn(async move |view, cx| {

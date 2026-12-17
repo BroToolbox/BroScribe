@@ -1567,8 +1567,8 @@ fn review_copy_gate_distinguishes_control_ids_from_labels() {
     let source = r#"
         fn row() {
             kit::card_header("card-id", "Hardcoded heading", None, [], cx);
-            kit::retry_line_with_id("line-id", "retry-id", "Hardcoded retry", cx, retry);
-            self.decision_button(("action-id", ix), "Hardcoded decision", cx);
+            kit::retry_line_with_id(("line-id", ix), ("retry-id", ix), "Hardcoded retry", cx, retry);
+            self.decision_button(("action-id", ix), Decision::Accept, (&key, "Hardcoded target", fence), cx, apply);
         }
     "#;
     let findings = check_localized_scopes(
